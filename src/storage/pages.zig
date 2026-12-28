@@ -124,7 +124,12 @@ pub const Pages = struct {
         lease: *Lease,
         /// The transaction with this number.
         transaction: u64,
+        past: Past,
     };
+
+    /// A transaction as it was at one of its savepoints, while it goes on changing pages. A query
+    /// reads this if it calls a function that changes the tables. Nothing can be changed here.
+    pub const Past = struct { transaction: u64, savepoint: u32 };
 
     pub fn ofStore(allocator: Allocator, io: Io, store: *Store) Pages {
         return .{
@@ -191,10 +196,13 @@ pub const Pages = struct {
         };
         const page = if (self.readsTransaction()) page: {
             try self.checkLeading();
-            break :page try self.transaction.read(self.io, id);
+            break :page switch (self.source) {
+                .past => |past| try self.transaction.read_at(self.io, id, past.savepoint),
+                else => try self.transaction.read(self.io, id),
+            };
         } else switch (self.source) {
             .lease => |lease| try lease.snapshot.read(self.io, id),
-            .transaction => return error.TransactionEnded,
+            .transaction, .past => return error.TransactionEnded,
             .idle => page: {
                 if (self.idle_count == 0) self.idle_snapshot = try store.begin_read(self.io);
                 errdefer if (self.idle_count == 0) self.idle_snapshot.end(self.io);
@@ -213,7 +221,7 @@ pub const Pages = struct {
         if (self.readsTransaction()) return self.transaction.release(self.io, held);
         switch (self.source) {
             .lease => |lease| lease.snapshot.release(self.io, held),
-            .transaction => unreachable, // `view` gave none.
+            .transaction, .past => unreachable, // `view` gave none.
             .idle => {
                 self.idle_snapshot.release(self.io, held);
                 self.idle_count -= 1;
@@ -226,15 +234,21 @@ pub const Pages = struct {
     pub fn hasEnded(self: *const Pages, source: Source) bool {
         return switch (source) {
             .idle, .lease => false,
-            .transaction => |number| !self.is_writing or number != self.transaction_count,
+            .transaction => |number| !self.isCurrent(number),
+            .past => |past| !self.isCurrent(past.transaction),
         };
+    }
+
+    fn isCurrent(self: *const Pages, transaction: u64) bool {
+        return self.is_writing and transaction == self.transaction_count;
     }
 
     fn readsTransaction(self: *const Pages) bool {
         return self.is_writing and switch (self.source) {
             .idle => true,
             .lease => false,
-            .transaction => |number| number == self.transaction_count,
+            .transaction => |number| self.isCurrent(number),
+            .past => |past| self.isCurrent(past.transaction),
         };
     }
 
@@ -253,7 +267,7 @@ pub const Pages = struct {
         if (self.quorum == null) return true;
         return switch (self.source) {
             .lease => |lease| lease.is_newest,
-            .idle, .transaction => self.expects_newest,
+            .idle, .transaction, .past => self.expects_newest,
         };
     }
 
@@ -316,7 +330,7 @@ pub const Pages = struct {
 
     fn checkWriting(self: *const Pages) !void {
         if (self.backing == .old_file or !self.is_writing) return error.NoTransaction;
-        if (self.source == .lease) return error.NoTransaction;
+        if (self.source == .lease or self.source == .past) return error.NoTransaction;
         try self.checkLeading();
     }
 

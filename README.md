@@ -26,8 +26,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   enums of your own.
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
   generated columns.
-- **Schema**: views that can be written to, triggers and functions in SQL, row-level security policies,
-  CREATE TABLE AS, and ALTER TABLE for columns, their types, defaults and constraints.
+- **Schema**: views that can be written to, triggers and functions in SQL and PL/pgSQL, row-level
+  security policies, CREATE TABLE AS, and ALTER TABLE for columns, their types, defaults and constraints.
 - **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
   [What a Commit Promises](#what-a-commit-promises).
 - **Indexes** for `column = value`, and GIN indexes for `@>` and `@@`. PRIMARY KEY and UNIQUE have one.

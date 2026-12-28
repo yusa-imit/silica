@@ -84,6 +84,8 @@ pub const Error = Allocator.Error || error{
     EnumNeeded,
     /// A text of the statement is no value of an enum, see `WrongLabel`.
     InvalidLabel,
+    /// A name is one of a column and of a variable, see `Variables.wrong_name`.
+    AmbiguousVariable,
 };
 
 /// Where the types come from.
@@ -193,6 +195,58 @@ pub fn shareTypesIn(
     };
     _ = try typing.typeOf(expr, &.{ .columns = columns });
     return shared.expr(expr);
+}
+
+/// The variables of a function, which its SQL can name where no column has the name.
+pub const Variables = struct {
+    arena: Allocator,
+    /// The ones of the inner blocks come first.
+    items: []const Variable,
+    /// The expressions that stand for a variable, with its place in `items`.
+    uses: std.AutoHashMapUnmanaged(*const Expr, usize) = .empty,
+    /// What a name is that a variable and a column have.
+    conflict: Conflict = .refused,
+    /// Gets what `AmbiguousVariable` is about.
+    wrong_name: []const u8 = "",
+
+    pub const Conflict = enum { refused, variable, column };
+
+    pub const Variable = struct {
+        /// What can stand before the name: the label of a block, or a record. Empty if nothing can.
+        qualifier: []const u8,
+        name: []const u8,
+        is_field: bool = false,
+        type: Target,
+    };
+
+    fn find(self: *const Variables, name: ast.Name) ?usize {
+        for (self.items, 0..) |*item, i| {
+            if (!std.ascii.eqlIgnoreCase(item.name, name.name)) continue;
+            const prefix = name.prefix orelse if (item.is_field) continue else return i;
+            if (item.qualifier.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(item.qualifier, prefix)) return i;
+        }
+        return null;
+    }
+};
+
+/// Finds out which names in a statement or an expression are those of variables.
+pub fn findVariables(
+    arena: *ast.AstArena,
+    source: Source,
+    code: union(enum) { expr: *const Expr, statement: ast.Stmt },
+    variables: *Variables,
+) Error!void {
+    var typing: Typing = .{
+        .arena = arena,
+        .source = source,
+        .parameters = &.{},
+        .variables = variables,
+    };
+    switch (code) {
+        .expr => |expr| _ = try typing.typeOf(expr, &.{}),
+        .statement => |stmt| _ = try typing.statement(stmt),
+    }
 }
 
 /// The columns of a view.
@@ -586,6 +640,10 @@ const Scope = struct {
     outer: ?*const Scope = null,
 
     fn find(self: *const Scope, name: ast.Name) Target {
+        return self.lookUp(name) orelse untyped;
+    }
+
+    fn lookUp(self: *const Scope, name: ast.Name) ?Target {
         var scope: ?*const Scope = self;
         while (scope) |inner| : (scope = inner.outer) {
             for (inner.columns) |column| {
@@ -595,7 +653,7 @@ const Scope = struct {
                 if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
             }
         }
-        return untyped;
+        return null;
     }
 };
 
@@ -610,6 +668,8 @@ const Typing = struct {
     shared: ?*Shared = null,
     /// What the statement can read beside its tables.
     outer: Scope = .{},
+    /// The names that the statement can use besides. Null if it is not one of a function.
+    variables: ?*Variables = null,
 
     const Cte = struct { name: []const u8, columns: []const Column };
 
@@ -794,7 +854,7 @@ const Typing = struct {
             try self.want(condition orelse continue, &scope, plain(.boolean));
         }
         for (stmt.distinct_on) |key| _ = try self.typeOf(key, &scope);
-        _ = try self.typesOf(stmt.group_by, &scope);
+        try self.keyTypes(stmt.group_by, stmt.columns, &scope);
         if (stmt.group_by_spec) |spec| switch (spec.*) {
             .regular, .rollup, .cube => |keys| _ = try self.typesOf(keys, &scope),
             .grouping_sets => |sets| for (sets) |keys| {
@@ -805,7 +865,7 @@ const Typing = struct {
             _ = try self.typesOf(window.partition_by, &scope);
             for (window.order_by) |item| _ = try self.typeOf(item.expr, &scope);
         }
-        for (stmt.order_by) |item| _ = try self.typeOf(item.expr, &scope);
+        for (stmt.order_by) |item| try self.keyTypes(&.{item.expr}, stmt.columns, &scope);
         for ([_]?*const Expr{ stmt.limit, stmt.offset }) |count| {
             try self.want(count orelse continue, &scope, bigint);
         }
@@ -818,6 +878,24 @@ const Typing = struct {
         }
         if (self.shared) |shared| try shared.addSet(operation, columns, right, both);
         return both;
+    }
+
+    /// The keys of GROUP BY or ORDER BY. A name can be that of an output, which is no variable.
+    fn keyTypes(
+        self: *Typing,
+        keys: []const *const Expr,
+        items: []const ast.ResultColumn,
+        scope: *const Scope,
+    ) Error!void {
+        for (keys) |key| {
+            const is_output = self.variables != null and for (items) |item| {
+                if (key.* != .column_ref or key.column_ref.prefix != null) break false;
+                if (item != .expr) continue;
+                const name = item.expr.alias orelse ast.outputName(item.expr.value);
+                if (std.ascii.eqlIgnoreCase(name, key.column_ref.name)) break true;
+            } else false;
+            if (!is_output) _ = try self.typeOf(key, scope);
+        }
     }
 
     fn addWith(self: *Typing, with: *const ast.With, outer: *const Scope) Error!void {
@@ -1186,21 +1264,20 @@ const Typing = struct {
     fn returnedColumns(self: *Typing, name: []const u8) Error!?[]const Column {
         const arena = self.arena.allocator();
         const function = self.source.catalog.getFunction(name) catch return null;
-        defer function.deinit();
-        switch (function.return_type) {
-            .scalar, .setof => |data_type| {
+        switch (function.result) {
+            .value, .values => |target| {
                 const column = try arena.alloc(Column, 1);
-                column[0] = .{ .name = name, .type = .fromAst(data_type, .{}) };
+                column[0] = .{ .name = name, .type = target };
                 return column;
             },
-            .table => |own| {
+            .rows => |own| {
                 const columns = try arena.alloc(Column, own.len);
-                for (columns, own) |*to, column| to.* = .{
-                    .name = try arena.dupe(u8, column.name),
-                    .type = .fromAst(column.data_type, .{}),
-                };
+                for (columns, own) |*to, *column| {
+                    to.* = .{ .name = column.name, .type = column.type };
+                }
                 return columns;
             },
+            .nothing, .trigger => return null,
         }
     }
 
@@ -1335,6 +1412,27 @@ const Typing = struct {
         return result;
     }
 
+    fn nameType(
+        self: *Typing,
+        expr: *const Expr,
+        name: ast.Name,
+        scope: *const Scope,
+    ) Error!Target {
+        const column = scope.lookUp(name);
+        const variables = self.variables orelse return column orelse untyped;
+        const place = variables.find(name) orelse return column orelse untyped;
+        if (column != null) switch (variables.conflict) {
+            .variable => {},
+            .column => return column.?,
+            .refused => {
+                variables.wrong_name = name.name;
+                return error.AmbiguousVariable;
+            },
+        };
+        try variables.uses.put(variables.arena, expr, place);
+        return variables.items[place].type;
+    }
+
     fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
         switch (expr.*) {
             .integer_literal => |number| return typeOfNumber(number),
@@ -1343,7 +1441,7 @@ const Typing = struct {
             .blob_literal => return plain(.blob),
             .boolean_literal => return plain(.boolean),
             .string_literal, .null_literal, .column_default => return untyped,
-            .column_ref => |name| return scope.find(name),
+            .column_ref => |name| return self.nameType(expr, name, scope),
             .bind_parameter => |i| {
                 return if (i < self.parameters.len) self.parameters[i] else untyped;
             },
@@ -1433,7 +1531,11 @@ const Typing = struct {
             },
             .row_constructor => |values| {
                 _ = try self.typesOf(values, scope);
-                return untyped;
+                return plain(.record);
+            },
+            .record => |record| {
+                _ = try self.typesOf(record.values, scope);
+                return plain(.record);
             },
             else => {
                 try self.conditionTypes(expr, scope);

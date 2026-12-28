@@ -92,6 +92,31 @@ pub fn mayChangeSequences(sql: []const u8) bool {
         std.ascii.findIgnoreCase(sql, "setval") != null;
 }
 
+/// Whether the body of a function has a word that a change of rows or of the schema needs. It can
+/// be true for one that has the word somewhere else.
+pub fn mayChangeRows(body: []const u8) bool {
+    return hasWord(body, &.{
+        "insert", "update",  "delete", "merge",  "truncate", "execute", "create",
+        "alter",  "drop",    "grant",  "revoke", "analyze",  "reindex", "copy",
+        "call",   "comment", "vacuum",
+    });
+}
+
+/// As `mayChangeRows`, for the words that read a table.
+pub fn mayReadRows(body: []const u8) bool {
+    return hasWord(body, &.{ "from", "table" });
+}
+
+fn hasWord(body: []const u8, words: []const []const u8) bool {
+    var tokens: Tokenizer = .init(body);
+    while (true) {
+        const token = tokens.next();
+        if (token.type == .eof) return false;
+        const word = token.lexeme(body);
+        for (words) |wanted| if (std.ascii.eqlIgnoreCase(word, wanted)) return true;
+    }
+}
+
 /// Whether the first argument of a function is the name of a sequence.
 pub fn takesName(function: []const u8) bool {
     for ([_][]const u8{ "nextval", "currval", "setval" }) |name| {
@@ -108,7 +133,7 @@ pub fn addCalls(
 ) Allocator.Error!void {
     var tokenizer: Tokenizer = .init(sql);
     var before = tokenizer.next();
-    while (before.type != .eof and before.type != .invalid) {
+    while (before.type != .eof) {
         const token = tokenizer.next();
         defer before = token;
         if (token.type != .left_paren) continue;

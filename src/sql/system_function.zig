@@ -19,6 +19,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
+const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const Parser = @import("parser.zig").Parser;
 const Schema = system_catalog.Schema;
@@ -94,6 +95,8 @@ pub const Kind = union(enum) {
     advisory: Advisory,
     /// The number of the session.
     session_number,
+    /// How many triggers run inside each other.
+    trigger_depth,
     /// For what no database here has.
     nothing,
 };
@@ -247,6 +250,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_table_size", sizeOf(.{ .size = .table }) },
     .{ "pg_tablespace_location", absent },
     .{ "pg_total_relation_size", sizeOf(.{ .size = .all }) },
+    .{ "pg_trigger_depth", call(.trigger_depth, &.{}, 0, integer) },
     .{ "pg_type_is_visible", visible() },
     // `Typing` puts the name of the type before the value.
     .{ "pg_typeof", Function{
@@ -313,6 +317,7 @@ pub fn run(
     switch (function.kind) {
         .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),
         .session_number => return .{ .integer = db.advisory_locks.number },
+        .trigger_depth => return .{ .integer = db.trigger_depth },
         else => {},
     }
     const snapshot = Snapshot.open(db) catch |err| return evalError(db, err);
@@ -500,7 +505,8 @@ const Call = struct {
                 const is_known = try system_text.writeType(out, snapshot, own, limits);
                 return if (is_known) self.written() else .{ .text = "???" };
             },
-            .advisory, .session_number => unreachable, // SAFETY: `run` has done these.
+            // SAFETY: `run` has done these.
+            .advisory, .session_number, .trigger_depth => unreachable,
             // The tables of the system have expressions as they are written.
             .stored_text => return self.arguments[0],
             .constraint, .trigger, .function, .function_arguments, .function_result => {
@@ -743,29 +749,35 @@ const Call = struct {
             },
             .trigger => {
                 const own_catalog = &self.snapshot.catalog;
-                const entries = own_catalog.listEntries(self.arena, .trigger) catch |err|
+                const triggers = own_catalog.listTriggers(self.arena) catch |err|
                     return evalError(self.db, Database.catalogError(err));
-                for (entries) |entry| {
-                    if (try snapshot.numberFor("trigger", entry.name, "") != wanted) continue;
-                    try self.writeTrigger(entry.name);
+                for (triggers) |trigger| {
+                    const number = try snapshot.numberFor("trigger", trigger.table, trigger.name);
+                    if (number != wanted) continue;
+                    try self.writeTrigger(trigger);
                     return self.written();
                 }
                 return .null_value;
             },
             else => {},
         }
-        const function = snapshot.functions.getPtr(wanted) orelse return .null_value;
+        const function = (snapshot.functions.get(wanted) orelse return .null_value).info;
         switch (kind) {
-            .function => try system_text.writeFunction(out, &function.info),
-            .function_arguments => try system_text.writeParameters(out, &function.info),
-            .function_result => try system_text.writeResult(out, &function.info),
+            .function => try system_text.writeFunction(out, snapshot, function),
+            .function_arguments => {
+                try system_text.writeParameters(out, snapshot, function.parameters);
+            },
+            .function_result => try system_text.writeResult(out, snapshot, function),
             else => unreachable, // `answer` calls it for these.
         }
         return self.written();
     }
 
-    fn writeTrigger(self: *Call, name: []const u8) (EvalError || Writer.Error)!void {
-        system_text.writeTrigger(self.snapshot, &self.out.writer, name) catch |err|
+    fn writeTrigger(
+        self: *Call,
+        trigger: *const StoredTrigger,
+    ) (EvalError || Writer.Error)!void {
+        system_text.writeTrigger(self.snapshot, &self.out.writer, trigger) catch |err|
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.WriteFailed => error.WriteFailed,

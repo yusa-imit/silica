@@ -124,7 +124,7 @@ test "triggers can fire triggers" {
     try session.run("DROP TRIGGER grow ON tree");
     try session.run("CREATE TRIGGER endless AFTER UPDATE ON tree FOR EACH ROW AS 'UPDATE " ++
         "tree SET x = x + 1 WHERE id = NEW.id'");
-    try session.expectError(error.ExecutionError, "UPDATE tree SET x = 1");
+    try session.expectError(error.StackTooDeep, "UPDATE tree SET x = 1");
     try session.run("DROP TRIGGER endless ON tree");
     try session.run("CREATE TRIGGER own_row BEFORE UPDATE ON tree FOR EACH ROW WHEN " ++
         "(NEW.x <> 50) AS 'UPDATE tree SET x = 50 WHERE id = NEW.id'");
@@ -229,12 +229,12 @@ test "a view with an INSTEAD OF trigger from an older version takes no rows" {
     });
     defer session.deinit();
     try session.db.beginWriting();
-    try session.db.catalog.createTrigger(.{
+    try session.db.catalog.createTrigger(&.{
         .name = "instead",
         .table_name = "v",
         .timing = .instead_of,
-        .event = .insert,
-        .body = "SELECT 1",
+        .events = .initOne(.insert),
+        .action = .{ .statements = "SELECT 1" },
     });
     try session.db.commitTransaction();
     try session.expectError(error.ViewNotUpdatable, "INSERT INTO v VALUES (2)");

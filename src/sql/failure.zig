@@ -33,19 +33,21 @@ pub const Object = struct {
 pub const Detail = struct {
     /// Another error than this one came from somewhere else.
     err: ?anyerror = null,
-    sqlstate: *const [5:0]u8 = "XX000",
+    sqlstate: [5:0]u8 = "XX000".*,
     position: ?usize = null,
     text: [512]u8 = undefined,
     text_len: usize = 0,
     /// The other texts of the failure. They are in `room`, because a `Detail` can be copied.
     explanation: Part = .{},
     hint: Part = .{},
-    context: Part = .{},
     table: Part = .{},
     column: Part = .{},
     constraint: Part = .{},
     room: [1024]u8 = undefined,
     room_len: usize = 0,
+    /// Lines that say where it happened, the innermost place first.
+    context: [2048]u8 = undefined,
+    context_len: usize = 0,
 
     const Part = struct { start: usize = 0, len: usize = 0 };
 
@@ -64,11 +66,11 @@ pub const Detail = struct {
         self.text_len = if (is_whole) text.len else wholeCharacters(text);
         assert(self.text_len > 0);
         self.err = err;
-        self.sqlstate = sqlstate;
+        self.sqlstate = sqlstate.*;
         self.position = position;
         self.explanation = .{};
         self.hint = .{};
-        self.context = .{};
+        self.context_len = 0;
         self.table = .{};
         self.column = .{};
         self.constraint = .{};
@@ -102,9 +104,13 @@ pub const Detail = struct {
         self.position = if (start) |first| first + position else null;
     }
 
-    /// Say where it happened.
+    /// Say where it happened, behind the places that are there already. One that there is no room
+    /// for is left out.
     pub fn place(self: *Detail, comptime format: []const u8, args: anytype) void {
-        self.context = self.keep(format, args);
+        const room = self.context[self.context_len..];
+        const separator = if (self.context_len > 0) "\n" else "";
+        const text = std.fmt.bufPrint(room, "{s}" ++ format, .{separator} ++ args) catch return;
+        self.context_len += text.len;
     }
 
     /// Empty if there is no room for all of it.
@@ -123,12 +129,12 @@ pub const Detail = struct {
     pub fn failure(self: *const Detail, err: anyerror) Failure {
         if (self.err == null or self.err.? != err) return describe(err);
         return .{
-            .sqlstate = self.sqlstate,
+            .sqlstate = &self.sqlstate,
             .message = self.text[0..self.text_len],
             .position = self.position,
             .detail = self.textOf(self.explanation),
             .hint = self.textOf(self.hint),
-            .context = self.textOf(self.context),
+            .context = self.context[0..self.context_len],
             .object = .{
                 .table = self.textOf(self.table),
                 .column = self.textOf(self.column),
@@ -260,8 +266,9 @@ fn isContinuation(byte: u8) bool {
 }
 
 pub fn describe(err: anyerror) Failure {
-    const failure = describeStatement(err) orelse describeTransaction(err) orelse
-        describeSetting(err) orelse describeClient(err) orelse describeGroup(err) orelse
+    const failure = describeStatement(err) orelse describeConstraint(err) orelse
+        describeTransaction(err) orelse describeSetting(err) orelse describeClient(err) orelse
+        describeGroup(err) orelse
         Failure{ .sqlstate = "XX000", .message = "internal error" };
     assert(failure.message.len > 0);
     return failure;
@@ -300,6 +307,7 @@ fn describeStatement(err: anyerror) ?Failure {
             .message = "the function has no value for this argument",
         },
         error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
+        error.FunctionFailed => .{ .sqlstate = "P0001", .message = "a function has failed" },
         error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
         error.InvalidCsv => .{
             .sqlstate = "22P04",
@@ -330,8 +338,8 @@ fn describeStatement(err: anyerror) ?Failure {
     };
 }
 
-/// The errors of constraints, transactions and storage.
-fn describeTransaction(err: anyerror) ?Failure {
+/// The errors of constraints, and of a statement that runs.
+fn describeConstraint(err: anyerror) ?Failure {
     return switch (err) {
         error.ConstraintViolation => .{
             .sqlstate = "23502",
@@ -359,7 +367,12 @@ fn describeTransaction(err: anyerror) ?Failure {
         },
         error.TriggeredDataChange => .{
             .sqlstate = "27000",
-            .message = "a trigger has changed the row already",
+            .message = "tuple to be updated was already modified by an operation triggered by " ++
+                "the current command",
+        },
+        error.StackTooDeep => .{
+            .sqlstate = "54001",
+            .message = "stack depth limit exceeded",
         },
         error.CardinalityViolation => .{
             .sqlstate = "21000",
@@ -377,6 +390,13 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "42501",
             .message = "the row violates a row security policy",
         },
+        else => null,
+    };
+}
+
+/// The errors of transactions and storage.
+fn describeTransaction(err: anyerror) ?Failure {
+    return switch (err) {
         error.NoActiveTransaction => .{ .sqlstate = "25P01", .message = "no transaction is open" },
         error.SavepointNotFound => .{ .sqlstate = "3B001", .message = "savepoint does not exist" },
         error.SerializationFailure => .{

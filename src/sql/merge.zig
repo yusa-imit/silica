@@ -1,8 +1,5 @@
 //! MERGE. Reads the source and the rows of the target, decides what the WHEN clauses do with them,
-//! and writes the rows with the functions that INSERT, UPDATE and DELETE use.
-//!
-//! All is decided before the first row is written. So every expression reads the tables as they
-//! were before the statement, as in PostgreSQL.
+//! and gives them to the `RowWriter` that INSERT, UPDATE and DELETE use.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,15 +11,13 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
+const RowWriter = @import("row_writer.zig").RowWriter;
 const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
-const Triggers = trigger.Triggers;
 
-const ChangedRow = trigger.ChangedRow;
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const RowScan = Database.RowScan;
-const RowUpdate = Database.RowUpdate;
 const Row = executor.Row;
 const Value = executor.Value;
 const WriteTarget = Database.WriteTarget;
@@ -65,9 +60,7 @@ pub const Merge = struct {
     is_matched: []bool = &.{},
     /// A row of the target, and behind it one of the source.
     pair: Row = undefined,
-    updates: std.ArrayList(RowUpdate) = .empty,
-    deletes: std.ArrayList(RowScan.StoredEntry) = .empty,
-    inserts: std.ArrayList(ChangedRow) = .empty,
+    writer: *RowWriter = undefined,
     /// The rows that the statement changes. Null without other changes in it.
     taken: ?*changed_rows.Taken = null,
 
@@ -101,17 +94,21 @@ pub const Merge = struct {
         try self.readClauses();
     }
 
-    /// Decides what happens to each row. `source` is the plan for the rows of the source.
-    pub fn decide(
+    /// Changes the rows. `source` is the plan for the rows of the source.
+    pub fn run(
         self: *Merge,
         source: *const planner.PlanNode,
         ops: *const engine.OperatorChain,
         taken: ?*changed_rows.Taken,
+        writer: *RowWriter,
     ) EngineError!void {
         self.taken = taken;
+        self.writer = writer;
         try self.readSource(source, ops);
         try self.visitTarget();
         try self.visitSource();
+        try writer.finish();
+        try writer.finishInserts(&self.insert_target, null);
     }
 
     /// Finds the columns that the clauses write. This does not need a row, so a wrong name is an
@@ -274,8 +271,7 @@ pub const Merge = struct {
                     target.overriding = insert.overriding;
                     const values =
                         try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, &row);
-                    try self.db.checkNewRow(gpa, target, values);
-                    try self.inserts.append(gpa, .{ .old = null, .new = values });
+                    _ = try self.writer.insert(target, values, null);
                 },
                 .update, .delete => unreachable, // The parser refuses them here.
             }
@@ -305,7 +301,6 @@ pub const Merge = struct {
         action: Action,
         row: *const Row,
     ) EngineError!void {
-        const gpa = self.arena.allocator();
         if (action != .nothing) try self.take(stored.key);
         switch (action) {
             .nothing => {},
@@ -313,25 +308,22 @@ pub const Merge = struct {
                 const policies = self.delete_policies;
                 try self.db.checkPolicies(scratch, self.target, policies, stored.values);
                 try self.db.lockRow(&self.target.table, stored.key);
-                try self.deletes.append(gpa, try stored.dupe(gpa));
+                _ = try self.writer.delete(stored);
             },
             .update => |update| {
                 const policies = self.target.conditions;
                 try self.db.checkPolicies(scratch, self.target, policies, stored.values);
                 try self.db.lockRow(&self.target.table, stored.key);
-                const changed = try self.db.updateOf(
-                    gpa,
-                    self.target,
+                const found = try self.writer.update(
                     stored,
                     update.assignments,
                     update.columns,
                     row,
                 );
+                const values = found orelse return;
                 if (self.readable) |condition| {
-                    const new_values = changed.new_values;
-                    try self.db.checkPolicies(gpa, self.target, &.{condition}, new_values);
+                    try self.db.checkPolicies(scratch, self.target, &.{condition}, values);
                 }
-                try self.updates.append(gpa, changed);
             },
             .insert => unreachable, // The parser refuses it here.
         }
@@ -344,42 +336,6 @@ pub const Merge = struct {
         if (!(try taken.getOrPut(self.db.allocator, place)).found_existing) return;
         const text = "MERGE command cannot affect row a second time";
         return self.db.fail(EngineError.CardinalityViolation, "", text, .{});
-    }
-
-    /// What `decide` has found, for the triggers before the rows are written.
-    pub fn changes(self: *Merge) Allocator.Error![]const ChangedRow {
-        const gpa = self.arena.allocator();
-        return std.mem.concat(gpa, ChangedRow, &.{
-            try Database.deletedRows(gpa, self.deletes.items),
-            try Database.updatedRows(gpa, self.updates.items),
-            self.inserts.items,
-        });
-    }
-
-    /// Writes the rows, and returns what became of them. `has_fired` is whether a trigger can have
-    /// written to them after they were read.
-    pub fn write(
-        self: *Merge,
-        triggers: *const Triggers,
-        has_fired: bool,
-    ) EngineError![]const ChangedRow {
-        const db = self.db;
-        const gpa = self.arena.allocator();
-        const table = &self.target.table;
-        if (has_fired) {
-            for (self.deletes.items) |row| try db.checkUnchanged(table, row.key, row.data);
-            for (self.updates.items) |row| try db.checkUnchanged(table, row.key, row.old_data);
-        }
-        try db.deleteRows(table, self.deletes.items);
-        try db.updateRows(table, self.updates.items);
-        const inserts = self.inserts.items;
-        const inserted =
-            try db.insertRows(self.arena, &self.insert_target, inserts, null, triggers);
-        return std.mem.concat(gpa, ChangedRow, &.{
-            try Database.deletedRows(gpa, self.deletes.items),
-            try Database.updatedRows(gpa, self.updates.items),
-            inserted,
-        });
     }
 
     /// What the clauses can do. An UPDATE counts for all columns that one of them sets.

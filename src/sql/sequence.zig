@@ -24,6 +24,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
+const inside = @import("inside.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
 const Options = ast.SequenceOptions;
@@ -952,6 +953,9 @@ pub fn numberFor(
     table: *const TableInfo,
     column: *const ColumnInfo,
 ) EngineError!Value {
+    // A sequence is where its last number has left it, whatever the statement reads.
+    const outer = inside.readNow(db);
+    defer db.pages.source = outer;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     var found = try ofColumn(db, arena.allocator(), table, column);
@@ -971,6 +975,8 @@ pub fn fillSerial(
         return;
     }
     if (value.* != .integer) return;
+    const outer = inside.readNow(db);
+    defer db.pages.source = outer;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     var found = try ofColumn(db, arena.allocator(), table, column);
@@ -1036,6 +1042,8 @@ pub fn call(
     arguments: []const Value,
 ) EvalError!Value {
     for (arguments) |argument| if (argument == .null_value) return .null_value;
+    const outer = inside.readNow(db);
+    defer db.pages.source = outer;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     return answer(db, arena.allocator(), gpa, function, arguments) catch |err| switch (err) {

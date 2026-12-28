@@ -164,6 +164,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window function takes 20% less time and 30% less memory.
 - A query does not copy the columns that it does not read, such as the texts of rows that are only counted.
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
+- **Functions in PL/pgSQL**, the language of PostgreSQL: `CREATE FUNCTION ... LANGUAGE plpgsql`, with variables,
+  IF, CASE, all loops, `SELECT ... INTO`, EXECUTE, `EXCEPTION WHEN unique_violation THEN`, RAISE and
+  `GET DIAGNOSTICS`. An error says the line and the statement in the function. Only the functions that give a set of
+  rows are missing, and cursors.
+- **`CREATE TRIGGER ... EXECUTE FUNCTION f()`**, with functions that `RETURNS trigger`, and `NEW`, `OLD`, `TG_OP`,
+  `TG_ARGV` and the others in them. `NEW.updated_at := now()` in a BEFORE trigger gives the row another value, and
+  `RETURN NULL` leaves it out. Rails, Django and Supabase make such triggers. They were a syntax error.
+- **`DO $$ ... $$`** runs a block of PL/pgSQL without a function. Many files with changes for a database have
+  one, to do something only if it is not done yet.
+- `RAISE NOTICE` and other messages go to the clients of the server and to the shell.
+  `SET client_min_messages = warning` keeps the notices out.
+- Functions in SQL can change tables, have more than one statement, and `RETURNS void`. Parameters can have a
+  DEFAULT, no name, or the type `users.id%TYPE`. A call can name them, as in `f(b => 2, a => 1)`. The options
+  of CREATE FUNCTION can have any order, and STRICT works. `BEGIN ATOMIC ... END` and `RETURN x + 1` are bodies.
+- `CREATE TRIGGER ... AFTER INSERT OR UPDATE OF name OR DELETE`, for more than one event.
+- `ALTER TABLE ... DISABLE TRIGGER name` and `ENABLE TRIGGER ALL`, and `DROP FUNCTION f(INTEGER, TEXT) CASCADE`.
+- `OLD.* IS DISTINCT FROM NEW.*`, `to_jsonb(NEW)` and `ROW(NEW.*)` in triggers, and `pg_trigger_depth()`.
+- **Rows are values of their own**: `ROW(1, 'a')` is `(1,a)`, can be compared, sorted and made to JSON, and
+  `(r).name` reads a part of one.
 
 ### Fixed
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
@@ -258,6 +277,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `'5' & 3` was an error: `&`, `|`, `<<` and `>>` read a text of the statement as a number, as `+` does.
 
 ### Changed
+- **BEFORE triggers for each row run just before their row is written**, as in PostgreSQL, so that the one of the
+  second row sees the first one in the table. They ran for all rows before the first was written. A function that is
+  not IMMUTABLE or STABLE sees the rows too that its statement has written so far.
+- `ROW(1, 2)` is the row `(1,2)`. It was the array `{1,2}`. In Zig, it is `Value.record`, for which a `switch` over a
+  value needs a case.
+- Functions and triggers can call themselves as deep as 4 MB of the stack last, which is some hundred calls. The
+  limits were 64 and 32. The error behind it is `stack depth limit exceeded` (54001).
+- `DROP FUNCTION f(INTEGER)` leaves an `f` with other parameters alone. It dropped it.
+- v2.0.0 cannot read the functions and triggers that a later version has made. This one reads the old ones.
 - The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
   `100000000000000000000`.
 - **`to_tsvector` gives other words than before, and their places.** A TSVECTOR that is stored in a table keeps the old

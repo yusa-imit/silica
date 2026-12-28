@@ -198,7 +198,7 @@ pub const all = [_]Definition{
             &.{"log"},    &.{"notice"}, &.{"warning"}, &.{"error"},
         } },
         .default = "notice",
-        .description = "No effect: the server sends errors only",
+        .description = "Which messages of RAISE a client gets",
     },
     .{
         .name = "default_table_access_method",
@@ -252,7 +252,7 @@ pub const all = [_]Definition{
         .name = "statement_timeout",
         .kind = milliseconds,
         .default = "0",
-        .description = "No effect yet",
+        .description = "Ends loops in functions. No effect on other statements yet",
     },
     .{
         .name = "synchronous_commit",

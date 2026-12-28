@@ -1,0 +1,1710 @@
+//! Runs functions, triggers and DO blocks in PL/pgSQL.
+//!
+//! The text of a function is read once for each statement that needs it (`Functions`). Its SQL runs
+//! as a part of the statement that calls it, and sees what the function has written before. An
+//! EXCEPTION block goes back to a savepoint, so nothing of what failed stays.
+//!
+//! What the function changes is new for it at once, but the statement around it goes on with the
+//! tables as they were (`inside.zig`).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const Target = cast.Target;
+const condition_names = @import("condition_names.zig");
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const executor = @import("executor.zig");
+const Row = executor.Row;
+const Value = executor.Value;
+const failure_mod = @import("failure.zig");
+const inside = @import("inside.zig");
+const Level = @import("notice.zig").Level;
+const names_mod = @import("plpgsql_names.zig");
+const Found = names_mod.Found;
+const Known = names_mod.Known;
+const Pages = @import("../storage/pages.zig").Pages;
+const parser_mod = @import("parser.zig");
+const Parser = parser_mod.Parser;
+const plpgsql_parser = @import("plpgsql_parser.zig");
+const record_mod = @import("record.zig");
+const rewrite = @import("rewrite.zig");
+const stored_function = @import("stored_function.zig");
+const Language = stored_function.Language;
+const StoredFunction = stored_function.StoredFunction;
+const system_types = @import("system_types.zig");
+const tree = @import("plpgsql_tree.zig");
+const trigger_mod = @import("trigger.zig");
+const typing = @import("typing.zig");
+
+/// What the body of a function finds when it begins.
+const Given = struct {
+    found: u32,
+    /// The first of the variables that a trigger has, in the order of `TriggerVariable`.
+    trigger: ?u32,
+};
+
+const TriggerVariable = enum {
+    new,
+    old,
+    tg_name,
+    tg_when,
+    tg_level,
+    tg_op,
+    tg_table_name,
+    tg_relname,
+    tg_table_schema,
+    tg_nargs,
+    tg_argv,
+
+    fn typeOf(self: TriggerVariable) tree.VariableType {
+        return switch (self) {
+            .new, .old => .record,
+            .tg_nargs => .{ .plain = .fromAst(.type_integer, .{}) },
+            .tg_argv => .{ .plain = .{
+                .column_type = .array,
+                .modifier = .{ .element = .text },
+            } },
+            else => .{ .plain = .{ .column_type = .text } },
+        };
+    }
+};
+
+/// A function whose text is read.
+const Compiled = struct {
+    arena: ast.AstArena,
+    name: []const u8,
+    /// The name with the types of the parameters, as in `add(integer,text)`.
+    sign: []const u8,
+    is_sql: bool,
+    body: tree.Body,
+    parameter_count: usize,
+    given: Given,
+    /// What the variables are before they get a value.
+    known: []const Known,
+    /// The columns that records have had.
+    shapes: std.ArrayList([]const typing.Column) = .empty,
+    /// The SQL of the body with its variables, by its number.
+    sql: []std.ArrayList(Ready),
+
+    /// SQL for one state of the catalog and of the records.
+    const Ready = struct { schema: u64, shapes: []const u32, found: Found };
+
+    fn destroy(self: *Compiled, gpa: Allocator) void {
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+};
+
+/// The functions that the statement of a session has read, until the next one begins.
+pub const Functions = struct {
+    list: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        function: *const StoredFunction,
+        is_trigger: bool,
+        compiled: *Compiled,
+    };
+
+    pub fn forget(self: *Functions, gpa: Allocator) void {
+        for (self.list.items) |entry| entry.compiled.destroy(gpa);
+        self.list.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Functions, gpa: Allocator) void {
+        self.forget(gpa);
+        self.list.deinit(gpa);
+    }
+
+    fn get(
+        self: *Functions,
+        db: *Database,
+        function: *const StoredFunction,
+        is_trigger: bool,
+    ) EngineError!*Compiled {
+        for (self.list.items) |entry| {
+            const is_same = entry.function == function and entry.is_trigger == is_trigger;
+            if (is_same) return entry.compiled;
+        }
+        const gpa = db.allocator;
+        try self.list.ensureUnusedCapacity(gpa, 1);
+        const compiled = try compile(db, function.name, function.body, .{
+            .parameters = function.parameters,
+            .returns = if (function.result == .nothing) .nothing else .value,
+            .is_trigger = is_trigger,
+            .is_sql = function.language == .sql,
+        });
+        self.list.appendAssumeCapacity(.{
+            .function = function,
+            .is_trigger = is_trigger,
+            .compiled = compiled,
+        });
+        return compiled;
+    }
+};
+
+const Setting = struct {
+    parameters: []const stored_function.Parameter = &.{},
+    returns: plpgsql_parser.Source.Returns,
+    is_trigger: bool = false,
+    /// Whether the body has statements in SQL, and no block.
+    is_sql: bool = false,
+};
+
+fn compile(
+    db: *Database,
+    name: []const u8,
+    text: []const u8,
+    setting: Setting,
+) EngineError!*Compiled {
+    const gpa = db.allocator;
+    const self = try gpa.create(Compiled);
+    self.arena = .init(gpa);
+    errdefer self.destroy(gpa);
+    const arena = self.arena.allocator();
+    self.* = .{
+        .arena = self.arena,
+        .name = name,
+        .sign = undefined,
+        .is_sql = setting.is_sql,
+        .body = undefined,
+        .parameter_count = setting.parameters.len,
+        .given = undefined,
+        .known = undefined,
+        .sql = undefined,
+    };
+    self.sign = try signOf(arena, name, setting.parameters);
+    self.body = try readBody(db, &self.arena, name, text, setting, &self.given);
+    const known = try arena.alloc(Known, self.body.variables.len);
+    for (known, self.body.variables) |*to, *variable| to.* = try knownOf(db, arena, variable);
+    self.known = known;
+    self.sql = try arena.alloc(std.ArrayList(Compiled.Ready), self.body.sql_count);
+    @memset(self.sql, .empty);
+    // No record has these.
+    try self.shapes.append(arena, &.{});
+    return self;
+}
+
+/// A function as in `add(integer,text)`.
+pub fn signOf(
+    arena: Allocator,
+    name: []const u8,
+    parameters: []const stored_function.Parameter,
+) Allocator.Error![]const u8 {
+    if (std.mem.eql(u8, name, block_name)) return name;
+    var sign: std.ArrayList(u8) = .empty;
+    try sign.print(arena, "{s}(", .{name});
+    for (parameters, 0..) |*parameter, i| {
+        const separator = if (i > 0) "," else "";
+        try sign.print(arena, "{s}{s}", .{ separator, try typeNameAlone(arena, parameter.type) });
+    }
+    try sign.append(arena, ')');
+    return sign.items;
+}
+
+fn readBody(
+    db: *Database,
+    arena: *ast.AstArena,
+    name: []const u8,
+    text: []const u8,
+    setting: Setting,
+    given: *Given,
+) EngineError!tree.Body {
+    const gpa = arena.allocator();
+    var variables: std.ArrayList(tree.Variable) = .empty;
+    for (setting.parameters) |*parameter| {
+        const own: tree.VariableType = .{ .plain = parameter.type };
+        try variables.append(gpa, .{ .name = parameter.name, .type = own });
+    }
+    given.* = .{ .found = @intCast(variables.items.len), .trigger = null };
+    try variables.append(gpa, .{ .name = if (setting.is_sql) "" else "found", .type = .{
+        .plain = .{ .column_type = .boolean },
+    } });
+    if (setting.is_trigger) {
+        given.trigger = @intCast(variables.items.len);
+        for (std.enums.values(TriggerVariable)) |own| {
+            try variables.append(gpa, .{ .name = @tagName(own), .type = own.typeOf() });
+        }
+    }
+    var reader = plpgsql_parser.Reader.init(arena, &.{
+        .text = text,
+        .name = name,
+        .given = variables.items,
+        .parameter_count = setting.parameters.len,
+        .returns = setting.returns,
+    }) catch return error.OutOfMemory;
+    try db.restoreNames(&reader.sql);
+    const read = if (setting.is_sql) reader.parseSql() else reader.parse();
+    return read catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const why = try reader.sql.failure(gpa);
+        const failed = EngineError.ParseError;
+        db.detail.set(failed, why.sqlstate, null, "{s}", .{why.message});
+        const line = 1 + std.mem.countScalar(u8, text[0..@min(why.position.?, text.len)], '\n');
+        if (setting.is_sql) {
+            db.detail.place("SQL function \"{s}\"", .{name});
+        } else {
+            const place = "compilation of PL/pgSQL function \"{s}\" near line {d}";
+            db.detail.place(place, .{ name, line });
+        }
+        return failed;
+    };
+}
+
+/// Refuse a function whose text has a mistake. The names in its SQL are looked up when it runs.
+pub fn check(db: *Database, stmt: *const ast.CreateFunctionStmt) EngineError!void {
+    var arena: ast.AstArena = .init(db.allocator);
+    defer arena.deinit();
+    const parameters = try arena.allocator().alloc(
+        stored_function.Parameter,
+        stmt.parameters.len,
+    );
+    for (parameters, stmt.parameters) |*to, *from| to.* = .{
+        .name = from.name,
+        .type = .fromAst(from.type.data_type, from.type.modifier),
+    };
+    var given: Given = undefined;
+    const setting: Setting = .{
+        .parameters = parameters,
+        .returns = if (stmt.returns == .nothing) .nothing else .value,
+        .is_trigger = stmt.returns == .trigger,
+        .is_sql = Language.of(stmt.language) == .sql,
+    };
+    const body = try readBody(db, &arena, stmt.name, stmt.body, setting, &given);
+    if (!setting.is_sql or setting.returns == .nothing) return;
+    const list = body.main.action.block.statements;
+    if (list.len > 0 and canGiveRows(list[list.len - 1].action.run.sql)) return;
+    const returns: Target = switch (stmt.returns) {
+        .scalar => |to| .fromAst(to.data_type, to.modifier),
+        else => .{ .column_type = .text },
+    };
+    const text = "return type mismatch in function declared to return {s}";
+    const name = try typeNameAlone(arena.allocator(), returns);
+    const failed = db.refuse("42P13", "", text, .{name});
+    db.detail.explain("Function's final statement must be SELECT or INSERT/UPDATE/DELETE " ++
+        "RETURNING.", .{});
+    return failed;
+}
+
+fn canGiveRows(sql: *const tree.Sql) bool {
+    return switch (sql.tokens[0].type) {
+        .kw_select, .kw_with, .kw_values, .kw_table, .left_paren => true,
+        else => for (sql.tokens) |token| {
+            if (token.type == .kw_returning) break true;
+        } else false,
+    };
+}
+
+fn knownOf(
+    db: *Database,
+    arena: Allocator,
+    variable: *const tree.Variable,
+) EngineError!Known {
+    switch (variable.type) {
+        .plain => |target| return .{ .plain = target },
+        .record => return .{ .record = null },
+        .row => |name| {
+            const table = try db.openTable(name);
+            defer table.deinit(db.allocator);
+            const columns = try arena.alloc(typing.Column, table.columns.len);
+            for (columns, table.columns) |*to, *column| {
+                to.* = .{ .name = try arena.dupe(u8, column.name), .type = .ofColumn(column) };
+            }
+            return .{ .record = columns };
+        },
+        .column => |path| {
+            const table = try db.openTable(path.table);
+            defer table.deinit(db.allocator);
+            const place = table.columnIndex(path.name) orelse {
+                const text = "column \"{s}\" of relation \"{s}\" does not exist";
+                return db.refuse("42703", "", text, .{ path.name, path.table });
+            };
+            return .{ .plain = .ofColumn(&table.columns[place]) };
+        },
+    }
+}
+
+// ── Calls ────────────────────────────
+
+/// The value that a function gives for its arguments. The caller owns it.
+pub fn call(
+    db: *Database,
+    gpa: Allocator,
+    function: *const StoredFunction,
+    arguments: []const Value,
+) EngineError!Value {
+    if (function.result == .trigger) {
+        const text = "trigger functions can only be called as triggers";
+        return db.failAs("0A000", error.FunctionFailed, "", text, .{});
+    }
+    const compiled = try db.functions.get(db, function, false);
+    var run: Run = undefined;
+    try run.init(db, compiled, .{ .can_write = function.canWrite() });
+    defer run.deinit();
+    for (arguments, 0..) |value, i| try run.keep(&run.slots[i], value);
+    if (function.language == .sql) {
+        run.allStatements(function.result == .nothing) catch |err| return run.fail(err);
+    } else try run.whole();
+    if (function.result == .nothing) {
+        // PostgreSQL has this difference too.
+        return if (function.language == .sql) .null_value else .{ .text = "" };
+    }
+    if (!run.has_result) {
+        const text = "control reached end of function without RETURN";
+        return run.fail(db.refuse("2F005", "", text, .{}));
+    }
+    const value = run.result orelse return .null_value;
+    const own = convert(db, run.gpa, value.*, function.result.value) catch |err|
+        return run.fail(err);
+    return own.dupe(gpa);
+}
+
+/// What PostgreSQL calls the text of a DO.
+const block_name = "inline_code_block";
+
+/// Runs a DO block.
+pub fn runBlock(db: *Database, text: []const u8) EngineError!void {
+    const compiled = try compile(db, block_name, text, .{ .returns = .nothing });
+    defer compiled.destroy(db.allocator);
+    var run: Run = undefined;
+    try run.init(db, compiled, .{ .can_write = true });
+    defer run.deinit();
+    try run.whole();
+}
+
+/// What fires a trigger.
+pub const Event = struct {
+    trigger: *const trigger_mod.Trigger,
+    event: ast.TriggerEvent,
+    table: []const u8,
+    names: []const []const u8,
+    types: []const Target,
+    row: ?trigger_mod.ChangedRow,
+};
+
+/// Runs a trigger. The result is the row that it gives, or null if it gives none. `arena` owns it.
+pub fn fire(
+    db: *Database,
+    arena: Allocator,
+    function: *const StoredFunction,
+    event: *const Event,
+) EngineError!?[]Value {
+    const compiled = try db.functions.get(db, function, true);
+    var run: Run = undefined;
+    try run.init(db, compiled, .{ .can_write = true });
+    defer run.deinit();
+    try run.setTriggerVariables(event);
+    try run.whole();
+    if (!run.has_result) {
+        const text = "control reached end of trigger procedure without RETURN";
+        return run.fail(db.refuse("2F005", "", text, .{}));
+    }
+    if (event.trigger.level == .statement or event.trigger.timing != .before) return null;
+    const result = run.record_result;
+    if (result.isNull()) return null;
+    if (result.values.len != event.types.len) {
+        const text = "returned row structure does not match the structure of the triggering table";
+        return run.fail(db.refuse("42804", "", text, .{}));
+    }
+    const values = try arena.alloc(Value, result.values.len);
+    for (values, result.values, event.types) |*to, value, target| {
+        const own = convert(db, run.gpa, value, target) catch |err| return run.fail(err);
+        to.* = try own.dupe(arena);
+    }
+    return values;
+}
+
+/// A value of an expression as one of a variable, a parameter or a result. As in PostgreSQL, a
+/// type without a CAST to the other one goes through its text.
+fn convert(db: *Database, gpa: Allocator, value: Value, target: Target) EngineError!Value {
+    const own = value: {
+        if (cast.cast(gpa, value, target, .assignment)) |own| break :value own else |err| {
+            if (err != error.TypeError) return convertError(db, gpa, value, target, err);
+        }
+        const text: Value = .{ .text = try cast.format(gpa, value) };
+        break :value cast.cast(gpa, text, target, .assignment) catch |err|
+            return convertError(db, gpa, value, target, err);
+    };
+    if (target.modifier.domain) |domain| {
+        const domain_type = @import("domain_type.zig");
+        try domain_type.check(db, gpa, domain, own);
+    }
+    return own;
+}
+
+fn convertError(
+    db: *Database,
+    gpa: Allocator,
+    value: Value,
+    target: Target,
+    cause: cast.Error,
+) EngineError {
+    const err = engine.evalError(cause);
+    const shown = failure_mod.shortened(Run.sentText(gpa, value) catch return error.OutOfMemory);
+    const type_name = typeName(gpa, target) catch return error.OutOfMemory;
+    return switch (err) {
+        error.InvalidValue => switch (target.column_type) {
+            .json, .jsonb => db.fail(err, "", "invalid input syntax for type json", .{}),
+            .array => db.fail(err, "", "malformed array literal: \"{s}\"", .{shown}),
+            else => {
+                // The message of PostgreSQL has not the rest of this name.
+                const name = if (target.column_type == .timestamp) "timestamp" else type_name;
+                const text = "invalid input syntax for type {s}: \"{s}\"";
+                const state = switch (target.column_type) {
+                    .date, .time, .timestamp, .timestamptz, .interval => "22007",
+                    else => "22P02",
+                };
+                return db.failAs(state, err, "", text, .{ name, shown });
+            },
+        },
+        error.ValueOutOfRange => switch (target.column_type) {
+            .text => {
+                const text = "value too long for type {s}";
+                return db.failAs("22001", err, "", text, .{type_name});
+            },
+            .date, .time, .timestamp, .timestamptz => {
+                const text = "date/time field value out of range: \"{s}\"";
+                return db.failAs("22008", err, "", text, .{shown});
+            },
+            .numeric => db.failAs("22003", err, "", "numeric field overflow", .{}),
+            else => {
+                if (value != .text) {
+                    return db.failAs("22003", err, "", "{s} out of range", .{type_name});
+                }
+                const text = "value \"{s}\" is out of range for type {s}";
+                return db.failAs("22003", err, "", text, .{ shown, type_name });
+            },
+        },
+        else => err,
+    };
+}
+
+/// A type as PostgreSQL writes it, without any length.
+fn typeNameAlone(gpa: Allocator, target: Target) Allocator.Error![]const u8 {
+    var alone = target;
+    alone.modifier.length = 0;
+    return typeName(gpa, alone);
+}
+
+/// A type as PostgreSQL writes it, with the length of a text.
+fn typeName(gpa: Allocator, target: Target) Allocator.Error![]const u8 {
+    if (target.modifier.domain) |domain| return domain.name;
+    if (target.modifier.enumeration) |enumeration| return enumeration.name;
+    const number = system_types.numberOf(target) orelse return "text";
+    const limits: ?i32 = if (target.column_type == .text) system_types.limitsOf(target) else null;
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    const is_known = system_types.write(&output.writer, number, limits) catch
+        return error.OutOfMemory;
+    return if (is_known) output.written() else "text";
+}
+
+/// A record and its columns.
+const Record = struct {
+    /// The number of the columns, 0 before the record has some.
+    shape: u32 = 0,
+    /// None for NULL.
+    values: []const Value = &.{},
+
+    fn isNull(self: *const Record) bool {
+        return self.values.len == 0;
+    }
+};
+
+/// What a variable has.
+const Slot = union(enum) { plain: Value, record: Record };
+
+/// Where the statements go on after one of them.
+const Next = union(enum) {
+    on,
+    done,
+    /// EXIT, with the label or an empty text.
+    exit: []const u8,
+    again: []const u8,
+};
+
+const Place = struct {
+    statement: *const tree.Statement,
+    /// Whether it is where the variables of a block get their first values.
+    is_start: bool = false,
+};
+
+const Rights = struct {
+    /// Whether the function is VOLATILE.
+    can_write: bool,
+};
+
+/// One call of a function.
+const Run = struct {
+    db: *Database,
+    compiled: *Compiled,
+    rights: Rights,
+    /// For the values of the variables. They go with the call.
+    arena_state: std.heap.ArenaAllocator,
+    gpa: Allocator,
+    /// For what one statement needs.
+    scratch: std.heap.ArenaAllocator,
+    slots: []Slot,
+    has_result: bool = false,
+    /// Null for NULL.
+    result: ?*const Value = null,
+    /// That of a trigger.
+    record_result: Record = .{},
+    row_count: u64 = 0,
+    /// Where it is. Null before the first statement.
+    place: ?Place = null,
+    /// The text of the statement in SQL that is running, or empty.
+    sql: []const u8 = "",
+    /// The error that a handler is there for.
+    caught: ?*const Caught = null,
+    /// Whether the error that goes up has its place in this function already.
+    is_placed: bool = false,
+    /// What the statement reads that calls the function.
+    outer: Pages.Source,
+
+    /// In place, because `gpa` points into it.
+    fn init(self: *Run, db: *Database, compiled: *Compiled, rights: Rights) EngineError!void {
+        try db.catalog.stack_depth.enter();
+        errdefer db.catalog.stack_depth.leave();
+        self.* = .{
+            .db = db,
+            .compiled = compiled,
+            .rights = rights,
+            .arena_state = .init(db.allocator),
+            .gpa = undefined,
+            .scratch = .init(db.allocator),
+            .slots = undefined,
+            // A function that is not VOLATILE sees what the statement sees.
+            .outer = if (rights.can_write) try inside.enterNow(db) else db.pages.source,
+        };
+        errdefer db.pages.source = self.outer;
+        self.gpa = self.arena_state.allocator();
+        errdefer self.arena_state.deinit();
+        self.slots = try self.gpa.alloc(Slot, compiled.known.len);
+        for (self.slots, compiled.known) |*slot, known| slot.* = switch (known) {
+            .plain => .{ .plain = .null_value },
+            .record => .{ .record = .{} },
+        };
+        self.slots[compiled.given.found] = .{ .plain = .{ .boolean = false } };
+    }
+
+    fn deinit(self: *Run) void {
+        self.db.catalog.stack_depth.leave();
+        self.db.pages.source = self.outer;
+        self.scratch.deinit();
+        self.arena_state.deinit();
+    }
+
+    fn setTriggerVariables(self: *Run, event: *const Event) EngineError!void {
+        const first = self.compiled.given.trigger.?;
+        const own = event.trigger;
+        for (std.enums.values(TriggerVariable), first..) |variable, place| {
+            const text: []const u8 = switch (variable) {
+                .new, .old => {
+                    const no_row: trigger_mod.ChangedRow = .{ .old = null, .new = null };
+                    const row = event.row orelse no_row;
+                    const values = if (variable == .new) row.new else row.old;
+                    self.slots[place] = .{ .record = try self.rowOf(event, values) };
+                    continue;
+                },
+                .tg_nargs => {
+                    const count: i64 = @intCast(own.arguments.len);
+                    self.slots[place] = .{ .plain = .{ .integer = count } };
+                    continue;
+                },
+                .tg_argv => {
+                    const list = try self.gpa.alloc(Value, own.arguments.len);
+                    for (list, own.arguments) |*to, argument| to.* = .{ .text = argument };
+                    self.slots[place] = .{ .plain = .{ .array = list } };
+                    continue;
+                },
+                .tg_name => own.name,
+                .tg_when => switch (own.timing) {
+                    .before => "BEFORE",
+                    .after => "AFTER",
+                    .instead_of => "INSTEAD OF",
+                },
+                .tg_level => if (own.level == .row) "ROW" else "STATEMENT",
+                .tg_op => switch (event.event) {
+                    .insert => "INSERT",
+                    .update => "UPDATE",
+                    .delete => "DELETE",
+                    .truncate => "TRUNCATE",
+                },
+                .tg_table_name, .tg_relname => event.table,
+                .tg_table_schema => "public",
+            };
+            self.slots[place] = .{ .plain = .{ .text = text } };
+        }
+    }
+
+    /// Without values, it is NULL with the columns of the table: OLD for a new row.
+    fn rowOf(self: *Run, event: *const Event, given: ?[]const Value) EngineError!Record {
+        const columns = try self.gpa.alloc(typing.Column, event.names.len);
+        for (columns, event.names, event.types) |*column, name, target| {
+            column.* = .{ .name = name, .type = target };
+        }
+        const values = given orelse return .{ .shape = try self.shapeOf(columns) };
+        // A row from before ALTER TABLE ADD COLUMN is shorter.
+        const own = try self.gpa.alloc(Value, columns.len);
+        @memset(own, .null_value);
+        for (own[0..@min(own.len, values.len)], values[0..@min(own.len, values.len)]) |*to, from| {
+            to.* = try from.dupe(self.gpa);
+        }
+        return .{ .shape = try self.shapeOf(columns), .values = own };
+    }
+
+    /// The number of the columns among those that records have had.
+    fn shapeOf(self: *Run, columns: []const typing.Column) Allocator.Error!u32 {
+        const shapes = &self.compiled.shapes;
+        for (shapes.items[1..], 1..) |known, i| {
+            if (known.len != columns.len) continue;
+            const is_same = for (known, columns) |*a, *b| {
+                if (!std.mem.eql(u8, a.name, b.name)) break false;
+                if (!std.meta.eql(a.type, b.type)) break false;
+            } else true;
+            if (is_same) return @intCast(i);
+        }
+        const arena = self.compiled.arena.allocator();
+        const own = try arena.alloc(typing.Column, columns.len);
+        for (own, columns) |*to, *column| {
+            to.* = .{ .name = try arena.dupe(u8, column.name), .type = column.type };
+        }
+        try shapes.append(arena, own);
+        return @intCast(shapes.items.len - 1);
+    }
+
+    fn keep(self: *Run, slot: *Slot, value: Value) Allocator.Error!void {
+        slot.* = .{ .plain = try value.dupe(self.gpa) };
+    }
+
+    // ── Statements ──
+
+    fn whole(self: *Run) EngineError!void {
+        const main = &self.compiled.body.main;
+        self.place = .{ .statement = main, .is_start = true };
+        const next = self.block(&main.action.block, "") catch |err| return self.fail(err);
+        switch (next) {
+            .on, .done => {},
+            .exit, .again => {
+                unreachable; // SAFETY: the parser refuses them outside of what they leave.
+            },
+        }
+    }
+
+    /// The error as the one of a function, and where it was.
+    fn fail(self: *Run, err: EngineError) EngineError {
+        if (self.is_placed) return err;
+        self.is_placed = true;
+        switch (err) {
+            // These end more than the function.
+            error.OutOfMemory, error.StorageError, error.NotLeader, error.CommitUnknown => {
+                return err;
+            },
+            // One in a function that this one calls.
+            error.FunctionFailed => {
+                self.sayWhere();
+                return err;
+            },
+            else => {},
+        }
+        const detail = &self.db.detail;
+        const copy = detail.*;
+        const why = copy.failure(err);
+        detail.set(error.FunctionFailed, why.sqlstate, null, "{s}", .{why.message});
+        detail.about(why.object);
+        detail.explain("{s}", .{why.detail});
+        detail.suggest("{s}", .{why.hint});
+        if (why.context.len > 0) detail.place("{s}", .{why.context});
+        self.sayWhere();
+        return error.FunctionFailed;
+    }
+
+    /// Puts the place of the error where it can be told.
+    fn sayWhere(self: *Run) void {
+        const detail = &self.db.detail;
+        const name = self.compiled.name;
+        if (self.compiled.is_sql) {
+            const statement = self.compiled.body.main.action.block.statements;
+            const number = for (statement, 1..) |*own, i| {
+                if (self.place != null and self.place.?.statement == own) break i;
+            } else return detail.place("SQL function \"{s}\"", .{name});
+            return detail.place("SQL function \"{s}\" statement {d}", .{ name, number });
+        }
+        if (self.sql.len > 0) detail.place("SQL statement \"{s}\"", .{self.sql});
+        const sign = self.compiled.sign;
+        const place = self.place orelse return detail.place("PL/pgSQL function {s}", .{sign});
+        const line = place.statement.line;
+        const start = "PL/pgSQL function {s} line {d} ";
+        if (place.is_start) {
+            const text = start ++ "during statement block local variable initialization";
+            return detail.place(text, .{ sign, line });
+        }
+        detail.place(start ++ "at {s}", .{ sign, line, place.statement.action.title() });
+    }
+
+    /// Runs the body of a function in SQL. The first row of the last statement gives the result.
+    fn allStatements(self: *Run, gives_nothing: bool) EngineError!void {
+        const list = self.compiled.body.main.action.block.statements;
+        self.has_result = true;
+        for (list, 1..) |*statement, number| {
+            self.place = .{ .statement = statement };
+            _ = self.scratch.reset(.retain_capacity);
+            const sql = statement.action.run.sql;
+            if (!isPlanned(sql)) {
+                try self.define(sql.text);
+                continue;
+            }
+            const stmt = try self.statementOf(sql);
+            const is_last = number == list.len and !gives_nothing;
+            const rows_max: ?usize = if (is_last and stmt == .select) 1 else null;
+            const rows = try self.read(stmt, .{ .rows_max = rows_max });
+            if (!is_last or rows.rows.len == 0) continue;
+            if (rows.rows[0].len != 1) {
+                const text = "return type mismatch in function \"{s}\"";
+                const failed = self.db.refuse("42P13", "", text, .{self.compiled.name});
+                self.db.detail.explain("Final statement must return exactly one column.", .{});
+                return failed;
+            }
+            const own = try self.gpa.create(Value);
+            own.* = try rows.rows[0][0].dupe(self.gpa);
+            self.result = own;
+        }
+    }
+
+    fn statements(self: *Run, list: []const tree.Statement) EngineError!Next {
+        for (list) |*statement| {
+            const next = try self.one(statement);
+            if (next != .on) return next;
+        }
+        return .on;
+    }
+
+    fn one(self: *Run, statement: *const tree.Statement) EngineError!Next {
+        self.place = .{ .statement = statement };
+        self.sql = "";
+        _ = self.scratch.reset(.retain_capacity);
+        switch (statement.action) {
+            .block => |*own| {
+                self.place.?.is_start = true;
+                return self.block(own, statement.label);
+            },
+            .assign => |*assignment| {
+                const value = try self.eval(assignment.value);
+                try self.assign(&assignment.place, value);
+            },
+            .choose => |*choice| {
+                for (choice.branches) |*branch| {
+                    const is_true = try self.isTrue(branch.condition);
+                    if (is_true) return self.statements(branch.statements);
+                }
+                if (choice.otherwise) |list| return self.statements(list);
+                const failed = self.db.refuse("20000", "", "case not found", .{});
+                self.db.detail.suggest("CASE statement is missing ELSE part.", .{});
+                return failed;
+            },
+            .loop => |*own| return self.loop(own, statement.label),
+            .leave => |*leave| {
+                if (leave.condition) |condition| if (!try self.isTrue(condition)) return .on;
+                if (leave.is_continue) return .{ .again = leave.label };
+                return .{ .exit = leave.label };
+            },
+            .give => |value| return self.give(value),
+            .give_next, .give_query => return self.refuseRows(),
+            .raise => |*raise| try self.raiseOne(raise),
+            .run => |*own| try self.runSql(own.sql, if (own.into) |*into| into else null),
+            .perform => |sql| {
+                const query_text = sql.text["PERFORM".len..];
+                const parts = [_][]const u8{ "SELECT", query_text };
+                self.sql = try std.mem.concat(self.scratch.allocator(), u8, &parts);
+                const rows = try self.read(try self.statementOf(sql), .{});
+                self.sql = "";
+                self.setFound(rows.count);
+            },
+            .execute => |*own| try self.execute(&own.query, if (own.into) |*into| into else null),
+            .diagnose => |*own| for (own.items) |*item| try self.diagnose(item),
+            .assert => |*own| try self.assertOne(own.condition, own.message),
+            .nothing => {},
+        }
+        return .on;
+    }
+
+    fn refuseRows(self: *Run) EngineError {
+        const text = "RETURN NEXT and RETURN QUERY are not supported yet";
+        return self.db.refuse("0A000", "", text, .{});
+    }
+
+    fn give(self: *Run, sql: ?*tree.Sql) EngineError!Next {
+        self.has_result = true;
+        const value = try self.eval(sql orelse return .done);
+        if (self.compiled.given.trigger != null) {
+            const record = try self.recordOf(value);
+            const values = try self.gpa.alloc(Value, record.values.len);
+            for (values, record.values) |*to, from| to.* = try from.dupe(self.gpa);
+            self.record_result = .{ .shape = record.shape, .values = values };
+            return .done;
+        }
+        const plain = try self.plainOf(value);
+        if (plain != .null_value) {
+            const own = try self.gpa.create(Value);
+            own.* = try plain.dupe(self.gpa);
+            self.result = own;
+        }
+        return .done;
+    }
+
+    fn block(self: *Run, own: *const tree.Block, label: []const u8) EngineError!Next {
+        const next = if (own.handlers) |*handlers|
+            try self.guarded(own, handlers)
+        else
+            try self.blockInside(own);
+        // Unlike a loop, a block is only left by its label.
+        const is_left = next == .exit and label.len > 0 and
+            std.ascii.eqlIgnoreCase(next.exit, label);
+        return if (is_left) .on else next;
+    }
+
+    fn blockInside(self: *Run, own: *const tree.Block) EngineError!Next {
+        for (own.variables) |place| {
+            const variable = &self.compiled.body.variables[place];
+            self.slots[place] = switch (self.compiled.known[place]) {
+                .plain => .{ .plain = .null_value },
+                .record => .{ .record = .{} },
+            };
+            const initial = variable.initial orelse continue;
+            _ = self.scratch.reset(.retain_capacity);
+            try self.store(place, try self.eval(initial));
+        }
+        return self.statements(own.statements);
+    }
+
+    // ── Errors ──
+
+    /// An error that a handler has.
+    const Caught = struct { err: EngineError, detail: failure_mod.Detail };
+
+    /// A block that has EXCEPTION.
+    fn guarded(
+        self: *Run,
+        own: *const tree.Block,
+        handlers: *const tree.Handlers,
+    ) EngineError!Next {
+        const db = self.db;
+        const point: inside.Guard = try .begin(db);
+        const next = self.blockInside(own) catch |err| {
+            const failed = self.fail(err);
+            const caught = try self.gpa.create(Caught);
+            caught.* = .{ .err = failed, .detail = db.detail };
+            const why = caught.detail.failure(failed);
+            const handler = handlerOf(handlers, failed, why.sqlstate) orelse {
+                point.end(db);
+                return failed;
+            };
+            self.is_placed = false;
+            try point.takeBack(db);
+            point.end(db);
+            db.detail = .{};
+            const state: Value = .{ .text = why.sqlstate };
+            try self.keep(&self.slots[handlers.state], state);
+            try self.keep(&self.slots[handlers.message], .{ .text = why.message });
+            const outer = self.caught;
+            self.caught = caught;
+            defer self.caught = outer;
+            return self.statements(handler.statements);
+        };
+        point.end(db);
+        return next;
+    }
+
+    fn handlerOf(
+        handlers: *const tree.Handlers,
+        err: EngineError,
+        state: *const [5:0]u8,
+    ) ?*const tree.Handler {
+        switch (err) {
+            error.OutOfMemory, error.StorageError, error.NotLeader, error.CommitUnknown => {
+                return null;
+            },
+            else => {},
+        }
+        for (handlers.items) |*handler| for (handler.codes) |code| {
+            // OTHERS leaves out what ASSERT gives.
+            const own = code orelse if (std.mem.eql(u8, state, "P0004")) continue else {
+                return handler;
+            };
+            if (condition_names.covers(&own, state)) return handler;
+        };
+        return null;
+    }
+
+    fn raiseOne(self: *Run, raise: *const tree.Raise) EngineError!void {
+        const db = self.db;
+        if (raise.is_again) {
+            const caught = self.caught orelse {
+                const text = "RAISE without parameters cannot be used outside an exception handler";
+                return db.refuse("0Z002", "", text, .{});
+            };
+            db.detail = caught.detail;
+            self.is_placed = true;
+            return caught.err;
+        }
+        const gpa = self.scratch.allocator();
+        var message: []const u8 = raise.condition;
+        if (raise.format) |format| message = try self.formatted(format, raise.arguments);
+        var state: [5:0]u8 = "P0001".*;
+        if (raise.code) |code| state = code ++ [0:0]u8{};
+        if (raise.format == null and message.len == 0) message = &state;
+        var texts: std.EnumArray(tree.Raise.Kind, []const u8) = .initFill("");
+        for (raise.options) |*option| {
+            const text = try self.textOf(option.value, gpa);
+            texts.set(option.kind, text);
+            if (option.kind == .message) message = text;
+            if (option.kind == .errcode) state = try self.codeOf(text);
+        }
+        if (raise.level != .exception) {
+            return db.addNotice(&.{
+                .level = switch (raise.level) {
+                    .exception => unreachable, // SAFETY: it is none of these.
+                    inline else => |level| @field(Level, @tagName(level)),
+                },
+                .sqlstate = if (raise.code == null and std.mem.eql(u8, &state, "P0001"))
+                    if (raise.level == .warning) "01000".* else "00000".*
+                else
+                    state,
+                .message = message,
+                .detail = texts.get(.detail),
+                .hint = texts.get(.hint),
+            });
+        }
+        const detail = &db.detail;
+        const shown = if (message.len > 0) message else " ";
+        detail.set(error.FunctionFailed, &state, null, "{s}", .{shown});
+        detail.about(.{
+            .table = texts.get(.table),
+            .column = texts.get(.column),
+            .constraint = texts.get(.constraint),
+        });
+        detail.explain("{s}", .{texts.get(.detail)});
+        detail.suggest("{s}", .{texts.get(.hint)});
+        return error.FunctionFailed; // `fail` adds the place.
+    }
+
+    fn codeOf(self: *Run, text: []const u8) EngineError![5:0]u8 {
+        if (condition_names.isCode(text)) return text[0..5].* ++ [0:0]u8{};
+        for (&condition_names.conditions) |*condition| {
+            if (std.mem.eql(u8, condition.name, text)) return condition.code.* ++ [0:0]u8{};
+        }
+        const why = "unrecognized exception condition \"{s}\"";
+        return self.db.refuse("42704", "", why, .{text});
+    }
+
+    /// The text of RAISE with the values in the places of `%`. A NULL is `<NULL>`.
+    fn formatted(
+        self: *Run,
+        format: []const u8,
+        arguments: []const *tree.Sql,
+    ) EngineError![]const u8 {
+        const gpa = self.scratch.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < format.len) : (i += 1) {
+            if (format[i] != '%') {
+                try text.append(gpa, format[i]);
+            } else if (i + 1 < format.len and format[i + 1] == '%') {
+                try text.append(gpa, '%');
+                i += 1;
+            } else {
+                try text.appendSlice(gpa, try self.textOf(arguments[count], gpa));
+                count += 1;
+            }
+        }
+        return text.items;
+    }
+
+    fn textOf(self: *Run, sql: *tree.Sql, gpa: Allocator) EngineError![]const u8 {
+        return switch (try self.eval(sql)) {
+            .plain => |value| if (value == .null_value) "<NULL>" else sentText(gpa, value),
+            .record => |record| if (record.isNull())
+                "<NULL>"
+            else
+                record_mod.format(gpa, .{ .values = record.values }),
+        };
+    }
+
+    /// A value as the server sends it.
+    fn sentText(gpa: Allocator, value: Value) Allocator.Error![]const u8 {
+        if (value == .boolean) return if (value.boolean) "t" else "f";
+        return cast.format(gpa, value);
+    }
+
+    fn assertOne(self: *Run, condition: *tree.Sql, message: ?*tree.Sql) EngineError!void {
+        if (try self.isTrue(condition)) return;
+        const text = if (message) |sql|
+            try self.textOf(sql, self.scratch.allocator())
+        else
+            "assertion failed";
+        return self.db.failAs("P0004", error.FunctionFailed, "", "{s}", .{text});
+    }
+
+    fn diagnose(self: *Run, item: *const tree.Diagnosis) EngineError!void {
+        const caught = self.caught;
+        const why: failure_mod.Failure = if (caught) |own|
+            own.detail.failure(own.err)
+        else
+            .{ .sqlstate = "00000", .message = "" };
+        const text: []const u8 = switch (item.item) {
+            .row_count => {
+                const count: i64 = @intCast(self.row_count);
+                return self.assign(&item.place, .{ .plain = .{ .integer = count } });
+            },
+            else => |own| text: {
+                if (caught == null) {
+                    const refused = "GET STACKED DIAGNOSTICS cannot be used outside an " ++
+                        "exception handler";
+                    return self.db.refuse("0Z002", "", refused, .{});
+                }
+                break :text switch (own) {
+                    .returned_sqlstate => why.sqlstate,
+                    .message_text => why.message,
+                    .pg_exception_detail => why.detail,
+                    .pg_exception_hint => why.hint,
+                    .pg_exception_context => why.context,
+                    .column_name => why.object.column,
+                    .constraint_name => why.object.constraint,
+                    .table_name => why.object.table,
+                    .schema_name => if (why.object.table.len > 0) "public" else "",
+                    .pg_datatype_name => "",
+                    .row_count => unreachable, // SAFETY: it has a case of its own.
+                };
+            },
+        };
+        return self.assign(&item.place, .{ .plain = .{ .text = text } });
+    }
+
+    // ── Loops ──
+
+    /// What the loop does after its statements, or null to go on with it.
+    fn after(next: Next, label: []const u8) ?Next {
+        return switch (next) {
+            .on => null,
+            .done => next,
+            .exit => |name| if (isOwn(name, label)) .on else next,
+            .again => |name| if (isOwn(name, label)) null else next,
+        };
+    }
+
+    fn isOwn(name: []const u8, label: []const u8) bool {
+        return name.len == 0 or std.ascii.eqlIgnoreCase(name, label);
+    }
+
+    fn loop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
+        switch (own.kind) {
+            .endless => while (true) {
+                try self.db.checkDeadline();
+                if (after(try self.statements(own.statements), label)) |next| return next;
+            },
+            .@"while" => |condition| while (true) {
+                try self.db.checkDeadline();
+                _ = self.scratch.reset(.retain_capacity);
+                if (!try self.isTrue(condition)) return .on;
+                if (after(try self.statements(own.statements), label)) |next| return next;
+            },
+            .numbers => return self.numberLoop(own, label),
+            .rows => |*of| {
+                // All rows are there before the first one is used, so that the statements of the
+                // loop can change the tables.
+                var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
+                defer arena.deinit();
+                const rows = try self.query(&of.query, of.places, arena.allocator());
+                for (rows.rows) |row| {
+                    try self.giveRow(of.places, rows.columns, row);
+                    if (after(try self.statements(own.statements), label)) |next| {
+                        self.setFound(1);
+                        return next;
+                    }
+                }
+                self.setFound(rows.rows.len);
+                return .on;
+            },
+            .elements => |*of| {
+                const value = try self.plainValue(of.array);
+                if (value == .null_value) {
+                    const text = "FOREACH expression must not be null";
+                    return self.db.refuse("22004", "", text, .{});
+                }
+                if (value != .array) {
+                    const text = "FOREACH expression must yield an array";
+                    return self.db.refuse("42804", "", text, .{});
+                }
+                const list = (try value.dupe(self.gpa)).array;
+                for (list) |element| {
+                    try self.assign(&of.place, .{ .plain = element });
+                    if (after(try self.statements(own.statements), label)) |next| return next;
+                }
+                self.setFound(list.len);
+                return .on;
+            },
+        }
+    }
+
+    fn numberLoop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
+        const of = &own.kind.numbers;
+        const from = try self.limit(of.from, "lower bound");
+        const to = try self.limit(of.to, "upper bound");
+        const step = if (of.step) |sql| try self.limit(sql, "BY value") else 1;
+        if (step <= 0) {
+            const text = "BY value of FOR loop must be greater than zero";
+            return self.db.refuse("22023", "", text, .{});
+        }
+        var number = from;
+        var has_run = false;
+        while (if (of.is_reverse) number >= to else number <= to) {
+            try self.db.checkDeadline();
+            has_run = true;
+            // The statements can change the variable, but not the loop.
+            self.slots[of.variable] = .{ .plain = .{ .integer = number } };
+            if (after(try self.statements(own.statements), label)) |next| {
+                self.setFound(1);
+                return next;
+            }
+            number = if (of.is_reverse) number - step else number + step;
+        }
+        self.setFound(@intFromBool(has_run));
+        return .on;
+    }
+
+    fn limit(self: *Run, sql: *tree.Sql, comptime what: []const u8) EngineError!i64 {
+        const value = try self.plainValue(sql);
+        if (value == .null_value) {
+            const text = what ++ " of FOR loop cannot be null";
+            return self.db.refuse("22004", "", text, .{});
+        }
+        const target: Target = .fromAst(.type_integer, .{});
+        return (try convert(self.db, self.scratch.allocator(), value, target)).integer;
+    }
+
+    // ── Variables ──
+
+    fn setFound(self: *Run, count: usize) void {
+        self.slots[self.compiled.given.found] = .{ .plain = .{ .boolean = count > 0 } };
+    }
+
+    fn assign(self: *Run, place: *const tree.Place, value: Slot) EngineError!void {
+        const variable = &self.compiled.body.variables[place.variable];
+        if (place.field) |name| return self.assignField(place, name, value);
+        if (place.subscripts.len > 0) {
+            const known = self.compiled.known[place.variable];
+            if (known != .plain or known.plain.column_type != .array) {
+                const text = "cannot subscript \"{s}\", which is no array";
+                return self.db.refuse("42804", "", text, .{variable.name});
+            }
+            const old = self.slots[place.variable].plain;
+            const new = try self.withElement(old, known.plain, place.subscripts, value);
+            self.slots[place.variable] = .{ .plain = new };
+            return;
+        }
+        return self.store(place.variable, value);
+    }
+
+    /// Gives a variable a value of its type.
+    fn store(self: *Run, place: u32, value: Slot) EngineError!void {
+        const variable = &self.compiled.body.variables[place];
+        switch (self.compiled.known[place]) {
+            .plain => |target| {
+                const own = try self.plainOf(value);
+                if (own == .null_value and variable.is_not_null) {
+                    const text = "null value cannot be assigned to variable \"{s}\" declared " ++
+                        "NOT NULL";
+                    return self.db.refuse("22004", "", text, .{variable.name});
+                }
+                const scratch = self.scratch.allocator();
+                try self.keep(&self.slots[place], try convert(self.db, scratch, own, target));
+            },
+            .record => |own_columns| {
+                const record = try self.recordOf(value);
+                if (record.isNull()) {
+                    self.slots[place] = .{ .record = .{} };
+                    return;
+                }
+                const columns = own_columns orelse self.compiled.shapes.items[record.shape];
+                try self.storeRow(place, columns, record.values);
+            },
+        }
+    }
+
+    /// Gives a record the values of a row, or NULL for those that are missing.
+    fn storeRow(
+        self: *Run,
+        place: u32,
+        columns: []const typing.Column,
+        values: []const Value,
+    ) EngineError!void {
+        const own = try self.gpa.alloc(Value, columns.len);
+        for (own, columns, 0..) |*to, *column, i| {
+            const value = if (i < values.len) values[i] else .null_value;
+            to.* = try convert(self.db, self.gpa, value, column.type);
+        }
+        const shape = try self.shapeOf(columns);
+        self.slots[place] = .{ .record = .{ .shape = shape, .values = own } };
+    }
+
+    fn assignField(
+        self: *Run,
+        place: *const tree.Place,
+        name: []const u8,
+        value: Slot,
+    ) EngineError!void {
+        const variable = &self.compiled.body.variables[place.variable];
+        const slot = &self.slots[place.variable];
+        if (slot.* != .record) {
+            const text = "\"{s}.{s}\" is not a known variable";
+            return self.db.refuse("42601", "", text, .{ variable.name, name });
+        }
+        var record = slot.record;
+        if (record.shape == 0) {
+            // The columns of `users%ROWTYPE` are known before it has a row.
+            const columns = self.compiled.known[place.variable].record orelse {
+                const text = "record \"{s}\" is not assigned yet";
+                return self.db.refuse("55000", "", text, .{variable.name});
+            };
+            try self.storeRow(place.variable, columns, &.{});
+            record = slot.record;
+        }
+        const columns = self.compiled.shapes.items[record.shape];
+        const index = for (columns, 0..) |*column, i| {
+            if (std.ascii.eqlIgnoreCase(column.name, name)) break i;
+        } else {
+            const text = "record \"{s}\" has no field \"{s}\"";
+            return self.db.refuse("42703", "", text, .{ variable.name, name });
+        };
+        const target = columns[index].type;
+        const old = record.values[index];
+        const new = if (place.subscripts.len > 0)
+            try self.withElement(old, target, place.subscripts, value)
+        else
+            try convert(self.db, self.gpa, try self.plainOf(value), target);
+        const values = try self.gpa.dupe(Value, record.values);
+        values[index] = new;
+        slot.* = .{ .record = .{ .shape = record.shape, .values = values } };
+    }
+
+    /// The value of a slot. It lasts until the next statement.
+    fn plainOf(self: *Run, value: Slot) Allocator.Error!Value {
+        const record = switch (value) {
+            .plain => |plain| return plain,
+            .record => |record| record,
+        };
+        if (record.isNull()) return .null_value;
+        const columns = self.compiled.shapes.items[record.shape];
+        const scratch = self.scratch.allocator();
+        const names = try scratch.alloc([]const u8, columns.len);
+        for (names, columns) |*name, *column| name.* = column.name;
+        const joined = try record_mod.joinNames(scratch, names);
+        return .{ .record = .{ .names = joined, .values = record.values } };
+    }
+
+    fn recordOf(self: *Run, value: Slot) EngineError!Record {
+        const plain = switch (value) {
+            .plain => |plain| plain,
+            .record => |record| return record,
+        };
+        if (plain == .null_value) return .{};
+        if (plain != .record) {
+            const text = "cannot assign non-composite value to a record variable";
+            return self.db.refuse("42804", "", text, .{});
+        }
+        const scratch = self.scratch.allocator();
+        const columns = try scratch.alloc(typing.Column, plain.record.values.len);
+        var names = plain.record.fieldNames();
+        for (columns, plain.record.values) |*column, field| {
+            const name = try scratch.dupe(u8, names.next());
+            column.* = .{ .name = name, .type = .ofValue(field) };
+        }
+        return .{ .shape = try self.shapeOf(columns), .values = plain.record.values };
+    }
+
+    /// The array with another element. It grows if the place is behind its end.
+    fn withElement(
+        self: *Run,
+        array: Value,
+        target: Target,
+        subscripts: []const *tree.Sql,
+        value: Slot,
+    ) EngineError!Value {
+        if (subscripts.len > 1) {
+            const text = "arrays of arrays are not supported in assignments yet";
+            return self.db.refuse("0A000", "", text, .{});
+        }
+        const place = (try self.limitOf(subscripts[0]));
+        const old: []const Value = if (array == .null_value) &.{} else array.array;
+        if (place < 1 or place > std.math.maxInt(u24)) {
+            return self.db.refuse("2202E", "", "array subscript out of range", .{});
+        }
+        const index: usize = @intCast(place - 1);
+        const new = try self.gpa.alloc(Value, @max(old.len, index + 1));
+        @memset(new, .null_value);
+        @memcpy(new[0..old.len], old);
+        const element = target.element();
+        new[index] = try convert(self.db, self.gpa, try self.plainOf(value), element);
+        return .{ .array = new };
+    }
+
+    fn limitOf(self: *Run, sql: *tree.Sql) EngineError!i64 {
+        const value = try self.plainValue(sql);
+        if (value != .integer) {
+            return self.db.refuse("22004", "", "array subscript must be a number", .{});
+        }
+        return value.integer;
+    }
+
+    /// The places behind INTO get the columns of a row.
+    fn giveRow(
+        self: *Run,
+        places: []const tree.Place,
+        columns: []const typing.Column,
+        /// Null if there is no row.
+        row: ?[]const Value,
+    ) EngineError!void {
+        const first = &places[0];
+        const is_record = places.len == 1 and first.field == null and
+            self.compiled.known[first.variable] == .record;
+        if (is_record) {
+            const own = self.compiled.known[first.variable].record orelse columns;
+            return self.storeRow(first.variable, own, row orelse &.{});
+        }
+        for (places, 0..) |*place, i| {
+            const values = row orelse &.{};
+            const value: Value = if (i < values.len) values[i] else .null_value;
+            try self.assign(place, .{ .plain = value });
+        }
+    }
+
+    // ── SQL ──
+
+    fn ready(self: *Run, sql: *const tree.Sql) EngineError!*const Found {
+        const compiled = self.compiled;
+        const list = &compiled.sql[sql.number];
+        const schema = self.db.pages.schema_change_count;
+        const scratch = self.scratch.allocator();
+        const shapes = try scratch.alloc(u32, self.slots.len);
+        for (shapes, self.slots) |*shape, *slot| {
+            shape.* = if (slot.* == .record) slot.record.shape else 0;
+        }
+        for (list.items) |*entry| {
+            if (entry.schema == schema and std.mem.eql(u32, entry.shapes, shapes)) {
+                return &entry.found;
+            }
+        }
+        const arena = compiled.arena.allocator();
+        const known = try arena.dupe(Known, compiled.known);
+        for (known, shapes) |*own, shape| {
+            if (own.* == .record and shape > 0) own.* = .{ .record = compiled.shapes.items[shape] };
+        }
+        var finder: names_mod.Finder = .{
+            .db = self.db,
+            .arena = &compiled.arena,
+            .body = &compiled.body,
+            .known = known,
+            .parameter_count = compiled.parameter_count,
+            .sql = sql,
+        };
+        const found = try finder.find();
+        if (found.code == .expr) try self.checkNames(&found);
+        try list.append(arena, .{
+            .schema = schema,
+            .shapes = try arena.dupe(u32, shapes),
+            .found = found,
+        });
+        return &list.items[list.items.len - 1].found;
+    }
+
+    /// Refuses an expression that names something which is not there. A statement has that check
+    /// when it runs.
+    fn checkNames(self: *Run, found: *const Found) EngineError!void {
+        if (found.code.expr.* == .column_ref) return; // A variable alone.
+        var arena: ast.AstArena = .init(self.db.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var values: names_mod.Values = .{
+            .arena = gpa,
+            .uses = found.uses,
+            .names = found.names,
+            .values = try self.valuesOf(found),
+        };
+        const expr = try rewrite.map(gpa, &values, *const ast.Expr, found.code.expr);
+        const columns = [_]ast.ResultColumn{.{ .expr = .{ .value = expr } }};
+        _ = try self.db.planOf(&arena, .{ .select = .{ .columns = &columns } }, &.{});
+    }
+
+    fn valuesOf(self: *Run, found: *const Found) Allocator.Error![]Value {
+        const values = try self.scratch.allocator().alloc(Value, found.uses.len);
+        for (values, found.uses) |*value, *use| {
+            const slot = self.slots[use.variable];
+            const field = use.field orelse {
+                value.* = try self.plainOf(slot);
+                continue;
+            };
+            const fields = slot.record.values;
+            value.* = if (field < fields.len) fields[field] else .null_value;
+        }
+        return values;
+    }
+
+    /// The value of an expression. It lasts until the next statement.
+    fn eval(self: *Run, sql: *const tree.Sql) EngineError!Slot {
+        const found = (try self.ready(sql)).*;
+        const scratch = self.scratch.allocator();
+        switch (found.code) {
+            .record => |variable| return self.slots[variable],
+            .statement => unreachable, // SAFETY: the parser has made it an expression.
+            .expr => |expr| {
+                const row: Row = .{
+                    .columns = found.names,
+                    .values = try self.valuesOf(&found),
+                    .allocator = Allocator.failing,
+                };
+                return .{ .plain = try self.db.valueOf(scratch, expr, &row) };
+            },
+        }
+    }
+
+    fn plainValue(self: *Run, sql: *const tree.Sql) EngineError!Value {
+        return self.plainOf(try self.eval(sql));
+    }
+
+    fn isTrue(self: *Run, sql: *const tree.Sql) EngineError!bool {
+        const value = try self.plainValue(sql);
+        if (value == .null_value) return false;
+        const target: Target = .{ .column_type = .boolean };
+        return (try convert(self.db, self.scratch.allocator(), value, target)).boolean;
+    }
+
+    /// A statement with the values of its variables.
+    fn statementOf(self: *Run, sql: *const tree.Sql) EngineError!ast.Stmt {
+        const found = (try self.ready(sql)).*;
+        const scratch = self.scratch.allocator();
+        if (found.uses.len == 0) return found.code.statement;
+        var values: names_mod.Values = .{
+            .arena = scratch,
+            .uses = found.uses,
+            .names = found.names,
+            .values = try self.valuesOf(&found),
+        };
+        return rewrite.map(scratch, &values, ast.Stmt, found.code.statement);
+    }
+
+    /// The rows of a query for a loop. `gpa` owns them.
+    fn query(
+        self: *Run,
+        own: *const tree.Query,
+        places: []const tree.Place,
+        gpa: Allocator,
+    ) EngineError!inside.Rows {
+        const stmt = switch (own.*) {
+            .plain => |sql| stmt: {
+                self.sql = sql.text;
+                break :stmt try self.statementOf(sql);
+            },
+            .dynamic => |*dynamic| stmt: {
+                const text = try self.dynamicOf(dynamic);
+                self.sql = text.sql;
+                break :stmt text.stmt orelse {
+                    const refused = "a loop needs a query that gives rows";
+                    return self.db.refuse("42601", "", refused, .{});
+                };
+            },
+        };
+        const rows = try self.readInto(gpa, stmt, .{ .has_columns = self.needsColumns(places) });
+        self.sql = "";
+        return rows;
+    }
+
+    /// Whether one record gets a whole row, and has to know its columns.
+    fn needsColumns(self: *const Run, places: []const tree.Place) bool {
+        const first = &places[0];
+        if (places.len != 1 or first.field != null) return false;
+        const known = self.compiled.known[first.variable];
+        return known == .record and known.record == null;
+    }
+
+    /// Runs a query or a statement that changes rows. The rows last until the next statement.
+    fn read(self: *Run, stmt: ast.Stmt, wanted: inside.Wanted) EngineError!inside.Rows {
+        return self.readInto(self.scratch.allocator(), stmt, wanted);
+    }
+
+    fn readInto(
+        self: *Run,
+        gpa: Allocator,
+        stmt: ast.Stmt,
+        wanted: inside.Wanted,
+    ) EngineError!inside.Rows {
+        const word: []const u8 = switch (stmt) {
+            .select => "",
+            .insert => "INSERT",
+            .update => "UPDATE",
+            .delete => "DELETE",
+            .merge => "MERGE",
+            else => return self.db.refuse("0A000", "", "the statement gives no rows", .{}),
+        };
+        if (word.len > 0 and !self.rights.can_write) {
+            const text = "{s} is not allowed in a non-volatile function";
+            return self.db.refuse("0A000", "", text, .{word});
+        }
+        const rows = try inside.read(self.db, gpa, stmt, wanted);
+        self.row_count = rows.count;
+        return rows;
+    }
+
+    fn runSql(self: *Run, sql: *tree.Sql, into: ?*const tree.Into) EngineError!void {
+        self.sql = sql.text;
+        if (!isPlanned(sql)) return self.define(sql.text);
+        const stmt = try self.statementOf(sql);
+        if (into == null and givesRows(&stmt)) {
+            const failed =
+                self.db.refuse("42601", "", "query has no destination for result data", .{});
+            const text = "If you want to discard the results of a SELECT, use PERFORM instead.";
+            self.db.detail.suggest(text, .{});
+            self.sql = "";
+            return failed;
+        }
+        const rows = try self.read(stmt, self.wantedFor(stmt, into));
+        self.sql = "";
+        self.setFound(rows.count);
+        if (into) |own| try self.takeRow(own, &rows, stmt != .select);
+    }
+
+    fn givesRows(stmt: *const ast.Stmt) bool {
+        return switch (stmt.*) {
+            .select => true,
+            inline .insert, .update, .delete => |*change| change.returning != null,
+            else => false,
+        };
+    }
+
+    /// Whether the statement is one of those that read or change rows.
+    fn isPlanned(sql: *const tree.Sql) bool {
+        return switch (sql.tokens[0].type) {
+            .kw_select, .kw_with, .kw_values, .kw_table, .left_paren => true,
+            .kw_insert, .kw_update, .kw_delete, .kw_merge => true,
+            else => false,
+        };
+    }
+
+    /// INTO needs only the first row of a query, and the second one to know that it is there.
+    fn wantedFor(self: *const Run, stmt: ast.Stmt, into: ?*const tree.Into) inside.Wanted {
+        const own = into orelse return .{};
+        return .{
+            .rows_max = if (stmt != .select) null else if (own.is_strict) 2 else 1,
+            .has_columns = self.needsColumns(own.places),
+        };
+    }
+
+    fn takeRow(
+        self: *Run,
+        into: *const tree.Into,
+        rows: *const inside.Rows,
+        /// A statement that changes rows can only give one.
+        is_single: bool,
+    ) EngineError!void {
+        const count = rows.rows.len;
+        if (count == 0 and into.is_strict) {
+            return self.db.refuse("P0002", "", "query returned no rows", .{});
+        }
+        if (count > 1 and (into.is_strict or is_single)) {
+            const failed = self.db.refuse("P0003", "", "query returned more than one row", .{});
+            const text = "Make sure the query returns a single row, or use LIMIT 1.";
+            self.db.detail.suggest(text, .{});
+            return failed;
+        }
+        try self.giveRow(into.places, rows.columns, if (count > 0) rows.rows[0] else null);
+    }
+
+    // ── EXECUTE ──
+
+    /// A text as a statement. `stmt` is null if it is one like CREATE TABLE.
+    const Text = struct { sql: []const u8, stmt: ?ast.Stmt };
+
+    fn dynamicOf(self: *Run, dynamic: *const tree.Dynamic) EngineError!Text {
+        const db = self.db;
+        const scratch = self.scratch.allocator();
+        const value = try self.plainValue(dynamic.text);
+        if (value == .null_value) {
+            const text = "query string argument of EXECUTE is null";
+            return db.refuse("22004", "", text, .{});
+        }
+        const sql = try cast.format(scratch, value);
+        const values = try scratch.alloc(Value, dynamic.arguments.len);
+        const types = try scratch.alloc(Target, dynamic.arguments.len);
+        for (values, types, dynamic.arguments) |*to, *target, argument| {
+            to.* = try self.plainValue(argument);
+            target.* = .ofValue(to.*);
+            if (to.* == .@"enum") target.* = .{ .column_type = .text };
+        }
+        const arena = try scratch.create(ast.AstArena);
+        arena.* = .init(scratch);
+        const stmt = try inside.parse(db, arena, sql);
+        switch (stmt) {
+            .select, .insert, .update, .delete, .merge => {},
+            else => return .{ .sql = sql, .stmt = null },
+        }
+        var arguments: names_mod.Arguments = .{
+            .arena = scratch,
+            .values = values,
+            .types = types,
+        };
+        const bound = try rewrite.map(scratch, &arguments, ast.Stmt, stmt);
+        if (arguments.has_missing) {
+            const text = "EXECUTE has a parameter that USING does not give";
+            return db.refuse("42P02", "", text, .{});
+        }
+        return .{ .sql = sql, .stmt = bound };
+    }
+
+    fn execute(
+        self: *Run,
+        dynamic: *const tree.Dynamic,
+        into: ?*const tree.Into,
+    ) EngineError!void {
+        const text = try self.dynamicOf(dynamic);
+        const stmt = text.stmt orelse {
+            if (into != null) {
+                const refused = "INTO used with a command that cannot return data";
+                return self.db.refuse("42601", "", refused, .{});
+            }
+            self.sql = text.sql;
+            return self.define(text.sql);
+        };
+        self.sql = text.sql;
+        const rows = try self.read(stmt, self.wantedFor(stmt, into));
+        self.sql = "";
+        // Unlike other statements, EXECUTE leaves FOUND as it is.
+        const own = into orelse return;
+        try self.takeRow(own, &rows, stmt != .select);
+    }
+
+    /// Runs a statement such as CREATE TABLE.
+    fn define(self: *Run, sql: []const u8) EngineError!void {
+        const db = self.db;
+        const scratch = self.scratch.allocator();
+        const arena = try scratch.create(ast.AstArena);
+        arena.* = .init(scratch);
+        const stmt = try inside.parse(db, arena, sql);
+        const is_setting = stmt == .set or stmt == .reset;
+        if (stmt == .transaction) {
+            return db.refuse("2D000", "", "invalid transaction termination", .{});
+        }
+        if (stmt == .vacuum or stmt == .copy or stmt == .explain or stmt == .show) {
+            const text = "this statement is not supported in PL/pgSQL";
+            return db.refuse("0A000", "", text, .{});
+        }
+        if (!self.rights.can_write and !is_setting) {
+            const text = "a function that is not volatile cannot change the schema";
+            return db.refuse("0A000", "", text, .{});
+        }
+        self.row_count = try inside.runText(db, sql);
+    }
+};

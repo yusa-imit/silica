@@ -15,6 +15,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const index_rule = @import("index_rule.zig");
 const settings = @import("../config/parameters.zig");
+const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const Counter = system_catalog.Counter;
 const Relation = system_catalog.Relation;
@@ -265,8 +266,7 @@ const Rows = struct {
     }
 
     fn hasTriggers(self: *Rows, name: []const u8) !bool {
-        const names = try self.snapshot.catalog.listTriggersForTable(self.arena, name);
-        return names.len > 0;
+        return (try self.snapshot.catalog.triggersOf(self.arena, name)).len > 0;
     }
 
     fn addAttributes(self: *Rows) !void {
@@ -858,79 +858,90 @@ const Rows = struct {
                 .prosrc = name,
             });
         }
-        for (self.snapshot.functions.values()) |*function| {
-            const info = &function.info;
-            const types = try self.arena.alloc(u32, info.parameters.len);
-            const names = try self.arena.alloc([]const u8, info.parameters.len);
-            for (types, names, info.parameters) |*number, *name, *parameter| {
-                number.* = system_types.numberOf(.fromAst(parameter.data_type, .{})) orelse 0;
-                name.* = parameter.name;
-            }
-            const returned: u32 = switch (info.return_type) {
-                .scalar, .setof => |data_type| number: {
-                    break :number system_types.numberOf(.fromAst(data_type, .{})) orelse 0;
-                },
-                .table => system_types.record,
-            };
-            try self.add(.pg_proc, .{
-                .oid = function.number,
-                .proname = info.name,
-                .pronamespace = Schema.public,
-                .proowner = system_catalog.owner,
-                .prolang = sql_language,
-                .procost = 100.0,
-                .prorows = @as(f64, if (info.return_type == .scalar) 0 else 1000),
-                .prokind = "f",
-                .proretset = info.return_type != .scalar,
-                .provolatile = switch (info.volatility) {
-                    .immutable => "i",
-                    .stable => "s",
-                    .vol => "v",
-                },
-                .proparallel = "u",
-                .pronargs = types.len,
-                .prorettype = returned,
-                .proargtypes = types,
-                .proargnames = if (names.len == 0) null else @as(?[]const []const u8, names),
-                .prosrc = info.body,
-            });
+        for (self.snapshot.functions.values()) |*function| try self.addFunction(function);
+    }
+
+    fn addFunction(self: *Rows, function: *const system_catalog.Function) !void {
+        const info = function.info;
+        const types = try self.arena.alloc(u32, info.parameters.len);
+        const names = try self.arena.alloc([]const u8, info.parameters.len);
+        var has_names = false;
+        for (types, names, info.parameters) |*number, *name, *parameter| {
+            number.* = self.snapshot.typeNumber(parameter.type);
+            name.* = parameter.name;
+            if (parameter.name.len > 0) has_names = true;
         }
+        const has_rows = info.result == .values or info.result == .rows;
+        try self.add(.pg_proc, .{
+            .oid = function.number,
+            .proname = info.name,
+            .pronamespace = Schema.public,
+            .proowner = system_catalog.owner,
+            .prolang = @as(u32, if (info.language == .plpgsql) plpgsql_language else sql_language),
+            .procost = 100.0,
+            .prorows = @as(f64, if (has_rows) 1000 else 0),
+            .prokind = "f",
+            .proisstrict = info.is_strict,
+            .proretset = has_rows,
+            .provolatile = switch (info.volatility) {
+                .immutable => "i",
+                .stable => "s",
+                .vol => "v",
+            },
+            .proparallel = "u",
+            .pronargs = types.len,
+            .pronargdefaults = types.len - info.requiredCount(),
+            .prorettype = switch (info.result) {
+                .value, .values => |target| self.snapshot.typeNumber(target),
+                .rows => system_types.record,
+                .nothing => system_types.void_type,
+                .trigger => system_types.trigger,
+            },
+            .proargtypes = types,
+            .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
+            .prosrc = info.body,
+        });
     }
 
     fn addTriggers(self: *Rows) !void {
-        const own_catalog = &self.snapshot.catalog;
-        for (try own_catalog.listEntries(self.arena, .trigger)) |entry| {
-            const info = try own_catalog.getTrigger(entry.name);
-            defer info.deinit();
-            const relation = self.snapshot.findRelation(info.table_name) orelse continue;
+        for (try self.snapshot.catalog.listTriggers(self.arena)) |trigger| {
+            const relation = self.snapshot.findRelation(trigger.table) orelse continue;
+            const call: @FieldType(ast.TriggerAction, "function") = switch (trigger.action) {
+                .statements => .{ .name = "", .arguments = &.{} },
+                .function => |call| call,
+            };
+            const has_condition = trigger.when_sql.len > 0;
             try self.add(.pg_trigger, .{
-                .oid = try self.snapshot.numberFor("trigger", entry.name, ""),
+                .oid = try self.snapshot.numberFor("trigger", trigger.table, trigger.name),
                 .tgrelid = relation.number,
-                .tgname = entry.name,
-                .tgtype = triggerBits(&info),
-                .tgenabled = if (info.enabled) "O" else "D",
-                .tgqual = if (info.when_condition) |sql|
-                    @as(?[]const u8, try self.arena.dupe(u8, sql))
+                .tgname = trigger.name,
+                .tgfoid = if (call.name.len > 0)
+                    try self.snapshot.numberFor("function", call.name, "")
                 else
-                    null,
+                    0,
+                .tgtype = triggerBits(trigger),
+                .tgenabled = if (trigger.is_enabled) "O" else "D",
+                .tgnargs = call.arguments.len,
+                .tgqual = if (has_condition) @as(?[]const u8, trigger.when_sql) else null,
             });
         }
     }
 
-    fn triggerBits(info: *const catalog.Catalog.TriggerInfo) u16 {
-        const level: u16 = if (info.level == .row) 1 else 0;
-        const timing: u16 = switch (info.timing) {
+    fn triggerBits(trigger: *const StoredTrigger) u16 {
+        var bits: u16 = if (trigger.level == .row) 1 else 0;
+        bits |= switch (trigger.timing) {
             .before => 2,
             .after => 0,
             .instead_of => 64,
         };
-        const event: u16 = switch (info.event) {
+        var events = trigger.events.iterator();
+        while (events.next()) |event| bits |= switch (event) {
             .insert => 4,
             .delete => 8,
             .update => 16,
             .truncate => 32,
         };
-        return level | timing | event;
+        return bits;
     }
 
     fn addPolicies(self: *Rows) !void {
@@ -1103,6 +1114,13 @@ const Rows = struct {
             .lanowner = system_catalog.owner,
             .lanpltrusted = true,
         });
+        try self.add(.pg_language, .{
+            .oid = plpgsql_language,
+            .lanname = "plpgsql",
+            .lanowner = system_catalog.owner,
+            .lanispl = true,
+            .lanpltrusted = true,
+        });
     }
 
     /// The advisory locks of all sessions, and the rows that this one has locked.
@@ -1214,6 +1232,7 @@ const Shape = struct {
 const heap = 2;
 const internal_language = 12;
 const sql_language = 14;
+const plpgsql_language = 13_600;
 /// The number of the encoding.
 const utf8 = 6;
 

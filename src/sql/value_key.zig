@@ -44,7 +44,8 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
             std.mem.writeInt(u64, try key.addManyAsArray(gpa, 8), label.place, .big);
         },
         .jsonb => |text| try json.appendKey(gpa, key, text),
-        .array => |elements| {
+        .array, .record => {
+            const elements = if (value == .array) value.array else value.record.values;
             for (elements) |element| try append(gpa, key, element);
             try key.append(gpa, @backingInt(Mark.end));
         },

@@ -39,8 +39,8 @@ pub const RowPlace = struct {
     }
 };
 
-/// The rows of the target, one after the other. Nothing may be written before the last one, so that
-/// every expression reads the tables as they were before the statement.
+/// The rows of the target, one after the other. Nothing may be written before the last one, unless
+/// the statement is frozen (`inside.zig`): every expression reads the tables as they were before.
 pub const ChangedRows = struct {
     db: *Database,
     target: *const WriteTarget,

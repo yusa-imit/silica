@@ -34,7 +34,6 @@ test "names and expressions that are too long for the catalog" {
         .{ "CREATE TYPE ", name, " AS ENUM ('a')" },
         .{ "CREATE DOMAIN ", name, " AS INTEGER" },
         .{ "CREATE FUNCTION ", name, "() RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'" },
-        .{ "CREATE FUNCTION f(", name, " INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'" },
         .{ "CREATE POLICY ", name, " ON t USING (a > 0)" },
         .{ "CREATE ROLE ", name, "" },
     }) |parts| {

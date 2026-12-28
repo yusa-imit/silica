@@ -145,7 +145,7 @@ pub const Run = struct {
 
 /// The rows of a query that IN looks through.
 pub const List = struct {
-    /// Without the NULLs, and most values only once. A row of several columns is an array.
+    /// Without the NULLs, and most values only once. A row that is compared with one is a record.
     values: std.ArrayList(Value) = .empty,
     /// By their hashes.
     places: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -204,7 +204,8 @@ pub const List = struct {
     }
 
     fn equals(gpa: Allocator, needle: Operand, value: Value) EvalError!Truth {
-        return executor.compareOperands(gpa, .equal, needle, .{ .value = value });
+        const other: Operand = .{ .value = value, .is_query_row = needle.isRow() };
+        return executor.compareOperands(gpa, .equal, needle, other);
     }
 
     fn isSimple(value: Value) bool {

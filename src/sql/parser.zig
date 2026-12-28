@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const tokenizer = @import("tokenizer.zig");
 const Token = tokenizer.Token;
 const TokenType = tokenizer.TokenType;
+const StoredFunction = @import("stored_function.zig").StoredFunction;
+const rewrite = @import("rewrite.zig");
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -83,7 +85,7 @@ pub const Parser = struct {
     catalog: ?*Catalog = null,
     /// The table of a statement that has expressions about its rows, for the catalog.
     row_table: []const u8 = "",
-    /// Whether the statement names a type that only a catalog knows.
+    /// Whether the statement names a type or a parameter that only a catalog knows.
     names_own_type: bool = false,
     /// Gets the places of what ALTER TYPE renames.
     parts: ?*Parts = null,
@@ -209,18 +211,18 @@ pub const Parser = struct {
 
     // ── Token helpers ────────────────────────
 
-    fn peek(self: *const Parser) Token {
+    pub fn peek(self: *const Parser) Token {
         if (self.pos < self.tokens.len) return self.tokens[self.pos];
         return .{ .type = .eof, .start = @intCast(self.source.len), .len = 0 };
     }
 
-    fn advance(self: *Parser) Token {
+    pub fn advance(self: *Parser) Token {
         const t = self.peek();
         if (self.pos < self.tokens.len) self.pos += 1;
         return t;
     }
 
-    fn check(self: *const Parser, tt: TokenType) bool {
+    pub fn check(self: *const Parser, tt: TokenType) bool {
         return self.peek().type == tt;
     }
 
@@ -231,7 +233,7 @@ pub const Parser = struct {
         return tt == .eof;
     }
 
-    fn match(self: *Parser, tt: TokenType) bool {
+    pub fn match(self: *Parser, tt: TokenType) bool {
         if (self.check(tt)) {
             _ = self.advance();
             return true;
@@ -239,19 +241,19 @@ pub const Parser = struct {
         return false;
     }
 
-    fn expect(self: *Parser, tt: TokenType) Error!Token {
+    pub fn expect(self: *Parser, tt: TokenType) Error!Token {
         if (self.check(tt)) return self.advance();
         try self.addError(self.peek(), expectedTokenMsg(tt));
         return error.ParseFailed;
     }
 
-    fn lexeme(self: *const Parser, t: Token) []const u8 {
+    pub fn lexeme(self: *const Parser, t: Token) []const u8 {
         return t.lexeme(self.source);
     }
 
     /// The text that a string literal token stands for. It lives as long as the source and the
     /// arena of the AST.
-    fn stringText(self: *Parser, t: Token) Error![]const u8 {
+    pub fn stringText(self: *Parser, t: Token) Error![]const u8 {
         std.debug.assert(t.type == .string_literal);
         const text = tokenizer.unquoteString(self.alloc(), self.lexeme(t)) catch |err|
             return switch (err) {
@@ -276,13 +278,13 @@ pub const Parser = struct {
     }
 
     /// Give up at the next token.
-    fn failWith(self: *Parser, message: []const u8) Error {
+    pub fn failWith(self: *Parser, message: []const u8) Error {
         self.addError(self.peek(), message) catch |err| return err;
         return error.ParseFailed;
     }
 
     /// Give up at a token that is right in PostgreSQL, or at a name that nothing has.
-    fn refuse(
+    pub fn refuse(
         self: *Parser,
         token: Token,
         sqlstate: *const [5:0]u8,
@@ -377,12 +379,12 @@ pub const Parser = struct {
 
     /// Expect an identifier or a keyword used as an identifier.
     /// The name that a token stands for, without its quotes.
-    fn nameOf(self: *const Parser, token: Token) []const u8 {
+    pub fn nameOf(self: *const Parser, token: Token) []const u8 {
         const text = self.lexeme(token);
         return if (token.type == .quoted_identifier) text[1 .. text.len - 1] else text;
     }
 
-    fn expectIdentifier(self: *Parser) Error![]const u8 {
+    pub fn expectIdentifier(self: *Parser) Error![]const u8 {
         const token = self.peek();
         if (!isName(token)) {
             try self.addError(token, "expected identifier");
@@ -393,7 +395,7 @@ pub const Parser = struct {
     }
 
     /// Keywords are names as well, such as `name` and `key`.
-    fn isName(token: Token) bool {
+    pub fn isName(token: Token) bool {
         return token.type == .identifier or token.type == .quoted_identifier or
             token.type.isKeyword();
     }
@@ -524,6 +526,7 @@ pub const Parser = struct {
             .kw_reset => .{ .reset = try self.parseReset() },
             .kw_copy => .{ .copy = try self.parseCreateCopy() },
             .kw_truncate => .{ .truncate = try self.parseTruncate() },
+            .kw_do => .{ .do_block = try self.parseDo() },
             else => try self.parseOtherWords(),
         };
 
@@ -572,6 +575,35 @@ pub const Parser = struct {
     }
 
     /// The statements that begin with a word that is a name everywhere else.
+    /// `DO $$ ... $$`, with LANGUAGE before or behind the text.
+    fn parseDo(self: *Parser) Error![]const u8 {
+        _ = try self.expect(.kw_do);
+        var text: ?[]const u8 = null;
+        while (true) {
+            const token = self.peek();
+            if (self.matchWord("language")) {
+                const language = self.peek();
+                const name = if (self.match(.string_literal))
+                    try self.stringText(language)
+                else
+                    try self.expectIdentifier();
+                if (std.ascii.eqlIgnoreCase(name, "plpgsql")) continue;
+                const is_known = for ([_][]const u8{ "sql", "c", "internal" }) |known| {
+                    if (std.ascii.eqlIgnoreCase(name, known)) break true;
+                } else false;
+                if (!is_known) {
+                    const refused = "language \"{s}\" does not exist";
+                    return self.refuse(language, "42704", refused, .{name});
+                }
+                const why = "language \"{s}\" does not support inline code execution";
+                return self.refuse(language, "0A000", why, .{name});
+            }
+            if (text != null) return text.?;
+            _ = try self.expect(.string_literal);
+            text = try self.stringText(token);
+        }
+    }
+
     fn parseOtherWords(self: *Parser) Error!ast.Stmt {
         const t = self.peek();
         if (self.matchWord("START")) {
@@ -599,19 +631,19 @@ pub const Parser = struct {
     }
 
     /// Whether the next token is this word, as a keyword or as a name.
-    fn checkWord(self: *const Parser, word: []const u8) bool {
+    pub fn checkWord(self: *const Parser, word: []const u8) bool {
         const t = self.peek();
         if (t.type != .identifier and !t.type.isKeyword()) return false;
         return std.ascii.eqlIgnoreCase(self.lexeme(t), word);
     }
 
-    fn matchWord(self: *Parser, word: []const u8) bool {
+    pub fn matchWord(self: *Parser, word: []const u8) bool {
         if (!self.checkWord(word)) return false;
         _ = self.advance();
         return true;
     }
 
-    fn expectWord(self: *Parser, comptime word: []const u8) Error!void {
+    pub fn expectWord(self: *Parser, comptime word: []const u8) Error!void {
         if (self.matchWord(word)) return;
         try self.addError(self.peek(), "expected " ++ word);
         return error.ParseFailed;
@@ -668,7 +700,7 @@ pub const Parser = struct {
     }
 
     /// A query with all that belongs to it: `[WITH ...] SELECT ... [UNION ...] [ORDER BY ...]`.
-    fn parseSelect(self: *Parser) Error!ast.SelectStmt {
+    pub fn parseSelect(self: *Parser) Error!ast.SelectStmt {
         try self.enter();
         defer self.depth -= 1;
         const start = self.peek();
@@ -1220,6 +1252,10 @@ pub const Parser = struct {
         }
 
         const expr = try self.parseExpr(0);
+        // `NEW.*`, whose name is a keyword, and `(t).*`.
+        if (expr.* == .column_ref and std.mem.eql(u8, expr.column_ref.name, "*")) {
+            if (expr.column_ref.prefix) |name| return .{ .table_all_columns = name };
+        }
         var alias: ?[]const u8 = null;
         if (self.match(.kw_as) or self.check(.identifier) or self.check(.quoted_identifier)) {
             alias = try self.expectIdentifier();
@@ -2536,19 +2572,9 @@ pub const Parser = struct {
         return options;
     }
 
-    /// A type without what can stand in parentheses after it. Null if there is no type.
-    fn parseDataType(self: *Parser) Error!?ast.DataType {
-        const start = self.peek();
-        const found = try self.parseTypeName() orelse return null;
-        const is_enum = found.data_type == .type_enum or found.modifier.element == .type_enum;
-        if (!is_enum and found.modifier.domain == null) return found.data_type;
-        const text = "a function cannot have the type \"{s}\" yet";
-        return self.refuse(start, not_supported, text, .{self.nameOf(start)});
-    }
-
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
     /// none.
-    fn parseTypeName(self: *Parser) Error!?ast.TypeName {
+    pub fn parseTypeName(self: *Parser) Error!?ast.TypeName {
         try self.skipSchema();
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
@@ -2825,7 +2851,7 @@ pub const Parser = struct {
     });
 
     /// Takes words that are no keywords, if all of them come.
-    fn matchWords(self: *Parser, words: []const []const u8) bool {
+    pub fn matchWords(self: *Parser, words: []const []const u8) bool {
         if (!self.wordsAhead(words, 0)) return false;
         self.pos += @intCast(words.len);
         return true;
@@ -4288,6 +4314,9 @@ pub const Parser = struct {
             try self.expectOwner();
             return .owner;
         }
+        if (self.check(.kw_enable) or self.check(.kw_disable)) {
+            if (try self.parseTriggerSwitch()) |change| return .{ .trigger = change };
+        }
         const token = self.peek();
         const change: ast.RowSecurity = if (self.match(.kw_enable))
             .enable
@@ -4307,6 +4336,21 @@ pub const Parser = struct {
         _ = try self.expect(.kw_level);
         _ = try self.expect(.kw_security);
         return .{ .row_security = change };
+    }
+
+    /// `ENABLE TRIGGER name`, `DISABLE TRIGGER ALL` and their like. Null if it is something else.
+    fn parseTriggerSwitch(self: *Parser) Error!?ast.TriggerSwitch {
+        const is_enabled = self.check(.kw_enable);
+        if (is_enabled and self.wordsAhead(&.{ "replica", "trigger" }, 1)) {
+            const text = "ENABLE REPLICA TRIGGER is not supported";
+            return self.refuse(self.peek(), "0A000", text, .{});
+        }
+        const is_always = is_enabled and self.wordsAhead(&.{ "always", "trigger" }, 1);
+        if (!is_always and !self.checkAhead(.kw_trigger, 1)) return null;
+        for (0..if (is_always) 3 else 2) |_| _ = self.advance();
+        const is_all = !is_always and (self.match(.kw_all) or self.matchWord("user"));
+        const name = if (is_all) null else try self.expectIdentifier();
+        return .{ .name = name, .is_enabled = is_enabled };
     }
 
     fn parseAddToTable(self: *Parser) Error!ast.AlterTableAction {
@@ -4669,134 +4713,267 @@ pub const Parser = struct {
 
     // ── CREATE FUNCTION / DROP FUNCTION ──────────────────
 
-    fn parseCreateFunction(self: *Parser, or_kw_seen: bool) Error!ast.CreateFunctionStmt {
-        const a = self.alloc();
-        var or_replace = false;
-
-        if (or_kw_seen) {
-            // CREATE OR REPLACE FUNCTION
+    fn parseCreateFunction(self: *Parser, is_replacing: bool) Error!ast.CreateFunctionStmt {
+        if (is_replacing) {
             _ = try self.expect(.kw_or);
             _ = try self.expect(.kw_replace);
-            or_replace = true;
         }
-
         _ = try self.expect(.kw_function);
-
         const name = try self.expectName();
-
-        // Parse parameter list: (param1 type1, param2 type2, ...)
-        _ = try self.expect(.left_paren);
-        var params = std.ArrayListUnmanaged(ast.FunctionParam).empty;
-        while (!self.check(.right_paren) and !self.check(.eof)) {
-            const param_name = try self.expectIdentifier();
-            const param_type = try self.parseDataType() orelse
-                return self.noType("expected data type for parameter");
-            params.append(
-                a,
-                .{ .name = param_name, .data_type = param_type },
-            ) catch return error.OutOfMemory;
-            if (!try self.matchComma()) break;
-        }
-        _ = try self.expect(.right_paren);
-
-        // Parse RETURNS clause
-        _ = try self.expect(.kw_returns);
-        const return_type = try self.parseFunctionReturn();
-
-        // Parse optional LANGUAGE clause
-        var language: []const u8 = "sfl"; // default to SFL
-        if (self.match(.kw_language)) {
-            language = try self.expectIdentifier();
-        }
-
-        // Parse optional volatility category
-        var volatility: ast.FunctionVolatility = .vol;
-        if (self.match(.kw_immutable)) {
-            volatility = .immutable;
-        } else if (self.match(.kw_stable)) {
-            volatility = .stable;
-        } else if (self.match(.kw_volatile)) {
-            volatility = .vol;
-        }
-
-        // Parse AS 'body' or AS $$ body $$
-        _ = try self.expect(.kw_as);
-        const body = try self.stringText(try self.expect(.string_literal));
-
+        const parameters = try self.parseFunctionParameters();
+        const start = self.peek();
+        if (!self.match(.kw_returns)) return self.failWith("expected 'RETURNS'");
+        const returns = try self.parseFunctionReturn();
+        var options: FunctionOptions = .{};
+        while (try self.parseFunctionOption(&options)) {}
+        // Other than in PostgreSQL, SQL is the language of a function that names none.
+        const language = options.language orelse "sql";
+        const body = options.body orelse
+            return self.refuse(start, "42P13", "no function body specified", .{});
         return .{
             .name = name,
-            .parameters = params.toOwnedSlice(a) catch return error.OutOfMemory,
-            .return_type = return_type,
+            .parameters = parameters,
+            .returns = returns,
             .language = language,
             .body = body,
-            .volatility = volatility,
-            .or_replace = or_replace,
+            .volatility = options.volatility orelse .vol,
+            .is_strict = options.is_strict orelse false,
+            .or_replace = is_replacing,
         };
     }
 
-    fn parseFunctionReturn(self: *Parser) Error!ast.FunctionReturn {
-        const a = self.alloc();
-
-        // RETURNS SETOF type_name
-        if (self.match(.kw_setof)) {
-            const element_type = try self.parseDataType() orelse
-                return self.noType("expected data type after SETOF");
-            return .{ .setof = element_type };
+    /// `(a INTEGER, IN TEXT, c NUMERIC(8, 2) DEFAULT 1.5)`
+    fn parseFunctionParameters(self: *Parser) Error![]const ast.FunctionParam {
+        _ = try self.expect(.left_paren);
+        var parameters: std.ArrayList(ast.FunctionParam) = .empty;
+        if (self.match(.right_paren)) return &.{};
+        while (true) {
+            const start = self.peek();
+            if (!self.match(.kw_in)) for ([_][]const u8{ "out", "inout", "variadic" }) |mode| {
+                if (!self.checkWord(mode)) continue;
+                const text = "{s} parameters are not supported yet";
+                return self.refuse(start, not_supported, text, .{mode});
+            };
+            var parameter = try self.parseFunctionParameter();
+            const has_default = self.match(.kw_default) or self.match(.equals);
+            const default_start = self.peek().start;
+            if (has_default) {
+                _ = try self.parseExpr(0);
+                parameter.default_sql = self.sourceSince(default_start);
+            } else if (parameters.last()) |before| if (before.default_sql.len > 0) {
+                const text = "input parameters after one with a default value must also have " ++
+                    "defaults";
+                return self.refuse(start, "42P13", text, .{});
+            };
+            try parameters.append(self.alloc(), parameter);
+            if (!try self.matchComma()) break;
         }
+        _ = try self.expect(.right_paren);
+        return parameters.items;
+    }
 
-        // RETURNS TABLE(col1 type1, col2 type2, ...)
+    /// A name with a type, or only a type.
+    fn parseFunctionParameter(self: *Parser) Error!ast.FunctionParam {
+        const token = self.peek();
+        const next: TokenType = if (self.pos + 1 < self.tokens.len)
+            self.tokens[self.pos + 1].type
+        else
+            .eof;
+        const has_name = isName(token) and switch (next) {
+            .comma, .right_paren, .left_paren, .left_bracket, .dot => false,
+            .equals, .kw_default, .kw_array, .eof => false,
+            // DOUBLE PRECISION, CHARACTER VARYING, TIMESTAMP WITH TIME ZONE
+            else => !self.beginsLongType(),
+        };
+        const name = if (has_name) try self.expectIdentifier() else "";
+        const type_name = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse
+            return self.noType("expected data type for parameter");
+        return .{ .name = name, .type = type_name };
+    }
+
+    /// `table.column%TYPE`, or null if something else comes.
+    fn parseTypeOfColumn(self: *Parser) Error!?ast.TypeName {
+        const start = self.pos;
+        const token = self.peek();
+        var names: [2][]const u8 = undefined;
+        while (isName(self.peek()) and self.checkAhead(.dot, 1)) {
+            names[0] = try self.expectIdentifier();
+            _ = self.advance();
+            names[1] = try self.expectIdentifier();
+            if (self.match(.dot)) self.pos -= 2; // It was a schema.
+        }
+        if (self.pos == start or !self.match(.percent)) {
+            self.pos = start;
+            return null;
+        }
+        try self.expectWord("type");
+        const catalog = self.catalog orelse return .{ .data_type = .type_text };
+        const table = catalog.getTable(names[0]) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const text = "relation \"{s}\" does not exist";
+            return self.refuse(token, "42P01", text, .{names[0]});
+        };
+        defer table.deinit(catalog.allocator);
+        const place = table.columnIndex(names[1]) orelse {
+            const text = "column \"{s}\" of relation \"{s}\" does not exist";
+            return self.refuse(token, "42703", text, .{ names[1], names[0] });
+        };
+        // A parameter has no limits, as in PostgreSQL.
+        var target: cast.Target = .ofColumn(&table.columns[place]);
+        target.modifier.length = 0;
+        target.modifier.precision = 0;
+        target.modifier.scale = 0;
+        return target.toAst();
+    }
+
+    /// Whether the next two words are a part of one type.
+    fn beginsLongType(self: *Parser) bool {
+        const pairs = [_][2][]const u8{
+            .{ "double", "precision" },   .{ "character", "varying" }, .{ "char", "varying" },
+            .{ "national", "character" }, .{ "national", "char" },     .{ "timestamp", "with" },
+            .{ "timestamp", "without" },  .{ "time", "with" },         .{ "time", "without" },
+            .{ "bit", "varying" },
+        };
+        const second = self.tokens[self.pos + 1];
+        return for (pairs) |pair| {
+            if (!std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), pair[0])) continue;
+            if (std.ascii.eqlIgnoreCase(self.lexeme(second), pair[1])) break true;
+        } else false;
+    }
+
+    fn parseFunctionReturn(self: *Parser) Error!ast.FunctionReturn {
+        if (self.match(.kw_trigger)) return .trigger;
+        if (self.matchWord("void")) return .nothing;
         if (self.match(.kw_table)) {
             _ = try self.expect(.left_paren);
-            var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
-            while (!self.check(.right_paren) and !self.check(.eof)) {
-                const col_name = try self.expectIdentifier();
-                const col_type = try self.parseDataType() orelse
+            var columns: std.ArrayList(ast.FunctionParam) = .empty;
+            while (true) {
+                const name = try self.expectIdentifier();
+                const type_name = try self.parseTypeName() orelse
                     return self.noType("expected data type for column");
-                columns.append(a, .{
-                    .name = col_name,
-                    .data_type = col_type,
-                    .constraints = &.{},
-                }) catch return error.OutOfMemory;
+                try columns.append(self.alloc(), .{ .name = name, .type = type_name });
                 if (!try self.matchComma()) break;
             }
             _ = try self.expect(.right_paren);
-            return .{ .table = columns.toOwnedSlice(a) catch return error.OutOfMemory };
+            return .{ .table = columns.items };
         }
-
-        // RETURNS type_name (scalar)
-        const scalar_type = try self.parseDataType() orelse
+        const is_set = self.match(.kw_setof);
+        const type_name = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse
             return self.noType("expected return type after RETURNS");
-        return .{ .scalar = scalar_type };
+        return if (is_set) .{ .setof = type_name } else .{ .scalar = type_name };
+    }
+
+    const FunctionOptions = struct {
+        language: ?[]const u8 = null,
+        body: ?[]const u8 = null,
+        volatility: ?ast.FunctionVolatility = null,
+        is_strict: ?bool = null,
+    };
+
+    /// One of what can stand behind RETURNS in any order. Returns whether there was one.
+    fn parseFunctionOption(self: *Parser, options: *FunctionOptions) Error!bool {
+        const start = self.peek();
+        if (self.match(.kw_language)) {
+            const name = if (self.check(.string_literal))
+                try self.stringText(self.advance())
+            else
+                try self.expectIdentifier();
+            try self.setOption(start, &options.language, name);
+        } else if (self.match(.kw_as)) {
+            const body = try self.stringText(try self.expect(.string_literal));
+            try self.setOption(start, &options.body, body);
+        } else if (self.match(.kw_return)) {
+            const body_start = self.peek().start;
+            _ = try self.parseExpr(0);
+            const parts = [_][]const u8{ "SELECT ", self.sourceSince(body_start) };
+            const body = try std.mem.concat(self.alloc(), u8, &parts);
+            try self.setOption(start, &options.body, body);
+            if (options.language == null) options.language = "sql";
+        } else if (self.matchWords(&.{ "begin", "atomic" })) {
+            try self.setOption(start, &options.body, try self.parseAtomicBody());
+            if (options.language == null) options.language = "sql";
+        } else if (self.match(.kw_immutable)) {
+            try self.setOption(start, &options.volatility, .immutable);
+        } else if (self.match(.kw_stable)) {
+            try self.setOption(start, &options.volatility, .stable);
+        } else if (self.match(.kw_volatile)) {
+            try self.setOption(start, &options.volatility, .vol);
+        } else if (self.matchWord("strict") or
+            self.matchWords(&.{ "returns", "null", "on", "null", "input" }))
+        {
+            try self.setOption(start, &options.is_strict, true);
+        } else if (self.matchWords(&.{ "called", "on", "null", "input" })) {
+            try self.setOption(start, &options.is_strict, false);
+        } else return self.parseFunctionHint();
+        return true;
+    }
+
+    /// The statements between BEGIN ATOMIC and END.
+    fn parseAtomicBody(self: *Parser) Error![]const u8 {
+        const start = self.peek().start;
+        while (!self.check(.kw_end)) {
+            _ = try self.parseStatement() orelse return self.failWith("expected END");
+        }
+        return self.written[start..self.advance().start];
+    }
+
+    /// What a function says about how it runs, and which changes nothing here.
+    fn parseFunctionHint(self: *Parser) Error!bool {
+        const start = self.peek();
+        if (self.matchWord("cost") or self.matchWord("rows")) {
+            _ = try self.parseExpr(0);
+        } else if (self.matchWord("parallel")) {
+            const is_known = self.matchWord("safe") or self.matchWord("unsafe") or
+                self.matchWord("restricted");
+            if (!is_known) return self.failWith("expected SAFE, UNSAFE or RESTRICTED");
+        } else if (self.matchWord("leakproof") or self.matchWords(&.{ "not", "leakproof" })) {
+            // Nothing asks for it.
+        } else if (self.checkWord("security") or self.checkWord("external")) {
+            _ = self.matchWord("external");
+            if (!self.matchWord("security")) return self.failWith("expected SECURITY");
+            if (self.matchWord("definer")) {
+                return self.refuse(start, not_supported, "SECURITY DEFINER is not supported", .{});
+            }
+            if (!self.matchWord("invoker")) return self.failWith("expected INVOKER or DEFINER");
+        } else if (self.match(.kw_set)) {
+            const name = try self.expectIdentifier();
+            // There is only one schema, so every path to it is as good.
+            if (!std.mem.eql(u8, name, "search_path")) {
+                const text = "SET {s} of a function is not supported yet";
+                return self.refuse(start, not_supported, text, .{name});
+            }
+            if (!self.match(.kw_to)) _ = try self.expect(.equals);
+            while (true) {
+                if (!self.match(.string_literal)) _ = try self.expectIdentifier();
+                if (!self.match(.comma)) break;
+            }
+        } else return false;
+        return true;
     }
 
     fn parseDropFunction(self: *Parser) Error!ast.DropFunctionStmt {
-        const a = self.alloc();
         _ = try self.expect(.kw_function);
-
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
-        }
-
+        const if_exists = self.match(.kw_if);
+        if (if_exists) _ = try self.expect(.kw_exists);
         const name = try self.expectName();
-
-        // Optional parameter type list for overload resolution: DROP FUNCTION foo(INTEGER, TEXT)
-        var param_types = std.ArrayListUnmanaged(ast.DataType).empty;
+        var parameters: ?[]const ast.FunctionParam = null;
         if (self.match(.left_paren)) {
-            while (!self.check(.right_paren) and !self.check(.eof)) {
-                const ptype = try self.parseDataType() orelse
-                    return self.noType("expected data type");
-                param_types.append(a, ptype) catch return error.OutOfMemory;
+            var list: std.ArrayList(ast.FunctionParam) = .empty;
+            while (!self.check(.right_paren)) {
+                _ = self.match(.kw_in);
+                try list.append(self.alloc(), try self.parseFunctionParameter());
                 if (!try self.matchComma()) break;
             }
             _ = try self.expect(.right_paren);
+            parameters = list.items;
         }
-
+        const is_cascade = self.match(.kw_cascade);
+        if (!is_cascade) _ = self.match(.kw_restrict);
         return .{
             .name = name,
-            .param_types = param_types.toOwnedSlice(a) catch return error.OutOfMemory,
+            .parameters = parameters,
             .if_exists = if_exists,
+            .is_cascade = is_cascade,
         };
     }
 
@@ -4811,105 +4988,121 @@ pub const Parser = struct {
 
     // ── CREATE TRIGGER / DROP TRIGGER ──────────────────
 
-    fn parseCreateTrigger(self: *Parser, or_kw_seen: bool) Error!ast.CreateTriggerStmt {
-        const a = self.alloc();
-        var or_replace = false;
-
-        if (or_kw_seen) {
-            // CREATE OR REPLACE TRIGGER
+    fn parseCreateTrigger(self: *Parser, is_replacing: bool) Error!ast.CreateTriggerStmt {
+        if (is_replacing) {
             _ = try self.expect(.kw_or);
             _ = try self.expect(.kw_replace);
-            or_replace = true;
         }
-
         _ = try self.expect(.kw_trigger);
-
         const name = try self.expectIdentifier();
-
-        // Parse timing: BEFORE, AFTER, or INSTEAD OF
         const timing: ast.TriggerTiming = if (self.match(.kw_before))
             .before
         else if (self.match(.kw_after))
             .after
-        else if (self.match(.kw_instead)) blk: {
+        else if (self.match(.kw_instead)) instead: {
             _ = try self.expect(.kw_of);
-            break :blk .instead_of;
-        } else {
-            try self.addError(self.peek(), "expected BEFORE, AFTER, or INSTEAD OF");
-            return error.ParseFailed;
-        };
+            break :instead .instead_of;
+        } else return self.failWith("expected BEFORE, AFTER, or INSTEAD OF");
 
-        // Parse event: INSERT, UPDATE, DELETE, or TRUNCATE
-        const event: ast.TriggerEvent = if (self.match(.kw_insert))
-            .insert
-        else if (self.match(.kw_update))
-            .update
-        else if (self.match(.kw_delete))
-            .delete
-        else if (self.match(.kw_truncate))
-            .truncate
-        else {
-            try self.addError(self.peek(), "expected INSERT, UPDATE, DELETE, or TRUNCATE");
-            return error.ParseFailed;
-        };
-
-        // Parse UPDATE OF column_list (optional, only for UPDATE events)
-        var update_columns = std.ArrayListUnmanaged([]const u8).empty;
-        if (event == .update and self.match(.kw_of)) {
-            while (true) {
-                const col = try self.expectIdentifier();
-                update_columns.append(a, col) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-        }
-
-        // Parse ON table_name
+        var update_columns: std.ArrayList([]const u8) = .empty;
+        const events = try self.parseTriggerEvents(&update_columns);
         _ = try self.expect(.kw_on);
         const table_name = try self.expectRelation();
+        if (self.checkWord("referencing")) {
+            const text = "REFERENCING of a trigger is not supported yet";
+            return self.refuse(self.peek(), not_supported, text, .{});
+        }
 
-        // Parse FOR EACH [ROW | STATEMENT]. As in PostgreSQL, STATEMENT is the default.
+        // As in PostgreSQL, STATEMENT is the default.
         var level: ast.TriggerLevel = .statement;
         if (self.match(.kw_for)) {
-            _ = try self.expect(.kw_each);
+            _ = self.match(.kw_each);
             if (self.match(.kw_row)) {
                 level = .row;
-            } else if (self.match(.kw_statement)) {
-                level = .statement;
-            } else {
-                try self.addError(self.peek(), "expected ROW or STATEMENT after FOR EACH");
-                return error.ParseFailed;
+            } else if (!self.match(.kw_statement)) {
+                return self.failWith("expected ROW or STATEMENT after FOR EACH");
             }
         }
 
-        // Parse WHEN (condition) clause (optional)
         var when_condition: ?*const ast.Expr = null;
         var when_condition_sql: ?[]const u8 = null;
         if (self.match(.kw_when)) {
             _ = try self.expect(.left_paren);
-            const when_start = self.peek().start;
+            const start = self.peek().start;
             when_condition = try self.parseExpr(0);
-            const when_end = self.peek().start; // position of closing ')'
-            when_condition_sql = std.mem.trim(u8, self.written[when_start..when_end], " \t\n\r");
+            when_condition_sql = self.sourceSince(start);
             _ = try self.expect(.right_paren);
         }
-
-        // Parse trigger body: AS 'body' or just 'body' as string
-        // For simplicity, we expect AS 'body' similar to functions
-        _ = try self.expect(.kw_as);
-        const body = try self.stringText(try self.expect(.string_literal));
-
         return .{
             .name = name,
             .table_name = table_name,
             .timing = timing,
-            .event = event,
-            .update_columns = update_columns.toOwnedSlice(a) catch return error.OutOfMemory,
+            .events = events,
+            .update_columns = update_columns.items,
             .level = level,
             .when_condition = when_condition,
             .when_condition_sql = when_condition_sql,
-            .body = body,
-            .or_replace = or_replace,
+            .action = try self.parseTriggerAction(),
+            .or_replace = is_replacing,
         };
+    }
+
+    /// `INSERT OR UPDATE OF a, b OR DELETE`
+    fn parseTriggerEvents(
+        self: *Parser,
+        update_columns: *std.ArrayList([]const u8),
+    ) Error!std.EnumSet(ast.TriggerEvent) {
+        var events: std.EnumSet(ast.TriggerEvent) = .empty;
+        while (true) {
+            const token = self.peek();
+            const event: ast.TriggerEvent = switch (token.type) {
+                .kw_insert => .insert,
+                .kw_update => .update,
+                .kw_delete => .delete,
+                .kw_truncate => .truncate,
+                else => return self.failWith("expected INSERT, UPDATE, DELETE, or TRUNCATE"),
+            };
+            _ = self.advance();
+            if (events.contains(event)) {
+                const text = "duplicate trigger events specified";
+                return self.refuse(token, syntax_error, text, .{});
+            }
+            events.insert(event);
+            if (event == .update and self.match(.kw_of)) while (true) {
+                try update_columns.append(self.alloc(), try self.expectIdentifier());
+                if (!self.match(.comma)) break;
+            };
+            if (!self.match(.kw_or)) return events;
+        }
+    }
+
+    fn parseTriggerAction(self: *Parser) Error!ast.TriggerAction {
+        if (self.match(.kw_as)) {
+            return .{ .statements = try self.stringText(try self.expect(.string_literal)) };
+        }
+        if (!self.matchWord("execute")) return self.failWith("expected EXECUTE FUNCTION or AS");
+        if (!self.match(.kw_function) and !self.matchWord("procedure")) {
+            return self.failWith("expected FUNCTION or PROCEDURE");
+        }
+        const name = try self.expectName();
+        _ = try self.expect(.left_paren);
+        var arguments: std.ArrayList([]const u8) = .empty;
+        while (!self.check(.right_paren)) {
+            // As in PostgreSQL, each argument is a text, also a number or a name.
+            const token = self.advance();
+            const text = switch (token.type) {
+                .string_literal => try self.stringText(token),
+                .integer_literal, .float_literal => self.lexeme(token),
+                else => if (isName(token)) self.nameOf(token) else {
+                    self.pos -= 1;
+                    return self.failWith("expected a text in single quotes");
+                },
+            };
+            try arguments.append(self.alloc(), text);
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return .{ .function = .{ .name = name, .arguments = arguments.items } };
     }
 
     fn parseDropTrigger(self: *Parser) Error!ast.DropTriggerStmt {
@@ -4928,6 +5121,7 @@ pub const Parser = struct {
         if (self.match(.kw_on)) {
             table_name = try self.expectRelation();
         }
+        _ = self.matchCascade(); // Nothing depends on a trigger.
 
         return .{
             .name = name,
@@ -5991,6 +6185,7 @@ pub const Parser = struct {
                     ) catch return error.OutOfMemory;
                 }
                 _ = try self.expect(.right_paren);
+                if (self.check(.dot)) return self.parseField(inner);
                 return self.arena.create(
                     ast.Expr,
                     .{ .paren = inner },
@@ -6049,6 +6244,21 @@ pub const Parser = struct {
                 return error.ParseFailed;
             },
         }
+    }
+
+    /// `(t).column` and `(t).*`, for a row that has a name.
+    fn parseField(self: *Parser, row: *const ast.Expr) Error!*const ast.Expr {
+        const inner = rewrite.bare(row);
+        const point = self.advance();
+        if (inner.* != .column_ref or inner.column_ref.prefix != null) {
+            const text = "only a row that has a name can have a field behind it";
+            return self.refuse(point, "0A000", text, .{});
+        }
+        const name: ast.Name = .{
+            .prefix = inner.column_ref.name,
+            .name = try self.expectMember(),
+        };
+        return self.arena.create(ast.Expr, .{ .column_ref = name });
     }
 
     fn parseColumnRef(self: *Parser) Error!*const ast.Expr {
@@ -6143,6 +6353,7 @@ pub const Parser = struct {
 
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
+        const start = self.peek();
         const name = try self.expectIdentifier();
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
@@ -6175,7 +6386,7 @@ pub const Parser = struct {
             defer self.takes_regclass = outer_takes_regclass;
             self.takes_regclass = sequence_text.takesName(name);
             while (true) : (self.takes_regclass = false) {
-                if (try self.parsePartOfInterval(name, &args)) {
+                if (try self.parseNamedArgument(name, &args)) {
                     if (self.match(.comma)) continue else break;
                 }
                 args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
@@ -6190,6 +6401,7 @@ pub const Parser = struct {
                 }
                 if (!self.match(.comma)) break;
             }
+            try self.fillAbsent(start, name, args.items);
         }
 
         _ = try self.expect(.right_paren);
@@ -6249,37 +6461,94 @@ pub const Parser = struct {
     }
 
     /// `days => 3` in `make_interval(days => 3)`, at the place that it has without the name. Those
-    /// before it that are not there are 0. No other function takes its arguments by name.
-    fn parsePartOfInterval(
+    /// before it that are not there are `absent_argument`. Returns false if no name comes.
+    fn parseNamedArgument(
         self: *Parser,
         function: []const u8,
         args: *std.ArrayList(*const ast.Expr),
     ) Error!bool {
-        const absent = struct {
-            const zero: ast.Expr = .{ .integer_literal = 0 };
-        };
-        if (!std.ascii.eqlIgnoreCase(function, "make_interval")) return false;
         const token = self.peek();
-        const is_named = isName(token) and self.checkAhead(.equals, 1) and
-            self.checkAhead(.greater_than, 2);
-        if (!is_named) return false;
+        const length = self.namedArgumentSign() orelse return false;
         const name = try self.expectIdentifier();
-        _ = self.advance();
-        _ = self.advance();
-        const names = [_][]const u8{ "years", "months", "weeks", "days", "hours", "mins", "secs" };
-        const place = for (names, 0..) |known, i| {
-            if (std.ascii.eqlIgnoreCase(known, name)) break i;
-        } else {
-            const text = "function make_interval has no argument \"{s}\"";
-            return self.refuse(token, "42883", text, .{name});
+        for (0..length) |_| _ = self.advance();
+        if (self.catalog == null and !std.ascii.eqlIgnoreCase(function, "make_interval")) {
+            // Only the catalog has the names. The statement is read again with it.
+            self.names_own_type = true;
+            try args.append(self.alloc(), try self.parseExpr(0));
+            return true;
+        }
+        const place = try self.parameterPlace(function, name) orelse {
+            const text = "function {s} has no argument \"{s}\"";
+            return self.refuse(token, "42883", text, .{ function, name });
         };
-        while (args.items.len <= place) try args.append(self.alloc(), &absent.zero);
-        if (args.items[place] != &absent.zero) {
+        while (args.items.len <= place) try args.append(self.alloc(), &absent_argument);
+        if (args.items[place] != &absent_argument) {
             const text = "argument name \"{s}\" used more than once";
             return self.refuse(token, "42601", text, .{name});
         }
         args.items[place] = try self.parseExpr(0);
         return true;
+    }
+
+    /// Stands for an argument that a call with names leaves out.
+    const absent_argument: ast.Expr = .column_default;
+
+    /// How many tokens `=>` or `:=` has behind the name that comes. Null if it is not there.
+    fn namedArgumentSign(self: *Parser) ?usize {
+        if (!isName(self.peek())) return null;
+        if (self.checkAhead(.equals, 1)) return if (self.checkAhead(.greater_than, 2)) 2 else null;
+        if (!self.checkAhead(.invalid, 1)) return null;
+        const sign = self.lexeme(self.tokens[self.pos + 1]);
+        if (std.mem.eql(u8, sign, ":=")) return 1; // In PL/pgSQL.
+        return if (std.mem.eql(u8, sign, ":") and self.checkAhead(.equals, 2)) 2 else null;
+    }
+
+    fn parameterPlace(self: *Parser, function: []const u8, name: []const u8) Error!?usize {
+        if (std.ascii.eqlIgnoreCase(function, "make_interval")) {
+            const names = [_][]const u8{
+                "years", "months", "weeks", "days", "hours", "mins", "secs",
+            };
+            return for (names, 0..) |known, i| {
+                if (std.ascii.eqlIgnoreCase(known, name)) break i;
+            } else null;
+        }
+        const own = try self.ownFunction(function) orelse return null;
+        return for (own.parameters, 0..) |*parameter, i| {
+            if (std.ascii.eqlIgnoreCase(parameter.name, name)) break i;
+        } else null;
+    }
+
+    fn ownFunction(self: *Parser, name: []const u8) Error!?*const StoredFunction {
+        const catalog = self.catalog orelse return null;
+        return catalog.getFunction(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    }
+
+    /// Gives the arguments that a call with names has left out what they are without a value.
+    fn fillAbsent(
+        self: *Parser,
+        token: Token,
+        function: []const u8,
+        args: []*const ast.Expr,
+    ) Error!void {
+        for (args, 0..) |*arg, i| {
+            if (arg.* != &absent_argument) continue;
+            const own = try self.ownFunction(function) orelse {
+                arg.* = try self.arena.create(ast.Expr, .{ .integer_literal = 0 });
+                continue;
+            };
+            const parameter = &own.parameters[i];
+            if (parameter.default_sql.len == 0) {
+                const text = "function {s} needs a value for \"{s}\"";
+                return self.refuse(token, "42883", text, .{ function, parameter.name });
+            }
+            var stored: Parser = try .init(self.alloc(), parameter.default_sql, self.arena);
+            stored.catalog = self.catalog;
+            arg.* = stored.parseExpr(0) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return self.refuse(token, "XX000", "the DEFAULT of a parameter is broken", .{});
+            };
+        }
     }
 
     /// `FILTER (WHERE condition)` after a call of an aggregate, if it is there.
@@ -8491,274 +8760,194 @@ test "parse chained JSON operators" {
 
 // ── CREATE FUNCTION / DROP FUNCTION tests ─────────────────
 
-test "parse CREATE FUNCTION with scalar return" {
+test "parse CREATE FUNCTION" {
     var r = try testParseWithArena(
-        \\CREATE FUNCTION add(a INTEGER, b INTEGER)
-        \\RETURNS INTEGER
-        \\LANGUAGE sfl
-        \\AS 'a + b'
+        "CREATE FUNCTION add(a INTEGER, b NUMERIC(6, 2) DEFAULT 1 + 1, TEXT = 'x') " ++
+            "RETURNS NUMERIC(6, 2) LANGUAGE plpgsql AS 'body'",
     );
     defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqualStrings("add", func.name);
-    try std.testing.expectEqual(@as(usize, 2), func.parameters.len);
-    try std.testing.expectEqualStrings("a", func.parameters[0].name);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.parameters[0].data_type);
-    try std.testing.expectEqualStrings("b", func.parameters[1].name);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.parameters[1].data_type);
-    try std.testing.expect(func.return_type == .scalar);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.return_type.scalar);
-    try std.testing.expectEqualStrings("sfl", func.language);
-    try std.testing.expectEqualStrings("a + b", func.body);
-    try std.testing.expectEqual(ast.FunctionVolatility.vol, func.volatility);
-    try std.testing.expectEqual(false, func.or_replace);
+    const function = r.stmt.create_function;
+    try std.testing.expectEqualStrings("add", function.name);
+    try std.testing.expectEqualStrings("plpgsql", function.language);
+    try std.testing.expectEqualStrings("body", function.body);
+    try std.testing.expectEqual(ast.FunctionVolatility.vol, function.volatility);
+    try std.testing.expect(!function.or_replace and !function.is_strict);
+    const types = [_]ast.DataType{ .type_integer, .type_numeric, .type_text };
+    const names = [_][]const u8{ "a", "b", "" };
+    const defaults = [_][]const u8{ "", "1 + 1", "'x'" };
+    try std.testing.expectEqual(types.len, function.parameters.len);
+    for (function.parameters, types, names, defaults) |parameter, data_type, name, default| {
+        try std.testing.expectEqual(data_type, parameter.type.data_type);
+        try std.testing.expectEqualStrings(name, parameter.name);
+        try std.testing.expectEqualStrings(default, parameter.default_sql);
+    }
+    try std.testing.expectEqual(function.parameters[1].type, function.returns.scalar);
 }
 
-test "parse CREATE FUNCTION with SETOF return" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION get_numbers(n INTEGER)
-        \\RETURNS SETOF INTEGER
-        \\AS 'SELECT generate_series(1, n)'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqualStrings("get_numbers", func.name);
-    try std.testing.expect(func.return_type == .setof);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.return_type.setof);
+test "parse what CREATE FUNCTION returns" {
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Returns = std.meta.Tag(ast.FunctionReturn);
+    for ([_]struct { []const u8, Returns }{
+        .{ "TIMESTAMP", .scalar },
+        .{ "SETOF INTEGER", .setof },
+        .{ "TABLE(id INTEGER, name TEXT)", .table },
+        .{ "void", .nothing },
+        .{ "TRIGGER", .trigger },
+    }) |case| {
+        const create = "CREATE FUNCTION f() RETURNS {s} LANGUAGE sql AS 'SELECT 1'";
+        const sql = try std.fmt.allocPrint(arena.allocator(), create, .{case[0]});
+        var p: Parser = try .init(std.testing.allocator, sql, &arena);
+        defer p.deinit();
+        const function = (try p.parseStatement()).?.create_function;
+        try std.testing.expectEqual(0, function.parameters.len);
+        try std.testing.expectEqual(case[1], std.meta.activeTag(function.returns));
+        if (function.returns != .table) continue;
+        try std.testing.expectEqual(2, function.returns.table.len);
+        try std.testing.expectEqualStrings("name", function.returns.table[1].name);
+        try std.testing.expectEqual(.type_text, function.returns.table[1].type.data_type);
+    }
 }
 
-test "parse CREATE FUNCTION with TABLE return" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION user_info()
-        \\RETURNS TABLE(id INTEGER, name TEXT)
-        \\AS 'SELECT id, name FROM users'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqualStrings("user_info", func.name);
-    try std.testing.expect(func.return_type == .table);
-    try std.testing.expectEqual(@as(usize, 2), func.return_type.table.len);
-    try std.testing.expectEqualStrings("id", func.return_type.table[0].name);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.return_type.table[0].data_type);
-    try std.testing.expectEqualStrings("name", func.return_type.table[1].name);
-    try std.testing.expectEqual(ast.DataType.type_text, func.return_type.table[1].data_type);
+test "the body of a function can stand in the statement itself" {
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "BEGIN ATOMIC SELECT 1; END", "SELECT 1; " },
+        .{
+            "LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; VALUES (2); END;",
+            "SELECT CASE WHEN true THEN 1 END; VALUES (2); ",
+        },
+        .{ "begin atomic end", "" },
+        .{ "RETURN 1 + 2", "SELECT 1 + 2" },
+    }) |case| {
+        const create = "CREATE FUNCTION f() RETURNS INTEGER {s}";
+        const sql = try std.fmt.allocPrint(arena.allocator(), create, .{case[0]});
+        var p: Parser = try .init(std.testing.allocator, sql, &arena);
+        defer p.deinit();
+        const function = (try p.parseOnlyStatement()).?.create_function;
+        try std.testing.expectEqualStrings("sql", function.language);
+        try std.testing.expectEqualStrings(case[1], function.body);
+    }
 }
 
-test "parse CREATE OR REPLACE FUNCTION" {
-    var r = try testParseWithArena(
-        \\CREATE OR REPLACE FUNCTION double(x INTEGER)
-        \\RETURNS INTEGER
-        \\AS 'x * 2'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqualStrings("double", func.name);
-    try std.testing.expectEqual(true, func.or_replace);
-}
-
-test "parse CREATE FUNCTION with IMMUTABLE" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION square(x INTEGER)
-        \\RETURNS INTEGER
-        \\IMMUTABLE
-        \\AS 'x * x'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqual(ast.FunctionVolatility.immutable, func.volatility);
-}
-
-test "parse CREATE FUNCTION with STABLE" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION current_user_id()
-        \\RETURNS INTEGER
-        \\STABLE
-        \\AS 'SELECT id FROM users WHERE username = current_user()'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqual(ast.FunctionVolatility.stable, func.volatility);
-}
-
-test "parse CREATE FUNCTION with VOLATILE" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION random_value()
-        \\RETURNS INTEGER
-        \\VOLATILE
-        \\AS 'SELECT random()'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqual(ast.FunctionVolatility.vol, func.volatility);
-}
-
-test "parse CREATE FUNCTION with no parameters" {
-    var r = try testParseWithArena(
-        \\CREATE FUNCTION get_timestamp()
-        \\RETURNS TIMESTAMP
-        \\AS 'SELECT NOW()'
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_function);
-    const func = r.stmt.create_function;
-    try std.testing.expectEqualStrings("get_timestamp", func.name);
-    try std.testing.expectEqual(@as(usize, 0), func.parameters.len);
-    try std.testing.expectEqual(ast.DataType.type_timestamp, func.return_type.scalar);
+test "the options of CREATE FUNCTION can be in any order" {
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, ast.FunctionVolatility, bool }{
+        .{ "AS 'SELECT 1' LANGUAGE sql", .vol, false },
+        .{ "IMMUTABLE LANGUAGE sql STRICT AS 'SELECT 1'", .immutable, true },
+        .{ "STRICT AS 'SELECT 1' STABLE LANGUAGE 'sql'", .stable, true },
+        .{ "AS 'SELECT 1' RETURNS NULL ON NULL INPUT VOLATILE LANGUAGE SQL", .vol, true },
+        .{ "CALLED ON NULL INPUT COST 100 PARALLEL SAFE LANGUAGE sql AS 'SELECT 1'", .vol, false },
+    }) |case| {
+        const create = "CREATE OR REPLACE FUNCTION f(x INTEGER) RETURNS INTEGER {s}";
+        const sql = try std.fmt.allocPrint(arena.allocator(), create, .{case[0]});
+        errdefer std.log.err("{s}", .{sql});
+        var p: Parser = try .init(std.testing.allocator, sql, &arena);
+        defer p.deinit();
+        const function = (try p.parseStatement()).?.create_function;
+        try std.testing.expect(function.or_replace);
+        try std.testing.expectEqualStrings("sql", function.language);
+        try std.testing.expectEqualStrings("SELECT 1", function.body);
+        try std.testing.expectEqual(case[1], function.volatility);
+        try std.testing.expectEqual(case[2], function.is_strict);
+    }
 }
 
 test "parse DROP FUNCTION" {
-    var r = try testParseWithArena("DROP FUNCTION add");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_function);
-    const func = r.stmt.drop_function;
-    try std.testing.expectEqualStrings("add", func.name);
-    try std.testing.expectEqual(@as(usize, 0), func.param_types.len);
-    try std.testing.expectEqual(false, func.if_exists);
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, ?[]const ast.DataType, bool, bool }{
+        .{ "DROP FUNCTION add", null, false, false },
+        .{ "DROP FUNCTION IF EXISTS add", null, true, false },
+        .{ "DROP FUNCTION add()", &.{}, false, false },
+        .{ "DROP FUNCTION add(INTEGER, TEXT)", &.{ .type_integer, .type_text }, false, false },
+        .{ "DROP FUNCTION IF EXISTS add(a TEXT) CASCADE", &.{.type_text}, true, true },
+        .{ "DROP FUNCTION add RESTRICT", null, false, false },
+    }) |case| {
+        errdefer std.log.err("{s}", .{case[0]});
+        var p: Parser = try .init(std.testing.allocator, case[0], &arena);
+        defer p.deinit();
+        const function = (try p.parseStatement()).?.drop_function;
+        try std.testing.expectEqualStrings("add", function.name);
+        try std.testing.expectEqual(case[1] == null, function.parameters == null);
+        if (case[1]) |types| for (types, function.parameters.?) |data_type, parameter| {
+            try std.testing.expectEqual(data_type, parameter.type.data_type);
+        };
+        try std.testing.expectEqual(case[2], function.if_exists);
+        try std.testing.expectEqual(case[3], function.is_cascade);
+    }
 }
 
-test "parse DROP FUNCTION IF EXISTS" {
-    var r = try testParseWithArena("DROP FUNCTION IF EXISTS add");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_function);
-    const func = r.stmt.drop_function;
-    try std.testing.expectEqualStrings("add", func.name);
-    try std.testing.expectEqual(true, func.if_exists);
+test "parse CREATE TRIGGER" {
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Events = std.EnumSet(ast.TriggerEvent);
+    for ([_]struct { []const u8, ast.TriggerTiming, Events, ast.TriggerLevel }{
+        .{ "AFTER INSERT ON t FOR EACH ROW", .after, .initOne(.insert), .row },
+        .{ "INSTEAD OF INSERT ON t FOR EACH ROW", .instead_of, .initOne(.insert), .row },
+        .{ "AFTER DELETE ON t FOR EACH STATEMENT", .after, .initOne(.delete), .statement },
+        .{ "AFTER TRUNCATE ON t FOR STATEMENT", .after, .initOne(.truncate), .statement },
+        .{
+            "BEFORE INSERT OR DELETE OR UPDATE ON t FOR ROW",
+            .before,
+            .initMany(&.{ .insert, .update, .delete }),
+            .row,
+        },
+    }) |case| for ([_][]const u8{ "AS 'SELECT 1'", "EXECUTE FUNCTION f()" }) |action| {
+        const create = "CREATE TRIGGER x {s} {s}";
+        const sql = try std.fmt.allocPrint(arena.allocator(), create, .{ case[0], action });
+        errdefer std.log.err("{s}", .{sql});
+        var p: Parser = try .init(std.testing.allocator, sql, &arena);
+        defer p.deinit();
+        const trigger = (try p.parseStatement()).?.create_trigger;
+        try std.testing.expectEqualStrings("x", trigger.name);
+        try std.testing.expectEqualStrings("t", trigger.table_name);
+        try std.testing.expectEqual(case[1], trigger.timing);
+        try std.testing.expect(case[2].eql(trigger.events));
+        try std.testing.expectEqual(case[3], trigger.level);
+        try std.testing.expect(!trigger.or_replace);
+        try std.testing.expectEqual(null, trigger.when_condition);
+    };
 }
 
-test "parse DROP FUNCTION with parameter types" {
-    var r = try testParseWithArena("DROP FUNCTION add(INTEGER, INTEGER)");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_function);
-    const func = r.stmt.drop_function;
-    try std.testing.expectEqualStrings("add", func.name);
-    try std.testing.expectEqual(@as(usize, 2), func.param_types.len);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.param_types[0]);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.param_types[1]);
-}
-
-test "parse DROP FUNCTION IF EXISTS with parameter types" {
-    var r = try testParseWithArena("DROP FUNCTION IF EXISTS format(TEXT, INTEGER)");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_function);
-    const func = r.stmt.drop_function;
-    try std.testing.expectEqualStrings("format", func.name);
-    try std.testing.expectEqual(@as(usize, 2), func.param_types.len);
-    try std.testing.expectEqual(ast.DataType.type_text, func.param_types[0]);
-    try std.testing.expectEqual(ast.DataType.type_integer, func.param_types[1]);
-    try std.testing.expectEqual(true, func.if_exists);
-}
-
-test "parse CREATE TRIGGER AFTER INSERT" {
+test "parse the columns, the condition and the arguments of CREATE TRIGGER" {
     var r = try testParseWithArena(
-        "CREATE TRIGGER audit_log AFTER INSERT ON users FOR EACH ROW AS 'INSERT INTO audit " ++
-            "VALUES (NEW.id)'",
+        "CREATE OR REPLACE TRIGGER x BEFORE UPDATE OF a, b OR INSERT ON t FOR EACH ROW " ++
+            "WHEN (NEW.a < 0) EXECUTE PROCEDURE f('it''s', 2, word)",
     );
     defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqualStrings("audit_log", trig.name);
-    try std.testing.expectEqualStrings("users", trig.table_name);
-    try std.testing.expectEqual(ast.TriggerTiming.after, trig.timing);
-    try std.testing.expectEqual(ast.TriggerEvent.insert, trig.event);
-    try std.testing.expectEqual(ast.TriggerLevel.row, trig.level);
-    try std.testing.expectEqual(false, trig.or_replace);
-}
-
-test "parse CREATE TRIGGER BEFORE UPDATE OF columns" {
-    var r = try testParseWithArena(
-        "CREATE TRIGGER validate_email BEFORE UPDATE OF email, name ON users FOR EACH ROW AS " ++
-            "'SELECT check_email(NEW.email)'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqualStrings("validate_email", trig.name);
-    try std.testing.expectEqual(ast.TriggerEvent.update, trig.event);
-    try std.testing.expectEqual(@as(usize, 2), trig.update_columns.len);
-    try std.testing.expectEqualStrings("email", trig.update_columns[0]);
-    try std.testing.expectEqualStrings("name", trig.update_columns[1]);
-}
-
-test "parse CREATE TRIGGER INSTEAD OF for views" {
-    var r = try testParseWithArena(
-        "CREATE TRIGGER view_insert INSTEAD OF INSERT ON user_view FOR EACH ROW AS 'INSERT " ++
-            "INTO users VALUES (NEW.id, NEW.name)'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqual(ast.TriggerTiming.instead_of, trig.timing);
-    try std.testing.expectEqual(ast.TriggerEvent.insert, trig.event);
-}
-
-test "parse CREATE TRIGGER with WHEN condition" {
-    var r = try testParseWithArena(
-        "CREATE TRIGGER check_balance BEFORE UPDATE ON accounts FOR EACH ROW WHEN " ++
-            "(NEW.balance < 0) AS 'SELECT RAISE(ABORT)'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expect(trig.when_condition != null);
-}
-
-test "parse CREATE OR REPLACE TRIGGER" {
-    var r = try testParseWithArena(
-        "CREATE OR REPLACE TRIGGER audit_update AFTER UPDATE ON users FOR EACH ROW AS " ++
-            "'INSERT INTO audit VALUES (OLD.id, NEW.id)'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqual(true, trig.or_replace);
-}
-
-test "parse CREATE TRIGGER FOR EACH STATEMENT" {
-    var r = try testParseWithArena(
-        "CREATE TRIGGER cascade_delete AFTER DELETE ON departments FOR EACH STATEMENT AS " ++
-            "'DELETE FROM employees WHERE dept_id = OLD.id'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqual(ast.TriggerLevel.statement, trig.level);
+    const trigger = r.stmt.create_trigger;
+    try std.testing.expect(trigger.or_replace);
+    try std.testing.expect(trigger.events.eql(.initMany(&.{ .insert, .update })));
+    try std.testing.expectEqual(2, trigger.update_columns.len);
+    try std.testing.expectEqualStrings("a", trigger.update_columns[0]);
+    try std.testing.expectEqualStrings("b", trigger.update_columns[1]);
+    try std.testing.expectEqualStrings("NEW.a < 0", trigger.when_condition_sql.?);
+    const function = trigger.action.function;
+    try std.testing.expectEqualStrings("f", function.name);
+    try std.testing.expectEqual(3, function.arguments.len);
+    for (function.arguments, [_][]const u8{ "it's", "2", "word" }) |argument, expected| {
+        try std.testing.expectEqualStrings(expected, argument);
+    }
 }
 
 test "parse DROP TRIGGER" {
-    var r = try testParseWithArena("DROP TRIGGER audit_log");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_trigger);
-    const trig = r.stmt.drop_trigger;
-    try std.testing.expectEqualStrings("audit_log", trig.name);
-    try std.testing.expectEqual(false, trig.if_exists);
-}
-
-test "parse DROP TRIGGER IF EXISTS with table name" {
-    var r = try testParseWithArena("DROP TRIGGER IF EXISTS audit_log ON users");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_trigger);
-    const trig = r.stmt.drop_trigger;
-    try std.testing.expectEqualStrings("audit_log", trig.name);
-    try std.testing.expectEqualStrings("users", trig.table_name.?);
-    try std.testing.expectEqual(true, trig.if_exists);
-}
-
-test "parse CREATE TRIGGER TRUNCATE event" {
-    var r = try testParseWithArena(
-        "CREATE TRIGGER log_truncate AFTER TRUNCATE ON sensitive_data FOR EACH STATEMENT AS " ++
-            "'INSERT INTO security_log VALUES (NOW())'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_trigger);
-    const trig = r.stmt.create_trigger;
-    try std.testing.expectEqual(ast.TriggerEvent.truncate, trig.event);
+    var arena: ast.AstArena = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, ?[]const u8, bool }{
+        .{ "DROP TRIGGER x", null, false },
+        .{ "DROP TRIGGER IF EXISTS x ON t", "t", true },
+        .{ "DROP TRIGGER x ON t CASCADE", "t", false },
+    }) |case| {
+        var p: Parser = try .init(std.testing.allocator, case[0], &arena);
+        defer p.deinit();
+        const trigger = (try p.parseStatement()).?.drop_trigger;
+        try std.testing.expectEqualStrings("x", trigger.name);
+        try std.testing.expectEqualDeep(case[1], trigger.table_name);
+        try std.testing.expectEqual(case[2], trigger.if_exists);
+    }
 }
 
 test "parse ALTER TRIGGER ENABLE" {

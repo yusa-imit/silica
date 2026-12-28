@@ -18,7 +18,9 @@ fn isOwnType(comptime T: type) bool {
 /// `mapper` is a pointer to a type with `Error` and `expr`, which gets the outermost expressions
 /// and calls `children` for those inside them. `enters_queries` tells whether the expressions of
 /// queries inside expressions belong to it. With `setOperation`, it gets the set operations too,
-/// after the queries inside them.
+/// after the queries inside them. With `resultColumns`, it can give the whole list behind SELECT
+/// or RETURNING, or null to be asked about the expressions, and with `rowOfValues` each row behind
+/// VALUES.
 pub fn map(
     arena: Allocator,
     mapper: anytype,
@@ -39,8 +41,19 @@ pub fn map(
                 }
                 return copy;
             }
+            if (T == []const ast.ResultColumn and @hasDecl(@TypeOf(mapper.*), "resultColumns")) {
+                if (try mapper.resultColumns(value)) |own| return own;
+            }
             const copy = try arena.alloc(pointer.child, value.len);
-            for (copy, value) |*to, from| to.* = try map(arena, mapper, pointer.child, from);
+            const has_rows = T == []const []const *const Expr and
+                @hasDecl(@TypeOf(mapper.*), "rowOfValues");
+            for (copy, value) |*to, from| {
+                if (has_rows) if (try mapper.rowOfValues(from)) |own| {
+                    to.* = own;
+                    continue;
+                };
+                to.* = try map(arena, mapper, pointer.child, from);
+            }
             return copy;
         },
         .optional => |optional| {

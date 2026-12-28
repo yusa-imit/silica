@@ -556,7 +556,7 @@ pub const Analyzer = struct {
             .create_schema, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},
-            .alter_domain, .drop_domain => {},
+            .alter_domain, .drop_domain, .do_block => {},
             .create_function => |s| self.analyzeCreateFunction(&s),
             .drop_function => |s| self.analyzeDropFunction(&s),
             .create_trigger => |s| self.analyzeCreateTrigger(&s),
@@ -1327,73 +1327,28 @@ pub const Analyzer = struct {
             return;
         }
 
-        // Validate parameter names are unique
-        for (stmt.parameters, 0..) |param, i| {
-            if (param.name.len == 0) {
-                self.addError(.invalid_expression, "parameter name cannot be empty", .{});
-            }
-            for (stmt.parameters[i + 1 ..]) |other| {
-                if (std.ascii.eqlIgnoreCase(param.name, other.name)) {
-                    self.addError(
-                        .duplicate_alias,
-                        "duplicate parameter name: '{s}'",
-                        .{param.name},
-                    );
-                    break;
-                }
-            }
-        }
-
-        // Validate return type for table returns has at least one column
-        switch (stmt.return_type) {
-            .table => |cols| {
-                if (cols.len == 0) {
-                    self.addError(
-                        .invalid_expression,
-                        "RETURNS TABLE must have at least one column",
-                        .{},
-                    );
-                }
-                // Check for duplicate column names in table return type
-                for (cols, 0..) |col, i| {
-                    if (col.name.len == 0) {
-                        self.addError(
-                            .invalid_expression,
-                            "column name cannot be empty in RETURNS TABLE",
-                            .{},
-                        );
-                    }
-                    for (cols[i + 1 ..]) |other| {
-                        if (std.ascii.eqlIgnoreCase(col.name, other.name)) {
-                            self.addError(
-                                .duplicate_alias,
-                                "duplicate column name in RETURNS TABLE: '{s}'",
-                                .{col.name},
-                            );
-                            break;
-                        }
-                    }
-                }
-            },
-            .scalar, .setof => {},
-        }
-
-        // Validate language is supported (currently only "sfl")
-        if (!std.ascii.eqlIgnoreCase(stmt.language, "sfl")) {
-            self.addError(
-                .invalid_expression,
-                "unsupported language: '{s}' (only 'sfl' is supported)",
-                .{stmt.language},
-            );
-        }
-
-        // Validate function body is not empty
-        if (stmt.body.len == 0) {
-            self.addError(.invalid_expression, "function body cannot be empty", .{});
+        self.checkFunctionNames(stmt.parameters, "parameter name \"{s}\" used more than once");
+        if (stmt.returns == .table) {
+            const text = "column name \"{s}\" used more than once";
+            self.checkFunctionNames(stmt.returns.table, text);
         }
 
         // Note: We don't validate if function already exists here (unless or_replace=false)
         // The catalog layer will handle existence checks during execution
+    }
+
+    fn checkFunctionNames(
+        self: *Analyzer,
+        parameters: []const ast.FunctionParam,
+        comptime text: []const u8,
+    ) void {
+        for (parameters, 0..) |*parameter, i| {
+            if (parameter.name.len == 0) continue;
+            for (parameters[0..i]) |*before| {
+                if (!std.ascii.eqlIgnoreCase(parameter.name, before.name)) continue;
+                self.addError(.duplicate_alias, text, .{parameter.name});
+            }
+        }
     }
 
     fn analyzeDropFunction(self: *Analyzer, stmt: *const ast.DropFunctionStmt) void {
@@ -1421,7 +1376,7 @@ pub const Analyzer = struct {
 
         // Validate UPDATE OF columns (only valid for UPDATE events)
         if (stmt.update_columns.len > 0) {
-            if (stmt.event != .update) {
+            if (!stmt.events.contains(.update)) {
                 self.addError(
                     .invalid_expression,
                     "OF column_list is only allowed for UPDATE triggers",
@@ -2153,6 +2108,7 @@ pub const Analyzer = struct {
             .row_constructor => |elements| {
                 for (elements) |elem| self.analyzeExpr(elem);
             },
+            .record => |record| for (record.values) |value| self.analyzeExpr(value),
             .bind_parameter => {},
         }
     }
@@ -3225,7 +3181,7 @@ test "CREATE FUNCTION: valid scalar function passes" {
 
     var analyzer = try parseAndAnalyze(
         allocator,
-        "CREATE FUNCTION add(x INTEGER, y INTEGER) RETURNS INTEGER LANGUAGE sfl AS 'RETURN x " ++
+        "CREATE FUNCTION add(x INTEGER, y INTEGER) RETURNS INTEGER LANGUAGE sql AS 'RETURN x " ++
             "+ y;';",
         schema.provider(),
     );
@@ -3241,7 +3197,7 @@ test "CREATE FUNCTION: valid table return function passes" {
 
     var analyzer = try parseAndAnalyze(
         allocator,
-        "CREATE FUNCTION get_users() RETURNS TABLE (id INTEGER, name TEXT) LANGUAGE sfl AS " ++
+        "CREATE FUNCTION get_users() RETURNS TABLE (id INTEGER, name TEXT) LANGUAGE sql AS " ++
             "'SELECT id, name FROM users;';",
         schema.provider(),
     );
@@ -3258,7 +3214,7 @@ test "CREATE FUNCTION: valid setof return function passes" {
     var analyzer = try parseAndAnalyze(
         allocator,
         "CREATE FUNCTION generate_series(start INTEGER, stop INTEGER) RETURNS SETOF INTEGER " ++
-            "LANGUAGE sfl AS 'RETURN start;';",
+            "LANGUAGE sql AS 'RETURN start;';",
         schema.provider(),
     );
     defer analyzer.deinit();
@@ -3273,7 +3229,7 @@ test "CREATE FUNCTION: duplicate parameter names fails" {
 
     var analyzer = try parseAndAnalyze(
         allocator,
-        "CREATE FUNCTION bad(x INTEGER, x TEXT) RETURNS INTEGER LANGUAGE sfl AS 'RETURN x;';",
+        "CREATE FUNCTION bad(x INTEGER, x TEXT) RETURNS INTEGER LANGUAGE sql AS 'RETURN x;';",
         schema.provider(),
     );
     defer analyzer.deinit();
@@ -3284,26 +3240,6 @@ test "CREATE FUNCTION: duplicate parameter names fails" {
         if (err.kind == .duplicate_alias) found_duplicate = true;
     }
     try std.testing.expect(found_duplicate);
-}
-
-test "CREATE FUNCTION: empty table return fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    var analyzer = try parseAndAnalyze(
-        allocator,
-        "CREATE FUNCTION bad() RETURNS TABLE () LANGUAGE sfl AS 'SELECT 1;';",
-        schema.provider(),
-    );
-    defer analyzer.deinit();
-
-    try std.testing.expect(analyzer.hasErrors());
-    var found_invalid = false;
-    for (analyzer.errors.items) |err| {
-        if (err.kind == .invalid_expression) found_invalid = true;
-    }
-    try std.testing.expect(found_invalid);
 }
 
 test "CREATE FUNCTION: duplicate column names in table return fails" {
@@ -3313,7 +3249,7 @@ test "CREATE FUNCTION: duplicate column names in table return fails" {
 
     var analyzer = try parseAndAnalyze(
         allocator,
-        "CREATE FUNCTION bad() RETURNS TABLE (x INTEGER, x TEXT) LANGUAGE sfl AS 'SELECT 1, 2;';",
+        "CREATE FUNCTION bad() RETURNS TABLE (x INTEGER, x TEXT) LANGUAGE sql AS 'SELECT 1, 2;';",
         schema.provider(),
     );
     defer analyzer.deinit();
@@ -3324,26 +3260,6 @@ test "CREATE FUNCTION: duplicate column names in table return fails" {
         if (err.kind == .duplicate_alias) found_duplicate = true;
     }
     try std.testing.expect(found_duplicate);
-}
-
-test "CREATE FUNCTION: unsupported language fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    var analyzer = try parseAndAnalyze(
-        allocator,
-        "CREATE FUNCTION bad() RETURNS INTEGER LANGUAGE plpgsql AS 'BEGIN RETURN 1; END;';",
-        schema.provider(),
-    );
-    defer analyzer.deinit();
-
-    try std.testing.expect(analyzer.hasErrors());
-    var found_invalid = false;
-    for (analyzer.errors.items) |err| {
-        if (err.kind == .invalid_expression) found_invalid = true;
-    }
-    try std.testing.expect(found_invalid);
 }
 
 test "DROP FUNCTION: valid drop passes" {

@@ -17,6 +17,7 @@ const Entry = function.Entry;
 pub const Error = function.Error;
 const Node = json.Node;
 const executor = @import("executor.zig");
+const Record = @import("record.zig").Record;
 const Row = executor.Row;
 const Value = executor.Value;
 
@@ -153,6 +154,7 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
             }
             return writer.writeByte(']');
         },
+        .record => |record| return writeRecord(gpa, writer, record, false),
         else => {},
     }
     const text = try cast.format(gpa, value);
@@ -174,8 +176,26 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
     try json.writeString(writer, with_minutes);
 }
 
-/// Writes the columns of a table that a row has, as an object. False if it has none. PostgreSQL
-/// puts each column on a line of its own if the object has to be pretty.
+/// Writes a row as an object. PostgreSQL puts each field on a line of its own if the object has to
+/// be pretty, but not those of the rows in it.
+pub fn writeRecord(
+    gpa: Allocator,
+    writer: *Writer,
+    record: Record,
+    is_pretty: bool,
+) (Writer.Error || Error)!void {
+    try writer.writeByte('{');
+    var names = record.fieldNames();
+    for (record.values, 0..) |value, i| {
+        if (i > 0) try writer.writeAll(if (is_pretty) ",\n " else ",");
+        try json.writeString(writer, names.next());
+        try writer.writeByte(':');
+        try writeValue(gpa, writer, value);
+    }
+    try writer.writeByte('}');
+}
+
+/// Writes the columns of a table that a row has, as an object. False if it has none.
 pub fn writeRow(
     gpa: Allocator,
     writer: *Writer,

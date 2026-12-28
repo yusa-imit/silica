@@ -73,7 +73,6 @@ const Search = struct {
             error.OutOfMemory => EngineError.OutOfMemory,
             else => EngineError.StorageError,
         };
-        defer function.deinit();
         return switch (function.volatility) {
             .immutable => false,
             .stable => self.span == .always,

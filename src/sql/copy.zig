@@ -428,9 +428,10 @@ const Rows = struct {
     fn writeRow(self: *Rows, arena: *ast.AstArena, row: []Value) EngineError!void {
         const db = self.db;
         const load = self.load;
-        try db.checkNewRow(arena.allocator(), self.target, row);
-        const rows = [_]ChangedRow{.{ .old = null, .new = row }};
-        _ = try self.triggers.beforeRows(&rows);
+        const proposed: ChangedRow = .{ .old = null, .new = row };
+        const gpa = arena.allocator();
+        const values = try self.triggers.complete(gpa, self.target, proposed, row) orelse return;
+        const rows = [_]ChangedRow{.{ .old = null, .new = values }};
         const written = try db.insertRows(arena, self.target, &rows, null, self.triggers);
         load.count += 1;
         if (self.keeps_rows) try load.changes.appendSlice(load.kept.allocator(), written);

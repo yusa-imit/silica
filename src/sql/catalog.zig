@@ -12,11 +12,16 @@ const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
 const enumeration_mod = @import("enumeration.zig");
+const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
 const sequence_text = @import("sequence_text.zig");
 const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
 const count16 = table_record.count16;
+const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
+const stored_trigger = @import("stored_trigger.zig");
+const StoredTrigger = stored_trigger.StoredTrigger;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -99,6 +104,8 @@ pub const ColumnType = enum(u8) {
     timestamptz = 0x11,
     /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
     @"enum" = 0x12,
+    /// A row as one value, which no column can have.
+    record = 0x13,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -648,8 +655,8 @@ pub const Catalog = struct {
     pages: *Pages,
     /// Opaque pointer to SubqueryEvaluator vtable (set by Database after construction).
     subquery_evaluator: ?*anyopaque = null,
-    /// How many functions of the database are running, each called by the one before.
-    function_depth: u16 = 0,
+    /// What the functions and triggers that are running have taken of the stack.
+    stack_depth: StackDepth = .{},
     /// The ID of the current transaction, or 0 if there is none or it has changed nothing. Set by
     /// `Database`.
     transaction: u64 = 0,
@@ -657,18 +664,20 @@ pub const Catalog = struct {
     transaction_time: ?i64 = null,
     /// How often a table has changed its columns or its indexes, or could have.
     table_version: u64 = 0,
-    /// Whether a view or a function that takes numbers from a sequence, or sets one, has been named
-    /// since `Database` has set this to false.
-    changes_sequences: bool = false,
+    /// What the views and functions do that have been named since `Database` has cleared this.
+    effects: Effects = .{},
     /// The enumerations that somebody has asked for, by their names. Those that have changed since
     /// stay in the arena, for the statements that know them.
     enumerations: std.StringHashMapUnmanaged(KnownType) = .empty,
     types_arena: std.heap.ArenaAllocator,
     /// As `enumerations`.
     domains: std.StringHashMapUnmanaged(KnownDomain) = .empty,
+    /// As `enumerations`.
+    functions: std.StringHashMapUnmanaged(KnownFunction) = .empty,
 
     const KnownType = struct { record: []const u8, enumeration: *const Enumeration };
     const KnownDomain = struct { record: []const u8, domain: *const Domain };
+    const KnownFunction = struct { record: []const u8, function: *const StoredFunction };
 
     /// The catalog of a database that has one, if only an empty one.
     pub fn open(allocator: Allocator, pages: *Pages) Catalog {
@@ -683,6 +692,7 @@ pub const Catalog = struct {
     pub fn close(self: *Catalog) void {
         self.enumerations.deinit(self.allocator);
         self.domains.deinit(self.allocator);
+        self.functions.deinit(self.allocator);
         self.types_arena.deinit();
     }
 
@@ -758,12 +768,7 @@ pub const Catalog = struct {
     pub fn hasRules(self: *Catalog, arena: Allocator, table_name: []const u8) !bool {
         if (try self.isRLSEnabled(table_name)) return true;
         if ((try self.listPoliciesForTable(arena, table_name)).len > 0) return true;
-        for (try self.listTriggers(arena)) |name| {
-            const trigger = try self.getTrigger(name);
-            defer trigger.deinit();
-            if (std.mem.eql(u8, trigger.table_name, table_name)) return true;
-        }
-        return false;
+        return (try self.triggersOf(arena, table_name)).len > 0;
     }
 
     fn dropPoliciesOf(self: *Catalog, table_name: []const u8) !void {
@@ -776,16 +781,10 @@ pub const Catalog = struct {
     }
 
     fn dropTriggersOf(self: *Catalog, table_name: []const u8) !void {
-        const names = try self.listTriggers(self.allocator);
-        defer {
-            for (names) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-        for (names) |name| {
-            const trigger = try self.getTrigger(name);
-            defer trigger.deinit();
-            if (std.mem.eql(u8, trigger.table_name, table_name)) try self.dropTrigger(name, true);
-        }
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const triggers = try self.triggersOf(arena.allocator(), table_name);
+        for (triggers) |trigger| try self.dropTrigger(trigger);
     }
 
     /// Store a new definition of a table under its name, and free the trees of the old one that it
@@ -1449,7 +1448,7 @@ pub const Catalog = struct {
 
         const sql_text = try self.allocator.dupe(u8, value[offset..]);
         errdefer self.allocator.free(sql_text);
-        try self.noteSequences(sql_text);
+        try self.noteEffects(sql_text);
 
         return .{
             .name = try self.allocator.dupe(u8, name),
@@ -1699,56 +1698,6 @@ pub const Catalog = struct {
 
     // ── Stored Functions ───────────────────────
 
-    /// Function metadata stored in catalog.
-    pub const FunctionInfo = struct {
-        name: []const u8,
-        parameters: []const FunctionParamInfo,
-        return_type: FunctionReturnInfo,
-        language: []const u8,
-        body: []const u8,
-        volatility: ast.FunctionVolatility,
-        allocator: Allocator,
-
-        pub fn deinit(self: FunctionInfo) void {
-            self.allocator.free(self.name);
-            for (self.parameters) |param| {
-                self.allocator.free(param.name);
-            }
-            self.allocator.free(self.parameters);
-            switch (self.return_type) {
-                .scalar => {},
-                .setof => {},
-                .table => |cols| {
-                    for (cols) |col| {
-                        self.allocator.free(col.name);
-                    }
-                    self.allocator.free(cols);
-                },
-            }
-            self.allocator.free(self.language);
-            self.allocator.free(self.body);
-        }
-    };
-
-    /// Function parameter metadata (simplified from AST).
-    pub const FunctionParamInfo = struct {
-        name: []const u8,
-        data_type: ast.DataType,
-    };
-
-    /// Function return type metadata (simplified from AST).
-    pub const FunctionReturnInfo = union(enum) {
-        scalar: ast.DataType,
-        setof: ast.DataType,
-        table: []const FunctionTableColumn,
-    };
-
-    /// Table function column metadata.
-    pub const FunctionTableColumn = struct {
-        name: []const u8,
-        data_type: ast.DataType,
-    };
-
     fn makeFunctionKey(self: *Catalog, name: []const u8) ![]u8 {
         const prefix = "func:";
         const key = try self.allocator.alloc(u8, prefix.len + name.len);
@@ -1760,7 +1709,7 @@ pub const Catalog = struct {
     /// Create or replace a stored function.
     pub fn createFunction(
         self: *Catalog,
-        stmt: ast.CreateFunctionStmt,
+        stmt: *const ast.CreateFunctionStmt,
     ) !void {
         const key = try self.makeFunctionKey(stmt.name);
         defer self.allocator.free(key);
@@ -1783,240 +1732,52 @@ pub const Catalog = struct {
             }
         }
 
-        // Serialize function metadata:
-        // [param_count: u16]
-        // for each param:
-        //   [name_len: u16][name_bytes...][data_type: u8]
-        // [return_type_tag: u8]
-        // if return_type is scalar/setof:
-        //   [data_type: u8]
-        // if return_type is table:
-        //   [col_count: u16]
-        //   for each col:
-        //     [name_len: u16][name_bytes...][data_type: u8]
-        // [language_len: u16][language_bytes...]
-        // [body_len: u32][body_bytes...]
-        // [volatility: u8]
-
-        var total_size: usize = 2; // param_count
-
-        // Parameters
-        for (stmt.parameters) |param| {
-            total_size += 2 + param.name.len + 1; // name_len + name + data_type
-        }
-
-        // Return type
-        total_size += 1; // return_type_tag
-        switch (stmt.return_type) {
-            .scalar, .setof => total_size += 1, // data_type
-            .table => |cols| {
-                total_size += 2; // col_count
-                for (cols) |col| {
-                    // name_len + name + has_type + data_type
-                    total_size += 2 + col.name.len + 1 + 1;
-                }
-            },
-        }
-
-        // Language
-        total_size += 2 + stmt.language.len;
-
-        // Body
-        total_size += 4 + stmt.body.len;
-
-        // Volatility
-        total_size += 1;
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-
-        // Serialize parameters
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.parameters.len), .little);
-        offset += 2;
-        for (stmt.parameters) |param| {
-            std.mem.writeInt(u16, data[offset..][0..2], try count16(param.name.len), .little);
-            offset += 2;
-            @memcpy(data[offset..][0..param.name.len], param.name);
-            offset += param.name.len;
-            data[offset] = @backingInt(param.data_type);
-            offset += 1;
-        }
-
-        // Serialize return type
-        data[offset] = @backingInt(stmt.return_type);
-        offset += 1;
-        switch (stmt.return_type) {
-            .scalar => |dt| {
-                data[offset] = @backingInt(dt);
-                offset += 1;
-            },
-            .setof => |dt| {
-                data[offset] = @backingInt(dt);
-                offset += 1;
-            },
-            .table => |cols| {
-                std.mem.writeInt(u16, data[offset..][0..2], try count16(cols.len), .little);
-                offset += 2;
-                for (cols) |col| {
-                    std.mem.writeInt(u16, data[offset..][0..2], try count16(col.name.len), .little);
-                    offset += 2;
-                    @memcpy(data[offset..][0..col.name.len], col.name);
-                    offset += col.name.len;
-                    // Store whether type is present
-                    data[offset] = if (col.data_type != null) 1 else 0;
-                    offset += 1;
-                    // Store type value (default to untyped if null)
-                    const dt = col.data_type orelse .type_integer;
-                    data[offset] = @backingInt(dt);
-                    offset += 1;
-                }
-            },
-        }
-
-        // Serialize language
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.language.len), .little);
-        offset += 2;
-        @memcpy(data[offset..][0..stmt.language.len], stmt.language);
-        offset += stmt.language.len;
-
-        // Serialize body
-        std.mem.writeInt(u32, data[offset..][0..4], @intCast(stmt.body.len), .little);
-        offset += 4;
-        @memcpy(data[offset..][0..stmt.body.len], stmt.body);
-        offset += stmt.body.len;
-
-        // Serialize volatility
-        data[offset] = @backingInt(stmt.volatility);
-
-        try self.tree.insert(key, data);
+        const record = try stored_function.write(self.allocator, stmt);
+        defer self.allocator.free(record);
+        try self.tree.insert(key, record);
     }
 
-    /// Retrieve function metadata by name. Caller must call FunctionInfo.deinit().
-    pub fn getFunction(self: *Catalog, name: []const u8) !FunctionInfo {
-        const key = try self.makeFunctionKey(name);
-        defer self.allocator.free(key);
-
-        const value = try self.tree.get(self.allocator, key) orelse
-            return CatalogError.TypeNotFound; // Reuse error for "not found"
-        defer self.allocator.free(value);
-
-        if (value.len < 2) return CatalogError.InvalidSchemaData;
-
-        var offset: usize = 0;
-
-        // Deserialize parameters
-        const param_count = std.mem.readInt(u16, value[offset..][0..2], .little);
-        offset += 2;
-
-        const params = try self.allocator.alloc(FunctionParamInfo, param_count);
-        var allocated_params: usize = 0;
-        errdefer {
-            for (params[0..allocated_params]) |p| self.allocator.free(p.name);
-            self.allocator.free(params);
+    /// The result is valid until `close`.
+    pub fn getFunction(self: *Catalog, name: []const u8) anyerror!*const StoredFunction {
+        const record = try self.getEntry(self.allocator, .function, name) orelse
+            return CatalogError.TypeNotFound;
+        defer self.allocator.free(record);
+        const known = self.functions.getPtr(name);
+        if (known) |found| {
+            const is_same = std.mem.eql(u8, found.record, record);
+            if (is_same and try self.hasTypesOf(found.function)) return found.function;
         }
+        const arena = self.types_arena.allocator();
+        const own_name = if (known) |found| found.function.name else try arena.dupe(u8, name);
+        const function = try stored_function.read(arena, self, own_name, record);
+        const kept = try arena.dupe(u8, record);
+        try self.functions.put(self.allocator, own_name, .{
+            .record = kept,
+            .function = function,
+        });
+        return function;
+    }
 
-        for (0..param_count) |i| {
-            if (offset + 2 > value.len) return CatalogError.InvalidSchemaData;
-            const name_len = std.mem.readInt(u16, value[offset..][0..2], .little);
-            offset += 2;
-            if (offset + name_len > value.len) return CatalogError.InvalidSchemaData;
-            const param_name = try self.allocator.dupe(u8, value[offset..][0..name_len]);
-            offset += name_len;
-            if (offset >= value.len) return CatalogError.InvalidSchemaData;
-            const param_type: ast.DataType = @fromBackingInt(@intCast(value[offset]));
-            offset += 1;
-            params[i] = .{ .name = param_name, .data_type = param_type };
-            allocated_params += 1;
+    /// Whether the types of a function that a user has made are still the ones that it has.
+    fn hasTypesOf(self: *Catalog, function: *const StoredFunction) !bool {
+        for (function.parameters) |*parameter| {
+            if (!try self.isCurrent(&parameter.type.modifier)) return false;
         }
-
-        // Deserialize return type
-        if (offset >= value.len) return CatalogError.InvalidSchemaData;
-        const return_tag_byte = value[offset];
-        offset += 1;
-
-        // We need to know the enum tag values for FunctionReturn
-        // Looking at ast.zig, FunctionReturn is: scalar=0, table=1, setof=2 (auto-numbered)
-        const return_type: FunctionReturnInfo = blk: {
-            if (return_tag_byte == 0) { // scalar
-                if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                const dt: ast.DataType = @fromBackingInt(@intCast(value[offset]));
-                offset += 1;
-                break :blk .{ .scalar = dt };
-            } else if (return_tag_byte == 1) { // table
-                if (offset + 2 > value.len) return CatalogError.InvalidSchemaData;
-                const col_count = std.mem.readInt(u16, value[offset..][0..2], .little);
-                offset += 2;
-
-                const cols = try self.allocator.alloc(FunctionTableColumn, col_count);
-                var allocated_cols: usize = 0;
-                errdefer {
-                    for (cols[0..allocated_cols]) |c| self.allocator.free(c.name);
-                    self.allocator.free(cols);
-                }
-
-                for (0..col_count) |i| {
-                    if (offset + 2 > value.len) return CatalogError.InvalidSchemaData;
-                    const col_name_len = std.mem.readInt(u16, value[offset..][0..2], .little);
-                    offset += 2;
-                    if (offset + col_name_len > value.len) return CatalogError.InvalidSchemaData;
-                    const col_name = try self.allocator.dupe(u8, value[offset..][0..col_name_len]);
-                    offset += col_name_len;
-                    // Read has_type flag
-                    if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                    _ = value[offset]; // has_type flag (currently unused)
-                    offset += 1;
-                    // Read data_type value
-                    if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                    const col_type: ast.DataType = @fromBackingInt(@intCast(value[offset]));
-                    offset += 1;
-                    cols[i] = .{ .name = col_name, .data_type = col_type };
-                    allocated_cols += 1;
-                }
-
-                break :blk .{ .table = cols };
-            } else if (return_tag_byte == 2) { // setof
-                if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                const dt: ast.DataType = @fromBackingInt(@intCast(value[offset]));
-                offset += 1;
-                break :blk .{ .setof = dt };
-            } else {
-                return CatalogError.InvalidSchemaData;
-            }
+        return switch (function.result) {
+            .value, .values => |*own| self.isCurrent(&own.modifier),
+            .rows => |columns| for (columns) |*column| {
+                if (!try self.isCurrent(&column.type.modifier)) break false;
+            } else true,
+            .nothing, .trigger => true,
         };
+    }
 
-        // Deserialize language
-        if (offset + 2 > value.len) return CatalogError.InvalidSchemaData;
-        const language_len = std.mem.readInt(u16, value[offset..][0..2], .little);
-        offset += 2;
-        if (offset + language_len > value.len) return CatalogError.InvalidSchemaData;
-        const language = try self.allocator.dupe(u8, value[offset..][0..language_len]);
-        errdefer self.allocator.free(language);
-        offset += language_len;
-
-        // Deserialize body
-        if (offset + 4 > value.len) return CatalogError.InvalidSchemaData;
-        const body_len = std.mem.readInt(u32, value[offset..][0..4], .little);
-        offset += 4;
-        if (offset + body_len > value.len) return CatalogError.InvalidSchemaData;
-        const body = try self.allocator.dupe(u8, value[offset..][0..body_len]);
-        errdefer self.allocator.free(body);
-        offset += body_len;
-
-        // Deserialize volatility
-        if (offset >= value.len) return CatalogError.InvalidSchemaData;
-        const volatility: ast.FunctionVolatility = @fromBackingInt(@intCast(value[offset]));
-
-        return .{
-            .name = try self.allocator.dupe(u8, name),
-            .parameters = params,
-            .return_type = return_type,
-            .language = language,
-            .body = body,
-            .volatility = volatility,
-            .allocator = self.allocator,
-        };
+    fn isCurrent(self: *Catalog, modifier: *const TypeModifier) !bool {
+        if (modifier.typeName().len == 0) return true;
+        var now = modifier.*;
+        self.addOwnType(&now, modifier.typeName()) catch |err|
+            return if (err == error.InvalidSchemaData) false else err;
+        return std.meta.eql(now, modifier.*);
     }
 
     /// Drop a stored function.
@@ -2033,43 +1794,52 @@ pub const Catalog = struct {
         }
     }
 
-    /// Sets `changes_sequences` if the SQL of a view or a function changes one, or calls a function
-    /// that does.
-    fn noteSequences(self: *Catalog, sql: []const u8) !void {
-        if (self.changes_sequences) return;
+    /// What a query does because of what it names.
+    pub const Effects = struct {
+        /// Takes numbers from a sequence, or sets one.
+        changes_sequences: bool = false,
+        /// Calls a function that may change rows. That includes functions which only have a word of
+        /// a statement that does.
+        calls_writer: bool = false,
+        /// Calls a function that reads tables as they are at that time.
+        calls_reader: bool = false,
+    };
+
+    /// Adds what the SQL of a view does to `effects`, with the functions that it calls.
+    fn noteEffects(self: *Catalog, sql: []const u8) !void {
+        const effects = &self.effects;
+        if (effects.calls_writer) return;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         var functions: std.StringArrayHashMapUnmanaged(void) = .empty;
         var next: usize = 0;
         var text = sql;
         while (true) : (next += 1) {
-            if (sequence_text.mayChangeSequences(text)) self.changes_sequences = true;
-            if (self.changes_sequences) return;
+            if (sequence_text.mayChangeSequences(text)) effects.changes_sequences = true;
             try sequence_text.addCalls(arena.allocator(), text, &functions);
             while (next < functions.count()) : (next += 1) {
-                const name = functions.keys()[next];
-                text = try self.functionBody(arena.allocator(), name) orelse continue;
+                const function = self.getFunction(functions.keys()[next]) catch |err| switch (err) {
+                    CatalogError.TypeNotFound => continue,
+                    else => return err,
+                };
+                text = function.body;
+                if (function.canWrite() and sequence_text.mayChangeRows(text)) {
+                    effects.calls_writer = true;
+                    return;
+                }
+                const is_reader = function.canWrite() and sequence_text.mayReadRows(text);
+                if (is_reader) effects.calls_reader = true;
                 break;
             } else return;
         }
     }
 
-    /// The SQL of a function, or null if the database has none with this name.
-    fn functionBody(self: *Catalog, arena: Allocator, name: []const u8) !?[]const u8 {
-        const function = self.getFunction(name) catch |err| switch (err) {
-            CatalogError.TypeNotFound => return null,
-            else => return err,
-        };
-        defer function.deinit();
-        return try arena.dupe(u8, function.body);
-    }
-
-    /// Whether a statement can call a function. If the function changes a sequence, this notes it.
+    /// Whether a statement can call a function. If it does, `effects` has what the function does.
     pub fn callsFunction(self: *Catalog, name: []const u8) !bool {
         if (!try self.functionExists(name)) return false;
         const call = try std.fmt.allocPrint(self.allocator, "\"{s}\"(", .{name});
         defer self.allocator.free(call);
-        try self.noteSequences(call);
+        try self.noteEffects(call);
         return true;
     }
 
@@ -2118,458 +1888,76 @@ pub const Catalog = struct {
 
     // ── Triggers ─────────────────────────
 
-    /// Trigger metadata stored in catalog.
-    pub const TriggerInfo = struct {
-        name: []const u8,
-        table_name: []const u8,
-        timing: ast.TriggerTiming,
-        event: ast.TriggerEvent,
-        update_columns: []const []const u8, // For UPDATE OF col1, col2, ...
-        level: ast.TriggerLevel,
-        when_condition: ?[]const u8, // Serialized WHEN condition (optional)
-        body: []const u8,
-        enabled: bool, // Trigger activation state
-        allocator: Allocator,
-
-        pub fn deinit(self: TriggerInfo) void {
-            self.allocator.free(self.name);
-            self.allocator.free(self.table_name);
-            for (self.update_columns) |col| {
-                self.allocator.free(col);
-            }
-            self.allocator.free(self.update_columns);
-            if (self.when_condition) |cond| {
-                self.allocator.free(cond);
-            }
-            self.allocator.free(self.body);
-        }
-    };
-
-    fn makeTriggerKey(self: *Catalog, name: []const u8) ![]u8 {
-        const prefix = "trig:";
-        const key = try self.allocator.alloc(u8, prefix.len + name.len);
-        @memcpy(key[0..prefix.len], prefix);
-        @memcpy(key[prefix.len..], name);
-        return key;
-    }
-
     /// Create or replace a trigger.
-    pub fn createTrigger(
+    pub fn createTrigger(self: *Catalog, stmt: *const ast.CreateTriggerStmt) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        if (try self.findTrigger(arena.allocator(), stmt.table_name, stmt.name)) |found| {
+            if (!stmt.or_replace) return CatalogError.TableAlreadyExists;
+            try self.dropTrigger(found);
+        }
+        try self.putTrigger(&.of(stmt));
+    }
+
+    /// Stores a trigger under its name. A trigger of an older version has to be dropped before.
+    pub fn putTrigger(self: *Catalog, trigger: *const StoredTrigger) !void {
+        const name = try trigger.newRecordName(self.allocator);
+        defer self.allocator.free(name);
+        const record = try stored_trigger.write(self.allocator, trigger);
+        defer self.allocator.free(record);
+        try self.setEntry(.trigger, name, record);
+    }
+
+    pub fn dropTrigger(self: *Catalog, trigger: *const StoredTrigger) !void {
+        try self.removeEntry(.trigger, trigger.record_name);
+    }
+
+    /// The trigger of a table with a name, or null if there is none.
+    pub fn findTrigger(
         self: *Catalog,
-        stmt: ast.CreateTriggerStmt,
-    ) !void {
-        const key = try self.makeTriggerKey(stmt.name);
-        defer self.allocator.free(key);
-
-        // If OR REPLACE, delete existing entry first
-        if (stmt.or_replace) {
-            // Check if exists
-            const existing = try self.tree.get(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                // Delete old entry before inserting new one
-                try self.tree.delete(key);
-            }
-        } else {
-            // Without OR REPLACE, fail if already exists
-            const existing = try self.tree.get(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
-            }
-        }
-
-        // Serialize trigger metadata:
-        // [table_name_len: u16][table_name_bytes...]
-        // [timing: u8]
-        // [event: u8]
-        // [update_col_count: u16]
-        // for each update_col:
-        //   [col_name_len: u16][col_name_bytes...]
-        // [level: u8]
-        // [has_when: u8]
-        // if has_when:
-        //   [when_len: u32][when_bytes...]
-        // [body_len: u32][body_bytes...]
-        // [enabled: u8]
-
-        var total_size: usize = 0;
-
-        // Table name
-        total_size += 2 + stmt.table_name.len;
-
-        // Timing
-        total_size += 1;
-
-        // Event
-        total_size += 1;
-
-        // Update columns
-        total_size += 2; // col_count
-        for (stmt.update_columns) |col| {
-            total_size += 2 + col.len;
-        }
-
-        // Level
-        total_size += 1;
-
-        // When condition
-        total_size += 1; // has_when flag
-        if (stmt.when_condition_sql) |cond| {
-            total_size += 4 + cond.len;
-        }
-
-        // Body
-        total_size += 4 + stmt.body.len;
-
-        // Enabled (default true for new triggers)
-        total_size += 1;
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-
-        // Write table name
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.table_name.len), .little);
-        offset += 2;
-        @memcpy(data[offset..][0..stmt.table_name.len], stmt.table_name);
-        offset += stmt.table_name.len;
-
-        // Write timing
-        data[offset] = @backingInt(stmt.timing);
-        offset += 1;
-
-        // Write event
-        data[offset] = @backingInt(stmt.event);
-        offset += 1;
-
-        // Write update columns
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.update_columns.len), .little);
-        offset += 2;
-        for (stmt.update_columns) |col| {
-            std.mem.writeInt(u16, data[offset..][0..2], try count16(col.len), .little);
-            offset += 2;
-            @memcpy(data[offset..][0..col.len], col);
-            offset += col.len;
-        }
-
-        // Write level
-        data[offset] = @backingInt(stmt.level);
-        offset += 1;
-
-        // Write when condition
-        if (stmt.when_condition_sql) |cond| {
-            data[offset] = 1; // has_when = true
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(cond.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..cond.len], cond);
-            offset += cond.len;
-        } else {
-            data[offset] = 0; // has_when = false
-            offset += 1;
-        }
-
-        // Write body
-        std.mem.writeInt(u32, data[offset..][0..4], @intCast(stmt.body.len), .little);
-        offset += 4;
-        @memcpy(data[offset..][0..stmt.body.len], stmt.body);
-        offset += stmt.body.len;
-
-        // Write enabled (true by default)
-        data[offset] = 1;
-
-        try self.tree.insert(key, data);
-    }
-
-    /// Retrieve a trigger by name.
-    pub fn getTrigger(self: *Catalog, name: []const u8) !TriggerInfo {
-        const key = try self.makeTriggerKey(name);
-        defer self.allocator.free(key);
-
-        const value = try self.tree.get(self.allocator, key);
-        if (value == null) return CatalogError.TypeNotFound; // Reuse error
-
-        defer self.allocator.free(value.?);
-
-        var offset: usize = 0;
-
-        // Deserialize table name
-        if (offset + 2 > value.?.len) return CatalogError.InvalidSchemaData;
-        const table_name_len = std.mem.readInt(u16, value.?[offset..][0..2], .little);
-        offset += 2;
-        if (offset + table_name_len > value.?.len) return CatalogError.InvalidSchemaData;
-        const table_name = try self.allocator.dupe(u8, value.?[offset..][0..table_name_len]);
-        errdefer self.allocator.free(table_name);
-        offset += table_name_len;
-
-        // Deserialize timing
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const timing: ast.TriggerTiming = @fromBackingInt(@intCast(value.?[offset]));
-        offset += 1;
-
-        // Deserialize event
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const event: ast.TriggerEvent = @fromBackingInt(@intCast(value.?[offset]));
-        offset += 1;
-
-        // Deserialize update columns
-        if (offset + 2 > value.?.len) return CatalogError.InvalidSchemaData;
-        const col_count = std.mem.readInt(u16, value.?[offset..][0..2], .little);
-        offset += 2;
-        const update_cols = try self.allocator.alloc([]const u8, col_count);
-        errdefer {
-            for (update_cols) |col| self.allocator.free(col);
-            self.allocator.free(update_cols);
-        }
-        for (update_cols) |*col| {
-            if (offset + 2 > value.?.len) return CatalogError.InvalidSchemaData;
-            const col_len = std.mem.readInt(u16, value.?[offset..][0..2], .little);
-            offset += 2;
-            if (offset + col_len > value.?.len) return CatalogError.InvalidSchemaData;
-            col.* = try self.allocator.dupe(u8, value.?[offset..][0..col_len]);
-            offset += col_len;
-        }
-
-        // Deserialize level
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const level: ast.TriggerLevel = @fromBackingInt(@intCast(value.?[offset]));
-        offset += 1;
-
-        // Deserialize when condition
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const has_when = value.?[offset];
-        offset += 1;
-        var when_condition: ?[]const u8 = null;
-        if (has_when == 1) {
-            if (offset + 4 > value.?.len) return CatalogError.InvalidSchemaData;
-            const when_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-            offset += 4;
-            if (when_len > 0) {
-                if (offset + when_len > value.?.len) return CatalogError.InvalidSchemaData;
-                when_condition = try self.allocator.dupe(u8, value.?[offset..][0..when_len]);
-                offset += when_len;
-            }
-        }
-        errdefer if (when_condition) |cond| self.allocator.free(cond);
-
-        // Deserialize body
-        if (offset + 4 > value.?.len) return CatalogError.InvalidSchemaData;
-        const body_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-        offset += 4;
-        if (offset + body_len > value.?.len) return CatalogError.InvalidSchemaData;
-        const body = try self.allocator.dupe(u8, value.?[offset..][0..body_len]);
-        errdefer self.allocator.free(body);
-        offset += body_len;
-
-        // Deserialize enabled
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const enabled = value.?[offset] == 1;
-
-        return .{
-            .name = try self.allocator.dupe(u8, name),
-            .table_name = table_name,
-            .timing = timing,
-            .event = event,
-            .update_columns = update_cols,
-            .level = level,
-            .when_condition = when_condition,
-            .body = body,
-            .enabled = enabled,
-            .allocator = self.allocator,
-        };
-    }
-
-    /// Drop a trigger.
-    pub fn dropTrigger(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const key = try self.makeTriggerKey(name);
-        defer self.allocator.free(key);
-
-        const exists = try self.tree.get(self.allocator, key);
-        if (exists) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        } else {
-            if (!if_exists) return CatalogError.TypeNotFound;
-        }
-    }
-
-    /// Check if a trigger exists.
-    pub fn triggerExists(self: *Catalog, name: []const u8) !bool {
-        const key = try self.makeTriggerKey(name);
-        defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
-    }
-
-    /// Alter trigger enabled/disabled state.
-    pub fn alterTrigger(
-        self: *Catalog,
+        arena: Allocator,
+        table: []const u8,
         name: []const u8,
-        enable: bool,
-    ) !void {
-        // Retrieve existing trigger
-        var info = try self.getTrigger(name);
-        defer info.deinit();
-
-        // Update enabled state
-        info.enabled = enable;
-
-        // Re-serialize with updated state
-        const key = try self.makeTriggerKey(name);
-        defer self.allocator.free(key);
-
-        var total_size: usize = 0;
-        total_size += 2 + info.table_name.len;
-        total_size += 1; // timing
-        total_size += 1; // event
-        total_size += 2; // col_count
-        for (info.update_columns) |col| {
-            total_size += 2 + col.len;
+    ) !?*const StoredTrigger {
+        for (try self.listTriggers(arena)) |trigger| {
+            const is_same = std.mem.eql(u8, trigger.table, table) and
+                std.mem.eql(u8, trigger.name, name);
+            if (is_same) return trigger;
         }
-        total_size += 1; // level
-        total_size += 1; // has_when
-        if (info.when_condition) |cond| {
-            total_size += 4 + cond.len;
-        }
-        total_size += 4 + info.body.len;
-        total_size += 1; // enabled
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-
-        // Write table name
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(info.table_name.len), .little);
-        offset += 2;
-        @memcpy(data[offset..][0..info.table_name.len], info.table_name);
-        offset += info.table_name.len;
-
-        // Write timing
-        data[offset] = @backingInt(info.timing);
-        offset += 1;
-
-        // Write event
-        data[offset] = @backingInt(info.event);
-        offset += 1;
-
-        // Write update columns
-        std.mem.writeInt(u16, data[offset..][0..2], try count16(info.update_columns.len), .little);
-        offset += 2;
-        for (info.update_columns) |col| {
-            std.mem.writeInt(u16, data[offset..][0..2], try count16(col.len), .little);
-            offset += 2;
-            @memcpy(data[offset..][0..col.len], col);
-            offset += col.len;
-        }
-
-        // Write level
-        data[offset] = @backingInt(info.level);
-        offset += 1;
-
-        // Write when condition
-        if (info.when_condition) |cond| {
-            data[offset] = 1; // has_when = true
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(cond.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..cond.len], cond);
-            offset += cond.len;
-        } else {
-            data[offset] = 0; // has_when = false
-            offset += 1;
-        }
-
-        // Write body
-        std.mem.writeInt(u32, data[offset..][0..4], @intCast(info.body.len), .little);
-        offset += 4;
-        @memcpy(data[offset..][0..info.body.len], info.body);
-        offset += info.body.len;
-
-        // Write enabled (updated value)
-        data[offset] = if (info.enabled) 1 else 0;
-
-        // Delete old entry before inserting updated one
-        try self.tree.delete(key);
-        try self.tree.insert(key, data);
+        return null;
     }
 
-    /// List all trigger names. Caller must free each name and the returned slice.
-    pub fn listTriggers(self: *Catalog, allocator: Allocator) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
+    /// All triggers, by their tables and names. `arena` owns the result.
+    pub fn listTriggers(self: *Catalog, arena: Allocator) ![]const *const StoredTrigger {
+        const prefix = comptime EntryKind.trigger.prefix();
+        var cursor = Cursor.init(arena, &self.tree);
         defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
-
-        const trig_prefix = "trig:";
+        try cursor.seek(prefix);
+        var triggers: std.ArrayList(*const StoredTrigger) = .empty;
         while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            if (entry.key.len > trig_prefix.len and
-                std.mem.eql(u8, entry.key[0..trig_prefix.len], trig_prefix))
-            {
-                const trig_name = entry.key[trig_prefix.len..];
-                const name_copy = try allocator.dupe(u8, trig_name);
-                errdefer allocator.free(name_copy);
-                try names.append(allocator, name_copy);
-            }
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            const trigger = try arena.create(StoredTrigger);
+            trigger.* = try stored_trigger.read(arena, entry.key[prefix.len..], entry.value);
+            try triggers.append(arena, trigger);
         }
-
-        return names.toOwnedSlice(allocator);
+        std.mem.sort(*const StoredTrigger, triggers.items, {}, StoredTrigger.before);
+        return triggers.items;
     }
 
-    /// List all triggers matching (table_name, event, timing) criteria.
-    /// Returns owned slice of TriggerInfo; caller must free each with .deinit() and free the slice.
-    pub fn listTriggersForTable(
+    /// The triggers of a table, by name. `arena` owns the result.
+    pub fn triggersOf(
         self: *Catalog,
-        allocator: Allocator,
-        table_name: []const u8,
-    ) ![]TriggerInfo {
-        // Get all trigger names
-        const names = try self.listTriggers(allocator);
-        defer {
-            for (names) |n| allocator.free(n);
-            allocator.free(names);
-        }
-
-        // Sort alphabetically
-        std.sort.block([]const u8, names, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lessThan);
-
-        var triggers = std.ArrayListUnmanaged(TriggerInfo).empty;
-        errdefer {
-            for (triggers.items) |t| t.deinit();
-            triggers.deinit(allocator);
-        }
-
-        for (names) |name| {
-            const info = try self.getTrigger(name);
-            errdefer info.deinit();
-
-            if (std.mem.eql(u8, info.table_name, table_name)) {
-                try triggers.append(allocator, info);
-            } else {
-                info.deinit();
-            }
-        }
-
-        return triggers.toOwnedSlice(allocator);
+        arena: Allocator,
+        table: []const u8,
+    ) ![]const *const StoredTrigger {
+        const all = try self.listTriggers(arena);
+        const start = for (all, 0..) |trigger, i| {
+            if (std.mem.eql(u8, trigger.table, table)) break i;
+        } else return &.{};
+        const end = for (all[start..], start..) |trigger, i| {
+            if (!std.mem.eql(u8, trigger.table, table)) break i;
+        } else all.len;
+        return all[start..end];
     }
 
     // ── Row-Level Security Policy Management ────────────────
@@ -5119,836 +4507,115 @@ test "Catalog listEnumTypes excludes tables and views" {
     try std.testing.expect(has_enum2);
 }
 
-// ── Function Catalog Tests ──────────────────────
+// ── Function and Trigger Catalog Tests ──
 
-test "Catalog createFunction and getFunction — scalar return" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
+fn testStatement(arena: *ast.AstArena, sql: []const u8) !ast.Stmt {
+    var parser: Parser = try .init(arena.allocator(), sql, arena);
+    return (try parser.parseOnlyStatement()).?;
+}
 
-    const stmt = ast.CreateFunctionStmt{
-        .name = "add_one",
-        .parameters = &.{
-            .{ .name = "x", .data_type = .type_integer },
-        },
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN x + 1;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
+test "the catalog keeps functions until they are replaced or dropped" {
+    const gpa = std.testing.allocator;
+    var tc = try TestCatalog.setup(gpa);
+    defer tc.teardown(gpa);
+    var arena: ast.AstArena = .init(gpa);
+    defer arena.deinit();
+    const catalog = &tc.catalog;
+    try std.testing.expectError(error.TypeNotFound, catalog.getFunction("twice"));
+    try std.testing.expect(!try catalog.functionExists("twice"));
 
-    try tc.catalog.createFunction(stmt);
+    const create = "FUNCTION twice(n INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS ";
+    const first = try testStatement(&arena, "CREATE " ++ create ++ "'SELECT n * 2'");
+    try catalog.createFunction(&first.create_function);
+    const found = try catalog.getFunction("twice");
+    try std.testing.expectEqualStrings("SELECT n * 2", found.body);
+    try std.testing.expectEqual(ast.FunctionVolatility.immutable, found.volatility);
+    // The catalog has read it, and gives the same one again.
+    try std.testing.expectEqual(found, try catalog.getFunction("twice"));
 
-    const info = try tc.catalog.getFunction("add_one");
-    defer info.deinit();
+    const taken = catalog.createFunction(&first.create_function);
+    try std.testing.expectError(error.TableAlreadyExists, taken);
+    const second = try testStatement(&arena, "CREATE OR REPLACE " ++ create ++ "'SELECT n + n'");
+    try catalog.createFunction(&second.create_function);
+    try std.testing.expectEqualStrings("SELECT n + n", (try catalog.getFunction("twice")).body);
 
-    try std.testing.expectEqualStrings("add_one", info.name);
-    try std.testing.expectEqual(@as(usize, 1), info.parameters.len);
-    try std.testing.expectEqualStrings("x", info.parameters[0].name);
-    try std.testing.expectEqual(ast.DataType.type_integer, info.parameters[0].data_type);
-    try std.testing.expectEqual(ast.FunctionVolatility.immutable, info.volatility);
-    try std.testing.expectEqualStrings("sfl", info.language);
-    try std.testing.expectEqualStrings("RETURN x + 1;", info.body);
+    try catalog.dropFunction("twice", false);
+    try std.testing.expect(!try catalog.functionExists("twice"));
+    try std.testing.expectError(error.TypeNotFound, catalog.dropFunction("twice", false));
+    try catalog.dropFunction("twice", true);
+}
 
-    switch (info.return_type) {
-        .scalar => |dt| try std.testing.expectEqual(ast.DataType.type_integer, dt),
-        else => try std.testing.expect(false),
+test "the catalog lists its functions" {
+    const gpa = std.testing.allocator;
+    var tc = try TestCatalog.setup(gpa);
+    defer tc.teardown(gpa);
+    var arena: ast.AstArena = .init(gpa);
+    defer arena.deinit();
+    for ([_][]const u8{ "b", "a", "c" }) |name| {
+        const sql = try std.fmt.allocPrint(
+            arena.allocator(),
+            "CREATE FUNCTION {s}() RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'",
+            .{name},
+        );
+        const stmt = try testStatement(&arena, sql);
+        try tc.catalog.createFunction(&stmt.create_function);
     }
-}
-
-test "Catalog createFunction — RETURNS TABLE" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const cols = [_]ast.ColumnDef{
-        .{ .name = "id", .data_type = .type_integer, .constraints = &.{} },
-        .{ .name = "name", .data_type = .type_text, .constraints = &.{} },
-    };
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "get_users",
-        .parameters = &.{},
-        .return_type = .{ .table = &cols },
-        .language = "sfl",
-        .body = "SELECT id, name FROM users;",
-        .volatility = .stable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-
-    const info = try tc.catalog.getFunction("get_users");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("get_users", info.name);
-    try std.testing.expectEqual(@as(usize, 0), info.parameters.len);
-    try std.testing.expectEqual(ast.FunctionVolatility.stable, info.volatility);
-
-    switch (info.return_type) {
-        .table => |tcols| {
-            try std.testing.expectEqual(@as(usize, 2), tcols.len);
-            try std.testing.expectEqualStrings("id", tcols[0].name);
-            try std.testing.expectEqual(ast.DataType.type_integer, tcols[0].data_type);
-            try std.testing.expectEqualStrings("name", tcols[1].name);
-            try std.testing.expectEqual(ast.DataType.type_text, tcols[1].data_type);
-        },
-        else => try std.testing.expect(false),
-    }
-}
-
-test "Catalog createFunction — RETURNS SETOF" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "generate_series",
-        .parameters = &.{
-            .{ .name = "start", .data_type = .type_integer },
-            .{ .name = "stop", .data_type = .type_integer },
-        },
-        .return_type = .{ .setof = .type_integer },
-        .language = "sfl",
-        .body = "RETURN QUERY SELECT x FROM generate(start, stop);",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-
-    const info = try tc.catalog.getFunction("generate_series");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("generate_series", info.name);
-    try std.testing.expectEqual(@as(usize, 2), info.parameters.len);
-
-    switch (info.return_type) {
-        .setof => |dt| try std.testing.expectEqual(ast.DataType.type_integer, dt),
-        else => try std.testing.expect(false),
-    }
-}
-
-test "Catalog createFunction — OR REPLACE" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt1 = ast.CreateFunctionStmt{
-        .name = "my_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 1;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt1);
-
-    // Try to create again without OR REPLACE — should fail
-    try std.testing.expectError(CatalogError.TableAlreadyExists, tc.catalog.createFunction(stmt1));
-
-    // Create with OR REPLACE — should succeed
-    const stmt2 = ast.CreateFunctionStmt{
-        .name = "my_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 2;",
-        .volatility = .stable,
-        .or_replace = true,
-    };
-
-    try tc.catalog.createFunction(stmt2);
-
-    const info = try tc.catalog.getFunction("my_func");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("RETURN 2;", info.body);
-    try std.testing.expectEqual(ast.FunctionVolatility.stable, info.volatility);
-}
-
-test "Catalog dropFunction basic" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "temp_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 42;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-    try std.testing.expect(try tc.catalog.functionExists("temp_func"));
-
-    try tc.catalog.dropFunction("temp_func", false);
-    try std.testing.expect(!try tc.catalog.functionExists("temp_func"));
-}
-
-test "Catalog dropFunction — not exists error" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expectError(
-        CatalogError.TypeNotFound,
-        tc.catalog.dropFunction("nonexistent", false),
-    );
-}
-
-test "Catalog dropFunction IF EXISTS" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Should not error when IF EXISTS is true
-    try tc.catalog.dropFunction("nonexistent", true);
-}
-
-test "Catalog functionExists" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expect(!try tc.catalog.functionExists("my_func"));
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "my_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 1;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-    try std.testing.expect(try tc.catalog.functionExists("my_func"));
-}
-
-test "Catalog listFunctions" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt1 = ast.CreateFunctionStmt{
-        .name = "func1",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 1;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    const stmt2 = ast.CreateFunctionStmt{
-        .name = "func2",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_text },
-        .language = "sfl",
-        .body = "RETURN 'hello';",
-        .volatility = .stable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt1);
-    try tc.catalog.createFunction(stmt2);
-
-    const names = try tc.catalog.listFunctions(allocator);
+    const names = try tc.catalog.listFunctions(gpa);
     defer {
-        for (names) |n| allocator.free(n);
-        allocator.free(names);
+        for (names) |name| gpa.free(name);
+        gpa.free(names);
     }
-
-    try std.testing.expectEqual(@as(usize, 2), names.len);
-    // Names should be in some order — just check both exist
-    var found_func1 = false;
-    var found_func2 = false;
-    for (names) |n| {
-        if (std.mem.eql(u8, n, "func1")) found_func1 = true;
-        if (std.mem.eql(u8, n, "func2")) found_func2 = true;
-    }
-    try std.testing.expect(found_func1);
-    try std.testing.expect(found_func2);
-}
-
-test "Catalog createFunction — multiple parameters" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const params = [_]ast.FunctionParam{
-        .{ .name = "a", .data_type = .type_integer },
-        .{ .name = "b", .data_type = .type_real },
-        .{ .name = "c", .data_type = .type_text },
-    };
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "multi_param",
-        .parameters = &params,
-        .return_type = .{ .scalar = .type_text },
-        .language = "sfl",
-        .body = "RETURN c || ' ' || CAST(a + b AS TEXT);",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-
-    const info = try tc.catalog.getFunction("multi_param");
-    defer info.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), info.parameters.len);
-    try std.testing.expectEqualStrings("a", info.parameters[0].name);
-    try std.testing.expectEqual(ast.DataType.type_integer, info.parameters[0].data_type);
-    try std.testing.expectEqualStrings("b", info.parameters[1].name);
-    try std.testing.expectEqual(ast.DataType.type_real, info.parameters[1].data_type);
-    try std.testing.expectEqualStrings("c", info.parameters[2].name);
-    try std.testing.expectEqual(ast.DataType.type_text, info.parameters[2].data_type);
-}
-
-test "Catalog createFunction — empty parameter list" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "no_params",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_timestamp },
-        .language = "sfl",
-        .body = "RETURN CURRENT_TIMESTAMP();",
-        .volatility = .vol,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-
-    const info = try tc.catalog.getFunction("no_params");
-    defer info.deinit();
-
-    try std.testing.expectEqual(@as(usize, 0), info.parameters.len);
-    try std.testing.expectEqual(ast.FunctionVolatility.vol, info.volatility);
-}
-
-test "Catalog getFunction — not found" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getFunction("nonexistent"));
-}
-
-test "Catalog createFunction — large body text" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    var body_buf: [1000]u8 = undefined;
-    for (&body_buf) |*b| b.* = 'x';
-    const large_body = body_buf[0..];
-
-    const stmt = ast.CreateFunctionStmt{
-        .name = "large_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_text },
-        .language = "sfl",
-        .body = large_body,
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt);
-
-    const info = try tc.catalog.getFunction("large_func");
-    defer info.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1000), info.body.len);
-    for (info.body) |b| try std.testing.expectEqual(@as(u8, 'x'), b);
-}
-
-test "Catalog createFunction — all volatility types" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt_immutable = ast.CreateFunctionStmt{
-        .name = "immut_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN 1;",
-        .volatility = .immutable,
-        .or_replace = false,
-    };
-
-    const stmt_stable = ast.CreateFunctionStmt{
-        .name = "stable_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_timestamp },
-        .language = "sfl",
-        .body = "RETURN CURRENT_TIMESTAMP();",
-        .volatility = .stable,
-        .or_replace = false,
-    };
-
-    const stmt_volatile = ast.CreateFunctionStmt{
-        .name = "vol_func",
-        .parameters = &.{},
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "INSERT INTO log VALUES (1); RETURN 1;",
-        .volatility = .vol,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createFunction(stmt_immutable);
-    try tc.catalog.createFunction(stmt_stable);
-    try tc.catalog.createFunction(stmt_volatile);
-
-    const info1 = try tc.catalog.getFunction("immut_func");
-    defer info1.deinit();
-    try std.testing.expectEqual(ast.FunctionVolatility.immutable, info1.volatility);
-
-    const info2 = try tc.catalog.getFunction("stable_func");
-    defer info2.deinit();
-    try std.testing.expectEqual(ast.FunctionVolatility.stable, info2.volatility);
-
-    const info3 = try tc.catalog.getFunction("vol_func");
-    defer info3.deinit();
-    try std.testing.expectEqual(ast.FunctionVolatility.vol, info3.volatility);
-}
-
-test "Catalog createTrigger — basic AFTER INSERT trigger" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "audit_log",
-        .table_name = "users",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO audit VALUES (NEW.id)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    const info = try tc.catalog.getTrigger("audit_log");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("audit_log", info.name);
-    try std.testing.expectEqualStrings("users", info.table_name);
-    try std.testing.expectEqual(ast.TriggerTiming.after, info.timing);
-    try std.testing.expectEqual(ast.TriggerEvent.insert, info.event);
-    try std.testing.expectEqual(ast.TriggerLevel.row, info.level);
-    try std.testing.expectEqualStrings("INSERT INTO audit VALUES (NEW.id)", info.body);
-    try std.testing.expect(info.enabled);
-    try std.testing.expectEqual(@as(usize, 0), info.update_columns.len);
-    try std.testing.expect(info.when_condition == null);
-}
-
-test "Catalog createTrigger — with UPDATE OF columns" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "validate_email",
-        .table_name = "users",
-        .timing = .before,
-        .event = .update,
-        .update_columns = &.{ "email", "name" },
-        .level = .row,
-        .when_condition = null,
-        .body = "SELECT check_email(NEW.email)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    const info = try tc.catalog.getTrigger("validate_email");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("validate_email", info.name);
-    try std.testing.expectEqual(ast.TriggerTiming.before, info.timing);
-    try std.testing.expectEqual(ast.TriggerEvent.update, info.event);
-    try std.testing.expectEqual(@as(usize, 2), info.update_columns.len);
-    try std.testing.expectEqualStrings("email", info.update_columns[0]);
-    try std.testing.expectEqualStrings("name", info.update_columns[1]);
-}
-
-test "Catalog triggerExists" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expect(!try tc.catalog.triggerExists("nonexistent"));
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "test_trig",
-        .table_name = "test_table",
-        .timing = .after,
-        .event = .delete,
-        .update_columns = &.{},
-        .level = .statement,
-        .when_condition = null,
-        .body = "NOTIFY admin",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-    try std.testing.expect(try tc.catalog.triggerExists("test_trig"));
-}
-
-test "Catalog dropTrigger" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "temp_trig",
-        .table_name = "temp_table",
-        .timing = .instead_of,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO real_table VALUES (NEW.*)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-    try std.testing.expect(try tc.catalog.triggerExists("temp_trig"));
-
-    try tc.catalog.dropTrigger("temp_trig", false);
-    try std.testing.expect(!try tc.catalog.triggerExists("temp_trig"));
-}
-
-test "Catalog dropTrigger IF EXISTS" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Should not error when trigger doesn't exist
-    try tc.catalog.dropTrigger("nonexistent", true);
-
-    // Should error when trigger doesn't exist without IF EXISTS
-    try std.testing.expectError(
-        CatalogError.TypeNotFound,
-        tc.catalog.dropTrigger("nonexistent", false),
-    );
-}
-
-test "Catalog alterTrigger — ENABLE" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "check_trig",
-        .table_name = "orders",
-        .timing = .before,
-        .event = .update,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "SELECT validate_order(NEW.id)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    // Initially enabled
-    {
-        const info = try tc.catalog.getTrigger("check_trig");
-        defer info.deinit();
-        try std.testing.expect(info.enabled);
-    }
-
-    // Disable it
-    try tc.catalog.alterTrigger("check_trig", false);
-    {
-        const info = try tc.catalog.getTrigger("check_trig");
-        defer info.deinit();
-        try std.testing.expect(!info.enabled);
-    }
-
-    // Re-enable it
-    try tc.catalog.alterTrigger("check_trig", true);
-    {
-        const info = try tc.catalog.getTrigger("check_trig");
-        defer info.deinit();
-        try std.testing.expect(info.enabled);
+    try std.testing.expectEqual(3, names.len);
+    for (names, [_][]const u8{ "a", "b", "c" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, name);
     }
 }
 
-test "Catalog listTriggers" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
+test "the body of a function can be longer than a page" {
+    const gpa = std.testing.allocator;
+    var tc = try TestCatalog.setup(gpa);
+    defer tc.teardown(gpa);
+    const body = try gpa.alloc(u8, 100_000);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    try tc.catalog.createFunction(&.{
+        .name = "long",
+        .returns = .nothing,
+        .language = "sql",
+        .body = body,
+    });
+    try std.testing.expectEqualStrings(body, (try tc.catalog.getFunction("long")).body);
+}
 
-    const stmt1 = ast.CreateTriggerStmt{
-        .name = "trig_a",
-        .table_name = "table_a",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "-- trigger a body",
-        .or_replace = false,
-    };
-
-    const stmt2 = ast.CreateTriggerStmt{
-        .name = "trig_b",
-        .table_name = "table_b",
-        .timing = .before,
-        .event = .delete,
-        .update_columns = &.{},
-        .level = .statement,
-        .when_condition = null,
-        .body = "-- trigger b body",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt1);
-    try tc.catalog.createTrigger(stmt2);
-
-    const names = try tc.catalog.listTriggers(allocator);
-    defer {
-        for (names) |n| allocator.free(n);
-        allocator.free(names);
+test "a trigger belongs to its table, and two tables can have the same name for one" {
+    const gpa = std.testing.allocator;
+    var tc = try TestCatalog.setup(gpa);
+    defer tc.teardown(gpa);
+    var arena: ast.AstArena = .init(gpa);
+    defer arena.deinit();
+    const catalog = &tc.catalog;
+    for ([_][]const u8{ "c ON t2", "b ON t1", "a ON t1", "b ON t2" }) |place| {
+        const sql = try std.fmt.allocPrint(
+            arena.allocator(),
+            "CREATE TRIGGER {s} EXECUTE FUNCTION f()",
+            .{try std.mem.replaceOwned(u8, arena.allocator(), place, " ON", " AFTER INSERT ON")},
+        );
+        const stmt = try testStatement(&arena, sql);
+        try catalog.createTrigger(&stmt.create_trigger);
+        const again = catalog.createTrigger(&stmt.create_trigger);
+        try std.testing.expectError(error.TableAlreadyExists, again);
     }
-
-    try std.testing.expectEqual(@as(usize, 2), names.len);
-    // Names might not be in insertion order due to B+Tree ordering
-}
-
-test "Catalog createTrigger — with WHEN condition" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create a simple literal expression for WHEN condition
-    const when_expr = ast.Expr{
-        .boolean_literal = true,
-    };
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "check_status",
-        .table_name = "users",
-        .timing = .before,
-        .event = .update,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = &when_expr,
-        .when_condition_sql = "NEW.balance < 0",
-        .body = "SELECT validate_status(NEW.status)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    const info = try tc.catalog.getTrigger("check_status");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("check_status", info.name);
-    try std.testing.expectEqualStrings("users", info.table_name);
-    try std.testing.expectEqualStrings("NEW.balance < 0", info.when_condition.?);
-}
-
-test "Catalog createTrigger — empty body edge case" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "empty_trig",
-        .table_name = "test_table",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    const info = try tc.catalog.getTrigger("empty_trig");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("", info.body);
-}
-
-test "Catalog createTrigger — large body stress test" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create a large SQL body (4KB of text)
-    const large_body = try allocator.alloc(u8, 4096);
-    defer allocator.free(large_body);
-    @memset(large_body, 'X');
-
-    const stmt = ast.CreateTriggerStmt{
-        .name = "large_trig",
-        .table_name = "test_table",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = large_body,
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt);
-
-    const info = try tc.catalog.getTrigger("large_trig");
-    defer info.deinit();
-
-    try std.testing.expectEqual(@as(usize, 4096), info.body.len);
-    try std.testing.expect(std.mem.eql(u8, large_body, info.body));
-}
-
-test "Catalog createTrigger — multiple triggers on same table" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt1 = ast.CreateTriggerStmt{
-        .name = "before_insert_users",
-        .table_name = "users",
-        .timing = .before,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "SELECT validate_user(NEW.*)",
-        .or_replace = false,
-    };
-
-    const stmt2 = ast.CreateTriggerStmt{
-        .name = "after_insert_users",
-        .table_name = "users",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO audit_log VALUES (NEW.id)",
-        .or_replace = false,
-    };
-
-    const stmt3 = ast.CreateTriggerStmt{
-        .name = "before_delete_users",
-        .table_name = "users",
-        .timing = .before,
-        .event = .delete,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "SELECT archive_user(OLD.*)",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt1);
-    try tc.catalog.createTrigger(stmt2);
-    try tc.catalog.createTrigger(stmt3);
-
-    // All triggers should exist independently
-    try std.testing.expect(try tc.catalog.triggerExists("before_insert_users"));
-    try std.testing.expect(try tc.catalog.triggerExists("after_insert_users"));
-    try std.testing.expect(try tc.catalog.triggerExists("before_delete_users"));
-
-    const names = try tc.catalog.listTriggers(allocator);
-    defer {
-        for (names) |n| allocator.free(n);
-        allocator.free(names);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), names.len);
-}
-
-test "Catalog getTrigger — nonexistent trigger" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getTrigger("does_not_exist"));
-}
-
-test "Catalog listTriggersForTable gives the triggers of one table by name" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create multiple triggers
-    const stmt1 = ast.CreateTriggerStmt{
-        .name = "trig_a",
-        .table_name = "t1",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO log VALUES ('a')",
-        .or_replace = false,
-    };
-    const stmt2 = ast.CreateTriggerStmt{
-        .name = "trig_b",
-        .table_name = "t1",
-        .timing = .before,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO log VALUES ('b')",
-        .or_replace = false,
-    };
-    const stmt3 = ast.CreateTriggerStmt{
-        .name = "trig_c",
-        .table_name = "t2",
-        .timing = .after,
-        .event = .insert,
-        .update_columns = &.{},
-        .level = .row,
-        .when_condition = null,
-        .body = "INSERT INTO log VALUES ('c')",
-        .or_replace = false,
-    };
-
-    try tc.catalog.createTrigger(stmt3);
-    try tc.catalog.createTrigger(stmt2);
-    try tc.catalog.createTrigger(stmt1);
-
-    for ([_][]const u8{ "t1", "t2", "t3" }, [_][]const []const u8{
-        &.{ "trig_a", "trig_b" },
-        &.{"trig_c"},
-        &.{},
-    }) |table, names| {
-        const found = try tc.catalog.listTriggersForTable(allocator, table);
-        defer {
-            for (found) |info| info.deinit();
-            allocator.free(found);
-        }
+    const tables = [_][]const u8{ "t1", "t2", "t3" };
+    const all = [_][]const []const u8{ &.{ "a", "b" }, &.{ "b", "c" }, &.{} };
+    for (tables, all) |table, names| {
+        const found = try catalog.triggersOf(arena.allocator(), table);
         try std.testing.expectEqual(names.len, found.len);
-        for (names, found) |name, info| try std.testing.expectEqualStrings(name, info.name);
+        for (names, found) |name, trigger| try std.testing.expectEqualStrings(name, trigger.name);
     }
+    const found = (try catalog.findTrigger(arena.allocator(), "t2", "b")).?;
+    try catalog.dropTrigger(found);
+    try std.testing.expectEqual(null, try catalog.findTrigger(arena.allocator(), "t2", "b"));
+    try std.testing.expect(try catalog.findTrigger(arena.allocator(), "t1", "b") != null);
 }
 
 // ── RLS Policy Catalog Tests ─────────────────────

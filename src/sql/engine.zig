@@ -55,7 +55,12 @@ const json_function = @import("json_function.zig");
 const sequence = @import("sequence.zig");
 const SequenceSession = @import("sequence_session.zig").Session;
 const sequence_text = @import("sequence_text.zig");
-const sql_function = @import("sql_function.zig");
+const notice_mod = @import("notice.zig");
+const Notices = notice_mod.Notices;
+const plpgsql = @import("plpgsql.zig");
+const routine = @import("routine.zig");
+const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
 const system_catalog = @import("system_catalog.zig");
 const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
@@ -76,6 +81,7 @@ const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const query_once = @import("query_once.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
+const inside = @import("inside.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
@@ -384,10 +390,14 @@ pub const EngineError = error{
     UnknownSearchConfig,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
+    /// Functions or triggers that call each other would take the whole stack.
+    StackTooDeep,
     /// A WITH query that reads itself has more rows than there is room for.
     RecursionTooLong,
     /// A name, an expression or a list is longer than the catalog can keep.
     DefinitionTooLarge,
+    /// A function in PL/pgSQL has raised an error, or did not handle one.
+    FunctionFailed,
 };
 
 /// The values of a key for a message, as in `(id, name)=(1, Ann)`.
@@ -452,6 +462,8 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.FixedParameter => EngineError.FixedParameter,
         error.CheckConstraintViolation => EngineError.CheckConstraintViolation,
         error.ConstraintViolation => EngineError.ConstraintViolation,
+        error.FunctionFailed => EngineError.FunctionFailed,
+        error.StackTooDeep => EngineError.StackTooDeep,
         else => EngineError.ExecutionError,
     };
 }
@@ -961,6 +973,7 @@ const OpenRows = struct {
             .idle => {},
             .lease => |lease| self.pages.releaseLease(lease),
             .transaction => self.db.changing_rows.remove(&self.node),
+            .past => unreachable, // SAFETY: `inside.freeze` is for statements that read all rows.
         }
         self.source = .idle;
         if (self.is_statement) self.db.endStatement(self.has_failed);
@@ -1228,7 +1241,15 @@ pub const Database = struct {
     /// How many conditions of policies are evaluated inside each other.
     policy_depth: u8 = 0,
     /// How many triggers are running, each fired by a statement of the one before.
-    trigger_depth: u8 = 0,
+    trigger_depth: u32 = 0,
+    /// How many statements are changing rows, each in a function or a trigger of the one before.
+    change_depth: u32 = 0,
+    /// The functions in PL/pgSQL that the statement calls.
+    functions: plpgsql.Functions = .{},
+    /// What functions have told the user since the last statement began.
+    notices: Notices,
+    /// When the statement has to stop, by statement_timeout.
+    deadline: ?Io.Timestamp = null,
     /// How many views are being read, each in the query of the one before.
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
@@ -1337,6 +1358,7 @@ pub const Database = struct {
             .pages = pages,
             .catalog = .open(allocator, pages),
             .index_rules = .init(allocator),
+            .notices = .init(allocator),
             .domain_checks = .init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .lock_manager = LockManager.init(io, allocator),
@@ -1392,6 +1414,8 @@ pub const Database = struct {
         self.finishTransaction();
         if (self.system_snapshot) |snapshot| snapshot.release();
         self.index_rules.deinit();
+        self.functions.deinit(self.allocator);
+        self.notices.deinit();
         self.domain_checks.deinit();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
@@ -1564,7 +1588,7 @@ pub const Database = struct {
         @memset(bound_flags, false);
 
         return PreparedStatement{
-            .access = if (plan.changes_sequences) .write else accessOf(&stmt),
+            .access = if (plan.needsWriting()) .write else accessOf(&stmt),
             .db = self,
             .allocator = allocator,
             .template_arena = arena,
@@ -1625,7 +1649,7 @@ pub const Database = struct {
         return self.describeStatement(arena, stmt, given);
     }
 
-    fn describeStatement(
+    pub fn describeStatement(
         self: *Database,
         arena: *AstArena,
         stmt: ast_mod.Stmt,
@@ -2292,9 +2316,33 @@ pub const Database = struct {
         if (self.statement == null) {
             self.detail = .{};
             self.index_rules.forget();
+            self.functions.forget(self.allocator);
+            self.notices.clear();
+            self.deadline = self.newDeadline();
         }
         self.statement = statement;
         return scope;
+    }
+
+    /// The end of the time that statement_timeout gives a statement which begins now.
+    fn newDeadline(self: *const Database) ?Io.Timestamp {
+        const limit_ms = self.config.milliseconds("statement_timeout");
+        if (limit_ms == 0) return null;
+        return Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(@intCast(limit_ms)));
+    }
+
+    /// For a part of a statement that may go on without an end.
+    pub fn checkDeadline(self: *Database) EngineError!void {
+        const deadline = self.deadline orelse return;
+        if (Io.Clock.awake.now(self.io).nanoseconds < deadline.nanoseconds) return;
+        const text = "canceling statement due to statement timeout";
+        return self.failAs("57014", EngineError.ExecutionError, "", text, .{});
+    }
+
+    /// Tells the user something, unless client_min_messages says that they do not want it.
+    pub fn addNotice(self: *Database, notice: *const notice_mod.Notice) Allocator.Error!void {
+        const wanted = self.config.get("client_min_messages").?;
+        if (Notices.isShown(notice.level, wanted)) try self.notices.add(notice);
     }
 
     fn leave(self: *Database, scope: *Scope) void {
@@ -2596,6 +2644,10 @@ pub const Database = struct {
                 const text = "column \"{s}\" specified more than once";
                 return self.refuse("42701", from.name, text, .{from.name});
             }
+            if (from.type.column_type == .record) {
+                const text = "column \"{s}\" has pseudo-type record";
+                return self.refuse("42P16", "", text, .{from.name});
+            }
             const is_typed = from.type.column_type != .untyped;
             column.* = .{
                 .name = from.name,
@@ -2620,14 +2672,20 @@ pub const Database = struct {
         try self.advanceStatement();
         const gpa = arena.allocator();
         const typed = try self.withSharedTypes(arena, query, try self.needsTypes(query), &.{});
-        const found = try self.readSelect(arena, &typed.select, &.{});
-        const rows = try gpa.alloc(ChangedRow, found.rows.len);
-        for (rows, found.rows) |*row, from| {
+        const ops = try self.allocator.create(OperatorChain);
+        ops.* = .{};
+        defer ops.deinit(self.allocator);
+        var rows: std.ArrayList(ChangedRow) = .empty;
+        const found = try self.openSelect(arena, &typed.select, &.{}, ops);
+        defer found.close();
+        while (found.next() catch |err| return rowError(err)) |from| {
+            var row = from;
+            defer row.deinit();
             const values = try gpa.alloc(Value, columns.len);
-            for (values, from, columns) |*value, own, *column| {
+            for (values, row.values, columns) |*value, own, *column| {
                 value.* = try self.valueFor(gpa, column, own);
             }
-            row.* = .{ .old = null, .new = values };
+            try rows.append(gpa, .{ .old = null, .new = values });
         }
 
         const root = BTree.create(self.pages) catch return EngineError.StorageError;
@@ -2635,11 +2693,16 @@ pub const Database = struct {
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
         const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
-        const written = try self.insertRows(arena, &target, rows, null, &triggers);
+        const written = try self.insertRows(arena, &target, rows.items, null, &triggers);
         return written.len;
     }
 
-    fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
+    /// Runs a plan. `arena` belongs to the result then, or is gone.
+    pub fn executePlan(
+        self: *Database,
+        arena: *AstArena,
+        plan: LogicalPlan,
+    ) EngineError!QueryResult {
         // Without a new number, the statement would not see what the ones before it in the
         // transaction have done.
         self.advanceStatement() catch |err| {
@@ -2759,20 +2822,24 @@ pub const Database = struct {
         return .{ .columns = columns, .rows = rows.items };
     }
 
-    /// All rows of a query that has its types already.
-    pub fn readSelect(
+    /// Starts to read the rows of a query that has its types already. It can read what `around`
+    /// can. `ops` owns what reads them.
+    pub fn openSelect(
         self: *Database,
         arena: *AstArena,
         query: *const ast_mod.SelectStmt,
         around: *const OperatorChain,
-    ) EngineError!QueryRows {
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         var planner = Planner.init(arena, self.schemaProvider());
         planner.common = around.common;
         const plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
-        return self.readQuery(arena, optimized, around);
+        ops.common = around.common;
+        ops.outer_row = around.outer_row;
+        return self.openQuery(optimized, ops);
     }
 
     /// Recursively translate a PlanNode tree into an executor RowIterator chain.
@@ -4550,6 +4617,8 @@ pub const Database = struct {
         scope: ?*const Row = null,
         /// Whose values its identity columns get.
         overriding: ast_mod.Overriding = .nothing,
+        /// Sees the rows that were there before the statement.
+        reader: stored_row.Reader,
 
         /// Whether a value that the statement has for a column counts.
         pub fn takesValueOf(self: *const WriteTarget, place: u16) bool {
@@ -4648,6 +4717,7 @@ pub const Database = struct {
             .checks = checks.items,
             .generated = generated.items,
             .row_policies = policies.new,
+            .reader = self.rowReader(),
         };
     }
 
@@ -4955,7 +5025,8 @@ pub const Database = struct {
         return self.wholeRow(arena, target, given);
     }
 
-    /// A new row of a table. The columns that are not given get their default.
+    /// A new row of a table, without its generated columns. The columns that are not given get
+    /// their default.
     pub fn wholeRow(
         self: *Database,
         arena: Allocator,
@@ -4976,13 +5047,13 @@ pub const Database = struct {
             value.* = try self.valueFor(arena, column, source);
             if (column.isSerial()) try sequence.fillSerial(self, table, column, value);
         }
-        try self.generateColumns(arena, target, values);
         return values;
     }
 
-    /// The whole row that SET makes of a row. Each expression reads `row`, which has the values as
-    /// they were before. The result shares the values that stay with `old_values`.
-    fn assignValues(
+    /// The whole row that SET makes of a row, without its generated columns. Each expression reads
+    /// `row`, which has the values as they were before. The result shares the values that stay with
+    /// `old_values`.
+    pub fn assignValues(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
@@ -5004,7 +5075,6 @@ pub const Database = struct {
                 values[index] = try sequence.numberFor(self, &target.table, column);
             }
         }
-        try self.generateColumns(arena, target, values);
         return values;
     }
 
@@ -5023,8 +5093,19 @@ pub const Database = struct {
         }
     }
 
+    /// The last step before a new row is written: its generated columns, and then its rules.
+    pub fn completeRow(
+        self: *Database,
+        gpa: Allocator,
+        target: *const WriteTarget,
+        values: []Value,
+    ) EngineError!void {
+        try self.generateColumns(gpa, target, values);
+        try self.checkNewRow(gpa, target, values);
+    }
+
     /// Refuse a new row that breaks a rule of the table, or of the view that it goes through.
-    pub fn checkNewRow(
+    fn checkNewRow(
         self: *Database,
         gpa: Allocator,
         target: *const WriteTarget,
@@ -5190,6 +5271,9 @@ pub const Database = struct {
         on_conflict: ?*const ast_mod.OnConflictClause,
         triggers: *const Triggers,
     ) EngineError![]const ChangedRow {
+        // The expressions of ON CONFLICT read what the rest of the statement does.
+        const outer = inside.readNow(self);
+        defer self.pages.source = outer;
         const gpa = arena.allocator();
         var tree = BTree.init(self.pages, target.table.data_root_page_id);
         var next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
@@ -5226,7 +5310,14 @@ pub const Database = struct {
                 continue;
             }
             const clause = on_conflict.?;
-            const changed = try self.updateConflictingRow(arena, target, clause, values, triggers);
+            const changed = try self.updateConflictingRow(
+                arena,
+                target,
+                clause,
+                values,
+                triggers,
+                outer,
+            );
             try changes.append(gpa, changed orelse continue);
             // A trigger of the row can have written rows to the table.
             next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
@@ -5661,7 +5752,10 @@ pub const Database = struct {
         on_conflict: *const ast_mod.OnConflictClause,
         excluded: []const Value,
         triggers: *const Triggers,
+        /// What the expressions read.
+        outer: Pages.Source,
     ) EngineError!?ChangedRow {
+        const now = self.pages.source;
         const gpa = arena.allocator();
         const table = &target.table;
         const conflict_target = on_conflict.conflict_target;
@@ -5674,11 +5768,13 @@ pub const Database = struct {
         const old_data = (tree.get(gpa, row_key) catch return EngineError.StorageError) orelse
             return EngineError.StorageError;
         // The result would depend on the order of the new rows.
-        if (!self.rowReader().sees(stored_row.split(old_data).header)) {
+        if (!target.reader.sees(stored_row.split(old_data).header)) {
             const text = "ON CONFLICT DO UPDATE command cannot affect row a second time";
             return self.fail(EngineError.CardinalityViolation, "", text, .{});
         }
         const old_row = readRow(gpa, table, old_data) catch return EngineError.StorageError;
+        self.pages.source = outer;
+        defer self.pages.source = now;
         const both = try self.conflictRow(gpa, target, old_row.values, excluded);
         if (on_conflict.where) |condition| {
             if (!try self.isTrue(gpa, condition, &both)) return null;
@@ -5692,28 +5788,25 @@ pub const Database = struct {
         try self.checkPolicies(gpa, target, policies.existing, old_row.values);
 
         const assignments = on_conflict.assignments;
-        const new_values =
-            try self.assignOnConflict(gpa, target, assignments, old_row.values, &both);
-        try self.checkNewRow(gpa, target, new_values);
+        const given = try self.assignOnConflict(gpa, target, assignments, old_row.values, &both);
+        const own_key = try gpa.dupe(u8, row_key);
+        const proposed: ChangedRow = .{ .old = old_row.values, .new = given, .key = own_key };
+        const new_values = try triggers.complete(gpa, target, proposed, given) orelse return null;
         try self.checkPolicies(gpa, target, policies.new, new_values);
+        self.pages.source = now;
+        if (triggers.hasBeforeRow()) try self.checkUnchanged(table, row_key, old_data);
         const header = try self.newRowHeader();
         const update: RowUpdate = .{
-            .key = row_key,
+            .key = own_key,
             .old_data = old_data,
             .old_values = old_row.values,
             .new_data = try stored_row.write(gpa, header, new_values),
             .new_values = new_values,
             .new_header = header,
         };
-        const change: ChangedRow = .{
-            .old = old_row.values,
-            .new = new_values,
-            .key = try gpa.dupe(u8, row_key),
-        };
-        if (try triggers.beforeRows(&.{change})) try self.checkUnchanged(table, row_key, old_data);
         self.updateRow(table, update) catch |err| return rowWriteError(err);
         self.indexUpdatedRow(table, update) catch |err| return rowWriteError(err);
-        return change;
+        return .{ .old = old_row.values, .new = new_values, .key = own_key };
     }
 
     /// What the expressions of DO UPDATE can read: the row that is there, and the new one, which is
@@ -5807,42 +5900,6 @@ pub const Database = struct {
                 step(self, table, update) catch |err| return rowWriteError(err);
             }
         }
-    }
-
-    pub fn updatedRows(
-        gpa: Allocator,
-        updates: []const RowUpdate,
-    ) Allocator.Error![]const ChangedRow {
-        const rows = try gpa.alloc(ChangedRow, updates.len);
-        for (rows, updates) |*row, update| {
-            row.* = .{ .old = update.old_values, .new = update.new_values, .key = update.key };
-        }
-        return rows;
-    }
-
-    /// The change of one row. Each expression of SET reads `row`.
-    pub fn updateOf(
-        self: *Database,
-        gpa: Allocator,
-        target: *const WriteTarget,
-        stored: RowScan.StoredEntry,
-        assignments: []const PlanNode.ProjectColumn,
-        columns: []const u16,
-        row: *const Row,
-    ) EngineError!RowUpdate {
-        const old = try stored.dupe(gpa);
-        const new_values =
-            try self.assignValues(gpa, target, assignments, columns, old.values, row);
-        try self.checkNewRow(gpa, target, new_values);
-        const header = try self.newRowHeader();
-        return .{
-            .key = old.key,
-            .old_data = old.data,
-            .old_values = old.values,
-            .new_data = try stored_row.write(gpa, header, new_values),
-            .new_values = new_values,
-            .new_header = header,
-        };
     }
 
     /// Reads the rows of a table that an UPDATE or a DELETE can change: all that the statement
@@ -6000,17 +6057,6 @@ pub const Database = struct {
             self.deleteRow(table, stored.key, stored.values) catch |err|
                 return rowWriteError(err);
         }
-    }
-
-    pub fn deletedRows(
-        gpa: Allocator,
-        deletes: []const RowScan.StoredEntry,
-    ) Allocator.Error![]const ChangedRow {
-        const rows = try gpa.alloc(ChangedRow, deletes.len);
-        for (rows, deletes) |*row, stored| {
-            row.* = .{ .old = stored.values, .new = null, .key = stored.key };
-        }
-        return rows;
     }
 
     // ── COPY ──
@@ -6202,6 +6248,8 @@ pub const Database = struct {
             .set_setting_fn = &Database.sqSetSetting,
             .sequence_fn = &Database.sqSequence,
             .catalog_fn = &Database.sqCatalog,
+            .call_function_fn = &Database.sqCallFunction,
+            .parameter_default_fn = &Database.sqParameterDefault,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
         self.domain_checks.forget();
@@ -6276,6 +6324,8 @@ pub const Database = struct {
             // Of a value that a domain does not have.
             error.CheckConstraintViolation => error.CheckConstraintViolation,
             error.ConstraintViolation => error.ConstraintViolation,
+            error.FunctionFailed => error.FunctionFailed,
+            error.StackTooDeep => error.StackTooDeep,
             else => error.UnsupportedExpression,
         };
     }
@@ -6326,6 +6376,33 @@ pub const Database = struct {
         arguments: []const Value,
     ) executor_mod.EvalError!Value {
         return system_function.run(@ptrCast(@alignCast(ptr)), gpa, function, arguments);
+    }
+
+    fn sqCallFunction(
+        ptr: *anyopaque,
+        gpa: Allocator,
+        function: *const StoredFunction,
+        arguments: []const Value,
+    ) executor_mod.EvalError!Value {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        return plpgsql.call(db, gpa, function, arguments) catch |err| subqueryError(err);
+    }
+
+    fn sqParameterDefault(
+        ptr: *anyopaque,
+        gpa: Allocator,
+        parameter: *const stored_function.Parameter,
+    ) executor_mod.EvalError!Value {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        var arena: AstArena = .init(db.allocator);
+        defer arena.deinit();
+        const expr = db.parseStoredExpr(&arena, parameter.default_sql) catch |err|
+            return subqueryError(err);
+        const typed = typing.shareTypesIn(&arena, db.typeSource(), expr, &.{}) catch |err|
+            return subqueryError(db.typingError(err));
+        const value = db.valueOf(arena.allocator(), typed, &no_columns) catch |err|
+            return subqueryError(err);
+        return cast.cast(gpa, value, parameter.type, .assignment);
     }
 
     fn sqEvalScalar(
@@ -6405,7 +6482,7 @@ pub const Database = struct {
     ) executor_mod.EvalError!executor_mod.Truth {
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
-        const width = if (needle.value == .array) needle.value.array.len else 1;
+        const width = needle.width();
         if (run.known()) |answer| return answer.list.contains(gpa, needle);
         if (run.isOpen()) {
             var list = try listOfQuery(run.allocator(), ptr, stmt, &run.row, width);
@@ -6422,7 +6499,10 @@ pub const Database = struct {
         while (try subquery.next()) |next_row| {
             var row = next_row;
             defer row.deinit();
-            const value: executor_mod.Operand = .{ .value = try row.asValue(width) };
+            const value: executor_mod.Operand = .{
+                .value = try row.asValue(width),
+                .is_query_row = width != null,
+            };
             const is_equal = try executor_mod.compareOperands(gpa, .equal, needle, value);
             found = executor_mod.truthOr(found, is_equal);
             if (found == true) break;
@@ -6463,7 +6543,7 @@ pub const Database = struct {
         if (run.known()) |answer| return &answer.list;
         if (!run.isOpen()) return null;
         const detail = self.detail;
-        const list = listOfQuery(run.allocator(), self, query, &run.row, 1) catch |err| {
+        const list = listOfQuery(run.allocator(), self, query, &run.row, null) catch |err| {
             self.detail = detail;
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         };
@@ -6477,7 +6557,7 @@ pub const Database = struct {
         ptr: *anyopaque,
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const Row,
-        width: usize,
+        width: ?usize,
     ) executor_mod.EvalError!query_once.List {
         var subquery: Subquery = try .open(ptr, stmt.*, outer_row);
         defer subquery.close();
@@ -6669,7 +6749,7 @@ pub const Database = struct {
     }
 
     /// For an object that is not a table: its kind, such as `type`, is in the message.
-    fn noObject(
+    pub fn noObject(
         self: *Database,
         sqlstate: *const [5:0]u8,
         comptime kind: []const u8,
@@ -6679,7 +6759,7 @@ pub const Database = struct {
         return self.failAs(sqlstate, EngineError.TableNotFound, name, text, .{name});
     }
 
-    fn objectExists(
+    pub fn objectExists(
         self: *Database,
         sqlstate: *const [5:0]u8,
         comptime kind: []const u8,
@@ -6847,7 +6927,7 @@ pub const Database = struct {
                 };
 
                 try self.truncateTables(arena.?, &tr);
-                return .{ .message = "TRUNCATE" };
+                return .{ .message = "TRUNCATE TABLE" };
             },
             .vacuum => |v| {
                 return self.executeVacuum(v.table_name);
@@ -7013,63 +7093,12 @@ pub const Database = struct {
                 try domain_type.drop(self, arena.?, drop);
                 return .{ .message = "DROP DOMAIN" };
             },
-            .create_function => |cf| {
-                const checked = sql_function.check(self.allocator, &self.catalog, &cf);
-                checked catch |err| return switch (err) {
-                    error.OutOfMemory => EngineError.OutOfMemory,
-                    error.ParseFailed => EngineError.ParseError,
-                    error.UnknownParameter => EngineError.UnboundParameter,
-                    error.NotOneColumn => EngineError.AnalysisError,
-                };
-                self.catalog.createFunction(cf) catch |err| {
-                    return switch (err) {
-                        error.TableAlreadyExists => self.objectExists("42723", "function", cf.name),
-                        else => catalogError(err),
-                    };
-                };
-                return .{ .message = "CREATE FUNCTION" };
+            .create_function, .drop_function, .create_trigger, .drop_trigger, .alter_trigger => {
+                return routine.execute(self, arena.?, &stmt);
             },
-            .drop_function => |df| {
-                // TODO: For now, ignore param_types (no overload resolution yet)
-                _ = df.param_types;
-                self.catalog.dropFunction(df.name, df.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42883", "function", df.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "DROP FUNCTION" };
-            },
-            .create_trigger => |ct| {
-                try trigger_mod.check(self, arena.?, &ct);
-                self.catalog.createTrigger(ct) catch |err| {
-                    return switch (err) {
-                        error.TableAlreadyExists => self.objectExists("42710", "trigger", ct.name),
-                        else => catalogError(err),
-                    };
-                };
-                return .{ .message = "CREATE TRIGGER" };
-            },
-            .drop_trigger => |dt| {
-                self.catalog.dropTrigger(dt.name, dt.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "trigger", dt.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "DROP TRIGGER" };
-            },
-            .alter_trigger => |at| {
-                self.catalog.alterTrigger(at.name, at.enable) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "trigger", at.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "ALTER TRIGGER" };
+            .do_block => |text| {
+                try plpgsql.runBlock(self, text);
+                return .{ .message = "DO" };
             },
             .create_role => |cr| {
                 self.catalog.createRole(cr) catch |err| {
@@ -7352,7 +7381,7 @@ pub const Database = struct {
         }
 
         const plan = try self.planOf(arena.?, stmt, &.{});
-        if (plan.changes_sequences and scope.access != .write) {
+        if (plan.needsWriting() and scope.access != .write) {
             scope.has_to_write = true;
             return EngineError.ReadOnlyTransaction;
         }
@@ -7385,21 +7414,24 @@ pub const Database = struct {
     }
 
     /// The plan of a query, or of a statement that changes rows. `arena` owns it.
-    fn planOf(
+    pub fn planOf(
         self: *Database,
         arena: *AstArena,
         stmt: ast_mod.Stmt,
         parameters: []const cast.Target,
     ) EngineError!LogicalPlan {
-        self.catalog.changes_sequences = false;
+        self.catalog.effects = .{};
         const needs_types = try self.checkedStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
         const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
+        const effects = &self.catalog.effects;
         best.changes_sequences = stmt == .select and
-            (self.catalog.changes_sequences or sequence_text.changesSequences(&stmt));
+            (effects.changes_sequences or sequence_text.changesSequences(&stmt));
+        best.calls_writer = effects.calls_writer;
+        best.calls_reader = effects.calls_reader;
         return best;
     }
 
@@ -7501,6 +7533,7 @@ pub const Database = struct {
                 const text = "the operator does not take values of these types";
                 return self.refuse("42883", "", text, .{});
             },
+            error.AmbiguousVariable => unreachable, // SAFETY: only `plpgsql` asks for variables.
             error.EnumNeeded => {
                 const text = "enum_first, enum_last and enum_range need a value of an enum, " ++
                     "such as NULL::mood";
@@ -7513,34 +7546,6 @@ pub const Database = struct {
                 return self.fail(EngineError.InvalidValue, wrong.text, wrong_label_text, args);
             },
         };
-    }
-
-    /// Runs a query, or a statement that changes rows, as a part of the statement that is running.
-    /// The rows of a query are read and dropped.
-    pub fn runInside(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
-        assert(self.current_txn != null);
-        // The statement around this one still reads its tables.
-        const outer_schemas = self.schema_arena;
-        self.schema_arena = .init(self.allocator);
-        defer {
-            self.schema_arena.deinit();
-            self.schema_arena = outer_schemas;
-        }
-
-        const arena = try self.allocator.create(AstArena);
-        arena.* = .init(self.allocator);
-        const plan = self.planOf(arena, stmt, &.{}) catch |err| {
-            arena.deinit();
-            self.allocator.destroy(arena);
-            return err;
-        };
-        var result = try self.executePlan(arena, plan);
-        defer result.close(self.allocator);
-        const rows = result.rows orelse return;
-        while (rows.next() catch |err| return rowError(err)) |next_row| {
-            var row = next_row;
-            row.deinit();
-        }
     }
 
     // ── VACUUM ──────────────────────────

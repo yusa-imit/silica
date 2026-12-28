@@ -6,12 +6,15 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
+const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
 const Catalog = catalog_mod.Catalog;
 const domain_mod = @import("domain.zig");
 const Domain = domain_mod.Domain;
+const dump = @import("dump.zig");
 const Parser = @import("parser.zig").Parser;
 const sql_function = @import("sql_function.zig");
+const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const Token = @import("tokenizer.zig").Token;
 
 pub const StoredText = struct {
@@ -29,7 +32,7 @@ pub const Owner = union(enum) {
     index: OfIndex,
     policy: OfTable,
     view: []const u8,
-    trigger: []const u8,
+    trigger: *const StoredTrigger,
     function: []const u8,
     /// The DEFAULT of a domain.
     domain_default: []const u8,
@@ -65,9 +68,10 @@ pub const Owner = union(enum) {
             .policy => |of| try writer.print("policy {s} on table {s}", .{ of.name, of.table }),
             .domain_default => |name| try writer.print("type {s}", .{name}),
             .domain_check => |of| try writer.print("constraint {s}", .{of.name}),
-            inline .view, .trigger, .function => |name, kind| {
-                try writer.print("{t} {s}", .{ kind, name });
+            .trigger => |trigger| {
+                try writer.print("trigger {s} on table {s}", .{ trigger.name, trigger.table });
             },
+            inline .view, .function => |name, kind| try writer.print("{t} {s}", .{ kind, name }),
         }
     }
 };
@@ -100,14 +104,11 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
             .owner = .{ .view = entry.name },
         });
     }
-    for (try catalog.listEntries(arena, .trigger)) |entry| {
-        const trigger = catalog.getTrigger(entry.name) catch |err|
-            if (isDamage(err)) continue else return err;
-        defer trigger.deinit();
-        const owner: Owner = .{ .trigger = entry.name };
-        try add(arena, &texts, trigger.when_condition orelse "", owner);
-        try texts.append(arena, .{
-            .sql = try arena.dupe(u8, trigger.body),
+    for (try catalog.listTriggers(arena)) |trigger| {
+        const owner: Owner = .{ .trigger = trigger };
+        try add(arena, &texts, trigger.when_sql, owner);
+        if (trigger.action == .statements) try texts.append(arena, .{
+            .sql = trigger.action.statements,
             .is_expression = false,
             .owner = owner,
         });
@@ -115,14 +116,37 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
     for (try catalog.listEntries(arena, .function)) |entry| {
         const function = catalog.getFunction(entry.name) catch |err|
             if (isDamage(err)) continue else return err;
-        defer function.deinit();
-        try texts.append(arena, .{
-            .sql = try sql_function.queryText(arena, try arena.dupe(u8, function.body)),
+        const owner: Owner = .{ .function = function.name };
+        if (function.language == .sql) try texts.append(arena, .{
+            .sql = try sql_function.queryText(arena, function.body),
             .is_expression = false,
-            .owner = .{ .function = entry.name },
+            .owner = owner,
         });
+        for (function.parameters) |*parameter| {
+            try add(arena, &texts, parameter.default_sql, owner);
+            try addType(arena, &texts, parameter.type, owner);
+        }
+        switch (function.result) {
+            .value, .values => |target| try addType(arena, &texts, target, owner),
+            .rows => |columns| for (columns) |*column| {
+                try addType(arena, &texts, column.type, owner);
+            },
+            .nothing, .trigger => {},
+        }
     }
     return texts.items;
+}
+
+/// An expression that names a type, if somebody has made it.
+fn addType(
+    arena: Allocator,
+    texts: *std.ArrayList(StoredText),
+    target: cast.Target,
+    owner: Owner,
+) !void {
+    if (target.modifier.typeName().len == 0) return;
+    const name = try dump.typeText(arena, target);
+    try add(arena, texts, try std.fmt.allocPrint(arena, "NULL::{s}", .{name}), owner);
 }
 
 fn isDamage(err: anyerror) bool {

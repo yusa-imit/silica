@@ -143,6 +143,9 @@ pub const Accumulator = struct {
             return json_function.writeMember(self.gpa, writer, args[0], args[1]);
         }
         try writer.writeAll(if (self.count == 0) "[" else ", ");
+        // As in PostgreSQL, what has parts gets a line of its own.
+        const has_parts = args[0] == .array or args[0] == .record;
+        if (self.count > 0 and has_parts) try writer.writeAll("\n ");
         return json_function.writeValue(self.gpa, writer, args[0]);
     }
 

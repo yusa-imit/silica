@@ -53,6 +53,7 @@ pub const oid = struct {
     pub const uuid = 2950;
     pub const tsvector = 3614;
     pub const tsquery = 3615;
+    pub const record = 2249;
     pub const jsonb = 3802;
 };
 
@@ -115,6 +116,7 @@ pub fn oidOf(target: Target) i32 {
         .jsonb => oid.jsonb,
         .tsvector => oid.tsvector,
         .tsquery => oid.tsquery,
+        .record => oid.record,
         .array => {
             const element = oidOf(target.element());
             for (arrays) |pair| if (pair.element == element) return pair.array;
@@ -287,6 +289,7 @@ fn writeBinary(
         .numeric => |numeric| try writeNumeric(writer, numeric),
         .uuid => |bytes| try writer.writeAll(&bytes),
         .array => |elements| try writeArray(arena, writer, elements, target),
+        .record => |record| try writeRecord(arena, writer, record.values),
         .tsvector, .tsquery => return error.UnsupportedBinaryType,
     }
 }
@@ -358,6 +361,26 @@ fn writeArray(
         if (value == .array) return error.UnsupportedBinaryType;
         var bytes: std.Io.Writer.Allocating = .init(arena);
         try writeBinary(arena, &bytes.writer, value, element);
+        try writer.writeInt(i32, @intCast(bytes.written().len), .big);
+        try writer.writeAll(bytes.written());
+    }
+}
+
+fn writeRecord(
+    arena: Allocator,
+    writer: *std.Io.Writer,
+    fields: []const Value,
+) WriteError!void {
+    try writer.writeInt(i32, @intCast(fields.len), .big);
+    for (fields) |field| {
+        const target: Target = .ofValue(field);
+        try writer.writeInt(i32, oidOf(target), .big);
+        if (field == .null_value) {
+            try writer.writeInt(i32, -1, .big);
+            continue;
+        }
+        var bytes: std.Io.Writer.Allocating = .init(arena);
+        try writeBinary(arena, &bytes.writer, field, target);
         try writer.writeInt(i32, @intCast(bytes.written().len), .big);
         try writer.writeAll(bytes.written());
     }

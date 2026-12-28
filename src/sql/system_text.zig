@@ -15,6 +15,9 @@ const Dump = @import("dump.zig").Dump;
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
 const sequence = @import("sequence.zig");
+const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
+const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const Relation = system_catalog.Relation;
 const Snapshot = system_catalog.Snapshot;
@@ -92,7 +95,7 @@ pub fn writeObject(
                 try out.writeAll("(");
                 for (function.info.parameters, 0..) |*parameter, i| {
                     if (i > 0) try out.writeAll(",");
-                    try writeDataType(out, parameter.data_type);
+                    try writeTarget(out, snapshot, parameter.type);
                 }
                 return out.writeAll(")");
             }
@@ -202,9 +205,9 @@ pub fn writeType(
     return false;
 }
 
-fn writeDataType(out: *Writer, data_type: ast.DataType) Writer.Error!void {
-    const number = system_types.numberOf(.fromAst(data_type, .{})) orelse 0;
-    if (!try system_types.write(out, number, null)) try out.writeAll("anyarray");
+fn writeTarget(out: *Writer, snapshot: *const Snapshot, target: cast.Target) Writer.Error!void {
+    const is_known = try writeType(out, snapshot, snapshot.typeNumber(target), null);
+    if (!is_known) try out.writeAll("anyarray");
 }
 
 // ── Columns ──
@@ -414,56 +417,71 @@ pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Err
 
 pub fn writeParameters(
     out: *Writer,
-    info: *const catalog.Catalog.FunctionInfo,
+    snapshot: *const Snapshot,
+    parameters: []const stored_function.Parameter,
 ) Writer.Error!void {
-    for (info.parameters, 0..) |*parameter, i| {
+    for (parameters, 0..) |*parameter, i| {
         if (i > 0) try out.writeAll(", ");
-        try writeName(out, parameter.name);
-        try out.writeAll(" ");
-        try writeDataType(out, parameter.data_type);
+        if (parameter.name.len > 0) {
+            try writeName(out, parameter.name);
+            try out.writeAll(" ");
+        }
+        try writeTarget(out, snapshot, parameter.type);
+        if (parameter.default_sql.len > 0) try out.print(" DEFAULT {s}", .{parameter.default_sql});
     }
 }
 
-pub fn writeResult(out: *Writer, info: *const catalog.Catalog.FunctionInfo) Writer.Error!void {
-    switch (info.return_type) {
-        .scalar => |data_type| try writeDataType(out, data_type),
-        .setof => |data_type| {
+pub fn writeResult(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    function: *const StoredFunction,
+) Writer.Error!void {
+    switch (function.result) {
+        .value => |target| try writeTarget(out, snapshot, target),
+        .values => |target| {
             try out.writeAll("SETOF ");
-            try writeDataType(out, data_type);
+            try writeTarget(out, snapshot, target);
         },
-        .table => |columns| {
+        .rows => |columns| {
             try out.writeAll("TABLE(");
-            for (columns, 0..) |*column, i| {
-                if (i > 0) try out.writeAll(", ");
-                try writeName(out, column.name);
-                try out.writeAll(" ");
-                try writeDataType(out, column.data_type);
-            }
+            try writeParameters(out, snapshot, columns);
             try out.writeAll(")");
         },
+        .nothing => try out.writeAll("void"),
+        .trigger => try out.writeAll("trigger"),
     }
 }
 
 /// The statement that makes a function, with the lines of PostgreSQL.
-pub fn writeFunction(out: *Writer, info: *const catalog.Catalog.FunctionInfo) Writer.Error!void {
+pub fn writeFunction(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    function: *const StoredFunction,
+) Writer.Error!void {
     try out.writeAll("CREATE OR REPLACE FUNCTION public.");
-    try writeName(out, info.name);
+    try writeName(out, function.name);
     try out.writeAll("(");
-    try writeParameters(out, info);
+    try writeParameters(out, snapshot, function.parameters);
     try out.writeAll(")\n RETURNS ");
-    try writeResult(out, info);
-    try out.print("\n LANGUAGE {s}\n", .{info.language});
-    switch (info.volatility) {
-        .vol => {},
-        .stable => try out.writeAll(" STABLE\n"),
-        .immutable => try out.writeAll(" IMMUTABLE\n"),
-    }
-    try out.print("AS $function${s}$function$\n", .{info.body});
+    try writeResult(out, snapshot, function);
+    try out.print("\n LANGUAGE {s}\n", .{function.language_name});
+    const volatility = switch (function.volatility) {
+        .vol => "",
+        .stable => " STABLE",
+        .immutable => " IMMUTABLE",
+    };
+    const strict = if (function.is_strict) " STRICT" else "";
+    if (volatility.len + strict.len > 0) try out.print("{s}{s}\n", .{ volatility, strict });
+    try out.print("AS $function${s}$function$\n", .{function.body});
 }
 
-/// The statement that makes a trigger, as a dump has it.
-pub fn writeTrigger(snapshot: *Snapshot, out: *Writer, name: []const u8) !void {
+/// The statement that makes a trigger.
+pub fn writeTrigger(
+    snapshot: *Snapshot,
+    out: *Writer,
+    trigger: *const StoredTrigger,
+) !void {
     var dump: Dump = .init(snapshot.db, out);
     defer dump.deinit();
-    try dump.writeTriggerStatement(name);
+    try dump.writeTriggerStatement(trigger, "public.");
 }

@@ -35,6 +35,7 @@ const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const Record = @import("record.zig").Record;
 const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const json = @import("json.zig");
@@ -45,6 +46,8 @@ const select_plan = @import("select_plan.zig");
 const sequence_mod = @import("sequence.zig");
 const system_function = @import("system_function.zig");
 const sql_function = @import("sql_function.zig");
+const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
 const pages_mod = @import("../storage/pages.zig");
@@ -156,6 +159,8 @@ pub const Value = union(enum) {
     jsonb: []const u8, // as `json.normalized` writes it
     /// One of the labels of a type that CREATE TYPE has made.
     @"enum": Label,
+    /// A row as one value.
+    record: Record,
     null_value,
 
     pub const Interval = struct {
@@ -255,6 +260,10 @@ pub const Value = union(enum) {
                 },
                 else => .gt, // arrays > all scalar types
             },
+            .record => |av| switch (b) {
+                .record => |bv| compare(.{ .array = av.values }, .{ .array = bv.values }),
+                else => .gt,
+            },
             .tsvector => |av| switch (b) {
                 .tsvector => |bv| std.mem.order(u8, av, bv),
                 else => .gt,
@@ -329,6 +338,7 @@ pub const Value = union(enum) {
                 }
                 return .{ .array = elems };
             },
+            .record => |v| .{ .record = try v.dupe(allocator) },
             .tsvector => |v| .{ .tsvector = try allocator.dupe(u8, v) },
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
             .json => |v| .{ .json = try allocator.dupe(u8, v) },
@@ -350,6 +360,7 @@ pub const Value = union(enum) {
                 for (v) |elem| elem.free(allocator);
                 allocator.free(v);
             },
+            .record => |v| v.free(allocator),
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
             .json, .jsonb => |v| allocator.free(v),
@@ -428,10 +439,11 @@ pub const Row = struct {
         return self.get(.{ .name = name });
     }
 
-    /// What IN compares with a value of so many columns. The row keeps it.
-    pub fn asValue(self: *const Row, width: usize) error{TypeError}!Value {
-        if (self.values.len == 1) return self.values[0];
-        return if (self.values.len == width) .{ .array = self.values } else error.TypeError;
+    /// What IN compares with a row of so many fields, or with one value for null. The row keeps
+    /// it.
+    pub fn asValue(self: *const Row, width: ?usize) error{TypeError}!Value {
+        if (self.values.len != width orelse 1) return error.TypeError;
+        return if (width == null) self.values[0] else .{ .record = .{ .values = self.values } };
     }
 
     /// Create a deep copy of this row.
@@ -562,6 +574,10 @@ fn serializedValueSize(v: Value) usize {
                 s += serializedValueSize(elem);
             }
         },
+        .record => |record| {
+            s += 4 + record.names.len + 4;
+            for (record.values) |value| s += serializedValueSize(value);
+        },
         .tsvector => |t| s += 4 + t.len,
         .tsquery => |t| s += 4 + t.len,
         .json, .jsonb => |t| s += 4 + t.len,
@@ -582,6 +598,21 @@ fn bytesTag(value: Value) u8 {
         .jsonb => 0x12,
         else => unreachable, // The other values are not stored that way.
     };
+}
+
+/// The length of `bytes`, and `bytes` behind it. Gives the place after them.
+fn appendCounted(buffer: []u8, start: usize, bytes: []const u8) usize {
+    std.mem.writeInt(u32, buffer[start..][0..4], @intCast(bytes.len), .little);
+    @memcpy(buffer[start + 4 ..][0..bytes.len], bytes);
+    return start + 4 + bytes.len;
+}
+
+/// How many values there are, and the values. Gives the place after them.
+fn serializeValues(buffer: []u8, start: usize, values: []const Value) usize {
+    std.mem.writeInt(u32, buffer[start..][0..4], @intCast(values.len), .little);
+    var pos = start + 4;
+    for (values) |value| pos = serializeValue(buffer, pos, value);
+    return pos;
 }
 
 fn serializeValue(buf: []u8, start: usize, v: Value) usize {
@@ -640,27 +671,21 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
         },
         .array => |arr| {
             buf[pos] = 0x0C;
-            pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(arr.len), .little);
-            pos += 4;
-            for (arr) |elem| {
-                pos = serializeValue(buf, pos, elem);
-            }
+            pos = serializeValues(buf, pos + 1, arr);
+        },
+        .record => |record| {
+            buf[pos] = 0x15;
+            pos = appendCounted(buf, pos + 1, record.names);
+            pos = serializeValues(buf, pos, record.values);
         },
         .text, .blob, .tsvector, .tsquery, .json, .jsonb => |bytes| {
             buf[pos] = bytesTag(v);
-            pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(bytes.len), .little);
-            pos += 4;
-            @memcpy(buf[pos..][0..bytes.len], bytes);
-            pos += bytes.len;
+            pos = appendCounted(buf, pos + 1, bytes);
         },
         .@"enum" => |label| {
             buf[pos] = 0x14;
             std.mem.writeInt(u64, buf[pos + 1 ..][0..8], label.place, .little);
-            std.mem.writeInt(u32, buf[pos + 9 ..][0..4], @intCast(label.text.len), .little);
-            @memcpy(buf[pos + 13 ..][0..label.text.len], label.text);
-            pos += 13 + label.text.len;
+            pos = appendCounted(buf, pos + 9, label.text);
         },
         .null_value => {
             buf[pos] = 0x00;
@@ -728,7 +753,34 @@ fn readLenPrefixed(allocator: Allocator, data: []const u8, pos: usize) !LenPrefi
     return .{ .bytes = bytes, .end = body + len };
 }
 
-fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !DeserializeResult {
+/// How many values there are, and the values. `pos` moves behind them.
+fn deserializeValues(
+    gpa: Allocator,
+    data: []const u8,
+    pos: *usize,
+) error{ OutOfMemory, InvalidRowData }![]Value {
+    if (pos.* + 4 > data.len) return error.InvalidRowData;
+    const values = try gpa.alloc(Value, std.mem.readInt(u32, data[pos.*..][0..4], .little));
+    pos.* += 4;
+    var count: usize = 0;
+    errdefer {
+        for (values[0..count]) |value| value.free(gpa);
+        gpa.free(values);
+    }
+    for (values) |*value| {
+        const result = try deserializeValue(gpa, data, pos.*);
+        value.* = result.value;
+        pos.* += result.bytes_read;
+        count += 1;
+    }
+    return values;
+}
+
+fn deserializeValue(
+    allocator: Allocator,
+    data: []const u8,
+    start: usize,
+) error{ OutOfMemory, InvalidRowData }!DeserializeResult {
     var pos = start;
     if (pos >= data.len) return error.InvalidRowData;
     const tag = data[pos];
@@ -791,21 +843,16 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
         },
         0x0C => { // array
             if (pos + 4 > data.len) return error.InvalidRowData;
-            const elem_count = std.mem.readInt(u32, data[pos..][0..4], .little);
-            pos += 4;
-            const elems = try allocator.alloc(Value, elem_count);
-            var inited_elems: usize = 0;
-            errdefer {
-                for (elems[0..inited_elems]) |ev| ev.free(allocator);
-                allocator.free(elems);
-            }
-            for (elems) |*e| {
-                const result = try deserializeValue(allocator, data, pos);
-                e.* = result.value;
-                pos += result.bytes_read;
-                inited_elems += 1;
-            }
-            return .{ .value = .{ .array = elems }, .bytes_read = pos - start };
+            const elements = try deserializeValues(allocator, data, &pos);
+            return .{ .value = .{ .array = elements }, .bytes_read = pos - start };
+        },
+        0x15 => {
+            const names = try readLenPrefixed(allocator, data, pos);
+            errdefer allocator.free(names.bytes);
+            pos = names.end;
+            const values = try deserializeValues(allocator, data, &pos);
+            const record: Record = .{ .names = names.bytes, .values = values };
+            return .{ .value = .{ .record = record }, .bytes_read = pos - start };
         },
         0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => {
             const stored = try readLenPrefixed(allocator, data, pos);
@@ -911,6 +958,10 @@ pub const EvalError = cast.Error || function_mod.Error || error{
     /// A domain has no such value, or no NULL.
     CheckConstraintViolation,
     ConstraintViolation,
+    /// A function that a user has made has failed. Its database knows more.
+    FunctionFailed,
+    /// Functions that call each other would take the whole stack.
+    StackTooDeep,
 };
 
 /// Vtable for executing subqueries at the engine level.
@@ -973,6 +1024,19 @@ pub const SubqueryEvaluator = struct {
         allocator: Allocator,
         function: *const system_function.Function,
         arguments: []const Value,
+    ) EvalError!Value,
+    /// For a function in PL/pgSQL.
+    call_function_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        function: *const StoredFunction,
+        arguments: []const Value,
+    ) EvalError!Value,
+    /// The DEFAULT of a parameter as a value of its type.
+    parameter_default_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        parameter: *const stored_function.Parameter,
     ) EvalError!Value,
 
     /// How many rows a query that stands for one value can have.
@@ -1098,6 +1162,8 @@ pub const Operand = struct {
     value: Value,
     /// The expression that gave the value, if it can be a text of the statement.
     expr: ?*const ast.Expr = null,
+    /// Whether the value is a row of a query that `IN` compares with `(a, b)`.
+    is_query_row: bool = false,
 
     /// A text that stands in the statement has no type of its own. It takes the type of the value
     /// that it is compared with: `id = '7'` compares numbers.
@@ -1107,9 +1173,14 @@ pub const Operand = struct {
         return expr.* == .string_literal and operand.value == .text;
     }
 
+    /// How many fields it has if it is written as `(a, b)`, or null.
+    pub fn width(operand: Operand) ?usize {
+        return if (operand.isRow()) operand.value.record.values.len else null;
+    }
+
     /// Whether it is written as `(a, b)`.
-    fn isRow(operand: Operand) bool {
-        var expr = operand.expr orelse return false;
+    pub fn isRow(operand: Operand) bool {
+        var expr = operand.expr orelse return operand.is_query_row;
         while (expr.* == .paren) expr = expr.paren;
         return expr.* == .row_constructor;
     }
@@ -1121,22 +1192,23 @@ pub const Operand = struct {
             return cast.cast(gpa, operand.value, target, .assignment);
         }
         const expr = operand.expr orelse return operand.value.dupe(gpa);
-        const is_row = expr.* == .row_constructor and operand.value == .array;
-        if (!is_row or other != .array or other.array.len != operand.value.array.len) {
-            return operand.value.dupe(gpa);
-        }
-        const values = try gpa.alloc(Value, other.array.len);
+        const is_row = expr.* == .row_constructor and operand.value == .record;
+        if (!is_row or other != .record) return operand.value.dupe(gpa);
+        const others = other.record.values;
+        const own_values = operand.value.record.values;
+        if (others.len != own_values.len) return operand.value.dupe(gpa);
+        const values = try gpa.alloc(Value, others.len);
         var count: usize = 0;
         errdefer {
             for (values[0..count]) |value| value.free(gpa);
             gpa.free(values);
         }
         const fields = expr.row_constructor;
-        for (values, operand.value.array, fields, other.array) |*value, own, field, beside| {
+        for (values, own_values, fields, others) |*value, own, field, beside| {
             value.* = try valueBeside(.{ .value = own, .expr = field }, gpa, beside);
             count += 1;
         }
-        return .{ .array = values };
+        return .{ .record = .{ .names = try gpa.dupe(u8, ""), .values = values } };
     }
 };
 
@@ -1151,8 +1223,14 @@ pub fn compareOperands(
     defer left_value.free(gpa);
     const right_value = try right.valueBeside(gpa, left_value);
     defer right_value.free(gpa);
-    if (left_value == .array and right_value == .array and !left.isRow() and !right.isRow()) {
+    if (left_value == .array and right_value == .array) {
         return try compareArrays(op, left_value, right_value);
+    }
+    if (left_value == .record and right_value == .record) {
+        const a = left_value.record.values;
+        const b = right_value.record.values;
+        if (left.isRow() and right.isRow()) return compareRows(op, a, b);
+        return try compareRecords(op, a, b);
     }
     return compareTruth(gpa, op, left_value, right_value);
 }
@@ -1162,6 +1240,13 @@ fn compareArrays(op: ast.BinaryOp, left: Value, right: Value) EvalError!bool {
     const element = try joining.commonType(null, left);
     _ = try joining.commonType(element, right); // Refuse arrays of different types.
     return holds(op, left.compare(right));
+}
+
+/// Two rows that are values, as in `NEW = OLD`. A NULL in them is equal to another NULL too.
+fn compareRecords(op: ast.BinaryOp, left: []const Value, right: []const Value) EvalError!bool {
+    if (left.len != right.len) return EvalError.TypeError;
+    for (left, right) |a, b| if (!isComparable(a, b)) return EvalError.TypeError;
+    return holds(op, Value.compare(.{ .array = left }, .{ .array = right }));
 }
 
 /// Whether two values that compare as `order` are in the relation that the operator asks for.
@@ -1482,6 +1567,9 @@ pub fn evalExpr(
         .is_null => |is| {
             const val = try evalExpr(io, allocator, is.expr, row, catalog);
             defer val.free(allocator);
+            if (val == .record) {
+                return .{ .boolean = val.record.hasOnly(if (is.negated) .values else .nulls) };
+            }
             const result = val == .null_value;
             return .{ .boolean = if (is.negated) !result else result };
         },
@@ -1536,8 +1624,14 @@ pub fn evalExpr(
         // in the row under the window function's alias/name.
         .window_function => return EvalError.UnsupportedExpression,
 
-        .array_constructor, .row_constructor => |elements| {
-            return evalElements(io, allocator, elements, row, catalog);
+        .array_constructor => |elements| {
+            return .{ .array = try evalElements(io, allocator, elements, row, catalog) };
+        },
+        .row_constructor => |fields| {
+            return evalRecord(io, allocator, "", fields, row, catalog);
+        },
+        .record => |record| {
+            return evalRecord(io, allocator, record.names, record.values, row, catalog);
         },
 
         .array_subscript => |subscript| {
@@ -1599,7 +1693,15 @@ noinline fn evalSame(
     }
     const left_side: Operand = .{ .value = left, .expr = left_expr };
     const right_side: Operand = .{ .value = right, .expr = right_expr };
-    return try compareOperands(gpa, .equal, left_side, right_side) orelse false;
+    if (left != .record or right != .record) {
+        return try compareOperands(gpa, .equal, left_side, right_side) orelse false;
+    }
+    // A NULL in one row is the same as a NULL in the other one.
+    const a = try left_side.valueBeside(gpa, right);
+    defer a.free(gpa);
+    const b = try right_side.valueBeside(gpa, a);
+    defer b.free(gpa);
+    return compareRecords(.equal, a.record.values, b.record.values);
 }
 
 noinline fn evalInRange(
@@ -1659,7 +1761,7 @@ noinline fn evalElements(
     exprs: []const *const ast.Expr,
     row: *const Row,
     catalog: ?*Catalog,
-) EvalError!Value {
+) EvalError![]Value {
     const elements = try gpa.alloc(Value, exprs.len);
     var evaluated_count: usize = 0;
     errdefer {
@@ -1670,7 +1772,21 @@ noinline fn evalElements(
         element.* = try evalExpr(io, gpa, expr, row, catalog);
         evaluated_count += 1;
     }
-    return .{ .array = elements };
+    return elements;
+}
+
+noinline fn evalRecord(
+    io: Io,
+    gpa: Allocator,
+    names: []const u8,
+    fields: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const own_names = try gpa.dupe(u8, names);
+    errdefer gpa.free(own_names);
+    const values = try evalElements(io, gpa, fields, row, catalog);
+    return .{ .record = .{ .names = own_names, .values = values } };
 }
 
 /// `left AND right` or `left OR right`. The left side can settle it, as in `x <> 0 AND 1 / x > 2`.
@@ -1705,22 +1821,22 @@ fn wholeNumber(gpa: Allocator, value: Value) EvalError!i64 {
 }
 
 /// A comparison of rows. The first two values that differ settle it, and a NULL is unknown.
-fn evalRowComparison(op: ast.BinaryOp, left: []const Value, right: []const Value) EvalError!Value {
+fn compareRows(op: ast.BinaryOp, left: []const Value, right: []const Value) EvalError!Truth {
     if (left.len != right.len) return EvalError.TypeError;
     const is_equality = op == .equal or op == .not_equal;
     var has_unknown = false;
     for (left, right) |a, b| {
         if (a == .null_value or b == .null_value) {
             // Two rows can still differ in the values behind it.
-            if (!is_equality) return .null_value;
+            if (!is_equality) return null;
             has_unknown = true;
             continue;
         }
         if (!isComparable(a, b)) return EvalError.TypeError;
         const order = a.compare(b);
-        if (order != .eq) return .{ .boolean = holds(op, order) };
+        if (order != .eq) return holds(op, order);
     }
-    return if (has_unknown) .null_value else .{ .boolean = holds(op, .eq) };
+    return if (has_unknown) null else holds(op, .eq);
 }
 
 noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalError!Value {
@@ -1791,11 +1907,6 @@ fn isComparisonOp(op: ast.BinaryOp) bool {
 }
 
 fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
-    // Row constructor comparison: both arrays, comparison op → SQL NULL semantics
-    if (left == .array and right == .array and isComparisonOp(op)) {
-        return evalRowComparison(op, left.array, right.array);
-    }
-
     return switch (op) {
         .@"and", .@"or" => {
             const a = try truthOf(allocator, .{ .value = left });
@@ -1918,8 +2029,7 @@ fn evalFunctionCall(
         error.OutOfMemory => error.OutOfMemory,
         else => error.StorageError,
     };
-    defer function.deinit();
-    return sql_function.call(io, allocator, db_catalog, &function, fc.args, row);
+    return sql_function.call(io, allocator, db_catalog, function, fc.args, row);
 }
 
 /// The value of a built-in function.
@@ -2350,6 +2460,7 @@ noinline fn evalSpecial(
             .numeric => "numeric",
             .uuid => "uuid",
             .array => "array",
+            .record => "record",
             .tsvector => "tsvector",
             .tsquery => "tsquery",
             .json => "json",
@@ -2451,7 +2562,9 @@ fn evalRowToJson(
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
     const argument = fc.args[0];
-    if (argument.* == .column_ref and argument.column_ref.prefix == null) {
+    const is_table = argument.* == .column_ref and argument.column_ref.prefix == null and
+        row.get(argument.column_ref) == null;
+    if (is_table) {
         const table = argument.column_ref.name;
         const is_pretty = pretty.boolean;
         const writer = &output.writer;
@@ -2462,7 +2575,11 @@ fn evalRowToJson(
         const value = try evalExpr(io, gpa, argument, row, catalog);
         defer value.free(gpa);
         if (value == .null_value) return .null_value;
-        json_function.writeValue(gpa, &output.writer, value) catch |err| return jsonError(err);
+        const written = if (value == .record)
+            json_function.writeRecord(gpa, &output.writer, value.record, pretty.boolean)
+        else
+            json_function.writeValue(gpa, &output.writer, value);
+        written catch |err| return jsonError(err);
     }
     if (is_binary) return .{ .jsonb = try json.normalized(gpa, output.written()) };
     return .{ .json = try output.toOwnedSlice() };
@@ -4968,6 +5085,7 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),
         .array => |items| for (items) |item| hashValue(hasher, item),
+        .record => |record| for (record.values) |item| hashValue(hasher, item),
         .@"enum" => |label| hasher.update(std.mem.asBytes(&label.place)),
         .null_value => hasher.update("null"),
     }
