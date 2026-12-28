@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const TypeModifier = catalog.TypeModifier;
 const sequence = @import("sequence.zig");
 const Sequence = sequence.Sequence;
 const sequence_text = @import("sequence_text.zig");
@@ -955,6 +956,8 @@ pub const Dump = struct {
     }
 
     fn writeDataType(self: *Dump, data_type: ast.DataType) !void {
+        if (data_type == .type_double) return self.out.writeAll("DOUBLE PRECISION");
+        if (data_type == .type_char) return self.out.writeAll("BPCHAR");
         const tag = @tagName(data_type);
         try writeUpper(self.out, tag["type_".len..]);
     }
@@ -976,10 +979,19 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             try writeType(out, .{ .column_type = modifier.element, .modifier = modifier });
             try out.writeAll("[]");
         },
-        .text => if (modifier.length > 0) {
-            try out.print("VARCHAR({d})", .{modifier.length});
-        } else {
-            try out.writeAll("TEXT");
+        .text => {
+            try out.writeAll(switch (modifier.precision) {
+                0 => "TEXT",
+                TypeModifier.varchar => "VARCHAR",
+                // CHAR without a length is CHAR(1).
+                TypeModifier.character => if (modifier.length > 0) "CHAR" else "BPCHAR",
+                else => unreachable,
+            });
+            if (modifier.length > 0) try out.print("({d})", .{modifier.length});
+        },
+        .real => {
+            const is_real = modifier.precision == TypeModifier.real;
+            try out.writeAll(if (is_real) "REAL" else "DOUBLE PRECISION");
         },
         .numeric => {
             try out.writeAll("NUMERIC");

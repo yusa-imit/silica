@@ -24,6 +24,7 @@ TYPES = {
     "jsonb": ("JSONB", "JSONB"),
     "mood": ("mood", "mood"),
     "mood[]": ("mood[]", "mood[]"),
+    "code": ("CHAR(4)", "CHAR(4)"),
 }
 # An enum. Its values have another order than their texts.
 MOODS = ["sad", "ok", "it''s", "B", "", "가나", "ab"]
@@ -31,7 +32,7 @@ COLUMN_TYPES = (
     ["integer"] * 4
     + ["text"] * 3
     + ["numeric", "real", "boolean", "date", "timestamp", "timestamptz"]
-    + ["time", "interval", "integer[]", "text[]", "jsonb", "mood", "mood", "mood[]"]
+    + ["time", "interval", "integer[]", "text[]", "jsonb", "mood", "mood", "mood[]", "code"]
 )
 
 # Few values, so that rows have some in common. No newline, ';' or '|': the answers are split there.
@@ -112,6 +113,7 @@ VALUES = {
         '{"b": 2, "a": 1.0}',
         "-7",
     ],
+    "code": ["ab", "ab ", "ab  ", "a", "", "  ", " a", "B", "가나", "abcd"],
     "mood": MOODS,
     "mood[]": ["{}", "{ok}", "{sad,ok}", "{B,NULL}", '{"",가나}', "{NULL}", "{ok,ok}"],
 }
@@ -170,6 +172,7 @@ RULES = {
         ("({0} << {1})", ["small", "position"]),
         ("({0} >> {1})", ["integer", "position"]),
         ("length({0})", ["text"]),
+        ("length({0})", ["code"]),
         ("octet_length({0})", ["text"]),
         ("ascii({0})", ["text"]),
         ("strpos({0}, {1})", ["text", "text"]),
@@ -279,6 +282,9 @@ RULES = {
         ("CAST({0} AS TEXT)", ["text[]"]),
         ("CAST({0} AS TEXT)", ["time"]),
         ("CAST({0} AS TEXT)", ["mood"]),
+        ("CAST({0} AS TEXT)", ["code"]),
+        ("({0} || {1})", ["code", "text"]),
+        ("upper({0})", ["code"]),
         ("({0} || {1})", ["text", "mood"]),
         ("array_to_string({0}, {1})", ["mood[]", "short"]),
         ("array_to_string({0}, {1})", ["text[]", "short"]),
@@ -337,6 +343,9 @@ RULES = {
         ("({0} > {1})", ["timestamptz", "date"]),
         ("(({0}, {1}) = ({2}, {3}))", ["integer", "text", "integer", "text"]),
         ("(({0}, {1}) < ({2}, {3}))", ["integer", "text", "integer", "text"]),
+        ("({0} = {1})", ["code", "typed_text"]),
+        ("({0} < {1})", ["code", "code"]),
+        ("({0} = ANY (ARRAY[{1}, {2}]))", ["code", "code", "code"]),
         ("({0} >= {1})", ["mood", "label"]),
         ("(({0}, {1}) = ({2}, {3}))", ["mood", "integer", "label", "integer"]),
         ("({0} IN ({1}, {2}))", ["mood", "label", "label"]),
@@ -420,6 +429,11 @@ RULES = {
         ("array_remove({0}, {1})", ["text[]", "text"]),
         ("CAST({0} AS TEXT[])", ["integer[]"]),
     ],
+    "code": [
+        ("CAST({0} AS CHAR(4))", ["text"]),
+        ("CAST({0} AS BPCHAR)", ["text"]),
+        ("CAST({0} AS CHAR(2))", ["code"]),
+    ],
     "mood": [
         ("coalesce({0}, {1})", ["mood", "label"]),
         ("CASE WHEN {0} THEN {1} ELSE {2} END", ["boolean", "label", "mood"]),
@@ -499,6 +513,7 @@ AGGREGATES = {
     "integer[]": [("array_agg({0} ORDER BY {0})", ["integer"]), ("max({0})", ["integer[]"])],
     "text[]": [("array_agg({0} ORDER BY {0} DESC)", ["typed_text"])],
     "jsonb": [("jsonb_agg({0} ORDER BY {0})", ["integer"])],
+    "code": [("min({0})", ["code"]), ("max({0})", ["code"])],
     "mood": [
         ("min({0})", ["mood"]),
         ("max({0})", ["mood"]),
@@ -537,7 +552,7 @@ class Generator:
             )
         if kind == "boolean":
             return Node(kind, value)
-        if kind in ("text", "mood") and self.random.random() < 0.3:
+        if kind in ("text", "mood", "code") and self.random.random() < 0.3:
             return Node(kind, f"'{value}'")
         return self.cast_literal(kind, value)
 
@@ -1151,6 +1166,11 @@ class Generator:
             head = "SELECT "
         self.names += 1
         names = [f"r{self.names}_{i}" for i in range(len(columns))]
+        # Silica pads a CHAR(4) only where the type of an expression says that it is one.
+        columns = [
+            f"CAST({column} AS TEXT)" if kind == "code" else column
+            for column, kind in zip(columns, kinds)
+        ]
         text = (
             head
             + ", ".join(f"{column} AS {name}" for column, name in zip(columns, names))

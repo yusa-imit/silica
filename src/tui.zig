@@ -1928,27 +1928,11 @@ const Keys = struct {
 /// Format a column label for display in the schema sidebar.
 /// Example: "  id INTEGER PK" or "  name TEXT NOT NULL"
 fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo, keys: Keys) ![]const u8 {
-    const type_str = switch (col.column_type) {
-        .integer => silica.dump.integerName(col.modifier.precision),
-        .real => "REAL",
-        .text => "TEXT",
-        .blob => "BLOB",
-        .boolean => "BOOLEAN",
-        .date => "DATE",
-        .time => "TIME",
-        .timestamp => "TIMESTAMP",
-        .timestamptz => "TIMESTAMPTZ",
-        .@"enum" => if (col.modifier.enumeration) |found| found.name else "ENUM",
-        .interval => "INTERVAL",
-        .numeric => "NUMERIC",
-        .uuid => "UUID",
-        .array => "ARRAY",
-        .json => "JSON",
-        .jsonb => "JSONB",
-        .tsvector => "TSVECTOR",
-        .tsquery => "TSQUERY",
-        .untyped => "",
-    };
+    const type_str = if (col.column_type == .untyped)
+        try allocator.dupe(u8, "")
+    else
+        try silica.dump.typeText(allocator, .ofColumn(&col));
+    defer allocator.free(type_str);
 
     // Build suffix for constraints
     var suffix_buf: [64]u8 = undefined;

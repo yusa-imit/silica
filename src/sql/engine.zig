@@ -2567,7 +2567,7 @@ pub const Database = struct {
         // The query sees what the statements before it in the transaction have done.
         try self.advanceStatement();
         const gpa = arena.allocator();
-        const typed = try self.withSharedTypes(arena, query, try self.hasEnums(), &.{});
+        const typed = try self.withSharedTypes(arena, query, try self.needsTypes(query), &.{});
         const found = try self.readSelect(arena, &typed.select, &.{});
         const rows = try gpa.alloc(ChangedRow, found.rows.len);
         for (rows, found.rows) |*row, from| {
@@ -3102,9 +3102,9 @@ pub const Database = struct {
         };
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
-        const has_enums = try self.hasEnums();
         const query: ast_mod.Stmt = .{ .select = view_select };
-        const typed = try self.withSharedTypes(&view_arena, query, has_enums, &.{});
+        const needs_types = try self.needsTypes(query);
+        const typed = try self.withSharedTypes(&view_arena, query, needs_types, &.{});
         const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
@@ -6088,13 +6088,13 @@ pub const Database = struct {
         _ = try self.checkedStatement(stmt);
     }
 
-    /// Returns whether one of the tables of the statement has values of an enum.
+    /// Returns whether one of the tables of the statement has values of an enum or of a CHAR.
     fn checkedStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
         var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
         defer analyzer.deinit();
         analyzer.analyze(stmt);
         try self.checkAnalysis(&analyzer);
-        return analyzer.has_enums;
+        return analyzer.needs_types;
     }
 
     /// The statement once its types are known, see `typing.shareTypes`.
@@ -6766,10 +6766,10 @@ pub const Database = struct {
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
                 const provider = self.schemaProvider();
-                const has_enums = try self.checkedStatement(ex.stmt.*);
+                const needs_types = try self.checkedStatement(ex.stmt.*);
 
                 var plnr = Planner.init(arena.?, provider);
-                const typed = try self.withSharedTypes(arena.?, ex.stmt.*, has_enums, &.{});
+                const typed = try self.withSharedTypes(arena.?, ex.stmt.*, needs_types, &.{});
                 const plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
 
                 var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
@@ -6912,9 +6912,9 @@ pub const Database = struct {
         parameters: []const cast.Target,
     ) EngineError!LogicalPlan {
         self.catalog.changes_sequences = false;
-        const has_enums = try self.checkedStatement(stmt);
+        const needs_types = try self.checkedStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
-        const typed = try self.withSharedTypes(arena, stmt, has_enums, parameters);
+        const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
         const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
@@ -6927,8 +6927,8 @@ pub const Database = struct {
         self: *Database,
         arena: *AstArena,
         stmt: ast_mod.Stmt,
-        /// Whether a table of the statement can have values of an enum.
-        has_enums: bool,
+        /// Whether a table of the statement can have values of an enum or of a CHAR.
+        needs_types: bool,
         parameters: []const cast.Target,
     ) EngineError!ast_mod.Stmt {
         const own = try arena.allocator().dupe(cast.Target, parameters);
@@ -6938,7 +6938,7 @@ pub const Database = struct {
             else => parameter.* = .{ .column_type = .untyped },
         };
         const known: typing.Known = .{ .parameters = own };
-        return typing.shareTypes(arena, self.typeSource(), stmt, known, has_enums) catch |err|
+        return typing.shareTypes(arena, self.typeSource(), stmt, known, needs_types) catch |err|
             return self.typingError(err);
     }
 
@@ -6950,9 +6950,24 @@ pub const Database = struct {
         };
     }
 
-    fn hasEnums(self: *Database) EngineError!bool {
+    /// Whether a statement that no analyzer has seen can have the values that `typing.shareTypes`
+    /// is about.
+    fn needsTypes(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
+        if (rewrite.any(ReadsTables{}, ast_mod.Stmt, stmt)) return true;
         return self.catalog.hasEnumTypes() catch |err| return catalogError(err);
     }
+
+    const ReadsTables = struct {
+        pub const enters_queries = true;
+
+        pub fn holds(_: ReadsTables, _: *const ast_mod.Expr) ?bool {
+            return null;
+        }
+
+        pub fn holdsFor(_: ReadsTables, comptime T: type) bool {
+            return T == ast_mod.TableRef;
+        }
+    };
 
     /// As `withSharedTypes`, for the body of a function, which reads its parameters from a row.
     fn bodyWithSharedTypes(
@@ -6975,9 +6990,9 @@ pub const Database = struct {
         }
         const stmt: ast_mod.Stmt = .{ .select = body.* };
         const source = self.typeSource();
-        const has_enums = try self.hasEnums();
+        const needs_types = try self.needsTypes(stmt);
         const known: typing.Known = .{ .outer = columns };
-        const typed = typing.shareTypes(arena, source, stmt, known, has_enums) catch |err|
+        const typed = typing.shareTypes(arena, source, stmt, known, needs_types) catch |err|
             return self.typingError(err);
         return typed.select;
     }

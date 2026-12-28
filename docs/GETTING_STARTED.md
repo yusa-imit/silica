@@ -272,8 +272,8 @@ too.
 | silica | PostgreSQL | | silica | PostgreSQL |
 |---|---|---|---|---|
 | SMALLINT, INTEGER, BIGINT | smallint, integer, bigint | | INTERVAL | interval |
-| REAL | double precision | | NUMERIC | numeric |
-| TEXT, VARCHAR | text | | UUID | uuid |
+| REAL, DOUBLE PRECISION | double precision | | NUMERIC | numeric |
+| TEXT, VARCHAR, CHAR | text, character varying, character | | UUID | uuid |
 | BLOB | bytea | | JSON, JSONB | json, jsonb |
 | BOOLEAN | boolean | | arrays | arrays of these types |
 | DATE, TIME, TIMESTAMP | date, time, timestamp | | TSVECTOR, TSQUERY | tsvector, tsquery |

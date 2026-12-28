@@ -2460,7 +2460,14 @@ pub const Parser = struct {
                 const text = "type modifier is not allowed for type \"{s}\"";
                 return self.refuse(start, syntax_error, text, .{self.nameOf(start)});
             }
-            modifier = try self.parseTypeModifier(data_type);
+            if (std.ascii.eqlIgnoreCase(self.lexeme(start), "float")) {
+                data_type = try self.parseFloatPrecision(start);
+            } else {
+                modifier = try self.parseTypeModifier(data_type);
+            }
+        } else if (data_type == .type_char) {
+            const has_no_length = std.ascii.eqlIgnoreCase(self.lexeme(start), "bpchar");
+            modifier.length = if (has_no_length) 0 else 1;
         }
         if (start.type == .kw_time or start.type == .kw_timestamp) {
             data_type = try self.parseTimeZone(start, data_type);
@@ -2492,9 +2499,13 @@ pub const Parser = struct {
         .{ "int2", .type_smallint },
         .{ "int4", .type_integer },
         .{ "int8", .type_bigint },
-        .{ "float", .type_real },
-        .{ "float8", .type_real },
+        .{ "float", .type_double },
+        .{ "float8", .type_double },
         .{ "float4", .type_real },
+        .{ "char", .type_char },
+        .{ "character", .type_char },
+        .{ "nchar", .type_char },
+        .{ "bpchar", .type_char },
         .{ "dec", .type_decimal },
         .{ "serial4", .type_serial },
         .{ "smallserial", .type_smallserial },
@@ -2517,7 +2528,8 @@ pub const Parser = struct {
         .{ "int4", .type_integer },
         .{ "int8", .type_bigint },
         .{ "float4", .type_real },
-        .{ "float8", .type_real },
+        .{ "float8", .type_double },
+        .{ "bpchar", .type_char },
         .{ "bool", .type_boolean },
         .{ "bytea", .type_blob },
         .{ "uuid", .type_uuid },
@@ -2532,7 +2544,7 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz char character bpchar nchar name money bit varbit xml inet cidr " ++
+        const names = "timetz name money bit varbit xml inet cidr " ++
             "macaddr macaddr8 oid regclass jsonpath point line lseg box path polygon circle " ++
             "int4range int8range numrange daterange tsrange tstzrange void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
@@ -2560,12 +2572,34 @@ pub const Parser = struct {
             _ = self.advance();
             return data_type;
         }
-        if (self.matchWords(&.{ "double", "precision" })) return .type_real;
-        if (self.matchWords(&.{ "character", "varying" })) return .type_varchar;
+        if (self.longTypeName()) |long| {
+            self.pos += @intCast(long.words.len);
+            return long.data_type;
+        }
         if (self.peek().type != .identifier) return null;
         const data_type = other_type_names.get(self.lexeme(self.peek())) orelse return null;
         _ = self.advance();
         return data_type;
+    }
+
+    const LongTypeName = struct { words: []const []const u8, data_type: ast.DataType };
+
+    /// The names of more than one word. One that begins another comes after it.
+    const long_type_names = [_]LongTypeName{
+        .{ .words = &.{ "double", "precision" }, .data_type = .type_double },
+        .{ .words = &.{ "character", "varying" }, .data_type = .type_varchar },
+        .{ .words = &.{ "char", "varying" }, .data_type = .type_varchar },
+        .{ .words = &.{ "nchar", "varying" }, .data_type = .type_varchar },
+        .{ .words = &.{ "national", "character", "varying" }, .data_type = .type_varchar },
+        .{ .words = &.{ "national", "char", "varying" }, .data_type = .type_varchar },
+        .{ .words = &.{ "national", "character" }, .data_type = .type_char },
+        .{ .words = &.{ "national", "char" }, .data_type = .type_char },
+    };
+
+    fn longTypeName(self: *const Parser) ?LongTypeName {
+        return for (long_type_names) |name| {
+            if (self.wordsAhead(name.words, 0)) break name;
+        } else null;
     }
 
     /// Takes the name of a type that CREATE TYPE has made. False if there is no name.
@@ -2652,14 +2686,14 @@ pub const Parser = struct {
         const first = self.peek();
         const is_name = isName(first) and !never_types.contains(first.type);
         if (is_name and self.checkAhead(.string_literal, 1)) return true;
-        const is_double = self.wordsAhead(&.{ "double", "precision" }, 0);
+        const long = self.longTypeName();
         const has_other_name = first.type == .identifier and
             other_type_names.has(self.lexeme(first));
         const data_type = dataTypeOf(first.type);
-        if (data_type == null and !is_double and !has_other_name) return false;
+        if (data_type == null and long == null and !has_other_name) return false;
         if (data_type == .type_array) return false;
 
-        var at: u32 = if (is_double) 2 else 1;
+        var at: u32 = if (long) |name| @intCast(name.words.len) else 1;
         if (self.checkAhead(.left_paren, at)) {
             at += 1;
             while (self.checkAhead(.integer_literal, at) or self.checkAhead(.comma, at)) at += 1;
@@ -2675,10 +2709,13 @@ pub const Parser = struct {
     /// `DATE '2024-01-01'` is `CAST('2024-01-01' AS DATE)`.
     fn parseTypedText(self: *Parser) Error!*const ast.Expr {
         const name = self.peek();
-        const target = try self.parseTypeName() orelse {
+        var target = try self.parseTypeName() orelse {
             const text = "type \"{s}\" does not exist";
             return self.refuse(name, no_such_type, text, .{self.nameOf(name)});
         };
+        // `CHAR 'abc'` is not cut, unlike 'abc'::CHAR.
+        const has_length = self.tokens[self.pos - 1].type == .right_paren;
+        if (target.data_type == .type_char and !has_length) target.modifier.length = 0;
         const token = try self.expect(.string_literal);
         var text = try self.stringText(token);
         if (target.data_type == .type_interval) text = try self.parseIntervalUnit(token, text);
@@ -2751,9 +2788,14 @@ pub const Parser = struct {
         _ = try self.expect(.right_paren);
 
         switch (data_type) {
-            .type_varchar => {
-                if (second == null and first >= 1) return .{ .length = first };
-                try self.addError(start, "expected VARCHAR(length) with a length of 1 or more");
+            .type_varchar, .type_char => {
+                const has_length = second == null and first >= 1;
+                if (has_length and first <= length_max) return .{ .length = first };
+                if (second == null) {
+                    const text = "the length of a type has to be 1 to 10485760";
+                    return self.refuse(start, "22023", text, .{});
+                }
+                try self.addError(start, "expected one number, the length");
             },
             .type_numeric, .type_decimal => {
                 const scale = second orelse 0;
@@ -2774,6 +2816,21 @@ pub const Parser = struct {
             else => try self.addError(start, "this type has no length or precision"),
         }
         return error.ParseFailed;
+    }
+
+    /// What PostgreSQL allows for `VARCHAR(length)` and `CHAR(length)`.
+    const length_max = 10_485_760;
+
+    /// The bits of `FLOAT(24)`. A type has at least so many.
+    fn parseFloatPrecision(self: *Parser, start: Token) Error!ast.DataType {
+        _ = try self.expect(.left_paren);
+        const bits = try self.parseTypeNumber();
+        _ = try self.expect(.right_paren);
+        if (bits < 1 or bits > 53) {
+            const text = "FLOAT needs a precision of 1 to 53 bits";
+            return self.refuse(start, "22023", text, .{});
+        }
+        return if (bits <= 24) .type_real else .type_double;
     }
 
     fn parseTypeNumber(self: *Parser) Error!u32 {

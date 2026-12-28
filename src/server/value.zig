@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const silica = @import("silica");
 const cast = silica.cast;
+const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Value = silica.executor.Value;
 const ColumnType = @FieldType(Target, "column_type");
@@ -64,6 +65,7 @@ const arrays = [_]struct { array: i32, element: i32 }{
     .{ .array = 1021, .element = oid.float4 },
     .{ .array = 1022, .element = oid.float8 },
     .{ .array = 1015, .element = oid.varchar },
+    .{ .array = 1014, .element = oid.bpchar },
     .{ .array = 1182, .element = oid.date },
     .{ .array = 1183, .element = oid.time },
     .{ .array = 1115, .element = oid.timestamp },
@@ -84,8 +86,14 @@ pub fn oidOf(target: Target) i32 {
             else => unreachable,
         },
         .real => oid.float8,
+        .text => switch (target.modifier.precision) {
+            0 => oid.text,
+            TypeModifier.varchar => oid.varchar,
+            TypeModifier.character => oid.bpchar,
+            else => unreachable,
+        },
         // The number of an enum is one that no client knows, and most read it as a text.
-        .text, .untyped, .@"enum" => oid.text,
+        .untyped, .@"enum" => oid.text,
         .blob => oid.bytea,
         .boolean => oid.boolean,
         .date => oid.date,
@@ -141,6 +149,24 @@ pub fn typeOf(type_oid: i32) Target {
     } };
 }
 
+/// The number that PostgreSQL has for the limits of a type, `pg_attribute.atttypmod`. -1 for none.
+pub fn modifierOf(target: Target) i32 {
+    const modifier = target.modifier;
+    const kind = if (target.column_type == .array) modifier.element else target.column_type;
+    const header = 4; // PostgreSQL counts the bytes of the length of a value.
+    return switch (kind) {
+        .text => if (modifier.length > 0) @intCast(header + modifier.length) else -1,
+        .numeric => if (modifier.precision > 0)
+            header + (@as(i32, modifier.precision) << 16 | modifier.scale)
+        else
+            -1,
+        .time, .timestamp, .timestamptz => if (modifier.precision > 0) modifier.scale else -1,
+        // The upper half says that it can have all units.
+        .interval => if (modifier.precision > 0) 0x7fff << 16 | @as(i32, modifier.scale) else -1,
+        else => -1,
+    };
+}
+
 /// How many bytes a value has in memory in PostgreSQL, or -1 if that differs.
 pub fn sizeOf(type_oid: i32) i16 {
     return switch (type_oid) {
@@ -179,10 +205,26 @@ fn fit(arena: Allocator, value: Value, target: Target) Error!Value {
     }
     // Silica computes with eight bytes, also where the client was told that there are less.
     if (value == .integer) return cast.cast(arena, value, target, .assignment);
+    if (value == .text and target.hasCharacters()) {
+        return .{ .text = try padded(arena, value.text, target.modifier.length) };
+    }
     if (value != .array) return value;
     const elements = try arena.alloc(Value, value.array.len);
     for (elements, value.array) |*to, element| to.* = try fit(arena, element, target.element());
     return .{ .array = elements };
+}
+
+/// The value of a CHAR(length_min) as PostgreSQL has it, with spaces at the end.
+fn padded(arena: Allocator, text: []const u8, length_min: u32) error{OutOfMemory}![]const u8 {
+    var length: u32 = 0;
+    for (text) |byte| {
+        if (byte & 0xc0 != 0x80) length += 1; // The first byte of a character.
+    }
+    if (length >= length_min) return text;
+    const bytes = try arena.alloc(u8, text.len + length_min - length);
+    @memcpy(bytes[0..text.len], text);
+    @memset(bytes[text.len..], ' ');
+    return bytes;
 }
 
 /// The answer of the output function of the type in PostgreSQL.

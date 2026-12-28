@@ -248,7 +248,7 @@ test "the names of results without an alias" {
         .{ "ROW(1, 2), EXISTS (SELECT 1), NOT EXISTS (SELECT 1)", "row exists ?column?" },
         .{ "(SELECT 1), (SELECT 1 AS one)::text, (SELECT max(id) FROM t)", "?column? one max" },
         .{ "(SELECT 1::bool), coalesce(a, 'x'), DATE '2024-01-01'", "bool coalesce date" },
-        .{ "INTERVAL '1 day', 1.5::real, 1.5::decimal", "interval float8 numeric" },
+        .{ "INTERVAL '1 day', 1.5::real, 1.5::decimal", "interval float4 numeric" },
         .{ "-id, true, now()::date, (sum(id) OVER ())::text", "?column? ?column? now sum" },
         .{ "percentile_cont(0.5) WITHIN GROUP (ORDER BY id)", "percentile_cont" },
     };

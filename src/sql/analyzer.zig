@@ -12,6 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
 const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
@@ -162,8 +163,9 @@ pub const Analyzer = struct {
     errors: std.ArrayListUnmanaged(AnalysisError),
     /// Something was not looked at, so the statement must not run.
     is_out_of_memory: bool = false,
-    /// Whether a table has a column that can hold values of an enum, see `typing.shareTypes`.
-    has_enums: bool = false,
+    /// Whether a table can have a column with values of an enum or of a CHAR, see
+    /// `typing.shareTypes`.
+    needs_types: bool = false,
     /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
     /// The open scopes, the innermost last. There is always one.
@@ -265,7 +267,10 @@ pub const Analyzer = struct {
         }
         for (columns) |*column| switch (column.column_type) {
             // The columns of `SchemaProvider` do not say what the elements of an array are.
-            .@"enum", .array, .untyped => self.has_enums = true,
+            .@"enum", .array, .untyped => self.needs_types = true,
+            .text => if (cast.Target.ofColumn(column).hasCharacters()) {
+                self.needs_types = true;
+            },
             else => {},
         };
         self.scope_tables.append(self.allocator, .{
@@ -309,6 +314,8 @@ pub const Analyzer = struct {
             self.noteMissingTable(table_name);
             return false;
         };
+        // A view does not say which of its texts are a CHAR.
+        if (table_info.data_root_page_id == 0) self.needs_types = true;
         return self.addToScope(visible_name, table_name, table_info.columns);
     }
 

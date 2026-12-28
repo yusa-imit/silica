@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
 - `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `MATCH SIMPLE`, which say what
   is so anyway.
+- **`CHAR(n)`**, with `CHARACTER(n)`, `NCHAR(n)` and `BPCHAR`. The spaces at the end of a value mean nothing:
+  `'ab '::CHAR(5)` is equal to `'ab'`. A client of the server gets all 5 characters.
+- `FLOAT(n)`, a REAL or a DOUBLE PRECISION.
 
 ### Fixed
 - A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and
@@ -147,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.dump`. v2.0.0 cannot read a table that has one of the new types.
 - **Clients of the server get an INTEGER as `integer`** and not as `bigint`. node-postgres gives a BIGINT as a text, so
   each id came to an application as `'1'`, and comes as the number 1 now. `count(*)` is still a BIGINT.
+- **A VARCHAR stays a VARCHAR**: a client of the server gets the types `character varying` and `character`, with
+  their lengths, and `.schema` and `.dump` say VARCHAR where they said TEXT. A REAL and a DOUBLE PRECISION keep
+  their names too. Both still have 8 bytes. In an older database, a REAL is a DOUBLE PRECISION from now on.
 - `sum` of a BIGINT is a NUMERIC, which cannot overflow: `sum(b) / 2` can be 1.5 now. `sum` of an INTEGER is a BIGINT.
   `SMALLSERIAL` has 2 bytes.
 - In a group of servers, a SELECT asks the others once whether there is something newer. It asked two or three
