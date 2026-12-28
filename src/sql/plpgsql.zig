@@ -34,6 +34,7 @@ const Parser = parser_mod.Parser;
 const plpgsql_parser = @import("plpgsql_parser.zig");
 const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
+const routine = @import("routine.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const Language = stored_function.Language;
@@ -166,6 +167,7 @@ const Setting = struct {
             .inputs = function.parameters,
             .returns = .{
                 .is_set = function.result.is_set,
+                .is_procedure = function.is_procedure,
                 .value = if (function.result.kind == .nothing)
                     .nothing
                 else if (function.outputs.len > 0)
@@ -318,6 +320,7 @@ pub fn check(db: *Database, function: *const StoredFunction) EngineError!void {
     const body = try readBody(db, &arena, function.name, function.body, setting, &given);
     // The tables whose rows and columns the variables have.
     for (body.variables) |*variable| _ = try knownOf(db, arena.allocator(), variable);
+    if (setting.is_sql) try checkCalls(db, &arena, &body);
     if (!setting.is_sql or function.result.kind == .nothing) return;
     const list = body.main.action.block.statements;
     if (list.len > 0 and canGiveRows(list[list.len - 1].action.run.sql)) {
@@ -327,6 +330,20 @@ pub fn check(db: *Database, function: *const StoredFunction) EngineError!void {
     db.detail.explain("Function's final statement must be SELECT or INSERT/UPDATE/DELETE " ++
         "RETURNING.", .{});
     return failed;
+}
+
+const no_outputs_in_sql =
+    "calling procedures with output arguments is not supported in SQL functions";
+
+/// Refuses CALL in a function in SQL for a procedure whose result nothing there could take.
+fn checkCalls(db: *Database, arena: *ast.AstArena, body: *const tree.Body) EngineError!void {
+    for (body.main.action.block.statements) |*statement| {
+        const sql = statement.action.run.sql;
+        if (!Run.isCall(sql)) continue;
+        const stmt = try inside.parse(db, arena, sql.text);
+        const procedure = try routine.procedureCalled(db, stmt.call.name);
+        if (procedure.outputs.len > 0) return db.refuse("0A000", "", no_outputs_in_sql, .{});
+    }
 }
 
 /// An input and an output have the same name, and a body could not say which one it means.
@@ -465,6 +482,32 @@ pub fn call(
     return own.dupe(gpa);
 }
 
+/// Runs a procedure. The values of its OUT parameters are the result, which `gpa` owns.
+pub fn callProcedure(
+    db: *Database,
+    gpa: Allocator,
+    procedure: *const StoredFunction,
+    arguments: []const Value,
+    ending: Ending,
+) EngineError![]const Value {
+    var run: Run = undefined;
+    try run.init(db, procedure, null);
+    defer run.deinit();
+    run.rights.ending = ending;
+    try run.body(arguments);
+    const values = try gpa.alloc(Value, procedure.outputs.len);
+    if (values.len == 0) return values;
+    @memset(values, .null_value);
+    const found = if (run.result) |own| own.* else return values;
+    const own: []const Value = if (found == .record) found.record.values else &.{found};
+    for (values, own, procedure.outputs) |*to, from, *output| {
+        const value = convert(db, run.scratch.allocator(), from, output.type) catch |err|
+            return run.fail(err);
+        to.* = try value.dupe(gpa);
+    }
+    return values;
+}
+
 /// Gives all rows of a function that has any number of them.
 pub fn callRows(
     db: *Database,
@@ -487,7 +530,7 @@ pub fn runBlock(db: *Database, text: []const u8) EngineError!void {
     const compiled = try compile(db, block_name, text, .{ .returns = .{ .value = .nothing } });
     defer compiled.destroy(db.allocator);
     var run: Run = undefined;
-    try run.begin(db, compiled, .{ .can_write = true });
+    try run.begin(db, compiled, .{ .can_write = true, .ending = .of(db) });
     defer run.deinit();
     try run.whole();
 }
@@ -651,6 +694,20 @@ const Place = struct {
 const Rights = struct {
     /// Whether the function is VOLATILE.
     can_write: bool,
+    ending: Ending = .never,
+};
+
+/// Whether COMMIT and ROLLBACK can end the transaction.
+pub const Ending = enum {
+    never,
+    /// It is a procedure or a block that the client has called itself, or another procedure has.
+    allowed,
+    /// As that, but a block with EXCEPTION around it needs the savepoint of the transaction.
+    guarded,
+
+    pub fn of(db: *const Database) Ending {
+        return if (db.canEndInside()) .allowed else .never;
+    }
 };
 
 /// One call of a function.
@@ -726,7 +783,10 @@ const Run = struct {
 
     fn deinit(self: *Run) void {
         self.db.catalog.stack_depth.leave();
-        self.db.pages.source = self.outer;
+        const pages = self.db.pages;
+        // Its own COMMIT has begun another transaction.
+        if (self.outer == .transaction) self.outer.transaction = pages.transaction_count;
+        pages.source = self.outer;
         self.scratch.deinit();
         self.arena_state.deinit();
     }
@@ -932,7 +992,7 @@ const Run = struct {
             _ = self.scratch.reset(.retain_capacity);
             const sql = statement.action.run.sql;
             if (!isPlanned(sql)) {
-                try self.define(sql.text);
+                if (isCall(sql)) try self.callSql(sql) else try self.define(sql.text);
                 continue;
             }
             const stmt = try self.statementOf(sql);
@@ -1040,6 +1100,20 @@ const Run = struct {
                 const rows = try self.read(try self.statementOf(sql), .{});
                 self.sql = "";
                 self.setFound(rows.count);
+            },
+            .call => |sql| try self.callSql(sql),
+            .finish => |*own| {
+                const word = if (own.is_commit) "commit" else "roll back";
+                switch (self.rights.ending) {
+                    .allowed => try self.db.endInside(own.is_commit, own.is_chained),
+                    .never => {
+                        return self.db.refuse("2D000", "", "invalid transaction termination", .{});
+                    },
+                    .guarded => {
+                        const text = "cannot {s} while a subtransaction is active";
+                        return self.db.refuse("2D000", "", text, .{word});
+                    },
+                }
             },
             .execute => |*own| try self.execute(&own.query, if (own.into) |*into| into else null),
             .diagnose => |*own| for (own.items) |*item| try self.diagnose(item),
@@ -1149,7 +1223,11 @@ const Run = struct {
     ) EngineError!Next {
         const db = self.db;
         const point: inside.Guard = try .begin(db);
+        const ending = self.rights.ending;
+        if (ending == .allowed) self.rights.ending = .guarded;
+        defer self.rights.ending = ending;
         const next = self.blockInside(own) catch |err| {
+            self.rights.ending = ending;
             const failed = self.fail(err);
             const caught = try self.gpa.create(Caught);
             caught.* = .{ .err = failed, .detail = db.detail };
@@ -1833,6 +1911,62 @@ const Run = struct {
         if (into) |own| try self.takeRow(own, &rows, stmt != .select);
     }
 
+    /// CALL. The variables that stand for OUT parameters get their values.
+    fn callSql(self: *Run, sql: *const tree.Sql) EngineError!void {
+        self.sql = sql.text;
+        const found = (try self.ready(sql)).*;
+        const stmt = try self.statementOf(sql);
+        const procedure = try routine.procedureCalled(self.db, stmt.call.name);
+        const scratch = self.scratch.allocator();
+        var places: std.ArrayList(u32) = .empty;
+        const named = found.code.statement.call.args;
+        for (procedure.declared, 0..) |*parameter, i| {
+            if (!parameter.mode.isOutput()) continue;
+            const use = if (i < named.len) useOf(&found, named[i]) else null;
+            const own = use orelse {
+                self.sql = "";
+                const text = "procedure parameter \"{s}\" is an output parameter but " ++
+                    "corresponding argument is not writable";
+                return self.db.refuse("42601", "", text, .{parameter.name});
+            };
+            try places.append(scratch, own);
+        }
+        if (self.compiled.is_sql and places.items.len > 0) {
+            return self.db.refuse("0A000", "", no_outputs_in_sql, .{});
+        }
+        const db = self.db;
+        const values = try routine.readArguments(db, scratch, procedure, stmt.call.args);
+        const can_end = self.rights.ending == .allowed;
+        const ending: Ending = if (can_end) .allowed else .never;
+        const outputs = try callProcedure(db, scratch, procedure, values, ending);
+        self.sql = "";
+        for (places.items, outputs) |place, value| {
+            const use = &found.uses[place];
+            const plain: Slot = .{ .plain = value };
+            const variable = &self.compiled.body.variables[use.variable];
+            if (variable.is_constant) {
+                const text = "variable \"{s}\" is declared CONSTANT";
+                return db.refuse("22005", "", text, .{variable.name});
+            }
+            const field = use.field orelse {
+                try self.store(use.variable, plain);
+                continue;
+            };
+            const columns = self.compiled.shapes.items[self.slots[use.variable].record.shape];
+            const own: tree.Place = .{ .variable = use.variable };
+            try self.assignField(&own, columns[field].name, plain);
+        }
+    }
+
+    /// The place among the uses of the variable that an argument is, or null for another one.
+    fn useOf(found: *const Found, argument: *const ast.Expr) ?u32 {
+        if (argument.* != .column_ref or argument.column_ref.prefix != null) return null;
+        for (found.names, 0..) |name, i| {
+            if (std.mem.eql(u8, name, argument.column_ref.name)) return @intCast(i);
+        }
+        return null;
+    }
+
     fn givesRows(stmt: *const ast.Stmt) bool {
         return switch (stmt.*) {
             .select => true,
@@ -1848,6 +1982,11 @@ const Run = struct {
             .kw_insert, .kw_update, .kw_delete, .kw_merge => true,
             else => false,
         };
+    }
+
+    fn isCall(sql: *const tree.Sql) bool {
+        return std.ascii.startsWithIgnoreCase(sql.text, "call") and
+            sql.tokens[0].len == "call".len;
     }
 
     /// INTO needs only the first row of a query, and the second one to know that it is there.
@@ -1904,7 +2043,14 @@ const Run = struct {
         arena.* = .init(scratch);
         const stmt = try inside.parse(db, arena, sql);
         switch (stmt) {
-            .select, .insert, .update, .delete, .merge => {},
+            .select, .insert, .update, .delete, .merge, .call => {},
+            .transaction => |own| switch (own) {
+                .set, .set_session, .set_constraints => return .{ .sql = sql, .stmt = null },
+                else => {
+                    const text = "EXECUTE of transaction commands is not implemented";
+                    return db.refuse("0A000", "", text, .{});
+                },
+            },
             else => return .{ .sql = sql, .stmt = null },
         }
         var arguments: names_mod.Arguments = .{
@@ -1935,6 +2081,7 @@ const Run = struct {
             return self.define(text.sql);
         };
         self.sql = text.sql;
+        if (stmt == .call) return self.callDynamic(&stmt.call, into);
         const rows = try self.read(stmt, self.wantedFor(stmt, into));
         self.sql = "";
         // Unlike other statements, EXECUTE leaves FOUND as it is.
@@ -1949,10 +2096,11 @@ const Run = struct {
         const arena = try scratch.create(ast.AstArena);
         arena.* = .init(scratch);
         const stmt = try inside.parse(db, arena, sql);
-        const is_setting = stmt == .set or stmt == .reset;
-        if (stmt == .transaction) {
-            return db.refuse("2D000", "", "invalid transaction termination", .{});
-        }
+        const is_setting = stmt == .set or stmt == .reset or stmt == .transaction;
+        if (stmt == .transaction) switch (stmt.transaction) {
+            .set, .set_session, .set_constraints => {},
+            else => return self.refuseTransaction(&stmt.transaction),
+        };
         if (stmt == .vacuum or stmt == .copy or stmt == .explain or stmt == .show) {
             const text = "this statement is not supported in PL/pgSQL";
             return db.refuse("0A000", "", text, .{});
@@ -1962,5 +2110,47 @@ const Run = struct {
             return db.refuse("0A000", "", text, .{});
         }
         self.row_count = try inside.runText(db, sql);
+    }
+
+    /// CALL in EXECUTE. As in PostgreSQL, the procedure cannot end the transaction there.
+    fn callDynamic(
+        self: *Run,
+        stmt: *const ast.CallStmt,
+        into: ?*const tree.Into,
+    ) EngineError!void {
+        const db = self.db;
+        const scratch = self.scratch.allocator();
+        const procedure = try routine.procedureCalled(db, stmt.name);
+        const values = try routine.readArguments(db, scratch, procedure, stmt.args);
+        const outputs = try callProcedure(db, scratch, procedure, values, .never);
+        self.sql = "";
+        const own = into orelse return;
+        if (outputs.len == 0) {
+            const text = "INTO used with a command that cannot return data";
+            return db.refuse("42601", "", text, .{});
+        }
+        const columns = try scratch.alloc(typing.Column, outputs.len);
+        for (columns, procedure.outputs) |*column, *output| {
+            column.* = .{ .name = output.name, .type = output.type };
+        }
+        return self.giveRow(own.places, columns, outputs);
+    }
+
+    fn refuseTransaction(self: *Run, stmt: *const ast.TransactionStmt) EngineError {
+        if (self.compiled.is_sql) {
+            const word = switch (stmt.*) {
+                .begin => "BEGIN",
+                .commit => "COMMIT",
+                .savepoint => "SAVEPOINT",
+                .release => "RELEASE",
+                .rollback => "ROLLBACK",
+                .set, .set_session, .set_constraints => "SET",
+            };
+            const text = "{s} is not allowed in an SQL function";
+            return self.db.refuse("0A000", "", text, .{word});
+        }
+        self.sql = "";
+        const text = "unsupported transaction command in PL/pgSQL";
+        return self.db.refuse("0A000", "", text, .{});
     }
 };

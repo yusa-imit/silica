@@ -32,6 +32,37 @@ pub fn find(parser: *Parser, name: []const u8) Parser.Error!?*const StoredFuncti
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
 }
 
+/// The function of the user that an expression calls, or FROM.
+pub fn findCalled(
+    parser: *Parser,
+    start: Token,
+    name: []const u8,
+) Parser.Error!?*const StoredFunction {
+    const function = try find(parser, name) orelse return null;
+    if (!function.is_procedure) return function;
+    return parser.refuse(start, "42809", "{s} is a procedure: use CALL", .{name});
+}
+
+/// CALL, behind that word.
+pub fn parseCall(parser: *Parser) Parser.Error!ast.CallStmt {
+    const start = parser.peek();
+    const name = try parser.expectName();
+    if (isBuiltin(name)) {
+        return parser.refuse(start, "42809", "{s} is not a procedure: use SELECT", .{name});
+    }
+    _ = try parser.expect(.left_paren);
+    var args: std.ArrayListUnmanaged(*const Expr) = .empty;
+    const is_spread = try parser.parseArguments(start, name, &args);
+    _ = try parser.expect(.right_paren);
+    if (try find(parser, name)) |function| {
+        if (!function.is_procedure) {
+            return parser.refuse(start, "42809", "{s} is not a procedure: use SELECT", .{name});
+        }
+        try fitArguments(parser, start, function, &args, is_spread);
+    }
+    return .{ .name = name, .args = args.items };
+}
+
 fn isBuiltin(name: []const u8) bool {
     return executor.isBuiltin(name) or set_function.find(name) != null or
         planner.aggFuncFromName(name) != null;
@@ -48,7 +79,7 @@ pub fn fitArguments(
     is_spread: bool,
 ) Parser.Error!void {
     const arena = parser.arena.allocator();
-    const count = function.parameters.len;
+    const count = function.arguments().len;
     if (function.isVariadic() and !is_spread and args.items.len >= count) {
         const elements = try arena.dupe(*const Expr, args.items[count - 1 ..]);
         const array = try parser.arena.create(Expr, .{ .array_constructor = elements });
@@ -59,8 +90,9 @@ pub fn fitArguments(
     const has_fitting_count = args.items.len <= count and
         args.items.len >= function.requiredCount();
     if (has_fitting_count and takes_word) return;
-    const text = "function {s} does not take {d} arguments";
-    return parser.refuse(start, "42883", text, .{ function.name, args.items.len });
+    const kind = if (function.is_procedure) "procedure" else "function";
+    const text = "{s} {s} does not take {d} arguments";
+    return parser.refuse(start, "42883", text, .{ kind, function.name, args.items.len });
 }
 
 /// Texts of the statement get the type of the parameter, as they do in a list of arguments.
@@ -70,8 +102,8 @@ fn withType(
     function: *const StoredFunction,
 ) Parser.Error!*const Expr {
     for (array.array_constructor) |element| if (element.* != .string_literal) return array;
-    const parameter = function.parameters[function.parameters.len - 1];
-    const own = parameter.type.toAst() orelse return array;
+    const parameters = function.arguments();
+    const own = parameters[parameters.len - 1].type.toAst() orelse return array;
     return parser.arena.create(Expr, .{ .cast = .{
         .expr = array,
         .target_type = own.data_type,

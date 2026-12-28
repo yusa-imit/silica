@@ -604,6 +604,12 @@ pub const Analyzer = struct {
             .drop_type => {},
             .create_domain => {},
             .alter_domain, .drop_domain, .do_block => {},
+            .call => |call| {
+                for (call.args) |arg| self.analyzeExpr(arg);
+                if (self.schema.functionExists(call.name)) return;
+                const text = "procedure {s} does not exist";
+                self.addErrorAt(call.name, .function_not_found, text, .{call.name});
+            },
             .create_function => |s| self.analyzeCreateFunction(&s),
             .drop_function => |s| self.analyzeDropFunction(&s),
             .create_trigger => |s| self.analyzeCreateTrigger(&s),

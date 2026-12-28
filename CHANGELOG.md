@@ -172,6 +172,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table, also behind a table whose columns it takes, and with `WITH ORDINALITY`. They were an error.
 - **`OUT`, `INOUT` and `VARIADIC` parameters** of functions, and `(f(1)).name` and `(f(1)).*` for a part of the row that
   a function gives.
+- **`CREATE PROCEDURE` and `CALL`**, with COMMIT and ROLLBACK in the body. Work on many rows can commit each part, and
+  others can write in between. COMMIT and ROLLBACK work in DO too. They were a syntax error.
 - **`CREATE TRIGGER ... EXECUTE FUNCTION f()`**, with functions that `RETURNS trigger`, and `NEW`, `OLD`, `TG_OP`,
   `TG_ARGV` and the others in them. `NEW.updated_at := now()` in a BEFORE trigger gives the row another value, and
   `RETURN NULL` leaves it out. Rails, Django and Supabase make such triggers. They were a syntax error.

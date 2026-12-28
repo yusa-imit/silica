@@ -954,7 +954,12 @@ pub const Connection = struct {
             return self.runRaftPortal(portal);
         }
         const is_alone = command.beginsOrEnds() or command == .discard;
-        if (!is_alone) try self.beginImplicit();
+        // COMMIT in a procedure would end what the statements before it have done too.
+        const is_first = self.db.current_txn == null;
+        if (!is_alone) {
+            try self.beginImplicit();
+            if (self.is_implicit) self.db.current_txn.?.is_open_ended = is_first;
+        }
 
         var prepared: ?silica.engine.PreparedStatement = null;
         defer if (prepared) |*statement| statement.close();

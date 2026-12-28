@@ -523,6 +523,55 @@ def check_functions(server):
         expect(client.execute("counted", 5), [("5",)])
 
 
+def check_procedures(server):
+    """COMMIT in a procedure ends the transaction of a CALL, but none of the client."""
+    create = """
+        CREATE TABLE batch (id INTEGER PRIMARY KEY, by_whom TEXT);
+        CREATE PROCEDURE fill(first INTEGER, INOUT count INTEGER) LANGUAGE plpgsql AS $$
+        BEGIN
+            FOR i IN first..first + count - 1 LOOP
+                INSERT INTO batch VALUES (i, 'procedure');
+                COMMIT;
+            END LOOP;
+            count := count * 10;
+        END $$;
+        CREATE PROCEDURE take_turns(last INTEGER) LANGUAGE plpgsql AS $$
+        DECLARE found_count INTEGER := 0;
+        BEGIN
+            WHILE found_count < last LOOP
+                COMMIT;
+                SELECT count(*) INTO found_count FROM batch WHERE by_whom = 'other';
+            END LOOP;
+        END $$;
+    """
+    run_psql(server, create)
+    expect(run_psql(server, "CALL fill(1, 2);\nSELECT count(*) FROM batch;\n"), "20\n2\n")
+    with server.connect() as client, server.connect() as other:
+        expect(client.query("CALL fill($1, $2)", 10, 3), [("30",)])
+        client.prepare("filled", "CALL fill($1, $2)")
+        expect(client.execute("filled", 20, 1), [("10",)])
+        client.query("BEGIN")
+        with expect_error("2D000"):
+            client.query("CALL fill($1, $2)", 30, 1)
+        client.query("ROLLBACK")
+        # The first row of a CALL that fails stays.
+        with expect_error("23505"):
+            client.query("CALL fill($1, $2)", 9, 2)
+        expect(other.query("SELECT count(*) FROM batch"), [("7",)])
+        # Behind another statement of the message, COMMIT would end that one too.
+        with expect_error("2D000"):
+            client.query("INSERT INTO batch VALUES (50, 'client'); CALL fill(51, 1)")
+        expect(other.query("SELECT count(*) FROM batch"), [("7",)])
+
+        # Others can write between two transactions of a CALL.
+        caller = threading.Thread(target=client.query, args=("CALL take_turns(5)",))
+        caller.start()
+        for number in range(100, 105):
+            other.query("INSERT INTO batch VALUES ($1, 'other')", number)
+        caller.join(timeout=30)
+        expect(caller.is_alive(), False)
+
+
 def check_describe(server):
     """psql asks the system tables what a table is."""
     run_psql(
@@ -745,6 +794,7 @@ CHECKS = [
     check_copy,
     check_psql,
     check_functions,
+    check_procedures,
     check_describe,
     check_dump,
 ]

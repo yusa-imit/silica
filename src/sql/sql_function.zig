@@ -91,6 +91,7 @@ pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool 
     var tokens: Tokenizer = .init(body);
     switch (tokens.next().type) {
         .kw_select, .kw_with, .kw_values, .kw_table => {},
+        .identifier => return startsWithCall(body),
         else => |first| return isStatement(first),
     }
     if (volatility == .vol) {
@@ -101,6 +102,14 @@ pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool 
         .eof => return false,
         else => {},
     };
+}
+
+/// Whether a body is a CALL, and not an expression that begins with a name like that.
+fn startsWithCall(body: []const u8) bool {
+    var tokens: Tokenizer = .init(body);
+    const word = tokens.next();
+    const is_call = std.ascii.eqlIgnoreCase(body[word.start..][0..word.len], "call");
+    return is_call and tokens.next().type == .identifier;
 }
 
 /// Whether a body that begins with it is no expression.
@@ -159,7 +168,8 @@ pub fn readArguments(
 ) EvalError![]const Value {
     const has_fitting_count = arguments.len <= function.parameters.len and
         arguments.len >= function.requiredCount();
-    if (!has_fitting_count) return error.TypeError;
+    // CALL has arguments for OUT too, and leaves them out here.
+    if (!has_fitting_count and !function.is_procedure) return error.TypeError;
     const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
     const values = try arena.alloc(Value, function.parameters.len);
     for (values, function.parameters, 0..) |*to, *parameter, i| {

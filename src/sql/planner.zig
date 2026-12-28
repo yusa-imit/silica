@@ -502,6 +502,7 @@ pub const LogicalPlan = struct {
     locking_clauses: []const ast.LockingClause = &.{},
     /// The statement of a MERGE. `root` gives the rows of its source.
     merge: ?*const ast.MergeStmt = null,
+    call: ?*const ast.CallStmt = null,
     /// What an UPDATE or a DELETE changes.
     target: ?Target = null,
     /// Whether a query takes numbers from a sequence or sets one, itself or in a view or a function
@@ -919,6 +920,7 @@ pub fn deriveOutputSchema(
         .drop_index,
         .transaction,
         .explain,
+        .call,
         => {
             return OutputSchema{
                 .returns_rows = false,
@@ -947,6 +949,7 @@ pub const PlanType = enum {
     drop_index,
     transaction,
     explain,
+    call,
 };
 
 // ── Planner ───────────────────────────
@@ -1028,6 +1031,7 @@ pub const Planner = struct {
             .alter_domain, .drop_domain => self.planTransaction(), // handled early in engine
             .create_function => self.planTransaction(), // handled early in engine
             .do_block => self.planTransaction(), // handled early in engine
+            .call => |call| self.planCall(call),
             .drop_function => self.planTransaction(), // handled early in engine
             .create_trigger => self.planTransaction(), // handled early in engine
             .drop_trigger => self.planTransaction(), // handled early in engine
@@ -1508,6 +1512,12 @@ pub const Planner = struct {
     fn planTransaction(self: *Planner) PlanError!LogicalPlan {
         const node = try self.createNode(.{ .empty = .{ .description = "TRANSACTION" } });
         return .{ .root = node, .plan_type = .transaction };
+    }
+
+    fn planCall(self: *Planner, call: ast.CallStmt) PlanError!LogicalPlan {
+        const node = try self.createNode(.{ .empty = .{ .description = "CALL" } });
+        const own = try self.arena.create(ast.CallStmt, call);
+        return .{ .root = node, .plan_type = .call, .call = own };
     }
 
     fn planExplain(self: *Planner, stmt: ast.ExplainStmt) PlanError!LogicalPlan {

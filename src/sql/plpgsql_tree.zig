@@ -156,6 +156,14 @@ pub const Action = union(enum) {
     run: struct { sql: *Sql, into: ?Into },
     /// PERFORM
     perform: *Sql,
+    /// CALL
+    call: *Sql,
+    /// COMMIT and ROLLBACK
+    finish: struct {
+        is_commit: bool,
+        /// AND CHAIN: the next transaction has the isolation level of this one.
+        is_chained: bool,
+    },
     execute: struct { query: Dynamic, into: ?Into },
     diagnose: struct { items: []const Diagnosis, is_stacked: bool },
     assert: struct { condition: *Sql, message: ?*Sql },
@@ -184,6 +192,8 @@ pub const Action = union(enum) {
             .raise => "RAISE",
             .run => "SQL statement",
             .perform => "PERFORM",
+            .call => "CALL",
+            .finish => |own| if (own.is_commit) "COMMIT" else "ROLLBACK",
             .execute => "EXECUTE",
             .diagnose => |own| if (own.is_stacked)
                 "GET STACKED DIAGNOSTICS"

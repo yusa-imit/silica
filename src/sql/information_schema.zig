@@ -209,9 +209,10 @@ pub const views = [_]View.Entry{
         \\routine_catalog: current_database()
         \\routine_schema: n.nspname
         \\routine_name: p.proname
-        \\routine_type: 'FUNCTION'
+        \\routine_type: CASE WHEN p.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END
         \\module_catalog, module_schema, module_name, udt_catalog, udt_schema, udt_name: NULL
-        \\data_type: CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
+        \\data_type: CASE WHEN p.prokind = 'p' THEN NULL
+        \\    WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
         \\    WHEN tn.nspname = 'pg_catalog' THEN format_type(t.oid, NULL)
         \\    ELSE 'USER-DEFINED' END
         \\character_maximum_length, character_octet_length, character_set_catalog: NULL::integer
@@ -220,11 +221,11 @@ pub const views = [_]View.Entry{
         \\numeric_precision, numeric_precision_radix, numeric_scale: NULL::integer
         \\datetime_precision: NULL::integer
         \\interval_type, interval_precision: NULL
-        \\type_udt_catalog: current_database()
-        \\type_udt_schema: tn.nspname
-        \\type_udt_name: t.typname
+        \\type_udt_catalog: CASE WHEN p.prokind <> 'p' THEN current_database() END
+        \\type_udt_schema: CASE WHEN p.prokind <> 'p' THEN tn.nspname END
+        \\type_udt_name: CASE WHEN p.prokind <> 'p' THEN t.typname END
         \\scope_catalog, scope_schema, scope_name, maximum_cardinality: NULL
-        \\dtd_identifier: '0'
+        \\dtd_identifier: CASE WHEN p.prokind <> 'p' THEN '0' END
         \\routine_body: CASE WHEN l.lanname = 'sql' THEN 'SQL' ELSE 'EXTERNAL' END
         \\routine_definition: p.prosrc
         \\external_name: NULL
@@ -232,7 +233,8 @@ pub const views = [_]View.Entry{
         \\parameter_style: 'GENERAL'
         \\is_deterministic: CASE WHEN p.provolatile = 'i' THEN 'YES' ELSE 'NO' END
         \\sql_data_access: 'MODIFIES'
-        \\is_null_call: CASE WHEN p.proisstrict THEN 'YES' ELSE 'NO' END
+        \\is_null_call: CASE WHEN p.prokind = 'p' THEN NULL
+        \\    WHEN p.proisstrict THEN 'YES' ELSE 'NO' END
         \\sql_path: NULL
         \\schema_level_routine: 'YES'
         \\max_dynamic_result_sets: 0

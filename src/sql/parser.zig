@@ -439,7 +439,7 @@ pub const Parser = struct {
 
     /// The name of something that the statement makes or drops, or that is no table. Its schema can
     /// stand before it.
-    fn expectName(self: *Parser) Error![]const u8 {
+    pub fn expectName(self: *Parser) Error![]const u8 {
         try self.skipSchema();
         return self.expectIdentifier();
     }
@@ -620,6 +620,7 @@ pub const Parser = struct {
             return .{ .reset = .{ .parameter = null, .is_discard = true } };
         }
         if (self.matchWord("COMMENT")) return self.parseComment();
+        if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
         try self.addError(t, "expected statement");
         return error.ParseFailed;
     }
@@ -1455,21 +1456,9 @@ pub const Parser = struct {
         // Check for function call: name(...)
         if (self.match(.left_paren)) {
             var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
-            const a = self.arena.allocator();
-
-            var is_spread = false;
-            if (!self.check(.right_paren)) {
-                while (true) {
-                    if (self.matchWord("variadic")) is_spread = true;
-                    if (!try self.parseNamedArgument(table.name, &args)) {
-                        args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                    }
-                    if (!self.match(.comma)) break;
-                }
-                try self.fillAbsent(start, table.name, args.items);
-            }
+            const is_spread = try self.parseArguments(start, table.name, &args);
             _ = try self.expect(.right_paren);
-            const own = try own_function.find(self, table.name);
+            const own = try own_function.findCalled(self, start, table.name);
             if (own) |function| {
                 try own_function.fitArguments(self, start, function, &args, is_spread);
             }
@@ -2365,7 +2354,7 @@ pub const Parser = struct {
             if (self.checkAhead(.kw_view, 2)) {
                 return .{ .create_view = try self.parseCreateView(true) };
             }
-            if (self.checkAhead(.kw_function, 2)) {
+            if (self.checkAhead(.kw_function, 2) or self.wordsAhead(&.{"procedure"}, 2)) {
                 return .{ .create_function = try self.parseCreateFunction(true) };
             }
             if (self.checkAhead(.kw_trigger, 2)) {
@@ -2383,7 +2372,7 @@ pub const Parser = struct {
         if (self.check(.kw_view)) {
             return .{ .create_view = try self.parseCreateView(false) };
         }
-        if (self.check(.kw_function)) {
+        if (self.check(.kw_function) or self.checkWord("procedure")) {
             return .{ .create_function = try self.parseCreateFunction(false) };
         }
         if (self.match(.kw_unique)) {
@@ -3437,7 +3426,9 @@ pub const Parser = struct {
         }
         if (self.match(.kw_type)) return .{ .drop_type = try self.parseDropped() };
         if (self.check(.kw_domain)) return .{ .drop_domain = try self.parseDropDomain() };
-        if (self.check(.kw_function)) return .{ .drop_function = try self.parseDropFunction() };
+        if (self.match(.kw_function)) return self.parseDropFunction(.function);
+        if (self.matchWord("procedure")) return self.parseDropFunction(.procedure);
+        if (self.matchWord("routine")) return self.parseDropFunction(.routine);
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
         if (self.check(.kw_role)) return .{ .drop_role = try self.parseDropRole() };
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
@@ -3510,6 +3501,8 @@ pub const Parser = struct {
         if (self.match(.kw_index)) return self.parseAlterIndex();
         if (self.match(.kw_view)) return self.parseNewOwner(.view);
         if (self.match(.kw_function)) return self.parseNewOwner(.function);
+        if (self.matchWord("procedure")) return self.parseNewOwner(.procedure);
+        if (self.matchWord("routine")) return self.parseNewOwner(.routine);
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseNewOwner(.schema);
@@ -3537,7 +3530,8 @@ pub const Parser = struct {
     fn parseNewOwner(self: *Parser, kind: ast.AlterOwnerStmt.Kind) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
         const name = try self.expectName();
-        if (kind == .function and self.check(.left_paren)) try self.skipParentheses();
+        const is_routine = kind == .function or kind == .procedure or kind == .routine;
+        if (is_routine and self.check(.left_paren)) try self.skipParentheses();
         if (!self.matchOwner()) {
             try self.addError(self.peek(), "expected OWNER TO");
             return error.ParseFailed;
@@ -4768,16 +4762,26 @@ pub const Parser = struct {
             _ = try self.expect(.kw_or);
             _ = try self.expect(.kw_replace);
         }
-        _ = try self.expect(.kw_function);
+        const is_procedure = self.matchWord("procedure");
+        if (!is_procedure) _ = try self.expect(.kw_function);
         const name = try self.expectName();
         const written = try self.parseFunctionParameters();
         const start = self.peek();
-        const returns, const parameters = if (self.match(.kw_returns))
+        const returns, const parameters = if (is_procedure)
+            .{ try self.returnOfProcedure(start, written), written }
+        else if (self.match(.kw_returns))
             try self.parseFunctionReturn(written)
         else
             .{ try self.returnOfOutputs(start, written), written };
         var options: FunctionOptions = .{};
-        while (try self.parseFunctionOption(&options)) {}
+        while (true) {
+            const option = self.peek();
+            if (!try self.parseFunctionOption(&options)) break;
+            if (is_procedure and (options.volatility != null or options.is_strict != null)) {
+                const text = "invalid attribute in procedure definition";
+                return self.refuse(option, "42P13", text, .{});
+            }
+        }
         // Other than in PostgreSQL, SQL is the language of a function that names none.
         const language = options.language orelse "sql";
         const body = options.body orelse
@@ -4791,7 +4795,31 @@ pub const Parser = struct {
             .volatility = options.volatility orelse .vol,
             .is_strict = options.is_strict orelse false,
             .or_replace = is_replacing,
+            .is_procedure = is_procedure,
         };
+    }
+
+    /// CALL gives a row if there is a parameter with OUT, also if it is only one.
+    fn returnOfProcedure(
+        self: *Parser,
+        start: Token,
+        parameters: []const ast.FunctionParam,
+    ) Error!ast.FunctionReturn {
+        var has_outputs = false;
+        var has_default = false;
+        for (parameters, 1..) |*parameter, number| {
+            if (parameter.mode == .variadic and number < parameters.len) {
+                const text = "VARIADIC parameter must be the last parameter";
+                return self.refuse(start, "42P13", text, .{});
+            }
+            if (parameter.default_sql.len > 0) has_default = true;
+            if (!parameter.mode.isOutput()) continue;
+            has_outputs = true;
+            if (!has_default or parameter.default_sql.len > 0) continue;
+            const text = "procedure OUT parameters cannot appear after one with a default value";
+            return self.refuse(start, "42P13", text, .{});
+        }
+        return .{ .kind = if (has_outputs) .record else .nothing };
     }
 
     /// `(a INTEGER, IN TEXT, c NUMERIC(8, 2) DEFAULT 1.5, OUT d TEXT)`
@@ -5113,8 +5141,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn parseDropFunction(self: *Parser) Error!ast.DropFunctionStmt {
-        _ = try self.expect(.kw_function);
+    fn parseDropFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
         const if_exists = self.match(.kw_if);
         if (if_exists) _ = try self.expect(.kw_exists);
         const name = try self.expectName();
@@ -5130,12 +5157,13 @@ pub const Parser = struct {
         }
         const is_cascade = self.match(.kw_cascade);
         if (!is_cascade) _ = self.match(.kw_restrict);
-        return .{
+        return .{ .drop_function = .{
+            .kind = kind,
             .name = name,
             .parameters = parameters,
             .if_exists = if_exists,
             .is_cascade = is_cascade,
-        };
+        } };
     }
 
     fn parseStringLiteral(self: *Parser) Error![]const u8 {
@@ -5386,10 +5414,12 @@ pub const Parser = struct {
         // Check for optional ANALYZE keyword
         const analyze = self.match(.kw_analyze);
 
+        const start = self.peek();
         const inner = try self.parseStatement() orelse {
             try self.addError(self.peek(), "expected statement after EXPLAIN");
             return error.ParseFailed;
         };
+        if (inner == .call) return self.refuse(start, "42601", "CALL has no plan to explain", .{});
         const stmt_ptr = self.arena.create(ast.Stmt, inner) catch return error.OutOfMemory;
         return .{ .stmt = stmt_ptr, .analyze = analyze };
     }
@@ -6569,7 +6599,7 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.right_paren);
-        const own = try own_function.find(self, name);
+        const own = try own_function.findCalled(self, start, name);
         if (own) |function| {
             try own_function.fitArguments(self, start, function, &args, is_spread);
         } else if (is_spread and self.catalog != null) {
@@ -6685,7 +6715,7 @@ pub const Parser = struct {
             } else null;
         }
         const own = try self.ownFunction(function) orelse return null;
-        return for (own.parameters, 0..) |*parameter, i| {
+        return for (own.arguments(), 0..) |*parameter, i| {
             if (std.ascii.eqlIgnoreCase(parameter.name, name)) break i;
         } else null;
     }
@@ -6694,6 +6724,27 @@ pub const Parser = struct {
         const catalog = self.catalog orelse return null;
         return catalog.getFunction(name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    }
+
+    /// The arguments of a call that takes nothing but values, up to the parenthesis behind them.
+    /// Returns whether the last one is the array of a VARIADIC parameter.
+    pub fn parseArguments(
+        self: *Parser,
+        start: Token,
+        function: []const u8,
+        args: *std.ArrayListUnmanaged(*const ast.Expr),
+    ) Error!bool {
+        var is_spread = false;
+        if (self.check(.right_paren)) return is_spread;
+        while (true) {
+            if (self.matchWord("variadic")) is_spread = true;
+            if (!try self.parseNamedArgument(function, args)) {
+                try args.append(self.alloc(), try self.parseExpr(0));
+            }
+            if (!self.match(.comma)) break;
+        }
+        try self.fillAbsent(start, function, args.items);
+        return is_spread;
     }
 
     /// Gives the arguments that a call with names has left out what they are without a value.
@@ -6709,7 +6760,7 @@ pub const Parser = struct {
                 arg.* = try self.arena.create(ast.Expr, .{ .integer_literal = 0 });
                 continue;
             };
-            const parameter = &own.parameters[i];
+            const parameter = &own.arguments()[i];
             if (parameter.default_sql.len == 0) {
                 const text = "function {s} needs a value for \"{s}\"";
                 return self.refuse(token, "42883", text, .{ function, parameter.name });

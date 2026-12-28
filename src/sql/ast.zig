@@ -1206,7 +1206,19 @@ pub const AlterOwnerStmt = struct {
     name: []const u8,
     if_exists: bool = false,
 
-    pub const Kind = enum { table, view, sequence, index, function, type, domain, schema };
+    pub const Kind = enum {
+        table,
+        view,
+        sequence,
+        index,
+        function,
+        procedure,
+        /// ALTER ROUTINE: a function or a procedure.
+        routine,
+        type,
+        domain,
+        schema,
+    };
 };
 
 /// COMMENT ON.
@@ -1343,10 +1355,28 @@ pub const CreateFunctionStmt = struct {
     /// STRICT, or RETURNS NULL ON NULL INPUT.
     is_strict: bool = false,
     or_replace: bool = false,
+    /// CREATE PROCEDURE. `returns` is a record if it has OUT parameters, and nothing otherwise.
+    is_procedure: bool = false,
 };
 
-/// DROP FUNCTION statement.
+/// CALL
+pub const CallStmt = struct {
+    name: []const u8,
+    /// For the first parameters of the procedure, those with OUT too.
+    args: []const *const Expr,
+};
+
+/// What DROP FUNCTION and the like name.
+pub const RoutineKind = enum {
+    function,
+    procedure,
+    /// Either of them.
+    routine,
+};
+
+/// DROP FUNCTION, DROP PROCEDURE and DROP ROUTINE
 pub const DropFunctionStmt = struct {
+    kind: RoutineKind = .function,
     name: []const u8,
     /// Null if the statement does not have them.
     parameters: ?[]const FunctionParam = null,
@@ -1753,6 +1783,7 @@ pub const Stmt = union(enum) {
     drop_trigger: DropTriggerStmt,
     /// DO, with the text of the block.
     do_block: []const u8,
+    call: CallStmt,
     alter_trigger: AlterTriggerStmt,
     create_role: CreateRoleStmt,
     drop_role: DropRoleStmt,

@@ -2186,7 +2186,7 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - A type can be `table.column%TYPE`, and behind RETURNS the name of a table, for a row of it. `record` is a row
   of any kind.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
-- `CREATE PROCEDURE`, `SECURITY DEFINER` and several functions with one name are not supported yet.
+- `SECURITY DEFINER` and several functions with one name are not supported yet.
 
 #### In SQL
 
@@ -2267,14 +2267,14 @@ This is the language of PostgreSQL, with:
 - Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`, `table%ROWTYPE`,
   `record` and arrays, and `ALIAS FOR`.
 - `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`, `EXIT` and `CONTINUE`.
-- All statements of SQL but those of transactions, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
+- All statements of SQL, CALL too, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
 - `EXECUTE format('...') USING ...` for SQL that is made when it runs.
 - `EXCEPTION WHEN unique_violation THEN ...`, which takes back what the block has done, `SQLSTATE`, `SQLERRM` and
   `GET STACKED DIAGNOSTICS`.
 - `RAISE` with its levels, parameters and options. psql and the drivers show a NOTICE, and so does the shell.
 - `ASSERT`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `RETURN QUERY EXECUTE`.
 
-There are no cursors, and no COMMIT and ROLLBACK.
+COMMIT and ROLLBACK stand in [procedures](#create-procedure) and in DO only. There are no cursors.
 
 ### DO
 
@@ -2293,11 +2293,55 @@ BEGIN
 END $$;
 ```
 
+COMMIT and ROLLBACK can stand in the block, as in a procedure.
+
 ### DROP FUNCTION
 
 ```text
-DROP FUNCTION [IF EXISTS] function_name[(type, ...)];
+DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name[(type, ...)];
 ```
+
+### CREATE PROCEDURE
+
+```text
+CREATE [OR REPLACE] PROCEDURE procedure_name(
+    [IN | OUT | INOUT | VARIADIC] [parameter] type [DEFAULT expression], ...
+)
+[LANGUAGE {sql | plpgsql}]
+AS 'body';
+
+CALL procedure_name([[parameter =>] argument, ...]);
+```
+
+A procedure is a function that gives no value and stands alone in a CALL. It can end the transaction and go on in
+the next one, so a long piece of work does not hold back everybody who wants to change something:
+
+```sql
+CREATE PROCEDURE delete_old_events(days INTEGER, INOUT deleted INTEGER DEFAULT 0) LANGUAGE plpgsql AS $$
+DECLARE
+  part INTEGER;
+BEGIN
+  LOOP
+    DELETE FROM events
+    WHERE id IN (SELECT id FROM events WHERE created < now() - days * INTERVAL '1 day' LIMIT 1000);
+    GET DIAGNOSTICS part = ROW_COUNT;
+    EXIT WHEN part = 0;
+    deleted := deleted + part;
+    COMMIT;
+  END LOOP;
+END $$;
+
+CALL delete_old_events(30);
+```
+
+- What a COMMIT has written stays when the procedure fails later. ROLLBACK takes back what came after the last COMMIT.
+- COMMIT and ROLLBACK are the error 2D000 if the transaction is not that of the CALL: after BEGIN, behind another
+  statement of the same message, in a function, a trigger or EXECUTE, and in a block with EXCEPTION. Its handlers can
+  have them.
+- `COMMIT AND CHAIN` keeps the isolation level for the next transaction.
+- OUT and INOUT parameters are the columns of the row that CALL gives. OUT parameters have an argument too, whose value
+  nobody reads: `CALL p(1, NULL)`. In PL/pgSQL that is the variable which gets the value.
+- A function and a procedure cannot have the same name.
 
 ## Row Level Security
 

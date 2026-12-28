@@ -555,6 +555,8 @@ pub const TransactionContext = struct {
     is_failed: bool = false,
     /// It is one statement outside of any BEGIN.
     is_implicit: bool = false,
+    /// Whoever has begun it lets COMMIT in a procedure end it, and goes on with the next one.
+    is_open_ended: bool = false,
 
     fn deinit(self: *TransactionContext, pages: *Pages) void {
         if (self.lease) |lease| pages.releaseLease(lease);
@@ -1245,6 +1247,10 @@ pub const Database = struct {
     trigger_depth: u32 = 0,
     /// How many statements are changing rows, each in a function or a trigger of the one before.
     change_depth: u32 = 0,
+    /// The statement that a client has sent, while it runs, and how many there are inside each
+    /// other.
+    scope: ?*Scope = null,
+    scope_count: u32 = 0,
     /// The functions in PL/pgSQL that the statement calls.
     functions: plpgsql.Functions = .{},
     /// What functions have told the user since the last statement began.
@@ -1571,7 +1577,7 @@ pub const Database = struct {
         const plan = try self.planOf(arena, stmt, types);
 
         const text: ?[]const u8 = switch (plan.plan_type) {
-            .select_query, .insert, .update, .delete, .merge => null,
+            .select_query, .insert, .update, .delete, .merge, .call => null,
             else => try arena.allocator().dupe(u8, sql),
         };
         if (text != null and param_count > 0) {
@@ -1644,7 +1650,9 @@ pub const Database = struct {
         try self.restoreNames(&parser);
         const stmt = try self.parseText(&parser);
         switch (stmt) {
-            .select, .insert, .update, .delete, .merge, .explain => try self.checkStatement(stmt),
+            .select, .insert, .update, .delete, .merge, .explain, .call => {
+                try self.checkStatement(stmt);
+            },
             else => {},
         }
         return self.describeStatement(arena, stmt, given);
@@ -1823,7 +1831,7 @@ pub const Database = struct {
             if (txn.isolation == .read_committed) {
                 if (txn.lease) |lease| self.pages.releaseLease(lease);
                 txn.lease = null;
-            } else if (txn.lease == null) {
+            } else if (txn.lease == null and !self.pages.is_writing) {
                 txn.lease = try self.newestLease();
             }
         }
@@ -1934,6 +1942,40 @@ pub const Database = struct {
             return storageError(err);
         };
         self.config.commit();
+    }
+
+    /// Whether a procedure or a block that the statement calls can end its transaction. The client
+    /// has to have sent the statement itself, and no BEGIN before it.
+    pub fn canEndInside(self: *const Database) bool {
+        const scope = self.scope orelse return false;
+        const txn = &(self.current_txn orelse return false);
+        return self.scope_count == 1 and (scope.is_transaction or txn.is_open_ended);
+    }
+
+    /// COMMIT or ROLLBACK in a procedure. The rest of the statement gets a new transaction.
+    pub fn endInside(self: *Database, is_commit: bool, is_chained: bool) EngineError!void {
+        const scope = self.scope.?;
+        const txn = &self.current_txn.?;
+        assert(scope.is_transaction or txn.is_open_ended);
+        const outer_isolation = txn.isolation;
+        const is_implicit = txn.is_implicit;
+        if (scope.savepoint) |number| self.endSavepoint(number);
+        scope.savepoint = null;
+        if (is_commit) try self.commitTransaction() else try self.rollbackTransaction();
+        // Others can change the schema before this goes on.
+        self.index_rules.forget();
+        self.applySettings();
+        try self.checkNotReadOnly();
+        // It reads the newest pages, so nothing that it has read can change before it writes.
+        try self.beginTransaction(.read_committed);
+        errdefer self.finishTransaction();
+        const next = &self.current_txn.?;
+        next.isolation = if (is_chained) outer_isolation else self.isolation;
+        next.is_implicit = is_implicit;
+        next.is_open_ended = !is_implicit;
+        try self.startWriting();
+        self.pages.source = .{ .transaction = self.pages.transaction_count };
+        if (!scope.is_transaction) scope.savepoint = try self.newSavepoint();
     }
 
     /// Rollback the current transaction.
@@ -2194,12 +2236,12 @@ pub const Database = struct {
     }
 
     /// A few rows of text that are a result of their own.
-    const OwnedTable = struct {
+    pub const OwnedTable = struct {
         gpa: Allocator,
         columns: [][]const u8,
         rows: std.ArrayList([]Value) = .empty,
 
-        fn init(gpa: Allocator, names: []const []const u8) Allocator.Error!OwnedTable {
+        pub fn init(gpa: Allocator, names: []const []const u8) Allocator.Error!OwnedTable {
             const columns = try gpa.alloc([]const u8, names.len);
             @memset(columns, "");
             var table: OwnedTable = .{ .gpa = gpa, .columns = columns };
@@ -2208,7 +2250,7 @@ pub const Database = struct {
             return table;
         }
 
-        fn deinit(self: *OwnedTable) void {
+        pub fn deinit(self: *OwnedTable) void {
             for (self.columns) |column| self.gpa.free(column);
             self.gpa.free(self.columns);
             for (self.rows.items) |row| self.freeRow(row);
@@ -2230,8 +2272,19 @@ pub const Database = struct {
             self.rows.appendAssumeCapacity(row);
         }
 
+        /// A row with copies of the values.
+        pub fn appendValues(self: *OwnedTable, values: []const Value) Allocator.Error!void {
+            assert(values.len == self.columns.len);
+            try self.rows.ensureUnusedCapacity(self.gpa, 1);
+            const row = try self.gpa.alloc(Value, values.len);
+            @memset(row, .null_value);
+            errdefer self.freeRow(row);
+            for (row, values) |*to, from| to.* = try from.dupe(self.gpa);
+            self.rows.appendAssumeCapacity(row);
+        }
+
         /// The result owns everything then.
-        fn toResult(self: *OwnedTable, message: []const u8) Allocator.Error!QueryResult {
+        pub fn toResult(self: *OwnedTable, message: []const u8) Allocator.Error!QueryResult {
             const scan = try self.gpa.create(MaterializedOp);
             errdefer self.gpa.destroy(scan);
             const ops = try self.gpa.create(OperatorChain);
@@ -2322,6 +2375,7 @@ pub const Database = struct {
             self.deadline = self.newDeadline();
         }
         self.statement = statement;
+        self.scope_count += 1;
         return scope;
     }
 
@@ -2347,6 +2401,8 @@ pub const Database = struct {
     }
 
     fn leave(self: *Database, scope: *Scope) void {
+        self.scope_count -= 1;
+        if (self.scope == scope) self.scope = null;
         self.statement = scope.outer_statement;
         // The user has not written this text, so a place in it says nothing to them.
         if (scope.outer_statement != null) self.detail.position = null;
@@ -2355,7 +2411,7 @@ pub const Database = struct {
         scope.lease = null;
     }
 
-    fn checkNotReadOnly(self: *Database) EngineError!void {
+    pub fn checkNotReadOnly(self: *Database) EngineError!void {
         const txn = self.current_txn;
         const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
         if (is_read_only or !self.takesChanges()) return EngineError.ReadOnlyTransaction;
@@ -2370,6 +2426,7 @@ pub const Database = struct {
 
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
+        if (scope.outer_statement == null) self.scope = scope;
         self.applySettings();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
@@ -2717,6 +2774,13 @@ pub const Database = struct {
             else
                 self.executeSelect(arena, plan),
             .insert, .update, .delete, .merge => change_mod.execute(self, arena, plan),
+            .call => {
+                defer {
+                    arena.deinit();
+                    self.allocator.destroy(arena);
+                }
+                return routine.call(self, arena.allocator(), plan.call.?);
+            },
             .create_table => self.executeCreateTable(arena, plan),
             .drop_table => self.executeDropTable(arena, plan),
             else => {
@@ -7104,6 +7168,7 @@ pub const Database = struct {
             .create_function, .drop_function, .create_trigger, .drop_trigger, .alter_trigger => {
                 return routine.execute(self, arena.?, &stmt);
             },
+            .call => |*call| return routine.call(self, arena.?.allocator(), call),
             .do_block => |text| {
                 try plpgsql.runBlock(self, text);
                 return .{ .message = "DO" };
@@ -7239,6 +7304,8 @@ pub const Database = struct {
                     .sequence => "ALTER SEQUENCE",
                     .index => "ALTER INDEX",
                     .function => "ALTER FUNCTION",
+                    .procedure => "ALTER PROCEDURE",
+                    .routine => "ALTER ROUTINE",
                     .type => "ALTER TYPE",
                     .domain => "ALTER DOMAIN",
                     .schema => "ALTER SCHEMA",

@@ -1305,13 +1305,23 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
             writer.print("Parsed: DROP DOMAIN {s}\n", .{d.names[0]}) catch {};
         },
         .create_function => |f| {
+            const kind = if (f.is_procedure) "PROCEDURE" else "FUNCTION";
             writer.print(
-                "Parsed: CREATE FUNCTION {s} ({d} params)\n",
-                .{ f.name, f.parameters.len },
+                "Parsed: CREATE {s} {s} ({d} params)\n",
+                .{ kind, f.name, f.parameters.len },
             ) catch {};
         },
         .drop_function => |f| {
-            writer.print("Parsed: DROP FUNCTION {s}\n", .{f.name}) catch {};
+            const kind = switch (f.kind) {
+                .function => "FUNCTION",
+                .procedure => "PROCEDURE",
+                .routine => "ROUTINE",
+            };
+            writer.print("Parsed: DROP {s} {s}\n", .{ kind, f.name }) catch {};
+        },
+        .call => |call| {
+            const count = call.args.len;
+            writer.print("Parsed: CALL {s} ({d} arguments)\n", .{ call.name, count }) catch {};
         },
         .create_trigger => |t| {
             writer.print("Parsed: CREATE TRIGGER {s} ON {s}\n", .{ t.name, t.table_name }) catch {};

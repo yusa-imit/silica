@@ -765,9 +765,13 @@ const Call = struct {
         switch (kind) {
             .function => try system_text.writeFunction(out, snapshot, function),
             .function_arguments => {
-                try system_text.writeParameters(out, snapshot, function.declared, .others);
+                const own_kind = system_text.kindOf(function);
+                try system_text.writeParameters(out, snapshot, function.declared, own_kind);
             },
-            .function_result => try system_text.writeResult(out, snapshot, function),
+            .function_result => {
+                if (function.is_procedure) return .null_value;
+                try system_text.writeResult(out, snapshot, function);
+            },
             else => unreachable, // `answer` calls it for these.
         }
         return self.written();
