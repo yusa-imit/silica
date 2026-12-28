@@ -136,23 +136,25 @@ pub fn checkedDefault(
     const column: ColumnInfo = .fromAst(definition);
     for (definition.constraints) |constraint| {
         if (constraint.rule != .default) continue;
-        const expr = constraint.rule.default.expr;
-        try checkDefault(db, arena.allocator(), &column, expr);
-        return expr;
+        return try typedDefault(db, arena, &column, constraint.rule.default.expr);
     }
     return null;
 }
 
-pub fn checkDefault(
+/// The expression of a DEFAULT once its types are known.
+pub fn typedDefault(
     db: *Database,
-    gpa: Allocator,
+    arena: *ast.AstArena,
     column: *const ColumnInfo,
-    expr: *const ast.Expr,
-) EngineError!void {
+    default: *const ast.Expr,
+) EngineError!*const ast.Expr {
+    const gpa = arena.allocator();
     if (column.flags.is_generated) {
         const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
         return db.refuse("42601", column.name, text, .{column.name});
     }
+    const expr = typing.shareTypesIn(arena, db.typeSource(), default, &.{}) catch |err|
+        return db.typingError(err);
     db.sequences.is_trial = true;
     defer db.sequences.is_trial = false;
     const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
@@ -161,6 +163,7 @@ pub fn checkDefault(
         return db.refuse("0A000", column.name, text, .{column.name});
     };
     value.free(gpa);
+    return expr;
 }
 
 pub fn checksOf(
@@ -185,8 +188,7 @@ pub fn checkCondition(
     sql: []const u8,
 ) EngineError!void {
     const expr = try rowExpr(db, arena, table, sql);
-    const schema = db.schemaProvider();
-    const found = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
+    const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
         return db.typingError(err);
     const column_type = found.column_type;
     // Only its value tells the type of `NULL`, and of some functions.
@@ -205,8 +207,7 @@ pub fn usingExpr(
     sql: []const u8,
 ) EngineError!TypedExpr {
     const expr = try rowExpr(db, arena, table, sql);
-    const schema = db.schemaProvider();
-    const found = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
+    const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
         return db.typingError(err);
     return .{ .expr = expr, .type = found };
 }

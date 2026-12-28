@@ -22,12 +22,16 @@ TYPES = {
     "integer[]": ("INTEGER[]", "BIGINT[]"),
     "text[]": ("TEXT[]", "TEXT[]"),
     "jsonb": ("JSONB", "JSONB"),
+    "mood": ("mood", "mood"),
+    "mood[]": ("mood[]", "mood[]"),
 }
+# An enum. Its values have another order than their texts.
+MOODS = ["sad", "ok", "it''s", "B", "", "가나", "ab"]
 COLUMN_TYPES = (
     ["integer"] * 4
     + ["text"] * 3
     + ["numeric", "real", "boolean", "date", "timestamp", "timestamptz"]
-    + ["time", "interval", "integer[]", "text[]", "jsonb"]
+    + ["time", "interval", "integer[]", "text[]", "jsonb", "mood", "mood", "mood[]"]
 )
 
 # Few values, so that rows have some in common. No newline, ';' or '|': the answers are split there.
@@ -108,6 +112,8 @@ VALUES = {
         '{"b": 2, "a": 1.0}',
         "-7",
     ],
+    "mood": MOODS,
+    "mood[]": ["{}", "{ok}", "{sad,ok}", "{B,NULL}", '{"",가나}', "{NULL}", "{ok,ok}"],
 }
 
 ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
@@ -173,6 +179,7 @@ RULES = {
         ("array_length({0}, 1)", ["text[]"]),
         ("array_position({0}, {1})", ["integer[]", "integer"]),
         ("array_position({0}, {1})", ["text[]", "text"]),
+        ("array_position({0}, {1})", ["mood[]", "label"]),
         ("({0} - {1})", ["date", "date"]),
         ("CAST({0} AS INTEGER)", ["small_numeric"], "CAST({0} AS BIGINT)"),
         ("CAST({0} AS INTEGER)", ["boolean"], "CAST(CAST({0} AS INT) AS BIGINT)"),
@@ -269,6 +276,9 @@ RULES = {
         ("CAST({0} AS TEXT)", ["jsonb"]),
         ("CAST({0} AS TEXT)", ["text[]"]),
         ("CAST({0} AS TEXT)", ["time"]),
+        ("CAST({0} AS TEXT)", ["mood"]),
+        ("({0} || {1})", ["text", "mood"]),
+        ("array_to_string({0}, {1})", ["mood[]", "short"]),
         ("array_to_string({0}, {1})", ["text[]", "short"]),
         ("array_to_string({0}, {1}, {2})", ["integer[]", "short", "short"]),
         ("({0} ->> {1})", ["jsonb", "key"]),
@@ -325,6 +335,12 @@ RULES = {
         ("({0} > {1})", ["timestamptz", "date"]),
         ("(({0}, {1}) = ({2}, {3}))", ["integer", "text", "integer", "text"]),
         ("(({0}, {1}) < ({2}, {3}))", ["integer", "text", "integer", "text"]),
+        ("({0} >= {1})", ["mood", "label"]),
+        ("(({0}, {1}) = ({2}, {3}))", ["mood", "integer", "label", "integer"]),
+        ("({0} IN ({1}, {2}))", ["mood", "label", "label"]),
+        ("({0} = ANY ({1}))", ["label", "mood[]"]),
+        ("({0} <> ALL ({1}))", ["mood", "labels"]),
+        ("({0} > {1})", ["mood[]", "labels"]),
     ],
     "date": [
         ("({0} + {1})", ["date", "int4"]),
@@ -402,7 +418,27 @@ RULES = {
         ("array_remove({0}, {1})", ["text[]", "text"]),
         ("CAST({0} AS TEXT[])", ["integer[]"]),
     ],
+    "mood": [
+        ("coalesce({0}, {1})", ["mood", "label"]),
+        ("CASE WHEN {0} THEN {1} ELSE {2} END", ["boolean", "label", "mood"]),
+        ("greatest({0}, {1}, {2})", ["mood", "label", "mood"]),
+        ("CAST({0} AS mood)", ["mood_text"]),
+        ("(({0})[{1}])", ["mood[]", "int4"]),
+        ("enum_last(CAST({0} AS mood))", ["mood"]),
+    ],
+    "mood[]": [
+        ("ARRAY[{0}, {1}]", ["mood", "label"]),
+        ("({0} || {1})", ["mood[]", "labels"]),
+        ("({0} || {1})", ["mood[]", "mood"]),
+        ("({0} || {1})", ["mood", "mood[]"]),
+        ("array_append({0}, {1})", ["mood[]", "label"]),
+        ("array_remove({0}, {1})", ["mood[]", "label"]),
+        ("array_replace({0}, {1}, {2})", ["mood[]", "label", "mood"]),
+        ("enum_range(CAST({0} AS mood), {1})", ["mood", "label"]),
+        ("CAST(CAST({0} AS TEXT[]) AS mood[])", ["mood[]"]),
+    ],
     "jsonb": [
+        ("to_jsonb({0})", ["mood"]),
         ("({0} -> {1})", ["jsonb", "key"]),
         ("({0} -> {1})", ["jsonb", "int4"]),
         ("({0} || {1})", ["jsonb", "jsonb"]),
@@ -461,6 +497,12 @@ AGGREGATES = {
     "integer[]": [("array_agg({0} ORDER BY {0})", ["integer"]), ("max({0})", ["integer[]"])],
     "text[]": [("array_agg({0} ORDER BY {0} DESC)", ["typed_text"])],
     "jsonb": [("jsonb_agg({0} ORDER BY {0})", ["integer"])],
+    "mood": [
+        ("min({0})", ["mood"]),
+        ("max({0})", ["mood"]),
+        ("percentile_disc(0.5) WITHIN GROUP (ORDER BY {0})", ["mood"]),
+    ],
+    "mood[]": [("array_agg({0} ORDER BY {0} DESC)", ["mood"]), ("max({0})", ["mood[]"])],
 }
 
 
@@ -488,7 +530,7 @@ class Generator:
             )
         if kind == "boolean":
             return Node(kind, value)
-        if kind == "text" and self.random.random() < 0.3:
+        if kind in ("text", "mood") and self.random.random() < 0.3:
             return Node(kind, f"'{value}'")
         return self.cast_literal(kind, value)
 
@@ -552,6 +594,12 @@ class Generator:
                     "'가'",
                 ]
             )
+        if kind == "label":
+            return Node("fixed", f"'{choose(MOODS)}'")
+        if kind == "labels":
+            return Node("fixed", quoted(f"'{choose(VALUES['mood[]'])}'"))
+        if kind == "mood_text":
+            return Node("fixed", "CAST({0} AS TEXT)", [self.expression("mood", depth, scope)])
         if kind == "typed_text":
             inner = self.expression("text", depth, scope)
             return Node("fixed", "CAST({0} AS TEXT)", [inner])
@@ -691,7 +739,8 @@ class Generator:
             return Node(
                 "boolean",
                 "({0} " + self.random.choice(["", "NOT "]) + "BETWEEN {1} AND {2})",
-                [value(), value(), value()],
+                # PostgreSQL compares a text twice, and it can be a mood one time only.
+                [self.typed_expression(kind, depth - 1, scope), value(), value()],
             )
         if choice == 5:
             return Node(
@@ -759,7 +808,7 @@ class Generator:
     def scalar_subquery(self, kind, depth, scope):
         table, alias, inner = self.source()
         condition = self.expression("boolean", depth - 1, inner + scope)
-        if kind in ("integer[]", "text[]") and self.random.random() < 0.5:
+        if kind in ("integer[]", "text[]", "mood[]") and self.random.random() < 0.5:
             element = self.typed_expression(kind[:-2], 0, inner + scope)
             query = f"ARRAY(SELECT {{0}} FROM {table.name} {alias} WHERE {{1}} ORDER BY 1)"
             return Node(kind, query, [element, condition])
@@ -779,7 +828,8 @@ class Generator:
     # ── Statements ──
 
     def create_tables(self):
-        statements = []
+        labels = ", ".join(f"'{label}'" for label in MOODS)
+        statements = [Node("run", f"CREATE TYPE mood AS ENUM ({labels})")]
         for name in ("t", "u"):
             columns = [("id", "integer")]
             for i in range(self.random.randint(3, 6)):
@@ -973,7 +1023,7 @@ class Generator:
             )
             return Node("from", text, rows, pg), [number, Node(kind, f"{alias}.x")]
         if choice < 2:
-            kind = "integer" if choice == 0 else self.random.choice(["integer", "text"])
+            kind = "integer" if choice == 0 else self.random.choice(["integer", "text", "mood"])
             if choice == 0:
                 argument, call = self.expression("integer", depth - 1, scope), "{0} % 5"
                 call = f"generate_series(CAST(1 AS TYPE), {call})"
@@ -1136,7 +1186,7 @@ class Generator:
                 "max({0})",
                 "min({0})",
             ]
-        if kind in ("text", "date", "timestamp", "timestamptz", "numeric", "interval"):
+        if kind in ("text", "date", "timestamp", "timestamptz", "numeric", "interval", "mood"):
             choices += ["max({0})", "min({0})"]
         if kind == "numeric":
             choices += ["sum({0})", "avg({0})"]

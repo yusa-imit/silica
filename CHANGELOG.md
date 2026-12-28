@@ -76,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER INDEX ... RENAME TO`**, which Rails writes, `DROP INDEX CONCURRENTLY`, and `CREATE INDEX ON t (a)`, which
   makes a name for the index.
 - **`CREATE TABLE b (LIKE a INCLUDING ALL)`**, with all choices of INCLUDING and EXCLUDING, also between other columns.
+- **Columns with the type of `CREATE TYPE ... AS ENUM`**, and arrays of it. The type could be made before, but no
+  column could have it. Its values have the order of the labels. `ALTER TYPE` adds a label at any place, and gives
+  a label or the type another name. `DROP TYPE a, b CASCADE` drops the columns too. `enum_range`, `enum_first` and
+  `enum_last` give the labels. Prisma, Drizzle, TypeORM and Rails make such types.
 - `COMMENT ON` for tables, columns, views, indexes and sequences. `.dump` writes the comments.
 - `OWNER TO` and `ONLY`, which `pg_dump` writes, are taken and change nothing.
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
@@ -180,6 +184,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line with the key: `duplicate key value violates unique constraint "users_email_key"`, `Key (email)=(a@b.c)
   already exists.` The server sends the names of the table, the column and the constraint too, by which drivers
   and ORMs tell errors apart.
+- A table or a view cannot have the name of a type or a domain, as in PostgreSQL.
 - An index cannot have the name of a table or of a constraint with an index, and the other way round. DROP INDEX does
   not drop the index of a constraint.
   In Zig, `TableInfo.constraints` has all constraints of a table, also those behind a column.

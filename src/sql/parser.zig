@@ -10,6 +10,8 @@ const Token = tokenizer.Token;
 const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
+const Catalog = @import("catalog.zig").Catalog;
+const Enumeration = @import("enumeration.zig").Enumeration;
 const sequence_text = @import("sequence_text.zig");
 const cast = @import("cast.zig");
 const failure_mod = @import("failure.zig");
@@ -72,6 +74,26 @@ pub const Parser = struct {
     unnamed_count: u32 = 0,
     /// Within the name of a sequence, as in `nextval('s'::regclass)`.
     takes_regclass: bool = false,
+    /// Has the types that CREATE TYPE has made. Without it, each name could be one.
+    catalog: ?*Catalog = null,
+    /// Whether the statement names a type that only a catalog knows.
+    names_own_type: bool = false,
+    /// Gets the places of what ALTER TYPE renames.
+    parts: ?*Parts = null,
+
+    /// Where a text has the names of types that CREATE TYPE has made, and its string literals. The
+    /// parser can read a part of the text twice.
+    pub const Parts = struct {
+        gpa: Allocator,
+        types: std.ArrayList(Part) = .empty,
+        literals: std.ArrayList(Part) = .empty,
+    };
+
+    pub const Part = struct {
+        /// The name, or what the literal stands for. An expression has the same slice.
+        text: []const u8,
+        token: Token,
+    };
 
     pub const Error = error{
         ParseFailed,
@@ -201,13 +223,19 @@ pub const Parser = struct {
     /// arena of the AST.
     fn stringText(self: *Parser, t: Token) Error![]const u8 {
         std.debug.assert(t.type == .string_literal);
-        return tokenizer.unquoteString(self.alloc(), self.lexeme(t)) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.InvalidEscape => self.refuse(t, "22025", "invalid Unicode escape", .{}),
-            error.InvalidText => {
-                return self.refuse(t, "22021", "invalid byte sequence for encoding \"UTF8\"", .{});
-            },
-        };
+        const text = tokenizer.unquoteString(self.alloc(), self.lexeme(t)) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidEscape => self.refuse(t, "22025", "invalid Unicode escape", .{}),
+                error.InvalidText => {
+                    const why = "invalid byte sequence for encoding \"UTF8\"";
+                    return self.refuse(t, "22021", why, .{});
+                },
+            };
+        if (self.parts) |parts| {
+            try parts.literals.append(parts.gpa, .{ .text = text, .token = t });
+        }
+        return text;
     }
 
     fn addError(self: *Parser, t: Token, msg: []const u8) Error!void {
@@ -230,13 +258,6 @@ pub const Parser = struct {
         const mistake: ParseError = .{ .message = message, .token = token, .sqlstate = sqlstate };
         self.errors.append(self.infra_alloc, mistake) catch return error.OutOfMemory;
         return error.ParseFailed;
-    }
-
-    /// The name that stands for a type and is none that the parser knows, after `ParseFailed`.
-    pub fn unknownType(self: *const Parser) ?[]const u8 {
-        const last = self.errors.last() orelse return null;
-        const is_type = std.mem.eql(u8, last.sqlstate, no_such_type);
-        return if (is_type) self.nameOf(last.token) else null;
     }
 
     /// What to tell the user after `ParseFailed`. `gpa` owns the message.
@@ -376,6 +397,13 @@ pub const Parser = struct {
     }
 
     // ── Public API ─────────────────────────
+
+    /// Go back to the start of the text, to parse it once more.
+    pub fn rewind(self: *Parser) void {
+        self.pos = 0;
+        self.unnamed_count = 0;
+        self.errors.clearRetainingCapacity();
+    }
 
     /// Parse a text that holds one statement. A second statement is an error: the caller runs one,
     /// and the other would be lost without a word. Returns null if there is no statement.
@@ -2127,11 +2155,7 @@ pub const Parser = struct {
 
     /// The one schema is there from the start, so there is nothing to make.
     fn parseCreateSchema(self: *Parser) Error!ast.CreateSchemaStmt {
-        const if_not_exists = self.match(.kw_if);
-        if (if_not_exists) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-        }
+        const if_not_exists = try self.matchIfNotExists();
         const token = self.peek();
         const name = try self.expectIdentifier();
         if (!std.mem.eql(u8, name, public_schema)) {
@@ -2216,12 +2240,7 @@ pub const Parser = struct {
         const a = self.alloc();
         _ = try self.expect(.kw_table);
 
-        var if_not_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-            if_not_exists = true;
-        }
+        const if_not_exists = try self.matchIfNotExists();
 
         const name = try self.expectName();
 
@@ -2327,7 +2346,7 @@ pub const Parser = struct {
         const name = try self.expectIdentifier();
 
         const type_name = try self.parseTypeName();
-        // A column can do without a type, but not with a name that is none
+        // A column can do without a type, but not with a name that is none.
         const has_name = self.check(.identifier) or self.check(.quoted_identifier);
         if (type_name == null and has_name and !self.checkWord("generated")) {
             return self.noType("");
@@ -2414,7 +2433,13 @@ pub const Parser = struct {
 
     /// A type without what can stand in parentheses after it. Null if there is no type.
     fn parseDataType(self: *Parser) Error!?ast.DataType {
-        return if (try self.parseTypeName()) |found| found.data_type else null;
+        const start = self.peek();
+        const found = try self.parseTypeName() orelse return null;
+        if (found.data_type != .type_enum and found.modifier.element != .type_enum) {
+            return found.data_type;
+        }
+        const text = "a function or a domain cannot have the type \"{s}\" yet";
+        return self.refuse(start, not_supported, text, .{self.nameOf(start)});
     }
 
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
@@ -2423,11 +2448,20 @@ pub const Parser = struct {
         try self.skipSchema();
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
-        var data_type = self.matchDataType() orelse return null;
+        var modifier: ast.TypeModifier = .{};
+        var data_type = self.matchDataType() orelse own: {
+            if (!try self.matchOwnType(&modifier)) return null;
+            break :own .type_enum;
+        };
         if (data_type == .type_array) return .{ .data_type = .type_array };
 
-        var modifier: ast.TypeModifier = .{};
-        if (self.check(.left_paren)) modifier = try self.parseTypeModifier(data_type);
+        if (self.check(.left_paren)) {
+            if (data_type == .type_enum) {
+                const text = "type modifier is not allowed for type \"{s}\"";
+                return self.refuse(start, syntax_error, text, .{self.nameOf(start)});
+            }
+            modifier = try self.parseTypeModifier(data_type);
+        }
         if (start.type == .kw_time or start.type == .kw_timestamp) {
             data_type = try self.parseTimeZone(start, data_type);
         }
@@ -2534,6 +2568,69 @@ pub const Parser = struct {
         return data_type;
     }
 
+    /// Takes the name of a type that CREATE TYPE has made. False if there is no name.
+    fn matchOwnType(self: *Parser, modifier: *ast.TypeModifier) Error!bool {
+        const token = self.peek();
+        if (!isName(token) or never_types.contains(token.type)) return false;
+        const name = self.nameOf(token);
+        const is_quoted = token.type == .quoted_identifier;
+        if (!is_quoted and (missing_types.has(name) or std.mem.eql(u8, name, "generated"))) {
+            return false;
+        }
+        self.names_own_type = true;
+        if (self.catalog) |catalog| {
+            modifier.enumeration = findEnumeration(catalog, name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSchemaData => {
+                    return self.refuse(token, "XX001", "type \"{s}\" is damaged", .{name});
+                },
+                error.DomainFound => {
+                    const text = "\"{s}\" is a domain, and no column or value can have one yet";
+                    return self.refuse(token, not_supported, text, .{name});
+                },
+                error.StorageError => {
+                    return self.refuse(token, "58030", "cannot read type \"{s}\"", .{name});
+                },
+            } orelse return false;
+        }
+        _ = self.advance();
+        if (self.parts) |parts| {
+            try parts.types.append(parts.gpa, .{ .text = name, .token = token });
+        }
+        return true;
+    }
+
+    fn findEnumeration(catalog: *Catalog, name: []const u8) error{
+        OutOfMemory,
+        InvalidSchemaData,
+        DomainFound,
+        StorageError,
+    }!?*const Enumeration {
+        const found = catalog.findEnumeration(name) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidSchemaData => error.InvalidSchemaData,
+            else => error.StorageError,
+        };
+        if (found != null) return found;
+        const is_domain = catalog.domainExists(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        return if (is_domain) error.DomainFound else null;
+    }
+
+    /// The words that PostgreSQL does not take as the name of a type without quotes.
+    const never_types: std.EnumSet(TokenType) = .initMany(&.{
+        .kw_all,     .kw_analyze,  .kw_and,     .kw_any,        .kw_array,     .kw_as,
+        .kw_asc,     .kw_case,     .kw_cast,    .kw_check,      .kw_column,    .kw_constraint,
+        .kw_create,  .kw_default,  .kw_desc,    .kw_distinct,   .kw_do,        .kw_else,
+        .kw_end,     .kw_except,   .kw_false,   .kw_for,        .kw_foreign,   .kw_from,
+        .kw_grant,   .kw_group,    .kw_having,  .kw_in,         .kw_intersect, .kw_into,
+        .kw_lateral, .kw_limit,    .kw_not,     .kw_null,       .kw_offset,    .kw_on,
+        .kw_or,      .kw_order,    .kw_primary, .kw_references, .kw_returning, .kw_select,
+        .kw_table,   .kw_then,     .kw_to,      .kw_true,       .kw_union,     .kw_unique,
+        .kw_using,   .kw_when,     .kw_where,   .kw_window,     .kw_with,      .kw_between,
+        .kw_exists,  .kw_grouping, .kw_row,     .kw_setof,      .kw_values,    .kw_autoincrement,
+    });
+
     /// Takes words that are no keywords, if all of them come.
     fn matchWords(self: *Parser, words: []const []const u8) bool {
         if (!self.wordsAhead(words, 0)) return false;
@@ -2553,6 +2650,8 @@ pub const Parser = struct {
     /// Whether a type and a text come, such as `DATE '2024-01-01'`.
     fn typedTextAhead(self: *const Parser) bool {
         const first = self.peek();
+        const is_name = isName(first) and !never_types.contains(first.type);
+        if (is_name and self.checkAhead(.string_literal, 1)) return true;
         const is_double = self.wordsAhead(&.{ "double", "precision" }, 0);
         const has_other_name = first.type == .identifier and
             other_type_names.has(self.lexeme(first));
@@ -2575,7 +2674,11 @@ pub const Parser = struct {
 
     /// `DATE '2024-01-01'` is `CAST('2024-01-01' AS DATE)`.
     fn parseTypedText(self: *Parser) Error!*const ast.Expr {
-        const target = (try self.parseTypeName()).?;
+        const name = self.peek();
+        const target = try self.parseTypeName() orelse {
+            const text = "type \"{s}\" does not exist";
+            return self.refuse(name, no_such_type, text, .{self.nameOf(name)});
+        };
         const token = try self.expect(.string_literal);
         var text = try self.stringText(token);
         if (target.data_type == .type_interval) text = try self.parseIntervalUnit(token, text);
@@ -2900,12 +3003,7 @@ pub const Parser = struct {
             }
         }
 
-        var if_not_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-            if_not_exists = true;
-        }
+        const if_not_exists = try self.matchIfNotExists();
 
         const has_name = if_not_exists or !self.check(.kw_on);
         const name = if (has_name) try self.expectIdentifier() else "";
@@ -3020,7 +3118,7 @@ pub const Parser = struct {
             _ = self.matchWord("concurrently"); // Nobody else changes anything at the same time.
             return .{ .drop_index = try self.parseDropped() };
         }
-        if (self.check(.kw_type)) return .{ .drop_type = try self.parseDropType() };
+        if (self.match(.kw_type)) return .{ .drop_type = try self.parseDropped() };
         if (self.check(.kw_domain)) return .{ .drop_domain = try self.parseDropDomain() };
         if (self.check(.kw_function)) return .{ .drop_function = try self.parseDropFunction() };
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
@@ -3095,7 +3193,7 @@ pub const Parser = struct {
         if (self.match(.kw_index)) return self.parseAlterIndex();
         if (self.match(.kw_view)) return self.parseNewOwner(.view);
         if (self.match(.kw_function)) return self.parseNewOwner(.function);
-        if (self.match(.kw_type)) return self.parseNewOwner(.type);
+        if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseNewOwner(.domain);
         if (self.matchWord("schema")) return self.parseNewOwner(.schema);
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
@@ -3129,6 +3227,47 @@ pub const Parser = struct {
         }
         try self.expectOwner();
         return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+    }
+
+    fn parseAlterType(self: *Parser) Error!ast.Stmt {
+        const start = self.pos;
+        const name = try self.expectName();
+        if (self.matchOwner()) {
+            self.pos = start;
+            return self.parseNewOwner(.type);
+        }
+        return .{ .alter_type = .{ .name = name, .action = try self.parseTypeAction() } };
+    }
+
+    fn parseTypeAction(self: *Parser) Error!ast.AlterTypeStmt.Action {
+        if (self.match(.kw_add)) {
+            try self.expectWord("value");
+            const if_not_exists = try self.matchIfNotExists();
+            const label = try self.expectLabel();
+            const is_before = self.match(.kw_before);
+            const has_place = is_before or self.match(.kw_after);
+            return .{ .add_value = .{
+                .label = label,
+                .if_not_exists = if_not_exists,
+                .beside = if (has_place)
+                    .{ .label = try self.expectLabel(), .is_before = is_before }
+                else
+                    null,
+            } };
+        }
+        _ = try self.expect(.kw_rename);
+        if (self.match(.kw_to)) return .{ .rename = try self.expectIdentifier() };
+        try self.expectWord("value");
+        const old_label = try self.expectLabel();
+        _ = try self.expect(.kw_to);
+        return .{ .rename_value = .{
+            .old_name = old_label,
+            .new_name = try self.expectLabel(),
+        } };
+    }
+
+    fn expectLabel(self: *Parser) Error![]const u8 {
+        return self.stringText(try self.expect(.string_literal));
     }
 
     fn matchOwner(self: *Parser) bool {
@@ -3197,11 +3336,7 @@ pub const Parser = struct {
     // ── SEQUENCE ─────────────────────────
 
     fn parseCreateSequence(self: *Parser) Error!ast.Stmt {
-        const if_not_exists = self.match(.kw_if);
-        if (if_not_exists) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-        }
+        const if_not_exists = try self.matchIfNotExists();
         const name = try self.expectName();
         const options = try self.parseSequenceOptions(.create);
         return .{ .create_sequence = .{
@@ -3872,6 +4007,13 @@ pub const Parser = struct {
         } };
     }
 
+    fn matchIfNotExists(self: *Parser) Error!bool {
+        if (!self.match(.kw_if)) return false;
+        _ = try self.expect(.kw_not);
+        _ = try self.expect(.kw_exists);
+        return true;
+    }
+
     fn matchIfExists(self: *Parser) Error!bool {
         if (!self.match(.kw_if)) return false;
         _ = try self.expect(.kw_exists);
@@ -3930,11 +4072,7 @@ pub const Parser = struct {
             return .{ .add_constraint = try self.parseTableConstraint() };
         }
         _ = self.match(.kw_column);
-        const if_not_exists = self.match(.kw_if);
-        if (if_not_exists) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-        }
+        const if_not_exists = try self.matchIfNotExists();
         return .{ .add_column = .{
             .col_def = try self.parseColumnDef(),
             .if_not_exists = if_not_exists,
@@ -4061,12 +4199,7 @@ pub const Parser = struct {
 
         _ = try self.expect(.kw_view);
 
-        var if_not_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_not);
-            _ = try self.expect(.kw_exists);
-            if_not_exists = true;
-        }
+        const if_not_exists = try self.matchIfNotExists();
 
         const name = try self.expectName();
 
@@ -4129,32 +4262,19 @@ pub const Parser = struct {
 
         var values = std.ArrayListUnmanaged([]const u8).empty;
 
-        // Parse enum values (string literals)
-        while (true) {
+        while (!self.check(.right_paren) or values.items.len > 0) {
             const tok = self.peek();
             if (tok.type != .string_literal) {
                 try self.addError(tok, "expected string literal for enum value");
                 return error.ParseFailed;
             }
-            values.append(a, tok.lexeme(self.source)) catch return error.OutOfMemory;
             _ = self.advance();
-
+            try values.append(a, try self.stringText(tok));
             if (!self.match(.comma)) break;
         }
-
         _ = try self.expect(.right_paren);
 
         return .{ .name = name, .values = values.toOwnedSlice(a) catch return error.OutOfMemory };
-    }
-
-    fn parseDropType(self: *Parser) Error!ast.DropTypeStmt {
-        _ = try self.expect(.kw_type);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
-        }
-        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
@@ -7500,9 +7620,9 @@ test "parse CREATE TYPE AS ENUM" {
     const ct = r.stmt.create_type;
     try std.testing.expectEqualStrings("mood", ct.name);
     try std.testing.expectEqual(@as(usize, 3), ct.values.len);
-    try std.testing.expectEqualStrings("'happy'", ct.values[0]);
-    try std.testing.expectEqualStrings("'sad'", ct.values[1]);
-    try std.testing.expectEqualStrings("'neutral'", ct.values[2]);
+    try std.testing.expectEqualStrings("happy", ct.values[0]);
+    try std.testing.expectEqualStrings("sad", ct.values[1]);
+    try std.testing.expectEqualStrings("neutral", ct.values[2]);
 }
 
 test "parse CREATE TYPE with single enum value" {
@@ -7511,14 +7631,14 @@ test "parse CREATE TYPE with single enum value" {
     const ct = r.stmt.create_type;
     try std.testing.expectEqualStrings("status", ct.name);
     try std.testing.expectEqual(@as(usize, 1), ct.values.len);
-    try std.testing.expectEqualStrings("'active'", ct.values[0]);
+    try std.testing.expectEqualStrings("active", ct.values[0]);
 }
 
 test "parse DROP TYPE" {
     var r = try testParseWithArena("DROP TYPE mood");
     defer r.deinit();
     const dt = r.stmt.drop_type;
-    try std.testing.expectEqualStrings("mood", dt.name);
+    try std.testing.expectEqualStrings("mood", dt.names[0]);
     try std.testing.expect(!dt.if_exists);
 }
 
@@ -7526,7 +7646,7 @@ test "parse DROP TYPE IF EXISTS" {
     var r = try testParseWithArena("DROP TYPE IF EXISTS mood");
     defer r.deinit();
     const dt = r.stmt.drop_type;
-    try std.testing.expectEqualStrings("mood", dt.name);
+    try std.testing.expectEqualStrings("mood", dt.names[0]);
     try std.testing.expect(dt.if_exists);
 }
 

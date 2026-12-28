@@ -32,6 +32,7 @@ const v2: OldFiles = .{
 };
 const v2_0_0: OldFiles = .{ .database = @embedFile("testdata/v2_0_0.bin") };
 const v2_0_0_numbers: OldFiles = .{ .database = @embedFile("testdata/v2_0_0_numbers.bin") };
+const v2_0_0_types: OldFiles = .{ .database = @embedFile("testdata/v2_0_0_types.bin") };
 
 /// A directory with an old database in it.
 const Fixture = struct {
@@ -308,6 +309,32 @@ test "the counters of a file of v2.0.0 are sequences, and go on" {
     try session.expect("INSERT INTO a (x) VALUES ('e') RETURNING id", "5");
     try session.expect("SELECT nextval('numbers'), nextval('b_id_seq')", "6|103");
     try session.expectError(error.InvalidArgument, "SELECT nextval('b_n_seq')");
+}
+
+// Made with:
+//     CREATE TYPE Mood AS ENUM ('sad', 'ok', 'it''s');
+//     CREATE TYPE color AS ENUM ('red');
+//     CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT);
+//     INSERT INTO t VALUES (1, 'ok'), (2, 'it''s');
+test "columns can have the types of a file of v2.0.0" {
+    var fixture = try Fixture.init(v2_0_0_types);
+    defer fixture.deinit();
+    {
+        var session = try fixture.open();
+        defer session.deinit();
+        try session.expect("SELECT enum_range(NULL::Mood)", "{sad,ok,it's}");
+        try session.run("ALTER TABLE t ALTER COLUMN x TYPE Mood USING x::Mood, ADD COLUMN c color");
+        try session.run("ALTER TYPE Mood ADD VALUE 'fine' AFTER 'ok'");
+        try session.run("INSERT INTO t VALUES (3, 'sad', 'red'), (4, 'fine', NULL)");
+        try session.expectError(error.InvalidValue, "INSERT INTO t VALUES (5, 'nope')");
+    }
+    var session = try fixture.open();
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY x", "3|sad|red;1|ok|NULL;4|fine|NULL;2|it's|NULL");
+    try session.expect("SELECT id FROM t WHERE x > 'ok' ORDER BY id", "2;4");
+    try session.expectError(error.TableNotFound, "DROP TYPE nope");
+    try session.run("DROP TYPE Mood CASCADE");
+    try session.expect("SELECT * FROM t WHERE id = 3", "3|red");
 }
 
 test "when the disk fails during an upgrade, the old file stays and the next one succeeds" {

@@ -15,6 +15,9 @@ const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const enum_type = @import("enum_type.zig");
+const Enumeration = @import("enumeration.zig").Enumeration;
+const Label = @import("enumeration.zig").Label;
 const dump = @import("dump.zig");
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
@@ -251,7 +254,7 @@ fn checkRules(
     }
 }
 
-fn dropColumn(
+pub fn dropColumn(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
@@ -346,6 +349,8 @@ const RowChange = struct {
     /// What the new rows have to fulfil. The old ones may not.
     checks: []const Database.Check = &.{},
     not_null: []const u16 = &.{},
+    /// The enum whose labels change.
+    relabeled: ?Relabeled = null,
 
     /// A column with another type than in the old table.
     const Converted = struct {
@@ -354,6 +359,43 @@ const RowChange = struct {
         using: ?*const ast.Expr,
     };
 };
+
+/// The labels of an enum before and after a change that keeps their number and their order.
+pub const Relabeled = struct {
+    old: *const Enumeration,
+    new: []const Label,
+
+    /// A value of the enum, or an array of them, with the new labels.
+    pub fn value(self: *const Relabeled, gpa: Allocator, from: Value) Allocator.Error!Value {
+        switch (from) {
+            .@"enum" => |label| {
+                const index = self.old.indexOf(label.text) orelse return from;
+                return .{ .@"enum" = self.new[index] };
+            },
+            .array => |elements| {
+                const values = try gpa.alloc(Value, elements.len);
+                for (values, elements) |*to, element| to.* = try self.value(gpa, element);
+                return .{ .array = values };
+            },
+            else => return from,
+        }
+    }
+};
+
+/// Gives the values of an enum in all rows of a table their new labels.
+pub fn relabel(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    relabeled: Relabeled,
+) EngineError!void {
+    const sources = try arena.allocator().alloc(?u16, table.columns.len);
+    for (sources, 0..) |*source, i| source.* = @intCast(i);
+    return rewriteTable(db, arena, table, table.*, .{
+        .sources = sources,
+        .relabeled = relabeled,
+    });
+}
 
 /// Write all rows of a table in the form that `altered` has, with new indexes, and make it the
 /// table.
@@ -427,6 +469,13 @@ const TableRewrite = struct {
         const values = try gpa.alloc(Value, self.change.sources.len);
         for (values, self.change.sources) |*value, source| {
             value.* = if (source) |index| old_values[index] else .null_value;
+        }
+        if (self.change.relabeled) |*relabeled| {
+            for (values, self.new.columns) |*value, *column| {
+                const own = column.modifier.enumeration orelse continue;
+                if (!std.mem.eql(u8, own.name, relabeled.old.name)) continue;
+                value.* = try relabeled.value(gpa, value.*);
+            }
         }
         const old_row = Database.borrowedRow(gpa, self.old_names, old_values);
         for (self.change.converted) |*converted| {
@@ -684,7 +733,7 @@ fn alterColumn(
         .set_default => |default| {
             try checkNoIdentity(db, table, column, action);
             column.flags.autoincrement = false;
-            try table_rules.checkDefault(db, gpa, column, default.expr);
+            _ = try table_rules.typedDefault(db, arena, column, default.expr);
             column.default_expr = default.sql;
         },
         .drop_default => {
@@ -844,6 +893,7 @@ fn renameTable(
     new_name: []const u8,
 ) EngineError!void {
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
+    try enum_type.checkTableName(db, new_name);
     // Triggers and policies name their table. Without them, the table would lose its rules.
     const has_rules = db.catalog.hasRules(gpa, table.name) catch |err|
         return Database.catalogError(err);

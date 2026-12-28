@@ -118,6 +118,15 @@ fn numberName(arena: Allocator, index: usize) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, .{select_plan.slot_mark} ++ "${d}", .{index + 1});
 }
 
+/// The query that a body stands for, which can be an expression.
+pub fn queryText(arena: Allocator, body: []const u8) Allocator.Error![]const u8 {
+    var tokens: Tokenizer = .init(body);
+    return switch (tokens.next().type) {
+        .kw_select, .kw_with => body,
+        else => try std.mem.concat(arena, u8, &.{ "SELECT ", body }),
+    };
+}
+
 /// The query of a body.
 fn parse(
     catalog: *Catalog,
@@ -126,12 +135,7 @@ fn parse(
     parameter_count: usize,
 ) error{ OutOfMemory, ParseFailed, UnknownParameter }!ast.SelectStmt {
     const gpa = arena.allocator();
-    var tokens: Tokenizer = .init(body);
-    const is_query = switch (tokens.next().type) {
-        .kw_select, .kw_with => true,
-        else => false,
-    };
-    const text = if (is_query) body else try std.mem.concat(gpa, u8, &.{ "SELECT ", body });
+    const text = try queryText(gpa, body);
     var parser = Parser.init(gpa, text, arena) catch return error.ParseFailed;
     catalog.restoreNames(&parser) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;

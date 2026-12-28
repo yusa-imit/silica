@@ -22,7 +22,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   GROUPING SETS, UNION, INTERSECT and EXCEPT. INSERT with ON CONFLICT and RETURNING, UPDATE, DELETE,
   MERGE, COPY from and to a file.
 - **Types**: INTEGER (64 bits), REAL, NUMERIC, BOOLEAN, TEXT, VARCHAR, BLOB, DATE, TIME, TIMESTAMP,
-  TIMESTAMPTZ, INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY and arrays.
+  TIMESTAMPTZ, INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY, arrays, and enums of your own.
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
   generated columns.
 - **Schema**: views that can be written to, triggers and functions in SQL, row-level security policies,
@@ -48,7 +48,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
-  tables, schemas, materialized views, columns of an enum type or a domain, `CHAR(n)`,
+  tables, schemas, materialized views, columns with the type of a domain, `CHAR(n)`,
   indexes on an expression or with a WHERE, a `DEFERRABLE` UNIQUE, PREPARE, LISTEN,
   `information_schema` and most of `pg_catalog`.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps

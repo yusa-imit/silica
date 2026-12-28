@@ -60,6 +60,7 @@ fn joinArrays(gpa: Allocator, left: Value, right: Value) Error!Value {
 /// A copy of the array whose elements all have the same type.
 pub fn withCommonType(gpa: Allocator, array: Value) Error!Value {
     const element = try commonType(null, array) orelse return array.dupe(gpa);
+    if (widthOf(element) == null) return array.dupe(gpa); // They are of this type already.
     const target: cast.Target = .{ .column_type = .array, .modifier = .{ .element = element } };
     return cast.cast(gpa, array, target, .assignment);
 }

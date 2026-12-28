@@ -42,6 +42,7 @@ const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
 const csv = @import("csv.zig");
 const deferred_mod = @import("deferred.zig");
+const enum_type = @import("enum_type.zig");
 const Deferred = deferred_mod.Deferred;
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
@@ -204,6 +205,11 @@ fn literalValue(expr: *const ast_mod.Expr) ?Value {
     };
     const value = literalValue(conversion.expr) orelse return null;
     const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
+    if (target.column_type == .@"enum") {
+        const enumeration = target.modifier.enumeration orelse return null;
+        if (value != .text) return null;
+        return .{ .@"enum" = enumeration.find(value.text) orelse return null };
+    }
     var no_memory: [0]u8 = .{};
     var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
     return cast.cast(no_allocator.allocator(), value, target, .explicit) catch null;
@@ -215,6 +221,7 @@ fn indexLookupValue(column: *const catalog_mod.ColumnInfo, constant: Value) ?Val
     switch (column.column_type) {
         .untyped => return constant,
         .text => return if (constant == .text) constant else null,
+        .@"enum" => return if (constant == .@"enum") constant else null,
         // These need memory for their value.
         .json, .jsonb, .blob, .array, .tsvector, .tsquery => return null,
         else => {},
@@ -1235,6 +1242,8 @@ pub const Database = struct {
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
     has_too_many_views: bool = false,
+    /// See `typing.Source`. The statement owns the text.
+    wrong_label: ?typing.WrongLabel = null,
     /// Currently active transaction (null = auto-commit mode).
     current_txn: ?TransactionContext = null,
     /// The open results that read the pages of a transaction, while it goes on changing them.
@@ -1382,6 +1391,7 @@ pub const Database = struct {
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.sequences.deinit(self.allocator);
+        self.catalog.close();
         self.config.deinit();
         self.schema_arena.deinit();
         self.pages.deinit();
@@ -1592,8 +1602,7 @@ pub const Database = struct {
         const parameters = try gpa.alloc(cast.Target, @max(countParameters(&stmt), given.len));
         @memset(parameters, .{ .column_type = .untyped });
         @memcpy(parameters[0..given.len], given);
-        const schema = self.schemaProvider();
-        return typing.describe(arena, &self.catalog, schema, stmt, parameters) catch |err|
+        return typing.describe(arena, self.typeSource(), stmt, parameters) catch |err|
             return self.typingError(err);
     }
 
@@ -2426,6 +2435,7 @@ pub const Database = struct {
         if (try constraint_mod.isRelation(self, stmt.name)) {
             return if (!stmt.if_not_exists) self.tableExists(stmt.name);
         }
+        try enum_type.checkTableName(self, stmt.name);
         if (stmt.likes.len > 0) {
             const whole = try table_like.expanded(self, arena, stmt);
             try self.createTable(arena, &whole);
@@ -2460,6 +2470,7 @@ pub const Database = struct {
             else
                 self.tableExists(create.name);
         }
+        try enum_type.checkTableName(self, create.name);
         const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
         try self.checkStatement(query);
         const columns = try self.columnsOfQuery(arena, query);
@@ -2506,7 +2517,7 @@ pub const Database = struct {
         // The query sees what the statements before it in the transaction have done.
         try self.advanceStatement();
         const gpa = arena.allocator();
-        const typed = try self.withSharedTypes(arena, query);
+        const typed = try self.withSharedTypes(arena, query, try self.hasEnums());
         const found = try self.readSelect(arena, &typed.select, &.{});
         const rows = try gpa.alloc(ChangedRow, found.rows.len);
         for (rows, found.rows) |*row, from| {
@@ -3041,7 +3052,8 @@ pub const Database = struct {
         };
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
-        const typed = try self.withSharedTypes(&view_arena, .{ .select = view_select });
+        const has_enums = try self.hasEnums();
+        const typed = try self.withSharedTypes(&view_arena, .{ .select = view_select }, has_enums);
         const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
@@ -4380,6 +4392,10 @@ pub const Database = struct {
                 error.InvalidValue => {
                     const text = "\"{s}\" is no {t}, which column \"{s}\" needs";
                     const shown = try KeyText.textOf(arena.allocator(), value);
+                    if (column.column_type == .@"enum") {
+                        const type_name = column.modifier.enumeration.?.name;
+                        return self.fail(err, "", wrong_label_text, .{ type_name, shown });
+                    }
                     return self.fail(err, "", text, .{ shown, column.column_type, name });
                 },
                 error.ValueOutOfRange => {
@@ -4655,7 +4671,17 @@ pub const Database = struct {
         row_names: []const []const u8,
         sql: []const u8,
     ) EngineError!*const ast_mod.Expr {
-        const expr = try self.parseStoredExpr(arena, sql);
+        return self.typedRowExpr(arena, table, row_names, try self.parseStoredExpr(arena, sql));
+    }
+
+    /// See `storedExpr`.
+    pub fn typedRowExpr(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        row_names: []const []const u8,
+        expr: *const ast_mod.Expr,
+    ) EngineError!*const ast_mod.Expr {
         var columns: std.ArrayList(typing.Column) = .empty;
         for (table.columns) |*column| {
             const target: cast.Target = .ofColumn(column);
@@ -4670,8 +4696,7 @@ pub const Database = struct {
                 .type = target,
             });
         }
-        const schema = self.schemaProvider();
-        return typing.shareTypesIn(arena, &self.catalog, schema, expr, columns.items) catch |err|
+        return typing.shareTypesIn(arena, self.typeSource(), expr, columns.items) catch |err|
             return self.typingError(err);
     }
 
@@ -5993,10 +6018,6 @@ pub const Database = struct {
         self.statement = parser.source;
         const stmt = parser.parseOnlyStatement() catch |err| {
             if (err == error.OutOfMemory) return EngineError.OutOfMemory;
-            if (parser.unknownType()) |name| if (self.isOwnType(name)) {
-                const text = "type \"{s}\" is there, but no column or value can have it yet";
-                return self.refuse("0A000", name, text, .{name});
-            };
             const why = try parser.failure(parser.arena.allocator());
             const code = EngineError.ParseError;
             self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
@@ -6011,20 +6032,27 @@ pub const Database = struct {
             if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
-    /// Whether somebody has made a type with this name.
-    fn isOwnType(self: *Database, name: []const u8) bool {
-        if (self.catalog.domainExists(name) catch false) return true;
-        const found = self.catalog.getEnumType(name) catch return false;
-        found.deinit();
-        return true;
-    }
-
     /// Refuse a statement that names something which is not there.
     fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
+        _ = try self.checkedStatement(stmt);
+    }
+
+    /// Returns whether one of the tables of the statement has values of an enum.
+    fn checkedStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
         var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
         defer analyzer.deinit();
         analyzer.analyze(stmt);
-        return self.checkAnalysis(&analyzer);
+        try self.checkAnalysis(&analyzer);
+        return analyzer.has_enums;
+    }
+
+    /// The statement once its types are known, see `typing.shareTypes`.
+    pub fn typedStatement(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+    ) EngineError!ast_mod.Stmt {
+        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt));
     }
 
     /// Fails with the first mistake that the analyzer has found.
@@ -6222,13 +6250,19 @@ pub const Database = struct {
             return EngineError.OutOfMemory;
         defer p.deinit();
 
-        const stmt = try self.parseText(&p);
+        var stmt = try self.parseText(&p);
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
         }
         if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
         try self.startStatement(scope, access orelse accessOf(&stmt));
-        if (scope.access != .none) try self.restoreNames(&p);
+        if (scope.access != .none) {
+            try self.restoreNames(&p);
+            if (p.names_own_type) {
+                p.rewind(); // Now the parser has a catalog, and finds out which type it is.
+                stmt = try self.parseText(&p);
+            }
+        }
         self.setStatementContext();
 
         // Handle DDL directly (before analysis/planning)
@@ -6384,6 +6418,7 @@ pub const Database = struct {
                     .cascaded => 2,
                 };
                 if (try sequence.exists(self, cv.name)) return self.tableExists(cv.name);
+                try enum_type.checkTableName(self, cv.name);
                 self.catalog.createView(
                     cv.name,
                     sql,
@@ -6407,26 +6442,16 @@ pub const Database = struct {
                 return .{ .message = "DROP VIEW" };
             },
             .create_schema => return .{ .message = "CREATE SCHEMA" },
-            .create_type => |ct| {
-                self.catalog.createEnumType(ct.name, ct.values) catch |err| {
-                    return switch (err) {
-                        error.TypeAlreadyExists, error.TableAlreadyExists => {
-                            return self.objectExists("42710", "type", ct.name);
-                        },
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+            .create_type => |*create| {
+                try enum_type.create(self, create);
                 return .{ .message = "CREATE TYPE" };
             },
-            .drop_type => |dt| {
-                self.catalog.dropEnumType(dt.name, dt.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "type", dt.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+            .alter_type => |*alter| {
+                try enum_type.alter(self, arena.?, alter);
+                return .{ .message = "ALTER TYPE" };
+            },
+            .drop_type => |*drop| {
+                try enum_type.drop(self, arena.?, drop);
                 return .{ .message = "DROP TYPE" };
             },
             .create_domain => |cd| {
@@ -6690,10 +6715,10 @@ pub const Database = struct {
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
                 const provider = self.schemaProvider();
-                try self.checkStatement(ex.stmt.*);
+                const has_enums = try self.checkedStatement(ex.stmt.*);
 
                 var plnr = Planner.init(arena.?, provider);
-                const typed = try self.withSharedTypes(arena.?, ex.stmt.*);
+                const typed = try self.withSharedTypes(arena.?, ex.stmt.*, has_enums);
                 const plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
 
                 var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
@@ -6831,9 +6856,9 @@ pub const Database = struct {
     /// The plan of a query, or of a statement that changes rows. `arena` owns it.
     fn planOf(self: *Database, arena: *AstArena, stmt: ast_mod.Stmt) EngineError!LogicalPlan {
         self.catalog.changes_sequences = false;
-        try self.checkStatement(stmt);
+        const has_enums = try self.checkedStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
-        const typed = try self.withSharedTypes(arena, stmt);
+        const typed = try self.withSharedTypes(arena, stmt, has_enums);
         const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
@@ -6846,10 +6871,23 @@ pub const Database = struct {
         self: *Database,
         arena: *AstArena,
         stmt: ast_mod.Stmt,
+        /// Whether a table of the statement can have values of an enum.
+        has_enums: bool,
     ) EngineError!ast_mod.Stmt {
-        const schema = self.schemaProvider();
-        return typing.shareTypes(arena, &self.catalog, schema, stmt, &.{}) catch |err|
+        return typing.shareTypes(arena, self.typeSource(), stmt, &.{}, has_enums) catch |err|
             return self.typingError(err);
+    }
+
+    pub fn typeSource(self: *Database) typing.Source {
+        return .{
+            .catalog = &self.catalog,
+            .schema = self.schemaProvider(),
+            .wrong_label = &self.wrong_label,
+        };
+    }
+
+    fn hasEnums(self: *Database) EngineError!bool {
+        return self.catalog.hasEnumTypes() catch |err| return catalogError(err);
     }
 
     /// As `withSharedTypes`, for the body of a function, which reads its parameters from a row.
@@ -6871,12 +6909,15 @@ pub const Database = struct {
                     .ofValue(value),
             };
         }
-        const schema = self.schemaProvider();
         const stmt: ast_mod.Stmt = .{ .select = body.* };
-        const typed = typing.shareTypes(arena, &self.catalog, schema, stmt, columns) catch |err|
+        const source = self.typeSource();
+        const has_enums = try self.hasEnums();
+        const typed = typing.shareTypes(arena, source, stmt, columns, has_enums) catch |err|
             return self.typingError(err);
         return typed.select;
     }
+
+    const wrong_label_text = "invalid input value for enum {s}: \"{s}\"";
 
     pub fn typingError(self: *Database, err: typing.Error) EngineError {
         return switch (err) {
@@ -6886,6 +6927,25 @@ pub const Database = struct {
                 const text = "values that need one type have different ones, as in CASE, " ++
                     "COALESCE, VALUES or UNION";
                 return self.fail(EngineError.TypeMismatch, "", text, .{});
+            },
+            error.EnumsDiffer => {
+                const text = "a value of an enum cannot become a value of another enum";
+                return self.fail(EngineError.TypeMismatch, "", text, .{});
+            },
+            error.NotComparable => {
+                const text = "cannot compare values of an enum with values of another type";
+                return self.refuse("42883", "", text, .{});
+            },
+            error.EnumNeeded => {
+                const text = "enum_first, enum_last and enum_range need a value of an enum, " ++
+                    "such as NULL::mood";
+                return self.refuse("42883", "", text, .{});
+            },
+            error.InvalidLabel => {
+                const wrong = self.wrong_label.?;
+                if (wrong.type_name.len == 0) return EngineError.InvalidValue;
+                const args = .{ wrong.type_name, failure_mod.shortened(wrong.text) };
+                return self.fail(EngineError.InvalidValue, wrong.text, wrong_label_text, args);
             },
             error.UnknownParameter => EngineError.UnknownParameter,
         };

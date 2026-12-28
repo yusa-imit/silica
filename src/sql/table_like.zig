@@ -103,6 +103,7 @@ fn definitionOf(
         else => |other| Database.catalogError(other),
     };
     var parser = Parser.init(gpa, text.written(), arena) catch return error.OutOfMemory;
+    db.catalog.restoreNames(&parser) catch |err| return Database.catalogError(err);
     const stmt = parser.parseStatement() catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.ParseFailed => Database.catalogError(error.InvalidSchemaData),

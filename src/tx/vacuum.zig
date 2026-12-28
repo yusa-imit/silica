@@ -317,6 +317,7 @@ fn valueToIndexKey(allocator: Allocator, val: Value) ![]u8 {
         .array => try allocator.alloc(u8, 0), // arrays not indexed in vacuum
         .tsvector => |t| try allocator.dupe(u8, t),
         .tsquery, .json, .jsonb => |t| try allocator.dupe(u8, t),
+        .@"enum" => |label| try allocator.dupe(u8, label.text),
         .null_value => try allocator.alloc(u8, 0),
         .blob => |b| try allocator.dupe(u8, b),
     };

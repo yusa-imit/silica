@@ -12,15 +12,18 @@ const analyzer = @import("analyzer.zig");
 const settings_mod = @import("../config/parameters.zig");
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
+const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
+const Enumeration = @import("enumeration.zig").Enumeration;
+const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const rewrite = @import("rewrite.zig");
-const Target = @import("cast.zig").Target;
+const Target = cast.Target;
 const with_query = @import("with_query.zig");
 
 pub const Column = struct {
@@ -52,21 +55,37 @@ pub const Error = Allocator.Error || error{
     /// Values that share a place have types that have nothing in common, such as a date and a
     /// number in one COALESCE.
     TypesDiffer,
+    /// A value of an enum becomes one of another enum.
+    EnumsDiffer,
+    /// The values of two enums, or arrays of an enum and of another type, are compared.
+    NotComparable,
+    /// `enum_range(1)` and its like.
+    EnumNeeded,
+    /// A text of the statement is no value of an enum, see `WrongLabel`.
+    InvalidLabel,
 };
+
+/// Where the types come from.
+pub const Source = struct {
+    catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    /// Gets what `InvalidLabel` is about.
+    wrong_label: *?WrongLabel,
+};
+
+pub const WrongLabel = struct { text: []const u8, type_name: []const u8 };
 
 /// `arena` owns the result. `parameters` has the types that the client gives, and gets the ones
 /// that the statement gives.
 pub fn describe(
     arena: *ast.AstArena,
-    db_catalog: *Catalog,
-    schema: analyzer.SchemaProvider,
+    source: Source,
     stmt: ast.Stmt,
     parameters: []Target,
 ) Error!Description {
     var typing: Typing = .{
         .arena = arena,
-        .catalog = db_catalog,
-        .schema = schema,
+        .source = source,
         .parameters = parameters,
     };
     return .{ .columns = try typing.statement(stmt), .parameters = parameters };
@@ -77,21 +96,24 @@ pub fn describe(
 /// PostgreSQL gives them their type before the statement runs. Without it,
 /// `greatest(d, '2024-1-1')` takes a date or a text, and 1 is an integer beside 2.5.
 ///
+/// A text beside the value of an enum becomes a value of it. That does not wait until the
+/// statement runs, because the value does not know its type. So `has_enums` has to tell whether a
+/// table of the statement can have such a column.
+///
 /// `outer` has the columns that a query can read beside those of its tables. `arena` owns what is
 /// new.
 pub fn shareTypes(
     arena: *ast.AstArena,
-    db_catalog: *Catalog,
-    schema: analyzer.SchemaProvider,
+    source: Source,
     stmt: ast.Stmt,
     outer: []const Column,
+    has_enums: bool,
 ) Error!ast.Stmt {
-    if (!rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
+    if (!has_enums and !rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
-        .catalog = db_catalog,
-        .schema = schema,
+        .source = source,
         .parameters = &.{},
         .shared = &shared,
         .outer = .{ .columns = outer },
@@ -103,17 +125,18 @@ pub fn shareTypes(
 /// As `shareTypes`, for an expression that can read `columns`.
 pub fn shareTypesIn(
     arena: *ast.AstArena,
-    db_catalog: *Catalog,
-    schema: analyzer.SchemaProvider,
+    source: Source,
     expr: *const Expr,
     columns: []const Column,
 ) Error!*const Expr {
-    if (!rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
+    const has_enums = for (columns) |*column| {
+        if (column.type.modifier.enumeration != null) break true;
+    } else false;
+    if (!has_enums and !rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
-        .catalog = db_catalog,
-        .schema = schema,
+        .source = source,
         .parameters = &.{},
         .shared = &shared,
     };
@@ -124,8 +147,7 @@ pub fn shareTypesIn(
 /// The type of an expression that reads a row of a table.
 pub fn typeIn(
     arena: *ast.AstArena,
-    db_catalog: *Catalog,
-    schema: analyzer.SchemaProvider,
+    source: Source,
     expr: *const Expr,
     table: *const catalog.TableInfo,
 ) Error!Target {
@@ -135,8 +157,7 @@ pub fn typeIn(
     }
     var typing: Typing = .{
         .arena = arena,
-        .catalog = db_catalog,
-        .schema = schema,
+        .source = source,
         .parameters = &.{},
     };
     return typing.typeOf(expr, &.{ .columns = columns });
@@ -149,8 +170,12 @@ const SharedPlaces = struct {
     pub fn holds(_: SharedPlaces, expr: *const Expr) ?bool {
         switch (expr.*) {
             .case_expr, .array_constructor => return true,
+            .cast => |conversion| if (conversion.modifier.enumeration != null) return true,
             .binary_op => |binary| if (binary.op == .concat) return true,
-            .function_call => |call| if (isShared(call.name) or isNullIf(call.name)) return true,
+            .function_call => |call| {
+                if (isShared(call.name) or isNullIf(call.name)) return true;
+                if (enum_functions.has(call.name)) return true;
+            },
             .window_function => |call| if (takesDefault(call.name)) return true,
             else => {},
         }
@@ -185,6 +210,8 @@ const Shared = struct {
     /// The function for each `||` with an array. A NULL is an element or an array, by its type.
     joins: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
+    /// The calls of `enum_range` and its like. Their arguments can be NULL and only have a type.
+    ranges: std.AutoHashMapUnmanaged(*const Expr, *const Enumeration) = .empty,
 
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
@@ -195,7 +222,7 @@ const Shared = struct {
         exprs: []const *const Expr,
         own: []const Target,
         target: Target,
-    ) error{ OutOfMemory, TypesDiffer }!void {
+    ) error{ OutOfMemory, TypesDiffer, EnumsDiffer }!void {
         for (exprs, own) |value, from| {
             if (!try changes(value, from, target)) continue;
             const type_name = withoutLimits(target).toAst() orelse continue;
@@ -203,7 +230,21 @@ const Shared = struct {
         }
     }
 
-    fn changes(value: *const Expr, from: Target, target: Target) error{TypesDiffer}!bool {
+    /// A text or a parameter beside the value of an enum.
+    fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
+        if (target.modifier.enumeration == null) return;
+        switch (rewrite.bare(value).*) {
+            .string_literal, .bind_parameter => {},
+            else => return,
+        }
+        try self.exprs.put(self.arena, value, withoutLimits(target).toAst().?);
+    }
+
+    fn changes(
+        value: *const Expr,
+        from: Target,
+        target: Target,
+    ) error{ TypesDiffer, EnumsDiffer }!bool {
         if (isTyped(from)) return differs(from, target);
         if (target.column_type == .text or target.column_type == .untyped) return false;
         return switch (rewrite.bare(value).*) {
@@ -215,8 +256,9 @@ const Shared = struct {
     }
 
     /// Whether a value of a type has to change to become one of the other.
-    fn differs(from: Target, target: Target) error{TypesDiffer}!bool {
+    fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
+        if (from.isOtherEnum(target)) return error.EnumsDiffer;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             const element = from.modifier.element;
@@ -260,7 +302,7 @@ const Shared = struct {
         left: []const Column,
         right: []const Column,
         both: []const Column,
-    ) error{ OutOfMemory, TypesDiffer }!void {
+    ) error{ OutOfMemory, TypesDiffer, EnumsDiffer }!void {
         if (left.len != right.len) return; // The analyzer refuses it.
         const types = try self.arena.alloc(?ast.TypeName, both.len);
         for (types, left, right, both) |*to, a, b, column| {
@@ -285,14 +327,52 @@ const Shared = struct {
             } };
             return call;
         }
+        if (self.ranges.get(from)) |enumeration| return self.withLabels(copy, enumeration);
         const target = self.exprs.get(from) orelse return copy;
+        return self.castTo(copy, target);
+    }
+
+    fn castTo(
+        self: *Shared,
+        value: *const Expr,
+        target: ast.TypeName,
+    ) Allocator.Error!*const Expr {
         const conversion = try self.arena.create(Expr);
         conversion.* = .{ .cast = .{
-            .expr = copy,
+            .expr = value,
             .target_type = target.data_type,
             .modifier = target.modifier,
         } };
         return conversion;
+    }
+
+    /// The call with all values of the enum as one more argument in front.
+    fn withLabels(
+        self: *Shared,
+        call: *const Expr,
+        enumeration: *const Enumeration,
+    ) Allocator.Error!*const Expr {
+        const values = try self.arena.alloc(*const Expr, enumeration.labels.len);
+        const target: ast.TypeName = .{
+            .data_type = .type_enum,
+            .modifier = .{ .enumeration = enumeration },
+        };
+        for (values, enumeration.labels) |*value, label| {
+            const text = try self.arena.create(Expr);
+            text.* = .{ .string_literal = label.text };
+            value.* = try self.castTo(text, target);
+        }
+        const all = try self.arena.create(Expr);
+        all.* = .{ .array_constructor = values };
+        const result = try self.arena.create(Expr);
+        result.* = call.*;
+        result.function_call.written = call.function_call.name;
+        result.function_call.name = enum_functions.get(call.function_call.name).?;
+        result.function_call.args = try std.mem.concat(self.arena, *const Expr, &.{
+            &.{all},
+            call.function_call.args,
+        });
+        return result;
     }
 
     pub fn setOperation(
@@ -325,8 +405,7 @@ const Scope = struct {
 
 const Typing = struct {
     arena: *ast.AstArena,
-    catalog: *Catalog,
-    schema: analyzer.SchemaProvider,
+    source: Source,
     parameters: []Target,
     /// The WITH queries that can be read, the inner ones last.
     ctes: std.ArrayList(Cte) = .empty,
@@ -394,14 +473,18 @@ const Typing = struct {
         const columns = try self.tableColumns(insert.table, insert.alias);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
-            _ = try self.typeOf(value, &.{});
-            self.give(value, insertedType(columns, insert.columns, i));
+            const own = try self.typeOf(value, &.{});
+            try self.put(value, own, insertedType(columns, insert.columns, i));
         };
         if (insert.query) |stmt| {
-            _ = try self.query(stmt, &self.outer);
+            const given = try self.query(stmt, &self.outer);
+            for (given, 0..) |*column, i| {
+                const target = insertedType(columns, insert.columns, i);
+                if (column.type.isOtherEnum(target)) return error.EnumsDiffer;
+            }
             for (stmt.columns, 0..) |item, i| {
                 if (item != .expr) break; // The place of those behind a star is not known here.
-                self.give(item.expr.value, insertedType(columns, insert.columns, i));
+                try self.put(item.expr.value, untyped, insertedType(columns, insert.columns, i));
             }
         }
         if (insert.on_conflict) |clause| {
@@ -450,8 +533,8 @@ const Typing = struct {
                 .delete, .nothing => {},
                 .update => |update| try self.assign(update.assignments, &both),
                 .insert => |insert| for (insert.values, 0..) |value, i| {
-                    _ = try self.typeOf(value, &both);
-                    self.give(value, insertedType(target, insert.columns, i));
+                    const own = try self.typeOf(value, &both);
+                    try self.put(value, own, insertedType(target, insert.columns, i));
                 },
             }
         }
@@ -459,8 +542,8 @@ const Typing = struct {
 
     fn assign(self: *Typing, assignments: []const ast.Assignment, scope: *const Scope) Error!void {
         for (assignments) |assignment| {
-            _ = try self.typeOf(assignment.value, scope);
-            self.give(assignment.value, scope.find(.{ .name = assignment.column }));
+            const own = try self.typeOf(assignment.value, scope);
+            try self.put(assignment.value, own, scope.find(.{ .name = assignment.column }));
         }
     }
 
@@ -751,7 +834,7 @@ const Typing = struct {
 
     fn tableColumns(self: *Typing, name: []const u8, alias: ?[]const u8) Error![]const Column {
         const arena = self.arena.allocator();
-        const info = self.catalog.getTable(name) catch {
+        const info = self.source.catalog.getTable(name) catch {
             if (try self.viewColumns(name)) |columns| {
                 return self.withTable(columns, alias orelse name, &.{});
             }
@@ -761,7 +844,7 @@ const Typing = struct {
             });
             return self.plannedColumns(ref, &.{});
         };
-        defer info.deinit(self.catalog.allocator);
+        defer info.deinit(self.source.catalog.allocator);
         const columns = try arena.alloc(Column, info.columns.len);
         for (columns, info.columns) |*to, *column| to.* = .{
             .table = alias orelse name,
@@ -773,12 +856,12 @@ const Typing = struct {
 
     fn viewColumns(self: *Typing, name: []const u8) Error!?[]const Column {
         const arena = self.arena.allocator();
-        const view = self.catalog.getView(name) catch return null;
+        const view = self.source.catalog.getView(name) catch return null;
         defer view.deinit();
         if (self.view_depth >= planner.view_depth_max) return error.TooManyViews;
 
         var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
-        self.catalog.restoreNames(&parser) catch return null;
+        self.source.catalog.restoreNames(&parser) catch return null;
         const stmt = (parser.parseStatement() catch return null) orelse return null;
         const select = switch (stmt) {
             .create_view => |create| create.select,
@@ -788,8 +871,7 @@ const Typing = struct {
         // A view sees neither the WITH queries nor the parameters of the statement.
         var inside: Typing = .{
             .arena = self.arena,
-            .catalog = self.catalog,
-            .schema = self.schema,
+            .source = self.source,
             .parameters = &.{},
             .view_depth = self.view_depth + 1,
         };
@@ -805,7 +887,7 @@ const Typing = struct {
         source: *const Scope,
     ) Error![]const Column {
         const arena = self.arena.allocator();
-        var table_planner: planner.Planner = .init(self.arena, self.schema);
+        var table_planner: planner.Planner = .init(self.arena, self.source.schema);
         const node = table_planner.planTableRef(ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return &.{},
@@ -878,7 +960,7 @@ const Typing = struct {
     /// The columns of a function that a user has made, or null if it is not one.
     fn returnedColumns(self: *Typing, name: []const u8) Error!?[]const Column {
         const arena = self.arena.allocator();
-        const function = self.catalog.getFunction(name) catch return null;
+        const function = self.source.catalog.getFunction(name) catch return null;
         defer function.deinit();
         switch (function.return_type) {
             .scalar, .setof => |data_type| {
@@ -902,11 +984,51 @@ const Typing = struct {
     /// Look through a value that has to be of a type. If it is a parameter, it gets this type.
     fn want(self: *Typing, expr: *const Expr, scope: *const Scope, wanted: ColumnType) Error!void {
         _ = try self.typeOf(expr, scope);
-        self.give(expr, plain(wanted));
+        self.giveParameter(expr, plain(wanted));
+    }
+
+    /// A value of the type `own` goes into a column of another one, which takes a text as it is.
+    fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
+        if (own.isOtherEnum(column)) return error.EnumsDiffer;
+        try self.checkLabel(expr, column);
+        self.giveParameter(expr, column);
+    }
+
+    /// `expr` stands beside something of a type. If it has none of its own, it gets this one.
+    fn give(self: *Typing, expr: *const Expr, target: Target) Error!void {
+        self.giveParameter(expr, target);
+        try self.checkLabel(expr, target);
+        if (self.shared) |shared| try shared.addText(expr, target);
+    }
+
+    /// A text of the statement has to be a value of the enum, also if no row needs it.
+    fn checkLabel(self: *Typing, expr: *const Expr, target: Target) Error!void {
+        const enumeration = target.modifier.enumeration orelse return;
+        const text = switch (rewrite.bare(expr).*) {
+            .string_literal => |text| text,
+            else => return,
+        };
+        const is_label = if (target.column_type == .@"enum")
+            enumeration.indexOf(text) != null
+        else is_label: {
+            const arena = self.arena.allocator();
+            _ = cast.cast(arena, .{ .text = text }, withoutLimits(target), .explicit) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :is_label false,
+                };
+            break :is_label true;
+        };
+        if (is_label) return;
+        self.source.wrong_label.* = .{
+            .text = text,
+            .type_name = if (target.column_type == .@"enum") enumeration.name else "",
+        };
+        return error.InvalidLabel;
     }
 
     /// If `expr` is a parameter without a type, it has this one.
-    fn give(self: *Typing, expr: *const Expr, target: Target) void {
+    fn giveParameter(self: *Typing, expr: *const Expr, target: Target) void {
         const inner = rewrite.bare(expr);
         if (inner.* != .bind_parameter) return;
         if (inner.bind_parameter >= self.parameters.len) return;
@@ -926,10 +1048,36 @@ const Typing = struct {
 
     /// The type that all of the values get. Parameters among them get it too.
     fn oneType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
+        if (exprs.len == 0 or try self.oneRowType(exprs, scope)) return untyped;
         var target = untyped;
-        for (try self.typesOf(exprs, scope)) |own| target = common(target, own);
-        for (exprs) |expr| self.give(expr, target);
+        for (try self.typesOf(exprs, scope)) |own| {
+            try checkComparable(target, own);
+            target = common(target, own);
+        }
+        for (exprs) |expr| try self.give(expr, target);
         return target;
+    }
+
+    /// As `oneType` for each place of rows, as in `(a, b) = (1, 'x')`. False if they are not all
+    /// rows of the same length.
+    fn oneRowType(
+        self: *Typing,
+        exprs: []const *const Expr,
+        scope: *const Scope,
+    ) Error!bool {
+        const first = rewrite.bare(exprs[0]);
+        if (first.* != .row_constructor) return false;
+        const places = first.row_constructor;
+        for (exprs[1..]) |expr| {
+            const row = rewrite.bare(expr);
+            if (row.* != .row_constructor or row.row_constructor.len != places.len) return false;
+        }
+        const values = try self.arena.allocator().alloc(*const Expr, exprs.len);
+        for (0..places.len) |i| {
+            for (values, exprs) |*value, expr| value.* = rewrite.bare(expr).row_constructor[i];
+            _ = try self.oneType(values, scope);
+        }
+        return true;
     }
 
     /// As `oneType`, for values that share a place, so that they become values of this type.
@@ -938,7 +1086,10 @@ const Typing = struct {
         var target = untyped;
         for (own) |each| target = common(target, each);
         if (self.shared) |shared| try shared.add(exprs, own, target);
-        for (exprs) |expr| self.give(expr, target);
+        for (exprs) |expr| {
+            try self.checkLabel(expr, target);
+            self.giveParameter(expr, target);
+        }
         return target;
     }
 
@@ -982,8 +1133,10 @@ const Typing = struct {
             },
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
-                _ = try self.typeOf(conversion.expr, scope);
-                self.give(conversion.expr, target);
+                const own = try self.typeOf(conversion.expr, scope);
+                if (own.isOtherEnum(target)) return error.EnumsDiffer;
+                try self.checkLabel(conversion.expr, target);
+                self.giveParameter(conversion.expr, target);
                 return target;
             },
             .case_expr => |case| return self.caseType(&case, scope),
@@ -998,6 +1151,7 @@ const Typing = struct {
             .function_call => |call| {
                 if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
+                if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
                 return self.functionType(call.name, call.args, scope);
             },
             .window_function => |call| {
@@ -1046,7 +1200,7 @@ const Typing = struct {
                     _ = try self.typesOf(fields, scope);
                     const columns = try self.query(in.list[0].subquery, scope);
                     for (columns[0..@min(columns.len, fields.len)], 0..) |column, i| {
-                        self.give(fields[i], column.type);
+                        try self.give(fields[i], column.type);
                     }
                     return;
                 }
@@ -1066,8 +1220,9 @@ const Typing = struct {
             inline .any, .all => |each| {
                 const value = try self.typeOf(each.expr, scope);
                 const array = try self.typeOf(each.array, scope);
-                self.give(each.array, arrayOf(value));
-                self.give(each.expr, elementOf(array));
+                if (isTyped(value)) try checkComparable(arrayOf(value), array);
+                try self.give(each.array, arrayOf(value));
+                try self.give(each.expr, elementOf(array));
             },
             else => unreachable, // `typeOf` has the others.
         }
@@ -1095,17 +1250,26 @@ const Typing = struct {
     fn joinType(self: *Typing, join: *const Expr, scope: *const Scope) Error!Target {
         const left = join.binary_op.left;
         const right = join.binary_op.right;
-        const a = try self.typeOf(left, scope);
-        const b = try self.typeOf(right, scope);
+        var a = try self.typeOf(left, scope);
+        var b = try self.typeOf(right, scope);
         if (a.column_type == .array or b.column_type == .array) {
+            try checkComparable(a, b);
+            // The operator does this for the other types, whose values know them.
+            if (!isTyped(a) and b.modifier.enumeration != null) {
+                try self.give(left, b);
+                a = b;
+            } else if (!isTyped(b) and a.modifier.enumeration != null) {
+                try self.give(right, a);
+                b = a;
+            }
             if (self.shared) |shared| try shared.addJoin(join, a, b);
             return joinedArray(a, b);
         }
         const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
         const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
         const joined = if ((own == .blob or own == .jsonb) and is_same) own else .text;
-        self.give(left, plain(joined));
-        self.give(right, plain(joined));
+        self.giveParameter(left, plain(joined));
+        self.giveParameter(right, plain(joined));
         return plain(joined);
     }
 
@@ -1121,8 +1285,8 @@ const Typing = struct {
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
-                if (besideParameter(op, b.column_type)) |target| self.give(left, target);
-                if (besideParameter(op, a.column_type)) |target| self.give(right, target);
+                if (besideParameter(op, b.column_type)) |target| self.giveParameter(left, target);
+                if (besideParameter(op, a.column_type)) |target| self.giveParameter(right, target);
                 return arithmeticType(op, a, b);
             },
             .equal,
@@ -1132,19 +1296,21 @@ const Typing = struct {
             .less_than_or_equal,
             .greater_than_or_equal,
             => {
-                self.give(left, b);
-                self.give(right, a);
+                try checkComparable(a, b);
+                if (try self.oneRowType(&.{ left, right }, scope)) return plain(.boolean);
+                try self.give(left, b);
+                try self.give(right, a);
                 return plain(.boolean);
             },
             .@"and", .@"or" => {
-                self.give(left, plain(.boolean));
-                self.give(right, plain(.boolean));
+                self.giveParameter(left, plain(.boolean));
+                self.giveParameter(right, plain(.boolean));
                 return plain(.boolean);
             },
             .concat => unreachable, // `joinType` has it.
             .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
-                self.give(left, plain(.integer));
-                self.give(right, plain(.integer));
+                self.giveParameter(left, plain(.integer));
+                self.giveParameter(right, plain(.integer));
                 return plain(.integer);
             },
             .json_extract, .json_path_extract => {
@@ -1162,17 +1328,45 @@ const Typing = struct {
         }
     }
 
-    /// The parameters of a statement that are arguments of a function have the types of these.
-    fn giveArguments(self: *Typing, name: []const u8, args: []const *const Expr) void {
+    /// `enum_range(NULL::mood)` and its like
+    fn rangeType(self: *Typing, call: *const Expr, scope: *const Scope) Error!Target {
+        const target = try self.oneType(call.function_call.args, scope);
+        const enumeration = target.modifier.enumeration orelse return error.EnumNeeded;
+        if (target.column_type != .@"enum") return error.EnumNeeded;
+        if (self.shared) |shared| try shared.ranges.put(shared.arena, call, enumeration);
+        const is_array = std.ascii.eqlIgnoreCase(call.function_call.name, "enum_range");
+        return if (is_array) arrayOf(target) else target;
+    }
+
+    /// The parameters of a statement that are arguments of a function have the types of these. A
+    /// text beside an array of enums is one of these, or an array of them.
+    fn giveArguments(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        types: []const Target,
+    ) Error!void {
         const own = setting_functions.get(name) orelse &.{};
         for (args[0..@min(args.len, own.len)], own[0..@min(args.len, own.len)]) |arg, wanted| {
-            self.give(arg, plain(wanted));
+            self.giveParameter(arg, plain(wanted));
         }
         const function = function_mod.find(name) orelse return;
-        for (args, 0..) |arg, i| {
+        const array: Target = for (types) |each| {
+            if (each.column_type == .array and each.modifier.enumeration != null) break each;
+        } else untyped;
+        for (args, types, 0..) |arg, arg_type, i| {
             const argument = function.argument(i) orelse return;
+            if (isTyped(array) and (argument == .array or argument == .element)) {
+                const wanted = if (argument == .array) array else elementOf(array);
+                try checkComparable(arg_type, wanted);
+                if (isTyped(arg_type) and arg_type.column_type != wanted.column_type) {
+                    return error.NotComparable;
+                }
+                try self.give(arg, wanted);
+                continue;
+            }
             const target = argument.typeOfText(.untyped) orelse continue;
-            if (target.column_type != .array) self.give(arg, target);
+            if (target.column_type != .array) self.giveParameter(arg, target);
         }
     }
 
@@ -1183,8 +1377,9 @@ const Typing = struct {
         const left, const right = .{ own[0], own[1] };
         const has_numbers = isNumber(left.column_type) and isNumber(right.column_type);
         const target = if (has_numbers or !isTyped(left)) common(left, right) else left;
+        try checkComparable(left, right);
         if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
-        for (args) |arg| self.give(arg, target);
+        for (args) |arg| try self.give(arg, target);
         return withoutLimits(target);
     }
 
@@ -1214,7 +1409,7 @@ const Typing = struct {
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
         const types = try self.typesOf(args, scope);
-        self.giveArguments(lower, args);
+        try self.giveArguments(lower, args, types);
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {
             .common => unreachable,
@@ -1230,6 +1425,7 @@ const Typing = struct {
                 else => plain(.numeric),
             },
             .second => if (types.len > 1) types[1] else untyped,
+            .element_of_first => elementOf(first),
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
             .truncated => {
                 const time = if (types.len > 1) types[1].column_type else .untyped;
@@ -1249,6 +1445,15 @@ fn isTyped(target: Target) bool {
     return target.column_type != .untyped;
 }
 
+/// The analyzer refuses to compare most types that have nothing in common. It does not know which
+/// enum is which, nor the elements of an array. `ARRAY['a']` has texts, as in PostgreSQL.
+fn checkComparable(a: Target, b: Target) error{NotComparable}!void {
+    if (a.isOtherEnum(b)) return error.NotComparable;
+    if (a.column_type != .array or b.column_type != .array) return;
+    const has_enum = a.modifier.enumeration != null or b.modifier.enumeration != null;
+    if (has_enum and a.modifier.element != b.modifier.element) return error.NotComparable;
+}
+
 fn isNumber(column_type: ColumnType) bool {
     return switch (column_type) {
         .integer, .numeric, .real => true,
@@ -1257,18 +1462,24 @@ fn isNumber(column_type: ColumnType) bool {
 }
 
 fn arrayOf(element: Target) Target {
-    return .{ .column_type = .array, .modifier = .{ .element = element.column_type } };
+    return .{ .column_type = .array, .modifier = .{
+        .element = element.column_type,
+        .enumeration = element.modifier.enumeration,
+    } };
 }
 
 fn withoutLimits(target: Target) Target {
     return .{
         .column_type = target.column_type,
-        .modifier = .{ .element = target.modifier.element },
+        .modifier = .{
+            .element = target.modifier.element,
+            .enumeration = target.modifier.enumeration,
+        },
     };
 }
 
 fn elementOf(array: Target) Target {
-    return if (array.column_type == .array) plain(array.modifier.element) else untyped;
+    return if (array.column_type == .array) withoutLimits(array.element()) else untyped;
 }
 
 /// The type of `a || b` with an array. An element can be of a wider type of numbers.
@@ -1410,6 +1621,7 @@ const Result = union(enum) {
     /// The type of the first argument, or of the second one.
     first,
     second,
+    element_of_first,
     /// The type of the first argument, but REAL for an INTEGER. NUMERIC with a number of digits.
     rounded,
     /// REAL and INTERVAL have an average of their own type. The one of other numbers is NUMERIC.
@@ -1578,6 +1790,9 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "to_timestamp", gives(.timestamptz) },
     // Arrays
     .{ "array_append", .first },
+    .{ "enum_first of", .element_of_first },
+    .{ "enum_last of", .element_of_first },
+    .{ "enum_range of", .first },
     .{ "arrayoverlap", gives(.boolean) },
     .{ "array_cat", .first },
     .{ "array_dims", gives(.text) },

@@ -138,13 +138,15 @@ pub fn shortened(text: []const u8) []const u8 {
 }
 
 /// The byte of `statement` where `name` begins, or null if it is no part of it. The names of a
-/// parsed statement are parts of its text.
+/// parsed statement are parts of its text, and so are its literals, but without their quotes.
 pub fn positionOf(statement: []const u8, name: []const u8) ?usize {
     if (name.len == 0) return null;
     const start = @intFromPtr(statement.ptr);
     const address = @intFromPtr(name.ptr);
     if (address < start or address + name.len > start + statement.len) return null;
-    return address - start;
+    const position = address - start;
+    const is_literal = position > 0 and statement[position - 1] == '\'';
+    return if (is_literal) position - 1 else position;
 }
 
 /// Writes the line of `statement` that has a mistake at the byte `position`, and under it a mark

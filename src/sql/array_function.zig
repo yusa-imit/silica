@@ -31,7 +31,25 @@ pub const functions = [_]Entry{
     .{ "array_upper", strict(&.{ .array, .integer }, 2, length) },
     .{ "arrayoverlap", strict(&.{ .array, .array }, 2, overlaps) },
     .{ "cardinality", strict(&.{.array}, 1, cardinality) },
+    // `typing.zig` puts the ones below in their place, see `enum_functions`.
+    .{ "enum_first", withNull(&.{.any}, 1, noEnum) },
+    .{ "enum_last", withNull(&.{.any}, 1, noEnum) },
+    .{ "enum_range", withNull(&.{ .any, .any }, 1, noEnum) },
+    .{ "enum_first of", withNull(&.{ .array, .any }, 2, enumFirst) },
+    .{ "enum_last of", withNull(&.{ .array, .any }, 2, enumLast) },
+    .{ "enum_range of", withNull(&.{ .array, .any, .any }, 2, enumRange) },
 };
+
+/// The functions that tell about the enum of their arguments, and the ones that do so. These have
+/// all values of the enum as one more argument in front, because a NULL does not know its type.
+pub const enum_functions = std.StaticStringMapWithEql(
+    []const u8,
+    std.ascii.eqlIgnoreCase,
+).initComptime(.{
+    .{ "enum_first", "enum_first of" },
+    .{ "enum_last", "enum_last of" },
+    .{ "enum_range", "enum_range of" },
+});
 
 const Call = @FieldType(Function, "call");
 
@@ -236,4 +254,34 @@ fn replace(gpa: Allocator, values: []const Value) Error!Value {
     defer replaced.free(gpa);
     // A number of a wider type makes all of them wider.
     return joining.withCommonType(gpa, replaced);
+}
+
+// ── The values of an enum ──
+
+fn noEnum(_: Allocator, _: []const Value) Error!Value {
+    return Error.TypeError;
+}
+
+fn enumFirst(gpa: Allocator, values: []const Value) Error!Value {
+    const all = values[0].array;
+    return if (all.len > 0) try all[0].dupe(gpa) else Error.InvalidArgument;
+}
+
+fn enumLast(gpa: Allocator, values: []const Value) Error!Value {
+    const all = values[0].array;
+    return if (all.len > 0) try all[all.len - 1].dupe(gpa) else Error.InvalidArgument;
+}
+
+/// All values, or the ones between two. NULL stands for the first one, or for the last one.
+fn enumRange(gpa: Allocator, values: []const Value) Error!Value {
+    const all = values[0].array;
+    if (values.len == 2) return values[0].dupe(gpa);
+    var start: usize = 0;
+    var end = all.len;
+    for (all, 0..) |value, i| {
+        if (value.eql(values[1])) start = i;
+        if (value.eql(values[2])) end = i + 1;
+    }
+    const range: Value = .{ .array = all[start..@max(start, end)] };
+    return range.dupe(gpa);
 }

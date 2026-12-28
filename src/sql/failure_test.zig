@@ -86,7 +86,6 @@ test "a syntax error has its place" {
 }
 
 test "a type that is not there is named" {
-    const own = " is there, but no column or value can have it yet";
     try expectFailures(&.{
         .{
             "CREATE TABLE n (id INTERGER)",
@@ -115,8 +114,18 @@ test "a type that is not there is named" {
             "TIME WITH TIME ZONE is not supported",
             "TIME WITH TIME ZONE)",
         },
-        .{ "CREATE TABLE n (kind e)", "0A000", "type \"e\"" ++ own, "e)" },
-        .{ "SELECT CAST('a' AS d)", "0A000", "type \"d\"" ++ own, "d)" },
+        .{
+            "SELECT CAST('a' AS d)",
+            "0A000",
+            "\"d\" is a domain, and no column or value can have one yet",
+            "d)",
+        },
+        .{
+            "CREATE TABLE n (kind e(3))",
+            "42601",
+            "type modifier is not allowed for type \"e\"",
+            "e(3))",
+        },
         .{
             "CREATE TABLE n (id INTEGER, )",
             "42601",
