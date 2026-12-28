@@ -83,6 +83,11 @@ test "a session does not find what another one could not drop" {
     try c.expect("SELECT count(*) FROM t", "0");
     try c.expect("SELECT count(*) FROM pg_class WHERE relname IN ('t', 'child')", "1");
     try c.expectError(error.AnalysisError, "SELECT * FROM pg_temp.t");
+    const uses = [_][]const u8{ "TABLE pg_temp_2.t", "INSERT INTO pg_temp_2.t VALUES (1)" };
+    for (uses) |sql| {
+        try testing.expectEqualStrings("0A000", (try c.failureOf(sql)).sqlstate);
+    }
+    try testing.expectEqualStrings("42P01", (try c.failureOf("TABLE pg_temp_3.t")).sqlstate);
     try testing.expectEqual([2]usize{ 1, 2 }, try countLeft(&a));
 
     // Whoever makes something temporary next cleans up, but not where a session could be.

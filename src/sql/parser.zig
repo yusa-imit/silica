@@ -560,9 +560,9 @@ pub const Parser = struct {
             return self.refuse(token, "42501", text, .{schema});
         }
         try self.refuseStandard(token, schema);
-        try temporary.checkOwner(self, token, schema);
         // The one of the session gets made when something comes into it.
         const is_own = is_temporary or std.mem.eql(u8, schema, try temporary.schemaFor(self));
+        if (!is_own) try temporary.checkOwner(self, token, schema);
         if (!is_own and !try schema_mod.isThere(self, schema)) {
             return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
         }

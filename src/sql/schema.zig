@@ -487,8 +487,9 @@ pub fn checkThere(db: *Database, name: []const u8) EngineError!void {
 /// Tells that DROP ... IF EXISTS has nothing to drop.
 pub fn tellMissing(db: *Database, kind: []const u8, full: []const u8) EngineError!void {
     const name = split(asked(full));
-    const is_temporary = temporary.isSchema(name.schema) or name.isIn(temporary.alias);
-    if (!is_temporary and !try exists(db, name.schema)) {
+    // The one of the session gets made when something comes into it.
+    const is_own = name.isIn(temporary.alias) or name.isIn(db.catalog.temporary.name);
+    if (!is_own and !try exists(db, name.schema)) {
         return notice.tell(db, "schema \"{s}\" does not exist, skipping", .{name.schema});
     }
     return notice.tell(db, "{s} \"{s}\" does not exist, skipping", .{ kind, name.own });

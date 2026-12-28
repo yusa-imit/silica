@@ -132,6 +132,14 @@ SELECT count(*) FROM after_discard;
 --> ERROR 42P01: relation "after_discard" does not exist
 CREATE TEMP TABLE pg_temp_99.t(a int);
 --> ERROR 3F000: schema "pg_temp_99" does not exist
+SELECT * FROM pg_temp_99.t;
+--> ERROR 42P01: relation "pg_temp_99.t" does not exist
+INSERT INTO pg_temp_99.t VALUES (1);
+--> ERROR 42P01: relation "pg_temp_99.t" does not exist
+DROP TABLE pg_temp_99.t;
+--> ERROR 3F000: schema "pg_temp_99" does not exist
+DROP TABLE IF EXISTS pg_temp_99.t;
+--> NOTICE: schema "pg_temp_99" does not exist, skipping
 DROP TABLE IF EXISTS pg_temp.nothing;
 --> NOTICE: table "nothing" does not exist, skipping
 CREATE TABLE q(id int);

@@ -414,7 +414,7 @@ def check_temporary_tables(server):
                 client.query(f"TABLE {schema}.rest")
             except SqlError as error:
                 found = error.sqlstate
-        expect(found, "3F000")
+        expect(found, "42P01")
 
 
 def check_constraint_names(server):

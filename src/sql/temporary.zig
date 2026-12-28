@@ -103,15 +103,14 @@ pub fn madeSchema(parser: *Parser) Parser.Error!?[]const u8 {
     return if (is_there) catalog.temporary.name else null;
 }
 
-/// Refuses the name of a temporary schema that is not of the session.
+/// Refuses the name of a temporary schema that another session has made. That can also be one with
+/// the place of this session, if its process has ended and nobody has dropped it yet.
 pub fn checkOwner(parser: *Parser, token: Token, name: []const u8) Parser.Error!void {
     if (!parser.path.is_of_session or !isSchema(name)) return;
-    const own = try schemaFor(parser);
-    if (parser.catalog == null or std.mem.eql(u8, name, own)) return;
-    if (!try schema.isThere(parser, name)) {
-        const text = "schema \"{s}\" does not exist";
-        return parser.refuse(token, "3F000", text, .{name});
-    }
+    const made = try madeSchema(parser);
+    if (parser.catalog == null) return;
+    if (made) |own| if (std.mem.eql(u8, name, own)) return;
+    if (!try schema.isThere(parser, name)) return; // The caller says what is not there.
     const text = "cannot access temporary tables of other sessions";
     return parser.refuse(token, "0A000", text, .{});
 }
