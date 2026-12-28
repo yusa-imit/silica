@@ -104,7 +104,7 @@ test "there is no schema but public" {
     try session.expectError(error.ParseError, "CREATE SCHEMA public");
     try session.expectError(error.ParseError, "CREATE SCHEMA other");
     try session.expectError(error.ParseError, "CREATE TABLE other.t (id INTEGER)");
-    try session.expectError(error.ParseError, "SELECT * FROM information_schema.tables");
+    try session.expectError(error.ParseError, "SELECT * FROM other.t");
     try session.run("CREATE TABLE public.t (id INTEGER)");
     try session.run("ALTER TABLE public.t ADD COLUMN n INTEGER");
     try session.run("UPDATE public.t SET n = 1 WHERE public.t.id = 1");

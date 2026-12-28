@@ -21,6 +21,7 @@ const Value = executor.Value;
 const system_catalog = @import("system_catalog.zig");
 const Parser = @import("parser.zig").Parser;
 const Schema = system_catalog.Schema;
+const Relation = system_catalog.Relation;
 const Snapshot = system_catalog.Snapshot;
 const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
@@ -34,6 +35,7 @@ const own_name: Target = .{
     .column_type = .text,
     .modifier = .{ .precision = TypeModifier.name },
 };
+const smallint: Target = .{ .column_type = .integer, .modifier = .{ .precision = 2 } };
 const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
 const bigint: Target = .{ .column_type = .integer };
 const boolean: Target = .{ .column_type = .boolean };
@@ -83,7 +85,9 @@ pub const Kind = union(enum) {
     encoding_number,
     own_encoding,
     is_table,
+    /// What a statement can do to the rows, as the bits of UPDATE, INSERT and DELETE.
     updatable,
+    column_updatable,
     /// The last number that a sequence has given.
     last_value,
     /// For what no database here has.
@@ -163,6 +167,12 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_char_to_encoding", call(.encoding_number, &.{own_name}, 1, integer) },
     .{ "pg_client_encoding", call(.own_encoding, &.{}, 0, own_name) },
     .{ "pg_collation_is_visible", visible() },
+    .{ "pg_column_is_updatable", call(
+        .column_updatable,
+        &.{ relation, smallint, boolean },
+        3,
+        boolean,
+    ) },
     .{ "pg_conversion_is_visible", visible() },
     .{ "pg_encoding_to_char", call(.encoding_name, &.{integer}, 1, own_name) },
     .{ "pg_function_is_visible", visible() },
@@ -433,8 +443,18 @@ const Call = struct {
             },
             .updatable => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
-                // The bits for UPDATE, INSERT and DELETE.
-                return .{ .integer = if (found.kind == .table) 4 + 8 + 16 else 0 };
+                if (found.kind == .table) return .{ .integer = 4 + 8 + 16 };
+                const columns = try self.writableColumns(found) orelse return .{ .integer = 0 };
+                const has_column = std.mem.findScalar(bool, columns, true) != null;
+                return .{ .integer = if (has_column) 4 + 8 + 16 else 16 };
+            },
+            .column_updatable => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                const number = self.arguments[1].integer;
+                if (number <= 0) return .{ .boolean = false };
+                if (found.kind == .table) return .{ .boolean = true };
+                const columns = try self.writableColumns(found) orelse &.{};
+                return .{ .boolean = number <= columns.len and columns[@intCast(number - 1)] };
             },
             .last_value => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
@@ -444,6 +464,13 @@ const Call = struct {
             },
             .nothing => return .null_value,
         }
+    }
+
+    /// For each column of a view whether a statement can change it. Null if a statement cannot
+    /// change the rows.
+    fn writableColumns(self: *Call, found: *const Relation) EvalError!?[]const bool {
+        if (found.kind != .view) return null;
+        return self.db.writableColumns(self.arena, found.name) catch |err| evalError(self.db, err);
     }
 
     const utf8 = 6;
@@ -515,10 +542,11 @@ const Call = struct {
 
     const SplitName = struct { ?Schema, []const u8 };
 
-    /// `schema.name`, where both can be in quotes. Other letters are small ones. Null if the text
-    /// is no name, or if there is no such schema.
+    /// `schema.name`, where both can be in quotes, and the name of the database can stand before
+    /// them. Other letters are small ones. Null if the text is no name, or if there is no such
+    /// schema.
     fn splitName(self: *Call, text: []const u8) Allocator.Error!?SplitName {
-        var parts: [2][]const u8 = undefined;
+        var parts: [3][]const u8 = undefined;
         var count: usize = 0;
         var rest = text;
         while (true) {
@@ -541,21 +569,27 @@ const Call = struct {
             rest = rest[1..];
         }
         if (count == 1) return .{ null, parts[0] };
-        const schema = std.meta.stringToEnum(Schema, parts[0]) orelse return null;
-        return .{ schema, parts[1] };
+        if (count == 3 and !std.mem.eql(u8, parts[0], system_catalog.own_name)) return null;
+        const schema = std.meta.stringToEnum(Schema, parts[count - 2]) orelse return null;
+        return .{ schema, parts[count - 1] };
     }
 
     /// The type that a text names, as in `'character varying(20)'::regtype`.
     fn typeNamed(self: *Call, text: []const u8) EvalError!?u32 {
+        const schema: ?Schema = if (try self.splitName(text)) |parts| parts[0] else null;
         var tree: ast.AstArena = .init(self.arena);
         defer tree.deinit();
         var parser = Parser.init(self.arena, text, &tree) catch return error.OutOfMemory;
         parser.catalog = &self.snapshot.catalog;
         const found = parser.parseOnlyType() catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            // A type of the catalog that no column can have, such as `unknown`.
-            return if (system_types.findNamed(text)) |other| other.number else null;
+            // A type that no column can have, such as `unknown` and the one of the rows of a table.
+            _, const name = try self.splitName(text) orelse return null;
+            return self.snapshot.findType(schema, name);
         };
+        // The parser takes both schemas before any type.
+        const own_schema: Schema = if (found.modifier.enumeration == null) .pg_catalog else .public;
+        if (schema) |wanted| if (wanted != own_schema) return null;
         const own = self.snapshot.typeNumber(.fromAst(found.data_type, found.modifier));
         return if (own == 0) null else own;
     }

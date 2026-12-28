@@ -174,6 +174,7 @@ const Rows = struct {
                 .oid = relation.number,
                 .relname = relation.name,
                 .relnamespace = relation.schema,
+                .reltype = relation.row_type,
                 .relowner = system_catalog.owner,
                 .relkind = "v",
                 .relpersistence = "p",
@@ -183,6 +184,11 @@ const Rows = struct {
                 .relhasrules = true,
                 .relhastriggers = try self.hasTriggers(relation.name),
                 .relispopulated = true,
+                .reloptions = @as(?[]const []const u8, switch (view.info.check_option) {
+                    0 => null,
+                    1 => &.{"check_option=local"},
+                    else => &.{"check_option=cascaded"},
+                }),
             }),
             .sequence => try self.add(.pg_class, .{
                 .oid = relation.number,
@@ -237,6 +243,7 @@ const Rows = struct {
             .oid = relation.number,
             .relname = relation.name,
             .relnamespace = relation.schema,
+            .reltype = relation.row_type,
             .relowner = system_catalog.owner,
             .relam = heap,
             .relfilenode = table.data_root_page_id,
@@ -302,10 +309,10 @@ const Rows = struct {
                 const boolean: cast.Target = .{ .column_type = .boolean };
                 try self.addAttribute(number, 3, "is_called", boolean, .{ .is_not_null = true });
             },
-            .system_view => {
+            .system_view => |view| {
                 var tree: ast.AstArena = .init(self.arena); // Goes with the arena.
                 const source = self.snapshot.db.typeSource();
-                const columns = try typing.columnsOfView(&tree, source, relation.name);
+                const columns = try typing.columnsOfView(&tree, source, view.name);
                 for (columns, 1..) |column, i| {
                     try self.addAttribute(relation.number, i, column.name, column.type, .{});
                 }
@@ -656,32 +663,35 @@ const Rows = struct {
             const name = try std.mem.concat(self.arena, u8, &.{ "_", each.name });
             try self.addArrayType(each.array, name, .pg_catalog, each.number);
         }
-        for (self.snapshot.types.values()) |*own| {
-            const functions = system_text.ownFunctionNumber("enum");
-            const name = own.enumeration.name;
-            try self.add(.pg_type, .{
-                .oid = own.number,
-                .typname = name,
-                .typnamespace = Schema.public,
-                .typowner = system_catalog.owner,
-                .typlen = 4,
-                .typbyval = true,
-                .typtype = "e",
-                .typcategory = "E",
-                .typisdefined = true,
-                .typdelim = ",",
-                .typarray = own.array,
-                .typinput = functions,
-                .typoutput = functions + 1,
-                .typreceive = functions + 2,
-                .typsend = functions + 3,
-                .typalign = "i",
-                .typstorage = "p",
-                .typtypmod = -1,
-            });
-            const array_name = try std.mem.concat(self.arena, u8, &.{ "_", name });
-            try self.addArrayType(own.array, array_name, .public, own.number);
-        }
+        for (self.snapshot.types.values()) |*own| try self.addOwnType(own);
+    }
+
+    fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
+        const is_row = own.kind == .row_of;
+        const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
+        try self.add(.pg_type, .{
+            .oid = own.number,
+            .typname = own.name,
+            .typnamespace = Schema.public,
+            .typowner = system_catalog.owner,
+            .typlen = @as(i32, if (is_row) -1 else 4),
+            .typbyval = !is_row,
+            .typtype = if (is_row) "c" else "e",
+            .typcategory = if (is_row) "C" else "E",
+            .typisdefined = true,
+            .typdelim = ",",
+            .typrelid = if (is_row) own.kind.row_of else 0,
+            .typarray = own.array,
+            .typinput = functions,
+            .typoutput = functions + 1,
+            .typreceive = functions + 2,
+            .typsend = functions + 3,
+            .typalign = if (is_row) "d" else "i",
+            .typstorage = if (is_row) "x" else "p",
+            .typtypmod = -1,
+        });
+        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.name });
+        try self.addArrayType(own.array, name, .public, own.number);
     }
 
     fn addArrayType(
@@ -716,9 +726,10 @@ const Rows = struct {
 
     fn addLabels(self: *Rows) !void {
         for (self.snapshot.types.values()) |*own| {
-            const name = own.enumeration.name;
-            for (own.enumeration.labels, 1..) |label, place| try self.add(.pg_enum, .{
-                .oid = try self.snapshot.numberFor("label", name, label.text),
+            if (own.kind != .enumeration) continue;
+            const labels = own.kind.enumeration.labels;
+            for (labels, 1..) |label, place| try self.add(.pg_enum, .{
+                .oid = try self.snapshot.numberFor("label", own.name, label.text),
                 .enumtypid = own.number,
                 .enumsortorder = @as(f64, @floatFromInt(place)),
                 .enumlabel = label.text,

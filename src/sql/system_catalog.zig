@@ -61,6 +61,8 @@ pub const Relation = struct {
     name: []const u8,
     schema: Schema = .public,
     kind: Kind,
+    /// The type of its rows, or 0 if it has none.
+    row_type: u32 = 0,
 
     pub const Kind = union(enum) {
         table: *const TableInfo,
@@ -82,8 +84,17 @@ pub const View = struct {
 
 pub const Counter = struct { name: []const u8, sequence: Sequence };
 
-/// A type that CREATE TYPE has made.
-pub const EnumType = struct { number: u32, array: u32, enumeration: *const Enumeration };
+/// A type that is not one of the system. A table and a view have one for their rows.
+pub const OwnType = struct {
+    number: u32,
+    array: u32,
+    name: []const u8,
+    kind: union(enum) {
+        enumeration: *const Enumeration,
+        /// The number of the table or the view.
+        row_of: u32,
+    },
+};
 
 pub const Function = struct { number: u32, info: Catalog.FunctionInfo };
 
@@ -98,7 +109,8 @@ pub const Snapshot = struct {
     user_count: u32 = 1,
     relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
     relation_numbers: std.StringHashMapUnmanaged(u32) = .empty,
-    types: std.AutoArrayHashMapUnmanaged(u32, EnumType) = .empty,
+    types: std.AutoArrayHashMapUnmanaged(u32, OwnType) = .empty,
+    /// The numbers of the types that CREATE TYPE has made.
     type_numbers: std.StringHashMapUnmanaged(u32) = .empty,
     functions: std.AutoArrayHashMapUnmanaged(u32, Function) = .empty,
     roles: std.AutoArrayHashMapUnmanaged(u32, Catalog.RoleInfo) = .empty,
@@ -215,10 +227,11 @@ pub const Snapshot = struct {
             });
         }
         for (system_views.views.values()) |*view| {
+            const standard = std.mem.cutPrefix(u8, view.name, system_views.information_schema);
             try self.addRelation(.{
                 .number = try self.numberFor("system view", view.name, ""),
-                .name = view.name,
-                .schema = .pg_catalog,
+                .name = standard orelse view.name,
+                .schema = if (standard == null) .pg_catalog else .information_schema,
                 .kind = .{ .system_view = view },
             });
         }
@@ -250,13 +263,27 @@ pub const Snapshot = struct {
     fn addRelation(self: *Snapshot, relation: Relation) Allocator.Error!void {
         const arena = self.arena.allocator();
         try self.relations.putNoClobber(arena, relation.number, relation);
+        const name = switch (relation.kind) {
+            .system_view => |view| view.name,
+            else => relation.name,
+        };
         // Of a table of the system and one of a user, a query finds the latter.
-        try self.relation_numbers.put(arena, relation.name, relation.number);
+        try self.relation_numbers.put(arena, name, relation.number);
     }
 
     fn addNamed(self: *Snapshot, name: []const u8, kind: Relation.Kind) Allocator.Error!u32 {
         const number = try self.numberFor("relation", name, "");
-        try self.addRelation(.{ .number = number, .name = name, .kind = kind });
+        var relation: Relation = .{ .number = number, .name = name, .kind = kind };
+        if (kind == .table or kind == .view) {
+            relation.row_type = try self.numberFor("row type", name, "");
+            try self.types.put(self.arena.allocator(), relation.row_type, .{
+                .number = relation.row_type,
+                .array = try self.numberFor("row type", name, "[]"),
+                .name = name,
+                .kind = .{ .row_of = number },
+            });
+        }
+        try self.addRelation(relation);
         return number;
     }
 
@@ -268,7 +295,8 @@ pub const Snapshot = struct {
         try self.types.put(arena, number, .{
             .number = number,
             .array = array,
-            .enumeration = found,
+            .name = found.name,
+            .kind = .{ .enumeration = found },
         });
         try self.type_numbers.put(arena, name, number);
     }
@@ -318,6 +346,23 @@ pub const Snapshot = struct {
     pub fn findRelation(self: *const Snapshot, name: []const u8) ?*const Relation {
         const number = self.relation_numbers.get(name) orelse return null;
         return self.relations.getPtr(number).?;
+    }
+
+    /// The number of a type by its name in `pg_type`, as in `_text` for an array of texts.
+    pub fn findType(self: *const Snapshot, schema: ?Schema, name: []const u8) ?u32 {
+        const element = std.mem.cutPrefix(u8, name, "_");
+        if (schema == null or schema == .pg_catalog) {
+            if (system_types.findNamed(name)) |found| return found.number;
+            if (element) |own| if (system_types.findNamed(own)) |found| {
+                if (found.array != 0) return found.array;
+            };
+        }
+        if (schema != null and schema != .public) return null;
+        for (self.types.values()) |*own| {
+            if (std.mem.eql(u8, own.name, name)) return own.number;
+            if (std.mem.eql(u8, own.name, element orelse continue)) return own.array;
+        }
+        return null;
     }
 
     /// The number of a type, or 0 for none.
