@@ -27,6 +27,7 @@ const SessionState = @import("session.zig").SessionState;
 const raft_statement = @import("raft_statement.zig");
 const value_format = @import("value.zig");
 const Format = value_format.Format;
+const copy_stream = @import("copy_stream.zig");
 const wire = @import("wire.zig");
 
 const log = std.log.scoped(.connection);
@@ -70,6 +71,17 @@ const Portal = struct {
         /// Where each of them ends.
         row_ends: []const usize,
         rows_sent: usize = 0,
+
+        /// Of a statement that needs no answer but its tag.
+        fn nothing(command: Command) Outcome {
+            return .{
+                .command = command,
+                .rows_affected = 0,
+                .message = "",
+                .rows = "",
+                .row_ends = &.{},
+            };
+        }
     };
 
     fn deinit(self: *Portal) void {
@@ -78,6 +90,23 @@ const Portal = struct {
 };
 
 /// What a statement does, as far as the protocol has to know.
+/// The statements of a Query message that are still to run.
+const SimpleQuery = struct {
+    text: []const u8,
+    statements: StatementIterator,
+    /// Whether they are one transaction.
+    is_block: bool,
+    /// How many have begun.
+    count: usize = 0,
+};
+
+/// A COPY ... FROM STDIN that waits for its data.
+const Copying = struct {
+    input: copy_stream.Input,
+    /// What to go on with, or null in the extended protocol. Its text belongs to this.
+    rest: ?SimpleQuery,
+};
+
 const Command = enum {
     select,
     insert,
@@ -212,6 +241,8 @@ pub const Connection = struct {
     statement_start: usize = 0,
     statements: std.StringHashMapUnmanaged(Statement) = .empty,
     portals: std.StringHashMapUnmanaged(Portal) = .empty,
+    /// Set from the answer to a COPY ... FROM STDIN up to the end of its data.
+    copying: ?*Copying = null,
     session: SessionState,
 
     pub fn init(
@@ -228,6 +259,7 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
+        if (self.closeCopy()) |rest| self.allocator.free(rest.text);
         self.rollBackOpenTransaction();
         self.closeAll(&self.portals);
         self.portals.deinit(self.allocator);
@@ -269,6 +301,10 @@ pub const Connection = struct {
         };
         if (kind == .terminate) return false;
         if (self.awaits_sync and kind != .sync) return true;
+        if (self.copying != null) {
+            try self.handleCopyMessage(kind, payload, writer);
+            return true;
+        }
         switch (kind) {
             .query => try self.handleSimpleQuery(try .parse(payload), writer),
             .parse => {
@@ -312,13 +348,32 @@ pub const Connection = struct {
     pub fn handleSimpleQuery(self: *Connection, message: wire.Query, writer: *Writer) !void {
         self.close(&self.statements, "");
         self.endImplicit() catch |err| try self.writeError(writer, err);
-        const is_block = self.db.current_txn == null and isTransactionBlock(message.query);
         self.statement_start = 0;
-        self.runSimpleQuery(message.query, is_block, writer) catch |err| {
-            const why = self.takeDetail(); // The next statement forgets it.
-            if (is_block) self.rollBackOpenTransaction() else self.abortTransaction();
-            try writeFailure(writer, why.failure(err), message.query, self.statement_start);
+        var query: SimpleQuery = .{
+            .text = message.query,
+            .statements = .init(message.query),
+            .is_block = self.db.current_txn == null and isTransactionBlock(message.query),
         };
+        try self.runQuery(&query, writer);
+    }
+
+    /// Runs the rest of a Query message, up to the next COPY that needs data.
+    fn runQuery(self: *Connection, query: *SimpleQuery, writer: *Writer) !void {
+        self.runSimpleQuery(query, writer) catch |err|
+            return self.failQuery(query, err, writer);
+        if (self.copying == null) try self.writeReady(writer);
+    }
+
+    /// No other statement of a message runs after one that has failed.
+    fn failQuery(
+        self: *Connection,
+        query: *const SimpleQuery,
+        err: anyerror,
+        writer: *Writer,
+    ) !void {
+        const why = self.takeDetail(); // The next statement forgets it.
+        if (query.is_block) self.rollBackOpenTransaction() else self.abortTransaction();
+        try writeFailure(writer, why.failure(err), query.text, self.statement_start);
         try self.writeReady(writer);
     }
 
@@ -489,22 +544,20 @@ pub const Connection = struct {
         return count > 1;
     }
 
-    /// Run the statements of a simple query up to the first one that fails.
-    fn runSimpleQuery(
-        self: *Connection,
-        query: []const u8,
-        is_block: bool,
-        writer: *Writer,
-    ) !void {
-        if (is_block) try self.runWithoutAnswer("BEGIN");
-        var statements: StatementIterator = .init(query);
-        var count: usize = 0;
-        while (statements.next() orelse statements.last()) |sql| : (count += 1) {
-            self.statement_start = silica.failure.positionOf(query, sql).?;
+    /// Run the statements of a simple query up to the first one that fails, or that needs data.
+    fn runSimpleQuery(self: *Connection, query: *SimpleQuery, writer: *Writer) !void {
+        if (query.is_block and query.count == 0) try self.runWithoutAnswer("BEGIN");
+        while (query.statements.next() orelse query.statements.last()) |sql| {
+            query.count += 1;
+            self.statement_start = silica.failure.positionOf(query.text, sql).?;
+            if (silica.copy.clientDirection(self.allocator, sql) == .from) {
+                try self.checkAborted(.copy);
+                return self.startCopy(sql, query, writer);
+            }
             try self.runSimpleStatement(sql, writer);
         }
-        if (is_block) try self.runWithoutAnswer("COMMIT");
-        if (count == 0) try (wire.EmptyQueryResponse{}).write(writer);
+        if (query.is_block) try self.runWithoutAnswer("COMMIT");
+        if (query.count == 0) try (wire.EmptyQueryResponse{}).write(writer);
     }
 
     fn runSimpleStatement(self: *Connection, sql: []const u8, writer: *Writer) !void {
@@ -519,6 +572,10 @@ pub const Connection = struct {
             return command.writeTag(writer, 0, "");
         }
         if (command == .raft) return self.runRaft(sql, writer);
+        if (silica.copy.clientDirection(self.allocator, sql) == .to) {
+            const count = try copy_stream.writeRows(self.db, sql, writer);
+            return command.writeTag(writer, count, "");
+        }
         if (command == .discard and self.db.current_txn == null) self.closeAll(&self.statements);
         var result = try self.db.execSQL(sql);
         defer result.close(self.allocator);
@@ -619,6 +676,76 @@ pub const Connection = struct {
         try writeRowDescription(arena, writer, described, &.{});
         try writer.writeAll(messages.written());
         return row_count;
+    }
+
+    // ── COPY ... FROM STDIN ──
+
+    /// `rest` is what comes after the COPY in its message.
+    fn startCopy(
+        self: *Connection,
+        sql: []const u8,
+        rest: ?*const SimpleQuery,
+        writer: *Writer,
+    ) !void {
+        assert(self.copying == null);
+        const copying = try self.allocator.create(Copying);
+        errdefer self.allocator.destroy(copying);
+        copying.rest = null;
+        if (rest) |query| {
+            // The message is gone when the data comes.
+            copying.rest = query.*;
+            const text = try self.allocator.dupe(u8, query.text);
+            copying.rest.?.text = text;
+            copying.rest.?.statements.tokenizer.source = text;
+        }
+        errdefer if (copying.rest) |query| self.allocator.free(query.text);
+        try copying.input.open(self.db, sql);
+        self.copying = copying;
+        try copying.input.writeResponse(writer);
+    }
+
+    /// Returns what comes after it in a simple query. The caller frees the text of that.
+    fn closeCopy(self: *Connection) ?SimpleQuery {
+        const copying = self.copying orelse return null;
+        self.copying = null;
+        copying.input.close();
+        defer self.allocator.destroy(copying);
+        return copying.rest;
+    }
+
+    fn handleCopyMessage(
+        self: *Connection,
+        kind: wire.FrontendMessageType,
+        payload: []const u8,
+        writer: *Writer,
+    ) !void {
+        const input = &self.copying.?.input;
+        const count = switch (kind) {
+            .copy_data => return input.give(payload) catch |err| self.failCopy(err, writer),
+            // Some clients send a Sync together with the statement, and one after the data.
+            .flush, .sync => return,
+            .copy_done => input.finish(),
+            .copy_fail => failed: {
+                const reason = std.mem.trimEnd(u8, payload, "\x00");
+                const text = "COPY from stdin failed: {s}";
+                break :failed self.db.failAs("57014", error.ExecutionError, "", text, .{reason});
+            },
+            else => failed: {
+                const text = "the message {t} came instead of the data of COPY";
+                break :failed self.db.failAs("08P01", error.ExecutionError, "", text, .{kind});
+            },
+        } catch |err| return self.failCopy(err, writer);
+        const rest = self.closeCopy();
+        try Command.copy.writeTag(writer, count, "");
+        var query = rest orelse return;
+        defer self.allocator.free(query.text);
+        try self.runQuery(&query, writer);
+    }
+
+    fn failCopy(self: *Connection, err: anyerror, writer: *Writer) !void {
+        const rest = self.closeCopy() orelse return self.fail(writer, err);
+        defer self.allocator.free(rest.text);
+        try self.failQuery(&rest, err, writer);
     }
 
     // ── The extended protocol ──
@@ -736,6 +863,8 @@ pub const Connection = struct {
         if (portal.is_empty) return (wire.EmptyQueryResponse{}).write(writer);
         const has_rows = portal.columns != null;
         if (portal.outcome != null and !has_rows) return error.PortalDone;
+        const direction = silica.copy.clientDirection(self.allocator, portal.query);
+        if (direction) |known| return self.copyPortal(portal, known, writer);
         if (portal.outcome == null) {
             const outcome = try self.runPortal(portal);
             try checkMessage(outcome.command, outcome.message, writer);
@@ -759,19 +888,35 @@ pub const Connection = struct {
         try outcome.command.writeTag(writer, tag_count, outcome.message);
     }
 
+    /// Runs a COPY with STDIN or STDOUT.
+    fn copyPortal(
+        self: *Connection,
+        portal: *Portal,
+        direction: silica.ast.CopyDirection,
+        writer: *Writer,
+    ) !void {
+        try self.checkAborted(.copy);
+        portal.outcome = .nothing(.copy);
+        try self.beginImplicit();
+        if (direction == .from) return self.startCopy(portal.query, null, writer);
+        const count = try copy_stream.writeRows(self.db, portal.query, writer);
+        try Command.copy.writeTag(writer, count, "");
+    }
+
+    /// The statements up to the next Sync are one transaction.
+    fn beginImplicit(self: *Connection) !void {
+        if (self.db.current_txn != null) return;
+        try self.runWithoutAnswer("BEGIN");
+        self.is_implicit = true;
+    }
+
     fn runPortal(self: *Connection, portal: *Portal) !Portal.Outcome {
         const arena = portal.arena.allocator();
         const given: Command = .of(portal.query);
         try self.checkAborted(given);
         const is_commit_of_nothing = given == .commit and self.is_aborted;
         const command: Command = if (is_commit_of_nothing) .rollback else given;
-        const nothing: Portal.Outcome = .{
-            .command = command,
-            .rows_affected = 0,
-            .message = "",
-            .rows = "",
-            .row_ends = &.{},
-        };
+        const nothing: Portal.Outcome = .nothing(command);
         if (is_commit_of_nothing) {
             self.rollBackOpenTransaction();
             return nothing;
@@ -796,12 +941,8 @@ pub const Connection = struct {
             if (!is_in_block) try self.endImplicit();
             return self.runRaftPortal(portal);
         }
-        // The statements up to the next Sync are one transaction.
         const is_alone = command.beginsOrEnds() or command == .discard;
-        if (self.db.current_txn == null and !is_alone) {
-            try self.runWithoutAnswer("BEGIN");
-            self.is_implicit = true;
-        }
+        if (!is_alone) try self.beginImplicit();
 
         var prepared: ?silica.engine.PreparedStatement = null;
         defer if (prepared) |*statement| statement.close();
@@ -1014,6 +1155,7 @@ fn writeFailure(
         .{ .code = 'D', .value = failure.detail },
         .{ .code = 'H', .value = failure.hint },
         .{ .code = 'P', .value = place },
+        .{ .code = 'W', .value = failure.context },
         .{ .code = 's', .value = if (object.table.len > 0) "public" else "" },
         .{ .code = 't', .value = object.table },
         .{ .code = 'c', .value = object.column },

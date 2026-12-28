@@ -305,10 +305,24 @@ statements between two Sync messages are one transaction, as are those of one si
 undoes all of them. After an error between BEGIN and COMMIT, the other statements fail with 25P02 until the
 client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 
+**COPY** from and to the client has all three formats, so `\copy` in psql, `copy` in the drivers and
+`pg_restore` work. See [COPY](SQL_REFERENCE.md#copy).
+
 **Not there yet:**
 - `DECLARE CURSOR`, LISTEN and NOTIFY, and canceling a statement.
-- COPY from and to the client. `COPY t FROM 'file'` reads a file of the server.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.
+
+## A Database of PostgreSQL
+
+Silica reads the files that `pg_dump` writes, in the shell or with psql through the server:
+
+```bash
+pg_dump mydb > mydb.sql
+silica mydb.db < mydb.sql
+```
+
+What Silica does not have is an error, and the rest goes on: functions and triggers in PL/pgSQL, for
+example, have to be written anew. Look at the errors before you trust the copy.
 
 ## Copies of a Database
 

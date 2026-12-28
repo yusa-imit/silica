@@ -23,6 +23,9 @@ import time
 TEXT, BINARY = 0, 1
 IDLE, IN_TRANSACTION, FAILED = 0, 2, 3
 ROWS, DONE, ERROR, PIPELINE_SYNC = 2, 1, 7, 10
+COPY_OUT, COPY_IN = 3, 4
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_libpq():
@@ -44,6 +47,10 @@ def load_libpq():
         "PQexitPipelineMode": (number, [pointer]),
         "PQpipelineSync": (number, [pointer]),
         "PQgetResult": (pointer, [pointer]),
+        "PQputCopyData": (number, [pointer, text, number]),
+        "PQputCopyEnd": (number, [pointer, text]),
+        "PQgetCopyData": (number, [pointer, ctypes.POINTER(pointer), number]),
+        "PQfreemem": (None, [pointer]),
         "PQresultStatus": (number, [pointer]),
         "PQresultErrorField": (text, [pointer, number]),
         "PQcmdTuples": (text, [pointer]),
@@ -71,6 +78,7 @@ class SqlError(Exception):
     FIELDS = {
         "detail": "D",
         "hint": "H",
+        "context": "W",
         "schema": "s",
         "table": "t",
         "column": "c",
@@ -129,6 +137,44 @@ class Client:
             self.handle, name.encode(), len(parameters), values, None, None, TEXT
         )
         return rows_of(result, TEXT)
+
+    def begin_copy(self, sql, status, has_parameters):
+        """Drivers can run it in either protocol."""
+        if has_parameters:
+            encoded = sql.encode()
+            result = libpq.PQexecParams(self.handle, encoded, 0, *[None] * 4, TEXT)
+        else:
+            result = libpq.PQexec(self.handle, sql.encode())
+        if libpq.PQresultStatus(result) != status:
+            rows_of(result, TEXT)
+            raise AssertionError(f"{sql} is no COPY")
+        libpq.PQclear(result)
+
+    def end_copy(self):
+        """How many rows were copied."""
+        result = libpq.PQgetResult(self.handle)
+        count = libpq.PQcmdTuples(result)
+        rows_of(result, TEXT)
+        expect(libpq.PQgetResult(self.handle), None)
+        return int(count)
+
+    def copy_in(self, sql, parts, has_parameters=False, reason=None):
+        self.begin_copy(sql, COPY_IN, has_parameters)
+        for part in parts:
+            expect(libpq.PQputCopyData(self.handle, part, len(part)), 1)
+        expect(libpq.PQputCopyEnd(self.handle, reason), 1)
+        return self.end_copy()
+
+    def copy_out(self, sql, has_parameters=False):
+        self.begin_copy(sql, COPY_OUT, has_parameters)
+        parts = []
+        data = ctypes.c_void_p()
+        while (length := libpq.PQgetCopyData(self.handle, ctypes.byref(data), 0)) > 0:
+            parts.append(ctypes.string_at(data, length))
+            libpq.PQfreemem(data)
+        expect(length, -1)
+        self.end_copy()
+        return b"".join(parts)
 
 
 def pointers_to(parameters):
@@ -365,6 +411,38 @@ def check_pipeline(server):
         expect(client.query("SELECT n FROM p ORDER BY n"), [("1",), ("2",)])
 
 
+def check_copy(server):
+    """In both protocols and all formats, the data comes back as it was."""
+    with server.connect() as client:
+        client.query("CREATE TABLE c (n INTEGER PRIMARY KEY, t TEXT, d DATE, a NUMERIC[])")
+        lines = [b"1\ta\\tb\t2024-02-29\t{1.50,NULL}\n", b"2\t\\N\t\\N\t\\N\n"]
+        for has_parameters in (False, True):
+            for form, text in [
+                ("text", b"".join(lines)),
+                ("csv", b'1,a\tb,2024-02-29,"{1.50,NULL}"\n2,,,\n'),
+                ("binary", None),
+            ]:
+                client.query("DELETE FROM c")
+                parts = [lines[0][:3], lines[0][3:] + lines[1]]
+                expect(client.copy_in("COPY c FROM STDIN", parts, has_parameters), 2)
+                data = client.copy_out(f"COPY c TO STDOUT (FORMAT {form})", has_parameters)
+                expect(text or data, data)
+                client.query("DELETE FROM c")
+                back = [data[start : start + 7] for start in range(0, len(data), 7)]
+                sql = f"COPY c FROM STDIN (FORMAT {form})"
+                expect(client.copy_in(sql, back, has_parameters), 2)
+                expect(client.copy_out("COPY c TO STDOUT"), b"".join(lines))
+            where = "COPY c, line 2, column n: \"x\""
+            with expect_error("22P02", context=where):
+                client.copy_in("COPY c (n) FROM STDIN", [b"3\nx\n", b"4\n"], has_parameters)
+            with expect_error("57014"):
+                client.copy_in("COPY c (n) FROM STDIN", [b"3\n"], has_parameters, b"no more")
+            with expect_error("42P01"):
+                client.copy_in("COPY nowhere FROM STDIN", [], has_parameters)
+            expect(client.status, IDLE)
+            expect(client.query("SELECT count(*) FROM c"), [("2",)])
+
+
 def run_psql(server, script, options=("-A", "-t")):
     answer = subprocess.run(
         ["psql", "-X", *options, "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]
@@ -411,6 +489,49 @@ def check_describe(server):
     listed = run_psql(server, "\\d\n\\di\n\\dT\n\\df\n\\du\n\\l\n\\dn\n")
     for name in ("shop_id_seq", "item_price", "size", "silica"):
         expect(name in listed, True)
+
+
+def check_dump(server):
+    """psql and the shell read what pg_dump has written, and psql copies files."""
+    with open(os.path.join(HERE, "pg_dump.sql"), encoding="utf-8") as file:
+        dump = file.read()
+    run_psql(server, dump)
+    questions = """
+        SELECT * FROM authors ORDER BY id;
+        SELECT name, count(*) FROM authors_posts GROUP BY name ORDER BY name;
+        SELECT id FROM posts WHERE search @@ to_tsquery('english', 'title & 7');
+        INSERT INTO posts (person, title) VALUES (1, 'new') RETURNING id;
+    """
+    answer = [
+        "1|a@x|na\tme\\1|sad|1|2026-12-28 12:00:00+00|{a,\"b \\\"c\\\"\"}|{\"i\": 1}",
+        "2|b@x||ok|2|2026-12-28 12:00:00+00||",
+        "na\tme\\1|2",
+        "|1",
+        "7",
+        "13",
+    ]
+    expect(run_psql(server, questions).splitlines()[:6], answer)
+    with tempfile.TemporaryDirectory() as directory:
+        shell = subprocess.run(
+            [server.silica_exe, "--mode", "plain", os.path.join(directory, "dump.db")],
+            input="\\restrict x\n" + dump + "\\unrestrict x\nSELECT count(*) FROM posts;\n",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        expect((shell.returncode, shell.stderr), (0, ""))
+        path = os.path.join(directory, "posts.csv")
+        for options in ("csv header", "", "(format binary)"):
+            run_psql(
+                server,
+                f"\\copy posts to '{path}' {options}\n"
+                "CREATE TABLE posts_again (LIKE posts INCLUDING ALL);\n"
+                f"\\copy posts_again from '{path}' {options}\n",
+            )
+            different = "SELECT * FROM posts EXCEPT SELECT * FROM posts_again;"
+            expect(run_psql(server, different), "")
+            expect(run_psql(server, "SELECT count(*) FROM posts_again;"), "13\n")
+            run_psql(server, "DROP TABLE posts_again;")
 
 
 # ── Many clients ───────────────
@@ -510,6 +631,7 @@ class Traffic:
 
 class Server:
     def __init__(self, silica_exe, directory):
+        self.silica_exe = silica_exe
         self.process = subprocess.Popen(
             [silica_exe, "server", "--port", "0", os.path.join(directory, "test.db")],
             stdout=subprocess.PIPE,
@@ -549,8 +671,10 @@ CHECKS = [
     check_waiting,
     check_lost_client,
     check_pipeline,
+    check_copy,
     check_psql,
     check_describe,
+    check_dump,
 ]
 
 

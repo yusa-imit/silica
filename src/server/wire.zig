@@ -81,6 +81,10 @@ pub const BackendMessageType = enum(u8) {
     no_data = 'n',
     parameter_status = 'S',
     parameter_description = 't',
+    copy_in_response = 'G',
+    copy_out_response = 'H',
+    copy_data = 'd',
+    copy_done = 'c',
     _,
 };
 

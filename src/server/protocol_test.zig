@@ -55,6 +55,8 @@ const Client = struct {
     answers: Writer.Allocating,
     /// The formats of the columns that the last RowDescription told.
     formats: [columns_max]i16 = @splat(0),
+    /// Whether the last CopyInResponse or CopyOutResponse told the binary format.
+    copies_binary: bool = false,
 
     const columns_max = 16;
 
@@ -92,11 +94,26 @@ const Client = struct {
                 const rows = fields.next() orelse "0";
                 try writer.writeInt(i32, try std.fmt.parseInt(i32, rows, 10), .big);
             },
+            'd' => try writeCopyData(writer, text),
+            'f' => try writeText(writer, text),
             else => {},
         }
         const goes_on =
             try self.conn.handleMessage(line[0], payload.written(), &self.answers.writer);
         try std.testing.expect(goes_on);
+    }
+
+    /// `^` stands for a tab, and `~` for the end of a line.
+    fn writeCopyData(writer: *Writer, text: []const u8) !void {
+        if (std.mem.cutPrefix(u8, text, "#")) |digits| {
+            var buffer: [128]u8 = undefined;
+            return writer.writeAll(try std.fmt.hexToBytes(&buffer, digits));
+        }
+        for (text) |byte| try writer.writeByte(switch (byte) {
+            '^' => '\t',
+            '~' => '\n',
+            else => byte,
+        });
     }
 
     fn writeText(writer: *Writer, text: []const u8) !void {
@@ -183,6 +200,23 @@ const Client = struct {
                 } else {
                     try writer.writeAll(bytes);
                 }
+            },
+            'G', 'H' => {
+                self.copies_binary = try reader.takeByte() == 1;
+                const count = try reader.takeInt(u16, .big);
+                for (0..count) |_| {
+                    const is_binary = try reader.takeInt(i16, .big) == 1;
+                    try std.testing.expectEqual(self.copies_binary, is_binary);
+                }
+                try writer.print(" {d}{s}", .{ count, if (self.copies_binary) ":b" else "" });
+            },
+            'd' => if (self.copies_binary) try writer.print(" x{x}", .{payload}) else {
+                try writer.writeByte(' ');
+                for (payload) |byte| try writer.writeByte(switch (byte) {
+                    '\t' => '^',
+                    '\n' => '~',
+                    else => byte,
+                });
             },
             'E', 'N' => while (try reader.takeByte() != 'C') {
                 _ = try reader.takeSentinel(0);
@@ -1106,5 +1140,144 @@ test "a client gets the values of an enum as texts, and sends them so" {
         \\E 
         \\S
         \\=> 1 ; 2 ; E 22P02 ; Z I
+    );
+}
+
+test "a client sends the data of a COPY" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)
+        \\=> C CREATE TABLE ; Z I
+        \\Q COPY t FROM STDIN; SELECT count(*) FROM t;
+        \\=> G 2
+        \\d 1^a~2
+        \\=> 
+        \\d ^\N~
+        \\c
+        \\=> C COPY 2 ; T count:20 ; D 2 ; C SELECT 1 ; Z I
+        \\Q COPY t (name, id) FROM STDIN (FORMAT csv, HEADER)
+        \\d name,id~"a ""b""",3~
+        \\d \.~
+        \\c
+        \\=> G 2 ; C COPY 1 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:23 name:25 ; D 1|a ; D 2|NULL ; D 3|a "b" ; C SELECT 3 ; Z I
+    );
+}
+
+test "a COPY from a client that fails changes nothing" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\Q COPY nope FROM STDIN; SELECT 1
+        \\=> E 42P01 at 6 ; Z I
+        \\Q INSERT INTO t VALUES (7); COPY t FROM STDIN; SELECT 1
+        \\d 8~8~
+        \\c
+        \\=> C INSERT 0 1 ; G 1 ; E 23505 ; Z I
+        \\Q COPY t FROM STDIN
+        \\d 9~
+        \\f no more
+        \\=> G 1 ; E 57014 ; Z I
+        \\d 9~
+        \\c
+        \\=> 
+        \\Q COPY t FROM STDIN
+        \\Q SELECT 1
+        \\=> G 1 ; E 08P01 ; Z I
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 0 ; C SELECT 1 ; Z I
+        \\Q BEGIN READ ONLY; COPY t FROM STDIN
+        \\Q ROLLBACK
+        \\=> C BEGIN ; E 25006 ; Z E ; C ROLLBACK ; Z I
+        \\Q BEGIN
+        \\Q COPY t FROM STDIN
+        \\d 1~
+        \\c
+        \\Q COPY t FROM STDIN
+        \\d x~
+        \\c
+        \\Q COPY t FROM STDIN
+        \\Q COMMIT
+        \\Q SELECT count(*) FROM t
+        \\=> C BEGIN ; Z T ; G 1 ; C COPY 1 ; Z T ; G 1 ; E 22P02 ; Z E ; E 25P02 ; Z E
+        \\.. ; C ROLLBACK ; Z I ; T count:20 ; D 0 ; C SELECT 1 ; Z I
+    );
+}
+
+test "COPY in the extended protocol" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~COPY t FROM STDIN~
+        \\D S 
+        \\B ~~~~
+        \\D P
+        \\E 
+        \\S
+        \\=> 1 ; t ; n ; 2 ; n ; G 2
+        \\d 1^a~
+        \\H
+        \\d 2^b~
+        \\c
+        \\=> C COPY 2
+        \\S
+        \\=> Z I
+        \\P ~COPY t FROM STDIN~
+        \\B ~~~~
+        \\E 
+        \\d 3^c
+        \\c
+        \\S
+        \\P ~COPY t FROM STDIN~
+        \\B ~~~~
+        \\E 
+        \\d 4^d~1^e
+        \\c
+        \\P ~SELECT 1~
+        \\S
+        \\=> 1 ; 2 ; G 2 ; C COPY 1 ; Z I ; 1 ; 2 ; G 2 ; E 23505 ; Z I
+        \\P ~COPY (SELECT id, name FROM t ORDER BY id) TO STDOUT CSV HEADER~
+        \\B ~~~~
+        \\D P
+        \\E 
+        \\S
+        \\=> 1 ; 2 ; n ; H 2 ; d id,name~ ; d 1,a~ ; d 2,b~ ; d 3,c~ ; c ; C COPY 3 ; Z I
+    );
+}
+
+test "the binary format of COPY" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER, name TEXT, b BOOLEAN)
+        \\=> C CREATE TABLE ; Z I
+        \\Q COPY t FROM STDIN (FORMAT binary)
+        \\=> G 3:b
+        \\d #5047434f50590aff0d0a000000000000
+        \\d #0000000003000000040000000700000002616200000001
+        \\d #010003ffffffffffffffffffffffffffff
+        \\c
+        \\=> C COPY 2 ; Z I
+        \\Q SELECT * FROM t; COPY t TO STDOUT (FORMAT binary)
+        \\=> T id:23 name:25 b:16 ; D 7|ab|t ; D NULL|NULL|NULL ; C SELECT 2 ; H 3:b
+        \\.. ; d x5047434f50590aff0d0a000000000000000000
+        \\.. ; d x0003000000040000000700000002616200000001
+        \\..01 ; d x0003ffffffffffffffffffffffff ; d xffff ; c ; C COPY 2 ; Z I
+        \\Q COPY t FROM STDIN (FORMAT binary)
+        \\d nothing like it at all~
+        \\c
+        \\=> G 3:b ; E 22P04 ; Z I
+        \\Q COPY t FROM STDIN (FORMAT binary)
+        \\d #5047434f50590aff0d0a0000000000000000000003000000040000
+        \\c
+        \\=> G 3:b ; E 22P04 ; Z I
+        \\Q COPY t (id) FROM STDIN (FORMAT binary)
+        \\d #5047434f50590aff0d0a0000000000000000000001000000030000ffffff
+        \\c
+        \\=> G 1:b ; E 22P03 ; Z I
+        \\Q COPY t (id) FROM STDIN (FORMAT binary)
+        \\d #5047434f50590aff0d0a00000000000000000000020000
+        \\c
+        \\=> G 1:b ; E 22P04 ; Z I
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 2 ; C SELECT 1 ; Z I
     );
 }

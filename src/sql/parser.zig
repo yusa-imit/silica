@@ -11,6 +11,7 @@ const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
+const CopyFormat = ast.CopyFormat;
 const ObjectType = @import("catalog.zig").ObjectType;
 const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
@@ -5204,12 +5205,18 @@ pub const Parser = struct {
 
     fn parseCreateCopy(self: *Parser) Error!ast.CopyStmt {
         _ = try self.expect(.kw_copy);
+        var reader: CopyReader = .{ .parser = self };
+        if (self.wordsAhead(&.{"binary"}, 0) and self.tokens[self.pos + 1].type != .kw_from) {
+            _ = self.advance();
+            reader.options.format = .binary;
+            reader.given.insert(.format);
+        }
         const source: ast.CopySource = if (self.match(.left_paren)) blk: {
             const start = self.peek().start;
             const select = try self.arena.create(ast.SelectStmt, try self.parseSelect());
             const sql = self.sourceSince(start);
             _ = try self.expect(.right_paren);
-            break :blk .{ .query = .{ .select = select, .sql = sql } };
+            break :blk .{ .query = .{ .select = select, .sql = sql, .start = start } };
         } else .{ .table = .{
             .name = try self.expectRelation(),
             .columns = if (self.check(.left_paren)) try self.parseNameList() else &.{},
@@ -5228,67 +5235,323 @@ pub const Parser = struct {
             try self.addError(token, "expected TO after a query in COPY");
             return error.ParseFailed;
         }
-        const path = try self.stringText(try self.expect(.string_literal));
+        const path = try self.parseCopyPlace();
+        // PostgreSQL has its own format as the default for files too, and this database CSV.
+        if (path == null and !reader.given.contains(.format)) reader.options.format = .text;
+        try reader.read(direction);
+        const where_sql = if (direction == .from and self.match(.kw_where)) where: {
+            const start = self.peek().start;
+            _ = try self.parseExpr(0);
+            break :where self.sourceSince(start);
+        } else null;
+        return .{
+            .source = source,
+            .direction = direction,
+            .path = path,
+            .options = reader.options,
+            .where_sql = where_sql,
+        };
+    }
 
-        var options: ast.CopyOptions = .{};
-        const has_with = self.match(.kw_with);
-        if (has_with or self.check(.left_paren)) {
-            _ = try self.expect(.left_paren);
-            while (true) {
-                try self.parseCopyOption(&options);
-                if (!self.match(.comma)) break;
+    /// The path of the file, or null if the client has the data.
+    fn parseCopyPlace(self: *Parser) Error!?[]const u8 {
+        if (self.matchWord("stdin") or self.matchWord("stdout")) return null;
+        if (self.checkWord("program")) {
+            const text = "COPY with a PROGRAM is not supported";
+            return self.refuse(self.peek(), not_supported, text, .{});
+        }
+        return try self.stringText(try self.expect(.string_literal));
+    }
+
+    /// The options of COPY: a list in parentheses, or the older form without them.
+    const CopyReader = struct {
+        parser: *Parser,
+        options: ast.CopyOptions = .{},
+        given: std.EnumSet(Option) = .empty,
+
+        const Option = enum {
+            format,
+            freeze,
+            delimiter,
+            null,
+            header,
+            quote,
+            escape,
+            force_quote,
+            force_not_null,
+            force_null,
+            encoding,
+        };
+
+        fn read(self: *CopyReader, direction: ast.CopyDirection) Error!void {
+            const parser = self.parser;
+            const start = parser.peek();
+            const has_with = parser.match(.kw_with);
+            if (parser.match(.left_paren)) {
+                while (true) {
+                    try self.readOption();
+                    if (!parser.match(.comma)) break;
+                }
+                _ = try parser.expect(.right_paren);
+            } else {
+                const first = parser.pos;
+                while (try self.readOldOption()) {}
+                if (has_with and parser.pos == first) _ = try parser.expect(.left_paren);
             }
-            _ = try self.expect(.right_paren);
+            const is_text = self.options.format == .text;
+            if (is_text and !self.given.contains(.delimiter)) self.options.delimiter = '\t';
+            if (is_text and !self.given.contains(.null)) self.options.null_text = "\\N";
+            if (!self.given.contains(.escape)) self.options.escape = self.options.quote;
+            try self.check(start, direction);
         }
-        const has_delimiter = std.mem.find(u8, options.null_text, options.delimiter) != null;
-        if (has_delimiter or std.mem.findAny(u8, options.null_text, "\"\r\n") != null) {
-            try self.addError(token, "the NULL text of COPY has a delimiter, quote or line break");
-            return error.ParseFailed;
-        }
-        return .{ .source = source, .direction = direction, .path = path, .options = options };
-    }
 
-    /// An option that is not known is an error, because without it the file has other values.
-    fn parseCopyOption(self: *Parser, options: *ast.CopyOptions) Error!void {
-        const token = self.advance();
-        const name = self.lexeme(token);
-        if (std.ascii.eqlIgnoreCase(name, "header")) {
-            options.header = try self.parseCopyFlag();
-        } else if (std.ascii.eqlIgnoreCase(name, "delimiter")) {
-            const text_token = try self.expect(.string_literal);
-            options.delimiter = try self.stringText(text_token);
-            const is_valid = options.delimiter.len == 1 and
-                std.mem.findScalar(u8, "\"\r\n", options.delimiter[0]) == null;
-            if (is_valid) return;
-            try self.addError(text_token, "expected a delimiter of one byte for COPY");
-            return error.ParseFailed;
-        } else if (std.ascii.eqlIgnoreCase(name, "null")) {
-            options.null_text = try self.stringText(try self.expect(.string_literal));
-        } else if (std.ascii.eqlIgnoreCase(name, "format")) {
-            const format = self.advance();
-            if (std.ascii.eqlIgnoreCase(self.lexeme(format), "csv")) return;
-            try self.addError(format, "COPY has only the format CSV");
-            return error.ParseFailed;
-        } else {
-            try self.addError(token, "expected HEADER, DELIMITER, NULL or FORMAT in COPY");
-            return error.ParseFailed;
+        /// `name value` in a list.
+        fn readOption(self: *CopyReader) Error!void {
+            const parser = self.parser;
+            const token = parser.advance();
+            var buffer: [32]u8 = undefined;
+            const text = parser.lexeme(token);
+            const name = if (text.len <= buffer.len) std.ascii.lowerString(&buffer, text) else text;
+            const option = std.meta.stringToEnum(Option, name) orelse
+                return parser.refuse(token, "42601", "option \"{s}\" not recognized", .{text});
+            try self.give(token, option);
+            switch (option) {
+                .format => try self.readFormat(),
+                .freeze => _ = try self.readFlag(token),
+                .delimiter => self.options.delimiter = try self.readByte("delimiter"),
+                .null => self.options.null_text = try self.readText(),
+                .header => self.options.header = try self.readHeader(token),
+                .quote => self.options.quote = try self.readByte("quote"),
+                .escape => self.options.escape = try self.readByte("escape"),
+                .force_quote => self.options.force_quote = try self.readColumns(),
+                .force_not_null => self.options.force_not_null = try self.readColumns(),
+                .force_null => self.options.force_null = try self.readColumns(),
+                .encoding => try self.readEncoding(),
+            }
         }
-    }
 
-    fn parseCopyFlag(self: *Parser) Error!bool {
-        const token = self.peek();
-        if (token.type == .comma or token.type == .right_paren) return true;
-        _ = self.advance();
-        const text = self.lexeme(token);
-        for ([_][]const u8{ "true", "on", "1" }) |yes| {
-            if (std.ascii.eqlIgnoreCase(text, yes)) return true;
+        /// As in `COPY t FROM STDIN WITH CSV HEADER DELIMITER AS ';'`. False at the end.
+        fn readOldOption(self: *CopyReader) Error!bool {
+            const parser = self.parser;
+            const token = parser.peek();
+            const old_names = .{ .{ "csv", CopyFormat.csv }, .{ "binary", CopyFormat.binary } };
+            inline for (old_names) |pair| if (parser.matchWord(pair[0])) {
+                try self.give(token, .format);
+                self.options.format = pair[1];
+                return true;
+            };
+            const kinds = [_]struct { []const []const u8, Option }{
+                .{ &.{"freeze"}, .freeze },
+                .{ &.{"delimiter"}, .delimiter },
+                .{ &.{ "using", "delimiters" }, .delimiter },
+                .{ &.{"delimiters"}, .delimiter },
+                .{ &.{"null"}, .null },
+                .{ &.{"header"}, .header },
+                .{ &.{"quote"}, .quote },
+                .{ &.{"escape"}, .escape },
+                .{ &.{ "force", "quote" }, .force_quote },
+                .{ &.{ "force", "not", "null" }, .force_not_null },
+                .{ &.{ "force", "null" }, .force_null },
+                .{ &.{"encoding"}, .encoding },
+            };
+            const option = for (kinds) |kind| {
+                if (parser.matchWords(kind[0])) break kind[1];
+            } else return false;
+            try self.give(token, option);
+            _ = parser.match(.kw_as);
+            switch (option) {
+                .format => unreachable, // SAFETY: `kinds` does not have it.
+                .freeze => {},
+                .delimiter => self.options.delimiter = try self.readByte("delimiter"),
+                .null => self.options.null_text = try self.readText(),
+                .header => self.options.header = .skip,
+                .quote => self.options.quote = try self.readByte("quote"),
+                .escape => self.options.escape = try self.readByte("escape"),
+                .force_quote => self.options.force_quote = try self.readOldColumns(),
+                .force_not_null => self.options.force_not_null = try self.readOldColumns(),
+                .force_null => self.options.force_null = try self.readOldColumns(),
+                .encoding => try self.readEncoding(),
+            }
+            return true;
         }
-        for ([_][]const u8{ "false", "off", "0" }) |no| {
-            if (std.ascii.eqlIgnoreCase(text, no)) return false;
+
+        fn give(self: *CopyReader, token: Token, option: Option) Error!void {
+            if (self.given.contains(option)) {
+                return self.parser.refuse(token, "42601", "conflicting or redundant options", .{});
+            }
+            self.given.insert(option);
         }
-        try self.addError(token, "expected TRUE or FALSE after HEADER in COPY");
-        return error.ParseFailed;
-    }
+
+        fn readText(self: *CopyReader) Error![]const u8 {
+            return self.parser.stringText(try self.parser.expect(.string_literal));
+        }
+
+        /// A character of one byte.
+        fn readByte(self: *CopyReader, comptime name: []const u8) Error!u8 {
+            const token = self.parser.peek();
+            const text = try self.readText();
+            if (text.len == 1) return text[0];
+            const why = "COPY " ++ name ++ " must be a single one-byte character";
+            return self.parser.refuse(token, not_supported, why, .{});
+        }
+
+        fn readFormat(self: *CopyReader) Error!void {
+            const parser = self.parser;
+            const token = parser.peek();
+            const is_string = token.type == .string_literal;
+            const text = if (is_string) try self.readText() else parser.lexeme(parser.advance());
+            self.options.format = for (std.enums.values(CopyFormat)) |format| {
+                if (std.ascii.eqlIgnoreCase(@tagName(format), text)) break format;
+            } else {
+                const why = "COPY format \"{s}\" not recognized";
+                return parser.refuse(token, "22023", why, .{text});
+            };
+        }
+
+        fn readEncoding(self: *CopyReader) Error!void {
+            const token = self.parser.peek();
+            const text = try self.readText();
+            for ([_][]const u8{ "UTF8", "UTF-8", "SQL_ASCII" }) |known| {
+                if (std.ascii.eqlIgnoreCase(text, known)) return;
+            }
+            const why = "encoding \"{s}\" is not supported, texts are UTF8";
+            return self.parser.refuse(token, not_supported, why, .{text});
+        }
+
+        /// The value of an option that is on or off. Without one, it is on.
+        fn readFlag(self: *CopyReader, option: Token) Error!bool {
+            const parser = self.parser;
+            const token = parser.peek();
+            if (token.type == .comma or token.type == .right_paren) return true;
+            _ = parser.advance();
+            const text = std.mem.trim(u8, parser.lexeme(token), "'");
+            for ([_][]const u8{ "true", "on", "1" }) |yes| {
+                if (std.ascii.eqlIgnoreCase(text, yes)) return true;
+            }
+            for ([_][]const u8{ "false", "off", "0" }) |no| {
+                if (std.ascii.eqlIgnoreCase(text, no)) return false;
+            }
+            const name = parser.lexeme(option);
+            const is_header = std.ascii.eqlIgnoreCase(name, "header");
+            const other = if (is_header) " or \"match\"" else "";
+            const why = "{s} requires a Boolean value{s}";
+            return parser.refuse(token, "42601", why, .{ name, other });
+        }
+
+        fn readHeader(self: *CopyReader, option: Token) Error!ast.CopyOptions.Header {
+            if (self.parser.matchWord("match")) return .match;
+            return if (try self.readFlag(option)) .skip else .none;
+        }
+
+        /// `*` or names in parentheses.
+        fn readColumns(self: *CopyReader) Error!ast.CopyOptions.Columns {
+            if (self.parser.match(.star)) return .{ .has_all = true };
+            return .{ .names = try self.parser.parseNameList() };
+        }
+
+        fn readOldColumns(self: *CopyReader) Error!ast.CopyOptions.Columns {
+            const parser = self.parser;
+            if (parser.match(.star)) return .{ .has_all = true };
+            var names: std.ArrayList([]const u8) = .empty;
+            while (true) {
+                try names.append(parser.alloc(), try parser.expectIdentifier());
+                if (!parser.match(.comma)) return .{ .names = names.items };
+            }
+        }
+
+        /// Refuses options that do not fit together.
+        fn check(self: *CopyReader, token: Token, direction: ast.CopyDirection) Error!void {
+            const options = &self.options;
+            const given = &self.given;
+            const is_csv = options.format == .csv;
+            const is_binary = options.format == .binary;
+            const is_from = direction == .from;
+            const has = std.mem.findScalar;
+            const null_text = options.null_text;
+            // They have a meaning behind a backslash.
+            const kept = "\\.abcdefghijklmnopqrstuvwxyz0123456789";
+            const rules = [_]struct { bool, *const [5:0]u8, []const u8 }{
+                .{
+                    is_binary and given.contains(.delimiter),
+                    "42601",
+                    "cannot specify DELIMITER in BINARY mode",
+                },
+                .{
+                    is_binary and given.contains(.null),
+                    "42601",
+                    "cannot specify NULL in BINARY mode",
+                },
+                .{
+                    is_binary and options.header != .none,
+                    not_supported,
+                    "cannot specify HEADER in BINARY mode",
+                },
+                .{
+                    !is_csv and given.contains(.quote),
+                    not_supported,
+                    "COPY QUOTE requires CSV mode",
+                },
+                .{
+                    !is_csv and given.contains(.escape),
+                    not_supported,
+                    "COPY ESCAPE requires CSV mode",
+                },
+                .{
+                    given.contains(.force_quote) and (!is_csv or is_from),
+                    not_supported,
+                    "COPY FORCE_QUOTE is only there for COPY TO in CSV mode",
+                },
+                .{
+                    given.contains(.force_not_null) and (!is_csv or !is_from),
+                    not_supported,
+                    "COPY FORCE_NOT_NULL is only there for COPY FROM in CSV mode",
+                },
+                .{
+                    given.contains(.force_null) and (!is_csv or !is_from),
+                    not_supported,
+                    "COPY FORCE_NULL is only there for COPY FROM in CSV mode",
+                },
+                .{
+                    options.header == .match and !is_from,
+                    "22023",
+                    "cannot use \"match\" with HEADER in COPY TO",
+                },
+                .{
+                    options.delimiter == '\n' or options.delimiter == '\r',
+                    "22023",
+                    "COPY delimiter cannot be newline or carriage return",
+                },
+                .{
+                    options.format == .text and has(u8, kept, options.delimiter) != null,
+                    "22023",
+                    "COPY delimiter cannot be a small letter, a digit, a dot or a backslash",
+                },
+                .{
+                    std.mem.findAny(u8, null_text, "\r\n") != null,
+                    "22023",
+                    "COPY null representation cannot use newline or carriage return",
+                },
+                .{
+                    !is_binary and has(u8, null_text, options.delimiter) != null,
+                    "22023",
+                    "COPY delimiter character must not appear in the NULL specification",
+                },
+                .{
+                    is_csv and has(u8, null_text, options.quote) != null,
+                    "22023",
+                    "CSV quote character must not appear in the NULL specification",
+                },
+                .{
+                    is_csv and options.quote == options.delimiter,
+                    "22023",
+                    "COPY delimiter and quote must be different",
+                },
+            };
+            for (rules) |rule| {
+                if (rule[0]) return self.parser.refuse(token, rule[1], "{s}", .{rule[2]});
+            }
+        }
+    };
 
     /// Names in parentheses.
     fn parseNameList(self: *Parser) Error![]const []const u8 {

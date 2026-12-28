@@ -84,9 +84,9 @@ What happens to the rows that name a row, if it is deleted or gets another key:
 | `SET NULL` | Their columns get NULL |
 | `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
 
-All is checked at the end of a statement, so a row can name one that the same statement writes. In
-the file of a COPY, a row can only name one that comes before it. An action fires the triggers of the
-other table, and row security does not hold it back. `MATCH FULL` is not supported.
+All is checked at the end of a statement, so a row can name one that the same statement writes. A
+COPY is one too, however long its data is. An action fires the triggers of the other table, and row
+security does not hold it back. `MATCH FULL` is not supported.
 
 A foreign key that is `DEFERRABLE INITIALLY DEFERRED` is checked when the transaction commits. Until
 then, a row can name one that is not there yet, and a row that others name can go and come back. If a
@@ -471,28 +471,64 @@ WHEN NOT MATCHED THEN INSERT VALUES (delivery.product, delivery.pieces);
 
 ### COPY
 
-Reads the rows of a CSV file into a table, or writes them to one.
+Reads the rows of a file or a client into a table, or writes them to one. It is the fast way for many
+rows: a COPY is one statement and one commit.
 
 **Syntax:**
 ```text
-COPY table_name [(column1, column2, ...)] { FROM | TO } 'path' [[WITH] (option, ...)];
-COPY (SELECT ...) TO 'path' [[WITH] (option, ...)];
+COPY table_name [(column1, column2, ...)] FROM { 'path' | STDIN } [[WITH] (option, ...)]
+    [WHERE condition];
+COPY table_name [(column1, column2, ...)] TO { 'path' | STDOUT } [[WITH] (option, ...)];
+COPY (SELECT ...) TO { 'path' | STDOUT } [[WITH] (option, ...)];
 ```
 
-**Options:**
-- `HEADER [TRUE | FALSE]`: the first line has the names of the columns. COPY FROM passes over it.
-- `DELIMITER 'x'`: one byte. The default is a comma.
-- `NULL 'text'`: what stands for NULL. The default is an empty field.
-- `FORMAT CSV`: the only format, and the default. PostgreSQL has `text` as its default.
+A path is one of the machine where the database is. `STDIN` and `STDOUT` are the client:
 
-The files are those of PostgreSQL. A field in quotes is never NULL, so `""` is an empty text. It can
-have delimiters and line breaks, and a doubled quote stands for one. Blanks belong to the value.
-Generated columns are left out. An error leaves no rows of the file in the table.
+- **In the shell**, the lines behind the statement are its data, up to one that has only `\.`. So the shell
+  reads the files of `pg_dump`. `COPY ... TO STDOUT` writes its lines to the output and nothing else.
+- **For a client of the server**, its driver has a call for it: `\copy` in psql, `copy_expert` in psycopg2,
+  `cursor.copy` in psycopg, `CopyFrom` in pgx, `pg-copy-streams` in Node.js.
+- **In a program**, `Database.copyFrom` reads from a `std.Io.Reader`, and `Database.copyTo` writes to a
+  `std.Io.Writer`.
+
+**Formats:** with `STDIN` and `STDOUT`, the default is `text`, as in PostgreSQL. **With a file it is `csv`**,
+because older versions of Silica had no other one, so name the format for a file that PostgreSQL reads.
+
+| | |
+|---|---|
+| `FORMAT text` | A line for each row and a tab between two values. `\N` is NULL, and a backslash stands before a tab, a line break or a backslash in a value. |
+| `FORMAT csv` | A field in quotes can have delimiters and line breaks, and a doubled quote stands for one. It is never NULL, so `""` is an empty text. Blanks belong to the value. |
+| `FORMAT binary` | The values in the binary format of the protocol, only for clients of the server. |
+
+**Other options:**
+
+| | |
+|---|---|
+| `HEADER [TRUE \| FALSE]` | The first line has the names of the columns. COPY FROM passes over it. |
+| `HEADER MATCH` | It has to have exactly the names of the columns, only in COPY FROM. |
+| `DELIMITER 'x'` | One byte between two values. A tab for text, a comma for CSV. |
+| `NULL 'text'` | What stands for NULL. `\N` for text, an empty field for CSV. |
+| `QUOTE 'x'`, `ESCAPE 'x'` | The quote of a CSV, and what stands before one in quotes. |
+| `FORCE_QUOTE { * \| (columns) }` | COPY TO writes all values of these columns in quotes. |
+| `FORCE_NOT_NULL { * \| (columns) }` | COPY FROM reads the text for NULL as that text. |
+| `FORCE_NULL { * \| (columns) }` | COPY FROM reads the text for NULL as NULL also in quotes. |
+| `ENCODING 'UTF8'` | The only one. |
+
+The older way to write them, `COPY t FROM STDIN WITH CSV HEADER DELIMITER AS ';'`, works too.
+
+Generated columns are left out. Columns that are not in the list get their DEFAULT. COPY FROM fires the
+triggers for INSERT, and row security checks the new rows. An error leaves no rows in the table, and tells
+the line: `COPY users, line 3, column age: "twelve"`.
+
+Of the data of a client, 8 MB are collected before they are written, so a slow one holds nobody back until
+then. Longer data is written in pieces of one transaction, and others that want to change something wait
+for its end.
 
 **Example:**
 ```sql
 COPY users TO '/tmp/users.csv' WITH (HEADER);
-COPY users (id, name) FROM '/tmp/names.csv' WITH (DELIMITER ';');
+COPY users (id, name) FROM '/tmp/names.csv' WITH (DELIMITER ';') WHERE id > 0;
+COPY (SELECT id, name FROM users) TO STDOUT;
 ```
 
 ## Data Query Language (DQL)

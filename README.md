@@ -20,7 +20,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 
 - **Statements**: SELECT with inner and outer joins, subqueries, recursive CTEs, window functions,
   GROUPING SETS, UNION, INTERSECT and EXCEPT. INSERT with ON CONFLICT and RETURNING, UPDATE, DELETE,
-  MERGE, COPY from and to a file.
+  MERGE, COPY from and to files and clients. The files of `pg_dump` can be read.
 - **Types**: SMALLINT, INTEGER, BIGINT, REAL, DOUBLE PRECISION, NUMERIC, BOOLEAN, TEXT, VARCHAR, CHAR,
   BLOB, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY, arrays, and
   enums of your own.

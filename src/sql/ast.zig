@@ -1595,27 +1595,61 @@ pub const ResetStmt = struct {
     is_discard: bool = false,
 };
 
-/// COPY statement: bulk CSV import/export
+/// COPY: rows of a file or a client into a table, or out of a table or a query.
 pub const CopyDirection = enum { from, to };
 
 pub const CopySource = union(enum) {
     /// All columns that are not generated if there are none in the list.
     table: struct { name: []const u8, columns: []const []const u8 },
-    query: struct { select: *const SelectStmt, sql: []const u8 },
+    query: struct {
+        select: *const SelectStmt,
+        sql: []const u8,
+        /// Where `sql` begins in the statement.
+        start: usize,
+    },
 };
 
+pub const CopyFormat = enum { csv, text, binary };
+
 pub const CopyOptions = struct {
+    format: CopyFormat = .csv,
     /// One byte.
-    delimiter: []const u8 = ",",
+    delimiter: u8 = ',',
     null_text: []const u8 = "",
-    header: bool = false,
+    header: Header = .none,
+    quote: u8 = '"',
+    /// Stands before a quote in quotes, and before itself.
+    escape: u8 = '"',
+    force_quote: Columns = .{},
+    /// The columns where a text without quotes that is the one for NULL is that text.
+    force_not_null: Columns = .{},
+    /// Those where it is NULL also in quotes.
+    force_null: Columns = .{},
+
+    /// `match` wants the names of the columns.
+    pub const Header = enum { none, skip, match };
+
+    pub const Columns = struct {
+        names: []const []const u8 = &.{},
+        has_all: bool = false,
+
+        pub fn has(self: *const Columns, name: []const u8) bool {
+            if (self.has_all) return true;
+            return for (self.names) |each| {
+                if (std.ascii.eqlIgnoreCase(each, name)) break true;
+            } else false;
+        }
+    };
 };
 
 pub const CopyStmt = struct {
     source: CopySource,
     direction: CopyDirection,
-    path: []const u8,
+    /// Null for STDIN and STDOUT: the client sends the data, or gets it.
+    path: ?[]const u8,
     options: CopyOptions = .{},
+    /// The condition for the rows that COPY FROM takes.
+    where_sql: ?[]const u8 = null,
 };
 
 /// Top-level SQL statement.

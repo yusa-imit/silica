@@ -353,6 +353,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
+        if (!is_continuation and isPsqlCommand(trimmed, stderr)) continue;
         // Keep the line as it is: a literal can go over several lines, with blanks in it.
         input_buf.appendSlice(allocator, line) catch continue;
         input_buf.append(allocator, '\n') catch continue;
@@ -361,8 +362,7 @@ pub fn main(init: std.process.Init) !void {
         if (is_continuation and std.mem.findScalar(u8, line, ';') == null) continue;
         var statements = StatementIterator.init(input_buf.items);
 
-        // Execute SQL via engine
-        // Priority: once_file > output_file > stdout
+        // Execute SQL via engine. Priority: once_file > output_file > stdout
         const route = ExecRoute{
             .once_file = &once_file,
             .once_buf = &once_file_buf,
@@ -384,6 +384,7 @@ pub fn main(init: std.process.Init) !void {
                 &last_rows_affected,
                 log_file,
                 show_eqp,
+                .{ .reader = &reader.interface, .is_interactive = is_interactive },
                 route,
                 stdout,
                 stderr,
@@ -431,6 +432,22 @@ fn readLine(reader: *Io.Reader, line: *Io.Writer.Allocating) !bool {
     const has_end = reader.bufferedLen() > 0;
     if (has_end) reader.toss(1);
     return has_end or length > 0;
+}
+
+/// Whether the line is a command of psql. No statement begins with a backslash. The files of
+/// pg_dump begin and end with two that only protect psql itself. All others are mistakes.
+fn isPsqlCommand(line: []const u8, stderr: anytype) bool {
+    if (!std.mem.startsWith(u8, line, "\\")) return false;
+    var words = std.mem.tokenizeAny(u8, line, " \t\r");
+    const command = words.next().?;
+    const is_guard = std.mem.eql(u8, command, "\\restrict") or
+        std.mem.eql(u8, command, "\\unrestrict");
+    if (is_guard) return true;
+    writeRed(stderr, "error");
+    const format = ": {s} is a command of psql. See .help for those of silica\n";
+    stderr.print(format, .{command}) catch {};
+    stderr.flush() catch {};
+    return true;
 }
 
 const unterminated_statement =
@@ -492,6 +509,13 @@ const ExecRoute = struct {
     output_buf: []u8,
 };
 
+/// Gives the lines that follow a statement. Those behind COPY ... FROM STDIN are its data.
+const NextLines = struct {
+    /// Null if there are none.
+    reader: ?*Io.Reader = null,
+    is_interactive: bool = false,
+};
+
 /// Execute SQL, sending output to the .once file, the .output file, or stdout. Returns whether it
 /// has worked.
 fn execRouted(
@@ -508,6 +532,7 @@ fn execRouted(
     last_rows_affected: *u64,
     log_file: ?Io.File,
     show_eqp: bool,
+    next_lines: NextLines,
     route: ExecRoute,
     stdout: anytype,
     stderr: anytype,
@@ -533,6 +558,7 @@ fn execRouted(
         last_rows_affected,
         log_file,
         show_eqp,
+        next_lines,
         out,
         stderr,
     );
@@ -563,6 +589,7 @@ fn execAndDisplay(
     last_rows_affected: *u64,
     log_file: ?Io.File,
     show_eqp: bool,
+    next_lines: NextLines,
     stdout: anytype,
     stderr: anytype,
 ) bool {
@@ -576,7 +603,13 @@ fn execAndDisplay(
     // Log query if logging is enabled
     if (log_file) |f| logQuery(io, f, sql);
 
-    var result = db.exec(sql_to_execute) catch |err| {
+    var result = run: {
+        if (silica.copy.clientDirection(allocator, sql)) |direction| break :run switch (direction) {
+            .from => copyIn(allocator, db, sql, next_lines, stdout),
+            .to => copyOut(db, sql, stdout),
+        };
+        break :run db.exec(sql_to_execute);
+    } catch |err| {
         printFailure(stderr, &db.failure(err), sql_to_execute);
         return false;
     };
@@ -604,6 +637,70 @@ fn execAndDisplay(
     }
 
     return true;
+}
+
+/// Runs COPY ... FROM STDIN with the next lines, up to the one that has only `\.`.
+fn copyIn(
+    allocator: std.mem.Allocator,
+    db: *Database,
+    sql: []const u8,
+    next_lines: NextLines,
+    stdout: anytype,
+) silica.engine.EngineError!QueryResult {
+    var upload: silica.copy.Upload = undefined;
+    // If it cannot run, a file still has the data. It is no SQL.
+    var failure: ?silica.engine.EngineError = null;
+    if (upload.open(db, sql)) {
+        upload.prepared.checkText(db) catch |err| {
+            failure = err;
+        };
+    } else |err| {
+        if (next_lines.is_interactive) return err;
+        skipCopyData(allocator, next_lines.reader);
+        return err;
+    }
+    defer upload.close();
+    if (next_lines.is_interactive) stdout.writeAll(
+        "Enter the data, and at its end a line that has only \\.\n",
+    ) catch {};
+
+    var line: Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    while (true) {
+        if (next_lines.is_interactive) {
+            stdout.writeAll(">> ") catch {};
+            stdout.flush() catch {};
+        }
+        if (!try readCopyLine(next_lines.reader, &line)) break;
+        if (failure != null) continue;
+        upload.give(line.written()) catch |err| {
+            failure = err;
+        };
+    }
+    if (failure) |err| return err;
+    return .{ .rows_affected = try upload.finish(&.{}), .message = "COPY" };
+}
+
+/// Reads the next line of the data of a COPY, with its end. False if there is none.
+fn readCopyLine(lines: ?*Io.Reader, line: *Io.Writer.Allocating) error{ExecutionError}!bool {
+    const reader = lines orelse return false;
+    const has_line = readLine(reader, line) catch return error.ExecutionError;
+    if (!has_line) return false;
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, line.written(), "\r"), "\\.")) return false;
+    line.writer.writeByte('\n') catch return error.ExecutionError;
+    return true;
+}
+
+fn skipCopyData(allocator: std.mem.Allocator, reader: ?*Io.Reader) void {
+    var line: Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    while (readCopyLine(reader, &line) catch false) {}
+}
+
+/// Runs COPY ... TO STDOUT. Its lines are the whole output, so that they can go into a file.
+fn copyOut(db: *Database, sql: []const u8, stdout: anytype) silica.engine.EngineError!QueryResult {
+    _ = try db.copyTo(sql, stdout);
+    return .{};
 }
 
 /// Print query time and/or execution statistics for an elapsed duration.
@@ -1327,7 +1424,8 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
                 .table => |t| t.name,
                 .query => "query",
             };
-            writer.print("Parsed: COPY {s} {s} {s}\n", .{ source_str, dir_str, c.path }) catch {};
+            const place = c.path orelse if (c.direction == .from) "STDIN" else "STDOUT";
+            writer.print("Parsed: COPY {s} {s} {s}\n", .{ source_str, dir_str, place }) catch {};
         },
         .truncate => |tr| {
             writer.print("Parsed: TRUNCATE ({d} table(s))\n", .{tr.names.len}) catch {};
@@ -1346,6 +1444,7 @@ fn printFailure(writer: anytype, failure: *const silica.failure.Failure, sql: []
     }
     if (failure.detail.len > 0) writer.print("DETAIL:  {s}\n", .{failure.detail}) catch {};
     if (failure.hint.len > 0) writer.print("HINT:  {s}\n", .{failure.hint}) catch {};
+    if (failure.context.len > 0) writer.print("CONTEXT:  {s}\n", .{failure.context}) catch {};
 }
 
 // ── Dot Commands ─────────────────────────
@@ -1646,40 +1745,56 @@ fn readAndExecuteFile(
     stdout: anytype,
     stderr: anytype,
 ) void {
-    const content = readScriptFile(io, allocator, filename, stderr) orelse return;
-    defer allocator.free(content);
+    const file = openScriptFile(io, filename, stderr) orelse return;
+    defer file.close(io);
+    var buffer: [8192]u8 = undefined;
+    var file_reader = file.reader(io, &buffer);
+    const reader = &file_reader.interface;
 
-    var statements = StatementIterator.init(content);
+    var line: Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(allocator);
     var statement_count: usize = 0;
-    while (statements.next()) |statement| {
-        statement_count += 1;
-        const success = execAndDisplay(
-            io,
-            allocator,
-            db,
-            statement,
-            mode,
-            show_timer,
-            show_stats,
-            show_headers,
-            csv_separator,
-            null_display,
-            last_rows_affected,
-            log_file,
-            show_eqp,
-            stdout,
-            stderr,
-        );
+    while (readLine(reader, &line) catch return printError(stderr, "Failed to read file.")) {
+        if (pending.items.len == 0 and isPsqlCommand(line.written(), stderr)) continue;
+        line.writer.writeByte('\n') catch return printError(stderr, "Out of memory.");
+        pending.appendSlice(allocator, line.written()) catch
+            return printError(stderr, "Out of memory.");
+        // Only a line with a semicolon can end a statement.
+        if (std.mem.findScalar(u8, line.written(), ';') == null) continue;
+        var statements = StatementIterator.init(pending.items);
+        while (statements.next()) |statement| {
+            statement_count += 1;
+            const success = execAndDisplay(
+                io,
+                allocator,
+                db,
+                statement,
+                mode,
+                show_timer,
+                show_stats,
+                show_headers,
+                csv_separator,
+                null_display,
+                last_rows_affected,
+                log_file,
+                show_eqp,
+                .{ .reader = reader },
+                stdout,
+                stderr,
+            );
 
-        // If bail_on_error is enabled and execution failed, stop reading the file
-        if (bail_on_error and !success) {
-            stderr.writeAll(
-                "Error: Script execution stopped due to bail on error setting\n",
-            ) catch {};
-            return;
+            // If bail_on_error is enabled and execution failed, stop reading the file
+            if (bail_on_error and !success) {
+                const text = "Error: Script execution stopped due to bail on error setting\n";
+                return stderr.writeAll(text) catch {};
+            }
         }
+        pending.replaceRangeAssumeCapacity(0, pending.items.len - statements.rest().len, "");
     }
 
+    var statements = StatementIterator.init(pending.items);
     reportScriptEnd(stdout, stderr, statements.rest(), statement_count, filename);
 }
 
@@ -1697,44 +1812,18 @@ fn reportScriptEnd(
     stdout.print("Executed {} statement(s) from {s}\n", .{ statement_count, filename }) catch {};
 }
 
-/// Open and read a script file; prints an error and returns null on failure.
-fn readScriptFile(
-    io: Io,
-    allocator: std.mem.Allocator,
-    filename: []const u8,
-    stderr: anytype,
-) ?[]u8 {
+/// Prints an error and returns null on failure.
+fn openScriptFile(io: Io, filename: []const u8, stderr: anytype) ?Io.File {
     std.debug.assert(filename.len > 0);
-    // Open file
-    const file = Io.Dir.cwd().openFile(io, filename, .{}) catch |err| {
-        const msg = switch (err) {
+    return Io.Dir.cwd().openFile(io, filename, .{}) catch |err| {
+        printError(stderr, switch (err) {
             error.FileNotFound => "File not found.",
             error.AccessDenied => "Access denied.",
             error.IsDir => "Path is a directory.",
             else => "Failed to open file.",
-        };
-        printError(stderr, msg);
+        });
         return null;
     };
-    defer file.close(io);
-
-    // Read file contents
-    const max_size = 100 * 1024 * 1024; // 100 MB limit
-    var file_reader = file.reader(io, &.{});
-    const content = file_reader.interface.allocRemaining(
-        allocator,
-        .limited(max_size),
-    ) catch |err| {
-        const msg = switch (err) {
-            error.OutOfMemory => "Out of memory.",
-            error.StreamTooLong => "File too large (max 100 MB).",
-            else => "Failed to read file.",
-        };
-        printError(stderr, msg);
-        return null;
-    };
-    std.debug.assert(content.len <= max_size);
-    return content;
 }
 
 /// Write a copy of the database, which can be in memory, to a new file.
@@ -4259,6 +4348,7 @@ test "an output file has the results of all statements and the dump" {
             &rows_affected,
             null,
             false,
+            .{},
             route,
             &out,
             &err,
@@ -6089,6 +6179,7 @@ test "handleDotCommand .separator pipe then query with CSV output" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -6118,6 +6209,7 @@ fn execForTest(db: *Database, sql: []const u8, stdout: *Io.Writer, stderr: *Io.W
         &rows_affected,
         null,
         false,
+        .{},
         stdout,
         stderr,
     );
@@ -6421,6 +6513,7 @@ test "handleDotCommand .nullvalue with NULL values in query" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -8323,6 +8416,7 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -8411,6 +8505,7 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -8499,6 +8594,7 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -8587,6 +8683,7 @@ test "handleDotCommand .changes shows 0 for SELECT" {
         &last_rows_affected,
         null,
         false,
+        .{},
         &w,
         &ew,
     );
@@ -11738,4 +11835,68 @@ test "readLine - a line that is longer than the buffer of the reader" {
     try std.testing.expect(try readLine(&reader, &line));
     try std.testing.expectEqualStrings("last", line.written());
     try std.testing.expect(!try readLine(&reader, &line));
+}
+
+test ".read takes the data of COPY from the file, and the guards of pg_dump" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "dump.sql", .data =
+        \\\restrict x
+        \\CREATE TABLE t (id INTEGER, name TEXT);
+        \\COPY t (id, name) FROM stdin (FORMAT csv); SELECT 'after' AS x;
+        \\1,SELECT 1;
+        \\2,
+        \\\.
+        \\
+        \\COPY nowhere FROM stdin (FORMAT csv);
+        \\3,DROP TABLE t;
+        \\\.
+        \\COPY t FROM stdin (FORMAT csv);
+        \\x,DROP TABLE t;
+        \\4,DROP TABLE t;
+        \\\.
+        \\\d t
+        \\COPY t TO STDOUT;
+        \\\unrestrict x
+        \\
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "dump.sql", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var db = try Database.open(io, std.testing.allocator, ":memory:", .{});
+    defer db.close();
+
+    var stdout_buffer: [512]u8 = undefined;
+    var stdout: Io.Writer = .fixed(&stdout_buffer);
+    var stderr_buffer: [512]u8 = undefined;
+    var stderr: Io.Writer = .fixed(&stderr_buffer);
+    var rows_affected: u64 = 0;
+    readAndExecuteFile(
+        io,
+        std.testing.allocator,
+        &db,
+        path,
+        .csv,
+        false,
+        false,
+        true,
+        ",",
+        "",
+        &rows_affected,
+        false,
+        null,
+        false,
+        &stdout,
+        &stderr,
+    );
+    const answers = "CREATE TABLE\nCOPY\nRows affected: 2\nx\nafter\n1\tSELECT 1;\n2\t\\N\n" ++
+        "Executed 6 statement(s) from ";
+    try std.testing.expectStringStartsWith(stdout.buffered(), answers);
+    const errors = stderr.buffered();
+    for ([_][]const u8{
+        ": relation \"nowhere\" does not exist\n",
+        ": \"x\" is no integer, which column \"id\" needs\n",
+        "CONTEXT:  COPY t, line 1, column id: \"x\"\n",
+        ": \\d is a command of psql.",
+    }) |expected| try std.testing.expect(std.mem.find(u8, errors, expected) != null);
 }
