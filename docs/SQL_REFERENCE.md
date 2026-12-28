@@ -1920,9 +1920,29 @@ sees its own changes there.
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
 
-Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. `information_schema` is not
-there, nor are the hidden columns `tableoid`, `ctid` and `xmin`. The number of a table comes from its name,
-so it is another one after a RENAME.
+Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. The hidden columns `tableoid`,
+`ctid` and `xmin` are not there. The number of a table comes from its name, so it is another one after a
+RENAME.
+
+The views of `information_schema` say much of the same in the words of the SQL standard, which other databases
+have too:
+
+```sql
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';
+
+SELECT column_name, data_type, is_nullable, column_default
+FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'users'
+ORDER BY ordinal_position;
+```
+
+| Views of `information_schema` | |
+|---|---|
+| `tables`, `columns`, `views`, `column_udt_usage`, `element_types` | Tables, views and their columns |
+| `table_constraints`, `key_column_usage`, `referential_constraints`, `check_constraints`, `constraint_column_usage`, `constraint_table_usage` | Constraints. A NOT NULL is one of `check_constraints` |
+| `sequences`, `routines`, `parameters`, `triggers` | Sequences, functions and triggers |
+| `schemata`, `information_schema_catalog_name`, `enabled_roles` | Schemas, the database and roles |
+| `table_privileges`, `role_table_grants`, `column_privileges` | Who may do what: the owner everything |
 
 `'users'::regclass` is the number of a table, and shows its name. `regtype`, `regproc`, `regprocedure`,
 `regnamespace` and `regrole` do the same for other things. `to_regclass('users')` and its like give NULL

@@ -409,3 +409,144 @@ test "the system tables see the changes of their own transaction" {
     );
     try session.expect("SELECT count(*) FROM pg_constraint WHERE conname = 'users_pkey'", "0");
 }
+
+test "the types of rows, and the names of types in quotes" {
+    var session = try Session.init(&.{
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE VIEW names AS SELECT name FROM users",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT '_text'::regtype, '\"pg_catalog\".\"_int4\"'::regtype, '_mood'::regtype, " ++
+            "'pg_catalog.text'::regtype, 'public.mood'::regtype",
+        "text[]|integer[]|mood[]|text|mood",
+    );
+    try session.expect(
+        "SELECT 'users'::regtype, '_users'::regtype, 'public.names'::regtype, " ++
+            "to_regtype('nothere'), to_regtype('_nothere')",
+        "users|users[]|names|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT to_regtype('public.text'), to_regtype('pg_catalog.mood'), " ++
+            "to_regtype('pg_catalog.users'), to_regtype('information_schema.users')",
+        "NULL|NULL|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT typname, typtype, typcategory, typrelid::regclass, typelem::regtype, " ++
+            "typarray::regtype FROM pg_type WHERE typname IN ('users', '_users', 'names', " ++
+            "'mood') ORDER BY typname",
+        "_users|b|A|-|users|-;mood|e|E|-|-|mood[];names|c|C|names|-|names[];" ++
+            "users|c|C|users|-|users[]",
+    );
+    try session.expect(
+        "SELECT relname, reltype::regtype FROM pg_class WHERE relname IN ('users', " ++
+            "'names', 'users_pkey') ORDER BY relname",
+        "names|names;users|users;users_pkey|-",
+    );
+    try session.expect(
+        "SELECT format_type(reltype, NULL) FROM pg_class WHERE relname = 'users'",
+        "users",
+    );
+    try session.expect(
+        "SELECT '7'::\"int4\", 1::\"text\", '3'::\"varchar\"(5), 'true'::\"bool\", " ++
+            "'1.5'::\"numeric\"(4, 2), 'users'::\"regclass\", 23::\"regtype\"",
+        "7|1|3|t|1.50|users|integer",
+    );
+    try session.expect(
+        "SELECT pg_typeof('2024-01-02'::\"timestamptz\"), " ++
+            "pg_typeof('2024-01-02'::\"timestamp\"), pg_typeof('1'::\"float8\"), " ++
+            "pg_typeof('{1}'::\"int8\"[])",
+        "timestamp with time zone|timestamp without time zone|double precision|bigint[]",
+    );
+    try session.expectError(error.ParseError, "SELECT 1::\"integer\"");
+    try session.expectError(error.ParseError, "SELECT 1::\"INT4\"");
+    try session.expectError(error.ParseError, "SELECT 'x'::\"character varying\"");
+}
+
+test "the views of information_schema" {
+    var session = try Session.init(&.{
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, twice INTEGER GENERATED " ++
+            "ALWAYS AS (id * 2) STORED)",
+        "CREATE VIEW plain AS SELECT id, name AS title, twice FROM users WHERE id > 0",
+        "CREATE VIEW computed AS SELECT id + 1 AS more, upper(name) AS name FROM users",
+        "CREATE VIEW counted AS SELECT count(*) AS n FROM users",
+        "CREATE VIEW numbered AS SELECT id, row_number() OVER (ORDER BY id) AS n FROM users",
+        "CREATE VIEW joined AS SELECT a.id FROM users a JOIN users b ON a.id = b.id",
+        "CREATE VIEW checked AS SELECT id FROM users WHERE id > 5 WITH CHECK OPTION",
+        "CREATE TRIGGER noted AFTER INSERT ON users FOR EACH ROW AS 'SELECT 1'",
+        "CREATE TRIGGER changed BEFORE UPDATE ON users FOR EACH ROW AS 'SELECT 1'",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT table_name, is_updatable, is_insertable_into, check_option FROM " ++
+            "information_schema.views WHERE table_schema = 'public' ORDER BY table_name",
+        "checked|YES|YES|CASCADED;computed|NO|NO|NONE;counted|NO|NO|NONE;" ++
+            "joined|NO|NO|NONE;numbered|NO|NO|NONE;plain|YES|YES|NONE",
+    );
+    try session.expect(
+        "SELECT table_name, is_insertable_into FROM information_schema.tables WHERE " ++
+            "table_schema = 'public' ORDER BY table_name",
+        "checked|YES;computed|NO;counted|NO;joined|NO;numbered|NO;plain|YES;users|YES",
+    );
+    try session.expect(
+        "SELECT table_name, column_name, is_updatable FROM information_schema.columns " ++
+            "WHERE table_schema = 'public' AND table_name IN ('plain', 'computed', " ++
+            "'numbered') ORDER BY table_name, ordinal_position",
+        "computed|more|NO;computed|name|NO;numbered|id|NO;numbered|n|NO;plain|id|YES;" ++
+            "plain|title|YES;plain|twice|YES",
+    );
+    try session.expect(
+        "SELECT relname, pg_relation_is_updatable(oid, false) FROM pg_class WHERE " ++
+            "relkind IN ('r', 'v', 'i') AND relnamespace = 'public'::regnamespace ORDER BY " ++
+            "relname",
+        "checked|28;computed|16;counted|0;joined|0;numbered|0;plain|28;users|28;users_pkey|0",
+    );
+    try session.expect(
+        "SELECT pg_column_is_updatable('plain'::regclass, (1)::smallint, false), " ++
+            "pg_column_is_updatable('plain'::regclass, (9)::smallint, false), " ++
+            "pg_column_is_updatable('users'::regclass, (1)::smallint, false), " ++
+            "pg_column_is_updatable('users'::regclass, (-1)::smallint, false)",
+        "t|f|t|f",
+    );
+    try session.expect(
+        "SELECT trigger_name, event_manipulation, event_object_table, action_order, " ++
+            "action_orientation, action_timing FROM information_schema.triggers ORDER BY " ++
+            "trigger_name",
+        "changed|UPDATE|users|1|ROW|BEFORE;noted|INSERT|users|1|ROW|AFTER",
+    );
+    try session.expect(
+        "SELECT t.table_name, count(*) FROM information_schema.tables t JOIN " ++
+            "information_schema.columns c USING (table_schema, table_name) WHERE " ++
+            "table_schema = 'public' GROUP BY t.table_name ORDER BY t.table_name",
+        "checked|1;computed|2;counted|1;joined|1;numbered|2;plain|3;users|3",
+    );
+    try session.expect(
+        "SELECT count(*) > 100 FROM information_schema.columns WHERE table_schema = 'pg_catalog'",
+        "t",
+    );
+    try session.expect(
+        "SELECT table_schema, table_name, table_type FROM information_schema.tables " ++
+            "WHERE table_name = 'tables'",
+        "information_schema|tables|VIEW",
+    );
+    try session.expect(
+        "SELECT relname, relkind FROM pg_class WHERE oid = " ++
+            "'information_schema.columns'::regclass",
+        "columns|v",
+    );
+    try session.expect(
+        "SELECT pg_table_is_visible('information_schema.columns'::regclass), " ++
+            "pg_table_is_visible('users'::regclass)",
+        "f|t",
+    );
+    try session.expectError(error.ParseError, "SELECT * FROM information_schema.nothere");
+    try session.expectError(error.AnalysisError, "SELECT * FROM tables");
+    try session.expectError(error.ParseError, "DROP VIEW information_schema.tables");
+    try session.expectError(
+        error.ParseError,
+        "INSERT INTO information_schema.tables (table_name) VALUES ('a')",
+    );
+    try session.expectError(error.AnalysisError, "DELETE FROM counted");
+    try session.expectError(error.AnalysisError, "DELETE FROM numbered");
+}

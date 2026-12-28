@@ -388,6 +388,7 @@ pub const Parser = struct {
         const schema = self.takeSchema() orelse return self.expectIdentifier();
         const name = try self.expectIdentifier();
         if (std.mem.eql(u8, schema, public_schema)) return name;
+        try self.refuseStandard(token, schema);
         const text = "relation \"{s}.{s}\" does not exist";
         return self.refuse(token, "42P01", text, .{ schema, name });
     }
@@ -427,7 +428,14 @@ pub const Parser = struct {
         const schema = self.takeSchema() orelse return;
         if (std.mem.eql(u8, schema, public_schema)) return;
         if (std.mem.eql(u8, schema, own_schema)) return;
+        try self.refuseStandard(token, schema);
         return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
+    }
+
+    fn refuseStandard(self: *Parser, token: Token, schema: []const u8) Error!void {
+        if (!std.mem.eql(u8, schema, system_catalog.standard_schema)) return;
+        const text = "permission denied: \"{s}\" is a schema of the system";
+        return self.refuse(token, "42501", text, .{schema});
     }
 
     /// Takes a name and the point behind it, if both come.
@@ -2541,7 +2549,7 @@ pub const Parser = struct {
                 modifier = try self.parseTypeModifier(data_type);
             }
         } else if (data_type == .type_char) {
-            const has_no_length = std.ascii.eqlIgnoreCase(self.lexeme(start), "bpchar");
+            const has_no_length = std.mem.eql(u8, self.nameOf(start), "bpchar");
             modifier.length = if (has_no_length) 0 else 1;
         }
         if (start.type == .kw_time or start.type == .kw_timestamp) {
@@ -2601,17 +2609,17 @@ pub const Parser = struct {
     /// The types of the columns of the system tables.
     fn matchSystemType(self: *Parser, modifier: *ast.TypeModifier) ?ast.DataType {
         const token = self.peek();
+        const is_quoted = token.type == .quoted_identifier;
+        if (!is_quoted and token.type != .identifier) return null;
         const name = self.nameOf(token);
-        const data_type: ast.DataType = switch (token.type) {
-            .quoted_identifier => if (std.mem.eql(u8, name, "char")) .type_code else return null,
-            .identifier => found: {
-                if (std.ascii.eqlIgnoreCase(name, "name")) break :found .type_name;
-                const object = std.meta.stringToEnum(ObjectType, name) orelse return null;
-                modifier.precision = @backingInt(object);
-                break :found .type_object;
-            },
-            else => return null,
-        };
+        const data_type: ast.DataType = if (is_quoted and std.mem.eql(u8, name, "char"))
+            .type_code
+        else if (std.mem.eql(u8, name, "name"))
+            .type_name
+        else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
+            modifier.precision = @backingInt(object);
+            break :object .type_object;
+        } else return null;
         _ = self.advance();
         return data_type;
     }
@@ -2620,7 +2628,22 @@ pub const Parser = struct {
     const cast_functions = std.StaticStringMapWithEql(
         ast.DataType,
         std.static_string_map.eqlAsciiIgnoreCase,
-    ).initComptime(.{
+    ).initComptime(plain_types);
+
+    /// The types that can be written in quotes, such as `"int4"`. PostgreSQL knows the others by
+    /// words of its grammar, so there is no type `"integer"`.
+    const quoted_types = std.StaticStringMap(ast.DataType).initComptime(plain_types ++ .{
+        .{ "varchar", .type_varchar },
+        .{ "numeric", .type_numeric },
+        .{ "time", .type_time },
+        .{ "timestamp", .type_timestamp },
+        .{ "interval", .type_interval },
+        .{ "smallserial", .type_smallserial },
+        .{ "serial", .type_serial },
+        .{ "bigserial", .type_bigserial },
+    });
+
+    const plain_types = .{
         .{ "date", .type_date },
         .{ "timestamptz", .type_timestamptz },
         .{ "text", .type_text },
@@ -2637,7 +2660,7 @@ pub const Parser = struct {
         .{ "jsonb", .type_jsonb },
         .{ "tsvector", .type_tsvector },
         .{ "tsquery", .type_tsquery },
-    });
+    };
 
     /// Types of PostgreSQL that are not there.
     const missing_types = std.StaticStringMapWithEql(
@@ -2676,8 +2699,12 @@ pub const Parser = struct {
             self.pos += @intCast(long.words.len);
             return long.data_type;
         }
-        if (self.peek().type != .identifier) return null;
-        const data_type = other_type_names.get(self.lexeme(self.peek())) orelse return null;
+        const token = self.peek();
+        const data_type = switch (token.type) {
+            .identifier => other_type_names.get(self.lexeme(token)),
+            .quoted_identifier => quoted_types.get(self.nameOf(token)),
+            else => null,
+        } orelse return null;
         _ = self.advance();
         return data_type;
     }

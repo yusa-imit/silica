@@ -101,8 +101,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `'users'::regclass`, `regtype`, `regproc`, `regprocedure`, `regnamespace` and `regrole`, with `to_regclass` and its
   like, and about 80 functions, such as `format_type`, `pg_typeof`, `pg_get_indexdef`, `pg_get_constraintdef`,
   `obj_description`, `current_schemas` and `pg_size_pretty`.
+- **The views of `information_schema`**: `tables`, `columns`, `table_constraints`, `key_column_usage`,
+  `constraint_column_usage`, `referential_constraints`, `views`, `sequences`, `triggers` and 12 more, with the
+  answers of PostgreSQL. They work in other databases too, and TypeORM, Sequelize, Prisma and Django read them.
+- `"int4"`, `"timestamptz"` and `"regtype"` in quotes as names of types, and `'_text'::regtype` for an array.
 
 ### Fixed
+- DELETE from a view with a window function, a function that gives rows, or an aggregate function such as
+  `string_agg` said only "the statement failed". The error says now that nobody can change the rows of that view.
 - A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and
   `pg_is_in_recovery()` beside them was false. It is true as long as the rows can be behind.
 - **`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` switched the policies of the table off**, so that everybody saw all

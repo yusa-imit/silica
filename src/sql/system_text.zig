@@ -78,6 +78,8 @@ pub fn writeObject(
     switch (object_type) {
         .oid => {},
         .regclass => if (snapshot.relations.getPtr(number)) |relation| {
+            const is_searched = relation.schema != .information_schema;
+            if (!is_searched) try out.writeAll(system_catalog.standard_schema ++ ".");
             return writeName(out, relation.name);
         },
         .regnamespace => if (std.enums.fromInt(system_catalog.Schema, number)) |schema| {
@@ -193,7 +195,7 @@ pub fn writeType(
     if (try system_types.write(out, number, limits)) return true;
     for (snapshot.types.values()) |*own| {
         if (own.number != number and own.array != number) continue;
-        try writeName(out, own.enumeration.name);
+        try writeName(out, own.name);
         if (own.array == number) try out.writeAll("[]");
         return true;
     }

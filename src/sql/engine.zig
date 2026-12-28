@@ -4410,6 +4410,24 @@ pub const Database = struct {
         return columns.items;
     }
 
+    /// For each column of a view whether a statement can change it, or null if none can change the
+    /// rows of the view.
+    pub fn writableColumns(
+        self: *Database,
+        gpa: Allocator,
+        name: []const u8,
+    ) EngineError!?[]const bool {
+        var arena: AstArena = .init(gpa);
+        defer arena.deinit();
+        const view = self.resolveUpdatableView(&arena, &arena.arena, name) orelse return null;
+        const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
+        defer table.deinit(self.allocator);
+        const columns = try targetColumns(arena.allocator(), &table, view);
+        const can_change = try gpa.alloc(bool, columns.len);
+        for (can_change, columns) |*to, column| to.* = column.index != null;
+        return can_change;
+    }
+
     /// The name of the column that an expression reads, or null if it computes something.
     fn columnRefName(expr: *const ast_mod.Expr) ?[]const u8 {
         var inner = expr;
@@ -8136,7 +8154,7 @@ pub const Database = struct {
     /// Check if a view name refers to an updatable view and return info about it.
     /// An updatable view must:
     /// - Reference exactly one base table (no JOINs)
-    /// - Have no aggregates (GROUP BY, HAVING, aggregate functions)
+    /// - Have no GROUP BY and no HAVING, and no aggregate, window or set function
     /// - Have no DISTINCT
     /// - Have no set operations (UNION/INTERSECT/EXCEPT)
     /// - Have no subqueries in FROM
@@ -8207,15 +8225,12 @@ pub const Database = struct {
         // Verify the base table actually exists (not another view — for simplicity)
         if (!(self.catalog.tableExists(base_table) catch false)) return null;
 
-        // Check for aggregate functions in column expressions
-        for (view_select.columns) |col| {
-            switch (col) {
-                .expr => |e| {
-                    if (containsAggregateFunction(e.value)) return null;
-                },
-                .all_columns, .table_all_columns => {},
-            }
-        }
+        for (view_select.columns) |column| switch (column) {
+            .expr => |expr| for (std.enums.values(select_plan.Call)) |call| {
+                if (select_plan.contains(call, expr.value)) return null;
+            },
+            .all_columns, .table_all_columns => {},
+        };
 
         return .{
             .base_table = base_table,
@@ -8223,62 +8238,6 @@ pub const Database = struct {
             .view_columns = view_select.columns,
             .check_option = check_opt,
             .column_names = own_names,
-        };
-    }
-
-    /// Check if an expression tree contains aggregate function calls.
-    fn containsAggregateFunction(expr: *const ast_mod.Expr) bool {
-        return switch (expr.*) {
-            .function_call => |fc| {
-                const agg_names = [_][]const u8{
-                    "count",
-                    "sum",
-                    "avg",
-                    "min",
-                    "max",
-                    "count_star",
-                    "group_concat",
-                };
-                for (agg_names) |name| {
-                    if (std.ascii.eqlIgnoreCase(fc.name, name)) return true;
-                }
-                for (fc.args) |arg| {
-                    if (containsAggregateFunction(arg)) return true;
-                }
-                return false;
-            },
-            .binary_op => |bo| containsAggregateFunction(bo.left) or containsAggregateFunction(
-                bo.right,
-            ),
-            .unary_op => |uo| containsAggregateFunction(uo.operand),
-            .paren => |p| containsAggregateFunction(p),
-            .between => |b| containsAggregateFunction(
-                b.expr,
-            ) or containsAggregateFunction(b.low) or containsAggregateFunction(b.high),
-            .in_list => |il| blk: {
-                if (containsAggregateFunction(il.expr)) break :blk true;
-                for (il.list) |item| {
-                    if (containsAggregateFunction(item)) break :blk true;
-                }
-                break :blk false;
-            },
-            .is_null => |isn| containsAggregateFunction(isn.expr),
-            .like => |l| containsAggregateFunction(l.expr) or containsAggregateFunction(l.pattern),
-            .case_expr => |ce| blk: {
-                if (ce.operand) |op| {
-                    if (containsAggregateFunction(op)) break :blk true;
-                }
-                for (ce.when_clauses) |wc| {
-                    if (containsAggregateFunction(wc.condition) or
-                        containsAggregateFunction(wc.result)) break :blk true;
-                }
-                if (ce.else_expr) |ee| {
-                    if (containsAggregateFunction(ee)) break :blk true;
-                }
-                break :blk false;
-            },
-            .cast => |c| containsAggregateFunction(c.expr),
-            else => false,
         };
     }
 };

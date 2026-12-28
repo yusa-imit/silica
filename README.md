@@ -50,8 +50,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
   tables, schemas, materialized views, columns with the type of a domain, indexes on an
-  expression or with a WHERE, a `DEFERRABLE` UNIQUE, PREPARE, LISTEN and
-  `information_schema`.
+  expression or with a WHERE, a `DEFERRABLE` UNIQUE, PREPARE and LISTEN.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

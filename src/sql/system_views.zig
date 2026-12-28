@@ -9,20 +9,63 @@ pub const View = struct {
     /// The query whose columns these are.
     query: []const u8,
 
+    pub const Entry = struct { []const u8, View };
+
     fn of(
         comptime name: []const u8,
         comptime columns: []const u8,
         comptime query: []const u8,
-    ) struct { []const u8, View } {
+    ) Entry {
+        return .{ name, .{ .name = name, .columns = namesIn(columns), .query = query } };
+    }
+
+    /// A view of `information_schema`. A line of `columns` is `name, name: value`, and goes on
+    /// in the next one if that begins with spaces.
+    pub fn standard(
+        comptime name: []const u8,
+        comptime columns: []const u8,
+        comptime tables: []const u8,
+    ) Entry {
+        @setEvalBranchQuota(100_000);
+        const full = information_schema ++ name;
+        var names: []const []const u8 = &.{};
+        var query: []const u8 = "SELECT ";
+        var lines = std.mem.splitScalar(u8, columns, '\n');
+        while (lines.next()) |line| {
+            if (line[0] == ' ') {
+                query = query ++ "\n" ++ line;
+                continue;
+            }
+            const left, const value = std.mem.cut(u8, line, ": ").?;
+            for (namesIn(left)) |column| {
+                if (names.len > 0) query = query ++ ",\n";
+                query = query ++ value;
+                names = names ++ .{column};
+            }
+        }
+        return .{ full, .{
+            .name = full,
+            .columns = names,
+            .query = query ++ "\n" ++ tables,
+        } };
+    }
+
+    fn namesIn(comptime text: []const u8) []const []const u8 {
         @setEvalBranchQuota(20_000);
         var names: []const []const u8 = &.{};
-        var rest = std.mem.tokenizeAny(u8, columns, ", \n");
-        while (rest.next()) |column| names = names ++ .{column};
-        return .{ name, .{ .name = name, .columns = names, .query = query } };
+        var rest = std.mem.tokenizeAny(u8, text, ", \n");
+        while (rest.next()) |name| names = names ++ .{name};
+        return names;
     }
 };
 
-pub const views = std.StaticStringMap(View).initComptime(.{
+/// What the names of the views in `information_schema` begin with.
+pub const information_schema = "information_schema.";
+
+pub const views = std.StaticStringMap(View).initComptime(own ++
+    @import("information_schema.zig").views);
+
+const own = [_]View.Entry{
     View.of("pg_indexes", "schemaname, tablename, indexname, tablespace, indexdef",
         \\SELECT n.nspname, c.relname, i.relname, t.spcname, pg_get_indexdef(i.oid)
         \\FROM pg_index x
@@ -54,6 +97,17 @@ pub const views = std.StaticStringMap(View).initComptime(.{
         \\JOIN pg_class c ON c.oid = s.seqrelid
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
     ),
+    // Nothing here counts what is read.
+    View.of("pg_statio_all_tables",
+        \\relid, schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit,
+        \\toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit
+    ,
+        \\SELECT c.oid, n.nspname, c.relname, NULL::bigint, NULL::bigint, NULL::bigint,
+        \\    NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint
+        \\FROM pg_class c
+        \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+        \\WHERE c.relkind IN ('r', 't', 'm')
+    ),
     View.of("pg_tables",
         \\schemaname, tablename, tableowner, tablespace, hasindexes, hasrules, hastriggers,
         \\rowsecurity
@@ -80,7 +134,7 @@ pub const views = std.StaticStringMap(View).initComptime(.{
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
         \\WHERE c.relkind = 'v'
     ),
-});
+};
 
 /// The view with a name, or null.
 pub fn find(name: []const u8) ?*const View {

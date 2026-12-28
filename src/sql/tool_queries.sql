@@ -990,3 +990,374 @@ WHERE pg_catalog.pg_function_is_visible(p.oid)
       AND n.nspname <> 'information_schema'
 ORDER BY 1, 2, 4;
 --> public|addone|integer|x integer|func
+
+--- information_schema.information_schema_catalog_name
+SELECT * FROM information_schema.information_schema_catalog_name;
+--> silica
+
+--- information_schema.tables
+SELECT * FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;
+--> silica|public|posts|BASE TABLE|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+--> silica|public|tags|BASE TABLE|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+--> silica|public|users|BASE TABLE|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+--> silica|public|v|VIEW|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+
+--- information_schema.columns
+SELECT * FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name,
+    ordinal_position;
+--> silica|public|posts|id|1|NULL|NO|bigint|NULL|NULL|64|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int8|NULL|NULL|NULL|NULL|1|NO|YES|ALWAYS|1|1|9223372036854775807|1|NO|NEVER|NULL|YES
+--> silica|public|posts|user_id|2|NULL|YES|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|2|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|posts|title|3|NULL|YES|text|NULL|1073741824|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|text|NULL|NULL|NULL|NULL|3|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|posts|len|4|NULL|YES|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|4|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|ALWAYS|length(title)|YES
+--> silica|public|tags|a|1|NULL|NO|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|1|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|tags|b|2|NULL|NO|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|2|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|id|1|nextval('users_id_seq'::regclass)|NO|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|1|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|email|2|NULL|NO|character varying|100|400|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|varchar|NULL|NULL|NULL|NULL|2|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|m|3|'ok'::mood|YES|USER-DEFINED|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|public|mood|NULL|NULL|NULL|NULL|3|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|n|4|NULL|YES|numeric|NULL|NULL|10|10|2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|numeric|NULL|NULL|NULL|NULL|4|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|tags|5|NULL|YES|ARRAY|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|_text|NULL|NULL|NULL|NULL|5|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|at|6|now()|YES|timestamp with time zone|NULL|NULL|NULL|NULL|NULL|6|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|timestamptz|NULL|NULL|NULL|NULL|6|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|c|7|NULL|YES|character|3|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|bpchar|NULL|NULL|NULL|NULL|7|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|r|8|NULL|YES|real|NULL|NULL|24|2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|float4|NULL|NULL|NULL|NULL|8|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|s|9|3|YES|smallint|NULL|NULL|16|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int2|NULL|NULL|NULL|NULL|9|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|j|10|'{}'::jsonb|YES|jsonb|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|jsonb|NULL|NULL|NULL|NULL|10|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|b|11|false|YES|boolean|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|bool|NULL|NULL|NULL|NULL|11|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|d|12|NULL|YES|date|NULL|NULL|NULL|NULL|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|date|NULL|NULL|NULL|NULL|12|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|Odd name|13|'x'::text|YES|text|NULL|1073741824|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|text|NULL|NULL|NULL|NULL|13|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|u|14|NULL|YES|uuid|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|uuid|NULL|NULL|NULL|NULL|14|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|ts|15|NULL|YES|timestamp without time zone|NULL|NULL|NULL|NULL|NULL|3|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|timestamp|NULL|NULL|NULL|NULL|15|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|f|16|NULL|YES|double precision|NULL|NULL|53|2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|float8|NULL|NULL|NULL|NULL|16|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|users|by|17|NULL|YES|bytea|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|bytea|NULL|NULL|NULL|NULL|17|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|v|id|1|NULL|YES|integer|NULL|NULL|32|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|int4|NULL|NULL|NULL|NULL|1|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+--> silica|public|v|email|2|NULL|YES|character varying|100|400|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|varchar|NULL|NULL|NULL|NULL|2|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+
+--- information_schema.table_constraints
+SELECT * FROM information_schema.table_constraints WHERE table_schema = 'public' AND
+    constraint_name NOT LIKE '%not_null' ORDER BY table_name, constraint_name;
+--> silica|public|posts_pkey|silica|public|posts|PRIMARY KEY|NO|NO|YES|NULL
+--> silica|public|posts_user_id_fkey|silica|public|posts|FOREIGN KEY|NO|NO|YES|NULL
+--> silica|public|fk2|silica|public|tags|FOREIGN KEY|YES|YES|YES|NULL
+--> silica|public|tags_pkey|silica|public|tags|PRIMARY KEY|NO|NO|YES|NULL
+--> silica|public|users_email_key|silica|public|users|UNIQUE|NO|NO|YES|YES
+--> silica|public|users_n_check|silica|public|users|CHECK|NO|NO|YES|NULL
+--> silica|public|users_pkey|silica|public|users|PRIMARY KEY|NO|NO|YES|NULL
+
+--- information_schema.key_column_usage
+SELECT * FROM information_schema.key_column_usage WHERE table_schema = 'public' ORDER BY
+    table_name, constraint_name, ordinal_position;
+--> silica|public|posts_pkey|silica|public|posts|id|1|NULL
+--> silica|public|posts_user_id_fkey|silica|public|posts|user_id|1|1
+--> silica|public|fk2|silica|public|tags|a|1|1
+--> silica|public|tags_pkey|silica|public|tags|a|1|NULL
+--> silica|public|tags_pkey|silica|public|tags|b|2|NULL
+--> silica|public|users_email_key|silica|public|users|email|1|NULL
+--> silica|public|users_pkey|silica|public|users|id|1|NULL
+
+--- information_schema.constraint_column_usage
+SELECT * FROM information_schema.constraint_column_usage WHERE table_schema = 'public' ORDER BY
+    table_name, constraint_name, column_name;
+--> silica|public|posts|id|silica|public|fk2
+--> silica|public|posts|id|silica|public|posts_pkey
+--> silica|public|tags|a|silica|public|tags_pkey
+--> silica|public|tags|b|silica|public|tags_pkey
+--> silica|public|users|id|silica|public|posts_user_id_fkey
+--> silica|public|users|email|silica|public|users_email_key
+--> silica|public|users|n|silica|public|users_n_check
+--> silica|public|users|id|silica|public|users_pkey
+
+--- information_schema.constraint_table_usage
+SELECT * FROM information_schema.constraint_table_usage WHERE table_schema = 'public' ORDER BY
+    table_name, constraint_name;
+--> silica|public|posts|silica|public|fk2
+--> silica|public|posts|silica|public|posts_pkey
+--> silica|public|tags|silica|public|tags_pkey
+--> silica|public|users|silica|public|posts_user_id_fkey
+--> silica|public|users|silica|public|users_email_key
+--> silica|public|users|silica|public|users_pkey
+
+--- information_schema.referential_constraints
+SELECT * FROM information_schema.referential_constraints ORDER BY constraint_name;
+--> silica|public|fk2|silica|public|posts_pkey|NONE|CASCADE|SET NULL
+--> silica|public|posts_user_id_fkey|silica|public|users_pkey|NONE|NO ACTION|CASCADE
+
+--- information_schema.check_constraints
+SELECT * FROM information_schema.check_constraints WHERE constraint_schema = 'public' AND
+    constraint_name NOT LIKE '%not_null';
+--> silica|public|users_n_check|((n > 0.5))
+
+--- information_schema.views
+SELECT table_catalog, table_schema, table_name, check_option, is_updatable, is_insertable_into,
+    is_trigger_updatable, is_trigger_deletable, is_trigger_insertable_into FROM
+    information_schema.views WHERE table_schema = 'public';
+--> silica|public|v|NONE|YES|YES|NO|NO|NO
+
+--- information_schema.sequences
+SELECT * FROM information_schema.sequences ORDER BY sequence_name;
+--> silica|public|lone|bigint|64|2|0|1|1|1000|5|YES
+--> silica|public|users_id_seq|integer|32|2|0|1|1|2147483647|1|NO
+
+--- information_schema.routines
+SELECT routine_schema, routine_name, routine_type, data_type, type_udt_schema, type_udt_name,
+    routine_body, routine_definition, external_language, parameter_style, is_deterministic,
+    sql_data_access, is_null_call, security_type FROM information_schema.routines WHERE
+    specific_schema = 'public';
+--> public|addone|FUNCTION|integer|pg_catalog|int4|SQL|SELECT x + 1|SQL|GENERAL|NO|MODIFIES|NO|INVOKER
+
+--- information_schema.parameters
+SELECT ordinal_position, parameter_mode, is_result, as_locator, parameter_name, data_type,
+    udt_schema, udt_name, dtd_identifier, parameter_default FROM information_schema.parameters
+    WHERE specific_schema = 'public';
+--> 1|IN|NO|NO|x|integer|pg_catalog|int4|1|NULL
+
+--- information_schema.triggers
+SELECT * FROM information_schema.triggers;
+
+--- information_schema.table_privileges
+SELECT * FROM information_schema.table_privileges WHERE table_schema = 'public' ORDER BY
+    table_name, privilege_type;
+--> silica|silica|silica|public|posts|DELETE|YES|NO
+--> silica|silica|silica|public|posts|INSERT|YES|NO
+--> silica|silica|silica|public|posts|REFERENCES|YES|NO
+--> silica|silica|silica|public|posts|SELECT|YES|YES
+--> silica|silica|silica|public|posts|TRIGGER|YES|NO
+--> silica|silica|silica|public|posts|TRUNCATE|YES|NO
+--> silica|silica|silica|public|posts|UPDATE|YES|NO
+--> silica|silica|silica|public|tags|DELETE|YES|NO
+--> silica|silica|silica|public|tags|INSERT|YES|NO
+--> silica|silica|silica|public|tags|REFERENCES|YES|NO
+--> silica|silica|silica|public|tags|SELECT|YES|YES
+--> silica|silica|silica|public|tags|TRIGGER|YES|NO
+--> silica|silica|silica|public|tags|TRUNCATE|YES|NO
+--> silica|silica|silica|public|tags|UPDATE|YES|NO
+--> silica|silica|silica|public|users|DELETE|YES|NO
+--> silica|silica|silica|public|users|INSERT|YES|NO
+--> silica|silica|silica|public|users|REFERENCES|YES|NO
+--> silica|silica|silica|public|users|SELECT|YES|YES
+--> silica|silica|silica|public|users|TRIGGER|YES|NO
+--> silica|silica|silica|public|users|TRUNCATE|YES|NO
+--> silica|silica|silica|public|users|UPDATE|YES|NO
+--> silica|silica|silica|public|v|DELETE|YES|NO
+--> silica|silica|silica|public|v|INSERT|YES|NO
+--> silica|silica|silica|public|v|REFERENCES|YES|NO
+--> silica|silica|silica|public|v|SELECT|YES|YES
+--> silica|silica|silica|public|v|TRIGGER|YES|NO
+--> silica|silica|silica|public|v|TRUNCATE|YES|NO
+--> silica|silica|silica|public|v|UPDATE|YES|NO
+
+--- information_schema.role_table_grants
+SELECT * FROM information_schema.role_table_grants WHERE table_schema = 'public' ORDER BY
+    table_name, privilege_type;
+--> silica|silica|silica|public|posts|DELETE|YES|NO
+--> silica|silica|silica|public|posts|INSERT|YES|NO
+--> silica|silica|silica|public|posts|REFERENCES|YES|NO
+--> silica|silica|silica|public|posts|SELECT|YES|YES
+--> silica|silica|silica|public|posts|TRIGGER|YES|NO
+--> silica|silica|silica|public|posts|TRUNCATE|YES|NO
+--> silica|silica|silica|public|posts|UPDATE|YES|NO
+--> silica|silica|silica|public|tags|DELETE|YES|NO
+--> silica|silica|silica|public|tags|INSERT|YES|NO
+--> silica|silica|silica|public|tags|REFERENCES|YES|NO
+--> silica|silica|silica|public|tags|SELECT|YES|YES
+--> silica|silica|silica|public|tags|TRIGGER|YES|NO
+--> silica|silica|silica|public|tags|TRUNCATE|YES|NO
+--> silica|silica|silica|public|tags|UPDATE|YES|NO
+--> silica|silica|silica|public|users|DELETE|YES|NO
+--> silica|silica|silica|public|users|INSERT|YES|NO
+--> silica|silica|silica|public|users|REFERENCES|YES|NO
+--> silica|silica|silica|public|users|SELECT|YES|YES
+--> silica|silica|silica|public|users|TRIGGER|YES|NO
+--> silica|silica|silica|public|users|TRUNCATE|YES|NO
+--> silica|silica|silica|public|users|UPDATE|YES|NO
+--> silica|silica|silica|public|v|DELETE|YES|NO
+--> silica|silica|silica|public|v|INSERT|YES|NO
+--> silica|silica|silica|public|v|REFERENCES|YES|NO
+--> silica|silica|silica|public|v|SELECT|YES|YES
+--> silica|silica|silica|public|v|TRIGGER|YES|NO
+--> silica|silica|silica|public|v|TRUNCATE|YES|NO
+--> silica|silica|silica|public|v|UPDATE|YES|NO
+
+--- information_schema.column_privileges
+SELECT * FROM information_schema.column_privileges WHERE table_name = 'v' ORDER BY column_name,
+    privilege_type;
+--> silica|silica|silica|public|v|email|INSERT|YES
+--> silica|silica|silica|public|v|email|REFERENCES|YES
+--> silica|silica|silica|public|v|email|SELECT|YES
+--> silica|silica|silica|public|v|email|UPDATE|YES
+--> silica|silica|silica|public|v|id|INSERT|YES
+--> silica|silica|silica|public|v|id|REFERENCES|YES
+--> silica|silica|silica|public|v|id|SELECT|YES
+--> silica|silica|silica|public|v|id|UPDATE|YES
+
+--- information_schema.column_udt_usage
+SELECT * FROM information_schema.column_udt_usage WHERE table_schema = 'public' ORDER BY
+    table_name, column_name;
+--> silica|pg_catalog|int8|silica|public|posts|id
+--> silica|pg_catalog|int4|silica|public|posts|len
+--> silica|pg_catalog|text|silica|public|posts|title
+--> silica|pg_catalog|int4|silica|public|posts|user_id
+--> silica|pg_catalog|int4|silica|public|tags|a
+--> silica|pg_catalog|int4|silica|public|tags|b
+--> silica|pg_catalog|text|silica|public|users|Odd name
+--> silica|pg_catalog|timestamptz|silica|public|users|at
+--> silica|pg_catalog|bool|silica|public|users|b
+--> silica|pg_catalog|bytea|silica|public|users|by
+--> silica|pg_catalog|bpchar|silica|public|users|c
+--> silica|pg_catalog|date|silica|public|users|d
+--> silica|pg_catalog|varchar|silica|public|users|email
+--> silica|pg_catalog|float8|silica|public|users|f
+--> silica|pg_catalog|int4|silica|public|users|id
+--> silica|pg_catalog|jsonb|silica|public|users|j
+--> silica|public|mood|silica|public|users|m
+--> silica|pg_catalog|numeric|silica|public|users|n
+--> silica|pg_catalog|float4|silica|public|users|r
+--> silica|pg_catalog|int2|silica|public|users|s
+--> silica|pg_catalog|_text|silica|public|users|tags
+--> silica|pg_catalog|timestamp|silica|public|users|ts
+--> silica|pg_catalog|uuid|silica|public|users|u
+--> silica|pg_catalog|varchar|silica|public|v|email
+--> silica|pg_catalog|int4|silica|public|v|id
+
+--- information_schema.element_types
+SELECT * FROM information_schema.element_types WHERE object_schema = 'public' ORDER BY object_name,
+    collection_type_identifier;
+--> silica|public|users|TABLE|5|text|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|silica|pg_catalog|text|NULL|NULL|NULL|NULL|a5
+
+--- information_schema.schemata
+SELECT catalog_name, schema_name, default_character_set_name, sql_path FROM
+    information_schema.schemata WHERE schema_name <> 'pg_toast' ORDER BY 2;
+--> silica|information_schema|NULL|NULL
+--> silica|pg_catalog|NULL|NULL
+--> silica|public|NULL|NULL
+
+--- TypeORM: tables
+SELECT "table_schema", "table_name", obj_description(('"' || "table_schema" || '"."' ||
+    "table_name" || '"')::regclass, 'pg_class') AS table_comment FROM "information_schema"."tables"
+    WHERE ("table_schema" = 'public' AND "table_name" = 'users');
+--> public|users|people
+
+--- TypeORM: columns
+SELECT columns.table_name, columns.column_name, columns.data_type, ('"' || "udt_schema" || '"."' ||
+    "udt_name" || '"')::"regtype" AS "regtype", pg_catalog.format_type("col_attr"."atttypid",
+    "col_attr"."atttypmod") AS "format_type" FROM "information_schema"."columns" LEFT JOIN
+    "pg_catalog"."pg_attribute" AS "col_attr" ON "col_attr"."attname" = "columns"."column_name" AND
+    "col_attr"."attrelid" = ( SELECT "cls"."oid" FROM "pg_catalog"."pg_class" AS "cls" LEFT JOIN
+    "pg_catalog"."pg_namespace" AS "ns" ON "ns"."oid" = "cls"."relnamespace" WHERE "cls"."relname"
+    = "columns"."table_name" AND "ns"."nspname" = "columns"."table_schema" ) WHERE ("table_schema"
+    = 'public' AND "table_name" = 'users') ORDER BY ordinal_position;
+--> users|id|integer|integer|integer
+--> users|email|character varying|character varying|character varying(100)
+--> users|m|USER-DEFINED|mood|mood
+--> users|n|numeric|numeric|numeric(10,2)
+--> users|tags|ARRAY|text[]|text[]
+--> users|at|timestamp with time zone|timestamp with time zone|timestamp with time zone
+--> users|c|character|character|character(3)
+--> users|r|real|real|real
+--> users|s|smallint|smallint|smallint
+--> users|j|jsonb|jsonb|jsonb
+--> users|b|boolean|boolean|boolean
+--> users|d|date|date|date
+--> users|Odd name|text|text|text
+--> users|u|uuid|uuid|uuid
+--> users|ts|timestamp without time zone|timestamp without time zone|timestamp(3) without time zone
+--> users|f|double precision|double precision|double precision
+--> users|by|bytea|bytea|bytea
+
+--- Django: a table
+SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name
+    = 'users');
+--> t
+
+--- Laravel: a table
+SELECT * FROM information_schema.tables WHERE table_name = 'users' AND table_schema =
+    current_schema();
+--> silica|public|users|BASE TABLE|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+
+--- Sequelize: columns
+SELECT pk.constraint_type as "Constraint",c.column_name as "Field",c.column_default as
+    "Default",c.is_nullable as "Null",(CASE WHEN c.udt_name = 'hstore' THEN c.udt_name ELSE
+    c.data_type END) || (CASE WHEN c.character_maximum_length IS NOT NULL THEN '(' ||
+    c.character_maximum_length || ')' ELSE '' END) as "Type",(SELECT array_agg(e.enumlabel) FROM
+    pg_catalog.pg_type t JOIN pg_catalog.pg_enum e ON t.oid=e.enumtypid WHERE t.typname=c.udt_name)
+    AS "special",(SELECT pgd.description FROM pg_catalog.pg_statio_all_tables AS st INNER JOIN
+    pg_catalog.pg_description pgd on (pgd.objoid=st.relid) WHERE c.ordinal_position=pgd.objsubid
+    AND c.table_name=st.relname) AS "Comment" FROM information_schema.columns c LEFT JOIN (SELECT
+    tc.table_schema, tc.table_name, cu.column_name, tc.constraint_type FROM
+    information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.KEY_COLUMN_USAGE cu ON
+    tc.table_schema=cu.table_schema and tc.table_name=cu.table_name and
+    tc.constraint_name=cu.constraint_name and tc.constraint_type='PRIMARY KEY') pk ON
+    pk.table_schema=c.table_schema AND pk.table_name=c.table_name AND pk.column_name=c.column_name
+    WHERE c.table_name = 'users' AND c.table_schema = 'public';
+--> PRIMARY KEY|id|nextval('users_id_seq'::regclass)|NO|integer|NULL|NULL
+--> NULL|email|NULL|NO|character varying(100)|NULL|where to write
+--> NULL|m|'ok'::mood|YES|USER-DEFINED|{sad,ok}|NULL
+--> NULL|n|NULL|YES|numeric|NULL|NULL
+--> NULL|tags|NULL|YES|ARRAY|NULL|NULL
+--> NULL|at|now()|YES|timestamp with time zone|NULL|NULL
+--> NULL|c|NULL|YES|character(3)|NULL|NULL
+--> NULL|r|NULL|YES|real|NULL|NULL
+--> NULL|s|3|YES|smallint|NULL|NULL
+--> NULL|j|'{}'::jsonb|YES|jsonb|NULL|NULL
+--> NULL|b|false|YES|boolean|NULL|NULL
+--> NULL|d|NULL|YES|date|NULL|NULL
+--> NULL|Odd name|'x'::text|YES|text|NULL|NULL
+--> NULL|u|NULL|YES|uuid|NULL|NULL
+--> NULL|ts|NULL|YES|timestamp without time zone|NULL|NULL
+--> NULL|f|NULL|YES|double precision|NULL|NULL
+--> NULL|by|NULL|YES|bytea|NULL|NULL
+
+--- Sequelize: foreign keys
+SELECT DISTINCT tc.constraint_name as constraint_name, tc.constraint_schema as constraint_schema,
+    tc.table_name as table_name, kcu.column_name as column_name, ccu.table_name AS
+    referenced_table_name, ccu.column_name AS referenced_column_name FROM
+    information_schema.table_constraints AS tc JOIN information_schema.key_column_usage AS kcu ON
+    tc.constraint_name = kcu.constraint_name JOIN information_schema.constraint_column_usage AS ccu
+    ON ccu.constraint_name = tc.constraint_name WHERE constraint_type = 'FOREIGN KEY' AND
+    tc.table_name = 'posts';
+--> posts_user_id_fkey|public|posts|user_id|users|id
+
+--- Prisma: columns
+SELECT info.table_name, info.column_name, format_type(att.atttypid, att.atttypmod) AS
+    formatted_type, info.numeric_precision, info.numeric_scale, info.numeric_precision_radix,
+    info.datetime_precision, info.data_type, info.udt_schema AS type_schema_name, info.udt_name AS
+    full_data_type, pg_get_expr(attdef.adbin, attdef.adrelid) AS column_default, info.is_nullable,
+    info.is_identity, info.character_maximum_length, col_description(att.attrelid,
+    ordinal_position) AS description FROM information_schema.columns info JOIN pg_attribute att ON
+    att.attname = info.column_name JOIN ( SELECT pg_class.oid, relname, pg_namespace.nspname as
+    namespace FROM pg_class JOIN pg_namespace on pg_namespace.oid = pg_class.relnamespace AND
+    pg_namespace.nspname = ANY ( ARRAY['public'] ) WHERE reltype > 0 ) as oid on oid.oid =
+    att.attrelid AND relname = info.table_name AND namespace = info.table_schema LEFT OUTER JOIN
+    pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum AND
+    table_schema = namespace WHERE table_schema = ANY ( ARRAY['public'] ) ORDER BY table_name,
+    ordinal_position;
+--> posts|id|bigint|64|0|2|NULL|bigint|pg_catalog|int8|NULL|NO|YES|NULL|NULL
+--> posts|user_id|integer|32|0|2|NULL|integer|pg_catalog|int4|NULL|YES|NO|NULL|NULL
+--> posts|title|text|NULL|NULL|NULL|NULL|text|pg_catalog|text|NULL|YES|NO|NULL|NULL
+--> posts|len|integer|32|0|2|NULL|integer|pg_catalog|int4|length(title)|YES|NO|NULL|NULL
+--> tags|a|integer|32|0|2|NULL|integer|pg_catalog|int4|NULL|NO|NO|NULL|NULL
+--> tags|b|integer|32|0|2|NULL|integer|pg_catalog|int4|NULL|NO|NO|NULL|NULL
+--> users|id|integer|32|0|2|NULL|integer|pg_catalog|int4|nextval('users_id_seq'::regclass)|NO|NO|NULL|NULL
+--> users|email|character varying(100)|NULL|NULL|NULL|NULL|character varying|pg_catalog|varchar|NULL|NO|NO|100|where to write
+--> users|m|mood|NULL|NULL|NULL|NULL|USER-DEFINED|public|mood|'ok'::mood|YES|NO|NULL|NULL
+--> users|n|numeric(10,2)|10|2|10|NULL|numeric|pg_catalog|numeric|NULL|YES|NO|NULL|NULL
+--> users|tags|text[]|NULL|NULL|NULL|NULL|ARRAY|pg_catalog|_text|NULL|YES|NO|NULL|NULL
+--> users|at|timestamp with time zone|NULL|NULL|NULL|6|timestamp with time zone|pg_catalog|timestamptz|now()|YES|NO|NULL|NULL
+--> users|c|character(3)|NULL|NULL|NULL|NULL|character|pg_catalog|bpchar|NULL|YES|NO|3|NULL
+--> users|r|real|24|NULL|2|NULL|real|pg_catalog|float4|NULL|YES|NO|NULL|NULL
+--> users|s|smallint|16|0|2|NULL|smallint|pg_catalog|int2|3|YES|NO|NULL|NULL
+--> users|j|jsonb|NULL|NULL|NULL|NULL|jsonb|pg_catalog|jsonb|'{}'::jsonb|YES|NO|NULL|NULL
+--> users|b|boolean|NULL|NULL|NULL|NULL|boolean|pg_catalog|bool|false|YES|NO|NULL|NULL
+--> users|d|date|NULL|NULL|NULL|0|date|pg_catalog|date|NULL|YES|NO|NULL|NULL
+--> users|Odd name|text|NULL|NULL|NULL|NULL|text|pg_catalog|text|'x'::text|YES|NO|NULL|NULL
+--> users|u|uuid|NULL|NULL|NULL|NULL|uuid|pg_catalog|uuid|NULL|YES|NO|NULL|NULL
+--> users|ts|timestamp(3) without time zone|NULL|NULL|NULL|3|timestamp without time zone|pg_catalog|timestamp|NULL|YES|NO|NULL|NULL
+--> users|f|double precision|53|NULL|2|NULL|double precision|pg_catalog|float8|NULL|YES|NO|NULL|NULL
+--> users|by|bytea|NULL|NULL|NULL|NULL|bytea|pg_catalog|bytea|NULL|YES|NO|NULL|NULL
+--> v|id|integer|32|0|2|NULL|integer|pg_catalog|int4|NULL|YES|NO|NULL|NULL
+--> v|email|character varying(100)|NULL|NULL|NULL|NULL|character varying|pg_catalog|varchar|NULL|YES|NO|100|NULL
+
+--- Prisma: sequences
+SELECT sequence_schema, sequence_name, start_value, minimum_value, maximum_value, increment,
+    cycle_option FROM information_schema.sequences WHERE sequence_schema NOT IN
+    ('information_schema', 'pg_catalog') ORDER BY 2;
+--> public|lone|1|1|1000|5|YES
+--> public|users_id_seq|1|1|2147483647|1|NO
