@@ -145,6 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`WHERE u.id = 7` read the whole table**, and `WHERE id = 7` only its row. The name of the table, which an ORM
   writes before each column, kept a condition from the index, also in UPDATE, DELETE and joins. So did a cast, as in
   `day = '2024-01-02'::date`, and a parameter that is a date, a time or a UUID.
+- **`WHERE user_id = 5 AND deleted_at IS NULL` read the whole table**, though `user_id` has an index. A SELECT used one
+  only if the condition was the one equality, or if the index had two of its columns. One equality of an AND is
+  enough now, and a PRIMARY KEY or UNIQUE that the condition names in full comes before other indexes.
 - `SELECT * FROM t TABLESAMPLE BERNOULLI (10) WHERE id = 7` always found the row if `id` has an index.
 - **A WITH query with the name of a table gave the rows of the table** if WHERE compared a column that has an index:
   `WITH t AS (SELECT 9 AS id) SELECT * FROM t WHERE id = 1` found the 1 of the table.

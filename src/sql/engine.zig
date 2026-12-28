@@ -286,6 +286,7 @@ fn collectEqualities(
 }
 
 /// The index that finds the rows with the most of `values`, and how many of its columns have one.
+/// Best is one that allows only one row with them.
 fn bestIndex(
     table: *const TableInfo,
     values: []const ?Value,
@@ -296,6 +297,9 @@ fn bestIndex(
         if (index.state != .valid or !index.hasRowEntries()) continue;
         var count: usize = 0;
         while (count < index.columnCount() and values[index.columnAt(count)] != null) count += 1;
+        if (count == index.columnCount() and index.allowsOne()) {
+            return .{ .index = index, .column_count = count };
+        }
         if (count <= best_count) continue;
         best = index;
         best_count = count;
@@ -3604,34 +3608,22 @@ pub const Database = struct {
             // An index of several columns finds what an AND says of them. The rest of the AND is
             // for the condition.
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 2, ops)) |iter| {
-                const filter_op = try self.allocator.create(FilterOp);
-                filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
-                filter_op.catalog = &self.catalog;
-                ops.filter = filter_op;
-                return filter_op.iterator();
+                return self.filterRows(iter, filter.predicate, ops);
             }
             // GIN `consistent` can be lossy, so the scan is always wrapped in a
             // FilterOp recheck of the original predicate — never optimize this away.
             if (self.tryBuildGinIndexScan(filter.input.scan, filter.predicate, ops)) |iter| {
-                const gin_filter_op = self.allocator.create(
-                    FilterOp,
-                ) catch return EngineError.OutOfMemory;
-                gin_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
-                gin_filter_op.catalog = &self.catalog;
-                ops.filter = gin_filter_op;
-                return gin_filter_op.iterator();
+                return self.filterRows(iter, filter.predicate, ops);
             }
             // Bitmap index scan for AND/OR predicates with indexed equalities.
             // Always wrapped in a FilterOp recheck since bitmap operations may drop
             // non-indexed leaves, requiring mandatory re-validation.
             if (self.tryBuildBitmapScan(filter.input.scan, filter.predicate, ops)) |iter| {
-                const bitmap_filter_op = self.allocator.create(
-                    FilterOp,
-                ) catch return EngineError.OutOfMemory;
-                bitmap_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
-                bitmap_filter_op.catalog = &self.catalog;
-                ops.filter = bitmap_filter_op;
-                return bitmap_filter_op.iterator();
+                return self.filterRows(iter, filter.predicate, ops);
+            }
+            // One equality of an AND is enough: `id = 5 AND deleted_at IS NULL`.
+            if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
+                return self.filterRows(iter, filter.predicate, ops);
             }
         }
 
@@ -3640,11 +3632,20 @@ pub const Database = struct {
             try self.buildTargetScan(filter.input.scan, filter.predicate, ops)
         else
             try self.buildIterator(filter.input, ops);
-        const filter_op = self.allocator.create(FilterOp) catch return EngineError.OutOfMemory;
-        filter_op.* = FilterOp.init(self.io, self.allocator, input, filter.predicate);
-        filter_op.catalog = &self.catalog;
-        ops.filter = filter_op;
-        return filter_op.iterator();
+        return self.filterRows(input, filter.predicate, ops);
+    }
+
+    fn filterRows(
+        self: *Database,
+        input: RowIterator,
+        predicate: *const ast_mod.Expr,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const filter = try self.allocator.create(FilterOp);
+        filter.* = .init(self.io, self.allocator, input, predicate);
+        filter.catalog = &self.catalog;
+        ops.filter = filter;
+        return filter.iterator();
     }
 
     /// Try to use an index for the equalities of a predicate on a scan. The rows fulfil those that
@@ -3654,7 +3655,8 @@ pub const Database = struct {
         self: *Database,
         scan: PlanNode.Scan,
         predicate: *const ast_mod.Expr,
-        /// How many columns of the index have to be in the predicate.
+        /// How many columns of the index have to be in the predicate. All of a unique index are
+        /// always enough.
         column_count_min: usize,
         ops: *OperatorChain,
     ) ?RowIterator {
@@ -3671,7 +3673,8 @@ pub const Database = struct {
         collectEqualities(&table_info, scan.name(), predicate, equalities);
         const best = bestIndex(&table_info, equalities);
         const idx_info = best.index orelse return null;
-        if (best.column_count < column_count_min) return null;
+        const finds_one = idx_info.allowsOne() and best.column_count == idx_info.columnCount();
+        if (best.column_count < column_count_min and !finds_one) return null;
 
         const key_values = self.allocator.alloc(Value, best.column_count) catch return null;
         defer self.allocator.free(key_values);
