@@ -71,11 +71,14 @@ pub fn children(
 /// Whether something holds for one of the expressions in `value`. `context.holds` gives null to
 /// be asked about the expressions inside. `enters_queries` is as for `map`. With `holdsFor`, the
 /// context is asked about the types of all other nodes too, and `holdsForTable` is as `holds` for
-/// the tables of queries.
+/// the tables of queries. `holdsForLock` has the answer for the FOR UPDATE of queries.
 pub fn any(context: anytype, comptime T: type, value: T) bool {
     if (T == *const Expr) return context.holds(value) orelse any(context, Expr, value.*);
     if (T == *const ast.SelectStmt and !@TypeOf(context).enters_queries) return false;
     if (@hasDecl(@TypeOf(context), "holdsFor") and context.holdsFor(T)) return true;
+    if (T == ast.LockingClause and @hasDecl(@TypeOf(context), "holdsForLock")) {
+        return context.holdsForLock(value);
+    }
     if (T == *const ast.TableRef and @hasDecl(@TypeOf(context), "holdsForTable")) {
         if (context.holdsForTable(value)) |holds| return holds;
     }
@@ -104,10 +107,13 @@ pub fn any(context: anytype, comptime T: type, value: T) bool {
 
 /// Whether two expressions, or parts of them, are the same. `context` has the last word on two
 /// expressions: `context.same(a, b)` can call this for what is inside them. Names of functions
-/// are the same in any case. Queries are the same only if they are one.
+/// are the same in any case. Queries are the same if they are written in the same way: `x` in one
+/// can be another column than `x` around it.
 pub fn equal(context: anytype, comptime T: type, a: T, b: T) bool {
     if (T == *const Expr) return context.same(a, b);
-    if (T == *const ast.SelectStmt) return a == b;
+    if (T == *const ast.SelectStmt and @TypeOf(context) != AsWritten) {
+        return a == b or equal(AsWritten{}, ast.SelectStmt, a.*, b.*);
+    }
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             if (T == []const u8) return std.mem.eql(u8, a, b);
@@ -144,6 +150,12 @@ pub fn equal(context: anytype, comptime T: type, a: T, b: T) bool {
         else => return a == b,
     }
 }
+
+const AsWritten = struct {
+    pub fn same(self: AsWritten, a: *const Expr, b: *const Expr) bool {
+        return a == b or equal(self, Expr, a.*, b.*);
+    }
+};
 
 /// An expression without the parentheses around it.
 pub fn bare(expr: *const Expr) *const Expr {

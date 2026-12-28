@@ -165,6 +165,26 @@ test "a policy can ask other tables" {
     try session.expect("SELECT q.id FROM t q ORDER BY 1", "2");
 }
 
+test "a policy asks a table, and not a WITH query with the same name" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "INSERT INTO u VALUES (1), (2)",
+        "CREATE POLICY via ON t USING (k IN (SELECT id FROM u))",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+    });
+    defer session.deinit();
+    const with = "WITH u AS (SELECT 3 AS id) ";
+    try session.expect(with ++ "SELECT id FROM t ORDER BY id", "1;2");
+    try session.expect(with ++ "SELECT id FROM t WHERE id = 3", "");
+    try session.expect(with ++ "SELECT id FROM t WHERE k > 0 AND k < 9 ORDER BY id", "1;2");
+    try session.expect(with ++ "SELECT id, (SELECT count(*) FROM t) FROM u", "3|2");
+    try session.expect(with ++ "SELECT u.id, t.id FROM u, t ORDER BY 2", "3|1;3|2");
+    try session.expect(with ++ "SELECT u.id, q.id FROM u, LATERAL " ++
+        "(SELECT id FROM t WHERE t.id >= u.id - 2) q ORDER BY 2", "3|1;3|2");
+}
+
 test "a policy names columns of its table" {
     var session = try Session.init(&.{
         "CREATE TABLE f (id INTEGER)",

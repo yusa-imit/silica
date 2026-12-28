@@ -2231,11 +2231,37 @@ pub const Database = struct {
             .select => |*select| access: {
                 const clauses = select.locking_clauses;
                 if (clauses.len > 0) break :access .ofClauses(clauses);
+                if (locksInside(select)) |access| break :access access;
                 break :access if (needsId(stmt)) .lock else .read;
             },
             .copy => |*copy| if (copy.direction == .from) .write else .read,
             else => .write,
         };
+    }
+
+    /// What the FOR UPDATE of the queries inside a query ask for. SKIP LOCKED waits there: without
+    /// the lock, that query has no rows, but the one around it can have some.
+    fn locksInside(select: *const ast_mod.SelectStmt) ?Access {
+        const Clause = struct {
+            wait_policy: ?ast_mod.LockWaitPolicy = null,
+
+            pub const enters_queries = true;
+
+            pub fn holds(_: @This(), _: *const ast_mod.Expr) ?bool {
+                return null;
+            }
+
+            pub fn holdsForLock(self: @This(), clause: ast_mod.LockingClause) bool {
+                return if (self.wait_policy) |policy| clause.wait_policy == policy else true;
+            }
+        };
+        if (!rewrite.any(Clause{}, ast_mod.SelectStmt, select.*)) return null;
+        const is_nowait = rewrite.any(
+            Clause{ .wait_policy = .nowait },
+            ast_mod.SelectStmt,
+            select.*,
+        );
+        return if (is_nowait) .lock_now else .lock;
     }
 
     fn needsId(stmt: *const ast_mod.Stmt) bool {
@@ -2807,56 +2833,59 @@ pub const Database = struct {
         vts: PlanNode.ValuesTableScan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const alloc = self.allocator;
-
-        // Determine number of columns
-        const n_cols = if (vts.rows.len > 0) vts.rows[0].len else 0;
-
-        // Build column names from vts.column_names or generate defaults
-        const col_names = try alloc.alloc([]const u8, n_cols);
-        for (0..n_cols) |i| {
-            if (i < vts.column_names.len) {
-                col_names[i] =
-                    try executor_mod.qualifiedName(alloc, vts.alias, vts.column_names[i]);
-            } else {
-                const args = .{ vts.alias, i + 1 };
-                col_names[i] = try std.fmt.allocPrint(alloc, "{s}.column{d}", args);
-            }
+        const gpa = self.allocator;
+        const width = if (vts.rows.len > 0) vts.rows[0].len else 0;
+        const names = try gpa.alloc([]const u8, width);
+        var names_len: usize = 0;
+        errdefer {
+            for (names[0..names_len]) |name| gpa.free(name);
+            gpa.free(names);
+        }
+        for (names, 0..) |*name, i| {
+            name.* = if (i < vts.column_names.len)
+                try executor_mod.qualifiedName(gpa, vts.alias, vts.column_names[i])
+            else
+                try std.fmt.allocPrint(gpa, "{s}.column{d}", .{ vts.alias, i + 1 });
+            names_len += 1;
         }
 
-        // Materialize all rows by evaluating their expressions
-        var materialized = std.ArrayListUnmanaged([]Value).empty;
-
-        // Create empty row context (VALUES table has no input rows to reference)
-        var empty_row = Row{
-            .columns = &.{},
-            .values = &.{},
-            .allocator = alloc,
-        };
-
-        for (vts.rows) |row_exprs| {
-            const vals = try alloc.alloc(Value, row_exprs.len);
-            for (row_exprs, 0..) |expr, i| {
-                vals[i] = executor_mod.evalExpr(self.io, alloc, expr, &empty_row, null) catch {
-                    // On error, free allocated values and return error
-                    for (vals[0..i]) |v| v.free(alloc);
-                    alloc.free(vals);
-                    return EngineError.ExecutionError;
-                };
-            }
-            try materialized.append(alloc, vals);
+        var rows: std.ArrayList([]Value) = .empty;
+        errdefer {
+            for (rows.items) |row| freeValues(gpa, row);
+            rows.deinit(gpa);
+        }
+        const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
+        const outer_row = ops.outer_row orelse &no_row;
+        for (vts.rows) |row| {
+            try rows.ensureUnusedCapacity(gpa, 1);
+            rows.appendAssumeCapacity(try self.evalRow(row, outer_row));
         }
 
-        // Create MaterializedOp to hold the rows
-        const mat_op = try alloc.create(MaterializedOp);
-        mat_op.* = MaterializedOp.init(
-            alloc,
-            col_names,
-            try materialized.toOwnedSlice(alloc),
-        );
+        const op = try gpa.create(MaterializedOp);
+        op.* = MaterializedOp.init(gpa, names, try rows.toOwnedSlice(gpa));
+        ops.materialized = op;
+        return op.iterator();
+    }
 
-        ops.materialized = mat_op;
-        return mat_op.iterator();
+    /// The values of expressions. The caller frees them.
+    fn evalRow(
+        self: *Database,
+        exprs: []const *const ast_mod.Expr,
+        row: *const Row,
+    ) EngineError![]Value {
+        const gpa = self.allocator;
+        const values = try gpa.alloc(Value, exprs.len);
+        var count: usize = 0;
+        errdefer {
+            for (values[0..count]) |value| value.free(gpa);
+            gpa.free(values);
+        }
+        for (values, exprs) |*value, expr| {
+            value.* = evalExpr(self.io, gpa, expr, row, &self.catalog) catch |err|
+                return evalError(err);
+            count += 1;
+        }
+        return values;
     }
 
     fn buildViewScan(
@@ -2910,7 +2939,7 @@ pub const Database = struct {
         table: ?[]const u8,
         names: []const []const u8,
     ) EngineError!*MaterializedOp {
-        const iter = self.buildIterator(plan, ops) catch return EngineError.ExecutionError;
+        const iter = try self.buildIterator(plan, ops);
         defer iter.close();
         const result = self.allocator.create(MaterializedOp) catch return EngineError.OutOfMemory;
         errdefer self.allocator.destroy(result);
@@ -2920,7 +2949,7 @@ pub const Database = struct {
             for (rows.items) |row| freeValues(self.allocator, row);
             rows.deinit(self.allocator);
         }
-        while (iter.next() catch return EngineError.ExecutionError) |next_row| {
+        while (iter.next() catch |err| return rowError(err)) |next_row| {
             var row = next_row;
             defer row.deinit();
             const values = try self.dupeRowValues(row.values);
@@ -3004,17 +3033,19 @@ pub const Database = struct {
     ) EngineError!void {
         for (ctes) |cte| {
             const chain = try self.childChain(ops);
-            chain.locking_clauses = &.{}; // FOR UPDATE does not reach into WITH.
+            chain.locking_clauses = cte.locking_clauses; // Those of `ops` do not reach into WITH.
+            try self.openCommonTables(cte.ctes, chain);
             const rows = if (cte.recursive)
                 try with_query.openRecursion(self, chain, cte)
             else
                 try self.buildIterator(cte.plan, chain);
             errdefer rows.close();
-            const table: *CommonTable = try .create(self.allocator, cte, rows, ops.common);
+            const table: *CommonTable = try .create(self.allocator, cte, rows, ops);
             errdefer table.destroy();
             try ops.common_tables.append(self.allocator, table);
             table.source = rows;
             ops.common = table;
+            ops.outer_row = &table.scope;
         }
     }
 
@@ -3029,18 +3060,19 @@ pub const Database = struct {
         }
     };
 
-    /// `around` is the chain that the part belongs to, and `common` has what it can read.
+    /// `around` is the chain that the part belongs to. The part reads `own` before the WITH queries
+    /// that the chain can read.
     pub fn openPart(
         self: *Database,
         plan: *const PlanNode,
         around: *const OperatorChain,
-        common: ?*const CommonTable,
+        own: ?*const CommonTable,
     ) EngineError!Part {
         const ops = try self.allocator.create(OperatorChain);
         ops.* = .{
-            .common = common,
+            .common = own orelse around.common,
             .activity_tracker = around.activity_tracker,
-            .outer_row = around.outer_row,
+            .outer_row = if (own) |table| &table.scope else around.outer_row,
         };
         errdefer ops.deinit(self.allocator);
         return .{ .rows = try self.buildIterator(plan, ops), .ops = ops };
@@ -3788,9 +3820,12 @@ pub const Database = struct {
         scan: PlanNode.SubqueryScan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(scan.input, try self.childChain(ops));
+        const chain = try self.childChain(ops);
+        if (scan.locking_clauses.len > 0) chain.locking_clauses = scan.locking_clauses;
+        try self.openCommonTables(scan.ctes, chain);
+        const input = try self.buildIterator(scan.input, chain);
         const op = self.allocator.create(SubqueryOp) catch return EngineError.OutOfMemory;
-        op.* = SubqueryOp.init(self.allocator, input, scan.alias);
+        op.* = SubqueryOp.init(self.allocator, input, scan.alias, scan.column_names);
         ops.subquery = op;
         return op.iterator();
     }
@@ -6508,13 +6543,15 @@ pub const Database = struct {
                 arena.deinit();
                 db.allocator.destroy(arena);
             }
+            const common = outer_row.commonTables();
             var planner: Planner = .init(arena, db.schemaProvider());
+            planner.common = common;
             const plan = planner.plan(.{ .select = stmt }) catch |err| return subqueryError(err);
             var optimizer: Optimizer = .init(arena);
             const optimized = optimizer.optimize(plan) catch |err| return subqueryError(err);
 
             const ops = try db.allocator.create(OperatorChain);
-            ops.* = .{ .outer_row = outer_row };
+            ops.* = .{ .outer_row = outer_row, .common = common };
             errdefer ops.deinit(db.allocator); // Destroys itself too.
             const rows = db.openQuery(optimized, ops) catch |err| return subqueryError(err);
             return .{ .db = db, .arena = arena, .ops = ops, .rows = rows };

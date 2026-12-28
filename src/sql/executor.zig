@@ -46,6 +46,7 @@ const gin_index_mod = @import("../storage/gin_index.zig");
 const index_entry_mod = @import("index_entry.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
+const CommonTable = @import("with_query.zig").CommonTable;
 
 const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
@@ -816,11 +817,20 @@ pub const Row = struct {
     allocator: Allocator,
     /// In a correlated subquery, the row of the query around it.
     outer: ?*const Row = null,
+    /// The WITH queries that the queries of an expression can read. See `commonTables`.
+    common: ?*const CommonTable = null,
 
     pub fn deinit(self: *Row) void {
         for (self.values) |v| v.free(self.allocator);
         self.allocator.free(self.values);
         self.allocator.free(self.columns);
+    }
+
+    /// The WITH queries that a query inside an expression can read, which has this row around it.
+    pub fn commonTables(self: *const Row) ?*const CommonTable {
+        var next: ?*const Row = self;
+        while (next) |row| : (next = row.outer) if (row.common) |common| return common;
+        return null;
     }
 
     /// The value that a name in an expression means, see `findColumn`. The row keeps the value.
@@ -3856,11 +3866,23 @@ pub const SubqueryOp = struct {
     allocator: Allocator,
     input: RowIterator,
     alias: []const u8,
+    /// New names for the first columns.
+    given_names: []const []const u8,
     /// `alias.column` for each column, once the first row is there.
     names: ?[]const []const u8 = null,
 
-    pub fn init(allocator: Allocator, input: RowIterator, alias: []const u8) SubqueryOp {
-        return .{ .allocator = allocator, .input = input, .alias = alias };
+    pub fn init(
+        allocator: Allocator,
+        input: RowIterator,
+        alias: []const u8,
+        given_names: []const []const u8,
+    ) SubqueryOp {
+        return .{
+            .allocator = allocator,
+            .input = input,
+            .alias = alias,
+            .given_names = given_names,
+        };
     }
 
     fn ensureNames(self: *SubqueryOp) Allocator.Error![]const []const u8 {
@@ -3874,8 +3896,9 @@ pub const SubqueryOp = struct {
             for (names[0..count]) |name| gpa.free(name);
             gpa.free(names);
         }
-        for (names, input) |*name, column| {
-            name.* = try qualifiedName(gpa, self.alias, column);
+        for (names, input, 0..) |*name, column, i| {
+            const own = if (i < self.given_names.len) self.given_names[i] else column;
+            name.* = try qualifiedName(gpa, self.alias, own);
             count += 1;
         }
         self.names = names;
@@ -5672,8 +5695,8 @@ pub fn giveTypes(row: *Row, types: []const ?ast.TypeName) ExecError!void {
     }
 }
 
-/// Executes UNION, UNION ALL, INTERSECT, EXCEPT between two row iterators.
-/// For UNION/INTERSECT/EXCEPT, uses a hash set of the keys of the rows for dedup.
+/// The rows of UNION, INTERSECT and EXCEPT. The left side is read row by row, and so is the right
+/// side of a UNION. The other two count the rows of the right side first.
 pub const SetOpOp = struct {
     allocator: Allocator,
     left: RowIterator,
@@ -5681,16 +5704,11 @@ pub const SetOpOp = struct {
     op: ast.SetOpType,
     /// As in `ast.SetOperation`.
     types: []const ?ast.TypeName = &.{},
-    /// Phase: true = reading from left, false = reading from right
-    reading_left: bool = true,
-    /// For deduplication (UNION, INTERSECT, EXCEPT):
-    /// Stores the keys of the rows that have been seen/materialized.
-    seen: std.StringHashMapUnmanaged(void) = .empty,
-    /// For INTERSECT/EXCEPT: the keys of the rows of the right side.
-    right_set: ?std.StringHashMapUnmanaged(void) = null,
-    /// Track all allocated keys for cleanup.
-    allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
-    initialized: bool = false,
+    is_left_over: bool = false,
+    is_right_counted: bool = false,
+    /// By the key of a row. For UNION and EXCEPT, it has the rows that must not come any more. For
+    /// the others, it says how many more of a row the right side has. The map owns the keys.
+    counts: std.StringHashMapUnmanaged(usize) = .empty,
 
     pub fn init(
         allocator: Allocator,
@@ -5706,198 +5724,74 @@ pub const SetOpOp = struct {
         };
     }
 
-    fn rowKey(self: *SetOpOp, row: *const Row) ![]u8 {
-        return value_key.ofRow(self.allocator, row.values);
-    }
-
-    fn nextLeft(self: *SetOpOp) ExecError!?Row {
-        var row = try self.left.next() orelse return null;
-        errdefer row.deinit();
-        try giveTypes(&row, self.types);
-        return row;
-    }
-
-    /// Materialize all rows from the right side into a hash set.
-    fn materializeRight(self: *SetOpOp) !void {
-        var right_set = std.StringHashMapUnmanaged(void).empty;
-        while (try self.right.next()) |right| {
-            var row = right;
-            defer row.deinit();
-            try giveTypes(&row, self.types);
-            const key = try self.rowKey(&row);
-            self.allocated_keys.append(self.allocator, key) catch return ExecError.OutOfMemory;
-            right_set.put(self.allocator, key, {}) catch return ExecError.OutOfMemory;
-        }
-        self.right_set = right_set;
-    }
-
     pub fn next(self: *SetOpOp) ExecError!?Row {
-        // Initialize right side for INTERSECT/EXCEPT
-        if (!self.initialized) {
-            self.initialized = true;
-            if (self.op == .intersect or self.op == .except) {
-                try self.materializeRight();
-            }
-        }
-
-        switch (self.op) {
-            .union_all => return self.nextUnionAll(),
-            .@"union" => return self.nextUnion(),
-            .intersect => return self.nextIntersect(),
-            .except => return self.nextExcept(),
-        }
-    }
-
-    fn nextUnionAll(self: *SetOpOp) ExecError!?Row {
-        if (self.reading_left) {
-            if (try self.nextLeft()) |row| return row;
-            self.reading_left = false;
-        }
-        return self.nextRight();
-    }
-
-    /// The next row of the right side of a UNION, with the names of the left side.
-    fn nextRight(self: *SetOpOp) ExecError!?Row {
-        var row = try self.right.next() orelse return null;
-        const names = self.left.columns(row.allocator) catch {
+        if (!self.op.isUnion() and !self.is_right_counted) try self.countRight();
+        while (try self.nextRow()) |next_row| {
+            var row = next_row;
+            errdefer row.deinit();
+            if (try self.isKept(&row)) return row;
             row.deinit();
-            return error.OutOfMemory;
-        };
+        }
+        return null;
+    }
+
+    fn nextRow(self: *SetOpOp) ExecError!?Row {
+        if (!self.is_left_over) {
+            if (try self.left.next()) |left_row| {
+                var row = left_row;
+                errdefer row.deinit();
+                try giveTypes(&row, self.types);
+                return row;
+            }
+            self.is_left_over = true;
+        }
+        if (!self.op.isUnion()) return null;
+        var row = try self.right.next() orelse return null;
+        errdefer row.deinit();
+        const names = try self.left.columns(row.allocator);
         row.allocator.free(row.columns);
         row.columns = names;
-        errdefer row.deinit();
         try giveTypes(&row, self.types);
         return row;
     }
 
-    fn nextUnion(self: *SetOpOp) ExecError!?Row {
-        // Read from left, then right, skipping duplicates
-        while (self.reading_left) {
-            var row = try self.nextLeft() orelse {
-                self.reading_left = false;
-                break;
-            };
-            const key = self.rowKey(&row) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            if (self.seen.contains(key)) {
-                self.allocator.free(key);
-                row.deinit();
-                continue;
-            }
-            self.allocated_keys.append(self.allocator, key) catch {
-                self.allocator.free(key);
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            self.seen.put(self.allocator, key, {}) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            return row;
+    fn countRight(self: *SetOpOp) ExecError!void {
+        while (try self.right.next()) |right_row| {
+            var row = right_row;
+            defer row.deinit();
+            try giveTypes(&row, self.types);
+            const key = try value_key.ofRow(self.allocator, row.values);
+            errdefer self.allocator.free(key);
+            const entry = try self.counts.getOrPut(self.allocator, key);
+            if (entry.found_existing) self.allocator.free(key);
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
         }
-
-        // Right side
-        while (true) {
-            var row = try self.nextRight() orelse return null;
-            const key = self.rowKey(&row) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            if (self.seen.contains(key)) {
-                self.allocator.free(key);
-                row.deinit();
-                continue;
-            }
-            self.allocated_keys.append(self.allocator, key) catch {
-                self.allocator.free(key);
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            self.seen.put(self.allocator, key, {}) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            return row;
-        }
+        self.is_right_counted = true;
     }
 
-    fn nextIntersect(self: *SetOpOp) ExecError!?Row {
-        const rs = self.right_set orelse return null;
-        while (true) {
-            var row = try self.nextLeft() orelse return null;
-            const key = self.rowKey(&row) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            defer self.allocator.free(key);
-            if (rs.contains(key)) {
-                // Also deduplicate: don't emit same row twice
-                if (!self.seen.contains(key)) {
-                    const key_dup = self.allocator.dupe(u8, key) catch {
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    self.allocated_keys.append(self.allocator, key_dup) catch {
-                        self.allocator.free(key_dup);
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    self.seen.put(self.allocator, key_dup, {}) catch {
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    return row;
-                }
-                row.deinit();
-                continue;
-            }
-            row.deinit();
+    fn isKept(self: *SetOpOp, row: *const Row) ExecError!bool {
+        if (self.op == .union_all) return true;
+        const gpa = self.allocator;
+        const key = try value_key.ofRow(gpa, row.values);
+        if (self.op == .@"union" or self.op == .except) {
+            errdefer gpa.free(key);
+            const entry = try self.counts.getOrPut(gpa, key);
+            if (entry.found_existing) gpa.free(key);
+            return !entry.found_existing;
         }
-    }
-
-    fn nextExcept(self: *SetOpOp) ExecError!?Row {
-        const rs = self.right_set orelse return null;
-        while (true) {
-            var row = try self.nextLeft() orelse return null;
-            const key = self.rowKey(&row) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            defer self.allocator.free(key);
-            if (!rs.contains(key)) {
-                // Also deduplicate within left side
-                if (!self.seen.contains(key)) {
-                    const key_dup = self.allocator.dupe(u8, key) catch {
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    self.allocated_keys.append(self.allocator, key_dup) catch {
-                        self.allocator.free(key_dup);
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    self.seen.put(self.allocator, key_dup, {}) catch {
-                        row.deinit();
-                        return ExecError.OutOfMemory;
-                    };
-                    return row;
-                }
-                row.deinit();
-                continue;
-            }
-            row.deinit();
-        }
+        defer gpa.free(key);
+        const count = self.counts.getPtr(key) orelse return self.op == .except_all;
+        if (count.* == 0) return self.op == .except_all;
+        count.* = if (self.op == .intersect) 0 else count.* - 1;
+        return self.op.isIntersect();
     }
 
     pub fn close(self: *SetOpOp) void {
         self.left.close();
         self.right.close();
-        self.seen.deinit(self.allocator);
-        if (self.right_set) |*rs| rs.deinit(self.allocator);
-        for (self.allocated_keys.items) |key| self.allocator.free(key);
-        self.allocated_keys.deinit(self.allocator);
+        var keys = self.counts.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.counts.deinit(self.allocator);
     }
 
     /// The names are those of the left side.

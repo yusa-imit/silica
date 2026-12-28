@@ -763,21 +763,17 @@ class Generator:
             query = f"ARRAY(SELECT {{0}} FROM {table.name} {alias} WHERE {{1}} ORDER BY 1)"
             return Node(kind, query, [element, condition])
         rule = self.random.choice(AGGREGATES[kind])
-        children = [self.argument(place, 0, inner) for place in rule[1]]
-        fmt = rule[0]
-        return Node(
-            kind,
-            "(SELECT "
-            + fmt
-            + " FROM "
-            + table.name
-            + " "
-            + alias
-            + " WHERE {"
-            + str(len(children))
-            + "})",
-            children + [condition],
-        )
+        children = [self.argument(place, 0, inner) for place in rule[1]] + [condition]
+        head, name = "", table.name
+        if self.random.random() < 0.15:
+            self.names += 1
+            name = f"w{self.names}"
+            number = len(children)
+            head = f"WITH {name} AS (SELECT * FROM {table.name} {alias} WHERE {{{number}}}) "
+            children.append(self.expression("boolean", 1, inner + scope))
+        place = len(rule[1])
+        query = f"({head}SELECT {rule[0]} FROM {name} {alias} WHERE {{{place}}})"
+        return Node(kind, query, children)
 
     # ── Statements ──
 
@@ -887,7 +883,14 @@ class Generator:
         self.names += 1
         alias = f"s{self.names}"
         number = Node("integer", f"{alias}.id")  # Window functions and LIMIT order by it.
-        choice = self.random.randrange(3)
+        choice = self.random.randrange(4)
+        if choice == 3:
+            kind = self.random.choice(COLUMN_TYPES)
+            rows = [self.typed_expression(kind, depth - 1, scope) for _ in range(2)]
+            text, pg = typed(
+                kind, f"LATERAL (VALUES (1, CAST({{0}} AS TYPE)), (2, {{1}})) {alias} (id, x)"
+            )
+            return Node("from", text, rows, pg), [number, Node(kind, f"{alias}.x")]
         if choice < 2:
             kind = "integer" if choice == 0 else self.random.choice(["integer", "text"])
             if choice == 0:
@@ -1061,13 +1064,40 @@ class Generator:
         return Node("fixed", function + over + frame + ")", children)
 
     def query(self):
+        if self.random.random() < 0.85:
+            return self.plain_query()
+        # Every query inside the statement can read the WITH query.
+        source, alias, inner = self.source()
+        self.names += 1
+        kinds = [self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 3))]
+        columns = [(f"c{i}", kind) for i, kind in enumerate(kinds)]
+        children = [self.typed_expression(kind, 1, inner) for kind in kinds]
+        children.append(self.expression("boolean", 1, inner))
+        table = Table(f"w{self.names}", [("id", "integer")] + columns)
+        places = ", ".join(f"{{{i}}}" for i in range(len(kinds)))
+        names = ", ".join(name for name, _ in table.columns)
+        text = (
+            f"WITH {table.name} ({names}) AS (SELECT {alias}.id, {places} FROM {source.name} {alias}"
+            f" WHERE {{{len(kinds)}}}) {{{len(kinds) + 1}}}"
+        )
+        self.tables += [table, table]
+        node = self.plain_query()
+        del self.tables[-2:]
+        return Node(node.type, text, children + [node])
+
+    def plain_query(self):
         depth = self.random.choice([1, 2, 2, 3])
         node, kinds, names = self.select(depth)
         style = self.random.random()
         if style < 0.15:
             other, _, _ = self.select(depth - 1, kinds)
-            operator = self.random.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])
-            node = Node("select", "{0} " + operator + " {1}", [node, other])
+            operator = self.random.choice(["UNION", "INTERSECT", "EXCEPT"])
+            operator += self.random.choice(["", " ALL"])
+            text = "{0} " + operator + " {1}"
+            if self.random.random() < 0.3:
+                keys = ", ".join(str(place) for place in range(1, len(kinds) + 1))
+                text = f"({{0}} ORDER BY {keys} LIMIT 5) {operator} ({{1}})"
+            node = Node("select", text, [node, other])
         elif style < 0.25:
             self.names += 1
             scope = [Node(kind, f"q{self.names}.{name}") for kind, name in zip(kinds, names)]

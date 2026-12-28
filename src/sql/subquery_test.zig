@@ -172,6 +172,8 @@ test "a function runs its query with the arguments" {
     try session.expect("SELECT name_of(2), name_of(3), name_of(99)", "b|c|NULL");
     try session.expect("SELECT rows_above(15), rows_above(100)", "2|0");
     try session.expect("SELECT top()", "3");
+    // A function does not see the WITH queries of the statement.
+    try session.expect("WITH n AS (SELECT 9 AS id, 5 AS x) SELECT top(), id FROM n", "3|9");
     try session.expect("SELECT at(0), at(2), at(9)", "a|c|NULL");
     try session.expect("SELECT n(2), n(6)", "20|NULL");
     try session.expect("SELECT own_column(2)", "4");

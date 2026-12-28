@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const tokenizer = @import("tokenizer.zig");
 const Token = tokenizer.Token;
@@ -53,6 +54,10 @@ pub const Parser = struct {
     height: u32 = 0,
     /// The tables of the FROM that is being read.
     tables_count: u32 = 0,
+    /// Where each `(` of the tokens is closed, once something has asked for that.
+    closing: []const u32 = &.{},
+    /// How many queries in FROM have no name of their own.
+    unnamed_count: u32 = 0,
 
     pub const Error = error{
         ParseFailed,
@@ -327,8 +332,9 @@ pub const Parser = struct {
 
         const t = self.peek();
         const stmt: ast.Stmt = switch (t.type) {
-            .kw_select => .{ .select = try self.parseSelect() },
-            .kw_with => .{ .select = try self.parseSelect() },
+            .kw_select, .kw_with, .kw_values, .kw_table, .left_paren => .{
+                .select = try self.parseSelect(),
+            },
             .kw_insert => .{ .insert = try self.parseInsert() },
             .kw_update => .{ .update = try self.parseUpdate() },
             .kw_delete => .{ .delete = try self.parseDelete() },
@@ -409,44 +415,170 @@ pub const Parser = struct {
 
     // ── SELECT ──────────────────────────
 
+    /// Whether what begins at a token is a query. `(SELECT 1) UNION (SELECT 2)` is one, and
+    /// `(SELECT 1) + 1` is an expression.
+    fn isQueryAt(self: *Parser, first: usize) Error!bool {
+        var place = first;
+        while (self.tokens[place].type == .left_paren) place += 1;
+        const is_query = switch (self.tokens[place].type) {
+            .kw_select, .kw_with => true,
+            .kw_values => self.tokens[place + 1].type == .left_paren,
+            .kw_table => self.tokens[place + 1].type != .right_paren,
+            else => false,
+        };
+        if (!is_query) return false;
+        while (place > first) {
+            place -= 1;
+            const next = self.tokens[@min(try self.closingOf(place) + 1, self.tokens.len - 1)];
+            switch (next.type) {
+                .right_paren, .kw_order, .kw_limit, .kw_offset, .kw_for => {},
+                .kw_union, .kw_intersect, .kw_except => {},
+                else => if (!std.ascii.eqlIgnoreCase(self.lexeme(next), "fetch")) return false,
+            }
+        }
+        return true;
+    }
+
+    /// The place of the `)` for the `(` at a place, or the last token if there is none.
+    fn closingOf(self: *Parser, place: usize) Error!usize {
+        if (self.closing.len == 0) {
+            const last: u32 = @intCast(self.tokens.len - 1);
+            const closing = try self.alloc().alloc(u32, self.tokens.len);
+            @memset(closing, last);
+            var open: std.ArrayList(u32) = .empty;
+            for (self.tokens, 0..) |token, i| switch (token.type) {
+                .left_paren => try open.append(self.alloc(), @intCast(i)),
+                .right_paren => closing[open.pop() orelse continue] = @intCast(i),
+                else => {},
+            };
+            self.closing = closing;
+        }
+        assert(self.tokens[place].type == .left_paren);
+        return self.closing[place];
+    }
+
+    /// Whether a query comes, also one in parentheses.
+    fn peekIsQuery(self: *Parser) Error!bool {
+        const place: usize = self.pos;
+        return self.isQueryAt(if (self.check(.left_paren)) place + 1 else place);
+    }
+
+    /// A query with all that belongs to it: `[WITH ...] SELECT ... [UNION ...] [ORDER BY ...]`.
     fn parseSelect(self: *Parser) Error!ast.SelectStmt {
         try self.enter();
         defer self.depth -= 1;
-        var stmt = ast.SelectStmt{};
-        const a = self.alloc();
+        const start = self.peek();
+        var with: ast.SelectStmt = .{};
+        if (self.match(.kw_with)) try self.parseWith(&with);
 
-        // Parse optional WITH clause (CTEs) — applies to the whole compound select
-        var ctes: []const ast.CteDefinition = &.{};
-        var recursive = false;
-        if (self.match(.kw_with)) {
-            if (self.match(.kw_recursive)) {
-                recursive = true;
-            }
-            var cte_list = std.ArrayListUnmanaged(ast.CteDefinition).empty;
-            while (true) {
-                try self.checkParts(cte_list.items.len, "a WITH can have {d} queries at most");
-                cte_list.append(a, try self.parseCteDefinition()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            ctes = cte_list.toOwnedSlice(a) catch return error.OutOfMemory;
+        const is_in_parentheses = self.check(.left_paren);
+        var stmt = try self.parseQueryPart();
+        if (self.peekIsSetOpKeyword()) {
+            stmt = try self.asPart(stmt);
+            stmt.set_operation = try self.parseSetOperations();
+        }
+        if (with.ctes.len > 0) {
+            // Two WITH of one query: `WITH a AS (...) (WITH b AS (...) SELECT ...)`.
+            if (stmt.ctes.len > 0) stmt = try self.asRows(stmt);
+            stmt.ctes = with.ctes;
+            stmt.recursive = with.recursive;
         }
 
-        stmt.ctes = ctes;
-        stmt.recursive = recursive;
-
-        // Parse the core SELECT body (without ORDER BY / LIMIT for compound queries)
-        stmt = try self.parseSelectBody(stmt);
-
-        stmt.set_operation = try self.parseSetOperations();
-
-        // ORDER BY and LIMIT/OFFSET apply to the entire compound query
+        // ORDER BY and LIMIT belong to the whole query. After a query in parentheses, they are its
+        // own too, so it can have each of them once.
+        if (is_in_parentheses and stmt.order_by.len > 0 and self.check(.kw_order)) {
+            return self.refuse(start, syntax_error, "a query can have one ORDER BY", .{});
+        }
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
             stmt.order_by = try self.parseOrderByItems();
         }
-
         try self.parseSelectLimit(&stmt);
+        try self.parseLockingClauses(&stmt);
+        return stmt;
+    }
 
+    /// The queries of WITH.
+    fn parseWith(self: *Parser, stmt: *ast.SelectStmt) Error!void {
+        stmt.recursive = self.match(.kw_recursive);
+        var ctes: std.ArrayList(ast.CteDefinition) = .empty;
+        while (true) {
+            try self.checkParts(ctes.items.len, "a WITH can have {d} queries at most");
+            try ctes.append(self.alloc(), try self.parseCteDefinition());
+            if (!self.match(.comma)) break;
+        }
+        stmt.ctes = ctes.items;
+    }
+
+    /// One query of a set operation, or a whole one: `SELECT ...` up to its ORDER BY, `VALUES ...`,
+    /// `TABLE name`, or a query in parentheses.
+    fn parseQueryPart(self: *Parser) Error!ast.SelectStmt {
+        if (self.match(.left_paren)) {
+            const stmt = try self.parseSelect();
+            _ = try self.expect(.right_paren);
+            return stmt;
+        }
+        if (self.match(.kw_values)) return self.rowsOf(try self.arena.create(ast.TableRef, .{
+            .values_table = .{ .rows = try self.parseRows(), .alias = values_name },
+        }));
+        if (self.match(.kw_table)) return self.rowsOf(try self.arena.create(ast.TableRef, .{
+            .table_name = .{ .name = try self.expectIdentifier() },
+        }));
+        return self.parseSelectBody(.{});
+    }
+
+    /// The name that PostgreSQL gives the rows of a VALUES that has none.
+    const values_name = "*VALUES*";
+
+    fn rowsOf(self: *Parser, table: *const ast.TableRef) Error!ast.SelectStmt {
+        const columns = try self.arena.dupeSlice(ast.ResultColumn, &.{.all_columns});
+        return .{ .columns = columns, .from = table };
+    }
+
+    /// `SELECT * FROM (stmt)`, for a place where a query cannot have clauses of its own.
+    fn asRows(self: *Parser, stmt: ast.SelectStmt) Error!ast.SelectStmt {
+        return self.rowsOf(try self.arena.create(ast.TableRef, .{ .subquery = .{
+            .select = try self.arena.create(ast.SelectStmt, stmt),
+            .alias = try self.unnamed(),
+        } }));
+    }
+
+    /// `stmt` as one of the queries that UNION, INTERSECT or EXCEPT puts together.
+    fn asPart(self: *Parser, stmt: ast.SelectStmt) Error!ast.SelectStmt {
+        const is_plain = stmt.ctes.len == 0 and stmt.set_operation == null and
+            stmt.order_by.len == 0 and stmt.limit == null and stmt.offset == null and
+            stmt.locking_clauses.len == 0;
+        return if (is_plain) stmt else self.asRows(stmt);
+    }
+
+    /// A name for a query in FROM that has none. The first one is as in PostgreSQL.
+    fn unnamed(self: *Parser) Error![]const u8 {
+        self.unnamed_count += 1;
+        const text = "unnamed_subquery";
+        if (self.unnamed_count == 1) return text;
+        return std.fmt.allocPrint(self.alloc(), text ++ "_{d}", .{self.unnamed_count - 1});
+    }
+
+    /// `(a, b), (c, d)`, after VALUES.
+    fn parseRows(self: *Parser) Error![]const []const *const ast.Expr {
+        const a = self.alloc();
+        var rows: std.ArrayList([]const *const ast.Expr) = .empty;
+        while (true) {
+            _ = try self.expect(.left_paren);
+            var row: std.ArrayList(*const ast.Expr) = .empty;
+            while (!self.check(.right_paren)) {
+                try row.append(a, try self.parseExpr(0));
+                if (!try self.matchComma()) break;
+            }
+            _ = try self.expect(.right_paren);
+            try rows.append(a, row.items);
+            if (!self.match(.comma)) return rows.items;
+        }
+    }
+
+    /// FOR UPDATE, FOR SHARE and the like, and a LIMIT behind them.
+    fn parseLockingClauses(self: *Parser, stmt: *ast.SelectStmt) Error!void {
+        const a = self.alloc();
         // Parse FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE
         var locking_clauses = std.ArrayListUnmanaged(ast.LockingClause).empty;
         while (self.peek().type == .kw_for) {
@@ -494,10 +626,8 @@ pub const Parser = struct {
         if (locking_clauses.items.len > 0) {
             stmt.locking_clauses = locking_clauses.toOwnedSlice(a) catch return error.OutOfMemory;
             // PostgreSQL takes the limit after the lock too: FOR UPDATE SKIP LOCKED LIMIT 1.
-            try self.parseSelectLimit(&stmt);
+            try self.parseSelectLimit(stmt);
         }
-
-        return stmt;
     }
 
     /// UNION [ALL], INTERSECT and EXCEPT with the queries behind them, in the order of the text.
@@ -509,9 +639,8 @@ pub const Parser = struct {
             const text = "{d} queries at most can be put together with UNION, INTERSECT and EXCEPT";
             try self.checkParts(sides.items.len + 1, text);
             const op = try self.parseSetOpKeyword();
-            // Parse the right-hand SELECT body (no CTEs, no ORDER BY / LIMIT)
             const query = try a.create(ast.SelectStmt);
-            query.* = try self.parseSelectBody(.{});
+            query.* = try self.asPart(try self.parseQueryPart());
             try sides.append(a, .{ .op = op, .query = query });
         }
         // Each query has the operation that follows it.
@@ -574,6 +703,9 @@ pub const Parser = struct {
                 } else {
                     _ = self.matchWord("only");
                 }
+            } else if (self.check(.kw_limit) or self.check(.kw_offset) or self.checkWord("fetch")) {
+                const text = "a query can have one LIMIT and one OFFSET";
+                return self.refuse(self.peek(), syntax_error, text, .{});
             } else {
                 return;
             }
@@ -757,14 +889,15 @@ pub const Parser = struct {
 
     /// Consume and return the set operation type.
     fn parseSetOpKeyword(self: *Parser) Error!ast.SetOpType {
-        if (self.match(.kw_union)) {
-            if (self.match(.kw_all)) return .union_all;
-            return .@"union";
-        }
-        if (self.match(.kw_intersect)) return .intersect;
-        if (self.match(.kw_except)) return .except;
-        try self.addError(self.peek(), "expected UNION, INTERSECT, or EXCEPT");
-        return error.ParseFailed;
+        const word = self.advance().type;
+        const has_all = self.match(.kw_all);
+        if (!has_all) _ = self.match(.kw_distinct);
+        return switch (word) {
+            .kw_union => if (has_all) .union_all else .@"union",
+            .kw_intersect => if (has_all) .intersect_all else .intersect,
+            .kw_except => if (has_all) .except_all else .except,
+            else => unreachable, // `peekIsSetOpKeyword` has seen it.
+        };
     }
 
     /// Parse a single CTE definition: name [(col1, col2, ...)] AS (SELECT ...)
@@ -785,6 +918,11 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.kw_as);
+        // The rows of a WITH query are always kept, and made as far as something reads them. That
+        // gives the answer of both.
+        if (self.match(.kw_not)) {
+            try self.expectWord("MATERIALIZED");
+        } else _ = self.matchWord("MATERIALIZED");
         _ = try self.expect(.left_paren);
         const select = try self.parseSelect();
         _ = try self.expect(.right_paren);
@@ -860,10 +998,8 @@ pub const Parser = struct {
 
         const expr = try self.parseExpr(0);
         var alias: ?[]const u8 = null;
-        if (self.match(.kw_as)) {
+        if (self.match(.kw_as) or self.check(.identifier) or self.check(.quoted_identifier)) {
             alias = try self.expectIdentifier();
-        } else if (self.peek().type == .identifier) {
-            alias = self.lexeme(self.advance());
         }
         return .{ .expr = .{ .value = expr, .alias = alias } };
     }
@@ -903,8 +1039,8 @@ pub const Parser = struct {
 
     /// `[AS] name [(column, ...)]`, or nothing.
     fn parseTableAlias(self: *Parser) Error!TableAlias {
-        const next = self.peek().type;
-        const is_name = next == .identifier or next == .quoted_identifier;
+        const is_fetch = self.checkWord("fetch"); // FETCH FIRST 1 ROW ONLY
+        const is_name = self.check(.identifier) and !is_fetch or self.check(.quoted_identifier);
         if (!self.match(.kw_as) and !is_name) return .{};
         const name = try self.expectIdentifier();
         if (!self.match(.left_paren)) return .{ .name = name };
@@ -922,6 +1058,18 @@ pub const Parser = struct {
         if (count >= parts_max) return self.refuse(self.peek(), too_complex, text, .{parts_max});
     }
 
+    /// The rows of a query that is nothing but VALUES.
+    fn rowsOfValues(stmt: *const ast.SelectStmt) ?[]const []const *const ast.Expr {
+        const from = stmt.from orelse return null;
+        if (from.* != .values_table or stmt.columns[0] != .all_columns) return null;
+        const has_more = stmt.columns.len > 1 or stmt.joins.len > 0 or stmt.where != null or
+            stmt.distinct or stmt.group_by.len > 0 or stmt.group_by_spec != null or
+            stmt.having != null or stmt.order_by.len > 0 or stmt.limit != null or
+            stmt.offset != null or stmt.ctes.len > 0 or stmt.set_operation != null or
+            stmt.window_defs.len > 0;
+        return if (has_more or stmt.locking_clauses.len > 0) null else from.values_table.rows;
+    }
+
     fn parseTableRef(self: *Parser) Error!*const ast.TableRef {
         try self.enter();
         defer self.depth -= 1;
@@ -931,74 +1079,25 @@ pub const Parser = struct {
         const is_lateral = self.match(.kw_lateral);
 
         if (self.match(.left_paren)) {
-            // Check for VALUES table expression first
-            if (self.check(.kw_values)) {
-                _ = self.advance(); // consume kw_values
-                const a = self.arena.allocator();
-                var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-
-                // Parse rows: (expr, expr), (expr, expr), ...
-                while (true) {
-                    _ = try self.expect(.left_paren);
-                    var row_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                    if (!self.check(.right_paren)) {
-                        while (true) {
-                            const expr = try self.parseExpr(0);
-                            row_exprs.append(a, expr) catch return error.OutOfMemory;
-                            if (!self.match(.comma)) break;
-                        }
-                    }
-                    _ = try self.expect(.right_paren);
-                    rows.append(
-                        a,
-                        row_exprs.toOwnedSlice(a) catch return error.OutOfMemory,
-                    ) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-
-                // Closing ) for the subquery wrapper
+            if (try self.isQueryAt(self.pos)) {
+                const stmt = try self.parseSelect();
                 _ = try self.expect(.right_paren);
-
                 const alias = try self.parseTableAlias();
-                const alias_name = alias.name orelse try self.expectIdentifier(); // Fails.
-
-                const values_ref = self.arena.create(ast.TableRef, .{
-                    .values_table = .{
-                        .rows = rows.toOwnedSlice(a) catch return error.OutOfMemory,
-                        .alias = alias_name,
-                        .column_names = alias.column_names,
-                    },
-                }) catch return error.OutOfMemory;
-
-                // Check for MATCH_RECOGNIZE
-                if (self.check(.kw_match_recognize)) {
-                    _ = self.advance(); // consume kw_match_recognize
-                    return self.parseMatchRecognize(values_ref);
-                }
-
-                return values_ref;
-            }
-
-            if (self.check(.kw_select)) {
-                const select = try self.parseSelect();
-                _ = try self.expect(.right_paren);
-                _ = self.match(.kw_as);
-                const alias = try self.expectIdentifier();
-                const sel_ptr = self.arena.create(
-                    ast.SelectStmt,
-                    select,
-                ) catch return error.OutOfMemory;
-                const subquery_ref = self.arena.create(ast.TableRef, .{
-                    .subquery = .{ .select = sel_ptr, .alias = alias, .is_lateral = is_lateral },
-                }) catch return error.OutOfMemory;
-
-                // Check for MATCH_RECOGNIZE
-                if (self.check(.kw_match_recognize)) {
-                    _ = self.advance(); // consume kw_match_recognize
-                    return self.parseMatchRecognize(subquery_ref);
-                }
-
-                return subquery_ref;
+                const name = alias.name orelse try self.unnamed();
+                const ref: ast.TableRef = if (rowsOfValues(&stmt)) |rows| .{ .values_table = .{
+                    .rows = rows,
+                    .alias = name,
+                    .column_names = alias.column_names,
+                    .is_lateral = is_lateral,
+                } } else .{ .subquery = .{
+                    .select = try self.arena.create(ast.SelectStmt, stmt),
+                    .alias = name,
+                    .column_names = alias.column_names,
+                    .is_lateral = is_lateral,
+                } };
+                const table = try self.arena.create(ast.TableRef, ref);
+                if (!self.match(.kw_match_recognize)) return table;
+                return self.parseMatchRecognize(table);
             }
             const start = self.peek();
             const joined = try self.parseJoinedTables();
@@ -1063,13 +1162,7 @@ pub const Parser = struct {
             return func_ref;
         }
 
-        // Regular table name
-        var alias: ?[]const u8 = null;
-        if (self.match(.kw_as)) {
-            alias = try self.expectIdentifier();
-        } else if (self.peek().type == .identifier and !self.peekIsClauseKeyword()) {
-            alias = self.lexeme(self.advance());
-        }
+        const alias = try self.parseTableAlias();
 
         var tablesample: ?ast.TableSample = null;
         if (self.match(.kw_tablesample)) {
@@ -1077,8 +1170,15 @@ pub const Parser = struct {
         }
 
         const table_ref = self.arena.create(ast.TableRef, .{
-            .table_name = .{ .name = name, .alias = alias, .tablesample = tablesample },
+            .table_name = .{ .name = name, .alias = alias.name, .tablesample = tablesample },
         }) catch return error.OutOfMemory;
+        if (alias.column_names.len > 0) {
+            return self.arena.create(ast.TableRef, .{ .subquery = .{
+                .select = try self.arena.create(ast.SelectStmt, try self.rowsOf(table_ref)),
+                .alias = alias.name.?,
+                .column_names = alias.column_names,
+            } });
+        }
 
         // Check for MATCH_RECOGNIZE
         if (self.check(.kw_match_recognize)) {
@@ -1511,13 +1611,13 @@ pub const Parser = struct {
 
         const table = try self.expectIdentifier();
 
-        var columns = if (self.peekIsQuery()) null else try self.parseColumnNames();
+        const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
+        var columns = if (has_columns) try self.parseColumnNames() else null;
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
         var query: ?*const ast.SelectStmt = null;
-        if (self.peekIsQuery()) {
-            const is_in_parentheses = self.match(.left_paren);
+        // VALUES can have DEFAULT here, so it is no query.
+        if (!self.check(.kw_values) and try self.peekIsQuery()) {
             query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
-            if (is_in_parentheses) _ = try self.expect(.right_paren);
         } else if (columns == null and self.match(.kw_default)) {
             // One row without any value of its own.
             _ = try self.expect(.kw_values);
@@ -1589,12 +1689,6 @@ pub const Parser = struct {
     }
 
     /// `(a, b)`, or null if there is no parenthesis.
-    /// Whether a SELECT comes, also one in parentheses.
-    fn peekIsQuery(self: *Parser) bool {
-        const place: u32 = @intFromBool(self.check(.left_paren));
-        return self.checkAhead(.kw_select, place) or self.checkAhead(.kw_with, place);
-    }
-
     fn parseColumnNames(self: *Parser) Error!?[]const []const u8 {
         if (!self.match(.left_paren)) return null;
         var names: std.ArrayList([]const u8) = .empty;
@@ -4412,7 +4506,7 @@ pub const Parser = struct {
             },
             .left_paren => {
                 _ = self.advance();
-                if (self.check(.kw_select)) {
+                if (try self.isQueryAt(self.pos)) {
                     const sel = try self.parseSelect();
                     _ = try self.expect(.right_paren);
                     const sel_ptr = self.arena.create(
@@ -4929,8 +5023,7 @@ pub const Parser = struct {
 
     fn parseArrayConstructor(self: *Parser) Error!*const ast.Expr {
         _ = try self.expect(.kw_array);
-        if (self.check(.left_paren) and self.checkAhead(.kw_select, 1)) {
-            _ = self.advance();
+        if (self.match(.left_paren)) {
             const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
             _ = try self.expect(.right_paren);
             return self.arena.create(ast.Expr, .{ .array_subquery = query });
@@ -5095,7 +5188,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
 
         // IN (SELECT ...) — subquery in list
-        if (self.check(.kw_select)) {
+        if (try self.isQueryAt(self.pos)) {
             const sel = try self.parseSelect();
             _ = try self.expect(.right_paren);
             const sel_ptr = try self.arena.create(ast.SelectStmt, sel);

@@ -296,6 +296,11 @@ pub const PlanNode = union(enum) {
     pub const SubqueryScan = struct {
         input: *const PlanNode,
         alias: []const u8,
+        /// The WITH queries that only `input` can read.
+        ctes: []const CtePlan = &.{},
+        /// New names for the first columns.
+        column_names: []const []const u8 = &.{},
+        locking_clauses: []const ast.LockingClause = &.{},
     };
 
     pub const ProjectColumn = struct {
@@ -410,7 +415,10 @@ pub const PlanNode = union(enum) {
 pub const CtePlan = struct {
     name: []const u8,
     plan: *const PlanNode,
+    /// The WITH queries that only this one can read.
+    ctes: []const CtePlan = &.{},
     column_names: []const []const u8 = &.{},
+    locking_clauses: []const ast.LockingClause = &.{},
     /// True if this CTE is recursive (WITH RECURSIVE and self-referencing).
     recursive: bool = false,
     /// Optional CYCLE clause for cycle detection (SQL:1999).
@@ -858,10 +866,14 @@ pub const PlanError = error{
 pub const Planner = struct {
     arena: *ast.AstArena,
     schema: SchemaProvider,
-    /// The columns of the WITH queries that can be read here.
-    ctes: std.StringHashMapUnmanaged([]const ColumnRef) = .empty,
+    /// The columns of the WITH queries that can be read here, the innermost last.
+    ctes: std.ArrayList(Cte) = .empty,
+    /// The WITH queries of the statement around this query, which runs for a row of that one.
+    common: ?*const with_query.CommonTable = null,
     /// Why the statement has no plan, after an error.
     mistake: ?Mistake = null,
+
+    const Cte = struct { name: []const u8, columns: []const ColumnRef };
 
     pub const Mistake = struct {
         sqlstate: *const [5:0]u8,
@@ -943,26 +955,34 @@ pub const Planner = struct {
     // ── SELECT planning ───────────────────────
 
     fn planSelect(self: *Planner, stmt: ast.SelectStmt) PlanError!LogicalPlan {
-        const alloc = self.arena.allocator();
-        const ctes = try alloc.alloc(CtePlan, stmt.ctes.len);
+        return self.planWith(&stmt, null);
+    }
+
+    /// `recursive` is as for `select_plan.planQuery`.
+    fn planWith(
+        self: *Planner,
+        stmt: *const ast.SelectStmt,
+        recursive: ?*const ast.CteDefinition,
+    ) PlanError!LogicalPlan {
+        const ctes_len = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(ctes_len);
+        const ctes = try self.arena.allocator().alloc(CtePlan, stmt.ctes.len);
         for (ctes, stmt.ctes) |*to, *cte| {
             const is_recursive = stmt.recursive and with_query.readsItself(cte);
-            const node = try select_plan.planQuery(
-                self,
-                cte.select,
-                if (is_recursive) cte else null,
-            );
+            const query = try self.planWith(cte.select, if (is_recursive) cte else null);
             to.* = .{
                 .name = cte.name,
-                .plan = node,
+                .plan = query.root,
+                .ctes = query.ctes,
                 .column_names = cte.column_names,
+                .locking_clauses = query.locking_clauses,
                 .recursive = is_recursive,
                 .cycle = cte.cycle,
             };
-            if (!is_recursive) try self.addCte(cte, node);
+            try self.addCte(cte, query.root);
         }
         return .{
-            .root = try select_plan.planQuery(self, &stmt, null),
+            .root = try select_plan.planQuery(self, stmt, recursive),
             .plan_type = .select_query,
             .ctes = ctes,
             .locking_clauses = stmt.locking_clauses,
@@ -990,7 +1010,21 @@ pub const Planner = struct {
                 columns[own.len + 1] = .{ .table = cte.name, .column = path, .col_type = .array };
             }
         }
-        try self.ctes.put(alloc, cte.name, columns);
+        try self.ctes.append(alloc, .{ .name = cte.name, .columns = columns });
+    }
+
+    fn findCte(self: *const Planner, name: []const u8) Allocator.Error!?[]const ColumnRef {
+        var i = self.ctes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.ctes.items[i].name, name)) return self.ctes.items[i].columns;
+        }
+        const table = with_query.CommonTable.find(self.common, name) orelse return null;
+        const columns = try self.arena.allocator().alloc(ColumnRef, table.columns.len);
+        for (columns, table.columns, table.types) |*to, column, col_type| {
+            to.* = .{ .table = name, .column = column, .col_type = col_type };
+        }
+        return columns;
     }
 
     pub fn planTableRef(self: *Planner, ref: *const ast.TableRef) PlanError!*const PlanNode {
@@ -1000,7 +1034,7 @@ pub const Planner = struct {
                 const alloc = self.arena.allocator();
 
                 // A WITH query comes before a table with the same name.
-                if (self.ctes.get(tn.name)) |cte_columns| {
+                if (try self.findCte(tn.name)) |cte_columns| {
                     return self.createNode(.{ .scan = .{
                         .table = tn.name,
                         .alias = tn.alias,
@@ -1133,12 +1167,14 @@ pub const Planner = struct {
                 } });
             },
             .subquery => |sq| {
-                // Plan the subquery as a nested SELECT
-                const sub_plan = try self.planSelect(sq.select.*);
-                const input = sub_plan.root;
-                return self.createNode(.{
-                    .subquery_scan = .{ .input = input, .alias = sq.alias },
-                });
+                const query = try self.planWith(sq.select, null);
+                return self.createNode(.{ .subquery_scan = .{
+                    .input = query.root,
+                    .alias = sq.alias,
+                    .ctes = query.ctes,
+                    .column_names = sq.column_names,
+                    .locking_clauses = query.locking_clauses,
+                } });
             },
             .table_function => |tf| {
                 return self.createNode(.{ .table_function_scan = .{
@@ -1367,9 +1403,9 @@ pub fn planColumns(
     node: *const PlanNode,
 ) Allocator.Error![]const ColumnRef {
     switch (node.*) {
-        .scan => |s| return withTable(arena, s.columns, s.alias orelse s.table),
+        .scan => |s| return withTable(arena, s.columns, s.alias orelse s.table, &.{}),
         .subquery_scan => |s| {
-            return withTable(arena, try planColumns(arena, s.input), s.alias);
+            return withTable(arena, try planColumns(arena, s.input), s.alias, s.column_names);
         },
         .table_function_scan => |function| {
             const names = try tableFunctionColumns(arena, function);
@@ -1413,9 +1449,13 @@ fn withTable(
     arena: Allocator,
     columns: []const ColumnRef,
     table: []const u8,
+    names: []const []const u8,
 ) Allocator.Error![]const ColumnRef {
     const result = try arena.dupe(ColumnRef, columns);
-    for (result) |*column| column.table = table;
+    for (result, 0..) |*column, i| {
+        column.table = table;
+        if (i < names.len) column.column = names[i];
+    }
     return result;
 }
 
@@ -1517,7 +1557,9 @@ fn setOpDisplayName(op: ast.SetOpType) []const u8 {
         .@"union" => "Union",
         .union_all => "Union All",
         .intersect => "Intersect",
+        .intersect_all => "Intersect All",
         .except => "Except",
+        .except_all => "Except All",
     };
     std.debug.assert(name.len > 0);
     std.debug.assert(name[0] >= 'A' and name[0] <= 'Z');
