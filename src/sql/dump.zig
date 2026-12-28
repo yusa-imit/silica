@@ -663,14 +663,13 @@ pub const Dump = struct {
 
     fn writeEnumType(self: *Dump, name: []const u8) !void {
         self.object = name;
-        const info = try self.db.catalog.getEnumType(name);
-        defer info.deinit();
+        const enumeration = try self.db.catalog.getEnumType(name);
         try self.out.writeAll("\nCREATE TYPE ");
         try self.writeName(name);
         try self.out.writeAll(" AS ENUM (");
-        for (info.values, 0..) |value, i| {
+        for (enumeration.labels, 0..) |label, i| {
             if (i > 0) try self.out.writeAll(", ");
-            try self.writeStoredLiteral(value);
+            try self.writeText(label.text);
         }
         try self.out.writeAll(");\n");
     }
@@ -933,17 +932,10 @@ pub const Dump = struct {
     }
 
     fn writeText(self: *Dump, text: []const u8) !void {
-        try self.out.writeAll("'");
-        var parts = std.mem.splitScalar(u8, text, '\'');
-        try self.out.writeAll(parts.first());
-        while (parts.next()) |part| {
-            try self.out.writeAll("''");
-            try self.out.writeAll(part);
-        }
-        try self.out.writeAll("'");
+        return writeLiteral(self.out, text);
     }
 
-    /// The labels of an enum type and the options of a role are stored with their quotes.
+    /// The options of a role are stored with their quotes.
     fn writeStoredLiteral(self: *Dump, literal: []const u8) !void {
         const has_quotes = literal.len >= 2 and literal[0] == '\'' and
             literal[literal.len - 1] == '\'';
@@ -986,9 +978,32 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             try writeUpper(out, @tagName(found));
             if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
         },
+        .@"enum" => {
+            const name = modifier.enumeration.?.name;
+            const quote = if (tokenizer.isPlainName(name)) "" else "\"";
+            try out.print("{s}{s}{s}", .{ quote, name, quote });
+        },
         .untyped => unreachable,
         else => |found| try writeUpper(out, @tagName(found)),
     }
+}
+
+/// A text as a statement has it, in quotes.
+pub fn quotedText(gpa: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(gpa);
+    writeLiteral(&out.writer, text) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeLiteral(out: *Writer, text: []const u8) Writer.Error!void {
+    try out.writeAll("'");
+    var parts = std.mem.splitScalar(u8, text, '\'');
+    try out.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try out.writeAll("''");
+        try out.writeAll(part);
+    }
+    try out.writeAll("'");
 }
 
 fn writeUpper(out: *Writer, text: []const u8) Writer.Error!void {
@@ -1171,6 +1186,25 @@ test "a dump makes columns that got another type again" {
         \\  ALTER e TYPE TEXT, ADD COLUMN f TIMESTAMP(3) DEFAULT '2024-01-02 03:04:05';
         \\ALTER TABLE t ALTER e TYPE NUMERIC USING e::NUMERIC, ALTER f TYPE TIMESTAMPTZ(0);
         \\INSERT INTO t (e) VALUES (7);
+    );
+}
+
+test "a dump makes enum types and their columns again" {
+    try expectRoundTrip(
+        \\CREATE TYPE mood AS ENUM ('sad', 'it''s ok');
+        \\CREATE TYPE "Two words" AS ENUM ('A', '');
+        \\CREATE TYPE nothing AS ENUM ();
+        \\CREATE TABLE t (id INTEGER, m mood DEFAULT 'sad' CHECK (m <> 'it''s ok') UNIQUE,
+        \\  k "Two words"[] DEFAULT (ARRAY['A', '']::"Two words"[]), n nothing,
+        \\  o mood GENERATED ALWAYS AS (CASE WHEN id = 1 THEN 'sad' ELSE m END) STORED);
+        \\INSERT INTO t (id) VALUES (1), (2) ON CONFLICT DO NOTHING;
+        \\INSERT INTO t (id, m, k) VALUES (3, NULL, '{NULL,"",A}'), (4, NULL, '{}');
+        \\CREATE INDEX i ON t (o, m);
+        \\CREATE VIEW v AS SELECT id, m = 'sad' AS is_sad FROM t WHERE k <> '{}';
+        \\CREATE FUNCTION f(n INTEGER) RETURNS TEXT LANGUAGE sql
+        \\  AS 'SELECT m::text FROM t WHERE id = n AND m = ''sad''';
+        \\CREATE TRIGGER note AFTER INSERT ON t FOR EACH ROW WHEN (NEW.m = 'sad')
+        \\  AS 'INSERT INTO t VALUES (NEW.id + 10, ''it''''s ok'')';
     );
 }
 

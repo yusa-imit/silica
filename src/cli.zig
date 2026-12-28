@@ -776,7 +776,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .boolean => |v| allocator.dupe(u8, if (v) "TRUE" else "FALSE") catch null,
         .date => |v| executor.formatDate(allocator, v) catch null,
         .time => |v| executor.formatTime(allocator, v) catch null,
-        .timestamp, .timestamptz => cast.format(allocator, val) catch null,
+        .timestamp, .timestamptz, .@"enum" => cast.format(allocator, val) catch null,
         .interval => |v| executor.formatInterval(allocator, v) catch null,
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
@@ -976,7 +976,7 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
-        .timestamp, .timestamptz => {
+        .timestamp, .timestamptz, .@"enum" => {
             const s = cast.format(allocator, val) catch return;
             defer allocator.free(s);
             obj.addString(key, s) catch {};
@@ -1189,8 +1189,11 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
                 .{ t.name, t.values.len },
             ) catch {};
         },
+        .alter_type => |t| {
+            writer.print("Parsed: ALTER TYPE {s}\n", .{t.name}) catch {};
+        },
         .drop_type => |t| {
-            writer.print("Parsed: DROP TYPE {s}\n", .{t.name}) catch {};
+            writer.print("Parsed: DROP TYPE {s}\n", .{t.names[0]}) catch {};
         },
         .create_domain => |d| {
             writer.print("Parsed: CREATE DOMAIN {s} AS {any}\n", .{ d.name, d.base_type }) catch {};

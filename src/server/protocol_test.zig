@@ -1060,3 +1060,29 @@ test "a parameter has the type of its argument" {
         \\.. ab|2024-02-29|2 ; C SELECT 1 ; Z I
     );
 }
+
+test "a client gets the values of an enum as texts, and sends them so" {
+    try expectTranscript(
+        \\Q CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (id INTEGER, m mood, a mood[])
+        \\=> C CREATE TYPE ; C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1, $2, $3)~
+        \\D S 
+        \\B ~~~1,ok,{sad}~
+        \\E 
+        \\S
+        \\=> 1 ; t 20 25 1009 ; n ; 2 ; C INSERT 0 1 ; Z I
+        \\P ~SELECT m, a FROM t WHERE m = $1 OR $2 = ANY (a)~
+        \\D S 
+        \\B ~~~ok,ok~1
+        \\D P
+        \\E 
+        \\S
+        \\=> 1 ; t 25 25 ; T m:25 a:1009 ; 2 ; T m:25:b a:1009:b ; D x6f6b|x000000010000000000000019
+        \\..000000010000000100000003736164 ; C SELECT 1 ; Z I
+        \\P ~SELECT m FROM t WHERE m = $1~
+        \\B ~~~nope~
+        \\E 
+        \\S
+        \\=> 1 ; 2 ; E 22P02 ; Z I
+    );
+}

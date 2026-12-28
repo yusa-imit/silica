@@ -30,6 +30,7 @@ const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
 const array_function = @import("array_function.zig");
 const function_mod = @import("function.zig");
+const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
 const json = @import("json.zig");
@@ -613,6 +614,8 @@ pub const Value = union(enum) {
     tsquery: []const u8, // serialized text search query
     json: []const u8, // the text that a statement gave
     jsonb: []const u8, // as `json.normalized` writes it
+    /// One of the labels of a type that CREATE TYPE has made.
+    @"enum": Label,
     null_value,
 
     pub const Interval = struct {
@@ -728,6 +731,10 @@ pub const Value = union(enum) {
                 .jsonb => |bv| json.order(av, bv),
                 else => .gt,
             },
+            .@"enum" => |av| switch (b) {
+                .@"enum" => |bv| av.order(bv),
+                else => .gt,
+            },
             .null_value => unreachable,
         };
     }
@@ -786,6 +793,10 @@ pub const Value = union(enum) {
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
             .json => |v| .{ .json = try allocator.dupe(u8, v) },
             .jsonb => |v| .{ .jsonb = try allocator.dupe(u8, v) },
+            .@"enum" => |v| .{ .@"enum" = .{
+                .text = try allocator.dupe(u8, v.text),
+                .place = v.place,
+            } },
             else => self,
         };
     }
@@ -802,6 +813,7 @@ pub const Value = union(enum) {
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
             .json, .jsonb => |v| allocator.free(v),
+            .@"enum" => |v| allocator.free(v.text),
             else => {},
         }
     }
@@ -971,6 +983,7 @@ fn serializedValueSize(v: Value) usize {
         .tsvector => |t| s += 4 + t.len,
         .tsquery => |t| s += 4 + t.len,
         .json, .jsonb => |t| s += 4 + t.len,
+        .@"enum" => |label| s += 8 + 4 + label.text.len,
         .null_value => {},
     }
     return s;
@@ -1016,27 +1029,18 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             std.mem.writeInt(i32, buf[pos..][0..4], d, .little);
             pos += 4;
         },
-        .time => |t| {
-            buf[pos] = 0x07;
+        .time, .timestamp, .timestamptz => |micros| {
+            buf[pos] = if (v == .time) 0x07 else if (v == .timestamp) 0x08 else 0x13;
             pos += 1;
-            std.mem.writeInt(i64, buf[pos..][0..8], t, .little);
-            pos += 8;
-        },
-        .timestamp, .timestamptz => |ts| {
-            buf[pos] = if (v == .timestamp) 0x08 else 0x13;
-            pos += 1;
-            std.mem.writeInt(i64, buf[pos..][0..8], ts, .little);
+            std.mem.writeInt(i64, buf[pos..][0..8], micros, .little);
             pos += 8;
         },
         .interval => |iv| {
             buf[pos] = 0x09;
-            pos += 1;
-            std.mem.writeInt(i32, buf[pos..][0..4], iv.months, .little);
-            pos += 4;
-            std.mem.writeInt(i32, buf[pos..][0..4], iv.days, .little);
-            pos += 4;
-            std.mem.writeInt(i64, buf[pos..][0..8], iv.micros, .little);
-            pos += 8;
+            std.mem.writeInt(i32, buf[pos + 1 ..][0..4], iv.months, .little);
+            std.mem.writeInt(i32, buf[pos + 5 ..][0..4], iv.days, .little);
+            std.mem.writeInt(i64, buf[pos + 9 ..][0..8], iv.micros, .little);
+            pos += 17;
         },
         .numeric => |n| {
             buf[pos] = 0x0A;
@@ -1068,6 +1072,13 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos += 4;
             @memcpy(buf[pos..][0..bytes.len], bytes);
             pos += bytes.len;
+        },
+        .@"enum" => |label| {
+            buf[pos] = 0x14;
+            std.mem.writeInt(u64, buf[pos + 1 ..][0..8], label.place, .little);
+            std.mem.writeInt(u32, buf[pos + 9 ..][0..4], @intCast(label.text.len), .little);
+            @memcpy(buf[pos + 13 ..][0..label.text.len], label.text);
+            pos += 13 + label.text.len;
         },
         .null_value => {
             buf[pos] = 0x00;
@@ -1168,16 +1179,12 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
         },
         0x09 => { // interval
             if (pos + 16 > data.len) return error.InvalidRowData;
-            const months = std.mem.readInt(i32, data[pos..][0..4], .little);
-            pos += 4;
-            const days = std.mem.readInt(i32, data[pos..][0..4], .little);
-            pos += 4;
-            const micros = std.mem.readInt(i64, data[pos..][0..8], .little);
-            pos += 8;
-            return .{
-                .value = .{ .interval = .{ .months = months, .days = days, .micros = micros } },
-                .bytes_read = pos - start,
+            const interval: Value.Interval = .{
+                .months = std.mem.readInt(i32, data[pos..][0..4], .little),
+                .days = std.mem.readInt(i32, data[pos + 4 ..][0..4], .little),
+                .micros = std.mem.readInt(i64, data[pos + 8 ..][0..8], .little),
             };
+            return .{ .value = .{ .interval = interval }, .bytes_read = pos + 16 - start };
         },
         0x0A => { // numeric
             if (pos + 17 > data.len) return error.InvalidRowData;
@@ -1228,9 +1235,14 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
             std.debug.assert(bytesTag(value) == tag);
             return .{ .value = value, .bytes_read = stored.end - start };
         },
-        0x00 => { // null
-            return .{ .value = .null_value, .bytes_read = 1 };
+        0x14 => {
+            if (pos + 8 > data.len) return error.InvalidRowData;
+            const place = std.mem.readInt(u64, data[pos..][0..8], .little);
+            const text = try readLenPrefixed(allocator, data, pos + 8);
+            const label: Label = .{ .text = text.bytes, .place = place };
+            return .{ .value = .{ .@"enum" = label }, .bytes_read = text.end - start };
         },
+        0x00 => return .{ .value = .null_value, .bytes_read = 1 },
         else => return error.InvalidRowData,
     }
 }
@@ -2625,6 +2637,7 @@ noinline fn evalSpecial(
             .tsquery => "tsquery",
             .json => "json",
             .jsonb => "jsonb",
+            .@"enum" => "enum",
             .null_value => "null",
         };
         return Value{ .text = allocator.dupe(u8, type_name) catch return EvalError.OutOfMemory };
@@ -5184,6 +5197,7 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),
         .array => |items| for (items) |item| hashValue(hasher, item),
+        .@"enum" => |label| hasher.update(std.mem.asBytes(&label.place)),
         .null_value => hasher.update("null"),
     }
 }

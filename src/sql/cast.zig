@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const Enumeration = @import("enumeration.zig").Enumeration;
+const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
 const Value = @import("executor.zig").Value;
@@ -53,8 +55,23 @@ pub const Target = struct {
                 .length = target.modifier.length,
                 .precision = target.modifier.precision,
                 .scale = target.modifier.scale,
+                .enumeration = target.modifier.enumeration,
             },
         };
+    }
+
+    /// The type of the elements of an array.
+    pub fn element(array: Target) Target {
+        var modifier = array.modifier;
+        modifier.element = .untyped;
+        return .{ .column_type = array.modifier.element, .modifier = modifier };
+    }
+
+    /// Whether both are types that CREATE TYPE has made, and not the same.
+    pub fn isOtherEnum(a: Target, b: Target) bool {
+        const left = a.modifier.enumeration orelse return false;
+        const right = b.modifier.enumeration orelse return false;
+        return !std.mem.eql(u8, left.name, right.name);
     }
 
     fn dataType(column_type: ColumnType) ?ast.DataType {
@@ -64,13 +81,14 @@ pub const Target = struct {
         };
     }
 
-    /// The type of a value, for a text that is compared with it.
+    /// The type of a value, for a text that is compared with it. A label does not say which enum
+    /// it is one of.
     pub fn ofValue(value: Value) Target {
         if (value != .array) return .{ .column_type = typeOf(value) };
-        const element: ColumnType = for (value.array) |element| {
-            if (element != .null_value) break typeOf(element);
+        const element_type: ColumnType = for (value.array) |found| {
+            if (found != .null_value) break typeOf(found);
         } else .untyped;
-        return .{ .column_type = .array, .modifier = .{ .element = element } };
+        return .{ .column_type = .array, .modifier = .{ .element = element_type } };
     }
 
     pub fn ofColumn(column: *const catalog.ColumnInfo) Target {
@@ -104,7 +122,8 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
             .text => |text| try parseUuid(text),
             else => return Error.TypeError,
         } },
-        .array => .{ .array = try toArray(gpa, value, target.modifier, context) },
+        .array => .{ .array = try toArray(gpa, value, target.element(), context) },
+        .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
         .json => .{ .json = try toJson(gpa, value, context) },
         .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
         .tsvector => .{ .tsvector = try searchText(gpa, value) },
@@ -118,10 +137,9 @@ pub fn isAssignable(from: Target, to: Target) bool {
     const old = from.column_type;
     if (old == .untyped or to.column_type == .untyped) return true;
     if (old == .array and to.column_type == .array) {
-        const element: Target = .{ .column_type = from.modifier.element };
-        return isAssignable(element, .{ .column_type = to.modifier.element });
+        return isAssignable(from.element(), to.element());
     }
-    if (old == to.column_type) return true;
+    if (old == to.column_type) return !from.isOtherEnum(to);
     return switch (to.column_type) {
         .text => true,
         .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
@@ -160,6 +178,7 @@ pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemo
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    if (value == .@"enum" and result == .text) return result;
     const is_kept = if (value == .text)
         keepsText(value.text, result)
     else is_kept: {
@@ -230,6 +249,7 @@ pub fn typeOf(value: Value) ColumnType {
         .tsquery => .tsquery,
         .json => .json,
         .jsonb => .jsonb,
+        .@"enum" => .@"enum",
     };
 }
 
@@ -1038,22 +1058,23 @@ pub fn parseUuid(text: []const u8) Error![16]u8 {
     return bytes;
 }
 
+// ── Enumerations ───────────────────────
+
+/// Spaces and the case of the letters count, as in PostgreSQL.
+fn toLabel(gpa: Allocator, value: Value, enumeration: ?*const Enumeration) Error!Label {
+    const text = switch (value) {
+        .text => |text| text,
+        .@"enum" => |label| label.text,
+        else => return Error.TypeError,
+    };
+    const label = (enumeration orelse return Error.TypeError).find(text) orelse
+        return Error.InvalidValue;
+    return .{ .text = try gpa.dupe(u8, label.text), .place = label.place };
+}
+
 // ── Arrays ────────────────────────
 
-fn toArray(
-    gpa: Allocator,
-    value: Value,
-    modifier: TypeModifier,
-    context: Context,
-) Error![]Value {
-    const element: Target = .{
-        .column_type = modifier.element,
-        .modifier = .{
-            .length = modifier.length,
-            .precision = modifier.precision,
-            .scale = modifier.scale,
-        },
-    };
+fn toArray(gpa: Allocator, value: Value, element: Target, context: Context) Error![]Value {
     return switch (value) {
         .array => |elements| try castElements(gpa, elements, element, context),
         .text => |text| try parseArray(gpa, text, element),
@@ -1166,6 +1187,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .real => |v| formatReal(gpa, v),
         .boolean => |v| gpa.dupe(u8, if (v) "true" else "false"),
         .text, .tsvector, .tsquery, .json, .jsonb => |text| gpa.dupe(u8, text),
+        .@"enum" => |label| gpa.dupe(u8, label.text),
         .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
@@ -1285,7 +1307,25 @@ pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {
     });
 }
 
-/// An expression that has the value, and the type of it.
+/// As `toExpr`, for a value of a column.
+pub fn columnToExpr(
+    arena: Allocator,
+    value: Value,
+    column: Target,
+) error{OutOfMemory}!ast.Expr {
+    if (value == .null_value or column.modifier.enumeration == null) return toExpr(arena, value);
+    const text = try arena.create(ast.Expr);
+    text.* = .{ .string_literal = try format(arena, value) };
+    const target = column.toAst().?;
+    return .{ .cast = .{
+        .expr = text,
+        .target_type = target.data_type,
+        .modifier = target.modifier,
+    } };
+}
+
+/// An expression that has the value, and the type of it. The label of an enum is a text that takes
+/// its type from its place, as an array does.
 pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
     const target: ast.DataType = switch (value) {
         .integer => |integer| return .{ .integer_literal = integer },
@@ -1295,6 +1335,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .null_value => return .null_literal,
         .boolean => |boolean| return .{ .boolean_literal = boolean },
         .array => |elements| return .{ .string_literal = try formatArray(arena, elements) },
+        .@"enum" => |label| return .{ .string_literal = label.text },
         .text => .type_text,
         .json => .type_json,
         .jsonb => .type_jsonb,

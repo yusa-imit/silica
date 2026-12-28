@@ -11,6 +11,7 @@ const gin_index = @import("../storage/gin_index.zig");
 const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
+const enumeration_mod = @import("enumeration.zig");
 const stats_mod = @import("stats.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
@@ -24,6 +25,8 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
 
 pub const Constraint = constraint_mod.Constraint;
+pub const Enumeration = enumeration_mod.Enumeration;
+const Label = enumeration_mod.Label;
 pub const ForeignKey = constraint_mod.ForeignKey;
 pub const TableStats = stats_mod.TableStats;
 pub const ColumnStats = stats_mod.ColumnStats;
@@ -90,6 +93,8 @@ pub const ColumnType = enum(u8) {
     tsvector = 0x0F,
     tsquery = 0x10,
     timestamptz = 0x11,
+    /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
+    @"enum" = 0x12,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -138,6 +143,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_jsonb => .jsonb,
         .type_tsvector => .tsvector,
         .type_tsquery => .tsquery,
+        .type_enum => .@"enum",
     };
 }
 
@@ -164,7 +170,11 @@ pub const TypeModifier = struct {
     length: u32 = 0,
     precision: u8 = 0,
     scale: u8 = 0,
+    /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
+    /// it, and the same type has the same address there until it changes.
+    enumeration: ?*const Enumeration = null,
 
+    /// The name of the enumeration stands behind them.
     const size = 7;
 
     pub fn fromAst(modifier: ast.TypeModifier) TypeModifier {
@@ -173,6 +183,7 @@ pub const TypeModifier = struct {
             .length = modifier.length,
             .precision = modifier.precision,
             .scale = modifier.scale,
+            .enumeration = modifier.enumeration,
         };
     }
 
@@ -185,8 +196,9 @@ pub const TypeModifier = struct {
         return bytes;
     }
 
+    /// All but the enumeration.
     fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
-        if (bytes.len != size) return error.InvalidSchemaData;
+        if (bytes.len < size) return error.InvalidSchemaData;
         return .{
             .length = std.mem.readInt(u32, bytes[0..4], .little),
             .precision = bytes[4],
@@ -501,6 +513,12 @@ pub const Catalog = struct {
     /// Whether a view or a function that takes numbers from a sequence, or sets one, has been named
     /// since `Database` has set this to false.
     changes_sequences: bool = false,
+    /// The enumerations that somebody has asked for, by their names. Those that have changed since
+    /// stay in the arena, for the statements that know them.
+    enumerations: std.StringHashMapUnmanaged(KnownType) = .empty,
+    types_arena: std.heap.ArenaAllocator,
+
+    const KnownType = struct { record: []const u8, enumeration: *const Enumeration };
 
     /// The catalog of a database that has one, if only an empty one.
     pub fn open(allocator: Allocator, pages: *Pages) Catalog {
@@ -508,7 +526,13 @@ pub const Catalog = struct {
             .allocator = allocator,
             .tree = BTree.init(pages, pages.schemaRoot()),
             .pages = pages,
+            .types_arena = .init(allocator),
         };
+    }
+
+    pub fn close(self: *Catalog) void {
+        self.enumerations.deinit(self.allocator);
+        self.types_arena.deinit();
     }
 
     /// Create a new table in the catalog.
@@ -677,9 +701,11 @@ pub const Catalog = struct {
         for (page_ids) |page_id| try self.pages.free(page_id);
     }
 
-    /// Read names without quotes as Silica 2.0 did where the database was made by it and has
-    /// something with such a name, see `FileInfo.folds_names`.
+    /// Give a parser the types of the database, and read names without quotes as Silica 2.0 did
+    /// where the database was made by it and has something with such a name, see
+    /// `FileInfo.folds_names`.
     pub fn restoreNames(self: *Catalog, parser: *Parser) !void {
+        parser.catalog = self;
         if (parser.folded == null or try self.foldsNames()) return;
         try parser.restoreNames(self);
     }
@@ -729,11 +755,14 @@ pub const Catalog = struct {
 
     /// Store what a new column has beside its entry in the table.
     pub fn storeColumnEntries(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
-        const modifier = column.modifier.toBytes();
+        const bytes = column.modifier.toBytes();
+        const type_name = if (column.modifier.enumeration) |found| found.name else "";
+        const modifier = try std.mem.concat(self.allocator, u8, &.{ &bytes, type_name });
+        defer self.allocator.free(modifier);
         const entries = [_]struct { kind: []const u8, value: []const u8 }{
             .{ .kind = "default", .value = column.default_expr },
             .{ .kind = "generated", .value = column.generated_expr },
-            .{ .kind = "modifier", .value = if (column.flags.has_modifier) &modifier else "" },
+            .{ .kind = "modifier", .value = if (column.flags.has_modifier) modifier else "" },
         };
         for (entries) |entry| {
             const key = try self.columnEntryKey(entry.kind, table, column.name);
@@ -916,7 +945,13 @@ pub const Catalog = struct {
         const bytes = try self.tree.get(self.allocator, key) orelse
             return error.InvalidSchemaData;
         defer self.allocator.free(bytes);
-        return TypeModifier.fromBytes(bytes);
+        var modifier: TypeModifier = try .fromBytes(bytes);
+        const type_name = bytes[TypeModifier.size..];
+        if (type_name.len > 0) {
+            modifier.enumeration = try self.findEnumeration(type_name) orelse
+                return error.InvalidSchemaData;
+        }
+        return modifier;
     }
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
@@ -1214,18 +1249,6 @@ pub const Catalog = struct {
         }
     };
 
-    pub const EnumTypeInfo = struct {
-        name: []const u8,
-        values: []const []const u8,
-        allocator: Allocator,
-
-        pub fn deinit(self: EnumTypeInfo) void {
-            self.allocator.free(self.name);
-            for (self.values) |v| self.allocator.free(v);
-            self.allocator.free(self.values);
-        }
-    };
-
     pub const DomainTypeInfo = struct {
         name: []const u8,
         base_type: ast.DataType,
@@ -1357,119 +1380,72 @@ pub const Catalog = struct {
 
     // ── ENUM Types ─────────────────────────
 
-    fn makeTypeKey(self: *Catalog, name: []const u8) ![]u8 {
-        const prefix = "type:";
-        const key = try self.allocator.alloc(u8, prefix.len + name.len);
-        @memcpy(key[0..prefix.len], prefix);
-        @memcpy(key[prefix.len..], name);
-        return key;
+    pub fn createEnumType(self: *Catalog, name: []const u8, values: []const []const u8) !void {
+        if (try self.enumTypeExists(name)) return CatalogError.TypeAlreadyExists;
+        // A table is a type of its rows.
+        if (try self.tableExists(name)) return CatalogError.TableAlreadyExists;
+        const labels = try self.allocator.alloc(Label, values.len);
+        defer self.allocator.free(labels);
+        for (labels, values, 0..) |*label, text, i| {
+            label.* = .{ .text = text, .place = enumeration_mod.placeAt(i) };
+        }
+        try self.storeEnumType(name, labels);
     }
 
-    pub fn createEnumType(
-        self: *Catalog,
-        name: []const u8,
-        values: []const []const u8,
-    ) !void {
-        const key = try self.makeTypeKey(name);
-        defer self.allocator.free(key);
-
-        // Check if type already exists
-        const existing = try self.tree.get(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            return CatalogError.TypeAlreadyExists;
-        }
-
-        // Check if name collides with a table
-        if (try self.tableExists(name)) {
-            return CatalogError.TableAlreadyExists;
-        }
-
-        // Serialize: [value_count: u16][values...]
-        // Each value: [length: u16][text]
-        var total_size: usize = 2; // value_count
-        for (values) |v| {
-            total_size += 2 + v.len; // length prefix + text
-        }
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(values.len), .little);
-        offset += 2;
-
-        for (values) |v| {
-            std.mem.writeInt(u16, data[offset..][0..2], @intCast(v.len), .little);
-            offset += 2;
-            @memcpy(data[offset..][0..v.len], v);
-            offset += v.len;
-        }
-
-        try self.tree.insert(key, data);
+    pub fn storeEnumType(self: *Catalog, name: []const u8, labels: []const Label) !void {
+        const record = try enumeration_mod.write(self.allocator, labels);
+        defer self.allocator.free(record);
+        try self.setEntry(.type, name, record);
     }
 
-    pub fn getEnumType(self: *Catalog, name: []const u8) !EnumTypeInfo {
-        const key = try self.makeTypeKey(name);
-        defer self.allocator.free(key);
+    pub fn getEnumType(self: *Catalog, name: []const u8) !*const Enumeration {
+        return try self.findEnumeration(name) orelse CatalogError.TypeNotFound;
+    }
 
-        const value = try self.tree.get(self.allocator, key) orelse
-            return CatalogError.TypeNotFound;
-        defer self.allocator.free(value);
-
-        // Deserialize: [value_count: u16][values...]
-        if (value.len < 2) return CatalogError.InvalidSchemaData;
-
-        var offset: usize = 0;
-        const value_count = std.mem.readInt(u16, value[offset..][0..2], .little);
-        offset += 2;
-
-        const values = try self.allocator.alloc([]const u8, value_count);
-        var allocated_count: usize = 0;
-        errdefer {
-            for (values[0..allocated_count]) |v| self.allocator.free(v);
-            self.allocator.free(values);
+    /// Null if there is no such type. The result is valid until `close`.
+    pub fn findEnumeration(self: *Catalog, name: []const u8) !?*const Enumeration {
+        const record = try self.getEntry(self.allocator, .type, name) orelse return null;
+        defer self.allocator.free(record);
+        const known = self.enumerations.getPtr(name);
+        if (known) |found| {
+            if (std.mem.eql(u8, found.record, record)) return found.enumeration;
         }
-
-        for (0..value_count) |i| {
-            if (offset + 2 > value.len) return CatalogError.InvalidSchemaData;
-            const len = std.mem.readInt(u16, value[offset..][0..2], .little);
-            offset += 2;
-            if (offset + len > value.len) return CatalogError.InvalidSchemaData;
-            values[i] = try self.allocator.dupe(u8, value[offset..][0..len]);
-            allocated_count += 1;
-            offset += len;
-        }
-
-        return .{
-            .name = try self.allocator.dupe(u8, name),
-            .values = values,
-            .allocator = self.allocator,
+        const arena = self.types_arena.allocator();
+        const new = try arena.create(Enumeration);
+        new.* = .{
+            .name = if (known) |found| found.enumeration.name else try arena.dupe(u8, name),
+            .labels = try enumeration_mod.read(arena, record),
         };
+        try self.enumerations.put(self.allocator, new.name, .{
+            .record = try arena.dupe(u8, record),
+            .enumeration = new,
+        });
+        return new;
     }
 
     pub fn dropEnumType(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const key = try self.makeTypeKey(name);
-        defer self.allocator.free(key);
-
-        const exists = try self.tree.get(self.allocator, key);
-        if (exists) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        } else {
-            if (!if_exists) return CatalogError.TypeNotFound;
+        if (!try self.enumTypeExists(name)) {
+            return if (!if_exists) CatalogError.TypeNotFound;
         }
+        try self.removeEntry(.type, name);
     }
 
     pub fn enumTypeExists(self: *Catalog, name: []const u8) !bool {
-        const key = try self.makeTypeKey(name);
-        defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
+        const record = try self.getEntry(self.allocator, .type, name) orelse return false;
+        self.allocator.free(record);
+        return true;
+    }
+
+    /// Whether CREATE TYPE has made a type.
+    pub fn hasEnumTypes(self: *Catalog) !bool {
+        var cursor: Cursor = .init(self.allocator, &self.tree);
+        defer cursor.deinit();
+        const prefix = EntryKind.type.prefix();
+        try cursor.seek(prefix);
+        const entry = try cursor.next() orelse return false;
+        defer self.allocator.free(entry.key);
+        defer self.allocator.free(entry.value);
+        return std.mem.startsWith(u8, entry.key, prefix);
     }
 
     pub fn listEnumTypes(self: *Catalog, allocator: Allocator) ![][]const u8 {
@@ -4194,6 +4170,7 @@ const TestCatalog = struct {
     }
 
     fn teardown(self: *TestCatalog, allocator: Allocator) void {
+        self.catalog.close();
         self.file.deinit();
         allocator.destroy(self.file);
     }
@@ -4731,17 +4708,16 @@ test "Catalog createEnumType and getEnumType" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    const values = [_][]const u8{ "'happy'", "'sad'", "'neutral'" };
+    const values = [_][]const u8{ "happy", "sad", "neutral" };
     try tc.catalog.createEnumType("mood", &values);
 
     const info = try tc.catalog.getEnumType("mood");
-    defer info.deinit();
 
     try std.testing.expectEqualStrings("mood", info.name);
-    try std.testing.expectEqual(@as(usize, 3), info.values.len);
-    try std.testing.expectEqualStrings("'happy'", info.values[0]);
-    try std.testing.expectEqualStrings("'sad'", info.values[1]);
-    try std.testing.expectEqualStrings("'neutral'", info.values[2]);
+    try std.testing.expectEqual(@as(usize, 3), info.labels.len);
+    try std.testing.expectEqualStrings("happy", info.labels[0].text);
+    try std.testing.expectEqualStrings("sad", info.labels[1].text);
+    try std.testing.expectEqualStrings("neutral", info.labels[2].text);
 }
 
 test "Catalog createEnumType duplicate error" {
@@ -4749,7 +4725,7 @@ test "Catalog createEnumType duplicate error" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    const values = [_][]const u8{"'active'"};
+    const values = [_][]const u8{"active"};
     try tc.catalog.createEnumType("status", &values);
     try std.testing.expectError(
         CatalogError.TypeAlreadyExists,
@@ -4762,7 +4738,7 @@ test "Catalog dropEnumType" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    const values = [_][]const u8{"'active'"};
+    const values = [_][]const u8{"active"};
     try tc.catalog.createEnumType("status", &values);
     try std.testing.expect(try tc.catalog.enumTypeExists("status"));
 
@@ -4786,7 +4762,7 @@ test "Catalog enumTypeExists" {
 
     try std.testing.expect(!try tc.catalog.enumTypeExists("mood"));
 
-    const values = [_][]const u8{"'happy'"};
+    const values = [_][]const u8{"happy"};
     try tc.catalog.createEnumType("mood", &values);
     try std.testing.expect(try tc.catalog.enumTypeExists("mood"));
 }
@@ -4802,8 +4778,8 @@ test "Catalog listEnumTypes" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 
     // Create types
-    const vals1 = [_][]const u8{"'happy'"};
-    const vals2 = [_][]const u8{"'active'"};
+    const vals1 = [_][]const u8{"happy"};
+    const vals2 = [_][]const u8{"active"};
     try tc.catalog.createEnumType("mood", &vals1);
     try tc.catalog.createEnumType("status", &vals2);
 
@@ -4825,7 +4801,7 @@ test "Catalog createEnumType name collision with table" {
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
 
-    const values = [_][]const u8{"'active'"};
+    const values = [_][]const u8{"active"};
     try std.testing.expectError(
         CatalogError.TableAlreadyExists,
         tc.catalog.createEnumType("t1", &values),
@@ -4841,9 +4817,8 @@ test "Catalog createEnumType with empty values array" {
     try tc.catalog.createEnumType("empty_enum", empty_values);
 
     const info = try tc.catalog.getEnumType("empty_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 0), info.values.len);
+    try std.testing.expectEqual(@as(usize, 0), info.labels.len);
 }
 
 test "Catalog createEnumType with single value" {
@@ -4855,10 +4830,9 @@ test "Catalog createEnumType with single value" {
     try tc.catalog.createEnumType("single_enum", &values);
 
     const info = try tc.catalog.getEnumType("single_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), info.values.len);
-    try std.testing.expectEqualStrings("only", info.values[0]);
+    try std.testing.expectEqual(@as(usize, 1), info.labels.len);
+    try std.testing.expectEqualStrings("only", info.labels[0].text);
 }
 
 test "Catalog createEnumType with many values" {
@@ -4883,11 +4857,10 @@ test "Catalog createEnumType with many values" {
     try tc.catalog.createEnumType("many_enum", &values_buf);
 
     const info = try tc.catalog.getEnumType("many_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 100), info.values.len);
-    try std.testing.expectEqualStrings("0", info.values[0]);
-    try std.testing.expectEqualStrings("99", info.values[99]);
+    try std.testing.expectEqual(@as(usize, 100), info.labels.len);
+    try std.testing.expectEqualStrings("0", info.labels[0].text);
+    try std.testing.expectEqualStrings("99", info.labels[99].text);
 }
 
 test "Catalog createEnumType with long value names" {
@@ -4904,11 +4877,10 @@ test "Catalog createEnumType with long value names" {
     try tc.catalog.createEnumType("long_enum", &values);
 
     const info = try tc.catalog.getEnumType("long_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), info.values.len);
-    try std.testing.expectEqual(@as(usize, 1000), info.values[0].len);
-    try std.testing.expect(std.mem.allEqual(u8, info.values[0], 'a'));
+    try std.testing.expectEqual(@as(usize, 1), info.labels.len);
+    try std.testing.expectEqual(@as(usize, 1000), info.labels[0].text.len);
+    try std.testing.expect(std.mem.allEqual(u8, info.labels[0].text, 'a'));
 }
 
 test "Catalog createEnumType with duplicate values" {
@@ -4921,12 +4893,11 @@ test "Catalog createEnumType with duplicate values" {
     try tc.catalog.createEnumType("dup_enum", &values);
 
     const info = try tc.catalog.getEnumType("dup_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 3), info.values.len);
-    try std.testing.expectEqualStrings("active", info.values[0]);
-    try std.testing.expectEqualStrings("active", info.values[1]);
-    try std.testing.expectEqualStrings("inactive", info.values[2]);
+    try std.testing.expectEqual(@as(usize, 3), info.labels.len);
+    try std.testing.expectEqualStrings("active", info.labels[0].text);
+    try std.testing.expectEqualStrings("active", info.labels[1].text);
+    try std.testing.expectEqualStrings("inactive", info.labels[2].text);
 }
 
 test "Catalog createEnumType with empty string value" {
@@ -4938,12 +4909,11 @@ test "Catalog createEnumType with empty string value" {
     try tc.catalog.createEnumType("empty_str_enum", &values);
 
     const info = try tc.catalog.getEnumType("empty_str_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 3), info.values.len);
-    try std.testing.expectEqualStrings("", info.values[0]);
-    try std.testing.expectEqualStrings("active", info.values[1]);
-    try std.testing.expectEqualStrings("", info.values[2]);
+    try std.testing.expectEqual(@as(usize, 3), info.labels.len);
+    try std.testing.expectEqualStrings("", info.labels[0].text);
+    try std.testing.expectEqualStrings("active", info.labels[1].text);
+    try std.testing.expectEqualStrings("", info.labels[2].text);
 }
 
 test "Catalog createEnumType with special characters" {
@@ -4961,14 +4931,13 @@ test "Catalog createEnumType with special characters" {
     try tc.catalog.createEnumType("special_enum", &values);
 
     const info = try tc.catalog.getEnumType("special_enum");
-    defer info.deinit();
 
-    try std.testing.expectEqual(@as(usize, 5), info.values.len);
-    try std.testing.expectEqualStrings("hello\nworld", info.values[0]);
-    try std.testing.expectEqualStrings("tab\there", info.values[1]);
-    try std.testing.expectEqualStrings("emoji😀", info.values[2]);
-    try std.testing.expectEqualStrings("quote\"here", info.values[3]);
-    try std.testing.expectEqualStrings("null\x00byte", info.values[4]);
+    try std.testing.expectEqual(@as(usize, 5), info.labels.len);
+    try std.testing.expectEqualStrings("hello\nworld", info.labels[0].text);
+    try std.testing.expectEqualStrings("tab\there", info.labels[1].text);
+    try std.testing.expectEqualStrings("emoji😀", info.labels[2].text);
+    try std.testing.expectEqualStrings("quote\"here", info.labels[3].text);
+    try std.testing.expectEqualStrings("null\x00byte", info.labels[4].text);
 }
 
 test "Catalog getEnumType with corrupted data - truncated count" {
@@ -4977,11 +4946,8 @@ test "Catalog getEnumType with corrupted data - truncated count" {
     defer tc.teardown(allocator);
 
     // Manually insert corrupted data with only 1 byte (should be at least 2)
-    const key = try tc.catalog.makeTypeKey("corrupt1");
-    defer allocator.free(key);
-
     const bad_data = [_]u8{0x01}; // Only 1 byte
-    try tc.catalog.tree.insert(key, &bad_data);
+    try tc.catalog.setEntry(.type, "corrupt1", &bad_data);
 
     try std.testing.expectError(CatalogError.InvalidSchemaData, tc.catalog.getEnumType("corrupt1"));
 }
@@ -4992,11 +4958,8 @@ test "Catalog getEnumType with corrupted data - truncated value length" {
     defer tc.teardown(allocator);
 
     // Create data with value_count=1 but no value length field
-    const key = try tc.catalog.makeTypeKey("corrupt2");
-    defer allocator.free(key);
-
     const bad_data = [_]u8{ 0x01, 0x00 }; // count=1, but missing value length+data
-    try tc.catalog.tree.insert(key, &bad_data);
+    try tc.catalog.setEntry(.type, "corrupt2", &bad_data);
 
     try std.testing.expectError(CatalogError.InvalidSchemaData, tc.catalog.getEnumType("corrupt2"));
 }
@@ -5007,12 +4970,9 @@ test "Catalog getEnumType with corrupted data - truncated value data" {
     defer tc.teardown(allocator);
 
     // Create data with value_count=1, length=10, but only 5 bytes of data
-    const key = try tc.catalog.makeTypeKey("corrupt3");
-    defer allocator.free(key);
-
     // count=1, len=10, but only 5 bytes
     const bad_data = [_]u8{ 0x01, 0x00, 0x0A, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05 };
-    try tc.catalog.tree.insert(key, &bad_data);
+    try tc.catalog.setEntry(.type, "corrupt3", &bad_data);
 
     try std.testing.expectError(CatalogError.InvalidSchemaData, tc.catalog.getEnumType("corrupt3"));
 }

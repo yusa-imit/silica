@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Enumeration = @import("enumeration.zig").Enumeration;
 const tokenizer = @import("tokenizer.zig");
 const TokenType = tokenizer.TokenType;
 
@@ -39,6 +40,9 @@ pub const DataType = enum {
     type_jsonb,
     type_tsvector,
     type_tsquery,
+    /// One that CREATE TYPE has made, see `TypeModifier.enumeration`. The numbers of all of these
+    /// are in the database file.
+    type_enum,
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
@@ -49,6 +53,8 @@ pub const TypeModifier = struct {
     length: u32 = 0,
     precision: u8 = 0,
     scale: u8 = 0,
+    /// Null in a statement that the parser has read without a catalog.
+    enumeration: ?*const Enumeration = null,
 };
 
 pub const TypeName = struct {
@@ -316,7 +322,7 @@ pub fn outputName(expr: *const Expr) []const u8 {
 fn ownName(expr: *const Expr) ?[]const u8 {
     return switch (expr.*) {
         .column_ref => |name| name.name,
-        .function_call => |call| if (call.is_operator) null else call.name,
+        .function_call => |call| if (call.is_operator) null else call.written orelse call.name,
         .window_function => |call| call.name,
         .ordered_set_agg => |call| call.name,
         .cast => |conversion| conversion.function orelse ownName(conversion.expr),
@@ -345,6 +351,7 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_boolean => "bool",
         .type_decimal => "numeric",
         .type_varchar => "varchar",
+        .type_enum => if (conversion.modifier.enumeration) |found| found.name else "enum",
         else => |other| @tagName(other)["type_".len..],
     };
 }
@@ -410,6 +417,8 @@ pub const Expr = union(enum) {
         order_by: []const OrderByItem = &.{},
         /// The statement has an operator here, such as `array || element`.
         is_operator: bool = false,
+        /// The name in the statement, if it is not `name` that does what it says.
+        written: ?[]const u8 = null,
     },
     /// expr BETWEEN low AND high
     between: struct {
@@ -1135,14 +1144,25 @@ pub const CreateSchemaStmt = struct {};
 /// CREATE TYPE AS ENUM statement.
 pub const CreateTypeStmt = struct {
     name: []const u8,
-    /// The enum values (e.g., 'happy', 'sad').
+    /// The labels of an ENUM.
     values: []const []const u8,
 };
 
-/// DROP TYPE statement.
-pub const DropTypeStmt = struct {
+/// ALTER TYPE of an ENUM. Its name is the one before the statement.
+pub const AlterTypeStmt = struct {
     name: []const u8,
-    if_exists: bool = false,
+    action: Action,
+
+    pub const Action = union(enum) {
+        add_value: struct {
+            label: []const u8,
+            if_not_exists: bool = false,
+            /// Null for the end of the list.
+            beside: ?struct { label: []const u8, is_before: bool } = null,
+        },
+        rename_value: NewName,
+        rename: []const u8,
+    };
 };
 
 /// CREATE DOMAIN statement.
@@ -1539,7 +1559,8 @@ pub const Stmt = union(enum) {
     drop_view: DropStmt,
     create_schema: CreateSchemaStmt,
     create_type: CreateTypeStmt,
-    drop_type: DropTypeStmt,
+    alter_type: AlterTypeStmt,
+    drop_type: DropStmt,
     create_domain: CreateDomainStmt,
     drop_domain: DropDomainStmt,
     create_function: CreateFunctionStmt,

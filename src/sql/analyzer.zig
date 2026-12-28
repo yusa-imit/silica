@@ -162,6 +162,8 @@ pub const Analyzer = struct {
     errors: std.ArrayListUnmanaged(AnalysisError),
     /// Something was not looked at, so the statement must not run.
     is_out_of_memory: bool = false,
+    /// Whether a table has a column that can hold values of an enum, see `typing.shareTypes`.
+    has_enums: bool = false,
     /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
     /// The open scopes, the innermost last. There is always one.
@@ -261,6 +263,11 @@ pub const Analyzer = struct {
             self.addErrorAt(alias, .duplicate_alias, text, .{alias});
             return false;
         }
+        for (columns) |*column| switch (column.column_type) {
+            // The columns of `SchemaProvider` do not say what the elements of an array are.
+            .@"enum", .array, .untyped => self.has_enums = true,
+            else => {},
+        };
         self.scope_tables.append(self.allocator, .{
             .alias = alias,
             .table_name = table_name,
@@ -464,7 +471,7 @@ pub const Analyzer = struct {
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view => {},
-            .create_schema, .create_type => {},
+            .create_schema, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},
             .drop_domain => {},

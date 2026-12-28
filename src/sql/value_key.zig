@@ -37,6 +37,9 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
         .interval => |duration| try appendInteger(gpa, key, executor.intervalMicros(duration)),
         .uuid => |uuid| try key.appendSlice(gpa, &uuid),
         .text, .blob, .tsvector, .tsquery, .json => |bytes| try appendBytes(gpa, key, bytes),
+        .@"enum" => |label| {
+            std.mem.writeInt(u64, try key.addManyAsArray(gpa, 8), label.place, .big);
+        },
         .jsonb => |text| try json.appendKey(gpa, key, text),
         .array => |elements| {
             for (elements) |element| try append(gpa, key, element);

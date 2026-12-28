@@ -1,0 +1,237 @@
+//! The SQL that the catalog keeps as text: the expressions of columns, constraints and policies,
+//! and the statements of views, triggers and functions. What such a text names can get another name
+//! or go away.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const catalog_mod = @import("catalog.zig");
+const Catalog = catalog_mod.Catalog;
+const Parser = @import("parser.zig").Parser;
+const sql_function = @import("sql_function.zig");
+const Token = @import("tokenizer.zig").Token;
+
+pub const StoredText = struct {
+    sql: []const u8,
+    /// If not, there are statements.
+    is_expression: bool,
+    owner: Owner,
+};
+
+/// What a text is a part of.
+pub const Owner = union(enum) {
+    default: OfTable,
+    generated: OfTable,
+    check: OfTable,
+    policy: OfTable,
+    view: []const u8,
+    trigger: []const u8,
+    function: []const u8,
+
+    pub const OfTable = struct { table: []const u8, name: []const u8 };
+
+    /// As PostgreSQL calls it.
+    pub fn format(owner: Owner, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (owner) {
+            .default => |of| {
+                const text = "default value for column {s} of table {s}";
+                try writer.print(text, .{ of.name, of.table });
+            },
+            .generated => |of| try writer.print("column {s} of table {s}", .{ of.name, of.table }),
+            .check => |of| try writer.print("constraint {s} on table {s}", .{ of.name, of.table }),
+            .policy => |of| try writer.print("policy {s} on table {s}", .{ of.name, of.table }),
+            inline .view, .trigger, .function => |name, kind| {
+                try writer.print("{t} {s}", .{ kind, name });
+            },
+        }
+    }
+};
+
+/// All texts of the catalog. `arena` owns them. What is damaged has none.
+pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
+    var texts: std.ArrayList(StoredText) = .empty;
+    for (try catalog.listTables(arena)) |name| try addOfTable(catalog, arena, &texts, name);
+    for (try catalog.listEntries(arena, .view)) |entry| {
+        const view = catalog.getView(entry.name) catch |err|
+            if (isDamage(err)) continue else return err;
+        defer view.deinit();
+        try texts.append(arena, .{
+            .sql = try arena.dupe(u8, view.sql),
+            .is_expression = false,
+            .owner = .{ .view = entry.name },
+        });
+    }
+    for (try catalog.listEntries(arena, .trigger)) |entry| {
+        const trigger = catalog.getTrigger(entry.name) catch |err|
+            if (isDamage(err)) continue else return err;
+        defer trigger.deinit();
+        const owner: Owner = .{ .trigger = entry.name };
+        try add(arena, &texts, trigger.when_condition orelse "", owner);
+        try texts.append(arena, .{
+            .sql = try arena.dupe(u8, trigger.body),
+            .is_expression = false,
+            .owner = owner,
+        });
+    }
+    for (try catalog.listEntries(arena, .function)) |entry| {
+        const function = catalog.getFunction(entry.name) catch |err|
+            if (isDamage(err)) continue else return err;
+        defer function.deinit();
+        try texts.append(arena, .{
+            .sql = try sql_function.queryText(arena, try arena.dupe(u8, function.body)),
+            .is_expression = false,
+            .owner = .{ .function = entry.name },
+        });
+    }
+    return texts.items;
+}
+
+fn isDamage(err: anyerror) bool {
+    return err == error.InvalidSchemaData;
+}
+
+fn addOfTable(
+    catalog: *Catalog,
+    arena: Allocator,
+    texts: *std.ArrayList(StoredText),
+    name: []const u8,
+) !void {
+    const table = catalog.getTable(name) catch |err| return if (isDamage(err)) {} else err;
+    defer table.deinit(catalog.allocator);
+    for (table.columns) |*column| {
+        const own: Owner.OfTable = .{ .table = name, .name = try arena.dupe(u8, column.name) };
+        try add(arena, texts, column.default_expr, .{ .default = own });
+        try add(arena, texts, column.generated_expr, .{ .generated = own });
+    }
+    for (table.constraints) |*constraint| {
+        if (constraint.rule != .check) continue;
+        const own: Owner.OfTable = .{ .table = name, .name = try arena.dupe(u8, constraint.name) };
+        try add(arena, texts, constraint.rule.check, .{ .check = own });
+    }
+    for (try catalog.listPoliciesForTable(arena, name)) |policy_name| {
+        const policy = catalog.getPolicy(name, policy_name) catch |err|
+            if (isDamage(err)) continue else return err;
+        defer policy.deinit();
+        const owner: Owner = .{ .policy = .{ .table = name, .name = policy_name } };
+        try add(arena, texts, policy.using_expr orelse "", owner);
+        try add(arena, texts, policy.with_check_expr orelse "", owner);
+    }
+}
+
+/// Adds an expression, unless it is empty.
+fn add(
+    arena: Allocator,
+    texts: *std.ArrayList(StoredText),
+    sql: []const u8,
+    owner: Owner,
+) Allocator.Error!void {
+    if (sql.len == 0) return;
+    try texts.append(arena, .{
+        .sql = try arena.dupe(u8, sql),
+        .is_expression = true,
+        .owner = owner,
+    });
+}
+
+/// Gives a view another text, and a table other ones for its columns and constraints. A column
+/// without a text has no DEFAULT. The texts of a policy, a trigger and a function cannot change.
+pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u8) !void {
+    switch (owner) {
+        .view => |name| {
+            const view = try catalog.getView(name);
+            defer view.deinit();
+            try catalog.createView(name, sql, true, false, view.column_names, view.check_option);
+        },
+        .default, .generated => |of| {
+            const table = try catalog.getTable(of.table);
+            defer table.deinit(catalog.allocator);
+            const columns = try arena.dupe(catalog_mod.ColumnInfo, table.columns);
+            const column = &columns[table.columnIndex(of.name).?];
+            if (owner == .default) column.default_expr = sql else column.generated_expr = sql;
+            column.flags.has_default = column.default_expr.len > 0;
+            var altered = table;
+            altered.columns = columns;
+            try catalog.replaceTable(&altered);
+            try catalog.storeColumnEntries(of.table, column);
+        },
+        .check => |of| {
+            const table = try catalog.getTable(of.table);
+            defer table.deinit(catalog.allocator);
+            const constraints = try arena.dupe(catalog_mod.Constraint, table.constraints);
+            for (constraints) |*constraint| {
+                const is_it = constraint.rule == .check and
+                    std.mem.eql(u8, constraint.name, of.name);
+                if (is_it) constraint.rule = .{ .check = sql };
+            }
+            var altered = table;
+            altered.constraints = constraints;
+            try catalog.replaceTable(&altered);
+        },
+        .policy, .trigger, .function => unreachable,
+    }
+}
+
+/// What the parser has read of a text.
+pub const Parsed = struct {
+    root: union(enum) { expr: *const ast.Expr, stmts: []const ast.Stmt },
+    /// The names of types and the string literals. An expression of `root` has the same slices.
+    parts: Parser.Parts,
+};
+
+/// Null for a text that does not parse. Nobody can use what has it.
+pub fn parse(
+    catalog: *Catalog,
+    arena: *ast.AstArena,
+    text: *const StoredText,
+) error{OutOfMemory}!?Parsed {
+    const gpa = arena.allocator();
+    var parser = Parser.init(gpa, text.sql, arena) catch return error.OutOfMemory;
+    catalog.restoreNames(&parser) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    var parts: Parser.Parts = .{ .gpa = gpa };
+    parser.parts = &parts;
+    const root = readAll(&parser, gpa, text.is_expression) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return .{ .root = root, .parts = parts };
+}
+
+fn readAll(
+    parser: *Parser,
+    gpa: Allocator,
+    is_expression: bool,
+) Parser.Error!@FieldType(Parsed, "root") {
+    if (is_expression) return .{ .expr = try parser.parseExpr(0) };
+    var stmts: std.ArrayList(ast.Stmt) = .empty;
+    while (try parser.parseStatement()) |stmt| try stmts.append(gpa, stmt);
+    return .{ .stmts = stmts.items };
+}
+
+/// What comes into a text in the place of a token.
+pub const Change = struct {
+    token: Token,
+    text: []const u8,
+
+    fn isBefore(_: void, a: Change, b: Change) bool {
+        return a.token.start < b.token.start;
+    }
+};
+
+/// The text with the changes. A token can be there more than once.
+pub fn changed(
+    arena: Allocator,
+    sql: []const u8,
+    changes: []Change,
+) Allocator.Error![]const u8 {
+    std.mem.sort(Change, changes, {}, Change.isBefore);
+    var result: std.ArrayList(u8) = .empty;
+    var end: usize = 0;
+    for (changes) |change| {
+        if (change.token.start < end) continue;
+        try result.appendSlice(arena, sql[end..change.token.start]);
+        try result.appendSlice(arena, change.text);
+        end = change.token.start + change.token.len;
+    }
+    try result.appendSlice(arena, sql[end..]);
+    return result.items;
+}

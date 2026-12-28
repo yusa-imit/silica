@@ -79,7 +79,8 @@ pub fn oidOf(target: Target) i32 {
     return switch (target.column_type) {
         .integer => oid.int8,
         .real => oid.float8,
-        .text, .untyped => oid.text,
+        // The number of an enum is one that no client knows, and most read it as a text.
+        .text, .untyped, .@"enum" => oid.text,
         .blob => oid.bytea,
         .boolean => oid.boolean,
         .date => oid.date,
@@ -195,6 +196,7 @@ fn writeBinary(
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
         .text, .json => |text| try writer.writeAll(text),
+        .@"enum" => |label| try writer.writeAll(label.text),
         .jsonb => |text| {
             try writer.writeByte(jsonb_version);
             try writer.writeAll(text);

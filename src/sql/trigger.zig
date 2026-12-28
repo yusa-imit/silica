@@ -79,6 +79,8 @@ pub const Triggers = struct {
     db: *Database,
     /// The columns of the table.
     names: []const []const u8,
+    /// Their types, or nothing if there is no trigger.
+    types: []const cast.Target,
     /// By name.
     items: []const Trigger,
 
@@ -129,7 +131,26 @@ pub const Triggers = struct {
                 .body = try parseBody(db, arena, info.body),
             });
         }
-        return .{ .db = db, .names = names, .items = items.items };
+        const types = if (items.items.len > 0) try typesOf(db, gpa, table, names) else &.{};
+        return .{ .db = db, .names = names, .types = types, .items = items.items };
+    }
+
+    fn typesOf(
+        db: *Database,
+        arena: Allocator,
+        table: []const u8,
+        names: []const []const u8,
+    ) EngineError![]const cast.Target {
+        const types = try arena.alloc(cast.Target, names.len);
+        @memset(types, .{ .column_type = .untyped });
+        if (names.len == 0) return types;
+        const info = try db.openTable(table);
+        defer info.deinit(db.allocator);
+        for (types, names) |*to, name| {
+            const place = info.columnIndex(name) orelse continue;
+            to.* = .ofColumn(&info.columns[place]);
+        }
+        return types;
     }
 
     /// WHEN of a trigger. The triggers of a view do not run, and its columns are not needed.
@@ -210,7 +231,12 @@ pub const Triggers = struct {
         var arena: ast.AstArena = .init(db.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        var values: RowValues = .{ .arena = gpa, .names = self.names, .row = row };
+        var values: RowValues = .{
+            .arena = gpa,
+            .names = self.names,
+            .types = self.types,
+            .row = row,
+        };
         if (trigger.condition) |stored| {
             const condition = try values.expr(stored);
             const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
@@ -258,6 +284,7 @@ fn rowReference(expr: *const Expr) ?struct { is_new: bool, column: []const u8 } 
 const RowValues = struct {
     arena: Allocator,
     names: []const []const u8,
+    types: []const cast.Target,
     row: ?ChangedRow,
 
     pub const Error = EngineError;
@@ -271,7 +298,7 @@ const RowValues = struct {
         const index = indexOf(self.names, reference.column) orelse
             return EngineError.AnalysisError;
         const to = try self.arena.create(Expr);
-        to.* = try cast.toExpr(self.arena, values[index]);
+        to.* = try cast.columnToExpr(self.arena, values[index], self.types[index]);
         return to;
     }
 };

@@ -244,6 +244,27 @@ DROP TABLE IF EXISTS old_table, older_table CASCADE;
 TRUNCATE users, posts RESTART IDENTITY;
 ```
 
+### CREATE TYPE
+
+```text
+CREATE TYPE name AS ENUM ('label' [, ...]);
+ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER} 'other label'];
+ALTER TYPE name RENAME VALUE 'label' TO 'new label';
+ALTER TYPE name RENAME TO new_name;
+DROP TYPE [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
+```
+
+Makes a type for columns whose values are one of the labels. See [Enum Types](#enum-types).
+
+- `ADD VALUE` takes as long for a large table as for a small one. The new label can be used at once, also in the
+  same transaction.
+- `RENAME VALUE` writes the rows that have the label. Defaults, CHECKs and views follow. If a policy, a trigger
+  or a function has the label, it is an error.
+- `DROP TYPE` is an error as long as a column has the type, or an expression, a view or a function names it. The
+  error says which. `CASCADE` drops all of them, the columns with their values. A label cannot be dropped.
+
+A type cannot have the name of a table or a view, and the other way round.
+
 ### COMMENT ON
 
 ```text
@@ -1182,6 +1203,32 @@ INSERT INTO articles VALUES (1, ARRAY['zig', 'database'], ARRAY[10, 20, 30]);
 SELECT tags[1] FROM articles WHERE id = 1;  -- 'zig'
 ```
 
+### Enum Types
+
+`CREATE TYPE ... AS ENUM` makes a type whose values are one of its labels.
+
+```sql
+CREATE TYPE status AS ENUM ('open', 'running', 'done');
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY,
+    state status NOT NULL DEFAULT 'open',
+    seen status[]
+);
+
+INSERT INTO tasks VALUES (1, 'running', '{open,running}'), (2, 'open', NULL);
+SELECT id FROM tasks WHERE state < 'done' ORDER BY state DESC;  -- 1, 2
+SELECT 'done'::status > 'open';  -- TRUE
+ALTER TYPE status ADD VALUE 'failed' AFTER 'running';
+SELECT enum_range(NULL::status);  -- {open,running,failed,done}
+```
+
+- The values have the order of the labels in the type, in comparisons, `ORDER BY`, `min` and `max`.
+- A text of the statement beside such a value becomes one. If it is not one of the labels, that is an error,
+  also when no row needs it. Spaces and the case of the letters count.
+- An enum cannot be compared with a column of type TEXT or with another enum. `state::text` is the label as a text,
+  and `name::status` makes a value of a text. INSERT and UPDATE do that by themselves.
+- Clients of the server get and send these values as texts.
+
 ### Columns That Number the Rows
 
 | Column | A row without a value for it | A value of its own |
@@ -1506,6 +1553,9 @@ and `array_cat`.
 | `array_positions(array, value)` | All indexes | `array_positions(ARRAY[5,6,5], 5)` → {1,3} |
 | `array_remove(array, value)` | Without a value | `array_remove(ARRAY[5,6,5], 5)` → {6} |
 | `array_replace(array, from, to)` | With another value | `array_replace(ARRAY[5,6], 5, 7)` → {7,6} |
+| `enum_range(value)` | All values of the enum | `enum_range(NULL::status)` → {open,running,done} |
+| `enum_range(from, to)` | Those between two, NULL for no limit | `enum_range(NULL, 'running'::status)` → {open,running} |
+| `enum_first(value)`, `enum_last(value)` | The first and the last value | `enum_last(NULL::status)` → done |
 | `array_fill(value, ARRAY[n])` | The value n times | `array_fill(0, ARRAY[3])` → {0,0,0} |
 | `array_to_string(array, sep, null)` | As a text | `array_to_string(ARRAY[1,2], '-')` → '1-2' |
 | `string_to_array(text, sep, null)` | From a text | `string_to_array('a,b', ',')` → {a,b} |

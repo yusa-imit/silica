@@ -50,6 +50,7 @@ pub const ValueType = enum {
     jsonb,
     tsvector,
     tsquery,
+    @"enum",
     null_type,
 
     pub fn fromColumnType(ct: ColumnType) ValueType {
@@ -71,6 +72,7 @@ pub const ValueType = enum {
             .jsonb => .jsonb,
             .tsvector => .tsvector,
             .tsquery => .tsquery,
+            .@"enum" => .@"enum",
             .untyped => .text, // default untyped to text
         };
     }
@@ -94,6 +96,7 @@ pub const ValueType = enum {
             .jsonb => .jsonb,
             .tsvector => .tsvector,
             .tsquery => .tsquery,
+            .@"enum" => .@"enum",
             .null_type => .untyped,
         };
     }
@@ -541,6 +544,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .jsonb => 3802, // JSONB
         .tsvector => 3614, // TSVECTOR
         .tsquery => 3615, // TSQUERY
+        .@"enum" => 25, // A client sees a text.
         .untyped => 25, // default to TEXT
     };
 }
@@ -990,6 +994,7 @@ pub const Planner = struct {
             .drop_view => self.planTransaction(), // handled early in engine
             .create_schema => self.planTransaction(), // handled early in engine
             .create_type => self.planTransaction(), // handled early in engine
+            .alter_type => self.planTransaction(), // handled early in engine
             .drop_type => self.planTransaction(), // handled early in engine
             .create_domain => self.planTransaction(), // handled early in engine
             .drop_domain => self.planTransaction(), // handled early in engine

@@ -96,6 +96,18 @@ pub fn drop(
     try going.drop(stmt.cascade);
 }
 
+/// Drops views for a CASCADE, with the ones that read them.
+pub fn dropViews(
+    db: *Database,
+    arena: *ast.AstArena,
+    names: []const []const u8,
+) EngineError!void {
+    var going: Going = .{ .db = db, .arena = arena };
+    for (names) |name| _ = try going.add(&going.views, name);
+    try going.addDependents();
+    try going.drop(true);
+}
+
 /// The tables and views that a DROP removes, with the foreign keys of tables that stay.
 const Going = struct {
     db: *Database,
@@ -214,7 +226,7 @@ fn viewsOf(db: *Database, arena: *ast.AstArena) EngineError![]const View {
     return views.items;
 }
 
-const others_depend = " because other objects depend on ";
+pub const others_depend = " because other objects depend on ";
 
 /// Refuses to drop a part of a table that foreign keys need. `name` is the one in the statement,
 /// `what` says what it names, and `needed` is what the foreign keys depend on.
@@ -243,7 +255,7 @@ pub fn refusePart(
 }
 
 /// Says in the failure what depends on the object, a line for each.
-fn explain(db: *Database, arena: Allocator, reasons: []const []const u8) Allocator.Error!void {
+pub fn explain(db: *Database, arena: Allocator, reasons: []const []const u8) Allocator.Error!void {
     // A failure has not much room.
     const len_max = 600;
     var text: std.ArrayList(u8) = .empty;
