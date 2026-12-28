@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`TIMESTAMPTZ`**, or `TIMESTAMP WITH TIME ZONE`, for columns, casts and all functions of times. It keeps a
-  moment in UTC: `'2024-03-25 14:30:00+09'` is `2024-03-25 05:30:00+00`. Sessions are always in UTC.
+  moment: `'2024-03-25 14:30:00+09'` is `2024-03-25 05:30:00+00` in UTC.
+- **Time zones**: `SET TIME ZONE 'Asia/Seoul'`, `TimeZone` when a program connects, `AT TIME ZONE`, zones in texts
+  such as `'2024-03-25 14:30 Asia/Seoul'`, and `date_trunc`, `date_add`, `date_subtract` and `make_timestamptz`
+  with a zone. The tz database 2026f is a part of the program, and `pg_timezone_names` has its zones. The driver
+  for Java gives the zone of the computer with each connection. That had no effect, so a time without a zone
+  was one in UTC. An unknown zone now ends the connection, as in PostgreSQL.
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.
 - `extract(timezone FROM t)` for a TIMESTAMPTZ, with `timezone_hour` and `timezone_minute`.

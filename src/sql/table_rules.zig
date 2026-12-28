@@ -17,6 +17,8 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
+const stability = @import("stability.zig");
+const stored_time = @import("stored_time.zig");
 const typing = @import("typing.zig");
 
 pub fn checkTable(
@@ -121,9 +123,35 @@ pub fn checkColumn(
         const expr = try rowExpr(db, arena, table, sql);
         // It is not computed yet, or no longer right, when this one is.
         const others: GeneratedColumns = .{ .table = table };
-        if (!rewrite.any(others, *const Expr, expr)) return;
-        const text = "column \"{s}\" reads a generated column, and is one itself";
-        return db.refuse("42P17", definition.name, text, .{definition.name});
+        if (rewrite.any(others, *const Expr, expr)) {
+            const text = "column \"{s}\" reads a generated column, and is one itself";
+            return db.refuse("42P17", definition.name, text, .{definition.name});
+        }
+        const column: ColumnInfo = .fromAst(definition);
+        try checkUnchanging(db, arena, table, .{ .expr = expr, .sql = sql }, .ofColumn(&column));
+    }
+}
+
+/// Refuse an expression that would have another value if the row was read again, because nothing
+/// tells the column.
+fn checkUnchanging(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    code: ast.SqlExpr,
+    target: cast.Target,
+) EngineError!void {
+    const text = "generation expression is not immutable";
+    if (try stability.changing(db, code.expr, .always)) |name| {
+        const err = db.refuse("42P17", name, text, .{});
+        db.detail.explain("{s}() is not.", .{name});
+        return err;
+    }
+    if (try stored_time.changesWithZone(db, arena, table, code.sql, target)) {
+        const err = db.refuse("42P17", "", text, .{});
+        db.detail.explain(stored_time.why_changing, .{});
+        db.detail.suggest(stored_time.how_to_fix, .{});
+        return err;
     }
 }
 

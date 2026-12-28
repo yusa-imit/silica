@@ -163,17 +163,9 @@ pub const all = [_]Definition{
     },
     .{
         .name = "TimeZone",
-        .kind = .{ .choice = &.{
-            &.{ "UTC", "0", "+0", "+00", "+00:00" },
-            &.{"Etc/UTC"},
-            &.{"GMT"},
-            &.{"Etc/GMT"},
-            &.{"UCT"},
-            &.{"Universal"},
-            &.{"Zulu"},
-        } },
+        .kind = .time_zone,
         .default = "UTC",
-        .description = "The time zone of times",
+        .description = "The time zone of a TIMESTAMPTZ in a text that does not say another one",
         .is_reported = true,
     },
     .{

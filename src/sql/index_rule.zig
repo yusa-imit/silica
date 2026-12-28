@@ -20,6 +20,7 @@ const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const stability = @import("stability.zig");
+const stored_time = @import("stored_time.zig");
 const system_operators = @import("system_operators.zig");
 const system_types = @import("system_types.zig");
 const table_rules = @import("table_rules.zig");
@@ -218,14 +219,17 @@ pub fn define(
             break :column .ofColumn(&table.columns[place.*]);
         } else expression: {
             place.* = IndexInfo.expression_place;
-            try expressions.append(gpa, item.sql);
+            try expressions.append(gpa, try settled(db, arena, table, item.sql));
             break :expression (try checkedExpr(db, arena, table, item.sql, .expression)).type;
         };
         if (i == 0) first_type = target;
         class.* = try className(db, method, item.class orelse "", target);
     }
-    const condition = if (stmt.condition) |condition| condition.sql else "";
-    if (condition.len > 0) try checkCondition(db, arena, table, condition);
+    var condition: []const u8 = "";
+    if (stmt.condition) |own| {
+        try checkCondition(db, arena, table, own.sql);
+        condition = try settled(db, arena, table, own.sql);
+    }
     const has_orders = !std.mem.allEqual(IndexInfo.Order, orders, .{});
     const has_classes = for (classes) |class| {
         if (class.len > 0) break true;
@@ -241,6 +245,17 @@ pub fn define(
         .classes = if (has_classes) classes else &.{},
         .root_page_id = 0,
     } };
+}
+
+/// The text for the catalog.
+fn settled(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    sql: []const u8,
+) EngineError![]const u8 {
+    const columns = try db.rowColumns(arena.allocator(), table, &.{});
+    return stored_time.settledExpr(db, arena, columns, sql, .{ .column_type = .untyped });
 }
 
 /// The name of an operator class that is not the usual one of the type, or an empty one.
@@ -294,6 +309,13 @@ fn checkedExpr(
         const text = "functions in index {t} must be marked IMMUTABLE";
         const err = db.refuse("42P17", name, text, .{use});
         db.detail.explain("{s}() is not.", .{name});
+        return err;
+    }
+    if (try stored_time.changesWithZone(db, arena, table, sql, typed.type)) {
+        const text = "functions in index {t} must be marked IMMUTABLE";
+        const err = db.refuse("42P17", "", text, .{use});
+        db.detail.explain(stored_time.why_changing, .{});
+        db.detail.suggest(stored_time.how_to_fix, .{});
         return err;
     }
     return typed;

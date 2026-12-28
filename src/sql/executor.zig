@@ -56,6 +56,7 @@ const TestPages = pages_mod.TestPages;
 const gin_index_mod = @import("../storage/gin_index.zig");
 const index_entry_mod = @import("index_entry.zig");
 const table_index = @import("table_index.zig");
+const time_zone = @import("time_zone.zig");
 const value_key = @import("value_key.zig");
 const CommonTable = @import("with_query.zig").CommonTable;
 
@@ -214,24 +215,31 @@ pub const Value = union(enum) {
             },
             .date => |av| switch (b) {
                 .date => |bv| std.math.order(av, bv),
-                .timestamp, .timestamptz => |bv| {
+                .timestamp => |bv| {
                     // Convert date to timestamp (midnight) and compare
                     const a_ts = @as(i128, av) * MICROS_PER_DAY;
                     return std.math.order(a_ts, bv);
                 },
+                .timestamptz => |bv| std.math.order(a.instantOf(), bv),
                 else => .lt, // dates < time/text/blob/bool
             },
             .time => |av| switch (b) {
                 .time => |bv| std.math.order(av, bv),
                 else => .lt, // time < text/blob/bool
             },
-            .timestamp, .timestamptz => |av| switch (b) {
-                .timestamp, .timestamptz => |bv| std.math.order(av, bv),
+            .timestamp => |av| switch (b) {
+                .timestamp => |bv| std.math.order(av, bv),
+                .timestamptz => |bv| std.math.order(a.instantOf(), bv),
                 .date => |bv| {
                     // Convert date to timestamp (midnight) and compare
                     const b_ts = @as(i128, bv) * MICROS_PER_DAY;
                     return std.math.order(av, b_ts);
                 },
+                else => .lt, // timestamps < text/blob/bool
+            },
+            .timestamptz => |av| switch (b) {
+                .timestamptz => |bv| std.math.order(av, bv),
+                .date, .timestamp => std.math.order(av, b.instantOf()),
                 else => .lt, // timestamps < text/blob/bool
             },
             .interval => |av| switch (b) {
@@ -286,6 +294,20 @@ pub const Value = union(enum) {
             },
             .null_value => unreachable,
         };
+    }
+
+    /// The moment of a time, in microseconds since 1970. A time without a zone has the one of the
+    /// session.
+    fn instantOf(self: Value) i128 {
+        const local: i128 = switch (self) {
+            .timestamptz => |instant| return instant,
+            .timestamp => |micros| micros,
+            .date => |days| @as(i128, days) * MICROS_PER_DAY,
+            else => unreachable,
+        };
+        const zone = &time_zone.session;
+        if (zone.isUtc()) return local;
+        return local - zone.clockOfLocal(@intCast(@divFloor(local, 1_000_000))).offset();
     }
 
     /// Check if two values are equal.
@@ -5024,12 +5046,12 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             const bits: u64 = if (number == 0) 0 else if (is_nan) 1 else @bitCast(number);
             hasher.update(std.mem.asBytes(&bits));
         },
-        .date => |days| {
-            // As in `Value.compare`. No TIMESTAMP is equal to a DATE that is too late for one.
-            const micros = @as(i64, days) *% MICROS_PER_DAY;
-            hasher.update(std.mem.asBytes(&micros));
+        // As in `Value.compare`, a time without a zone has the one of the session.
+        .date, .timestamp, .timestamptz => {
+            const instant: i64 = @truncate(value.instantOf());
+            hasher.update(std.mem.asBytes(&instant));
         },
-        .time, .timestamp, .timestamptz => |micros| hasher.update(std.mem.asBytes(&micros)),
+        .time => |micros| hasher.update(std.mem.asBytes(&micros)),
         .interval => |interval| {
             const micros = intervalMicros(interval); // '1 day' is equal to '24:00:00'.
             hasher.update(std.mem.asBytes(&micros));

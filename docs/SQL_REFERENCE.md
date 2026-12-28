@@ -1282,16 +1282,45 @@ other conversions; it fails if there is no result.
 | `TIMESTAMPTZ`, `TIMESTAMP WITH TIME ZONE` | 8 bytes | 4714 BC to 294246 | A moment, the same all over the world |
 | `INTERVAL` | 16 bytes | -178000000 to 178000000 years | Time span |
 
-`TIMESTAMPTZ` keeps the time in UTC, and shows it in UTC: `'2024-03-25 14:30:00+09'` is
-`2024-03-25 05:30:00+00`. A text without a time zone is in UTC too. The zone can be `+09`, `+0930`,
-`+09:30`, `Z`, `UTC` or `GMT`, and no other name. `TIMESTAMP` passes over a zone in a text, as in
-PostgreSQL. There is no `TIME WITH TIME ZONE`, and `SET TIME ZONE` takes only UTC.
+`TIMESTAMPTZ` keeps a moment, and shows it in the [time zone of the session](#time-zones). A text can
+say its zone, as `+09`, `+0930`, `+09:30`, `Z`, `Asia/Seoul` or `KST`. Without one, it is in the zone of
+the session. `TIMESTAMP` passes over a zone in a text, as in PostgreSQL. There is no `TIME WITH TIME ZONE`.
 
 A number says how many digits the seconds have, and the rest is rounded: `TIMESTAMP(3)`,
 `TIMESTAMPTZ(0)`, `TIME(3)`, `INTERVAL(3)`. Without it there are six.
 
 A year before the year 1 has BC behind the date, or behind the time: `0044-03-15 BC`,
 `0044-03-15 10:00:00 BC`. There is no year 0.
+
+#### Time Zones
+
+A session is in UTC until it says something else:
+
+```sql
+SET TIME ZONE 'Asia/Seoul';                              -- also: SET timezone = 'Asia/Seoul'
+SELECT TIMESTAMPTZ '2024-03-25 05:30:00+00';             -- 2024-03-25 14:30:00+09
+SELECT TIMESTAMPTZ '2024-03-25 05:30:00+00' AT TIME ZONE 'America/New_York';
+                                                         -- 2024-03-25 01:30:00, a TIMESTAMP
+SELECT TIMESTAMP '2024-03-25 01:30:00' AT TIME ZONE 'America/New_York';
+                                                         -- 2024-03-25 14:30:00+09, a TIMESTAMPTZ
+SET LOCAL TIME ZONE 'UTC';                               -- until the transaction ends
+```
+
+A program can also give `TimeZone` when it connects, as the driver for Java always does with the zone of
+the computer. The zones are those of the tz database, which is a part of Silica: `pg_timezone_names` has
+their names, and `pg_timezone_abbrevs` short ones such as `KST`, which a text and `AT TIME ZONE` can have
+but not a session. `SET TIME ZONE 9` is nine hours ahead of UTC, and so is `+09` in a text. But
+`SET TIME ZONE '+09'` and `AT TIME ZONE '+09'` are nine hours behind it. That is a rule of POSIX, and
+PostgreSQL has it too.
+
+The zone decides about `current_date`, the hours and days of `date_trunc`, `extract` and `to_char`, and
+conversions between a TIMESTAMPTZ and a text, a DATE, a TIME or a TIMESTAMP. `+ INTERVAL '1 day'` is the
+same time on the next day, also if the clocks change in between, and `+ INTERVAL '24 hours'` is not.
+
+A DEFAULT, a CHECK, a view and the condition of an index keep the moment that a text such as
+`'2024-01-01'` was in the session that made them. An index and a generated column cannot have an
+expression with another value in another zone, such as `at::date`. `(at AT TIME ZONE 'Asia/Seoul')::date`
+is one that they can have.
 
 **Examples:**
 ```sql
@@ -1742,7 +1771,7 @@ TIMESTAMPTZ and a DATE.
 | `current_timestamp(digits)` | With so many digits of the second. Also `localtimestamp(3)` | `current_timestamp(0)` → 2024-03-25 14:30:00+00 |
 | `current_date`, `current_time` | The parts of it | `current_date` → 2024-03-25 |
 | `clock_timestamp()` | The time now | Changes within a statement |
-| `date_trunc(field, time)` | Cut off what is smaller | `date_trunc('week', now())` |
+| `date_trunc(field, time, zone)` | Cut off what is smaller, for a TIMESTAMPTZ also in another zone | `date_trunc('week', now())` |
 | `date_part(field, time)` | A field as a REAL | `date_part('year', now())` → 2024 |
 | `extract(field FROM time)` | A field as a NUMERIC | `extract(YEAR FROM now())` → 2024 |
 | `age(time1, time2)` | Years, months and days between | `age(make_date(2024, 3, 31), make_date(2024, 2, 29))` → 1 mon 2 days |
@@ -1750,9 +1779,10 @@ TIMESTAMPTZ and a DATE.
 | `make_date(y, m, d)` | A DATE | `make_date(2024, 3, 25)` |
 | `make_time(h, min, s)` | A TIME | `make_time(14, 30, 0.5)` |
 | `make_timestamp(y,m,d,h,min,s)` | A TIMESTAMP | `make_timestamp(2024,3,25,14,30,0)` |
-| `make_timestamptz(y,m,d,h,min,s)` | A TIMESTAMPTZ | `make_timestamptz(2024,3,25,14,30,0)` |
+| `make_timestamptz(y,m,d,h,min,s,zone)` | A TIMESTAMPTZ. Without a zone, in the one of the session | `make_timestamptz(2024,3,25,14,30,0,'Asia/Seoul')` |
+| `time AT TIME ZONE zone`, `timezone(zone, time)` | What clocks show in the zone at a TIMESTAMPTZ, or the moment when they show a TIMESTAMP | `now() AT TIME ZONE 'Asia/Seoul'` |
 | `make_interval(years, months, weeks, days, hours, mins, secs)` | An INTERVAL. Each part can be left out or have its name | `make_interval(days => 3)` → 3 days |
-| `date_add(time, interval)`, `date_subtract(time, interval)` | A TIMESTAMPTZ later or earlier | `date_add(now(), '1 month')` |
+| `date_add(time, interval, zone)`, `date_subtract(time, interval, zone)` | A TIMESTAMPTZ later or earlier, in the zone or that of the session | `date_add(now(), '1 month')` |
 | `date_bin(interval, time, origin)` | Begin of the part of time, counted from the origin | `date_bin('15 minutes', at, '2024-01-01')` |
 | `justify_days(interval)`, `justify_hours(interval)` | 30 days as a month, 24 hours as a day | `justify_days('35 days')` → 1 mon 5 days |
 | `justify_interval(interval)` | Both, with one sign for all parts | `justify_interval('1 mon -1 hour')` → 29 days 23:00:00 |
@@ -1771,7 +1801,7 @@ Templates have the patterns of PostgreSQL. The most common ones:
 | `AM` or `PM` | Morning or afternoon, with `HH12` |
 | `Month`, `Mon`, `Day`, `Dy` | Names, also as `MONTH` or `month` |
 | `IYYY`, `IW`, `ID` | Year, week and day of ISO 8601 |
-| `TZH`, `TZM` | Offset of the time zone |
+| `TZ`, `OF`, `TZH`, `TZM` | The time zone, as `KST` and `+09`, and the hours and minutes of its offset |
 | `FM` before a pattern | Without zeros and blanks that fill up |
 | `"text"` | The text itself |
 
@@ -2416,6 +2446,7 @@ sees its own changes there.
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
+| `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
 Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. The hidden columns `tableoid`,

@@ -23,6 +23,7 @@ pub const Error = @import("arithmetic.zig").Error || error{
     UnsupportedPattern,
     /// A text search configuration with another name than those there are.
     UnknownSearchConfig,
+    UnknownTimeZone,
 };
 
 /// What a function takes at one place. Other types are errors, as in PostgreSQL.
@@ -44,9 +45,13 @@ pub const Argument = enum {
     element,
     /// DATE, TIMESTAMP or TIMESTAMPTZ.
     moment,
+    /// The same, but a text of the statement is a TIMESTAMPTZ.
+    moment_in_zone,
     /// The same, or TIME or INTERVAL.
     time,
     interval,
+    /// The name of a time zone, or how far it is ahead of UTC.
+    zone,
     /// What `to_char` shows: a time or a number.
     shown,
     boolean,
@@ -70,7 +75,7 @@ pub const Argument = enum {
     /// The arrays of the call have elements of the type `element`.
     pub fn typeOfText(self: Argument, element: ColumnType) ?cast.Target {
         const column_type: ColumnType = switch (self) {
-            .any, .text, .text_or_bytes, .place_or_pattern => return null,
+            .any, .text, .text_or_bytes, .place_or_pattern, .zone => return null,
             .search_config, .document => return null,
             .element => if (element == .untyped) return null else element,
             .bytes => .blob,
@@ -79,6 +84,7 @@ pub const Argument = enum {
             .decimal => .numeric,
             .array => return .{ .column_type = .array, .modifier = .{ .element = element } },
             .moment, .time, .shown => .timestamp,
+            .moment_in_zone => .timestamptz,
             .interval => .interval,
             .boolean => .boolean,
             .json => .json,
@@ -129,7 +135,8 @@ pub const Argument = enum {
             .boolean => own == .boolean,
             .json => own == .json,
             .jsonb, .new_jsonb => own == .jsonb,
-            .moment => switch (own) {
+            .zone => own == .text or own == .interval,
+            .moment, .moment_in_zone => switch (own) {
                 .date, .timestamp, .timestamptz => true,
                 else => false,
             },

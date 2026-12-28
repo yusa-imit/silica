@@ -155,3 +155,15 @@ test "procedures that end the transaction" {
 test "comments on what is no relation" {
     try expectAnswers("comment");
 }
+
+test "sessions in other time zones than UTC" {
+    try expectAnswers("time_zone");
+}
+
+test "the texts of the catalog and the time zone of a session" {
+    try expectAnswers("time_zone_stored");
+}
+
+test "times without a zone beside those with one" {
+    try expectAnswers("time_zone_compare");
+}

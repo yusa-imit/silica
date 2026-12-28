@@ -16,6 +16,7 @@ const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
+const stored_time = @import("stored_time.zig");
 const trigger = @import("trigger.zig");
 
 pub fn execute(
@@ -383,7 +384,9 @@ fn createTrigger(
     stmt: *const ast.CreateTriggerStmt,
 ) EngineError!void {
     try trigger.check(db, arena, stmt);
-    db.catalog.createTrigger(stmt) catch |err| switch (err) {
+    var settled = stmt.*;
+    settled.when_condition_sql = try stored_time.settledWhen(db, arena, stmt);
+    db.catalog.createTrigger(&settled) catch |err| switch (err) {
         error.TableAlreadyExists => {
             const text = "trigger \"{s}\" for relation \"{s}\" already exists";
             return db.refuse("42710", stmt.name, text, .{ stmt.name, stmt.table_name });

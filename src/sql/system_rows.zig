@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const ast = @import("ast.zig");
+const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
@@ -27,6 +28,8 @@ const system_tables = @import("system_tables.zig");
 const Id = system_tables.Id;
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
+const time_zone = @import("time_zone.zig");
+const time_zone_abbreviations = @import("time_zone_abbreviations.zig");
 const typing = @import("typing.zig");
 const Value = @import("executor.zig").Value;
 
@@ -66,6 +69,7 @@ const Rows = struct {
             .pg_roles => try self.addRoles(),
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
+            .pg_timezone_abbrevs, .pg_timezone_names => try self.addTimeZones(id),
             .pg_tablespace => {
                 for ([_][]const u8{ "pg_default", "pg_global" }, 1663..) |name, number| {
                     try self.add(.pg_tablespace, .{
@@ -139,6 +143,7 @@ const Rows = struct {
 
     fn valueOf(self: *Rows, from: anytype) Allocator.Error!Value {
         const From = @TypeOf(from);
+        if (From == Value) return from;
         switch (@typeInfo(From)) {
             .int, .comptime_int => return .{ .integer = @intCast(from) },
             .float, .comptime_float => return .{ .real = from },
@@ -1232,6 +1237,38 @@ const Rows = struct {
                 .pending_restart = false,
             });
         }
+    }
+
+    /// What clocks show now, wherever they are.
+    fn addTimeZones(self: *Rows, id: Id) !void {
+        const now = std.Io.Clock.real.now(self.snapshot.db.io).toMicroseconds();
+        const now_s = @divFloor(now, calendar.micros_per_second);
+        if (id == .pg_timezone_abbrevs) {
+            for (time_zone_abbreviations.names()) |name| {
+                // SAFETY: it is one of them.
+                const clock = time_zone_abbreviations.clockOf(name, now_s, .utc) orelse unreachable;
+                try self.add(.pg_timezone_abbrevs, .{
+                    .abbrev = name,
+                    .utc_offset = offsetOf(&clock),
+                    .is_dst = clock.is_summer,
+                });
+            }
+            return;
+        }
+        for (0..time_zone.Names.count()) |i| {
+            const zone: time_zone.Zone = .at(i);
+            const clock = zone.clockAt(now_s);
+            try self.add(.pg_timezone_names, .{
+                .name = time_zone.Names.at(i),
+                .abbrev = try self.arena.dupe(u8, clock.abbreviation.text()),
+                .utc_offset = offsetOf(&clock),
+                .is_dst = clock.is_summer,
+            });
+        }
+    }
+
+    fn offsetOf(clock: *const time_zone.Clock) Value {
+        return .{ .interval = .{ .months = 0, .days = 0, .micros = clock.offset() } };
     }
 };
 

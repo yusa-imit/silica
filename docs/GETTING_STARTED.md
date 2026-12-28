@@ -287,7 +287,8 @@ too.
 | TIMESTAMPTZ | timestamptz | | | |
 
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
-always text. The time zone of a session is always UTC.
+always text. The time zone of a session is UTC, or the one that the program gives when it connects, as the
+driver for Java does.
 
 **Errors** have the SQLSTATE of PostgreSQL and name what is wrong. psql shows the place in the statement:
 

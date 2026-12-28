@@ -9,6 +9,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const time_zone = @import("../sql/time_zone.zig");
+
 pub const Range = struct { min: i64 = std.math.minInt(i64), max: i64 = std.math.maxInt(i64) };
 
 /// Which values a setting takes.
@@ -23,6 +25,8 @@ pub const Kind = union(enum) {
     milliseconds: Range,
     /// One of these words. The first one of a group is what the others stand for.
     choice: []const []const []const u8,
+    /// The name of a time zone, or a number of hours to the east.
+    time_zone,
 };
 
 pub const Definition = struct {
@@ -367,6 +371,7 @@ pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8
             } else false;
             if (is_named) break gpa.dupe(u8, group[0]);
         } else error.InvalidParameterValue,
+        .time_zone => try time_zone.canonicalName(gpa, text) orelse error.InvalidParameterValue,
     };
 }
 
@@ -417,7 +422,7 @@ const testing = std.testing;
 
 const samples = [_]Definition{
     sample("title", .text, "", .{ .is_reported = true }),
-    sample("TimeZone", .{ .choice = &.{&.{ "UTC", "Zulu" }} }, "UTC", .{}),
+    sample("TimeZone", .time_zone, "UTC", .{}),
     sample("force", .boolean, "off", .{}),
     sample("digits", .{ .integer = .{ .min = -15, .max = 3 } }, "1", .{}),
     sample("wait", .{ .milliseconds = .{ .min = 0 } }, "5000", .{}),
@@ -454,7 +459,13 @@ test "SHOW prints a value the same way however it was written" {
     const Case = struct { []const u8, []const u8, []const u8 };
     for ([_]Case{
         .{ "title", "Any  text", "Any  text" },
-        .{ "timezone", "zulu", "UTC" },
+        .{ "timezone", "zulu", "Zulu" },
+        .{ "timezone", "asia/seoul", "Asia/Seoul" },
+        .{ "timezone", "9", "<+09>-09" },
+        .{ "timezone", "-3.5", "<-03:30>+03:30" },
+        .{ "timezone", "0", "<+00>-00" },
+        .{ "timezone", "foo-9", "FOO-9" },
+        .{ "timezone", "<+03>-3", "<+03>-3" },
         .{ "FORCE", "TRUE", "on" },
         .{ "force", "0", "off" },
         .{ "digits", " -3 ", "-3" },
@@ -482,7 +493,10 @@ test "a value that a setting does not have changes nothing" {
     for ([_]Case{
         .{ "nothing", "1", error.UnknownParameter },
         .{ "version", "2", error.FixedParameter },
-        .{ "TimeZone", "Asia/Seoul", error.InvalidParameterValue },
+        .{ "TimeZone", "Asia/Nowhere", error.InvalidParameterValue },
+        .{ "TimeZone", "KST", error.InvalidParameterValue },
+        .{ "TimeZone", "", error.InvalidParameterValue },
+        .{ "TimeZone", "200", error.InvalidParameterValue },
         .{ "force", "maybe", error.InvalidParameterValue },
         .{ "force", "", error.InvalidParameterValue },
         .{ "digits", "4", error.InvalidParameterValue },

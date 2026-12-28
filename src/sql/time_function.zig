@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const abbreviations = @import("time_zone_abbreviations.zig");
 const arithmetic = @import("arithmetic.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
@@ -14,6 +15,7 @@ const function_mod = @import("function.zig");
 const number_format = @import("number_format.zig");
 const time_format = @import("time_format.zig");
 const time_scan = @import("time_scan.zig");
+const time_zone = @import("time_zone.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
 const Error = function_mod.Error;
@@ -21,16 +23,17 @@ const Function = function_mod.Function;
 const Parts = calendar.Parts;
 const Value = @import("executor.zig").Value;
 const Numeric = Value.Numeric;
+const Zone = time_zone.Zone;
 
 const micros_per_day = calendar.micros_per_day;
 
 pub const functions = [_]Entry{
     .{ "age", ofTimes(&.{ .moment, .moment }, age) },
-    .{ "date_add", ofTimes(&.{ .moment, .interval }, dateAdd) },
+    .{ "date_add", withZone(&.{ .moment, .interval, .text }, dateAdd) },
     .{ "date_bin", ofTimes(&.{ .interval, .moment, .moment }, dateBin) },
     .{ "date_part", ofTimes(&.{ .text, .time }, datePart) },
-    .{ "date_subtract", ofTimes(&.{ .moment, .interval }, dateSubtract) },
-    .{ "date_trunc", ofTimes(&.{ .text, .time }, dateTrunc) },
+    .{ "date_subtract", withZone(&.{ .moment, .interval, .text }, dateSubtract) },
+    .{ "date_trunc", withZone(&.{ .text, .time, .text }, dateTrunc) },
     .{ "extract", ofTimes(&.{ .text, .time }, extract) },
     // All dates and times have an end here.
     .{ "isfinite", ofTimes(&.{.time}, isFinite) },
@@ -45,9 +48,11 @@ pub const functions = [_]Entry{
     .{ "make_timestamp", ofTimes(&.{
         .integer, .integer, .integer, .integer, .integer, .number,
     }, makeTimestamp) },
-    .{ "make_timestamptz", ofTimes(&.{
-        .integer, .integer, .integer, .integer, .integer, .number,
+    .{ "make_timestamptz", withZone(&.{
+        .integer, .integer, .integer, .integer, .integer, .number, .text,
     }, makeTimestamptz) },
+    // `value AT TIME ZONE zone`
+    .{ "timezone", ofTimes(&.{ .zone, .moment_in_zone }, atTimeZone) },
     .{ "to_char", Function{ .arguments = &.{ .shown, .text }, .required = 2, .call = toChar } },
     .{ "to_date", ofTimes(&.{ .text, .text }, toDate) },
     .{ "to_number", ofTimes(&.{ .text, .text }, toNumber) },
@@ -57,6 +62,24 @@ pub const functions = [_]Entry{
         .call = toTimestamp,
     } },
 };
+
+/// A function whose last argument is a time zone. Without it, that of the session counts.
+fn withZone(
+    comptime arguments: []const Argument,
+    comptime function: fn ([]const Value, *const Zone) Error!Value,
+) Function {
+    const Wrapper = struct {
+        fn call(values: []const Value) Error!Value {
+            if (values.len < arguments.len) return function(values, &time_zone.session);
+            const local_s = 0; // Only an abbreviation of some places has several offsets.
+            const zone = try zoneOf(values[values.len - 1], local_s, .local);
+            return function(values, &zone);
+        }
+    };
+    var result = ofTimes(arguments, Wrapper.call);
+    result.required = arguments.len - 1;
+    return result;
+}
 
 /// A function that needs no memory. All arguments can be left out.
 fn withDefaults(
@@ -81,13 +104,43 @@ fn ofTimes(
     return .{ .arguments = arguments, .required = arguments.len, .call = Wrapper.call };
 }
 
-/// The microseconds of a DATE, a TIMESTAMP or a TIMESTAMPTZ.
+/// What clocks show at a DATE, a TIMESTAMP or a TIMESTAMPTZ, in the zone of the session.
 pub fn timestampOf(value: Value) Error!i64 {
+    return timestampIn(&time_zone.session, value);
+}
+
+fn timestampIn(zone: *const Zone, value: Value) Error!i64 {
     return switch (value) {
         .date => |days| try cast.midnight(days),
-        .timestamp, .timestamptz => |micros| micros,
+        .timestamp => |micros| micros,
+        .timestamptz => |instant| try zone.localOf(instant),
         else => unreachable,
     };
+}
+
+/// The clock of the session at a time, whether the time says in which zone it is or not.
+pub fn clockOf(value: Value) Error!time_zone.Clock {
+    if (value == .timestamptz) {
+        return time_zone.session.clockAt(@divFloor(value.timestamptz, calendar.micros_per_second));
+    }
+    const local = try timestampOf(value);
+    return time_zone.session.clockOfLocal(@divFloor(local, calendar.micros_per_second));
+}
+
+/// The zone that an argument names: a text, or hours and minutes to the east. The name of a clock,
+/// such as EST, is one of this time.
+fn zoneOf(value: Value, time_s: i64, sight: abbreviations.Sight) Error!Zone {
+    if (value == .interval) {
+        const interval = value.interval;
+        if (interval.months != 0 or interval.days != 0) return error.InvalidArgument;
+        const seconds = @divTrunc(interval.micros, calendar.micros_per_second);
+        if (@abs(seconds) > time_zone.offset_s_max) return error.InvalidArgument;
+        return .ofOffset(@intCast(seconds));
+    }
+    if (abbreviations.clockOf(value.text, time_s, sight)) |clock| {
+        return .fixed(clock.offset_s, clock.abbreviation.text());
+    }
+    return Zone.find(value.text) orelse error.UnknownTimeZone;
 }
 
 /// A TIME counts as an interval, as in PostgreSQL.
@@ -187,8 +240,11 @@ fn extract(values: []const Value) Error!Value {
 fn partOf(value: Value, field: Field) Error!Numeric {
     return switch (value) {
         .timestamptz => |micros| switch (field) {
-            .timezone, .timezone_hour, .timezone_minute => whole(0), // All sessions are in UTC.
-            else => partOfTimestamp(micros, field),
+            .timezone => whole((try clockOf(value)).offset_s),
+            .timezone_hour => whole(@divTrunc((try clockOf(value)).offset_s, 60 * 60)),
+            .timezone_minute => whole(@rem(@divTrunc((try clockOf(value)).offset_s, 60), 60)),
+            .epoch => partOfTimestamp(micros, .epoch),
+            else => partOfTimestamp(try timestampOf(value), field),
         },
         .date, .timestamp => partOfTimestamp(try timestampOf(value), field),
         .time => |micros| switch (field) {
@@ -280,7 +336,7 @@ fn periodOf(year: i64, length: i64) i64 {
     return if (period > 0) period else period - 1;
 }
 
-fn dateTrunc(values: []const Value) Error!Value {
+fn dateTrunc(values: []const Value, zone: *const Zone) Error!Value {
     const field: Field = try .of(values[0]);
     if (intervalOf(values[1])) |interval| {
         var parts: Parts = .ofInterval(interval);
@@ -295,9 +351,20 @@ fn dateTrunc(values: []const Value) Error!Value {
         try cutOff(&parts, field, 0);
         return .{ .interval = parts.toInterval() };
     }
-    const start = try startOf(field, try timestampOf(values[1]));
+    if (values[1] == .timestamp) {
+        const start = try startOf(field, values[1].timestamp);
+        return if (values.len == 2) .{ .timestamp = start } else error.TypeError;
+    }
     // A DATE becomes a TIMESTAMPTZ here, as in PostgreSQL.
-    return if (values[1] == .timestamp) .{ .timestamp = start } else .{ .timestamptz = start };
+    const instant = try cast.toInstant(values[1]);
+    const local = try zone.localOf(instant);
+    const start = try startOf(field, local);
+    // An hour stays the one that it is when the clocks go back and show it twice.
+    const keeps_clock = @backingInt(field) < @backingInt(Field.day);
+    return .{ .timestamptz = if (keeps_clock)
+        try cast.inRange(instant - (local - start))
+    else
+        try zone.instantOf(start) };
 }
 
 /// The first moment of the hour, the week, or another period that has the timestamp.
@@ -352,13 +419,17 @@ fn makeTime(values: []const Value) Error!Value {
 }
 
 fn makeTimestamp(values: []const Value) Error!Value {
-    const midnight = try cast.midnight(try dateOf(values[0..3]));
-    const time = try timeOf(values[3..6]);
-    return .{ .timestamp = std.math.add(i64, midnight, time) catch return error.ValueOutOfRange };
+    return .{ .timestamp = try timestampOfParts(values[0..6]) };
 }
 
-fn makeTimestamptz(values: []const Value) Error!Value {
-    return .{ .timestamptz = (try makeTimestamp(values)).timestamp };
+fn timestampOfParts(values: *const [6]Value) Error!i64 {
+    const midnight = try cast.midnight(try dateOf(values[0..3]));
+    const time = try timeOf(values[3..6]);
+    return std.math.add(i64, midnight, time) catch error.ValueOutOfRange;
+}
+
+fn makeTimestamptz(values: []const Value, zone: *const Zone) Error!Value {
+    return .{ .timestamptz = try zone.instantOf(try timestampOfParts(values[0..6])) };
 }
 
 /// Of years, months, weeks, days, hours, minutes and seconds.
@@ -481,17 +552,33 @@ fn isFinite(_: []const Value) Error!Value {
     return .{ .boolean = true };
 }
 
-fn dateAdd(values: []const Value) Error!Value {
-    return moved(.add, values);
+fn dateAdd(values: []const Value, zone: *const Zone) Error!Value {
+    return .{ .timestamptz = try arithmetic.movedIn(
+        zone,
+        try cast.toInstant(values[0]),
+        values[1].interval,
+    ) };
 }
 
-fn dateSubtract(values: []const Value) Error!Value {
-    return moved(.subtract, values);
+fn dateSubtract(values: []const Value, zone: *const Zone) Error!Value {
+    return .{ .timestamptz = try arithmetic.movedIn(
+        zone,
+        try cast.toInstant(values[0]),
+        try arithmetic.negated(values[1].interval),
+    ) };
 }
 
-fn moved(operator: arithmetic.Operator, values: []const Value) Error!Value {
-    const from: Value = .{ .timestamptz = try timestampOf(values[0]) };
-    return arithmetic.apply(operator, from, values[1]);
+/// A TIMESTAMPTZ as clocks in a zone show it, or the moment when they show a TIMESTAMP.
+fn atTimeZone(values: []const Value) Error!Value {
+    const second = calendar.micros_per_second;
+    if (values[1] == .timestamp) {
+        const local = values[1].timestamp;
+        const zone = try zoneOf(values[0], @divFloor(local, second), .local);
+        return .{ .timestamptz = try zone.instantOf(local) };
+    }
+    const instant = try cast.toInstant(values[1]);
+    const zone = try zoneOf(values[0], @divFloor(instant, second), .utc);
+    return .{ .timestamp = try zone.localOf(instant) };
 }
 
 /// `date_bin(width, time, origin)`: the begin of the part of time that has the time, where all
@@ -502,11 +589,13 @@ fn dateBin(values: []const Value) Error!Value {
     const total = @as(i128, width.days) * micros_per_day + width.micros;
     const step = std.math.cast(i64, total) orelse return error.ValueOutOfRange;
     if (step <= 0) return error.InvalidArgument;
-    const origin: i128 = try timestampOf(values[2]);
-    const distance = try timestampOf(values[1]) - origin;
+    const has_zone = values[1] != .timestamp or values[2] == .timestamptz;
+    const origin: i128 =
+        if (has_zone) try cast.toInstant(values[2]) else try timestampOf(values[2]);
+    const time = if (has_zone) try cast.toInstant(values[1]) else values[1].timestamp;
+    const distance = time - origin;
     const start = std.math.cast(i64, origin + @divFloor(distance, step) * step) orelse
         return error.ValueOutOfRange;
-    const has_zone = values[1] != .timestamp;
     return if (has_zone) .{ .timestamptz = start } else .{ .timestamp = start };
 }
 

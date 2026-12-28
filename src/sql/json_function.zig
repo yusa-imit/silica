@@ -171,7 +171,11 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         .record => |record| return writeRecord(gpa, writer, record, false),
         else => {},
     }
-    const text = try cast.format(gpa, value);
+    // The minutes of the zone are always there: `2024-01-31T10:00:00+00:00`.
+    const text = if (value == .timestamptz)
+        try cast.formatInstant(gpa, value.timestamptz, .with_minutes)
+    else
+        try cast.format(gpa, value);
     defer gpa.free(text);
     const is_bare = switch (value) {
         .integer, .numeric, .boolean => true,
@@ -181,13 +185,7 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
     if (is_bare) return writer.writeAll(text);
     const is_instant = value == .timestamp or value == .timestamptz;
     if (is_instant) text[std.mem.findScalar(u8, text, ' ').?] = 'T';
-    if (value != .timestamptz) return json.writeString(writer, text);
-    // The minutes of the zone are always there: `2024-01-31T10:00:00+00:00`.
-    const zone_end = std.mem.findScalar(u8, text, '+').? + "+00".len;
-    const parts = [_][]const u8{ text[0..zone_end], ":00", text[zone_end..] };
-    const with_minutes = try std.mem.concat(gpa, u8, &parts);
-    defer gpa.free(with_minutes);
-    try json.writeString(writer, with_minutes);
+    try json.writeString(writer, text);
 }
 
 /// Writes a row as an object. PostgreSQL puts each field on a line of its own if the object has to
