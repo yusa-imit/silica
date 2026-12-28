@@ -141,6 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `date_subtract`, `date_bin`, `isfinite`, `sha224` to `sha512`, `bit_length`, `bit_count`, `get_bit`, `set_bit`,
   `get_byte`, `set_byte` and `trim_array`, and the aggregates `bit_xor` and `any_value`.
 - The operators `#` (exclusive or), `@` (absolute value), `|/` and `||/` (square and cube root).
+- **An index finds the rows for more than `=`**: for `IN (1, 2, 3)`, `= ANY ($1)`, `<`, `>`, BETWEEN, `LIKE 'abc%'`, IS NULL
+  and `(created_at, id) < ($1, $2)`. With 100,000 rows, `WHERE id IN (500, 600, 700)` took 0.11 seconds, and takes
+  0.001 now. A condition that fits more than a quarter of the table still reads all of it.
+- **A subquery finds its rows with the values of the row around it**: `WHERE p.user_id = u.id` uses the index of
+  `user_id`. The number of posts of 49 users out of 100,000 posts took 3.3 seconds, and takes 0.003 now. LATERAL does
+  the same.
+- Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 
 ### Fixed
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
@@ -230,6 +237,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A statement that failed kept what its `set_config` had changed** outside of a transaction, and
   `set_config(name, value, true)` had no effect there on the rest of the statement.
 - An error for a setting that does not exist says its name.
+- `EXISTS (SELECT 1 FROM p WHERE p.id = 5 AND p.user_id = u.id)` was the error "column does not exist" if `p.id` has
+  an index.
 - `'5' & 3` was an error: `&`, `|`, `<<` and `>>` read a text of the statement as a number, as `+` does.
 
 ### Changed

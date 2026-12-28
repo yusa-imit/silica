@@ -81,6 +81,23 @@ pub const Session = struct {
         answer: []const u8,
         columns: []const typing.Column,
     ) !void {
+        const found = try textOf(result, columns);
+        defer allocator.free(found);
+        try std.testing.expectEqualStrings(answer, found);
+    }
+
+    /// The rows of a query. The caller owns them.
+    pub fn answerOf(self: *Session, sql: []const u8) ![]u8 {
+        errdefer std.log.err("{s}", .{sql});
+        var arena: ast.AstArena = .init(allocator);
+        defer arena.deinit();
+        const forecast = try self.db.describe(&arena, sql, &.{});
+        var result = try self.db.exec(sql);
+        defer result.close(allocator);
+        return textOf(&result, forecast.columns.?);
+    }
+
+    fn textOf(result: *engine_mod.QueryResult, columns: []const typing.Column) ![]u8 {
         var output: Writer.Allocating = .init(allocator);
         defer output.deinit();
         var rows = result.rows orelse return error.NoRows;
@@ -97,7 +114,7 @@ pub const Session = struct {
                 try expectType(value, column.type);
             }
         }
-        try std.testing.expectEqualStrings(answer, output.written());
+        return output.toOwnedSlice();
     }
 
     fn expectType(value: Value, expected: cast.Target) !void {
