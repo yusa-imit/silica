@@ -45,6 +45,7 @@ pub const ast = @import("sql/ast.zig");
 pub const parser = @import("sql/parser.zig");
 pub const parser_fuzz = @import("sql/parser_fuzz.zig");
 pub const catalog = @import("sql/catalog.zig");
+pub const arrange = @import("sql/arrange.zig");
 pub const cascade = @import("sql/cascade.zig");
 pub const cast = @import("sql/cast.zig");
 pub const csv = @import("sql/csv.zig");

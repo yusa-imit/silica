@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const arrange_mod = @import("arrange.zig");
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
@@ -227,6 +228,8 @@ pub const PlanNode = union(enum) {
     subquery_scan: SubqueryScan,
     /// Join — combine rows from two inputs.
     join: Join,
+    /// Arrange — the rows of joins with their columns in the order of FROM.
+    arrange: Arrange,
     /// Sort — order rows by specified columns.
     sort: Sort,
     /// Aggregate — group and aggregate rows.
@@ -332,6 +335,14 @@ pub const PlanNode = union(enum) {
         is_lateral: bool = false,
         /// Join algorithm chosen by optimizer (default: nested_loop)
         algorithm: JoinAlgorithm = .nested_loop,
+    };
+
+    /// See `arrange.zig`.
+    pub const Arrange = struct {
+        /// Joins whose left sides are the joins before them.
+        input: *const PlanNode,
+        /// The place in FROM of each table, in the order in which they are joined.
+        order: []const usize,
     };
 
     pub const Sort = struct {
@@ -1476,6 +1487,7 @@ pub fn planColumns(
             const left = try planColumns(arena, j.left);
             return std.mem.concat(arena, ColumnRef, &.{ left, try planColumns(arena, j.right) });
         },
+        .arrange => |a| return arrange_mod.columnsOf(arena, a),
         .filter => |f| return planColumns(arena, f.input),
         .sort => |s| return planColumns(arena, s.input),
         .limit => |l| return planColumns(arena, l.input),
@@ -1611,10 +1623,12 @@ fn setOpDisplayName(op: ast.SetOpType) []const u8 {
 
 /// Format a logical plan as indented text (for EXPLAIN output).
 pub fn formatPlan(node: *const PlanNode, writer: anytype, depth: usize) !void {
+    if (node.* == .arrange) return formatPlan(node.arrange.input, writer, depth);
     for (0..depth) |_| try writer.writeAll("  ");
     try formatPlanHeader(node, writer);
     switch (node.*) {
         .scan, .table_function_scan, .values_table_scan, .values, .empty => {},
+        .arrange => unreachable, // SAFETY: it returned above.
         .filter => |f| try formatPlan(f.input, writer, depth + 1),
         .project => |p| try formatPlan(p.input, writer, depth + 1),
         .subquery_scan => |s| try formatPlan(s.input, writer, depth + 1),
@@ -1660,6 +1674,7 @@ fn formatPlanHeader(node: *const PlanNode, writer: anytype) !void {
         .project => |p| try writer.print("Project ({d} columns)\n", .{p.columns.len}),
         .subquery_scan => |s| try writer.print("Subquery Scan: {s}\n", .{s.alias}),
         .join => |j| try writer.print("Join ({s})\n", .{@tagName(j.join_type)}),
+        .arrange => unreachable, // SAFETY: `formatPlan` leaves it out.
         .sort => |s| try writer.print("Sort ({d} keys)\n", .{s.order_by.len}),
         .aggregate => |a| {
             try writer.print(

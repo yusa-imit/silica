@@ -115,3 +115,85 @@ test "ALL in an aggregate is what it does anyway" {
     try session.run("INSERT INTO a VALUES (2), (NULL)");
     try session.expect("SELECT count(ALL x), count(DISTINCT x), sum(ALL (x)) FROM a", "3|2|5");
 }
+
+test "the columns of * have the order of FROM, whatever the order of the joins" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, y INTEGER)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+        "CREATE TABLE d (z INTEGER, id INTEGER)",
+        "CREATE TABLE copy (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f " ++
+            "INTEGER, g INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 11)",
+        "INSERT INTO b VALUES (3, 20), (4, 21)",
+        "INSERT INTO c VALUES (5, 10, 20), (6, 11, 21)",
+        "INSERT INTO d VALUES (7, 1), (8, 2)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM a, b, c WHERE a.x = c.x AND c.y = b.y ORDER BY a.id",
+        "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT * FROM a, b, c WHERE a.x = c.x AND c.y = b.y ORDER BY 1 DESC",
+        "2|11|4|21|6|11|21;1|10|3|20|5|10|20",
+    );
+    try session.expect(
+        "SELECT *, b.y - a.x FROM a, b, c WHERE a.x = c.x AND c.y = b.y AND b.y > 20",
+        "2|11|4|21|6|11|21|10",
+    );
+    try session.expect(
+        "SELECT c.*, * FROM a, b, c WHERE a.x = c.x AND c.y = b.y AND a.id = 1",
+        "5|10|20|1|10|3|20|5|10|20",
+    );
+    try session.expect(
+        "SELECT * FROM a CROSS JOIN b JOIN c ON a.x = c.x AND c.y = b.y ORDER BY a.id",
+        "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT * FROM a, b, c, d WHERE a.x = c.x AND c.y = b.y AND d.id = a.id ORDER BY a.id",
+        "1|10|3|20|5|10|20|7|1;2|11|4|21|6|11|21|8|2",
+    );
+    try session.expect(
+        "SELECT * FROM d, b, a, c WHERE a.x = c.x AND c.y = b.y AND d.id = a.id ORDER BY a.id",
+        "7|1|3|20|1|10|5|10|20;8|2|4|21|2|11|6|11|21",
+    );
+    try session.run("INSERT INTO copy SELECT * FROM a, b, c WHERE a.x = c.x AND c.y = b.y");
+    try session.expect("SELECT * FROM copy ORDER BY 1", "1|10|3|20|5|10|20;2|11|4|21|6|11|21");
+    try session.run("CREATE TABLE made AS SELECT * FROM (SELECT * FROM a, b, c WHERE a.x " ++
+        "= c.x AND c.y = b.y) q (i, j, k, l, m, n, o)");
+    try session.expect(
+        "SELECT i, j, k, l, m, n, o FROM made ORDER BY i",
+        "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT q.* FROM (SELECT 0) z, LATERAL (SELECT * FROM a, b, c WHERE a.x = c.x " ++
+            "AND c.y = b.y) q ORDER BY 1",
+        "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT * FROM d LEFT JOIN (a CROSS JOIN b JOIN c ON a.x = c.x AND c.y = b.y) ON " ++
+            "d.id = a.id AND a.id = 2 ORDER BY z",
+        "7|1|NULL|NULL|NULL|NULL|NULL|NULL|NULL;8|2|2|11|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT * FROM a, (SELECT 1 AS n, 2 AS n) p, b, c WHERE a.x = c.x AND c.y = b.y " ++
+            "ORDER BY a.id",
+        "1|10|1|2|3|20|5|10|20;2|11|1|2|4|21|6|11|21",
+    );
+    try session.expect(
+        "SELECT count(*), max(b.y) FROM a, b, c WHERE a.x = c.x AND c.y = b.y",
+        "2|21",
+    );
+    try session.expect(
+        "SELECT a.id, (SELECT a.x + b.y + c.id) FROM a, b, c WHERE a.x = c.x AND c.y = " ++
+            "b.y ORDER BY 1",
+        "1|35;2|38",
+    );
+    try session.expect("SELECT * FROM a, b, c WHERE a.x = c.x AND c.y = b.y AND false", "");
+    try session.expect(
+        "WITH q AS (SELECT * FROM a, b, c WHERE a.x = c.x AND c.y = b.y) SELECT * FROM q " ++
+            "ORDER BY 1",
+        "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
+    );
+}
