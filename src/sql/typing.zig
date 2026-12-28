@@ -46,7 +46,7 @@ pub const Error = Allocator.Error || error{
     /// SHOW of a setting that does not exist.
     UnknownParameter,
     /// Views read views too deep.
-    StatementTooComplex,
+    TooManyViews,
     /// Values that share a place have types that have nothing in common, such as a date and a
     /// number in one COALESCE.
     TypesDiffer,
@@ -328,8 +328,6 @@ const Typing = struct {
     shared: ?*Shared = null,
     /// What the statement can read beside its tables.
     outer: Scope = .{},
-
-    const view_depth_max = 32;
 
     const Cte = struct { name: []const u8, columns: []const Column };
 
@@ -681,7 +679,7 @@ const Typing = struct {
         const arena = self.arena.allocator();
         const view = self.catalog.getView(name) catch return null;
         defer view.deinit();
-        if (self.view_depth >= view_depth_max) return error.StatementTooComplex;
+        if (self.view_depth >= planner.view_depth_max) return error.TooManyViews;
 
         var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
         const stmt = (parser.parseStatement() catch return null) orelse return null;
