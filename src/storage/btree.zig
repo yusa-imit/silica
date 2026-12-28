@@ -276,6 +276,61 @@ pub const BTree = struct {
         return BTreeError.PageCorrupt;
     }
 
+    // ── Guesses ──────────────────────────
+
+    /// Where a key is among all of the tree, whether or not the tree has it.
+    pub const Place = struct {
+        /// The part of the entries that come before it, from 0 to 1.
+        fraction: f64,
+        /// About how many entries the tree has.
+        entry_count: f64,
+    };
+
+    /// Guesses the place of a key from the pages on the way to it. It is exact among the entries of
+    /// one leaf.
+    pub fn placeOf(self: *BTree, key: []const u8) !Place {
+        return self.guess(.{ .key = key });
+    }
+
+    /// About how many entries the tree has.
+    pub fn guessEntryCount(self: *BTree) !f64 {
+        return (try self.guess(.middle)).entry_count;
+    }
+
+    /// Reads one page of each level.
+    fn guess(self: *BTree, way: union(enum) { key: []const u8, middle }) !Place {
+        const page_size = self.pages.page_size;
+        var place: Place = .{ .fraction = 0, .entry_count = 1 };
+        var page_id = self.root_page_id;
+        for (0..DEPTH_MAX) |_| {
+            const page = try self.pages.view(page_id);
+            defer self.pages.release(page);
+            const header = try page.header();
+            const cell_count = header.cell_count;
+            const index = switch (header.page_type) {
+                .leaf => switch (way) {
+                    .key => |key| leafSearchPosition(page.data, page_size, cell_count, key).index,
+                    .middle => cell_count / 2,
+                },
+                .internal => switch (way) {
+                    .key => |key| findChildWithIndex(page.data, page_size, cell_count, key)
+                        .child_index,
+                    .middle => cell_count / 2,
+                },
+                else => return BTreeError.InvalidNodeType,
+            };
+            const is_leaf = header.page_type == .leaf;
+            const part_count: f64 = @floatFromInt(if (is_leaf) cell_count else cell_count + 1);
+            place.entry_count *= part_count;
+            if (place.entry_count > 0) {
+                place.fraction += @as(f64, @floatFromInt(index)) / place.entry_count;
+            }
+            if (is_leaf) return place;
+            page_id = getChildAtIndex(page.data, page_size, cell_count, index);
+        }
+        return BTreeError.PageCorrupt;
+    }
+
     // ── Insert ──────────────────────────
 
     /// Insert a key-value pair. Returns error.DuplicateKey if key already exists, and
@@ -4300,4 +4355,37 @@ test "BTree cursor passes over leaves without rows" {
         allocator.free(entry.value);
     }
     try std.testing.expectEqual(60 - @as(usize, rows_removed), rows);
+}
+
+test "guesses of places and of the number of entries" {
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 2000);
+    defer fixture.deinit();
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+    try std.testing.expectEqual(0, try tree.guessEntryCount());
+    try std.testing.expectEqual(0, (try tree.placeOf("a")).fraction);
+
+    var key: [8]u8 = undefined;
+    const count = 5000;
+    for (0..count) |i| {
+        std.mem.writeInt(u64, &key, i * 2, .big);
+        try tree.insert(&key, "some value");
+        if (i != 6) continue;
+        // One leaf tells it exactly.
+        std.mem.writeInt(u64, &key, 5, .big);
+        const place = try tree.placeOf(&key);
+        try std.testing.expectEqual(7, place.entry_count);
+        try std.testing.expectApproxEqAbs(3.0 / 7.0, place.fraction, 1e-9);
+    }
+    const guessed_count = try tree.guessEntryCount();
+    try std.testing.expect(guessed_count > count / 2 and guessed_count < count * 2);
+    var last: f64 = 0;
+    for ([_]u64{ 0, 1, 1000, 1001, 5000, 9998, 10_000 }) |number| {
+        std.mem.writeInt(u64, &key, number, .big);
+        const place = try tree.placeOf(&key);
+        const truth = @as(f64, @floatFromInt(number)) / (2 * count);
+        try std.testing.expect(place.fraction >= last and place.fraction <= 1);
+        try std.testing.expectApproxEqAbs(truth, place.fraction, 0.1);
+        last = place.fraction;
+    }
 }

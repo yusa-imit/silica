@@ -71,6 +71,7 @@ const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
+const index_search = @import("index_search.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
@@ -179,6 +180,9 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .none => unreachable,
     };
 }
+
+/// How much longer it takes to find a row through an index than to read it in passing.
+const index_cost = 4;
 
 /// Equality predicate with associated index information for bitmap scan planning.
 const BitmapEqualityPredicate = struct {
@@ -771,7 +775,7 @@ pub const OperatorChain = struct {
                 for (defaults) |val| val.free(allocator);
                 allocator.free(defaults);
             }
-            allocator.free(is.lookup_key);
+            is.arena.deinit();
             allocator.destroy(is);
         }
         if (self.index_only_scan) |ios| {
@@ -1180,6 +1184,8 @@ pub const Database = struct {
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
     /// The advisory locks that the session has.
+    /// How many times the session has looked for rows in an index, for the tests.
+    index_scan_count: u64 = 0,
     advisory_locks: *AdvisorySession,
     /// See `OpenOptions.lock_timeout_ms`.
     lock_timeout_ms: u32 = 0,
@@ -2729,10 +2735,18 @@ pub const Database = struct {
         node: *const PlanNode,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const iter = try self.buildOperator(node, ops);
-        const outer_row = ops.outer_row orelse return iter;
+        return self.insideOuterRow(try self.buildOperator(node, ops), ops);
+    }
+
+    /// Lets the conditions that read `rows` see the row of the query around this one.
+    fn insideOuterRow(
+        self: *Database,
+        rows: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const outer_row = ops.outer_row orelse return rows;
         const op = self.allocator.create(OuterRowOp) catch return EngineError.OutOfMemory;
-        op.* = .{ .input = iter, .outer = outer_row };
+        op.* = .{ .input = rows, .outer = outer_row };
         ops.outer_row_ops.append(self.allocator, op) catch {
             self.allocator.destroy(op);
             return EngineError.OutOfMemory;
@@ -3555,12 +3569,6 @@ pub const Database = struct {
         predicate: *const ast_mod.Expr,
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
-        const has_policies = try self.hasPolicies(scan);
-        const is_equality = index_lookup.equalityOf(predicate, scan.name()) != null;
-        // The indexes below give rows that the condition reads again. It must not read rows that
-        // the policies hide, because its errors tell what is in them.
-        if (has_policies and !is_equality) return null;
-
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
         if (table.indexes.len == 0) return null;
@@ -3572,61 +3580,76 @@ pub const Database = struct {
             &table,
             scan.name(),
             predicate,
+            ops.outer_row,
         );
-        const lookup = try condition.findIndex();
-        if (is_equality) {
-            if (lookup) |found| {
-                const rows = try self.buildIndexScan(scan, &table, &found, ops);
-                return if (has_policies) try self.readableRows(scan, rows, ops) else rows;
-            }
-            if (has_policies) return null;
-        }
-        // One equality of an AND finds more rows than the other ways, so it comes last.
-        if (lookup) |found| if (found.values.len > 1 or found.findsOne()) {
-            const rows = try self.buildIndexScan(scan, &table, &found, ops);
-            return try self.filterRows(rows, predicate, ops);
+        const search = try index_search.find(&condition);
+        const has_policies = try self.hasPolicies(scan);
+        const rows = rows: {
+            if (has_policies or (search != null and self.isBest(&search.?))) break :rows null;
+            // What an index of lists has, or a bitmap of several indexes, can be more than the
+            // condition wants.
+            if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| break :rows rows;
+            break :rows self.tryBuildBitmapScan(scan, predicate, ops);
         };
-        // What an index of lists has, or a bitmap of several indexes, can be more than the
-        // condition wants.
-        if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| {
-            return try self.filterRows(rows, predicate, ops);
+        if (rows) |found| {
+            return try self.filterRows(try self.insideOuterRow(found, ops), predicate, ops);
         }
-        if (self.tryBuildBitmapScan(scan, predicate, ops)) |rows| {
-            return try self.filterRows(rows, predicate, ops);
-        }
-        const found = lookup orelse return null;
-        const rows = try self.buildIndexScan(scan, &table, &found, ops);
-        return try self.filterRows(rows, predicate, ops);
+
+        const found = search orelse return null;
+        if (!try self.isWorthIt(&table, &found)) return null;
+        const own = try self.buildIndexScan(scan, &table, &found, ops);
+        // The condition must not read rows that the policies hide, because its errors tell what is
+        // in them.
+        const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
+        if (found.is_exact) return readable;
+        return try self.filterRows(try self.insideOuterRow(readable, ops), predicate, ops);
     }
 
-    /// The rows that an index finds for its columns.
+    /// Whether no other index has to be asked.
+    fn isBest(_: *const Database, search: *const index_search.Search) bool {
+        return search.finds_one or search.listed_count > 1 or search.row_count < 100;
+    }
+
+    /// Whether an index is faster than to read the whole table. It has to find each row by its key.
+    fn isWorthIt(
+        self: *Database,
+        table: *const TableInfo,
+        search: *const index_search.Search,
+    ) EngineError!bool {
+        if (search.finds_one or search.row_count < 20) return true;
+        var tree = BTree.init(self.pages, table.data_root_page_id);
+        const table_row_count = tree.guessEntryCount() catch return EngineError.StorageError;
+        return search.row_count * index_cost < table_row_count;
+    }
+
+    /// The rows that an index finds.
     fn buildIndexScan(
         self: *Database,
         scan: PlanNode.Scan,
         table: *const TableInfo,
-        lookup: *const index_lookup.Lookup,
+        search: *const index_search.Search,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const gpa = self.allocator;
-        const key = lookup.key(gpa, self) catch |err| return rowWriteError(err);
-        errdefer gpa.free(key);
         const names = try self.scannedNames(scan, table);
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
         const rows = try gpa.create(IndexScanOp);
-        rows.* = .init(
+        errdefer gpa.destroy(rows);
+        rows.* = try .init(
             gpa,
             self.pages,
             table.data_root_page_id,
-            lookup.index.root_page_id,
-            key,
+            search.index.root_page_id,
+            search.spans,
             names,
         );
         // Rows can have fewer columns than the table has now.
         rows.col_defaults = defaults;
         rows.reader = self.rowReader();
         ops.index_scan = rows;
+        self.index_scan_count += 1;
         return rows.iterator();
     }
 
@@ -5608,15 +5631,14 @@ pub const Database = struct {
     ) EngineError!?[][]u8 {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const parts: index_lookup.Condition = try .read(self, &arena, table, name, condition);
-        const lookup = try parts.findIndex() orelse return null;
-        const key = lookup.key(arena.allocator(), self) catch |err| return rowWriteError(err);
-        return table_index.findRows(
+        const parts: index_lookup.Condition = try .read(self, &arena, table, name, condition, null);
+        const search = try index_search.find(&parts) orelse return null;
+        if (!try self.isWorthIt(table, &search)) return null;
+        return table_index.readRowKeys(
             self.allocator,
             self.pages,
-            lookup.index.root_page_id,
-            key,
-            std.math.maxInt(usize),
+            search.index.root_page_id,
+            search.spans,
         ) catch |err| return rowWriteError(err);
     }
 

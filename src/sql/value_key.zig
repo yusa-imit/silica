@@ -16,6 +16,9 @@ const Value = executor.Value;
 /// Before each value. NULL comes after all others, as in ORDER BY.
 const Mark = enum(u8) { end = 0, value = 1, null = 2 };
 
+/// What the bytes of all values but NULL begin with.
+pub const value_mark = @backingInt(Mark.value);
+
 pub fn ofRow(gpa: Allocator, values: []const Value) Allocator.Error![]u8 {
     var key: std.ArrayList(u8) = .empty;
     errdefer key.deinit(gpa);

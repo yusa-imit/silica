@@ -1926,13 +1926,27 @@ ON table_name [USING method] (
 ) [INCLUDE (column, ...)] [WHERE condition];
 ```
 
-An index finds the rows for `column = value`. One of several columns finds them for its first column,
-or for its first columns with `AND` between them. A query that needs only the indexed columns and the
-included ones reads the index and not the table. The name of an index belongs to the whole database.
-Without one, the index gets the name that PostgreSQL would give it, such as `users_email_idx`.
+An index finds the rows for these conditions, in WHERE of a SELECT, an UPDATE and a DELETE:
 
-**An index of an expression** finds the rows for `lower(email) = 'a@b.c'` if it has `lower(email)`, written in
-the same way. The expression reads one row and gives the same value each time: a subquery, an aggregate
+- `column = value`, `column IN (...)`, `column = ANY (array)`, `column IS NULL`, and OR between them
+- `<`, `<=`, `>`, `>=` and `BETWEEN`, also of rows: `(created_at, id) < ('2024-05-01', 17)`
+- `column LIKE 'abc%'`, with a text at the beginning of the pattern
+
+A value is a constant, a parameter, or a column of the query around a subquery: `WHERE p.user_id = u.id`. An index
+of several columns finds the rows for its first column, or for its first columns with `AND` between them. All but
+the last of these need values, and the last one can have a range: `user_id = 5 AND created_at > '2024-05-01'` for
+an index on `(user_id, created_at)`.
+
+If the condition fits more than a quarter of the rows, the query reads the whole table, which is faster then. Of
+several indexes, it takes the one with the fewest rows. It looks into the indexes to guess how many these are, so
+ANALYZE is not needed for this.
+
+A query that needs only the indexed columns and the included ones reads the index and not the table. The name of
+an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
+as `users_email_idx`.
+
+**An index of an expression** finds the rows for `lower(email) = 'a@b.c'` and the other conditions above if it
+has `lower(email)`, written in the same way. The expression reads one row and gives the same value each time: a subquery, an aggregate
 function, `now()`, `random()` and a function of your own that is not IMMUTABLE are errors.
 
 **An index with a WHERE** has the rows for which the condition is true, and a UNIQUE one keeps only those apart.
@@ -1941,8 +1955,7 @@ for an index with `WHERE deleted_at IS NULL`. The condition can be there in the 
 value of a column: `n = 5` is enough for an index with `WHERE n > 3`, and `n > 5` is not. Any comparison of `n`
 is enough for `WHERE n IS NOT NULL`.
 
-ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing: indexes are for
-`=` alone.
+ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
@@ -2257,8 +2270,8 @@ other in a circle after CREATE OR REPLACE VIEW.
 
 ## Performance Tips
 
-1. An index finds the rows of `column = value`, also with AND and OR between several, and those that
-   UNIQUE and foreign keys ask for. A GIN index does so for `@>` and `@@`. `<`, `>`, BETWEEN, LIKE,
+1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
+   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>` and `@@`.
    ORDER BY and joins read the whole table.
 2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. It
    compares every pair of rows if the condition has no `column = column` for the two tables.

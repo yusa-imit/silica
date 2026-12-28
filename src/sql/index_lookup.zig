@@ -17,25 +17,6 @@ const Row = executor.Row;
 const Value = executor.Value;
 const rewrite = @import("rewrite.zig");
 const stability = @import("stability.zig");
-const table_index = @import("table_index.zig");
-
-/// An index that has all rows with these values, and the rows that a condition is true for are
-/// among them.
-pub const Lookup = struct {
-    index: *const IndexInfo,
-    /// Those of its first columns.
-    values: []const Value,
-
-    /// Whether no more than one row can have the values.
-    pub fn findsOne(self: *const Lookup) bool {
-        return self.values.len == self.index.columnCount() and self.index.allowsOne();
-    }
-
-    /// What the entries of the rows begin with.
-    pub fn key(self: *const Lookup, gpa: Allocator, db: *Database) ![]u8 {
-        return table_index.keyOf(gpa, db.pages, self.values, self.index.columnCount());
-    }
-};
 
 /// `column <op> wanted` for an index that lists what is in the values.
 pub const ListLookup = struct {
@@ -58,6 +39,8 @@ pub const Condition = struct {
     /// What each column of the table has to be equal to, in the form that an index of the column
     /// has. Null for a column that the condition says nothing about.
     known: []const ?Value,
+    /// The row of the query around this one, whose values are constants here.
+    outer: ?*const Row = null,
 
     pub fn read(
         db: *Database,
@@ -65,6 +48,7 @@ pub const Condition = struct {
         table: *const TableInfo,
         name: []const u8,
         condition: *const Expr,
+        outer: ?*const Row,
     ) EngineError!Condition {
         const gpa = arena.allocator();
         var parts: std.ArrayList(*const Expr) = .empty;
@@ -78,6 +62,7 @@ pub const Condition = struct {
             .name = name,
             .parts = parts.items,
             .known = known,
+            .outer = outer,
         };
         for (parts.items) |part| try self.learn(part, known);
         return self;
@@ -112,11 +97,13 @@ pub const Condition = struct {
         else
             return;
         const target: cast.Target = .ofColumn(&self.table.columns[place]);
-        const constant = try self.constantOf(other) orelse return;
+        const constant = try self.valueOfConstant(other) orelse return;
+        if (constant == .null_value) return;
         known[place] = valueToFind(target, constant) orelse return;
     }
 
-    fn placeOf(self: *const Condition, expr: *const Expr) ?u16 {
+    /// The place of the column of the table that an expression is, or null.
+    pub fn placeOf(self: *const Condition, expr: *const Expr) ?u16 {
         const inner = rewrite.bare(expr);
         if (inner.* != .column_ref) return null;
         const column = inner.column_ref;
@@ -124,77 +111,15 @@ pub const Condition = struct {
     }
 
     /// The value of an expression that is the same for all rows, or null.
-    fn constantOf(self: *const Condition, expr: *const Expr) EngineError!?Value {
+    pub fn valueOfConstant(self: *const Condition, expr: *const Expr) EngineError!?Value {
         if (literalValue(rewrite.bare(expr))) |value| return value;
-        if (rewrite.any(NeedsRow{}, *const Expr, expr)) return null;
+        if (rewrite.any(NeedsRow{ .condition = self }, *const Expr, expr)) return null;
         if (try stability.changing(self.db, expr, .in_statement) != null) return null;
         const gpa = self.arena.allocator();
-        const row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
+        const none: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
         // An error belongs to the rows, and there may be none.
-        const value = self.db.valueOf(gpa, expr, &row) catch |err|
+        return self.db.valueOf(gpa, expr, self.outer orelse &none) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        return if (value == .null_value) null else value;
-    }
-
-    /// The index that finds the rows with the most columns. Best is one that allows only one row
-    /// with the values, and one that does not have all rows of the table comes before one that has.
-    pub fn findIndex(self: *const Condition) EngineError!?Lookup {
-        var best: ?Lookup = null;
-        for (self.table.indexes) |*index| {
-            if (index.state != .valid or !index.hasRowEntries()) continue;
-            const values = try self.valuesFor(index) orelse continue;
-            if (values.len == 0) continue;
-            const found: Lookup = .{ .index = index, .values = values };
-            if (found.findsOne()) return found;
-            const other = best orelse {
-                best = found;
-                continue;
-            };
-            const is_smaller = index.condition.len > 0 and other.index.condition.len == 0;
-            const has_more = values.len > other.values.len;
-            if (has_more or (is_smaller and values.len == other.values.len)) best = found;
-        }
-        return best;
-    }
-
-    /// The values of the first columns of an index, as many as the condition tells. Null if the
-    /// index may not have all rows that the condition wants.
-    fn valuesFor(self: *const Condition, index: *const IndexInfo) EngineError!?[]const Value {
-        const values = try self.arena.allocator().alloc(Value, index.columnCount());
-        if (index.isPlain()) {
-            for (values, 0..) |*value, i| {
-                value.* = self.known[index.columnAt(i)] orelse return values[0..i];
-            }
-            return values;
-        }
-        const rule = try self.db.index_rules.of(self.db, self.table, index);
-        defer rule.release();
-        if (!try self.impliesAll(rule.condition)) return null;
-        for (values, rule.expressions, 0..) |*value, expression, i| {
-            const found = if (expression) |typed|
-                try self.valueOf(typed.expr, typed.type)
-            else
-                self.known[index.columnAt(i)];
-            value.* = found orelse return values[0..i];
-        }
-        return values;
-    }
-
-    /// What an expression of an index has to be equal to, or null.
-    fn valueOf(self: *const Condition, indexed: *const Expr, target: cast.Target) !?Value {
-        for (self.parts) |part| {
-            if (part.* != .binary_op or part.binary_op.op != .equal) continue;
-            const operation = part.binary_op;
-            const other = if (self.same(indexed, operation.left))
-                operation.right
-            else if (self.same(indexed, operation.right))
-                operation.left
-            else
-                continue;
-            const constant = try self.constantOf(other) orelse continue;
-            if (valueToFind(target, constant)) |value| return value;
-        }
-        return null;
     }
 
     /// The index that lists what the condition wants to be in the values.
@@ -252,7 +177,7 @@ pub const Condition = struct {
 
     /// Whether the condition of an index is true for every row that this one is true for. No if
     /// it cannot tell.
-    fn impliesAll(self: *const Condition, wanted: ?*const Expr) EngineError!bool {
+    pub fn impliesAll(self: *const Condition, wanted: ?*const Expr) EngineError!bool {
         var parts: std.ArrayList(*const Expr) = .empty;
         try addParts(self.arena.allocator(), &parts, wanted orelse return true);
         for (parts.items) |part| if (!try self.implies(part)) return false;
@@ -331,13 +256,16 @@ const ReadsUnknown = struct {
     }
 };
 
-/// Finds what has no value without a row, or another one for each row.
+/// Finds what has no value without a row of the table, or another one for each row.
 const NeedsRow = struct {
+    condition: *const Condition,
+
     pub const enters_queries = true;
 
-    pub fn holds(_: NeedsRow, expr: *const Expr) ?bool {
+    pub fn holds(self: NeedsRow, expr: *const Expr) ?bool {
         return switch (expr.*) {
-            .column_ref, .bind_parameter, .subquery, .exists, .array_subquery => true,
+            .column_ref => self.condition.outer == null or self.condition.placeOf(expr) != null,
+            .bind_parameter, .subquery, .exists, .array_subquery => true,
             .window_function, .ordered_set_agg => true,
             else => null,
         };
@@ -402,7 +330,7 @@ pub fn isMeant(
         try db.typedRowExpr(arena, table, &.{}, condition)
     else
         &none;
-    const condition: Condition = try .read(db, arena, table, table.name, given);
+    const condition: Condition = try .read(db, arena, table, table.name, given, null);
     const rule = try db.index_rules.of(db, table, index);
     defer rule.release();
     var column_count: usize = 0;

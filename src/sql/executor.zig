@@ -2669,72 +2669,65 @@ pub const ScanOp = struct {
 
 // ── Index Scan Operator ───────────────────────
 
-/// The rows of a table that have a value, found with an index.
+/// The rows of a table that an index has in some spans, in the order of the index.
 pub const IndexScanOp = struct {
     allocator: Allocator,
     pages: *Pages,
     data_root_page_id: u32,
-    index_root_page_id: u32,
-    /// From `table_index.keyOf`.
-    lookup_key: []const u8,
+    /// Owns the spans.
+    arena: std.heap.ArenaAllocator,
+    entries: table_index.SpanReader,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     reader: stored_row.Reader = .{},
-    /// Read from the index by the first call of `next`.
-    row_keys: ?[][]u8 = null,
-    /// How many of them `next` has looked at.
-    seen_count: usize = 0,
 
     pub fn init(
         allocator: Allocator,
         pages: *Pages,
         data_root_page_id: u32,
         index_root_page_id: u32,
-        lookup_key: []const u8,
+        spans: []const table_index.Span,
         col_names: []const []const u8,
-    ) IndexScanOp {
+    ) Allocator.Error!IndexScanOp {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const own_spans = try table_index.dupeSpans(arena.allocator(), spans);
         return .{
             .allocator = allocator,
             .pages = pages,
             .data_root_page_id = data_root_page_id,
-            .index_root_page_id = index_root_page_id,
-            .lookup_key = lookup_key,
+            .arena = arena,
+            .entries = .init(allocator, pages, index_root_page_id, own_spans),
             .col_names = col_names,
         };
     }
 
-    /// Fetch a row from the data B+Tree by row_key, applying MVCC visibility filtering
-    /// and default-column padding. Returns null for an orphaned index entry (no matching
-    /// data row) or an MVCC-invisible tuple. `next` skips it.
-    fn fetchRowFromDataTree(self: *IndexScanOp, data_row_key: []const u8) ExecError!?Row {
-        var data_tree = BTree.init(self.pages, self.data_root_page_id);
-        const row_data =
-            data_tree.get(self.allocator, data_row_key) catch return ExecError.StorageError;
-        if (row_data == null) return null; // Orphaned index entry
-        defer self.allocator.free(row_data.?);
+    pub fn next(self: *IndexScanOp) ExecError!?Row {
+        // There can be more rows behind one that is not visible.
+        while (try self.nextKey()) |key| if (try self.rowOf(&key)) |row| return row;
+        return null;
+    }
 
-        const stored = stored_row.split(row_data.?);
+    fn nextKey(self: *IndexScanOp) ExecError!?table_index.RowKey {
+        return self.entries.next() catch |err| switch (err) {
+            error.OutOfMemory => ExecError.OutOfMemory,
+            else => ExecError.StorageError,
+        };
+    }
+
+    /// The row with a key, or null if the statement cannot see it.
+    fn rowOf(self: *IndexScanOp, key: []const u8) ExecError!?Row {
+        var tree = BTree.init(self.pages, self.data_root_page_id);
+        const found = tree.get(self.allocator, key) catch return ExecError.StorageError;
+        const data = found orelse return null;
+        defer self.allocator.free(data);
+        const stored = stored_row.split(data);
         if (!self.reader.sees(stored.header)) return null;
         return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
     }
 
-    pub fn next(self: *IndexScanOp) ExecError!?Row {
-        if (self.row_keys == null) self.row_keys = try rowsWithKey(self, self.lookup_key);
-        const row_keys = self.row_keys.?;
-        while (self.seen_count < row_keys.len) {
-            const row_key = row_keys[self.seen_count];
-            self.seen_count += 1;
-            // There can be more rows behind one that is not visible.
-            if (try self.fetchRowFromDataTree(row_key)) |row| return row;
-        }
-        return null;
-    }
-
     pub fn close(self: *IndexScanOp) void {
-        const row_keys = self.row_keys orelse return;
-        for (row_keys) |row_key| self.allocator.free(row_key);
-        self.allocator.free(row_keys);
-        self.row_keys = null;
+        self.entries.deinit();
     }
 
     pub fn columns(self: *IndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {

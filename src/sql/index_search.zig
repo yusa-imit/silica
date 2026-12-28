@@ -1,0 +1,379 @@
+//! Which entries of an index have the rows that a condition wants. `a = 1 AND b > 5` are neighbors
+//! in an index of `(a, b)`, and `a IN (1, 7)` are two groups of them. The condition has to be asked
+//! again of each row, because there can be more.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const IndexInfo = catalog.IndexInfo;
+const Database = @import("engine.zig").Database;
+const EngineError = @import("engine.zig").EngineError;
+const Condition = @import("index_lookup.zig").Condition;
+const valueToFind = @import("index_lookup.zig").valueToFind;
+const Rule = @import("index_rule.zig").Rule;
+const rewrite = @import("rewrite.zig");
+const table_index = @import("table_index.zig");
+const Bound = table_index.Bound;
+const Span = table_index.Span;
+const Value = @import("executor.zig").Value;
+
+/// How many groups of entries the lists of several columns can make together.
+const group_count_max = 1000;
+
+pub const Search = struct {
+    index: *const IndexInfo,
+    /// In the order of their keys, with nothing in common.
+    spans: []const Span,
+    /// The first columns of the index that have to have one value, or one of a list.
+    listed_count: usize,
+    /// Whether no more than one row can have the values.
+    finds_one: bool,
+    /// Whether the condition is true for all rows that it finds.
+    is_exact: bool = false,
+    /// A guess.
+    row_count: f64 = 0,
+};
+
+/// The search that finds the fewest rows, or null if no index can find them. The arena of the
+/// condition owns it.
+pub fn find(condition: *const Condition) EngineError!?Search {
+    var best: ?Search = null;
+    for (condition.table.indexes) |*index| {
+        if (index.state != .valid or !index.hasRowEntries()) continue;
+        var search = try searchIn(condition, index) orelse continue;
+        if (search.finds_one) return search;
+        const pages = condition.db.pages;
+        search.row_count = table_index.guessCount(pages, index.root_page_id, search.spans) catch
+            return EngineError.StorageError;
+        const other = best orelse {
+            best = search;
+            continue;
+        };
+        if (search.row_count < other.row_count) best = search;
+    }
+    return best;
+}
+
+fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?Search {
+    const rule: ?*Rule = if (index.isPlain())
+        null
+    else
+        try condition.db.index_rules.of(condition.db, condition.table, index);
+    defer if (rule) |opened| opened.release();
+    if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
+
+    const arena = condition.arena.allocator();
+    const pages = condition.db.pages;
+    const column_count = index.columnCount();
+    var groups: []const []const u8 = &.{""};
+    var spans: std.ArrayList(Span) = .empty;
+    var listed_count: usize = 0;
+    var is_one = true;
+    for (0..column_count) |i| {
+        const indexed: Indexed = .of(condition, index, rule, i);
+        const limits = try indexed.limits(condition);
+        const values = limits.values orelse {
+            if (limits.isNone()) break;
+            for (groups) |group| {
+                try spans.append(arena, try limits.span(arena, pages, group, column_count));
+            }
+            break;
+        };
+        if (i > 0 and groups.len * values.len > group_count_max) break;
+        is_one = is_one and values.len == 1 and values[0] != .null_value;
+        const longer = try arena.alloc([]const u8, groups.len * values.len);
+        for (values, 0..) |value, value_index| {
+            const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
+                return EngineError.OutOfMemory;
+            for (groups, longer[value_index * groups.len ..][0..groups.len]) |group, *result| {
+                result.* = try std.mem.concat(arena, u8, &.{ group, key });
+            }
+        }
+        groups = longer;
+        listed_count += 1;
+    }
+    if (spans.items.len == 0) {
+        if (listed_count == 0) return null;
+        for (groups) |group| try spans.append(arena, try .ofPrefix(arena, group));
+    }
+    return .{
+        .index = index,
+        .spans = table_index.joinSpans(spans.items),
+        .listed_count = listed_count,
+        .finds_one = is_one and listed_count == column_count and index.allowsOne(),
+        .is_exact = isExact(condition, index),
+    };
+}
+
+/// Whether the condition is one `column = value` and the index has the column first.
+fn isExact(condition: *const Condition, index: *const IndexInfo) bool {
+    if (!index.isPlain() or condition.parts.len != 1) return false;
+    const part = condition.parts[0];
+    return part.* == .binary_op and part.binary_op.op == .equal and
+        condition.known[index.columnAt(0)] != null;
+}
+
+/// A column of the table or an expression that an index has the values of.
+const Indexed = struct {
+    place: ?u16,
+    expr: ?*const Expr,
+    type: cast.Target,
+
+    fn of(condition: *const Condition, index: *const IndexInfo, rule: ?*Rule, i: usize) Indexed {
+        if (rule) |opened| if (opened.expressions[i]) |typed| {
+            return .{ .place = null, .expr = typed.expr, .type = typed.type };
+        };
+        const place = index.columnAt(i);
+        const column = &condition.table.columns[place];
+        return .{ .place = place, .expr = null, .type = .ofColumn(column) };
+    }
+
+    fn is(self: *const Indexed, condition: *const Condition, expr: *const Expr) bool {
+        if (self.expr) |own| return condition.same(own, expr);
+        return condition.placeOf(expr) == self.place.?;
+    }
+
+    /// What the condition says about its values.
+    fn limits(self: *const Indexed, condition: *const Condition) EngineError!Limits {
+        var result: Limits = .{};
+        const arena = condition.arena.allocator();
+        if (self.place) |place| if (condition.known[place]) |known| {
+            result.values = try arena.dupe(Value, &.{known});
+            return result;
+        };
+        for (condition.parts) |part| try self.addLimits(condition, part, &result);
+        return result;
+    }
+
+    fn addLimits(
+        self: *const Indexed,
+        condition: *const Condition,
+        part: *const Expr,
+        result: *Limits,
+    ) EngineError!void {
+        const arena = condition.arena.allocator();
+        var values: std.ArrayList(Value) = .empty;
+        if (try self.addValues(condition, part, &values)) return result.keepValues(values.items);
+        switch (part.*) {
+            .binary_op => |operation| {
+                const op = rangeOperator(operation.op) orelse return;
+                const left = first(operation.left);
+                const right = first(operation.right);
+                // `(a, b) > (1, 2)` says of `a` only that it is not less than 1.
+                const is_row = left != rewrite.bare(operation.left);
+                if (self.is(condition, left)) {
+                    const value = try self.valueOf(condition, right) orelse return;
+                    result.keepBound(op.withEnd(is_row), value);
+                } else if (self.is(condition, right)) {
+                    const value = try self.valueOf(condition, left) orelse return;
+                    result.keepBound(op.mirrored().withEnd(is_row), value);
+                }
+            },
+            .between => |range| {
+                if (range.negated or !self.is(condition, range.expr)) return;
+                if (try self.valueOf(condition, range.low)) |value| {
+                    result.keepBound(.{ .is_low = true, .is_included = true }, value);
+                }
+                if (try self.valueOf(condition, range.high)) |value| {
+                    result.keepBound(.{ .is_low = false, .is_included = true }, value);
+                }
+            },
+            .like => |like| {
+                if (like.negated or like.ilike or like.similar) return;
+                // The spaces at the end of a CHAR are not in the index.
+                const is_padded = self.type.modifier.precision == catalog.TypeModifier.character;
+                if (self.type.column_type != .text or is_padded) return;
+                if (!self.is(condition, like.expr)) return;
+                const pattern = try condition.valueOfConstant(like.pattern) orelse return;
+                if (pattern != .text) return;
+                const beginning = try beginningOf(arena, pattern.text);
+                if (beginning.len > 0) result.beginning = beginning;
+            },
+            else => {},
+        }
+    }
+
+    /// Adds the values that the expression can have if `part` is true. False if there are others.
+    fn addValues(
+        self: *const Indexed,
+        condition: *const Condition,
+        part: *const Expr,
+        values: *std.ArrayList(Value),
+    ) EngineError!bool {
+        const arena = condition.arena.allocator();
+        const expr = rewrite.bare(part);
+        switch (expr.*) {
+            .binary_op => |operation| switch (operation.op) {
+                .@"or" => {
+                    if (!try self.addValues(condition, operation.left, values)) return false;
+                    return self.addValues(condition, operation.right, values);
+                },
+                .equal => {
+                    const other = if (self.is(condition, operation.left))
+                        operation.right
+                    else if (self.is(condition, operation.right))
+                        operation.left
+                    else
+                        return false;
+                    return self.addValue(condition, other, values);
+                },
+                else => return false,
+            },
+            .in_list => |list| {
+                if (list.negated or !self.is(condition, list.expr)) return false;
+                for (list.list) |item| {
+                    if (!try self.addValue(condition, item, values)) return false;
+                }
+                return true;
+            },
+            .any => |any| {
+                if (any.op != .equal or !self.is(condition, any.expr)) return false;
+                const array = try condition.valueOfConstant(any.array) orelse return false;
+                const elements = switch (array) {
+                    .null_value => return true,
+                    .array => |elements| elements,
+                    // `'{1,2}'` is an array of the type of the column.
+                    .text => |text| cast.parseArray(arena, text, self.type) catch return false,
+                    else => return false,
+                };
+                for (elements) |element| {
+                    if (element == .null_value) continue;
+                    try values.append(arena, valueToFind(self.type, element) orelse return false);
+                }
+                return true;
+            },
+            .is_null => |test_of| {
+                if (test_of.negated or !self.is(condition, test_of.expr)) return false;
+                try values.append(arena, .null_value);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Nothing is equal to NULL.
+    fn addValue(
+        self: *const Indexed,
+        condition: *const Condition,
+        expr: *const Expr,
+        values: *std.ArrayList(Value),
+    ) EngineError!bool {
+        const constant = try condition.valueOfConstant(expr) orelse return false;
+        if (constant == .null_value) return true;
+        const value = valueToFind(self.type, constant) orelse return false;
+        try values.append(condition.arena.allocator(), value);
+        return true;
+    }
+
+    /// The value of the other side of a comparison, or null if the index cannot tell.
+    fn valueOf(self: *const Indexed, condition: *const Condition, expr: *const Expr) !?Value {
+        const constant = try condition.valueOfConstant(expr) orelse return null;
+        return if (constant == .null_value) null else valueToFind(self.type, constant);
+    }
+};
+
+/// The expression itself, or the first one of a row of them.
+fn first(expr: *const Expr) *const Expr {
+    const inner = rewrite.bare(expr);
+    if (inner.* != .row_constructor or inner.row_constructor.len == 0) return inner;
+    return rewrite.bare(inner.row_constructor[0]);
+}
+
+const Range = struct {
+    is_low: bool,
+    is_included: bool,
+
+    fn mirrored(self: Range) Range {
+        return .{ .is_low = !self.is_low, .is_included = self.is_included };
+    }
+
+    fn withEnd(self: Range, has_end: bool) Range {
+        return .{ .is_low = self.is_low, .is_included = self.is_included or has_end };
+    }
+};
+
+/// Which side of the right value the left one is on.
+fn rangeOperator(op: ast.BinaryOp) ?Range {
+    return switch (op) {
+        .less_than => .{ .is_low = false, .is_included = false },
+        .less_than_or_equal => .{ .is_low = false, .is_included = true },
+        .greater_than => .{ .is_low = true, .is_included = false },
+        .greater_than_or_equal => .{ .is_low = true, .is_included = true },
+        else => null,
+    };
+}
+
+/// What the values of a column have to be for the condition to be true.
+const Limits = struct {
+    /// One of these.
+    values: ?[]const Value = null,
+    low: ?Bound = null,
+    high: ?Bound = null,
+    /// What a text begins with.
+    beginning: ?[]const u8 = null,
+
+    fn isNone(self: *const Limits) bool {
+        return self.values == null and self.low == null and self.high == null and
+            self.beginning == null;
+    }
+
+    fn keepValues(self: *Limits, values: []const Value) void {
+        if (self.values) |others| if (others.len <= values.len) return;
+        self.values = values;
+    }
+
+    fn keepBound(self: *Limits, range: Range, value: Value) void {
+        const bound: Bound = .{ .value = value, .is_included = range.is_included };
+        const place = if (range.is_low) &self.low else &self.high;
+        if (place.*) |other| {
+            const order = value.compare(other.value);
+            const is_wider = if (range.is_low) order == .lt else order == .gt;
+            if (is_wider or (order == .eq and range.is_included)) return;
+        }
+        place.* = bound;
+    }
+
+    fn span(
+        self: *const Limits,
+        arena: Allocator,
+        pages: *const @import("../storage/pages.zig").Pages,
+        group: []const u8,
+        column_count: usize,
+    ) Allocator.Error!Span {
+        assert(self.values == null);
+        if (self.low == null and self.high == null) {
+            const beginning = self.beginning.?;
+            return table_index.spanOfBeginning(arena, pages, group, beginning, column_count);
+        }
+        return table_index.spanBetween(arena, pages, group, self.low, self.high, column_count);
+    }
+};
+
+/// What all texts begin with that match a pattern of LIKE.
+fn beginningOf(arena: Allocator, pattern: []const u8) Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '%' or pattern[i] == '_') break;
+        if (pattern[i] == '\\') i += 1;
+        if (i < pattern.len) try text.append(arena, pattern[i]);
+    }
+    return text.items;
+}
+
+test "what a pattern of LIKE begins with" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "abc%", "abc" }, .{ "a_c", "a" },      .{ "%a", "" },   .{ "", "" },
+        .{ "abc", "abc" },  .{ "a\\%b%", "a%b" }, .{ "a\\", "a" },
+    }) |case| {
+        const pattern, const beginning = case;
+        try std.testing.expectEqualStrings(beginning, try beginningOf(arena.allocator(), pattern));
+    }
+}

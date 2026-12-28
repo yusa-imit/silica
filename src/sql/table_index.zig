@@ -16,6 +16,7 @@ const Value = @import("executor.zig").Value;
 
 /// Tables number their rows with a u64.
 const row_key_length = 8;
+pub const RowKey = [row_key_length]u8;
 
 /// The part of a key that stands for the values of the first columns of an index with
 /// `column_count` columns. Equal values have the same one, and no other key begins with it. A value
@@ -27,9 +28,7 @@ pub fn keyOf(
     column_count: usize,
 ) ![]u8 {
     assert(values.len > 0 and values.len <= column_count);
-    const share = keyMax(pages) / column_count;
-    // Shorter than a shortened one, so that it cannot be the beginning of it.
-    const whole_max = share - Sha256.digest_length;
+    const whole_max = wholeMax(pages, column_count);
     var key: std.ArrayList(u8) = .empty;
     errdefer key.deinit(gpa);
     for (values) |value| {
@@ -43,6 +42,12 @@ pub fn keyOf(
         try key.appendSlice(gpa, &hash);
     }
     return key.toOwnedSlice(gpa);
+}
+
+/// The length that a value can have without being shortened. It is less than that of a shortened
+/// one, so that no value can be the beginning of it.
+fn wholeMax(pages: *const Pages, column_count: usize) usize {
+    return keyMax(pages) / column_count - Sha256.digest_length;
 }
 
 fn keyMax(pages: *const Pages) usize {
@@ -119,4 +124,238 @@ pub fn findRow(gpa: Allocator, pages: *Pages, root_page_id: u32, key: []const u8
     const row_keys = try findRows(gpa, pages, root_page_id, key, 1);
     defer gpa.free(row_keys);
     return if (row_keys.len > 0) row_keys[0] else null;
+}
+
+// ── Entries that are neighbors ──
+
+/// The entries with a key from `low` on and before `high`.
+pub const Span = struct {
+    low: []const u8,
+    /// Null if they are all entries from `low` on.
+    high: ?[]const u8,
+
+    /// Those whose keys begin with `prefix`. `arena` owns the result.
+    pub fn ofPrefix(arena: Allocator, prefix: []const u8) Allocator.Error!Span {
+        return .{ .low = prefix, .high = try behind(arena, prefix) };
+    }
+
+    pub fn isEmpty(self: Span) bool {
+        const high = self.high orelse return false;
+        return std.mem.order(u8, self.low, high) != .lt;
+    }
+
+    pub fn has(self: Span, key: []const u8) bool {
+        if (std.mem.order(u8, key, self.low) == .lt) return false;
+        const high = self.high orelse return true;
+        return std.mem.order(u8, key, high) == .lt;
+    }
+
+    pub fn isBefore(_: void, a: Span, b: Span) bool {
+        return std.mem.order(u8, a.low, b.low) == .lt;
+    }
+};
+
+/// One end of the values of a column.
+pub const Bound = struct {
+    value: Value,
+    is_included: bool,
+};
+
+/// The entries behind `prefix` whose next value is between two bounds, without those that have a
+/// NULL there. They can be more if a value of a bound is too long for a key. `arena` owns the
+/// result.
+pub fn spanBetween(
+    arena: Allocator,
+    pages: *const Pages,
+    prefix: []const u8,
+    low: ?Bound,
+    high: ?Bound,
+    column_count: usize,
+) Allocator.Error!Span {
+    const whole_max = wholeMax(pages, column_count);
+    const first: Edge = if (low) |bound|
+        try .of(arena, prefix, bound, whole_max)
+    else
+        .{ .key = try valuesBehind(arena, prefix) };
+    const last: Edge = if (high) |bound|
+        try .of(arena, prefix, bound, whole_max)
+    else
+        .{ .key = try valuesBehind(arena, prefix), .is_included = true };
+    const is_behind = low != null and !first.is_included and !first.is_shortened;
+    return .{
+        .low = if (is_behind) try behind(arena, first.key) orelse first.key else first.key,
+        .high = if (last.is_included or last.is_shortened)
+            try behind(arena, last.key)
+        else
+            last.key,
+    };
+}
+
+const Edge = struct {
+    key: []const u8,
+    is_included: bool = false,
+    is_shortened: bool = false,
+
+    fn of(arena: Allocator, prefix: []const u8, bound: Bound, whole_max: usize) !Edge {
+        assert(bound.value != .null_value);
+        var key: std.ArrayList(u8) = .empty;
+        try key.appendSlice(arena, prefix);
+        try value_key.append(arena, &key, bound.value);
+        const is_shortened = key.items.len - prefix.len > whole_max;
+        if (is_shortened) key.shrinkRetainingCapacity(prefix.len + whole_max);
+        return .{
+            .key = key.items,
+            .is_included = bound.is_included,
+            .is_shortened = is_shortened,
+        };
+    }
+};
+
+/// The entries behind `prefix` whose next value is a text that begins with `beginning`. They can be
+/// more if that is too long for a key. `arena` owns the result.
+pub fn spanOfBeginning(
+    arena: Allocator,
+    pages: *const Pages,
+    prefix: []const u8,
+    beginning: []const u8,
+    column_count: usize,
+) Allocator.Error!Span {
+    const values = try valuesBehind(arena, prefix);
+    // The mark of the value takes one byte.
+    const length_max = wholeMax(pages, column_count) - 1;
+    // Another byte stands for a zero in a key.
+    const length = std.mem.findScalar(u8, beginning, 0) orelse beginning.len;
+    const start = beginning[0..@min(length, length_max)];
+    return .ofPrefix(arena, try std.mem.concat(arena, u8, &.{ values, start }));
+}
+
+/// What the keys behind `prefix` begin with that have a value next, and not a NULL.
+fn valuesBehind(arena: Allocator, prefix: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(arena, u8, &.{ prefix, &.{value_key.value_mark} });
+}
+
+/// The first key behind all that begin with `prefix`. Null if there can be none.
+fn behind(arena: Allocator, prefix: []const u8) Allocator.Error!?[]const u8 {
+    const kept = std.mem.trimEnd(u8, prefix, "\xff");
+    if (kept.len == 0) return null;
+    const key = try arena.dupe(u8, kept);
+    key[key.len - 1] += 1;
+    return key;
+}
+
+/// Sorts spans and joins those that have common entries. Returns the ones that are left.
+pub fn joinSpans(spans: []Span) []Span {
+    std.mem.sort(Span, spans, {}, Span.isBefore);
+    var count: usize = 0;
+    for (spans) |span| {
+        if (span.isEmpty()) continue;
+        if (count > 0) {
+            const last = &spans[count - 1];
+            const last_high = last.high orelse break;
+            if (std.mem.order(u8, span.low, last_high) != .gt) {
+                const high = span.high orelse {
+                    last.high = null;
+                    break;
+                };
+                if (std.mem.order(u8, high, last_high) == .gt) last.high = high;
+                continue;
+            }
+        }
+        spans[count] = span;
+        count += 1;
+    }
+    return spans[0..count];
+}
+
+pub fn dupeSpans(arena: Allocator, spans: []const Span) Allocator.Error![]const Span {
+    const result = try arena.alloc(Span, spans.len);
+    for (result, spans) |*to, from| to.* = .{
+        .low = try arena.dupe(u8, from.low),
+        .high = if (from.high) |high| try arena.dupe(u8, high) else null,
+    };
+    return result;
+}
+
+/// About how many entries an index has in some spans.
+pub fn guessCount(pages: *Pages, root_page_id: u32, spans: []const Span) !f64 {
+    const sample_count_max = 16;
+    var tree = btree.BTree.init(pages, root_page_id);
+    const sample_count = @min(spans.len, sample_count_max);
+    var sum: f64 = 0;
+    for (0..sample_count) |i| {
+        const span = spans[i * spans.len / sample_count];
+        const low = try tree.placeOf(span.low);
+        const end = if (span.high) |high| (try tree.placeOf(high)).fraction else 1;
+        sum += @max(0, end - low.fraction) * low.entry_count;
+    }
+    if (sample_count == 0) return 0;
+    const share = @as(f64, @floatFromInt(spans.len)) / @as(f64, @floatFromInt(sample_count));
+    return sum * share;
+}
+
+/// Reads the entries of spans, which have the order of their keys and nothing in common.
+pub const SpanReader = struct {
+    gpa: Allocator,
+    tree: btree.BTree,
+    spans: []const Span,
+    span_index: usize = 0,
+    /// Points to `tree`, so there is none until the reader has its place.
+    cursor: ?btree.Cursor = null,
+
+    pub fn init(
+        gpa: Allocator,
+        pages: *Pages,
+        root_page_id: u32,
+        spans: []const Span,
+    ) SpanReader {
+        return .{ .gpa = gpa, .tree = .init(pages, root_page_id), .spans = spans };
+    }
+
+    pub fn deinit(self: *SpanReader) void {
+        if (self.cursor) |*cursor| cursor.deinit();
+        self.cursor = null;
+    }
+
+    /// The key of the next row.
+    pub fn next(self: *SpanReader) !?RowKey {
+        while (self.span_index < self.spans.len) {
+            const span = self.spans[self.span_index];
+            if (self.cursor == null) {
+                self.cursor = .init(self.gpa, &self.tree);
+                try self.cursor.?.seek(span.low);
+            }
+            if (try self.cursor.?.next()) |entry| {
+                defer self.cursor.?.freeEntry(entry);
+                if (span.has(entry.key)) {
+                    if (entry.key.len < row_key_length) return error.InvalidIndexEntry;
+                    return entry.key[entry.key.len - row_key_length ..][0..row_key_length].*;
+                }
+            }
+            self.deinit();
+            self.span_index += 1;
+        }
+        return null;
+    }
+};
+
+/// The keys of all rows that spans have. Each is owned by the caller.
+pub fn readRowKeys(
+    gpa: Allocator,
+    pages: *Pages,
+    root_page_id: u32,
+    spans: []const Span,
+) ![][]u8 {
+    var row_keys: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (row_keys.items) |row_key| gpa.free(row_key);
+        row_keys.deinit(gpa);
+    }
+    var entries: SpanReader = .init(gpa, pages, root_page_id, spans);
+    defer entries.deinit();
+    while (try entries.next()) |key| {
+        const row_key = try gpa.dupe(u8, &key);
+        errdefer gpa.free(row_key);
+        try row_keys.append(gpa, row_key);
+    }
+    return row_keys.toOwnedSlice(gpa);
 }
