@@ -841,11 +841,28 @@ class Generator:
 
     def from_clause(self, depth):
         """A node with the tables, and their columns."""
+        if self.random.random() < 0.08:
+            return self.tied_tables()
         node, scope = self.joined_tables(depth, self.random.choice([0, 0, 1, 1, 2]))
         if self.random.random() < 0.1:
             right, columns = self.joined_tables(depth, self.random.choice([0, 1, 1]))
             node, scope = Node("from", "{0}, {1}", [node, right]), scope + columns
         return node, scope
+
+    def tied_tables(self):
+        """Tables that are best joined in another order than the one of FROM."""
+        tables = [self.table() for _ in range(self.random.choice([3, 3, 4]))]
+        keys = [[c for c in columns if c.type == "integer"] for _, columns in tables]
+        last = len(tables) - 1
+        ties = [
+            Node("on", "({0} = {1})", [self.random.choice(keys[i]), self.random.choice(keys[last])])
+            for i in range(last)
+        ]
+        text = " CROSS JOIN ".join(f"{{{i}}}" for i in range(last))
+        text += f" JOIN {{{last}}} ON "
+        text += " AND ".join(f"{{{last + 1 + i}}}" for i in range(last))
+        scope = [column for _, columns in tables for column in columns]
+        return Node("from", text, [table for table, _ in tables] + ties), scope
 
     def joined_tables(self, depth, joins):
         """A table, and as many others that are joined to it."""
@@ -925,8 +942,8 @@ class Generator:
             ours, theirs = left[:1], right[:1]
         return Node("on", "({0} = {1})", [self.random.choice(ours), self.random.choice(theirs)])
 
-    def select(self, depth, kinds=None):
-        """A SELECT and the types of its columns."""
+    def select(self, depth, kinds=None, takes_star=False):
+        """A SELECT and the types of its columns, without those of a `*`."""
         source, scope = self.from_clause(depth)
         kinds = kinds or [
             self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 4))
@@ -998,6 +1015,7 @@ class Generator:
         text = (
             head
             + ", ".join(f"{column} AS {name}" for column, name in zip(columns, names))
+            + (", *" if takes_star and style < 0.55 and self.random.random() < 0.3 else "")
             + " FROM {0}"
             + where
             + tail
@@ -1093,8 +1111,11 @@ class Generator:
 
     def plain_query(self):
         depth = self.random.choice([1, 2, 2, 3])
-        node, kinds, names = self.select(depth)
         style = self.random.random()
+        is_ordered = self.random.random() < 0.5
+        # ORDER BY says nothing about the columns of a `*`.
+        takes_star = style >= 0.25 and not is_ordered
+        node, kinds, names = self.select(depth, takes_star=takes_star)
         if style < 0.15:
             other, _, _ = self.select(depth - 1, kinds)
             operator = self.random.choice(["UNION", "INTERSECT", "EXCEPT"])
@@ -1112,7 +1133,7 @@ class Generator:
             if self.random.random() < 0.5:
                 text = f"WITH q{self.names} AS ({{0}}) SELECT * FROM q{self.names} WHERE {{1}}"
             node = Node("select", text, [node, condition])
-        if self.random.random() < 0.5:
+        if is_ordered:
             places = list(range(1, len(kinds) + 1))
             self.random.shuffle(places)
             keys = ", ".join(

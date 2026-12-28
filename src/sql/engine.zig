@@ -33,6 +33,8 @@ const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
+const arrange_mod = @import("arrange.zig");
+const ArrangeOp = arrange_mod.ArrangeOp;
 const cast = @import("cast.zig");
 const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
@@ -783,6 +785,7 @@ pub const OperatorChain = struct {
     locks_scan: ?*executor_mod.LocksScanOp = null,
     /// LATERAL join operator.
     lateral_join: ?*LateralJoinOp = null,
+    arrange: ?*ArrangeOp = null,
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
@@ -910,6 +913,7 @@ pub const OperatorChain = struct {
         if (self.open_rows) |rows| allocator.destroy(rows);
         if (self.distinct) |d| allocator.destroy(d);
         if (self.set_op) |s| allocator.destroy(s);
+        if (self.arrange) |arrange| arrange.destroy();
         if (self.window) |w| allocator.destroy(w);
         if (self.match_recognize) |mr| allocator.destroy(mr);
         if (self.stat_activity_scan) |s| allocator.destroy(s);
@@ -2573,6 +2577,7 @@ pub const Database = struct {
             .sort => |s| self.buildSort(s, ops),
             .aggregate => |a| self.buildAggregate(a, ops),
             .join => |j| self.buildJoin(j, ops),
+            .arrange => |a| self.buildArrange(a, ops),
             .set_op => |s| self.buildSetOp(s, ops),
             .distinct => |d| self.buildDistinct(d, ops),
             .window => |w| self.buildWindow(w, ops),
@@ -3886,6 +3891,23 @@ pub const Database = struct {
         op.catalog = &self.catalog;
         op.outer_row = ops.outer_row;
         ops.join = op;
+        return op.iterator();
+    }
+
+    fn buildArrange(
+        self: *Database,
+        arrange: PlanNode.Arrange,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        const input = try self.buildIterator(arrange.input, try self.childChain(ops));
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const places = try arrange_mod.placesOf(gpa, arena.allocator(), arrange);
+        errdefer gpa.free(places);
+        const op = try gpa.create(ArrangeOp);
+        op.* = .{ .gpa = gpa, .input = input, .places = places };
+        ops.arrange = op;
         return op.iterator();
     }
 

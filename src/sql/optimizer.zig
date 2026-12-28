@@ -116,6 +116,7 @@ pub const Optimizer = struct {
                 try scan_names.put(allocator, key, {});
             },
             .filter => |f| try self.collectScanNames(f.input, scan_names, allocator),
+            .arrange => |a| try self.collectScanNames(a.input, scan_names, allocator),
             .project => |p| try self.collectScanNames(p.input, scan_names, allocator),
             .subquery_scan => |s| try self.collectScanNames(s.input, scan_names, allocator),
             .sort => |s| try self.collectScanNames(s.input, scan_names, allocator),
@@ -147,6 +148,9 @@ pub const Optimizer = struct {
             .filter => |f| {
                 try self.collectColumnRefsFromNode(f.input, allocator, scan_names, result);
                 try self.collectColumnRefsFromExpr(f.predicate, allocator, scan_names, result);
+            },
+            .arrange => |a| {
+                try self.collectColumnRefsFromNode(a.input, allocator, scan_names, result);
             },
             .project => |p| {
                 try self.collectColumnRefsFromNode(p.input, allocator, scan_names, result);
@@ -327,6 +331,7 @@ pub const Optimizer = struct {
             .sort => |s| self.optimizeSort(s),
             .aggregate => |a| self.optimizeAggregate(a),
             .limit => |l| self.optimizeLimit(l),
+            .arrange => self.optimizePushed(node),
             .set_op => |s| self.optimizeSetOp(s),
             .distinct => |d| self.optimizeDistinct(d),
             .window => |w| {
@@ -443,12 +448,21 @@ pub const Optimizer = struct {
 
     /// Below the top one, the conditions of joins are where they belong already.
     fn optimizePushed(self: *Optimizer, node: *const PlanNode) error{OutOfMemory}!*const PlanNode {
-        if (node.* == .join) return self.optimizeJoin(node.join);
-        if (node.* != .filter or node.filter.input.* != .join) return self.optimizeNode(node);
-        return self.createNode(.{ .filter = .{
-            .input = try self.optimizeJoin(node.filter.input.join),
-            .predicate = node.filter.predicate,
-        } });
+        switch (node.*) {
+            .join => |join| return self.optimizeJoin(join),
+            .arrange => |arrange| return self.createNode(.{ .arrange = .{
+                .input = try self.optimizeJoin(arrange.input.join),
+                .order = arrange.order,
+            } }),
+            .filter => |filter| if (filter.input.* == .join or filter.input.* == .arrange) {
+                return self.createNode(.{ .filter = .{
+                    .input = try self.optimizePushed(filter.input),
+                    .predicate = filter.predicate,
+                } });
+            },
+            else => {},
+        }
+        return self.optimizeNode(node);
     }
 
     fn optimizeJoin(self: *Optimizer, join: PlanNode.Join) !*const PlanNode {

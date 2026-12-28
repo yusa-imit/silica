@@ -7,7 +7,7 @@
 //!
 //! Joins that keep no rows without a partner can be made in any order. Each table comes as soon as
 //! an equality ties it to those before it: `FROM a, b, c WHERE a.id = c.a AND b.id = c.b` joins `c`
-//! before `b`.
+//! before `b`. The columns stay in the order of FROM, see `arrange.zig`.
 //!
 //! Only parts that cannot fail move. `x <> 0 AND 1 / x > 2` must not divide by the zeros that the
 //! part before it leaves out, and a part that moves is decided for rows that the others leave out.
@@ -174,10 +174,13 @@ const Product = struct {
         const inputs = self.inputs.items;
         var joined: BitSet = try .initEmpty(self.arena.allocator(), inputs.len);
         joined.set(0);
+        const order = try self.arena.allocator().alloc(usize, inputs.len);
+        order[0] = 0;
         var node = try place(self.arena, inputs[0], below[0].items);
-        for (1..inputs.len) |_| {
+        for (order[1..]) |*place_in_from| {
             const next = nextInput(&joined, waiting.items);
             joined.set(next);
+            place_in_from.* = next;
             var on: ?*const Expr = null;
             var i: usize = 0;
             while (i < waiting.items.len) {
@@ -192,7 +195,8 @@ const Product = struct {
                 .on_condition = on,
             } });
         }
-        return node;
+        if (std.sort.isSorted(usize, order, {}, std.sort.asc(usize))) return node;
+        return self.arena.create(PlanNode, .{ .arrange = .{ .input = node, .order = order } });
     }
 
     /// The first input that an equality ties to those that are joined, or else the first one left.
@@ -419,6 +423,7 @@ fn expectJoins(sql: []const u8, expected: []const u8) !void {
 fn writeNode(writer: *std.Io.Writer, node: *const PlanNode) !void {
     switch (node.*) {
         .scan => |scan| try writer.writeAll(scan.alias orelse scan.table),
+        .arrange => |arrange| try writeNode(writer, arrange.input),
         .subquery_scan => |query| try writer.writeAll(query.alias),
         .filter => |f| {
             try writeNode(writer, f.input);
