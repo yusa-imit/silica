@@ -19,6 +19,7 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const numeric = @import("numeric.zig");
 const planner = @import("planner.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
 const sort_key = @import("sort_key.zig");
@@ -532,6 +533,7 @@ pub const AggregateOp = struct {
     catalog: ?*Catalog = null,
     /// The names of the columns of the result. See `columns`.
     names: []const []const u8 = &.{},
+    shared_names: SharedNames = .{},
     result_rows: std.ArrayList(Row) = .empty,
     index: usize = 0,
     is_materialized: bool = false,
@@ -630,9 +632,9 @@ pub const AggregateOp = struct {
 
     fn addResult(self: *AggregateOp, set: []const usize, group: *const Group) ExecError!void {
         const gpa = self.allocator;
-        const names = try gpa.dupe([]const u8, self.names);
-        errdefer gpa.free(names);
-        const values = try gpa.alloc(Value, names.len);
+        const names = try self.shared_names.of(gpa, self.names);
+        errdefer names.release();
+        const values = try gpa.alloc(Value, names.list.len);
         var count: usize = 0;
         errdefer {
             for (values[0..count]) |value| value.free(gpa);
@@ -651,7 +653,8 @@ pub const AggregateOp = struct {
             count += 1;
         }
         try self.result_rows.append(gpa, .{
-            .columns = names,
+            .columns = names.list,
+            .names = names,
             .values = values,
             .allocator = gpa,
         });
@@ -676,6 +679,7 @@ pub const AggregateOp = struct {
     }
 
     pub fn close(self: *AggregateOp) void {
+        self.shared_names.close();
         for (self.result_rows.items[self.index..]) |*row| row.deinit();
         self.result_rows.deinit(self.allocator);
         self.input.close();

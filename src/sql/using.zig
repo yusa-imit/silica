@@ -19,6 +19,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const planner_mod = @import("planner.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const ColumnRef = planner_mod.ColumnRef;
 const Planner = planner_mod.Planner;
 const PlanError = planner_mod.PlanError;
@@ -315,6 +316,7 @@ pub const SharedColumnsOp = struct {
     shared: []const PlanNode.ProjectColumn,
     /// Belong to this.
     names: []const []const u8,
+    shared_names: SharedNames = .{},
 
     pub fn next(self: *SharedColumnsOp) ExecError!?Row {
         var row = try self.input.next() orelse return null;
@@ -330,17 +332,18 @@ pub const SharedColumnsOp = struct {
             value.* = try executor.evalExpr(db.io, gpa, column.expr, &row, &db.catalog);
             done += 1;
         }
-        const names = try self.withNames(gpa, row.columns);
+        const names = self.shared_names.next() orelse
+            try self.shared_names.start(gpa, try self.withNames(gpa, row.columns));
         @memcpy(values[0..self.place], row.values[0..self.place]);
         @memcpy(values[self.place + own.len ..], row.values[self.place..]);
-        gpa.free(row.columns);
+        row.rename(names);
         gpa.free(row.values);
-        row.columns = names;
         row.values = values;
         return row;
     }
 
     pub fn close(self: *SharedColumnsOp) void {
+        self.shared_names.close();
         self.input.close();
     }
 

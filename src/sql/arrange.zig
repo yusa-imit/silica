@@ -13,6 +13,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const planner = @import("planner.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const Arrange = planner.PlanNode.Arrange;
 const ColumnRef = planner.ColumnRef;
 const PlanNode = planner.PlanNode;
@@ -58,32 +59,39 @@ pub const ArrangeOp = struct {
     input: RowIterator,
     /// Belongs to this.
     places: []const usize,
+    shared_names: SharedNames = .{},
 
     pub fn next(self: *ArrangeOp) ExecError!?Row {
         var row = try self.input.next() orelse return null;
         errdefer row.deinit();
         assert(row.values.len == self.places.len and row.columns.len == self.places.len);
-        const names = try self.gpa.alloc([]const u8, self.places.len);
-        errdefer self.gpa.free(names);
+        const names = self.shared_names.next() orelse
+            try self.shared_names.start(self.gpa, try self.arranged(self.gpa, row.columns));
+        errdefer names.release();
         const values = try self.gpa.alloc(Value, self.places.len);
-        for (names, values, self.places) |*name, *value, place| {
-            name.* = row.columns[place];
-            value.* = row.values[place];
-        }
-        row.allocator.free(row.columns);
+        for (values, self.places) |*value, place| value.* = row.values[place];
+        row.rename(names);
         row.allocator.free(row.values);
-        row.columns = names;
         row.values = values;
         return row;
     }
 
     pub fn close(self: *ArrangeOp) void {
+        self.shared_names.close();
         self.input.close();
     }
 
     pub fn columns(self: *ArrangeOp, gpa: Allocator) Allocator.Error![]const []const u8 {
         const names = try self.input.columns(gpa);
         defer gpa.free(names);
+        return self.arranged(gpa, names);
+    }
+
+    fn arranged(
+        self: *const ArrangeOp,
+        gpa: Allocator,
+        names: []const []const u8,
+    ) Allocator.Error![]const []const u8 {
         const result = try gpa.alloc([]const u8, self.places.len);
         for (result, self.places) |*name, place| name.* = names[place];
         return result;

@@ -18,6 +18,7 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const select_plan = @import("select_plan.zig");
 const value_key = @import("value_key.zig");
 
@@ -562,6 +563,7 @@ const Cycle = struct {
     /// The steps of the rows in `RecursionOp.found`.
     steps: std.ArrayList(*const Step) = .empty,
     current: ?*const Step = null,
+    shared_names: SharedNames = .{},
 
     fn init(
         db: *Database,
@@ -594,6 +596,7 @@ const Cycle = struct {
     }
 
     fn deinit(self: *Cycle, gpa: Allocator) void {
+        self.shared_names.close();
         self.steps.deinit(gpa);
         self.arena.deinit();
     }
@@ -602,9 +605,7 @@ const Cycle = struct {
     fn add(self: *Cycle, row: *Row) ExecError!*const Step {
         const step = try self.stepOf(row.values);
         const count = row.values.len;
-        const names = try row.allocator.dupe([]const u8, self.names);
-        row.allocator.free(row.columns);
-        row.columns = names;
+        row.rename(try self.shared_names.of(row.allocator, self.names));
         const mark = if (step.is_repeated) self.repeated else self.not_repeated;
         const path: Value = if (self.has_path) try pathOf(row.allocator, step) else .null_value;
         errdefer path.free(row.allocator);

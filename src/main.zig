@@ -150,6 +150,7 @@ pub const index_lookup = @import("sql/index_lookup.zig");
 pub const index_join = @import("sql/index_join.zig");
 pub const needed_columns = @import("sql/needed_columns.zig");
 pub const query_once = @import("sql/query_once.zig");
+pub const row_names = @import("sql/row_names.zig");
 pub const query_once_test = @import("sql/query_once_test.zig");
 pub const index_join_test = @import("sql/index_join_test.zig");
 pub const index_search = @import("sql/index_search.zig");

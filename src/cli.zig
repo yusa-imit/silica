@@ -4752,15 +4752,9 @@ test "handleDotCommand .read executes SQL from file" {
     defer query_result.close(allocator);
 
     if (query_result.rows) |*rows| {
-        const row = rows.next() catch unreachable;
-        if (row) |r| {
-            defer {
-                for (r.values) |v| v.free(allocator);
-                allocator.free(r.values);
-                allocator.free(r.columns);
-            }
-            try std.testing.expectEqual(Value{ .integer = 2 }, r.values[0]);
-        }
+        var row = (try rows.next()).?;
+        defer row.deinit();
+        try std.testing.expectEqual(Value{ .integer = 2 }, row.values[0]);
     }
 }
 

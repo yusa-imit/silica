@@ -15,6 +15,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const planner = @import("planner.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const WindowFunc = planner.WindowFunc;
 const sort_key = @import("sort_key.zig");
 const Evaluator = sort_key.Evaluator;
@@ -35,6 +36,8 @@ pub const WindowOp = struct {
     rows: std.ArrayList(Row) = .empty,
     index: usize = 0,
     is_materialized: bool = false,
+    /// The names of the input, and those above.
+    shared_names: SharedNames = .{},
 
     pub fn init(
         io: Io,
@@ -79,11 +82,11 @@ pub const WindowOp = struct {
     fn extend(self: *WindowOp, row: *Row, results: []const []const Value, i: usize) !void {
         const own_len = row.columns.len;
         assert(row.values.len <= own_len);
-        const columns_all = try std.mem.concat(self.allocator, []const u8, &.{
-            row.columns,
-            self.names,
-        });
-        errdefer self.allocator.free(columns_all);
+        const names = self.shared_names.next() orelse try self.shared_names.start(
+            self.allocator,
+            try std.mem.concat(self.allocator, []const u8, &.{ row.columns, self.names }),
+        );
+        errdefer names.release();
         const values = try self.allocator.alloc(Value, own_len + results.len);
         @memcpy(values[0..row.values.len], row.values);
         // A row from before ALTER TABLE ADD COLUMN is shorter.
@@ -97,9 +100,8 @@ pub const WindowOp = struct {
             values[count] = try of_function[i].dupe(self.allocator);
             count += 1;
         }
-        row.allocator.free(row.columns);
+        row.rename(names);
         row.allocator.free(row.values);
-        row.columns = columns_all;
         row.values = values;
         row.allocator = self.allocator;
     }
@@ -112,6 +114,7 @@ pub const WindowOp = struct {
     }
 
     pub fn close(self: *WindowOp) void {
+        self.shared_names.close();
         for (self.rows.items[self.index..]) |*row| row.deinit();
         self.rows.deinit(self.allocator);
         self.input.close();
