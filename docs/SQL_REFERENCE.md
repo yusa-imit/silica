@@ -1450,6 +1450,18 @@ SELECT CAST('{"a": 1, "b": 2}' AS JSONB) - 'a';            -- {"b": 2}
 | `&&` | Has an element of the other array |
 | `=`, `<>`, `<`, `>`, `<=`, `>=` | Element by element. A NULL inside is equal to another NULL |
 
+### Full-Text Search Operators
+
+| Operator | Description |
+|----------|-------------|
+| `@@` | Whether a document has what a query asks for. A TEXT on the left side is a document too, and one on the right side asks for all of its words |
+| `\|\|` | Two documents one behind the other, or a query that asks for one of two |
+| `&&` | A query that asks for both of two |
+| `!!` | A query that asks for documents without what another one asks for |
+| `<->` | A query that asks for the second one right behind the first one |
+
+See [Full-Text Search](#full-text-search).
+
 ---
 
 ## Built-in Functions
@@ -1635,6 +1647,67 @@ These functions give rows. They stand in `FROM`:
 ```sql
 SELECT id, value FROM users, LATERAL jsonb_array_elements_text(profile->'tags') AS tag;
 ```
+
+### Full-Text Search
+
+A `TSVECTOR` is a document as search sees it: its words in one form each, such as `run` for "running", with their
+places. A `TSQUERY` is what somebody looks for. `document @@ query` says whether they fit.
+
+```sql
+CREATE TABLE articles (
+    id INTEGER PRIMARY KEY,
+    title TEXT,
+    body TEXT,
+    document TSVECTOR GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+        setweight(to_tsvector('english', coalesce(body, '')), 'B')
+    ) STORED
+);
+CREATE INDEX articles_document ON articles USING GIN (document);
+INSERT INTO articles (id, title, body) VALUES (1, 'Running a database', 'It runs on one machine.');
+
+SELECT title, ts_headline('english', body, query), ts_rank(document, query)
+FROM articles, websearch_to_tsquery('english', 'run -cloud') AS query
+WHERE document @@ query
+ORDER BY ts_rank(document, query) DESC;
+```
+
+| Query | Finds documents with |
+|-------|----------------------|
+| `'cat & dog'` | both words |
+| `'cat \| dog'` | one of them |
+| `'!cat'` | no `cat` |
+| `'big <-> dog'`, `'big <2> dog'` | `dog` right behind `big`, or two words behind it |
+| `'data:*'` | a word that begins with `data` |
+| `'cat:AB'` | `cat` at a place with the weight A or B |
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `to_tsvector(text)` | A document. JSON and JSONB have the words of their strings | `to_tsvector('The fat cats')` → `'cat':3 'fat':2` |
+| `to_tsquery(text)` | A query with the operators above | `to_tsquery('cats & !dogs')` → `'cat' & !'dog'` |
+| `plainto_tsquery(text)` | One that asks for all words | `plainto_tsquery('fat cats')` → `'fat' & 'cat'` |
+| `phraseto_tsquery(text)` | One that asks for the words in this order | `phraseto_tsquery('fat cats')` → `'fat' <-> 'cat'` |
+| `websearch_to_tsquery(text)` | What people type into a search field: `"fat cats" or -dogs`. No text is an error | |
+| `ts_headline(text, query [, options])` | The part of a text that fits best, with marks around the words | `ts_headline('Fat cats', to_tsquery('cat'))` → `Fat <b>cats</b>` |
+| `ts_rank(document, query [, norm])` | How often the words are there. `ts_rank_cd` looks at how close they are. Both take four numbers for the weights D, C, B and A in front | |
+| `setweight(document, weight [, words])` | With a weight at the places, A to D | `setweight('cat:1', 'A')` → `'cat':1A` |
+| `strip(document)`, `length(document)` | Without places, and the number of words | `length('a b'::TSVECTOR)` → 2 |
+| `ts_delete(document, word)`, `ts_filter(document, weights)` | Without a word or a list of them, and only places with these weights | `ts_filter('a:1A b:2', '{a}')` → `'a':1A` |
+| `tsvector_to_array(document)`, `array_to_tsvector(words)` | The words as an array, and back | `tsvector_to_array('b a')` → {a,b} |
+| `numnode(query)`, `querytree(query)` | How many words and operators it has, and the part that an index can answer | `numnode('a & b')` → 3 |
+| `tsquery_phrase(query, query [, distance])` | As `<->`, or so many words behind it | `tsquery_phrase('a', 'b', 3)` → `'a' <3> 'b'` |
+
+The functions that read a text can have the name of a **configuration** as their first argument. There are two:
+`english`, which knows stems and leaves out words such as "the", and `simple`, which only makes small letters.
+Without a name it is `english`. Words in other languages than English stay as they are, so `검색` does not find
+`검색을`, and `검색:*` does.
+
+An index on an expression needs the same configuration in the query: `WHERE to_tsvector('english', body) @@ ...`.
+It has the words and not their places, so a query with `<->` also looks at the rows. One such as `!cat`, which most
+rows fit, reads the whole table.
+
+Texts, places, ranks and headlines are those of PostgreSQL. Dictionaries, `ts_rewrite`, `ts_stat`, `ts_debug`,
+`tsvector_update_trigger` and `ts_headline` for JSON are not there.
 
 ### Number Templates
 

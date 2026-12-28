@@ -34,12 +34,13 @@ const Entry = struct {
     /// An element of more bytes is there with its first ones, its length and a hash.
     const element_length_max = 48;
     const start_length = 32;
+    const long_length = start_length + @sizeOf(u32) + @sizeOf(u64);
     /// Stands where a short element has its length.
     const long_mark = 0xff;
     const length_max = 1 + element_length_max + @sizeOf(RowKey);
 
     comptime {
-        assert(start_length + 4 + 8 <= element_length_max);
+        assert(long_length <= element_length_max);
         assert(length_max <= btree.maxKeySize(page_mod.MIN_PAGE_SIZE));
     }
 
@@ -135,45 +136,177 @@ pub const GIN = struct {
         }
     }
 
-    /// The rows that have all elements of a query, in the order of their keys. The caller owns
-    /// them. `NoElements` if the query has none, because the index does not know all rows.
+    /// The rows that have what a query wants, in the order of their keys. The caller owns them.
+    /// `NoElements` if the index cannot tell, because it does not know all rows.
     pub fn search(self: *GIN, query: []const u8) ![]RowKey {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
+        const wanted = try self.opclass.wantedBy(arena.allocator(), query);
+        return self.find(wanted orelse return error.NoElements);
+    }
+
+    /// The rows with these elements, in the order of their keys. The caller owns them.
+    pub fn find(self: *GIN, wanted: Wanted) ![]RowKey {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
         var tree: BTree = .init(self.pages, self.root_page_id);
-        const elements = try self.opclass.extractQuery(arena.allocator(), query);
-        if (elements.len == 0) return error.NoElements;
-        const lists = try arena.allocator().alloc(RowList, elements.len);
-        for (lists, elements) |*list, element| {
-            list.* = .{ .entry = .of(element), .cursor = .init(self.allocator, &tree) };
-        }
-        defer for (lists) |*list| list.cursor.deinit();
+        const finder: Finder = .{
+            .arena = arena.allocator(),
+            .gpa = self.allocator,
+            .tree = &tree,
+        };
+        var source = try finder.sourceOf(wanted);
+        defer source.deinit();
 
         var rows: std.ArrayList(RowKey) = .empty;
         errdefer rows.deinit(self.allocator);
-        var wanted: RowKey = @splat(0);
-        while (try findCommon(lists, &wanted)) {
-            try rows.append(self.allocator, wanted);
-            if (!try lists[0].next()) break;
-            wanted = lists[0].row;
+        var from: RowKey = @splat(0);
+        while (try source.firstFrom(from)) |row| {
+            try rows.append(self.allocator, row);
+            from = keyAfter(row) orelse break;
         }
         return rows.toOwnedSlice(self.allocator);
     }
+};
 
-    /// Change `wanted` to the first row from there on that all lists have. False if there is none.
-    fn findCommon(lists: []RowList, wanted: *RowKey) !bool {
-        var agreed: usize = 0;
-        while (agreed < lists.len) {
-            const list = &lists[agreed];
-            if (!try list.moveTo(wanted)) return false;
-            if (std.mem.eql(u8, &list.row, wanted)) {
-                agreed += 1;
-            } else {
-                wanted.* = list.row;
-                agreed = 0;
-            }
+fn keyAfter(row: RowKey) ?RowKey {
+    const next = std.math.add(u64, std.mem.readInt(u64, &row, .big), 1) catch return null;
+    return std.mem.toBytes(std.mem.nativeToBig(u64, next));
+}
+
+fn isBefore(a: RowKey, b: RowKey) bool {
+    return std.mem.order(u8, &a, &b) == .lt;
+}
+
+// ── Search ──
+
+/// Rows in the order of their keys, for a part of a query.
+const Source = union(enum) {
+    list: RowList,
+    sorted: SortedRows,
+    all: []Source,
+    any: []Source,
+
+    fn deinit(self: *Source) void {
+        switch (self.*) {
+            .list => |*list| list.cursor.deinit(),
+            .sorted => {},
+            .all, .any => |parts| for (parts) |*part| part.deinit(),
         }
-        return true;
+    }
+
+    /// The first row from there on, or null if there is none. No call goes back.
+    fn firstFrom(self: *Source, from: RowKey) anyerror!?RowKey {
+        switch (self.*) {
+            .list => |*list| return if (try list.moveTo(&from)) list.row else null,
+            .sorted => |*sorted| return sorted.firstFrom(from),
+            .all => |parts| {
+                var row = from;
+                var agreed: usize = 0;
+                while (agreed < parts.len) {
+                    const found = try parts[agreed].firstFrom(row) orelse return null;
+                    agreed = if (std.mem.eql(u8, &found, &row)) agreed + 1 else 0;
+                    row = found;
+                }
+                return row;
+            },
+            .any => |parts| {
+                var first: ?RowKey = null;
+                for (parts) |*part| {
+                    const found = try part.firstFrom(from) orelse continue;
+                    if (first == null or isBefore(found, first.?)) first = found;
+                }
+                return first;
+            },
+        }
+    }
+};
+
+/// Makes the sources for a query.
+const Finder = struct {
+    arena: Allocator,
+    gpa: Allocator,
+    tree: *BTree,
+
+    fn sourceOf(self: Finder, wanted: Wanted) anyerror!Source {
+        switch (wanted) {
+            .element => |element| return .{ .list = .{
+                .entry = .of(element),
+                .cursor = .init(self.gpa, self.tree),
+            } },
+            .start => |start| return .{ .sorted = .{ .rows = try self.rowsWithStart(start) } },
+            .all, .any => |parts| {
+                assert(parts.len > 0);
+                const sources = try self.arena.alloc(Source, parts.len);
+                var count: usize = 0;
+                errdefer for (sources[0..count]) |*source| source.deinit();
+                for (sources, parts) |*source, part| {
+                    source.* = try self.sourceOf(part);
+                    count += 1;
+                }
+                return if (wanted == .all) .{ .all = sources } else .{ .any = sources };
+            },
+        }
+    }
+
+    /// The rows of all elements that begin with `start`, or can do so if they are long. The
+    /// entries have the length of the element first, so those of each length are together.
+    fn rowsWithStart(self: Finder, start: []const u8) ![]const RowKey {
+        var rows: std.ArrayList(RowKey) = .empty;
+        var cursor: Cursor = .init(self.gpa, self.tree);
+        defer cursor.deinit();
+        var length: usize = start.len;
+        while (true) {
+            const is_long = length > Entry.element_length_max;
+            const known = start[0..if (is_long) @min(start.len, Entry.start_length) else start.len];
+            // SAFETY: only the bytes before `end` are read, and this writes them.
+            var bytes: [Entry.length_max]u8 = undefined;
+            bytes[0] = if (is_long) Entry.long_mark else @intCast(length);
+            @memcpy(bytes[1..][0..known.len], known);
+            const element_length = if (is_long) Entry.long_length else length;
+            try cursor.seek(bytes[0 .. 1 + known.len]);
+            const next_length = while (try cursor.next()) |found| {
+                defer cursor.freeEntry(found);
+                if (!std.mem.startsWith(u8, found.key, bytes[0 .. 1 + known.len])) {
+                    break found.key[0];
+                }
+                if (found.key.len != 1 + element_length + @sizeOf(RowKey)) return error.PageCorrupt;
+                try rows.append(self.arena, found.key[1 + element_length ..][0..8].*);
+            } else break;
+            if (is_long) break;
+            length = @max(length + 1, next_length);
+        }
+        return inOrder(rows.items);
+    }
+
+    fn inOrder(rows: []RowKey) []const RowKey {
+        std.mem.sort(RowKey, rows, {}, struct {
+            fn lessThan(_: void, a: RowKey, b: RowKey) bool {
+                return isBefore(a, b);
+            }
+        }.lessThan);
+        var count: usize = 0;
+        for (rows) |row| {
+            if (count > 0 and std.mem.eql(u8, &rows[count - 1], &row)) continue;
+            rows[count] = row;
+            count += 1;
+        }
+        return rows[0..count];
+    }
+};
+
+/// Rows that were found before.
+const SortedRows = struct {
+    rows: []const RowKey,
+
+    fn firstFrom(self: *SortedRows, from: RowKey) ?RowKey {
+        const passed = std.sort.lowerBound(RowKey, self.rows, from, struct {
+            fn order(wanted: RowKey, row: RowKey) std.math.Order {
+                return std.mem.order(u8, &wanted, &row);
+            }
+        }.order);
+        self.rows = self.rows[passed..];
+        return if (self.rows.len > 0) self.rows[0] else null;
     }
 };
 
@@ -184,29 +317,28 @@ const RowList = struct {
     /// Where the list stands, once `moveTo` or `next` has said that there is a row.
     row: RowKey = @splat(0),
     has_row: bool = false,
+    is_over: bool = false,
 
     /// How many rows to pass before a search from the root of the tree is the faster way.
     const steps_max = 16;
 
     /// Go on to the first row that is not before `wanted`. False if there is none.
     fn moveTo(self: *RowList, wanted: *const RowKey) !bool {
+        if (self.is_over) return false;
         if (self.has_row) {
-            if (!self.isBefore(wanted)) return true;
+            if (!isBefore(self.row, wanted.*)) return true;
             for (0..steps_max) |_| {
                 if (!try self.next()) return false;
-                if (!self.isBefore(wanted)) return true;
+                if (!isBefore(self.row, wanted.*)) return true;
             }
         }
         try self.cursor.seek(self.entry.withRow(wanted));
         return self.next();
     }
 
-    fn isBefore(self: *const RowList, wanted: *const RowKey) bool {
-        return std.mem.order(u8, &self.row, wanted) == .lt;
-    }
-
     fn next(self: *RowList) !bool {
         self.has_row = false;
+        self.is_over = true;
         const found = try self.cursor.next() orelse return false;
         defer self.cursor.freeEntry(found);
         const element = self.entry.elementPart();
@@ -214,6 +346,7 @@ const RowList = struct {
         if (found.key.len != element.len + @sizeOf(RowKey)) return error.PageCorrupt;
         self.row = found.key[element.len..][0..@sizeOf(RowKey)].*;
         self.has_row = true;
+        self.is_over = false;
         return true;
     }
 };
@@ -284,11 +417,30 @@ fn oldCount(root: []const u8) usize {
 
 pub const OpClassError = error{ InvalidKey, OutOfMemory };
 
-/// What the elements of a value are, and those of a query. The caller owns the slice and each
-/// element.
+/// What the elements of a value are, and those that a query wants.
 pub const OpClass = struct {
+    /// The caller owns the slice and each element.
     extractValue: *const fn (gpa: Allocator, value: []const u8) OpClassError![][]const u8,
-    extractQuery: *const fn (gpa: Allocator, query: []const u8) OpClassError![][]const u8,
+    /// Null if the elements say nothing about the rows that the query finds. Lives as long as the
+    /// arena.
+    wantedBy: *const fn (arena: Allocator, query: []const u8) OpClassError!?Wanted,
+};
+
+/// Which elements the rows for a query have. No list is empty.
+pub const Wanted = union(enum) {
+    element: []const u8,
+    /// One or more elements that begin with it.
+    start: []const u8,
+    all: []const Wanted,
+    any: []const Wanted,
+
+    /// All of these elements, or null if there are none.
+    pub fn allOf(arena: Allocator, elements: []const []const u8) Allocator.Error!?Wanted {
+        if (elements.len == 0) return null;
+        const parts = try arena.alloc(Wanted, elements.len);
+        for (parts, elements) |*part, element| part.* = .{ .element = element };
+        return .{ .all = parts };
+    }
 };
 
 // ── Real-world Operator Class: JsonbOpsOpClass ───────────────
@@ -455,178 +607,11 @@ pub const JsonbOpsOpClass = struct {
     }
 
     pub fn getOpClass() OpClass {
-        return .{
-            .extractValue = extractValue,
-            .extractQuery = extractQuery,
-        };
-    }
-};
-
-// ── Real-world Operator Class: TsvectorOpsOpClass ──────────────
-
-/// TsvectorOpsOpClass — operator class for `tsvector_ops`: GIN support for
-/// full-text search with `@@` (match) operator on TSVECTOR columns.
-///
-/// Wire format:
-///   - tsvector column value: tag 0x0F + u32 LE len + text bytes
-///     Text format: space-separated sorted-unique lexemes from textToTsvector
-///     (lowercased, stemmed, stop-word-filtered)
-///   - tsquery query value: tag 0x10 + u32 LE len + text bytes
-///     Text format: space-ampersand-space joined lexemes from textToTsquery
-///     (lowercased, stemmed, stop-word-filtered; AND-only semantics currently)
-///
-/// Each lexeme in the text becomes one GIN key (indexed separately).
-/// All words of a query have to be in a row that matches it.
-pub const TsvectorOpsOpClass = struct {
-    /// Extract lexemes from a tsvector column value.
-    /// Input format: [0x0F][u32 len LE][text bytes]
-    /// Text format: space-separated lexemes (e.g., "cat dog run")
-    /// Returns: slice of duped lexemes, one per GIN key.
-    /// Empty text → empty slice (not an error).
-    pub fn extractValue(
-        allocator: Allocator,
-        column_value: []const u8,
-    ) OpClassError![][]const u8 {
-        // Validate tag and length prefix
-        if (column_value.len < 5 or column_value[0] != 0x0F) return error.InvalidKey;
-        const len = std.mem.readInt(u32, column_value[1..5], .little);
-        if (column_value.len < 5 + @as(usize, len)) return error.InvalidKey;
-
-        const text = column_value[5..][0..len];
-
-        // If empty text, return empty slice
-        if (text.len == 0) {
-            const keys = try allocator.alloc([]const u8, 0);
-            return keys;
-        }
-
-        // Split on single space " "
-        var lexemes = std.ArrayList([]const u8).empty;
-        errdefer {
-            for (lexemes.items) |lex| allocator.free(lex);
-            lexemes.deinit(allocator);
-        }
-
-        var pos: usize = 0;
-        while (pos < text.len) {
-            // Find next space starting from pos
-            var sep_pos: ?usize = null;
-            var i = pos;
-            while (i < text.len) {
-                if (text[i] == ' ') {
-                    sep_pos = i;
-                    break;
-                }
-                i += 1;
-            }
-
-            if (sep_pos) |sep| {
-                // Found separator
-                const lexeme = text[pos..sep];
-                if (lexeme.len > 0) {
-                    const lex_dup = try allocator.dupe(u8, lexeme);
-                    lexemes.append(allocator, lex_dup) catch |err| {
-                        allocator.free(lex_dup);
-                        return err;
-                    };
-                }
-                pos = sep + 1;
-            } else {
-                // No more separators
-                if (pos < text.len) {
-                    const lexeme = text[pos..];
-                    if (lexeme.len > 0) {
-                        const lex_dup = try allocator.dupe(u8, lexeme);
-                        lexemes.append(allocator, lex_dup) catch |err| {
-                            allocator.free(lex_dup);
-                            return err;
-                        };
-                    }
-                }
-                break;
-            }
-        }
-
-        return try lexemes.toOwnedSlice(allocator);
+        return .{ .extractValue = extractValue, .wantedBy = wantedBy };
     }
 
-    /// Extract lexemes from a tsquery query value.
-    /// Input format: [0x10][u32 len LE][text bytes]
-    /// Text format: space-ampersand-space joined lexemes (e.g., "cat & dog & run")
-    /// Returns: slice of duped lexemes, one per GIN key.
-    /// Empty text → empty slice (not an error).
-    pub fn extractQuery(
-        allocator: Allocator,
-        query_value: []const u8,
-    ) OpClassError![][]const u8 {
-        // Validate tag and length prefix
-        if (query_value.len < 5 or query_value[0] != 0x10) return error.InvalidKey;
-        const len = std.mem.readInt(u32, query_value[1..5], .little);
-        if (query_value.len < 5 + @as(usize, len)) return error.InvalidKey;
-
-        const text = query_value[5..][0..len];
-
-        // If empty text, return empty slice
-        if (text.len == 0) {
-            const keys = try allocator.alloc([]const u8, 0);
-            return keys;
-        }
-
-        // Split on " & " (space-ampersand-space)
-        var lexemes = std.ArrayList([]const u8).empty;
-        errdefer {
-            for (lexemes.items) |lex| allocator.free(lex);
-            lexemes.deinit(allocator);
-        }
-
-        var pos: usize = 0;
-        while (pos < text.len) {
-            // Find next " & " starting from pos
-            var sep_pos: ?usize = null;
-            var i = pos;
-            while (i + 3 <= text.len) {
-                if (text[i] == ' ' and text[i + 1] == '&' and text[i + 2] == ' ') {
-                    sep_pos = i;
-                    break;
-                }
-                i += 1;
-            }
-
-            if (sep_pos) |sep| {
-                // Found separator
-                const lexeme = text[pos..sep];
-                if (lexeme.len > 0) {
-                    const lex_dup = try allocator.dupe(u8, lexeme);
-                    lexemes.append(allocator, lex_dup) catch |err| {
-                        allocator.free(lex_dup);
-                        return err;
-                    };
-                }
-                pos = sep + 3;
-            } else {
-                // No more separators
-                if (pos < text.len) {
-                    const lexeme = text[pos..];
-                    if (lexeme.len > 0) {
-                        const lex_dup = try allocator.dupe(u8, lexeme);
-                        lexemes.append(allocator, lex_dup) catch |err| {
-                            allocator.free(lex_dup);
-                            return err;
-                        };
-                    }
-                }
-                break;
-            }
-        }
-
-        return try lexemes.toOwnedSlice(allocator);
-    }
-
-    pub fn getOpClass() OpClass {
-        return .{
-            .extractValue = extractValue,
-            .extractQuery = extractQuery,
-        };
+    fn wantedBy(arena: Allocator, query: []const u8) OpClassError!?Wanted {
+        return .allOf(arena, try extractQuery(arena, query));
     }
 };
 
@@ -809,318 +794,6 @@ test "JsonbOpsOpClass extractQuery equivalence with extractValue" {
     try std.testing.expectEqual(value_keys.len, query_keys.len);
 }
 
-// ── Operator Class: TsvectorOpsOpClass Tests ────────────────
-// TsvectorOpsOpClass implements tsvector_ops: full-text search with tsvector
-// column values and tsquery predicates. Supports only strategy 0 (@@).
-// Wire format: tag 0x0F (tsvector) or 0x10 (tsquery), u32 LE len + raw text.
-// tsvector: space-separated sorted-unique lexemes (e.g. "cat dog run")
-// tsquery: space-ampersand-space joined lexemes (e.g. "cat & dog & run")
-
-test "TsvectorOpsOpClass extractValue single lexeme" {
-    const allocator = std.testing.allocator;
-
-    // tsvector with single lexeme: "hello"
-    const text = "hello";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x0F; // tsvector tag
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractValue(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    try std.testing.expectEqual(@as(usize, 1), keys.len);
-    try std.testing.expectEqualSlices(u8, "hello", keys[0]);
-}
-
-test "TsvectorOpsOpClass extractValue multiple lexemes" {
-    const allocator = std.testing.allocator;
-
-    // tsvector with multiple space-separated lexemes: "cat dog run"
-    const text = "cat dog run";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x0F;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractValue(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), keys.len);
-    try std.testing.expectEqualSlices(u8, "cat", keys[0]);
-    try std.testing.expectEqualSlices(u8, "dog", keys[1]);
-    try std.testing.expectEqualSlices(u8, "run", keys[2]);
-}
-
-test "TsvectorOpsOpClass extractValue empty tsvector" {
-    const allocator = std.testing.allocator;
-
-    // Empty tsvector text (valid, 0 keys)
-    const text = "";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x0F;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-
-    const keys = try TsvectorOpsOpClass.extractValue(allocator, &input);
-    defer allocator.free(keys);
-
-    try std.testing.expectEqual(@as(usize, 0), keys.len);
-}
-
-test "TsvectorOpsOpClass extractValue wrong tag rejected" {
-    const allocator = std.testing.allocator;
-
-    // Wrong tag (0x03 instead of 0x0F)
-    const text = "hello";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x03; // text tag, not tsvector
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const result = TsvectorOpsOpClass.extractValue(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractValue truncated length prefix" {
-    const allocator = std.testing.allocator;
-
-    // Only 1 byte (tag) but no length prefix
-    var input: [1]u8 = undefined;
-    input[0] = 0x0F;
-
-    const result = TsvectorOpsOpClass.extractValue(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractValue length exceeds buffer" {
-    const allocator = std.testing.allocator;
-
-    // Length prefix claims more bytes than actually present
-    var input: [5]u8 = undefined;
-    input[0] = 0x0F;
-    std.mem.writeInt(u32, input[1..5], 1000, .little); // claims 1000 bytes
-
-    const result = TsvectorOpsOpClass.extractValue(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractQuery single lexeme" {
-    const allocator = std.testing.allocator;
-
-    // tsquery with single lexeme: "hello"
-    const text = "hello";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10; // tsquery tag
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    try std.testing.expectEqual(@as(usize, 1), keys.len);
-    try std.testing.expectEqualSlices(u8, "hello", keys[0]);
-}
-
-test "TsvectorOpsOpClass extractQuery multiple lexemes with AND" {
-    const allocator = std.testing.allocator;
-
-    // tsquery with multiple lexemes joined by " & ": "cat & dog & run"
-    const text = "cat & dog & run";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), keys.len);
-    try std.testing.expectEqualSlices(u8, "cat", keys[0]);
-    try std.testing.expectEqualSlices(u8, "dog", keys[1]);
-    try std.testing.expectEqualSlices(u8, "run", keys[2]);
-}
-
-test "TsvectorOpsOpClass extractQuery empty tsquery" {
-    const allocator = std.testing.allocator;
-
-    // Empty tsquery text (valid, 0 keys)
-    const text = "";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer allocator.free(keys);
-
-    try std.testing.expectEqual(@as(usize, 0), keys.len);
-}
-
-test "TsvectorOpsOpClass extractQuery wrong tag rejected" {
-    const allocator = std.testing.allocator;
-
-    // Wrong tag (0x03 instead of 0x10)
-    const text = "hello";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x03; // text tag, not tsquery
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const result = TsvectorOpsOpClass.extractQuery(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractQuery truncated length prefix" {
-    const allocator = std.testing.allocator;
-
-    // Only 1 byte (tag) but no length prefix
-    var input: [1]u8 = undefined;
-    input[0] = 0x10;
-
-    const result = TsvectorOpsOpClass.extractQuery(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractQuery length exceeds buffer" {
-    const allocator = std.testing.allocator;
-
-    // Length prefix claims more bytes than actually present (for tsquery tag 0x10)
-    var input: [5]u8 = undefined;
-    input[0] = 0x10; // tsquery tag
-    std.mem.writeInt(u32, input[1..5], 1000, .little); // claims 1000 bytes
-
-    const result = TsvectorOpsOpClass.extractQuery(allocator, &input);
-    try std.testing.expectError(error.InvalidKey, result);
-}
-
-test "TsvectorOpsOpClass extractQuery leading separator produces one key" {
-    const allocator = std.testing.allocator;
-
-    // tsquery with leading separator: " & cat"
-    // Bug: current code produces 2 keys (empty string and "cat")
-    // Expected: exactly 1 key "cat"
-    const text = " & cat";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    // Should be exactly 1 key "cat", not 2 keys with empty string first
-    try std.testing.expectEqual(@as(usize, 1), keys.len);
-    try std.testing.expectEqualSlices(u8, "cat", keys[0]);
-}
-
-test "TsvectorOpsOpClass extractQuery trailing separator produces one key" {
-    const allocator = std.testing.allocator;
-
-    // tsquery with trailing separator: "cat & "
-    // Bug: current code produces 2 keys ("cat" and empty string)
-    // Expected: exactly 1 key "cat"
-    const text = "cat & ";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    // Should be exactly 1 key "cat", not 2 keys with empty string at end
-    try std.testing.expectEqual(@as(usize, 1), keys.len);
-    try std.testing.expectEqualSlices(u8, "cat", keys[0]);
-}
-
-test "TsvectorOpsOpClass extractQuery consecutive separators produces correct count" {
-    const allocator = std.testing.allocator;
-
-    // tsquery with consecutive separators: "cat &  & dog"
-    // (double space before the & and after)
-    // Bug: current code produces 3 keys ("cat", empty string, "dog")
-    // Expected: exactly 2 keys "cat" and "dog"
-    const text = "cat &  & dog";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const keys = try TsvectorOpsOpClass.extractQuery(allocator, &input);
-    defer {
-        for (keys) |key| allocator.free(key);
-        allocator.free(keys);
-    }
-
-    // Should be exactly 2 keys "cat" and "dog", no empty key in between
-    try std.testing.expectEqual(@as(usize, 2), keys.len);
-    try std.testing.expectEqualSlices(u8, "cat", keys[0]);
-    try std.testing.expectEqualSlices(u8, "dog", keys[1]);
-}
-
-// ────────────────────────────────
-// Allocation Failure Tests for Opclass Functions
-// ────────────────────────────────
-
-test "TsvectorOpsOpClass extractValue allocation failure on lexeme dupe" {
-    // Use FailingAllocator to trigger allocation failure during lexeme duplication
-    // Verify that cleanup doesn't leak (detected by testing.allocator's own leak detection)
-    const backing_allocator = std.testing.allocator;
-    var failing_allocator = std.testing.FailingAllocator.init(backing_allocator, .{
-        .fail_index = 1, // Fail on the SECOND allocation (first is ArrayList init)
-    });
-
-    // tsvector with 3 lexemes
-    const text = "cat dog run";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x0F;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const result = TsvectorOpsOpClass.extractValue(failing_allocator.allocator(), &input);
-
-    // Should fail gracefully with OutOfMemory
-    try std.testing.expectError(error.OutOfMemory, result);
-}
-
-test "TsvectorOpsOpClass extractQuery allocation failure on lexeme dupe" {
-    // Use FailingAllocator to trigger allocation failure during lexeme duplication
-    // This tests the " & " separator splitting path
-    const backing_allocator = std.testing.allocator;
-    var failing_allocator = std.testing.FailingAllocator.init(backing_allocator, .{
-        .fail_index = 1, // Fail on the SECOND allocation
-    });
-
-    // tsquery with 2 lexemes joined by " & "
-    const text = "cat & dog";
-    var input: [5 + text.len]u8 = undefined;
-    input[0] = 0x10;
-    std.mem.writeInt(u32, input[1..5], @intCast(text.len), .little);
-    @memcpy(input[5..], text);
-
-    const result = TsvectorOpsOpClass.extractQuery(failing_allocator.allocator(), &input);
-
-    // Should fail gracefully with OutOfMemory
-    try std.testing.expectError(error.OutOfMemory, result);
-}
-
 // ── The index ──
 
 const testing = std.testing;
@@ -1142,6 +815,10 @@ fn numbersOf(gpa: Allocator, value: []const u8) OpClassError![][]const u8 {
     return entries.toOwnedSlice(gpa);
 }
 
+fn allNumbersOf(arena: Allocator, query: []const u8) OpClassError!?Wanted {
+    return .allOf(arena, try numbersOf(arena, query));
+}
+
 fn rowKey(number: u64) RowKey {
     return std.mem.toBytes(std.mem.nativeToBig(u64, number));
 }
@@ -1158,7 +835,7 @@ const Fixture = struct {
         const root = try GIN.create(&self.pages.pages);
         self.gin = .init(testing.allocator, &self.pages.pages, root, .{
             .extractValue = numbersOf,
-            .extractQuery = numbersOf,
+            .wantedBy = allNumbersOf,
         });
     }
 
@@ -1253,32 +930,128 @@ fn changeRow(fixture: *Fixture, kind: Change, number: u64, row: []const bool) !v
     try fixture.change(kind, number, elements.items);
 }
 
+/// A value is a list of words here, with a space between them.
+const words_class: OpClass = .{ .extractValue = wordsOf, .wantedBy = allWordsOf };
+
+fn wordsOf(gpa: Allocator, value: []const u8) OpClassError![][]const u8 {
+    var entries: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (entries.items) |entry| gpa.free(entry);
+        entries.deinit(gpa);
+    }
+    var words = std.mem.tokenizeScalar(u8, value, ' ');
+    while (words.next()) |word| {
+        const entry = try gpa.dupe(u8, word);
+        errdefer gpa.free(entry);
+        try entries.append(gpa, entry);
+    }
+    return entries.toOwnedSlice(gpa);
+}
+
+fn allWordsOf(arena: Allocator, query: []const u8) OpClassError!?Wanted {
+    return .allOf(arena, try wordsOf(arena, query));
+}
+
 test "long elements" {
     var pages: TestPages = undefined;
     try pages.init(512, 100);
     defer pages.deinit();
     const root = try GIN.create(&pages.pages);
-    var gin: GIN = .init(testing.allocator, &pages.pages, root, TsvectorOpsOpClass.getOpClass());
+    var gin: GIN = .init(testing.allocator, &pages.pages, root, words_class);
     // Words that differ behind the part that is in the entry, and one that ends there.
     const lengths = [_]usize{ 1, 47, 48, 49, 50, 5000, 70_000 };
     const text: []const u8 = &@as([70_000]u8, @splat('x'));
+    for (lengths, 0..) |length, i| try gin.insert(text[0..length], &rowKey(i));
     for (lengths, 0..) |length, i| {
-        const value = try wordBytes(0x0F, text[0..length]);
-        defer testing.allocator.free(value);
-        try gin.insert(value, &rowKey(i));
-    }
-    for (lengths, 0..) |length, i| {
-        const query = try wordBytes(0x10, text[0..length]);
-        defer testing.allocator.free(query);
-        const found = try gin.search(query);
+        const found = try gin.search(text[0..length]);
         defer testing.allocator.free(found);
         try testing.expectEqualSlices(RowKey, &.{rowKey(i)}, found);
     }
+    for ([_]struct { usize, usize }{ .{ 1, 0 }, .{ 2, 1 }, .{ 48, 2 }, .{ 49, 3 } }) |case| {
+        const length, const first = case;
+        const found = try gin.find(.{ .start = text[0..length] });
+        defer testing.allocator.free(found);
+        try testing.expectEqual(lengths.len - first, found.len);
+        try testing.expectEqual(rowKey(first), found[0]);
+    }
 }
 
-fn wordBytes(tag: u8, word: []const u8) ![]u8 {
-    const length = std.mem.toBytes(@as(u32, @intCast(word.len)));
-    return std.mem.concat(testing.allocator, u8, &.{ &.{tag}, &length, word });
+/// Rows of random words, and what a list of them says about a query.
+const Words = struct {
+    random: std.Random,
+    arena: Allocator,
+    rows: [200][]const []const u8,
+
+    fn word(self: Words) ![]const u8 {
+        const length_max: usize = if (self.random.uintLessThan(u8, 8) == 0) 70 else 5;
+        const text = try self.arena.alloc(u8, self.random.intRangeAtMost(usize, 1, length_max));
+        for (text) |*letter| letter.* = if (self.random.uintLessThan(u8, 4) == 0) 'b' else 'a';
+        return text;
+    }
+
+    fn wanted(self: Words, depth: usize) Allocator.Error!Wanted {
+        const kind = self.random.uintLessThan(u8, if (depth < 3) 4 else 2);
+        if (kind == 0) return .{ .element = try self.word() };
+        if (kind == 1) {
+            // The entry of a long word has only its first 32 bytes.
+            const start = try self.word();
+            return .{ .start = start[0..@min(start.len, 32)] };
+        }
+        const parts = try self.arena.alloc(Wanted, self.random.intRangeAtMost(usize, 1, 4));
+        for (parts) |*part| part.* = try self.wanted(depth + 1);
+        return if (kind == 2) .{ .all = parts } else .{ .any = parts };
+    }
+
+    fn has(row: []const []const u8, query: Wanted) bool {
+        switch (query) {
+            .element => |element| return for (row) |own| {
+                if (std.mem.eql(u8, own, element)) break true;
+            } else false,
+            .start => |start| return for (row) |own| {
+                if (std.mem.startsWith(u8, own, start)) break true;
+            } else false,
+            .all => |parts| return for (parts) |part| {
+                if (!has(row, part)) break false;
+            } else true,
+            .any => |parts| return for (parts) |part| {
+                if (has(row, part)) break true;
+            } else false,
+        }
+    }
+};
+
+test "queries with alternatives and starts of words find what a list of the rows has" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var random_state: std.Random.DefaultPrng = .init(testing.random_seed);
+    // SAFETY: the loop below fills the rows.
+    var words: Words = .{
+        .random = random_state.random(),
+        .arena = arena.allocator(),
+        .rows = undefined,
+    };
+    var pages: TestPages = undefined;
+    try pages.init(512, 100);
+    defer pages.deinit();
+    const root = try GIN.create(&pages.pages);
+    var gin: GIN = .init(testing.allocator, &pages.pages, root, words_class);
+    for (&words.rows, 0..) |*row, number| {
+        const own = try arena.allocator().alloc([]const u8, words.random.uintLessThan(usize, 6));
+        for (own) |*word| word.* = try words.word();
+        row.* = own;
+        const value = try std.mem.join(arena.allocator(), " ", own);
+        try gin.insert(value, &rowKey(number));
+    }
+    for (0..500) |_| {
+        const query = try words.wanted(0);
+        const found = try gin.find(query);
+        defer testing.allocator.free(found);
+        var rows: std.ArrayList(RowKey) = .empty;
+        for (words.rows, 0..) |row, number| {
+            if (Words.has(row, query)) try rows.append(arena.allocator(), rowKey(number));
+        }
+        try testing.expectEqualSlices(RowKey, rows.items, found);
+    }
 }
 
 test "an index of Silica 2.0 makes room for a new one" {

@@ -12,6 +12,8 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
+const search_query = @import("search_query.zig");
+const search_vector = @import("search_vector.zig");
 const Value = @import("executor.zig").Value;
 
 pub const ColumnType = catalog.ColumnType;
@@ -22,6 +24,8 @@ pub const Error = error{
     OutOfMemory,
     /// The text does not stand for a value of the type.
     InvalidValue,
+    /// The text is no `tsvector` or `tsquery`.
+    InvalidSearchText,
     /// The value has too many digits or characters for the type.
     ValueOutOfRange,
     /// There is no conversion between the two types.
@@ -178,8 +182,8 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
         .json => .{ .json = try toJson(gpa, value, context) },
         .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
-        .tsvector => .{ .tsvector = try searchText(gpa, value) },
-        .tsquery => .{ .tsquery = try searchText(gpa, value) },
+        .tsvector => .{ .tsvector = try toVector(gpa, value) },
+        .tsquery => .{ .tsquery = try toQuery(gpa, value) },
     };
 }
 
@@ -317,11 +321,22 @@ pub fn isOfType(value: Value, column_type: ColumnType) bool {
     };
 }
 
-fn searchText(gpa: Allocator, value: Value) Error![]u8 {
-    return switch (value) {
-        .text, .tsvector, .tsquery => |text| try gpa.dupe(u8, text),
-        else => Error.TypeError,
-    };
+fn toVector(gpa: Allocator, value: Value) Error![]u8 {
+    if (value == .tsvector) return gpa.dupe(u8, value.tsvector);
+    if (value != .text) return error.TypeError;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const vector: search_vector.Vector = try .parse(arena.allocator(), value.text);
+    return vector.toText(gpa);
+}
+
+fn toQuery(gpa: Allocator, value: Value) Error![]u8 {
+    if (value == .tsquery) return gpa.dupe(u8, value.tsquery);
+    if (value != .text) return error.TypeError;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const query: search_query.Query = try .parse(arena.allocator(), value.text);
+    return query.toText(gpa);
 }
 
 fn trimmed(text: []const u8) []const u8 {
@@ -1279,10 +1294,20 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
     };
 }
 
+/// The fewest digits that give the number back, with an exponent where PostgreSQL has one: `1e+15`
+/// and `1e-05`, but `123456789012345` and `0.0001`.
 fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
     if (std.math.isNan(value)) return gpa.dupe(u8, "NaN");
     if (std.math.isInf(value)) return gpa.dupe(u8, if (value < 0) "-Infinity" else "Infinity");
-    return std.fmt.allocPrint(gpa, "{d}", .{value});
+    var buffer: [64]u8 = undefined;
+    // SAFETY: the shortest text of an f64 has at most 24 characters.
+    const text = std.fmt.bufPrint(&buffer, "{e}", .{value}) catch unreachable;
+    const digits, const power = std.mem.cutScalarLast(u8, text, 'e').?;
+    // SAFETY: that is how `{e}` ends.
+    const exponent = std.fmt.parseInt(i32, power, 10) catch unreachable;
+    if (exponent >= -4 and exponent < 15) return std.fmt.allocPrint(gpa, "{d}", .{value});
+    const sign = if (exponent < 0) "-" else "+";
+    return std.fmt.allocPrint(gpa, "{s}e{s}{d:0>2}", .{ digits, sign, @abs(exponent) });
 }
 
 pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {
@@ -1640,7 +1665,7 @@ test "an old value converts only if it keeps everything" {
         .{ .real, .{ .integer = 5 }, "5" },
         .{ .real, .{ .integer = (1 << 53) + 1 }, null },
         .{ .real, .{ .text = "1.50" }, "1.5" },
-        .{ .real, .{ .text = "1e20" }, "100000000000000000000" },
+        .{ .real, .{ .text = "1e20" }, "1e+20" },
         .{ .real, .{ .text = "0.12345678901234567890" }, null },
         .{ .real, .{ .text = "00.5" }, null },
         .{ .real, .{ .text = "NaN" }, "NaN" },

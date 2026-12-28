@@ -9,7 +9,11 @@ const gin_index = @import("../storage/gin_index.zig");
 const value_key = @import("value_key.zig");
 const Value = executor.Value;
 
-pub const class: gin_index.OpClass = .{ .extractValue = ofArray, .extractQuery = ofArray };
+pub const class: gin_index.OpClass = .{ .extractValue = ofArray, .wantedBy = wantedBy };
+
+fn wantedBy(arena: Allocator, query: []const u8) gin_index.OpClassError!?gin_index.Wanted {
+    return .allOf(arena, try ofArray(arena, query));
+}
 
 /// The entries of an array in the form of `executor.serializeValueBytes`.
 fn ofArray(gpa: Allocator, stored: []const u8) gin_index.OpClassError![][]const u8 {

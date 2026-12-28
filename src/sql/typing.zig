@@ -77,6 +77,10 @@ pub const Error = Allocator.Error || error{
     EnumsDiffer,
     /// The values of two enums, or arrays of an enum and of another type, are compared.
     NotComparable,
+    /// The operator does not take the types of its sides, such as `tsvector @@ tsvector`.
+    NoOperator,
+    /// A text of the statement is no `tsvector` or `tsquery`.
+    InvalidSearchText,
     /// `enum_range(1)` and its like.
     EnumNeeded,
     /// A text of the statement is no value of an enum, see `WrongLabel`.
@@ -1492,7 +1496,11 @@ const Typing = struct {
         }
         const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
         const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
-        const joined = if ((own == .blob or own == .jsonb) and is_same) own else .text;
+        const is_kept = switch (own) {
+            .blob, .jsonb, .tsvector, .tsquery => true,
+            else => false,
+        };
+        const joined = if (is_kept and is_same) own else .text;
         self.giveParameter(left, plain(joined));
         self.giveParameter(right, plain(joined));
         return plain(joined);
@@ -1577,8 +1585,48 @@ const Typing = struct {
                 self.giveParameter(right, arrayOf(plain(.text)));
                 return plain(.boolean);
             },
-            .ts_match => return plain(.boolean),
+            .ts_match => {
+                try self.giveSearch(left, a, right, b);
+                return plain(.boolean);
+            },
         }
+    }
+
+    /// `document @@ query`, or the other way round if the document is a `tsvector`. PostgreSQL
+    /// takes a text of the statement for a text where one can be.
+    fn giveSearch(
+        self: *Typing,
+        left: *const Expr,
+        a: Target,
+        right: *const Expr,
+        b: Target,
+    ) Error!void {
+        const wanted_left: ColumnType = switch (a.column_type) {
+            .tsvector, .tsquery, .text => a.column_type,
+            .untyped => if (b.column_type == .tsvector) .tsquery else .text,
+            else => return error.NoOperator,
+        };
+        const wanted_right: ColumnType = switch (wanted_left) {
+            .tsvector => .tsquery,
+            .tsquery => .tsvector,
+            else => if (b.column_type == .tsquery) .tsquery else .text,
+        };
+        if (isTyped(b) and b.column_type != wanted_right) return error.NoOperator;
+        self.giveParameter(left, plain(wanted_left));
+        self.giveParameter(right, plain(wanted_right));
+        if (wanted_left == .tsquery) try self.checkSearchText(left, wanted_left);
+        if (wanted_right != .text) try self.checkSearchText(right, wanted_right);
+    }
+
+    /// A text of the statement has to be a value of the type, also if there is no row.
+    fn checkSearchText(self: *Typing, expr: *const Expr, wanted: ColumnType) Error!void {
+        const text = switch (rewrite.bare(expr).*) {
+            .string_literal => |text| text,
+            else => return,
+        };
+        const arena = self.arena.allocator();
+        _ = cast.cast(arena, .{ .text = text }, plain(wanted), .explicit) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSearchText;
     }
 
     /// `enum_range(NULL::mood)` and its like
@@ -1603,7 +1651,10 @@ const Typing = struct {
         for (args[0..@min(args.len, own.len)], own[0..@min(args.len, own.len)]) |arg, wanted| {
             self.giveParameter(arg, plain(wanted));
         }
-        const function = function_mod.find(name) orelse return;
+        const named = function_mod.find(name) orelse return;
+        const own_types = try self.arena.allocator().alloc(ColumnType, types.len);
+        for (own_types, types) |*to, each| to.* = each.column_type;
+        const function = named.formFor(own_types);
         const array: Target = for (types) |each| {
             if (each.column_type == .array and each.modifier.enumeration != null) break each;
         } else untyped;
@@ -1620,7 +1671,7 @@ const Typing = struct {
             }
             const target = argument.typeOfText(.untyped) orelse continue;
             switch (target.column_type) {
-                .array => {},
+                .array => if (target.modifier.element != .untyped) self.giveParameter(arg, target),
                 .integer => self.giveParameter(arg, integer),
                 else => self.giveParameter(arg, target),
             }
@@ -1784,6 +1835,9 @@ const Typing = struct {
             },
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
+            .overlap => for (types) |own| {
+                if (own.column_type == .tsquery) break plain(.tsquery);
+            } else plain(.boolean),
             .integer_array => arrayOf(integer),
             .plain => |target| target,
         };
@@ -2043,6 +2097,8 @@ const Result = union(enum) {
     array_of_first,
     text_array,
     integer_array,
+    /// Of two arrays, whether they share an element. Of two queries, one that asks for both.
+    overlap,
 };
 
 fn gives(column_type: ColumnType) Result {
@@ -2209,7 +2265,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "enum_first of", .element_of_first },
     .{ "enum_last of", .element_of_first },
     .{ "enum_range of", .first },
-    .{ "arrayoverlap", gives(.boolean) },
+    .{ "arrayoverlap", .overlap },
     .{ "array_cat", .first },
     .{ "array_dims", gives(.text) },
     .{ "array_fill", .array_of_first },
@@ -2257,11 +2313,26 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "to_json", gives(.json) },
     .{ "to_jsonb", gives(.jsonb) },
     // Search in text
+    .{ "array_to_tsvector", gives(.tsvector) },
+    .{ "get_current_ts_config", gives(.text) },
+    .{ "numnode", gives_integer },
+    .{ "phraseto_tsquery", gives(.tsquery) },
+    .{ "plainto_tsquery", gives(.tsquery) },
+    .{ "querytree", gives(.text) },
+    .{ "setweight", gives(.tsvector) },
+    .{ "strip", gives(.tsvector) },
     .{ "to_tsquery", gives(.tsquery) },
     .{ "to_tsvector", gives(.tsvector) },
+    .{ "ts_delete", gives(.tsvector) },
+    .{ "ts_filter", gives(.tsvector) },
     .{ "ts_headline", gives(.text) },
     .{ "ts_rank", gives(.real) },
     .{ "ts_rank_cd", gives(.real) },
+    .{ "tsquery_and", gives(.tsquery) },
+    .{ "tsquery_not", gives(.tsquery) },
+    .{ "tsquery_phrase", gives(.tsquery) },
+    .{ "tsvector_to_array", .text_array },
+    .{ "websearch_to_tsquery", gives(.tsquery) },
     // The database
     .{ "current_database", gives(.text) },
     .{ "current_schema", gives(.text) },

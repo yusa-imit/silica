@@ -328,6 +328,8 @@ pub const Analyzer = struct {
         for (columns) |*column| switch (column.column_type) {
             // The columns of `SchemaProvider` do not say what the elements of an array are.
             .@"enum", .array, .untyped => self.needs_types = true,
+            // Few operators and functions take these.
+            .tsvector, .tsquery => self.needs_types = true,
             .text => if (cast.Target.ofColumn(column).hasCharacters()) {
                 self.needs_types = true;
             },
@@ -2173,8 +2175,7 @@ pub const Analyzer = struct {
             return self.checkSetFunction(written, function, count);
         }
         if (function_mod.find(name)) |function| {
-            const is_enough = count >= function.required;
-            if (is_enough and (count == 0 or function.argument(count - 1) != null)) return;
+            if (function.takesCount(count)) return;
             if (count == 1 and std.ascii.eqlIgnoreCase(name, "age")) return; // Until today.
             return self.noteArgumentCount(name, count);
         }

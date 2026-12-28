@@ -12,6 +12,7 @@ const cast = @import("cast.zig");
 const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
 const regexp_function = @import("regexp_function.zig");
+const search_function = @import("search_function.zig");
 const tokenizer = @import("tokenizer.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -47,7 +48,12 @@ pub const functions = [_]Entry{
     } },
     .{ "initcap", fixed(&.{.text}, initcap) },
     .{ "left", fixed(&.{ .text, .integer }, left) },
-    .{ "length", fixed(&.{.text_or_bytes}, length) },
+    .{ "length", .{
+        .arguments = &.{.text_or_bytes},
+        .required = 1,
+        .call = length,
+        .others = &.{search_function.length},
+    } },
     .{ "lower", fixed(&.{.text}, lower) },
     .{ "like_escape", fixed(&.{ .text, .text }, likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },

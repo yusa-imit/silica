@@ -757,7 +757,6 @@ fn formatRows(
 fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u8) ?[]const u8 {
     return switch (val) {
         .integer => |v| std.fmt.allocPrint(allocator, "{d}", .{v}) catch null,
-        .real => |v| std.fmt.allocPrint(allocator, "{d}", .{v}) catch null,
         .text => |v| allocator.dupe(u8, v) catch null,
         .blob => |v| blk: {
             // Format blob as hex string
@@ -776,7 +775,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .boolean => |v| allocator.dupe(u8, if (v) "TRUE" else "FALSE") catch null,
         .date => |v| executor.formatDate(allocator, v) catch null,
         .time => |v| executor.formatTime(allocator, v) catch null,
-        .timestamp, .timestamptz, .@"enum" => cast.format(allocator, val) catch null,
+        .real, .timestamp, .timestamptz, .@"enum" => cast.format(allocator, val) catch null,
         .interval => |v| executor.formatInterval(allocator, v) catch null,
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,

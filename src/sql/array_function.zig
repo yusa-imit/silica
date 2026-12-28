@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
 const joining = @import("joining.zig");
+const search_function = @import("search_function.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
 const Error = function_mod.Error;
@@ -29,7 +30,16 @@ pub const functions = [_]Entry{
     .{ "array_remove", withNull(&.{ .array, .element }, 2, remove) },
     .{ "array_replace", withNull(&.{ .array, .element, .element }, 3, replace) },
     .{ "array_upper", strict(&.{ .array, .integer }, 2, length) },
-    .{ "arrayoverlap", strict(&.{ .array, .array }, 2, overlaps) },
+    .{
+        "arrayoverlap",
+        .{
+            .arguments = &.{ .array, .array },
+            .required = 2,
+            .call = overlaps,
+            // `&&` stands between queries too.
+            .others = &.{search_function.both},
+        },
+    },
     .{ "cardinality", strict(&.{.array}, 1, cardinality) },
     // `typing.zig` puts the ones below in their place, see `enum_functions`.
     .{ "enum_first", withNull(&.{.any}, 1, noEnum) },

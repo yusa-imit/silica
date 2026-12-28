@@ -45,6 +45,7 @@ how values are written.
 | `bytea_output` | `hex` |
 | `client_encoding`, `server_encoding` | `UTF8` |
 | `DateStyle` | `ISO`, with any order of day and month |
+| `default_text_search_config` | `pg_catalog.english`. Functions take the name of another one |
 | `in_hot_standby` | `on` if another one of [three servers](THREE_SERVERS.md) takes the changes |
 | `integer_datetimes` | `on` |
 | `IntervalStyle` | `postgres` |

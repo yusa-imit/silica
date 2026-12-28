@@ -25,6 +25,8 @@ TYPES = {
     "mood": ("mood", "mood"),
     "mood[]": ("mood[]", "mood[]"),
     "code": ("CHAR(4)", "CHAR(4)"),
+    "tsvector": ("TSVECTOR", "TSVECTOR"),
+    "tsquery": ("TSQUERY", "TSQUERY"),
 }
 # An enum. Its values have another order than their texts.
 MOODS = ["sad", "ok", "it''s", "B", "", "가나", "ab"]
@@ -34,6 +36,8 @@ COLUMN_TYPES = (
     + ["numeric", "real", "boolean", "date", "timestamp", "timestamptz"]
     + ["time", "interval", "integer[]", "text[]", "jsonb", "mood", "mood", "mood[]", "code"]
 )
+# Types for full-text search. Their order in PostgreSQL says nothing, so nothing sorts by them.
+SEARCHED = ("tsvector", "tsquery")
 
 # Few values, so that rows have some in common. No newline, ';' or '|': the answers are split there.
 VALUES = {
@@ -116,7 +120,45 @@ VALUES = {
     "code": ["ab", "ab ", "ab  ", "a", "", "  ", " a", "B", "가나", "abcd"],
     "mood": MOODS,
     "mood[]": ["{}", "{ok}", "{sad,ok}", "{B,NULL}", '{"",가나}', "{NULL}", "{ok,ok}"],
+    "tsvector": [
+        "",
+        "a",
+        "a:1 b:2",
+        "b:3A",
+        "ab:2 a:1A,5",
+        "''a b'':2B c",
+        "cat:1 dog:4,7C 가나:2",
+        "a:1 b:2 ab:3 cat:4 dog:5",
+    ],
+    "tsquery": [
+        "",
+        "a",
+        "a & b",
+        "a | c",
+        "!a",
+        "a:*",
+        "c:*A | 가:*",
+        "a <-> b",
+        "b:A",
+        "!(a | b) & cat",
+        "b <2> (cat | dog)",
+        "!cat <-> dog",
+        "''a b'' | dog",
+    ],
 }
+# Texts for `to_tsquery` and the like, with words that have another stem.
+QUERY_TEXTS = [
+    "cats",
+    "a & b",
+    "cats | !dogs",
+    "running <-> dog",
+    "cat <-> the <-> dogs",
+    "do:*",
+    "the",
+    "",
+    "(ab | a) & 가나",
+    "foo-bar",
+]
 
 ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
 COMPARISONS = ["=", "<>", "<", "<=", ">", ">="]
@@ -304,6 +346,14 @@ RULES = {
         ),
         ("quote_literal({0})", ["text"]),
         ("CAST({0} AS VARCHAR(3))", ["text"]),
+        ("CAST({0} AS TEXT)", ["tsvector"]),
+        ("CAST({0} AS TEXT)", ["tsquery"]),
+        ("querytree({0})", ["tsquery"]),
+        ("ts_headline('english', {0}, {1})", ["text", "tsquery"]),
+        ("ts_headline({0}, {1}, 'MaxWords=3, MinWords=1')", ["typed_text", "tsquery"]),
+        # A rank has 4 bytes in PostgreSQL.
+        ("CAST(ts_rank({0}, {1}, {2}) AS TEXT)", ["tsvector", "tsquery", "count"]),
+        ("CAST(ts_rank_cd({0}, {1}) AS TEXT)", ["tsvector", "tsquery"]),
     ],
     "boolean": [
         ("({0} BETWEEN SYMMETRIC {1} AND {2})", ["integer", "integer", "integer"]),
@@ -335,6 +385,12 @@ RULES = {
         ("({0} @> {1})", ["jsonb", "jsonb"]),
         ("({0} <@ {1})", ["text[]", "text[]"]),
         ("({0} ? {1})", ["jsonb", "key"]),
+        ("({0} @@ {1})", ["tsvector", "tsquery"]),
+        ("({0} @@ {1})", ["tsvector", "tsquery"]),
+        ("({0} @@ {1})", ["tsquery", "tsvector"]),
+        ("({0} @@ {1})", ["typed_text", "tsquery"]),
+        ("({0} @@ {1})", ["typed_text", "query_text"]),
+        ("({0} @@ {1})", ["tsvector", "query_literal"]),
         ("starts_with({0}, {1})", ["text", "text"]),
         ("({0} = {1})", ["integer", "numeric"]),
         ("({0} < {1})", ["numeric", "real"]),
@@ -468,6 +524,30 @@ RULES = {
         ("jsonb_build_array({0}, {1})", ["numeric", "boolean"]),
         ("jsonb_strip_nulls({0})", ["jsonb"]),
     ],
+    "tsvector": [
+        ("to_tsvector('english', {0})", ["text"]),
+        ("to_tsvector('simple', {0})", ["text"]),
+        ("to_tsvector({0})", ["typed_text"]),
+        ("to_tsvector({0})", ["jsonb"]),
+        ("({0} || {1})", ["tsvector", "tsvector"]),
+        ("setweight({0}, {1})", ["tsvector", "weight"]),
+        ("strip({0})", ["tsvector"]),
+        ("ts_delete({0}, 'a')", ["tsvector"]),
+        ("ts_filter({0}, '{{a,d}}')", ["tsvector"]),
+    ],
+    "tsquery": [
+        ("to_tsquery('english', {0})", ["query_text"]),
+        ("to_tsquery('simple', {0})", ["query_text"]),
+        ("to_tsquery({0})", ["query_text"]),
+        ("plainto_tsquery({0})", ["typed_text"]),
+        ("phraseto_tsquery('english', {0})", ["query_text"]),
+        ("websearch_to_tsquery({0})", ["query_text"]),
+        ("({0} && {1})", ["tsquery", "tsquery"]),
+        ("({0} || {1})", ["tsquery", "tsquery"]),
+        ("(!! {0})", ["tsquery"]),
+        ("({0} <-> {1})", ["tsquery", "tsquery"]),
+        ("tsquery_phrase({0}, {1}, {2})", ["tsquery", "tsquery", "count"]),
+    ],
 }
 
 AGGREGATES = {
@@ -520,6 +600,10 @@ AGGREGATES = {
         ("percentile_disc(0.5) WITHIN GROUP (ORDER BY {0})", ["mood"]),
     ],
     "mood[]": [("array_agg({0} ORDER BY {0} DESC)", ["mood"]), ("max({0})", ["mood[]"])],
+    "tsvector": [
+        ("to_tsvector(string_agg({0}, ' ' ORDER BY {1}, {0}))", ["typed_text", "integer"])
+    ],
+    "tsquery": [("plainto_tsquery(min({0}))", ["typed_text"])],
 }
 
 
@@ -532,8 +616,11 @@ INDEXED = {
     "date": [("({0} + 1)", "date")],
 }
 
+# Those that a GIN index can have.
+SEARCHED_TEXTS = ["to_tsvector('english', {0})", "to_tsvector('simple', {0})"]
+
 # The types with values that a GIN index takes apart.
-LISTED = ("integer[]", "text[]", "mood[]", "jsonb")
+LISTED = ("integer[]", "text[]", "mood[]", "jsonb", "tsvector")
 
 
 class Table:
@@ -637,6 +724,13 @@ class Generator:
             return Node("fixed", quoted(f"'{choose(VALUES['mood[]'])}'"))
         if kind == "mood_text":
             return Node("fixed", "CAST({0} AS TEXT)", [self.expression("mood", depth, scope)])
+        if kind == "query_text":
+            text = choose(QUERY_TEXTS)
+            return Node("fixed", self.random.choice([f"'{text}'::TEXT", f"CAST('{text}' AS TEXT)"]))
+        if kind == "query_literal":
+            return Node("fixed", quoted(f"'{choose(VALUES['tsquery'])}'"))
+        if kind == "weight":
+            return number(["'A'", "'b'", "'C'", "'D'"])
         if kind == "typed_text":
             inner = self.expression("text", depth, scope)
             return Node("fixed", "CAST({0} AS TEXT)", [inner])
@@ -683,7 +777,7 @@ class Generator:
 
     def generic(self, kind, depth, scope):
         value = lambda: self.expression(kind, depth - 1, scope)
-        choice = self.random.randrange(8)
+        choice = self.random.choice([0, 1, 2, 5, 6, 7] if kind in SEARCHED else range(8))
         if choice == 0:
             return Node(
                 kind,
@@ -766,6 +860,15 @@ class Generator:
             column = Node(kind, text, [column])
         kind = column.type
         value = lambda: self.literal(kind)
+        if kind == "text" and self.random.random() < 0.1:
+            text = self.random.choice(SEARCHED_TEXTS)
+            query = self.expression("tsquery", self.random.choice([0, 1, 2]), [])
+            return Node("boolean", text + " @@ {1}", [column, query])
+        if kind == "tsvector":
+            if self.random.random() < 0.1:
+                return Node("boolean", "{0} IS NOT NULL", [column])
+            query = self.expression("tsquery", self.random.choice([0, 1, 2]), [])
+            return Node("boolean", "{0} @@ {1}", [column, query])
         if kind in LISTED and self.random.random() < 0.5:
             return Node("boolean", "{0} @> {1}", [column, value()])
         choice = self.random.randrange(8)
@@ -896,7 +999,7 @@ class Generator:
         for name in ("t", "u"):
             columns = [("id", "integer")]
             for i in range(self.random.randint(3, 6)):
-                columns.append((f"c{i}", self.random.choice(COLUMN_TYPES)))
+                columns.append((f"c{i}", self.random.choice(COLUMN_TYPES + ["tsvector"])))
             sizes = {
                 column: self.random.choice(["SMALLINT", "INTEGER"]) + kind.removeprefix("integer")
                 for column, kind in columns
@@ -947,6 +1050,10 @@ class Generator:
         # A part of the primary key makes a unique index that has some rows left.
         if not is_list and self.random.random() < 0.3:
             parts.append("(id % 4)")
+        texts = [name for name, kind in table.columns if kind == "text"]
+        if texts and self.random.random() < 0.15:
+            is_list = True
+            lists = [self.random.choice(SEARCHED_TEXTS).format(name) for name in texts]
         columns = f"USING gin ({self.random.choice(lists)})" if is_list else f"({', '.join(parts)})"
         condition = None
         if self.random.random() < 0.5:
@@ -967,7 +1074,7 @@ class Generator:
         return [make(columns) for make in makers if self.random.random() < 0.3]
 
     def unique(self, columns):
-        simple = [name for name, kind in columns if "[]" not in kind]
+        simple = [name for name, kind in columns if "[]" not in kind and kind not in SEARCHED]
         names = self.random.sample(simple, min(len(simple), self.random.randint(1, 2)))
         return f"UNIQUE ({', '.join(names)})"
 

@@ -113,8 +113,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ON CONFLICT (lower(email))` and `ON CONFLICT (email) WHERE deleted_at IS NULL` for them.
 - `NULLS FIRST`, `NULLS LAST`, `COLLATE "C"`, the operator classes of PostgreSQL such as `text_pattern_ops`,
   `NULLS DISTINCT` and `WITH (fillfactor = 70)` in CREATE INDEX. They change nothing but the text of the index.
+- **Full-text search as in PostgreSQL**: `|`, `!`, `<->`, `<2>`, `:*` and weights in a TSQUERY, places and weights in a
+  TSVECTOR, `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery`, `setweight`, `strip`, `ts_delete`,
+  `ts_filter`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector` and `tsvector_to_array`. Two documents
+  can be joined with `||`, and queries with `&&`, `||`, `!!` and `<->`. `to_tsvector` takes JSON too. The functions
+  take the configurations `english` and `simple`. GIN indexes answer queries with `|` and `:*`.
 
 ### Fixed
+- **Full-text search answered another question than the query asked.** It took each query for a list of words that all
+  have to be there: `cat | dog` found only rows with both, `!cat` those with a cat, and `<->`, `:*` and weights were not
+  looked at. A word with a letter beyond A to Z was thrown away, so no text in Korean, French or German was
+  found. All of it is written anew and gives the answers of PostgreSQL: how a text is taken apart into words,
+  numbers, addresses and tags, the English stems, places, ranks and headlines.
 - DELETE from a view with a window function, a function that gives rows, or an aggregate function such as
   `string_agg` said only "the statement failed". The error says now that nobody can change the rows of that view.
 - A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and
@@ -190,6 +200,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
 
 ### Changed
+- The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
+  `100000000000000000000`.
+- **`to_tsvector` gives other words than before, and their places.** A TSVECTOR that is stored in a table keeps the old
+  ones, so that some queries do not find it: run `UPDATE articles SET document = to_tsvector(body)` once, and
+  `UPDATE articles SET id = id` for a generated column.
 - **INTEGER has 4 bytes, SMALLINT 2 and BIGINT 8**, as in PostgreSQL. All of them had 8. A number that is too large for
   its column is an error with the SQLSTATE 22003, so a table for numbers above 2147483647 needs BIGINT now.
   The columns of a database that Silica 2.0 has made keep their 8 bytes, and are BIGINT from now on, also in

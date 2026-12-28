@@ -221,6 +221,28 @@ test "reals that become too large or too small are errors" {
     });
 }
 
+test "the text of a real has an exponent where the number is very large or small" {
+    try expectCases(&.{
+        .{ "CAST(1e15::FLOAT8 AS TEXT)", "1e+15" },
+        .{ "CAST(999999999999999::FLOAT8 AS TEXT)", "999999999999999" },
+        .{ "CAST(-1234567890123456::FLOAT8 AS TEXT)", "-1.234567890123456e+15" },
+        .{ "CAST(0.0001::FLOAT8 AS TEXT)", "0.0001" },
+        .{ "CAST(0.000099::FLOAT8 AS TEXT)", "9.9e-05" },
+        .{ "CAST(ARRAY[1.5e300, 1e-7, 0]::FLOAT8[] AS TEXT)", "{1.5e+300,1e-07,0}" },
+        .{ "to_json(1e20::FLOAT8)::TEXT", "1e+20" },
+        .{ "to_jsonb(1e20::FLOAT8)::TEXT", "100000000000000000000" },
+        .{ "'1e+20'::FLOAT8 = 1e20", "t" },
+    });
+}
+
+test "the second end of BETWEEN is not computed if the first one decides" {
+    try expectCases(&.{
+        .{ "1 BETWEEN 2 AND 1/0", "f" },
+        .{ "1 NOT BETWEEN 2 AND 1/0", "t" },
+        .{ "1 BETWEEN NULL AND 1/0", error.DivisionByZero },
+    });
+}
+
 test "a text of the statement takes the type that its operator needs" {
     try expectCases(&.{
         .{ "'5' + 1", "6" },

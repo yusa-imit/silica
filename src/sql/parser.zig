@@ -2631,6 +2631,8 @@ pub const Parser = struct {
             .type_code
         else if (std.mem.eql(u8, name, "name"))
             .type_name
+        else if (std.mem.eql(u8, name, "regconfig"))
+            .type_text // The functions of full-text search take the name.
         else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
             modifier.precision = @backingInt(object);
             break :object .type_object;
@@ -5253,6 +5255,7 @@ pub const Parser = struct {
             const function: ?[]const u8 = switch (self.peek().type) {
                 .power => "power",
                 .overlaps => "arrayoverlap",
+                .followed_by => "tsquery_phrase",
                 else => null,
             };
             if (function) |name| {
@@ -5507,6 +5510,15 @@ pub const Parser = struct {
                 return self.arena.create(ast.Expr, .{ .unary_op = .{
                     .op = .bitwise_not,
                     .operand = operand,
+                } }) catch return error.OutOfMemory;
+            },
+            .query_not => {
+                _ = self.advance();
+                const args = [_]*const ast.Expr{try self.parseExpr(precedence.other + 1)};
+                return self.arena.create(ast.Expr, .{ .function_call = .{
+                    .name = "tsquery_not",
+                    .args = try self.arena.dupeSlice(*const ast.Expr, &args),
+                    .is_operator = true,
                 } }) catch return error.OutOfMemory;
             },
             .kw_exists => {
@@ -6352,7 +6364,7 @@ pub const Parser = struct {
             .ts_match => precedence.other,
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
-            .overlaps => precedence.other,
+            .overlaps, .followed_by => precedence.other,
             .power => precedence.power,
             else => 0,
         };
