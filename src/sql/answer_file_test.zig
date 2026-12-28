@@ -171,3 +171,7 @@ test "times without a zone beside those with one" {
 test "settings in functions" {
     try expectAnswers("plpgsql_setting");
 }
+
+test "functions in a DEFAULT" {
+    try expectAnswers("default_function");
+}
