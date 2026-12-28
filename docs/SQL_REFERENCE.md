@@ -291,12 +291,15 @@ Makes a type that has only some of the values of another one. `VALUE` is the val
 ### COMMENT ON
 
 ```text
-COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE } name IS { 'text' | NULL };
+COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE | TYPE | DOMAIN } name IS { 'text' | NULL };
 COMMENT ON COLUMN table_name.column_name IS { 'text' | NULL };
+COMMENT ON { FUNCTION | PROCEDURE | ROUTINE } name [(type, ...)] IS { 'text' | NULL };
+COMMENT ON { CONSTRAINT | TRIGGER | POLICY } name ON table_name IS { 'text' | NULL };
+COMMENT ON CONSTRAINT name ON DOMAIN domain_name IS { 'text' | NULL };
 ```
 
-The comment stays with the object when that gets another name, and goes with it. `.dump` writes it. Nothing
-else reads it yet.
+The comment stays with the object when that gets another name, and goes with it. `.dump` writes it, and
+`\dt+` and the like in psql show it, as `pg_description` and `obj_description` have it.
 
 ### Statements of a Dump of PostgreSQL
 

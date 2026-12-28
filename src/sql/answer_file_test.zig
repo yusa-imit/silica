@@ -151,3 +151,7 @@ test "procedures" {
 test "procedures that end the transaction" {
     try expectAnswers("procedure_commit");
 }
+
+test "comments on what is no relation" {
+    try expectAnswers("comment");
+}

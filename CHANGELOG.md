@@ -92,7 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column could have it. Its values have the order of the labels. `ALTER TYPE` adds a label at any place, and gives
   a label or the type another name. `DROP TYPE a, b CASCADE` drops the columns too. `enum_range`, `enum_first` and
   `enum_last` give the labels. Prisma, Drizzle, TypeORM and Rails make such types.
-- `COMMENT ON` for tables, columns, views, indexes and sequences. `.dump` writes the comments.
+- `COMMENT ON` for tables, columns, views, indexes, sequences, types, domains, functions, procedures, constraints,
+  triggers and policies. `.dump` writes the comments, and `pg_description` has them.
 - `OWNER TO` and `ONLY`, which `pg_dump` writes, are taken and change nothing.
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
 - `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `MATCH SIMPLE`, which say what

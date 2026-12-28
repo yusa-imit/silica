@@ -21,6 +21,7 @@ const EvalError = executor.EvalError;
 const Value = executor.Value;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
+const system_tables = @import("system_tables.zig");
 const Parser = @import("parser.zig").Parser;
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
@@ -805,11 +806,23 @@ const Call = struct {
     }
 
     fn comment(self: *Call, wanted: u32, column: []const u8) EvalError!Value {
-        const found = self.snapshot.relations.getPtr(wanted) orelse return .null_value;
+        const found = self.snapshot.relations.getPtr(wanted) orelse
+            return self.otherComment(wanted);
         if (found.kind == .system or found.kind == .system_view) return .null_value;
         const text = self.snapshot.catalog.getComment(self.arena, found.name, column) catch |err|
             return evalError(self.db, Database.catalogError(err));
         return if (text) |own| .{ .text = own } else .null_value;
+    }
+
+    /// That of a function, a type and the like.
+    fn otherComment(self: *Call, wanted: u32) EvalError!Value {
+        const rows = self.snapshot.rowsOf(.pg_description) catch |err|
+            return evalError(self.db, err);
+        const columns = system_tables.tables[@backingInt(system_tables.Id.pg_description)].columns;
+        const number = catalog.placeOf(columns, "objoid").?;
+        const text = catalog.placeOf(columns, "description").?;
+        for (rows) |row| if (row[number].integer == wanted) return row[text];
+        return .null_value;
     }
 
     fn columnComment(self: *Call) EvalError!Value {

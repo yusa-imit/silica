@@ -43,6 +43,10 @@ fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
     try checkKind(db, name, wanted, found);
 }
 
+pub fn checkRelation(db: *Database, name: []const u8) EngineError!void {
+    if (try kindOf(db, name) == null) return notFound(db, name);
+}
+
 fn notFound(db: *Database, name: []const u8) EngineError {
     if (system_catalog.has(name)) return isOfSystem(db, name);
     return db.fail(EngineError.TableNotFound, name, "relation \"{s}\" does not exist", .{name});
@@ -477,6 +481,7 @@ pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {
         .view => .view,
         .index => .index,
         .sequence => .sequence,
+        else => unreachable, // SAFETY: `comment.zig` has these.
     };
     try checkNamed(db, name, wanted);
     const index = if (wanted == .index) try db.findNamedIndex(name) else null;

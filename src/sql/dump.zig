@@ -400,6 +400,40 @@ pub const Dump = struct {
         for (try self.entries(.sequence)) |entry| {
             try self.writeComment("SEQUENCE", entry.name, "");
         }
+        for (try self.entries(.comment)) |entry| {
+            const described = Catalog.Described.ofPlace(entry.name) orelse continue;
+            self.object = described.name;
+            try self.writeDescription(&described);
+        }
+    }
+
+    fn writeDescription(self: *Dump, described: *const Catalog.Described) !void {
+        const own = &self.db.catalog;
+        const name = described.name;
+        const text = try own.descriptionOf(self.arena.allocator(), described) orelse return;
+        try self.out.print("COMMENT ON {s} ", .{switch (described.kind) {
+            .function => if ((try own.getFunction(name)).is_procedure)
+                "PROCEDURE"
+            else
+                "FUNCTION",
+            .type => if (try own.domainExists(name)) "DOMAIN" else "TYPE",
+            .constraint, .domain_check => "CONSTRAINT",
+            .trigger => "TRIGGER",
+            .policy => "POLICY",
+        }});
+        try self.writeName(name);
+        if (described.owner.len > 0) {
+            const is_of_domain = described.kind == .domain_check;
+            try self.out.writeAll(if (is_of_domain) " ON DOMAIN " else " ON ");
+            try self.writeName(described.owner);
+        }
+        try self.writeCommentText(text);
+    }
+
+    fn writeCommentText(self: *Dump, text: []const u8) !void {
+        try self.out.writeAll(" IS ");
+        try self.writeText(text);
+        try self.out.writeAll(";\n");
     }
 
     fn writeCommentsOf(self: *Dump, table: *const TableInfo) !void {
@@ -422,9 +456,7 @@ pub const Dump = struct {
             try self.out.writeAll(".");
             try self.writeName(column);
         }
-        try self.out.writeAll(" IS ");
-        try self.writeText(text);
-        try self.out.writeAll(";\n");
+        try self.writeCommentText(text);
     }
 
     // ── Sequences ──
@@ -1612,6 +1644,28 @@ test "a dump keeps the comments" {
         \\CREATE TABLE "only" (LIKE a INCLUDING ALL EXCLUDING COMMENTS);
         \\INSERT INTO a DEFAULT VALUES;
         \\INSERT INTO z DEFAULT VALUES;
+        \\
+    );
+}
+
+test "a dump keeps the comments on what is no relation" {
+    try expectRoundTrip(
+        \\CREATE TABLE "a b" (id INTEGER CONSTRAINT "c d" CHECK (id > 0));
+        \\CREATE TABLE other (LIKE "a b" INCLUDING ALL);
+        \\CREATE TYPE mood AS ENUM ('sad', 'ok');
+        \\CREATE DOMAIN whole AS INTEGER CONSTRAINT positive CHECK (VALUE > 0);
+        \\CREATE FUNCTION f(x INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT x';
+        \\CREATE PROCEDURE p(x INTEGER) LANGUAGE sql AS 'SELECT x';
+        \\CREATE TRIGGER note AFTER INSERT ON "a b" FOR EACH ROW AS 'SELECT 1';
+        \\CREATE POLICY mine ON "a b" USING (id = 1);
+        \\COMMENT ON CONSTRAINT "c d" ON "a b" IS 'it''s a constraint';
+        \\COMMENT ON TYPE mood IS 'type';
+        \\COMMENT ON DOMAIN whole IS 'domain';
+        \\COMMENT ON CONSTRAINT positive ON DOMAIN whole IS 'check';
+        \\COMMENT ON FUNCTION f(INTEGER) IS 'function';
+        \\COMMENT ON PROCEDURE p IS 'procedure';
+        \\COMMENT ON TRIGGER note ON "a b" IS 'trigger';
+        \\COMMENT ON POLICY mine ON "a b" IS 'policy';
         \\
     );
 }
