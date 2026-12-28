@@ -153,6 +153,8 @@ pub fn checkDefault(
         const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
         return db.refuse("42601", column.name, text, .{column.name});
     }
+    db.sequences.is_trial = true;
+    defer db.sequences.is_trial = false;
     const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
         if (err != error.ExecutionError) return err;
         const text = "the DEFAULT of column \"{s}\" reads a column or rows";

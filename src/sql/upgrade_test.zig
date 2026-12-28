@@ -6,7 +6,8 @@
 //! `v1` is from the source at b4a7ae1, which writes the format of v1.0.1. The indexes for UNIQUE,
 //! which v1.0.1 did not make, were switched off. `v2` is from cab26cf, the last commit with that
 //! format; no release has it. `v2_0_0` was closed, so it has no log. Its format is the present one,
-//! but its tables have no names for their constraints.
+//! but its tables have no names for their constraints, and the counters of their columns no names
+//! either: those are in `v2_0_0_numbers`.
 
 const std = @import("std");
 const answer_test = @import("answer_test.zig");
@@ -30,6 +31,7 @@ const v2: OldFiles = .{
     .wal = @embedFile("testdata/v2_wal.bin"),
 };
 const v2_0_0: OldFiles = .{ .database = @embedFile("testdata/v2_0_0.bin") };
+const v2_0_0_numbers: OldFiles = .{ .database = @embedFile("testdata/v2_0_0_numbers.bin") };
 
 /// A directory with an old database in it.
 const Fixture = struct {
@@ -267,6 +269,45 @@ test "the constraints of a file of v2.0.0 have the names that they would get tod
     try session.run("INSERT INTO store VALUES (3, 'v', 1, 2, 9) ON CONFLICT ON CONSTRAINT " ++
         "shop_pkey DO UPDATE SET code = excluded.code");
     try session.expect("SELECT code FROM store WHERE id = 3", "v");
+}
+
+// Made with:
+//     CREATE TABLE a (id SERIAL PRIMARY KEY, x TEXT);
+//     INSERT INTO a (x) VALUES ('a'), ('b'), ('c');
+//     DELETE FROM a WHERE id = 3;
+//     CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, n SERIAL);
+//     INSERT INTO b VALUES (100, 7);
+//     CREATE TABLE "Two words" ("Id" SERIAL, x TEXT);
+//     CREATE TABLE a_id_seq (x INTEGER);
+test "the counters of a file of v2.0.0 are sequences, and go on" {
+    var fixture = try Fixture.init(v2_0_0_numbers);
+    defer fixture.deinit();
+    const names = "SELECT pg_get_serial_sequence('a', 'id'), pg_get_serial_sequence('b', 'id'), " ++
+        "pg_get_serial_sequence('b', 'n'), pg_get_serial_sequence('\"Two words\"', 'Id')";
+    // The table a_id_seq was there first.
+    const wanted = "public.a_id_seq1|public.b_id_seq|public.b_n_seq|public.\"Two words_Id_seq\"";
+    {
+        var session = try fixture.open();
+        defer session.deinit();
+        try session.expect(names, wanted);
+        try session.expectError(
+            error.UniqueConstraintViolation,
+            "INSERT INTO b VALUES (DEFAULT, 1), (100, 1)",
+        );
+        try session.expect("INSERT INTO a (x) VALUES ('d') RETURNING id", "4");
+        // The one that failed has taken 101.
+        try session.expect("INSERT INTO b DEFAULT VALUES RETURNING id, n", "102|8");
+        try session.expect("SELECT nextval('b_n_seq')", "9");
+        try session.expect("INSERT INTO \"Two words\" (x) VALUES ('a') RETURNING \"Id\"", "1");
+    }
+    var session = try fixture.open();
+    defer session.deinit();
+    try session.expect(names, wanted);
+    try session.run("ALTER SEQUENCE a_id_seq1 RENAME TO numbers");
+    try session.run("ALTER TABLE b DROP COLUMN n");
+    try session.expect("INSERT INTO a (x) VALUES ('e') RETURNING id", "5");
+    try session.expect("SELECT nextval('numbers'), nextval('b_id_seq')", "6|103");
+    try session.expectError(error.InvalidArgument, "SELECT nextval('b_n_seq')");
 }
 
 test "when the disk fails during an upgrade, the old file stays and the next one succeeds" {

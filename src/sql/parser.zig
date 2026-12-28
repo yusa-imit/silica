@@ -10,6 +10,7 @@ const Token = tokenizer.Token;
 const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
+const sequence_text = @import("sequence_text.zig");
 const cast = @import("cast.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
@@ -69,6 +70,8 @@ pub const Parser = struct {
     closing: []const u32 = &.{},
     /// How many queries in FROM have no name of their own.
     unnamed_count: u32 = 0,
+    /// Within the name of a sequence, as in `nextval('s'::regclass)`.
+    takes_regclass: bool = false,
 
     pub const Error = error{
         ParseFailed,
@@ -1762,6 +1765,7 @@ pub const Parser = struct {
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
         var columns = if (has_columns) try self.parseColumnNames() else null;
+        const overriding = try self.parseOverriding();
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
         var query: ?*const ast.SelectStmt = null;
         // VALUES can have DEFAULT here, so it is no query.
@@ -1828,6 +1832,7 @@ pub const Parser = struct {
             .table = table,
             .alias = alias,
             .columns = columns,
+            .overriding = overriding,
             .values = rows.toOwnedSlice(a) catch return error.OutOfMemory,
             .query = query,
             .on_conflict = on_conflict,
@@ -1845,6 +1850,14 @@ pub const Parser = struct {
         }
         _ = try self.expect(.right_paren);
         return names.items;
+    }
+
+    fn parseOverriding(self: *Parser) Error!ast.Overriding {
+        if (!self.matchWord("overriding")) return .nothing;
+        const is_user = self.matchWord("user");
+        if (!is_user) try self.expectWord("system");
+        try self.expectWord("value");
+        return if (is_user) .user_value else .system_value;
     }
 
     fn parseInsertRow(self: *Parser) Error![]const *const ast.Expr {
@@ -2098,8 +2111,13 @@ pub const Parser = struct {
             _ = try self.expect(.kw_values);
             return .{ .insert = .{ .columns = &.{}, .values = &.{} } };
         }
+        const overriding = try self.parseOverriding();
         _ = try self.expect(.kw_values);
-        return .{ .insert = .{ .columns = columns, .values = try self.parseInsertRow() } };
+        return .{ .insert = .{
+            .columns = columns,
+            .overriding = overriding,
+            .values = try self.parseInsertRow(),
+        } };
     }
 
     // ── CREATE ──────────────────────────
@@ -2162,7 +2180,7 @@ pub const Parser = struct {
         }
         if (self.check(.kw_temp) or self.check(.kw_temporary)) {
             // A table that stays would be a surprise
-            const text = "temporary tables are not supported";
+            const text = "temporary tables, views and sequences are not supported";
             return self.refuse(self.peek(), not_supported, text, .{});
         }
         if (self.check(.kw_type)) {
@@ -2181,11 +2199,12 @@ pub const Parser = struct {
             return .{ .create_policy = try self.parseCreatePolicy() };
         }
         if (self.matchWord("SCHEMA")) return .{ .create_schema = try self.parseCreateSchema() };
+        if (self.matchWord("sequence")) return self.parseCreateSequence();
 
         try self.addError(
             self.peek(),
-            "expected TABLE, VIEW, INDEX, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or POLICY " ++
-                "after CREATE",
+            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or " ++
+                "POLICY after CREATE",
         );
         return error.ParseFailed;
     }
@@ -2274,12 +2293,12 @@ pub const Parser = struct {
         }
 
         var constraints: std.ArrayList(ast.ColumnConstraint) = .empty;
-        var generated_expr_sql: ?[]const u8 = null;
+        var generated: Generated = .{};
         while (true) {
             if (self.peekIsColumnConstraint()) {
                 try constraints.append(a, try self.parseColumnConstraint() orelse continue);
-            } else if (generated_expr_sql == null and self.matchWord("generated")) {
-                generated_expr_sql = try self.parseGenerated();
+            } else if (self.checkWord("generated")) {
+                try self.parseGenerated(name, &generated);
             } else break;
         }
 
@@ -2288,21 +2307,68 @@ pub const Parser = struct {
             .data_type = if (type_name) |found| found.data_type else null,
             .modifier = if (type_name) |found| found.modifier else .{},
             .constraints = constraints.items,
-            .generated_expr_sql = generated_expr_sql,
+            .generated_expr_sql = generated.expr_sql,
+            .identity = generated.identity,
         };
     }
 
-    /// `ALWAYS AS (expression) STORED`
-    fn parseGenerated(self: *Parser) Error![]const u8 {
-        _ = self.matchWord("always");
+    /// What the parts of a column say that begin with GENERATED.
+    const Generated = struct {
+        expr_sql: ?[]const u8 = null,
+        identity: ?ast.IdentityColumn = null,
+    };
+
+    /// `GENERATED ALWAYS AS (expression) STORED`, or an identity.
+    fn parseGenerated(self: *Parser, column: []const u8, generated: *Generated) Error!void {
+        const token = self.advance();
+        // Silica also takes a computed column without ALWAYS.
+        const kind: ast.Identity =
+            if (self.checkWord("as")) .always else try self.parseIdentityKind();
         _ = try self.expect(.kw_as);
-        _ = try self.expect(.left_paren);
-        const start = self.peek().start;
-        _ = try self.parseExpr(0);
-        const sql = self.sourceSince(start);
+        if (self.matchWord("identity")) {
+            if (generated.identity != null) {
+                const text = "multiple identity specifications for column \"{s}\"";
+                return self.refuse(token, "42601", text, .{column});
+            }
+            generated.identity = .{ .kind = kind, .options = try self.parseIdentityOptions() };
+        } else {
+            if (generated.expr_sql != null) {
+                const text = "multiple generation clauses specified for column \"{s}\"";
+                return self.refuse(token, "42601", text, .{column});
+            }
+            if (kind != .always) {
+                const text = "for a generated column, GENERATED ALWAYS must be specified";
+                return self.refuse(token, "42601", text, .{});
+            }
+            _ = try self.expect(.left_paren);
+            const start = self.peek().start;
+            _ = try self.parseExpr(0);
+            generated.expr_sql = self.sourceSince(start);
+            _ = try self.expect(.right_paren);
+            _ = self.matchWord("stored");
+        }
+        if (generated.identity == null or generated.expr_sql == null) return;
+        const text = "both identity and generation expression specified for column \"{s}\"";
+        return self.refuse(token, "42601", text, .{column});
+    }
+
+    /// `ALWAYS` or `BY DEFAULT`
+    fn parseIdentityKind(self: *Parser) Error!ast.Identity {
+        if (self.matchWord("always")) return .always;
+        if (self.match(.kw_by)) {
+            _ = try self.expect(.kw_default);
+            return .by_default;
+        }
+        try self.addError(self.peek(), "expected ALWAYS or BY DEFAULT after GENERATED");
+        return error.ParseFailed;
+    }
+
+    /// The options in parentheses behind IDENTITY, if there are any.
+    fn parseIdentityOptions(self: *Parser) Error!ast.SequenceOptions {
+        if (!self.match(.left_paren)) return .{};
+        const options = try self.parseSequenceOptions(.column);
         _ = try self.expect(.right_paren);
-        _ = self.matchWord("stored");
-        return sql;
+        return options;
     }
 
     /// A type without what can stand in parentheses after it. Null if there is no type.
@@ -2315,6 +2381,7 @@ pub const Parser = struct {
     fn parseTypeName(self: *Parser) Error!?ast.TypeName {
         try self.skipSchema();
         const start = self.peek();
+        if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
         var data_type = self.matchDataType() orelse return null;
         if (data_type == .type_array) return .{ .data_type = .type_array };
 
@@ -2914,10 +2981,11 @@ pub const Parser = struct {
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
         if (self.check(.kw_role)) return .{ .drop_role = try self.parseDropRole() };
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
+        if (self.matchWord("sequence")) return self.parseDropSequence();
         try self.addError(
             self.peek(),
-            "expected TABLE, VIEW, INDEX, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or POLICY " ++
-                "after DROP",
+            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or " ++
+                "POLICY after DROP",
         );
         return error.ParseFailed;
     }
@@ -2931,7 +2999,9 @@ pub const Parser = struct {
         while (self.match(.comma)) {
             try names.append(a, try self.expectRelation());
         }
-        return .{ .names = try names.toOwnedSlice(a) };
+        const restarts = self.matchWords(&.{ "restart", "identity" });
+        if (!restarts) _ = self.matchWords(&.{ "continue", "identity" });
+        return .{ .names = names.items, .restarts_identity = restarts };
     }
 
     fn parseDropTable(self: *Parser) Error!ast.DropTableStmt {
@@ -2961,8 +3031,187 @@ pub const Parser = struct {
         if (self.check(.kw_trigger)) return .{ .alter_trigger = try self.parseAlterTrigger() };
         if (self.check(.kw_role)) return .{ .alter_role = try self.parseAlterRole() };
         if (self.check(.kw_table)) return try self.parseAlterTable();
-        try self.addError(self.peek(), "expected TRIGGER, ROLE, or TABLE after ALTER");
+        if (self.matchWord("sequence")) return self.parseAlterSequence();
+        const text = "expected TABLE, SEQUENCE, TRIGGER, or ROLE after ALTER";
+        try self.addError(self.peek(), text);
         return error.ParseFailed;
+    }
+
+    // ── SEQUENCE ─────────────────────────
+
+    fn parseCreateSequence(self: *Parser) Error!ast.Stmt {
+        const if_not_exists = self.match(.kw_if);
+        if (if_not_exists) {
+            _ = try self.expect(.kw_not);
+            _ = try self.expect(.kw_exists);
+        }
+        const name = try self.expectName();
+        const options = try self.parseSequenceOptions(.create);
+        return .{ .create_sequence = .{
+            .name = name,
+            .if_not_exists = if_not_exists,
+            .options = options,
+        } };
+    }
+
+    fn parseAlterSequence(self: *Parser) Error!ast.Stmt {
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectRelation();
+        if (self.match(.kw_rename)) {
+            _ = try self.expect(.kw_to);
+            return .{ .alter_sequence = .{
+                .name = name,
+                .if_exists = if_exists,
+                .change = .{ .rename_to = try self.expectIdentifier() },
+            } };
+        }
+        const token = self.peek();
+        const options = try self.parseSequenceOptions(.alter);
+        if (std.meta.eql(options, .{})) {
+            try self.addError(token, "expected RENAME TO or an option of the sequence");
+            return error.ParseFailed;
+        }
+        return .{ .alter_sequence = .{
+            .name = name,
+            .if_exists = if_exists,
+            .change = .{ .options = options },
+        } };
+    }
+
+    fn parseDropSequence(self: *Parser) Error!ast.Stmt {
+        const if_exists = try self.matchIfExists();
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(self.alloc(), try self.expectRelation());
+            if (!self.match(.comma)) break;
+        }
+        const cascade = self.match(.kw_cascade);
+        if (!cascade) _ = self.match(.kw_restrict);
+        return .{ .drop_sequence = .{
+            .names = names.items,
+            .if_exists = if_exists,
+            .cascade = cascade,
+        } };
+    }
+
+    /// Where the options of a sequence stand.
+    const SequencePlace = enum { create, alter, column };
+
+    fn parseSequenceOptions(self: *Parser, place: SequencePlace) Error!ast.SequenceOptions {
+        var options: ast.SequenceOptions = .{};
+        while (try self.parseSequenceOption(place, &options)) {}
+        return options;
+    }
+
+    /// False if no option comes.
+    fn parseSequenceOption(
+        self: *Parser,
+        place: SequencePlace,
+        options: *ast.SequenceOptions,
+    ) Error!bool {
+        const token = self.peek();
+        if (self.match(.kw_as)) {
+            try self.setOption(token, &options.type, try self.parseSequenceType());
+        } else if (self.matchWord("increment")) {
+            _ = self.match(.kw_by);
+            try self.setOption(token, &options.increment, try self.parseBigint());
+        } else if (self.matchWord("minvalue")) {
+            try self.setOption(token, &options.min, .{ .value = try self.parseBigint() });
+        } else if (self.matchWord("maxvalue")) {
+            try self.setOption(token, &options.max, .{ .value = try self.parseBigint() });
+        } else if (self.matchWords(&.{ "no", "minvalue" })) {
+            try self.setOption(token, &options.min, .none);
+        } else if (self.matchWords(&.{ "no", "maxvalue" })) {
+            try self.setOption(token, &options.max, .none);
+        } else if (self.matchWords(&.{ "no", "cycle" })) {
+            try self.setOption(token, &options.cycles, false);
+        } else if (self.matchWord("cycle")) {
+            try self.setOption(token, &options.cycles, true);
+        } else if (self.matchWord("start")) {
+            _ = self.match(.kw_with);
+            try self.setOption(token, &options.start, try self.parseBigint());
+        } else if (self.matchWord("cache")) {
+            try self.setOption(token, &options.cache, try self.parseBigint());
+        } else if (self.matchWords(&.{ "owned", "by" })) {
+            try self.setOption(token, &options.owner, try self.parseSequenceOwner());
+        } else if (place != .create and self.matchWord("restart")) {
+            try self.setOption(token, &options.restart, try self.parseRestart());
+        } else if (place == .column and self.matchWords(&.{ "sequence", "name" })) {
+            try self.setOption(token, &options.name, try self.expectName());
+        } else return false;
+        return true;
+    }
+
+    fn setOption(
+        self: *Parser,
+        token: Token,
+        option: anytype,
+        value: @TypeOf(option.*.?),
+    ) Error!void {
+        if (option.* != null) {
+            return self.refuse(token, "42601", "conflicting or redundant options", .{});
+        }
+        option.* = value;
+    }
+
+    fn parseSequenceType(self: *Parser) Error!ast.SequenceType {
+        try self.skipSchema();
+        const names = std.StaticStringMapWithEql(
+            ast.SequenceType,
+            std.static_string_map.eqlAsciiIgnoreCase,
+        ).initComptime(.{
+            .{ "smallint", .smallint }, .{ "int2", .smallint },
+            .{ "integer", .integer },   .{ "int", .integer },
+            .{ "int4", .integer },      .{ "bigint", .bigint },
+            .{ "int8", .bigint },
+        });
+        const token = self.peek();
+        if (names.get(self.lexeme(token))) |found| {
+            _ = self.advance();
+            return found;
+        }
+        _ = try self.parseTypeName() orelse return self.noType("expected a type");
+        return self.refuse(token, "22023", sequence_type_text, .{});
+    }
+
+    const sequence_type_text = "sequence type must be smallint, integer, or bigint";
+
+    /// A whole number with a sign or without one.
+    fn parseBigint(self: *Parser) Error!i64 {
+        const token = self.peek();
+        const is_negative = self.match(.minus);
+        if (!is_negative) _ = self.match(.plus);
+        const number = try self.expect(.integer_literal);
+        const sign = if (is_negative) "-" else "";
+        const digits = try std.mem.concat(self.alloc(), u8, &.{ sign, self.lexeme(number) });
+        return std.fmt.parseInt(i64, digits, 10) catch {
+            const text = "value \"{s}\" is out of range for type bigint";
+            return self.refuse(token, "22003", text, .{digits});
+        };
+    }
+
+    fn parseRestart(self: *Parser) Error!ast.SequenceOptions.Restart {
+        const has_number = self.match(.kw_with) or self.check(.integer_literal) or
+            self.check(.minus) or self.check(.plus);
+        return if (has_number) .{ .at = try self.parseBigint() } else .at_start;
+    }
+
+    /// `table.column`, or NONE.
+    fn parseSequenceOwner(self: *Parser) Error!ast.SequenceOptions.Owner {
+        const token = self.peek();
+        const first = try self.expectIdentifier();
+        if (!self.match(.dot)) {
+            if (token.type != .quoted_identifier and std.mem.eql(u8, first, "none")) return .none;
+            const text = "invalid OWNED BY option, it takes table.column or NONE";
+            return self.refuse(token, "42601", text, .{});
+        }
+        const second = try self.expectIdentifier();
+        if (!self.match(.dot)) return .{ .column = .{ .table = first, .column = second } };
+        if (!std.mem.eql(u8, first, public_schema)) {
+            const text = "relation \"{s}.{s}\" does not exist";
+            return self.refuse(token, "42P01", text, .{ first, second });
+        }
+        return .{ .column = .{ .table = second, .column = try self.expectIdentifier() } };
     }
 
     fn parseAlterTrigger(self: *Parser) Error!ast.AlterTriggerStmt {
@@ -3547,7 +3796,15 @@ pub const Parser = struct {
     fn parseAlterColumnAction(self: *Parser) Error!ast.AlterColumnAction {
         const token = self.peek();
         if (self.match(.kw_type)) return .{ .set_type = try self.parseNewType() };
-        if (self.matchWord("restart")) return .{ .restart = try self.parseRestart() };
+        if (self.checkWord("restart")) return self.parseSetIdentity();
+        if (self.match(.kw_add)) {
+            try self.expectWord("generated");
+            const kind = try self.parseIdentityKind();
+            _ = try self.expect(.kw_as);
+            try self.expectWord("identity");
+            const options = try self.parseIdentityOptions();
+            return .{ .add_identity = .{ .kind = kind, .options = options } };
+        }
         if (self.match(.kw_set)) {
             if (self.match(.kw_default)) {
                 const start = self.peek().start;
@@ -3562,16 +3819,43 @@ pub const Parser = struct {
                 _ = try self.expect(.kw_type);
                 return .{ .set_type = try self.parseNewType() };
             }
+            self.pos -= 1;
+            return self.parseSetIdentity();
         } else if (self.match(.kw_drop)) {
             if (self.match(.kw_default)) return .drop_default;
+            if (self.matchWord("identity")) {
+                return .{ .drop_identity = .{ .if_exists = try self.matchIfExists() } };
+            }
             if (self.match(.kw_not)) {
                 _ = try self.expect(.kw_null);
                 return .drop_not_null;
             }
         }
         try self.addError(token, "expected TYPE, SET DATA TYPE, SET DEFAULT, DROP DEFAULT, " ++
-            "SET NOT NULL, DROP NOT NULL or RESTART after the name of the column");
+            "SET NOT NULL, DROP NOT NULL, ADD GENERATED, SET GENERATED, DROP IDENTITY or " ++
+            "RESTART after the name of the column");
         return error.ParseFailed;
+    }
+
+    /// Any number of `SET GENERATED ...`, `SET` with an option of a sequence, and `RESTART`.
+    fn parseSetIdentity(self: *Parser) Error!ast.AlterColumnAction {
+        var kind: ?ast.Identity = null;
+        var options: ast.SequenceOptions = .{};
+        while (true) {
+            const token = self.peek();
+            if (self.matchWord("restart")) {
+                try self.setOption(token, &options.restart, try self.parseRestart());
+            } else if (self.match(.kw_set)) {
+                if (self.matchWord("generated")) {
+                    try self.setOption(token, &kind, try self.parseIdentityKind());
+                } else if (!try self.parseSequenceOption(.column, &options)) {
+                    try self.addError(self.peek(), "expected DEFAULT, NOT NULL, DATA TYPE, " ++
+                        "GENERATED or an option of a sequence after SET");
+                    return error.ParseFailed;
+                }
+            } else break;
+        }
+        return .{ .set_identity = .{ .kind = kind, .options = options } };
     }
 
     fn parseNewType(self: *Parser) Error!ast.NewType {
@@ -3583,16 +3867,6 @@ pub const Parser = struct {
         return .{
             .type_name = type_name,
             .using = .{ .expr = expr, .sql = self.sourceSince(start) },
-        };
-    }
-
-    /// The number after `RESTART`, with or without `WITH` before it.
-    fn parseRestart(self: *Parser) Error!i64 {
-        if (!self.match(.kw_with) and !self.check(.integer_literal)) return 1;
-        const token = try self.expect(.integer_literal);
-        return std.fmt.parseInt(i64, self.lexeme(token), 10) catch {
-            try self.addError(token, "number out of range");
-            return error.ParseFailed;
         };
     }
 
@@ -4943,7 +5217,10 @@ pub const Parser = struct {
             } else {
                 _ = self.match(.kw_all); // What an aggregate does anyway.
             }
-            while (true) {
+            const outer_takes_regclass = self.takes_regclass;
+            defer self.takes_regclass = outer_takes_regclass;
+            self.takes_regclass = sequence_text.takesName(name);
+            while (true) : (self.takes_regclass = false) {
                 args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                 if (try self.matchArgumentWord(name, &args)) continue;
                 // After each arg: check for inline aggregate ORDER BY

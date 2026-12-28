@@ -106,6 +106,7 @@ pub const constraint_test = @import("sql/constraint_test.zig");
 pub const alter_table_test = @import("sql/alter_table_test.zig");
 pub const constraint_name_test = @import("sql/constraint_name_test.zig");
 pub const deferred_test = @import("sql/deferred_test.zig");
+pub const sequence_test = @import("sql/sequence_test.zig");
 pub const failure_test = @import("sql/failure_test.zig");
 pub const foreign_key_test = @import("sql/foreign_key_test.zig");
 pub const open_test = @import("sql/open_test.zig");

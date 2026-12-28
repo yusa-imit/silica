@@ -78,6 +78,11 @@ pub const Detail = struct {
         self.constraint = self.keep("{s}", .{object.constraint});
     }
 
+    /// The failure goes on with another error, because where it goes has not the one that it had.
+    pub fn rename(self: *Detail, from: anyerror, to: anyerror) void {
+        if (self.err != null and self.err.? == from) self.err = to;
+    }
+
     pub fn explain(self: *Detail, comptime format: []const u8, args: anytype) void {
         self.explanation = self.keep(format, args);
     }

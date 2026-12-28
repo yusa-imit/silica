@@ -428,6 +428,7 @@ pub const PlanNode = union(enum) {
     pub const Values = struct {
         table: []const u8,
         columns: ?[]const []const u8 = null,
+        overriding: ast.Overriding = .nothing,
         rows: []const []const *const ast.Expr,
         /// Gives the rows in the place of `rows`. It is planned when the statement runs.
         query: ?*const ast.SelectStmt = null,
@@ -477,9 +478,13 @@ pub const LogicalPlan = struct {
     merge: ?*const ast.MergeStmt = null,
     /// What an UPDATE or a DELETE changes.
     target: ?Target = null,
+    /// Whether a query takes numbers from a sequence or sets one, itself or in a view or a function
+    /// that it names. Then it runs to its end before it gives its first row. Set by `Database`.
+    changes_sequences: bool = false,
 
-    /// Whether a query of its WITH changes a table.
+    /// Whether a query changes something.
     pub fn hasChanges(self: *const LogicalPlan) bool {
+        if (self.changes_sequences) return true;
         for (self.ctes) |cte| if (cte.change != null) return true;
         return false;
     }
@@ -1002,6 +1007,7 @@ pub const Planner = struct {
             .explain => |s| self.planExplain(s),
             .copy => self.planTransaction(), // handled early in engine
             .truncate => self.planTransaction(), // handled early in engine
+            .create_sequence, .alter_sequence, .drop_sequence => self.planTransaction(),
         };
     }
 
@@ -1352,6 +1358,7 @@ pub const Planner = struct {
         const node = try self.createNode(.{ .values = .{
             .table = stmt.table,
             .columns = stmt.columns,
+            .overriding = stmt.overriding,
             .rows = stmt.values,
             .query = stmt.query,
             .on_conflict = stmt.on_conflict,

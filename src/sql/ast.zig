@@ -139,6 +139,21 @@ pub const ColumnDef = struct {
     modifier: TypeModifier = .{},
     constraints: []const ColumnConstraint = &.{},
     generated_expr_sql: ?[]const u8 = null,
+    identity: ?IdentityColumn = null,
+};
+
+/// `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY (options)`: the column takes its values from a
+/// sequence of its own.
+pub const IdentityColumn = struct {
+    kind: Identity,
+    options: SequenceOptions = .{},
+};
+
+pub const Identity = enum(u8) {
+    /// A statement can give the column another value.
+    by_default = 1,
+    /// Only with OVERRIDING SYSTEM VALUE.
+    always = 2,
 };
 
 /// A constraint in CREATE TABLE and ALTER TABLE that does not belong to one column.
@@ -845,12 +860,15 @@ pub const MergeAction = union(enum) {
         assignments: []const Assignment,
     },
     delete,
-    insert: struct {
-        columns: ?[]const []const u8 = null,
-        values: []const *const Expr,
-    },
+    insert: MergeInsert,
     /// DO NOTHING
     nothing,
+};
+
+pub const MergeInsert = struct {
+    columns: ?[]const []const u8 = null,
+    overriding: Overriding = .nothing,
+    values: []const *const Expr,
 };
 
 /// MERGE WHEN clause
@@ -870,6 +888,15 @@ pub const MergeStmt = struct {
     when_clauses: []const MergeWhenClause,
 };
 
+/// Whose values the identity columns get, if a statement has some for them.
+pub const Overriding = enum {
+    nothing,
+    /// OVERRIDING SYSTEM VALUE: those of the statement, also for GENERATED ALWAYS.
+    system_value,
+    /// OVERRIDING USER VALUE: those of the sequence.
+    user_value,
+};
+
 /// INSERT statement.
 pub const InsertStmt = struct {
     /// The statement can read these, also in `query` and in RETURNING.
@@ -878,6 +905,7 @@ pub const InsertStmt = struct {
     /// What ON CONFLICT and RETURNING call the table. Null for its name.
     alias: ?[]const u8 = null,
     columns: ?[]const []const u8 = null,
+    overriding: Overriding = .nothing,
     values: []const []const *const Expr = &.{},
     /// Gives the rows in the place of `values`.
     query: ?*const SelectStmt = null,
@@ -936,6 +964,8 @@ pub const DropTableStmt = struct {
 /// TRUNCATE TABLE statement.
 pub const TruncateStmt = struct {
     names: []const []const u8,
+    /// The sequences of the columns begin again.
+    restarts_identity: bool = false,
 };
 
 /// CREATE INDEX statement.
@@ -1304,8 +1334,54 @@ pub const AlterColumnAction = union(enum) {
     set_not_null,
     drop_not_null,
     set_type: NewType,
-    /// The next value of a SERIAL column.
-    restart: i64,
+    add_identity: IdentityColumn,
+    /// The sequence of a column that numbers its rows, and what a statement may do beside it.
+    set_identity: struct { kind: ?Identity = null, options: SequenceOptions = .{} },
+    drop_identity: struct { if_exists: bool },
+};
+
+// ── Sequences ──
+
+/// What a statement says about a sequence. Null stands for nothing.
+pub const SequenceOptions = struct {
+    type: ?SequenceType = null,
+    increment: ?i64 = null,
+    min: ?Bound = null,
+    max: ?Bound = null,
+    start: ?i64 = null,
+    restart: ?Restart = null,
+    cycles: ?bool = null,
+    cache: ?i64 = null,
+    owner: ?Owner = null,
+    /// Only for the sequence of a column.
+    name: ?[]const u8 = null,
+
+    pub const Bound = union(enum) { none, value: i64 };
+    pub const Restart = union(enum) { at_start, at: i64 };
+    pub const Owner = union(enum) { none, column: SequenceOwner };
+};
+
+pub const SequenceType = enum(u8) { smallint = 1, integer = 2, bigint = 3 };
+
+/// The column that a sequence goes with.
+pub const SequenceOwner = struct { table: []const u8, column: []const u8 };
+
+pub const CreateSequenceStmt = struct {
+    name: []const u8,
+    if_not_exists: bool = false,
+    options: SequenceOptions = .{},
+};
+
+pub const AlterSequenceStmt = struct {
+    name: []const u8,
+    if_exists: bool = false,
+    change: union(enum) { options: SequenceOptions, rename_to: []const u8 },
+};
+
+pub const DropSequenceStmt = struct {
+    names: []const []const u8,
+    if_exists: bool = false,
+    cascade: bool = false,
 };
 
 /// An expression with its text.
@@ -1442,6 +1518,9 @@ pub const Stmt = union(enum) {
     reset: ResetStmt,
     copy: CopyStmt,
     truncate: TruncateStmt,
+    create_sequence: CreateSequenceStmt,
+    alter_sequence: AlterSequenceStmt,
+    drop_sequence: DropSequenceStmt,
 
     pub fn deinit(self: *const Stmt, allocator: Allocator) void {
         _ = self;

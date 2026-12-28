@@ -63,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the transaction commits, so rows that name each other can come in any order. `SET CONSTRAINTS` and
   `ALTER CONSTRAINT` change that.
 - `ADD CONSTRAINT ... NOT VALID` for CHECK and foreign keys, and `VALIDATE CONSTRAINT`.
+- **Identity columns**, `id INTEGER GENERATED ALWAYS AS IDENTITY` or `BY DEFAULT`, with the options of a sequence,
+  `OVERRIDING SYSTEM VALUE` and `OVERRIDING USER VALUE`, `DEFAULT` for their value, and `ADD GENERATED`, `SET GENERATED`,
+  `RESTART` and `DROP IDENTITY` in ALTER TABLE. EF Core, Django and Hibernate make their tables with them.
+- **`CREATE SEQUENCE`**, `ALTER SEQUENCE` and `DROP SEQUENCE`, `nextval`, `currval`, `lastval`, `setval` and
+  `pg_get_serial_sequence`. A SERIAL column has a sequence with the name that PostgreSQL gives it, also in a table of
+  an older version.
+- `TRUNCATE ... RESTART IDENTITY` and `CONTINUE IDENTITY`.
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
 - `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `MATCH SIMPLE`, which say what
   is so anyway.
@@ -113,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
 
 ### Changed
+- **The number that an INSERT takes for a SERIAL column stays taken** if the statement fails or its transaction is
+  rolled back, as in PostgreSQL. The next row got the same number before.
 - **A name without quotes is one in small letters**, as in PostgreSQL: `CREATE TABLE Users` makes `users`, which
   `SELECT * FROM USERS` finds, and `SELECT Id AS Total` has the column `total`. Until now a table had to be written
   in the same letters each time. `"Users"` in quotes is another table.

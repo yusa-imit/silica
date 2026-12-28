@@ -20,6 +20,7 @@ const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const rewrite = @import("rewrite.zig");
+const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
@@ -79,11 +80,11 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .check, .foreign_key => .add_constraint,
         },
         .alter_column => |*alter| switch (alter.action) {
-            .drop_default, .drop_not_null => .drop,
+            .drop_default, .drop_not_null, .drop_identity => .drop,
             .set_type => .set_type,
             .set_not_null => .set_not_null,
-            .set_default => .add_constraint,
-            .restart => .others,
+            .set_default, .add_identity => .add_constraint,
+            .set_identity => .others,
         },
         .validate_constraint, .alter_constraint, .row_security => .others,
         .rename_column, .rename_constraint, .rename_to => .others, // Alone in their statement.
@@ -170,15 +171,14 @@ fn addColumn(
         return if (!if_not_exists) db.columnExists(table.name, definition.name);
     }
     const gpa = arena.allocator();
-    const column: ColumnInfo = .fromAst(definition);
-    const flags = column.flags;
+    try sequence.checkColumn(db, table.name, definition);
     const index: u16 = @intCast(table.columns.len);
+    const columns =
+        try std.mem.concat(gpa, ColumnInfo, &.{ table.columns, &.{.fromAst(definition)} });
+    const column = &columns[index];
+    const flags = column.flags;
     var altered = table.*;
-    altered.columns = try std.mem.concat(
-        gpa,
-        ColumnInfo,
-        &.{ table.columns, &.{column} },
-    );
+    altered.columns = columns;
     try table_rules.checkColumn(db, arena, &altered, definition);
     const added_constraints =
         try constraint_mod.ofNewColumn(db, gpa, &altered, definition);
@@ -186,6 +186,8 @@ fn addColumn(
     altered.indexes = added_constraints.indexes; // `rewriteTable` makes the new ones.
     const keys = try foreign_key.ofColumn(db, gpa, &altered, definition);
     try foreign_key.giveNames(db, gpa, &altered, keys);
+    if (flags.autoincrement) column.numbering =
+        try sequence.addToColumn(db, gpa, table.name, column, definition.identity);
     const foreign_keys: foreign_key.Added = try .init(db, gpa, &altered, keys);
     defer foreign_keys.deinit(db);
     const added: AddedColumn = .{
@@ -213,7 +215,7 @@ fn addColumn(
             .not_null = if (flags.not_null) &.{index} else &.{},
         });
     }
-    db.catalog.storeColumnEntries(table.name, &column) catch |err|
+    db.catalog.storeColumnEntries(table.name, column) catch |err|
         return Database.catalogError(err);
     try foreign_key.add(db, gpa, table.name, keys);
 }
@@ -264,6 +266,7 @@ fn dropColumn(
     try checkRules(db, arena, table.name, name, .all);
 
     const gpa = arena.allocator();
+    try sequence.dropOf(db, gpa, table.name, table.columns[dropped].name, part.cascade);
     var columns: std.ArrayList(ColumnInfo) = .empty;
     var sources: std.ArrayList(?u16) = .empty;
     for (table.columns, 0..) |column, i| {
@@ -431,7 +434,7 @@ const TableRewrite = struct {
             values[added.index] = try self.db.columnValueOf(gpa, column, expr, &row);
         }
         if (column.flags.autoincrement) {
-            try self.db.fillSerial(self.new.name, column.name, &values[added.index]);
+            values[added.index] = try sequence.numberFor(self.db, self.new, column);
         }
         return values;
     }
@@ -537,6 +540,9 @@ fn setType(
     const name = column.name;
     const old: cast.Target = .ofColumn(column);
     const to: cast.Target = .fromAst(new.type_name.data_type, new.type_name.modifier);
+    if (column.numbering.identity != null and to.column_type != .integer) {
+        return sequence.wrongType(db, name);
+    }
     if (column.flags.autoincrement and to.column_type != .integer) {
         const text = "column \"{s}\" numbers its rows, so it has to be an INTEGER";
         return db.refuse("0A000", name, text, .{name});
@@ -666,15 +672,22 @@ fn alterColumn(
     const column = &columns[index];
     switch (action) {
         .set_default => |default| {
+            try checkNoIdentity(db, table, column, action);
+            column.flags.autoincrement = false;
             try table_rules.checkDefault(db, gpa, column, default.expr);
             column.default_expr = default.sql;
         },
-        .drop_default => column.default_expr = "",
+        .drop_default => {
+            try checkNoIdentity(db, table, column, action);
+            column.flags.autoincrement = false;
+            column.default_expr = "";
+        },
         .set_not_null => {
             try db.checkNoNull(table, index);
             column.flags.not_null = true;
         },
         .drop_not_null => {
+            try checkNoIdentity(db, table, column, action);
             if (column_names.has(table.primaryKey() orelse &.{}, name)) {
                 const text = "column \"{s}\" is in a primary key";
                 return db.refuse("42P16", name, text, .{name});
@@ -682,15 +695,23 @@ fn alterColumn(
             column.flags.not_null = false;
         },
         .set_type => unreachable, // See `setTypes`.
-        .restart => |next| {
-            if (!column.flags.autoincrement) {
-                const text = "column \"{s}\" does not number its rows";
-                return db.refuse("55000", name, text, .{name});
+        .add_identity => |*identity| {
+            column.numbering = try sequence.addIdentity(db, gpa, table, column, identity);
+            column.flags.autoincrement = true;
+        },
+        .set_identity => |*change| {
+            column.numbering =
+                try sequence.alterColumn(db, gpa, table, column, change.kind, &change.options);
+        },
+        .drop_identity => |*dropped| {
+            if (column.numbering.identity == null) {
+                return if (!dropped.if_exists) sequence.notIdentity(db, table.name, name);
             }
-            return db.catalog.setSequence(table.name, column.name, next -| 1) catch |err|
-                return Database.catalogError(err);
+            try sequence.dropIdentity(db, gpa, table, column);
+            column.flags.autoincrement = false;
         },
     }
+    if (!column.flags.autoincrement) column.numbering = .{};
     column.flags.has_default = column.default_expr.len > 0;
 
     var altered = table.*;
@@ -704,9 +725,24 @@ fn alterColumn(
     } else {
         db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
     }
-    if (is_default) {
-        db.catalog.storeDefault(table.name, column) catch |err| return Database.catalogError(err);
-    }
+    db.catalog.storeColumnEntries(table.name, column) catch |err|
+        return Database.catalogError(err);
+}
+
+/// The values of an identity column come from its sequence, and it has one for each row.
+fn checkNoIdentity(
+    db: *Database,
+    table: *const TableInfo,
+    column: *const ColumnInfo,
+    action: ast.AlterColumnAction,
+) EngineError!void {
+    if (column.numbering.identity == null) return;
+    const text = "column \"{s}\" of relation \"{s}\" is an identity column";
+    const err = db.refuse("42601", column.name, text, .{ column.name, table.name });
+    if (action != .drop_default) return err;
+    const hint = "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.";
+    db.detail.suggest(hint, .{});
+    return err;
 }
 
 /// Whether a row has fewer values than the table has columns, see `missingValue`.
@@ -771,6 +807,12 @@ fn renameColumn(
     altered.indexes = indexes;
     storeRenamedColumn(db, &altered, table.columns[renamed].name, new_name) catch |err|
         return Database.catalogError(err);
+    try sequence.renameOwner(
+        db,
+        gpa,
+        .{ .table = table.name, .column = old_name },
+        .{ .table = table.name, .column = new_name },
+    );
     try foreign_key.renameColumn(db, gpa, table, old_name, new_name);
 }
 
@@ -801,5 +843,11 @@ fn renameTable(
     }
 
     db.catalog.renameTable(table.name, new_name) catch |err| return Database.catalogError(err);
+    try sequence.renameOwner(
+        db,
+        gpa,
+        .{ .table = table.name, .column = "" },
+        .{ .table = new_name, .column = "" },
+    );
     try foreign_key.renameTable(db, gpa, table, new_name);
 }
