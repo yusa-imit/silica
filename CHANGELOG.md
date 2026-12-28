@@ -157,6 +157,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   users WHERE id IN (SELECT user_id FROM posts WHERE score = 7)` read 100,000 posts for each of 10,000 users. It
   takes 0.1 seconds now. An index finds the rows that the subquery lists. `= ANY (SELECT ...)`, `NOT IN`, EXISTS,
   a subquery that stands for a value, and those in the conditions of policies run once too.
+- **GROUP BY and the aggregates keep the groups in memory, and not the rows.** `SELECT count(*) FROM posts` needs 13 MB
+  for 100,000 rows in place of 60 MB, however many more there are, and half the time. Only DISTINCT, ORDER BY in an
+  aggregate and WITHIN GROUP still keep the values of a group.
+- The rows of a query share the names of their columns, which each row had for itself. A join of four tables with a
+  window function takes 20% less time and 30% less memory.
+- A query does not copy the columns that it does not read, such as the texts of rows that are only counted.
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 
 ### Fixed

@@ -35,6 +35,8 @@ const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const RowNames = @import("row_names.zig").RowNames;
+const SharedNames = @import("row_names.zig").SharedNames;
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
 const numeric_math = @import("numeric.zig");
@@ -361,8 +363,10 @@ pub const Value = union(enum) {
 
 /// A row is a sequence of named column values.
 pub const Row = struct {
-    /// Column names (not owned — references schema or plan).
+    /// The names of the columns, which belong to a plan or an operator. The list is that of
+    /// `names`, or belongs to the row.
     columns: []const []const u8,
+    names: ?*RowNames = null,
     /// Column values (owned by this row).
     values: []Value,
     allocator: Allocator,
@@ -382,7 +386,18 @@ pub const Row = struct {
         if (self.is_lent) return;
         for (self.values) |v| v.free(self.allocator);
         self.allocator.free(self.values);
-        self.allocator.free(self.columns);
+        self.freeNames();
+    }
+
+    pub fn freeNames(self: *const Row) void {
+        if (self.names) |names| names.release() else self.allocator.free(self.columns);
+    }
+
+    /// Gives the row other names, and holds them for the caller.
+    pub fn rename(self: *Row, names: *RowNames) void {
+        self.freeNames();
+        self.columns = names.list;
+        self.names = names;
     }
 
     /// The WITH queries that a query inside an expression can read, which has this row around it.
@@ -421,11 +436,11 @@ pub const Row = struct {
 
     /// Create a deep copy of this row.
     pub fn clone(self: *const Row, allocator: Allocator) !Row {
-        const cols = try allocator.alloc([]const u8, self.columns.len);
-        errdefer allocator.free(cols);
-        for (self.columns, 0..) |c, i| {
-            cols[i] = c;
-        }
+        const cols = if (self.names) |names|
+            names.hold().list
+        else
+            try allocator.dupe([]const u8, self.columns);
+        errdefer if (self.names) |names| names.release() else allocator.free(cols);
 
         const vals = try allocator.alloc(Value, self.values.len);
         errdefer allocator.free(vals);
@@ -438,6 +453,7 @@ pub const Row = struct {
 
         return .{
             .columns = cols,
+            .names = self.names,
             .values = vals,
             .allocator = allocator,
         };
@@ -473,6 +489,15 @@ pub fn findColumn(columns: []const []const u8, name: ast.Name) ?usize {
 pub fn bareName(column: []const u8) []const u8 {
     const dot = std.mem.findScalar(u8, column, '.') orelse return column;
     return column[dot + 1 ..];
+}
+
+fn bareNames(
+    gpa: Allocator,
+    names: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    const result = try gpa.alloc([]const u8, names.len);
+    for (result, names) |*to, name| to.* = bareName(name);
+    return result;
 }
 
 /// `t` of the column `t.a`.
@@ -809,6 +834,11 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
 }
 
 pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
+    return deserializeColumns(allocator, data, null);
+}
+
+/// The values of a stored row, with NULL for those that are not `needed`. Null needs all.
+fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const bool) ![]Value {
     if (data.len < 2) return error.InvalidRowData;
     var pos: usize = 0;
 
@@ -822,7 +852,13 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
         allocator.free(values);
     }
 
-    for (values) |*v| {
+    for (values, 0..) |*v, i| {
+        if (needed) |columns| if (i < columns.len and !columns[i]) {
+            v.* = .null_value;
+            pos += try sizeOfValue(data, pos);
+            inited += 1;
+            continue;
+        };
         const result = try deserializeValue(allocator, data, pos);
         v.* = result.value;
         pos += result.bytes_read;
@@ -830,6 +866,30 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
     }
 
     return values;
+}
+
+/// How many bytes a stored value has.
+fn sizeOfValue(data: []const u8, start: usize) !usize {
+    if (start >= data.len) return error.InvalidRowData;
+    const size: usize = switch (data[start]) {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => 5 + try readLength(data, start + 1),
+        0x14 => 13 + try readLength(data, start + 9),
+        0x0C => size: {
+            var size: usize = 5;
+            for (0..try readLength(data, start + 1)) |_| {
+                size += try sizeOfValue(data, start + size);
+            }
+            break :size size;
+        },
+        // The others need no memory.
+        else => (try deserializeValue(Allocator.failing, data, start)).bytes_read,
+    };
+    return if (size > data.len - start) error.InvalidRowData else size;
+}
+
+fn readLength(data: []const u8, start: usize) !u32 {
+    if (start + 4 > data.len) return error.InvalidRowData;
+    return std.mem.readInt(u32, data[start..][0..4], .little);
 }
 
 // ── Expression Evaluator ───────────────────────
@@ -2574,8 +2634,11 @@ fn readStored(
     bytes: []const u8,
     names: []const []const u8,
     defaults: ?[]const Value,
+    /// Which columns somebody reads. The others are NULL.
+    needed: ?[]const bool,
+    shared_names: *SharedNames,
 ) ExecError!Row {
-    const stored = deserializeRow(gpa, bytes) catch return ExecError.InvalidRowData;
+    const stored = deserializeColumns(gpa, bytes, needed) catch return ExecError.InvalidRowData;
     var values: std.ArrayList(Value) = .fromOwnedSlice(stored);
     errdefer {
         for (values.items) |value| value.free(gpa);
@@ -2586,9 +2649,14 @@ fn readStored(
         const value: Value = if (defaults) |known| known[values.items.len] else .null_value;
         values.appendAssumeCapacity(try value.dupe(gpa));
     }
-    const columns = try gpa.dupe([]const u8, names);
-    errdefer gpa.free(columns);
-    return .{ .columns = columns, .values = try values.toOwnedSlice(gpa), .allocator = gpa };
+    const held_names = try shared_names.of(gpa, names);
+    errdefer held_names.release();
+    return .{
+        .columns = held_names.list,
+        .names = held_names,
+        .values = try values.toOwnedSlice(gpa),
+        .allocator = gpa,
+    };
 }
 
 // ── Scan Operator ─────────────────────────
@@ -2600,6 +2668,9 @@ pub const ScanOp = struct {
     cursor: ?Cursor = null,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    shared_names: SharedNames = .{},
+    /// Which columns the query reads, or null if it needs all. The others are NULL.
+    needed: ?[]const bool = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
     /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
@@ -2677,11 +2748,19 @@ pub const ScanOp = struct {
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
             if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
-            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+            return try readStored(
+                self.allocator,
+                stored.values,
+                self.col_names,
+                self.col_defaults,
+                self.needed,
+                &self.shared_names,
+            );
         }
     }
 
     pub fn close(self: *ScanOp) void {
+        self.shared_names.close();
         if (self.cursor) |*c| c.deinit();
     }
 
@@ -2706,6 +2785,9 @@ pub const IndexScanOp = struct {
     entries: table_index.SpanReader,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    shared_names: SharedNames = .{},
+    /// Which columns the query reads, or null if it needs all. The others are NULL.
+    needed: ?[]const bool = null,
     reader: stored_row.Reader = .{},
 
     pub fn init(
@@ -2750,10 +2832,18 @@ pub const IndexScanOp = struct {
         defer self.allocator.free(data);
         const stored = stored_row.split(data);
         if (!self.reader.sees(stored.header)) return null;
-        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+        return try readStored(
+            self.allocator,
+            stored.values,
+            self.col_names,
+            self.col_defaults,
+            self.needed,
+            &self.shared_names,
+        );
     }
 
     pub fn close(self: *IndexScanOp) void {
+        self.shared_names.close();
         self.entries.deinit();
     }
 
@@ -2929,6 +3019,7 @@ pub const BitmapHeapScanOp = struct {
     /// Current position in row_key_set.items.
     row_key_set_cursor: usize = 0,
     col_defaults: ?[]const Value = null,
+    shared_names: SharedNames = .{},
 
     pub fn init(
         allocator: Allocator,
@@ -2959,7 +3050,14 @@ pub const BitmapHeapScanOp = struct {
 
         const stored = stored_row.split(row_data.?);
         if (!self.reader.sees(stored.header)) return null;
-        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+        return try readStored(
+            self.allocator,
+            stored.values,
+            self.col_names,
+            self.col_defaults,
+            null,
+            &self.shared_names,
+        );
     }
 
     pub fn next(self: *BitmapHeapScanOp) ExecError!?Row {
@@ -2982,6 +3080,7 @@ pub const BitmapHeapScanOp = struct {
     }
 
     pub fn close(self: *BitmapHeapScanOp) void {
+        self.shared_names.close();
         if (self.row_key_set) |*set| {
             set.deinit(self.allocator);
         }
@@ -3010,6 +3109,7 @@ pub const IndexOnlyScanOp = struct {
     covering_columns: []const []const u8,
     /// Requested output columns, a subset/reordering of `covering_columns`.
     col_names: []const []const u8,
+    shared_names: SharedNames = .{},
     opened: bool = false,
     reader: stored_row.Reader = .{},
 
@@ -3054,8 +3154,13 @@ pub const IndexOnlyScanOp = struct {
             if (i >= entry_values.len) return ExecError.InvalidRowData;
             out_values[out_i] = try entry_values[i].dupe(self.allocator);
         }
-        const cols = try self.allocator.dupe([]const u8, self.col_names);
-        return Row{ .columns = cols, .values = out_values, .allocator = self.allocator };
+        const names = try self.shared_names.of(self.allocator, self.col_names);
+        return .{
+            .columns = names.list,
+            .names = names,
+            .values = out_values,
+            .allocator = self.allocator,
+        };
     }
 
     pub fn next(self: *IndexOnlyScanOp) ExecError!?Row {
@@ -3083,6 +3188,7 @@ pub const IndexOnlyScanOp = struct {
     }
 
     pub fn close(self: *IndexOnlyScanOp) void {
+        self.shared_names.close();
         if (self.cursor) |*c| c.deinit();
     }
 
@@ -3105,6 +3211,7 @@ pub const GinIndexScanOp = struct {
     query_value: []const u8,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    shared_names: SharedNames = .{},
     reader: stored_row.Reader = .{},
 
     /// What the index has found, once it has been asked.
@@ -3150,13 +3257,21 @@ pub const GinIndexScanOp = struct {
 
             const stored = stored_row.split(row_data);
             if (!self.reader.sees(stored.header)) continue;
-            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+            return try readStored(
+                self.allocator,
+                stored.values,
+                self.col_names,
+                self.col_defaults,
+                null,
+                &self.shared_names,
+            );
         }
 
         return null;
     }
 
     pub fn close(self: *GinIndexScanOp) void {
+        self.shared_names.close();
         self.allocator.free(self.found orelse return);
         self.found = null;
     }
@@ -3235,7 +3350,7 @@ pub const ProjectOp = struct {
     columns: []const PlanNode.ProjectColumn,
     catalog: ?*Catalog,
     /// The names of the result, once the first row is there.
-    out_names: ?[]const []const u8 = null,
+    shared_names: SharedNames = .{},
 
     pub fn init(
         io: Io,
@@ -3258,10 +3373,10 @@ pub const ProjectOp = struct {
         defer row.deinit();
 
         const gpa = self.allocator;
-        if (self.out_names == null) self.out_names = try self.namesOf(gpa, row.columns);
-        const names = try gpa.dupe([]const u8, self.out_names.?);
-        errdefer gpa.free(names);
-        const values = try gpa.alloc(Value, names.len);
+        const names = self.shared_names.next() orelse
+            try self.shared_names.start(gpa, try self.namesOf(gpa, row.columns));
+        errdefer names.release();
+        const values = try gpa.alloc(Value, names.list.len);
         var count: usize = 0;
         errdefer {
             for (values[0..count]) |value| value.free(gpa);
@@ -3283,7 +3398,7 @@ pub const ProjectOp = struct {
             }
         }
         std.debug.assert(count == values.len);
-        return .{ .columns = names, .values = values, .allocator = gpa };
+        return .{ .columns = names.list, .names = names, .values = values, .allocator = gpa };
     }
 
     /// `*` or `t.*` in a SELECT list.
@@ -3321,7 +3436,7 @@ pub const ProjectOp = struct {
 
     pub fn close(self: *ProjectOp) void {
         self.input.close();
-        if (self.out_names) |names| self.allocator.free(names);
+        self.shared_names.close();
     }
 
     /// The names of the result.
@@ -3354,6 +3469,7 @@ pub const SubqueryOp = struct {
     given_names: []const []const u8,
     /// `alias.column` for each column, once the first row is there.
     names: ?[]const []const u8 = null,
+    shared_names: SharedNames = .{},
 
     pub fn init(
         allocator: Allocator,
@@ -3393,13 +3509,12 @@ pub const SubqueryOp = struct {
         const names = try self.ensureNames();
         var row = try self.input.next() orelse return null;
         errdefer row.deinit();
-        const columns_of_row = try self.allocator.dupe([]const u8, names);
-        row.allocator.free(row.columns);
-        row.columns = columns_of_row;
+        row.rename(try self.shared_names.of(self.allocator, names));
         return row;
     }
 
     pub fn close(self: *SubqueryOp) void {
+        self.shared_names.close();
         self.input.close();
         const names = self.names orelse return;
         for (names) |name| self.allocator.free(name);
@@ -3585,6 +3700,8 @@ pub const SortOp = struct {
     /// The first row of the next group.
     next_entry: ?Entry = null,
     is_input_read: bool = false,
+    /// With the names of `kept_as`.
+    shared_names: SharedNames = .{},
 
     /// The input has the order of the first items of `order_by`.
     pub const SortedBy = struct {
@@ -3725,9 +3842,12 @@ pub const SortOp = struct {
         const row = &entry.row;
         const own_len = row.columns.len;
         std.debug.assert(row.values.len <= own_len);
-        const names = try self.columnsAfter(self.allocator, row.columns);
-        errdefer self.allocator.free(names);
-        const values = try self.allocator.alloc(Value, names.len);
+        const names = self.shared_names.next() orelse try self.shared_names.start(
+            self.allocator,
+            try self.columnsAfter(self.allocator, row.columns),
+        );
+        errdefer names.release();
+        const values = try self.allocator.alloc(Value, names.list.len);
         @memcpy(values[0..row.values.len], row.values);
         // A row from before ALTER TABLE ADD COLUMN is shorter.
         @memset(values[row.values.len..own_len], .null_value);
@@ -3739,9 +3859,8 @@ pub const SortOp = struct {
             count += 1;
         }
         std.debug.assert(count == values.len);
-        row.allocator.free(row.columns);
+        row.rename(names);
         row.allocator.free(row.values);
-        row.columns = names;
         row.values = values;
         row.allocator = self.allocator;
     }
@@ -3750,6 +3869,7 @@ pub const SortOp = struct {
         for (self.entries.items[self.index..]) |*entry| entry.deinit(self.allocator);
         if (self.next_entry) |*entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
+        self.shared_names.close();
         self.input.close();
     }
 
@@ -3823,6 +3943,8 @@ pub const MatchRecognizeOp = struct {
         const alloc = self.allocator;
 
         // 1. Buffer all input rows
+        var shared_names: SharedNames = .{};
+        defer shared_names.close();
         var input_rows = std.ArrayListUnmanaged(Row).empty;
         defer {
             // Only free rows that weren't consumed (moved to result_rows)
@@ -3834,10 +3956,9 @@ pub const MatchRecognizeOp = struct {
             var row = try self.input.next() orelse break;
             errdefer row.deinit();
             // The name of a pattern variable stands before a column where a table would.
-            const names = try alloc.alloc([]const u8, row.columns.len);
-            for (names, row.columns) |*to, name| to.* = bareName(name);
-            alloc.free(row.columns);
-            row.columns = names;
+            const names = shared_names.next() orelse
+                try shared_names.start(alloc, try bareNames(alloc, row.columns));
+            row.rename(names);
             try input_rows.append(alloc, row);
         }
 
@@ -4488,6 +4609,7 @@ pub const JoinOp = struct {
     is_started: bool = false,
     /// The names of the left side and of the right side.
     names: []const []const u8 = &.{},
+    shared_names: SharedNames = .{},
     left_width: usize = 0,
     right_width: usize = 0,
     /// The values of the pair that is compared. The rows own them.
@@ -4716,8 +4838,8 @@ pub const JoinOp = struct {
     fn result(self: *JoinOp, left: ?*const Row, right: ?*const Row) ExecError!Row {
         const gpa = self.allocator;
         const width = self.left_width + self.right_width;
-        const names = try gpa.dupe([]const u8, self.names);
-        errdefer gpa.free(names);
+        const names = try self.shared_names.of(gpa, self.names);
+        errdefer names.release();
         const values = try gpa.alloc(Value, width);
         @memset(values, .null_value);
         errdefer {
@@ -4730,7 +4852,7 @@ pub const JoinOp = struct {
         if (right) |row| {
             for (values[self.left_width..], row.values) |*to, from| to.* = try from.dupe(gpa);
         }
-        return .{ .columns = names, .values = values, .allocator = gpa };
+        return .{ .columns = names.list, .names = names, .values = values, .allocator = gpa };
     }
 
     // ── Hashing ─────────────────────────
@@ -4800,6 +4922,7 @@ pub const JoinOp = struct {
         var buckets = self.buckets.valueIterator();
         while (buckets.next()) |bucket| bucket.deinit(gpa);
         self.buckets.deinit(gpa);
+        self.shared_names.close();
         gpa.free(self.names);
         gpa.free(self.pair);
         self.left.close();
@@ -5236,6 +5359,7 @@ pub const MaterializedOp = struct {
     col_names: []const []const u8,
     rows: []const []Value,
     index: usize = 0,
+    shared_names: SharedNames = .{},
 
     pub fn init(
         allocator: Allocator,
@@ -5268,18 +5392,17 @@ pub const MaterializedOp = struct {
             inited += 1;
         }
 
-        const cols =
-            self.allocator.alloc([]const u8, self.col_names.len) catch return ExecError.OutOfMemory;
-        for (self.col_names, 0..) |c, i| cols[i] = c;
-
-        return Row{
-            .columns = cols,
+        const names = try self.shared_names.of(self.allocator, self.col_names);
+        return .{
+            .columns = names.list,
+            .names = names,
             .values = vals,
             .allocator = self.allocator,
         };
     }
 
     pub fn close(self: *MaterializedOp) void {
+        self.shared_names.close();
         for (self.rows) |vals| {
             for (vals) |v| v.free(self.allocator);
             self.allocator.free(vals);
@@ -5420,6 +5543,8 @@ pub const SetOpOp = struct {
     types: []const ?ast.TypeName = &.{},
     is_left_over: bool = false,
     is_right_counted: bool = false,
+    /// Those of the left side, for the rows of the right one.
+    shared_names: SharedNames = .{},
     /// By the key of a row. For UNION and EXCEPT, it has the rows that must not come any more. For
     /// the others, it says how many more of a row the right side has. The map owns the keys.
     counts: std.StringHashMapUnmanaged(usize) = .empty,
@@ -5462,9 +5587,10 @@ pub const SetOpOp = struct {
         if (!self.op.isUnion()) return null;
         var row = try self.right.next() orelse return null;
         errdefer row.deinit();
-        const names = try self.left.columns(row.allocator);
-        row.allocator.free(row.columns);
-        row.columns = names;
+        const gpa = self.allocator;
+        const names = self.shared_names.next() orelse
+            try self.shared_names.start(gpa, try self.left.columns(gpa));
+        row.rename(names);
         try giveTypes(&row, self.types);
         return row;
     }
@@ -5501,6 +5627,7 @@ pub const SetOpOp = struct {
     }
 
     pub fn close(self: *SetOpOp) void {
+        self.shared_names.close();
         self.left.close();
         self.right.close();
         var keys = self.counts.keyIterator();

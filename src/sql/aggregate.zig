@@ -19,6 +19,7 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const numeric = @import("numeric.zig");
 const planner = @import("planner.zig");
+const SharedNames = @import("row_names.zig").SharedNames;
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
 const sort_key = @import("sort_key.zig");
@@ -323,28 +324,6 @@ fn realOf(value: Value) Error!f64 {
 
 // ── Calls ────────────────────────────
 
-/// The value of a call for a group of rows. The caller owns it.
-pub fn compute(
-    evaluator: Evaluator,
-    call: *const AggregateExpr,
-    rows: []const *const Row,
-) Error!Value {
-    switch (call.func) {
-        .percentile_cont, .percentile_disc, .mode => {
-            return computeOrderedSet(evaluator, call, rows);
-        },
-        else => {},
-    }
-    var accumulator: Accumulator = .{ .gpa = evaluator.gpa, .func = call.func };
-    defer accumulator.deinit();
-    if (call.distinct or call.order_by.len > 0) {
-        try addSorted(&accumulator, evaluator, call, rows);
-    } else {
-        for (rows) |row| try addRow(&accumulator, evaluator, call.filter, call.args, row);
-    }
-    return accumulator.result();
-}
-
 /// Give the values of one more row to a function.
 pub fn addRow(
     accumulator: *Accumulator,
@@ -383,73 +362,92 @@ const Entry = struct {
     }
 };
 
-/// Give the values to a function in the order of ORDER BY, and each only once for DISTINCT.
-fn addSorted(
-    accumulator: *Accumulator,
-    evaluator: Evaluator,
-    call: *const AggregateExpr,
-    rows: []const *const Row,
-) Error!void {
-    var arena_state: std.heap.ArenaAllocator = .init(evaluator.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var in_arena = evaluator;
-    in_arena.gpa = arena;
+/// A call for one group of rows, which come one after the other.
+const Call = struct {
+    accumulator: Accumulator,
+    /// What the function needs of the rows, if it gets their values in an order.
+    entries: std.ArrayList(Entry) = .empty,
+    /// The argument of percentile_cont and percentile_disc.
+    fraction: Value = .null_value,
 
-    var entries: std.ArrayList(Entry) = .empty;
-    for (rows) |row| {
-        if (!try in_arena.keeps(call.filter, row)) continue;
-        try entries.append(arena, .{
-            .args = try in_arena.evalAll(call.args, row),
-            .keys = try in_arena.evalKeys(call.order_by, row),
-        });
-    }
-    if (call.distinct) {
-        std.sort.block(Entry, entries.items, call.order_by, Entry.lessThanOfAll);
-    } else {
-        std.sort.block(Entry, entries.items, call.order_by, Entry.lessThan);
-    }
-    for (entries.items, 0..) |entry, i| {
-        const is_repeated = call.distinct and i > 0 and
-            sort_key.equalAll(entries.items[i - 1].args, entry.args);
-        if (!is_repeated) try accumulator.add(entry.args);
-    }
-}
+    const Kind = enum { any_order, sorted, ordered_set };
 
-/// percentile_cont, percentile_disc and mode, which read the sorted values of the group.
-fn computeOrderedSet(
-    evaluator: Evaluator,
-    call: *const AggregateExpr,
-    rows: []const *const Row,
-) Error!Value {
-    assert(call.order_by.len == 1);
-    var arena_state: std.heap.ArenaAllocator = .init(evaluator.gpa);
-    defer arena_state.deinit();
-    var in_arena = evaluator;
-    in_arena.gpa = arena_state.allocator();
-
-    var entries: std.ArrayList(Entry) = .empty;
-    for (rows) |row| {
-        if (!try in_arena.keeps(call.filter, row)) continue;
-        const keys = try in_arena.evalKeys(call.order_by, row);
-        if (keys[0] == .null_value) continue;
-        try entries.append(in_arena.gpa, .{ .args = &.{}, .keys = keys });
+    fn kindOf(expr: *const AggregateExpr) Kind {
+        return switch (expr.func) {
+            .percentile_cont, .percentile_disc, .mode => .ordered_set,
+            else => if (expr.distinct or expr.order_by.len > 0) .sorted else .any_order,
+        };
     }
-    if (entries.items.len == 0) return .null_value;
-    std.sort.block(Entry, entries.items, call.order_by, Entry.lessThan);
-    if (call.func == .mode) return modeOf(entries.items).dupe(evaluator.gpa);
 
-    const argument = try in_arena.eval(call.args[0], rows[0]);
-    if (argument == .null_value) return .null_value;
-    const fraction = try realOf(argument);
-    if (!(fraction >= 0 and fraction <= 1)) return error.ValueOutOfRange;
-    if (call.func == .percentile_cont) {
-        return .{ .real = try interpolated(entries.items, fraction) };
+    /// `kept` owns what stays in memory. It does not have to be able to free it.
+    fn add(
+        self: *Call,
+        evaluator: Evaluator,
+        kept: Allocator,
+        expr: *const AggregateExpr,
+        row: *const Row,
+    ) Error!void {
+        const kind = kindOf(expr);
+        if (kind == .any_order) {
+            return addRow(&self.accumulator, evaluator, expr.filter, expr.args, row);
+        }
+        if (!try evaluator.keeps(expr.filter, row)) return;
+        var in_kept = evaluator;
+        in_kept.gpa = kept;
+        const keys = try in_kept.evalKeys(expr.order_by, row);
+        if (kind == .sorted) {
+            const args = try in_kept.evalAll(expr.args, row);
+            return self.entries.append(kept, .{ .args = args, .keys = keys });
+        }
+        assert(keys.len == 1);
+        if (keys[0] == .null_value) return;
+        if (self.entries.items.len == 0 and expr.args.len > 0) {
+            self.fraction = try in_kept.eval(expr.args[0], row);
+        }
+        try self.entries.append(kept, .{ .args = &.{}, .keys = keys });
     }
-    const count: f64 = @floatFromInt(entries.items.len);
-    const place: usize = @intFromFloat(@max(@ceil(fraction * count), 1));
-    return entries.items[place - 1].keys[0].dupe(evaluator.gpa);
-}
+
+    /// The value for all rows. The caller owns it. No row can come after this.
+    fn result(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
+        switch (kindOf(expr)) {
+            .any_order => {},
+            .sorted => try self.addSorted(expr),
+            .ordered_set => return self.valueOfSet(gpa, expr),
+        }
+        return self.accumulator.result();
+    }
+
+    /// Give the values to the function in the order of ORDER BY, and each only once for DISTINCT.
+    fn addSorted(self: *Call, expr: *const AggregateExpr) Error!void {
+        const entries = self.entries.items;
+        if (expr.distinct) {
+            std.sort.block(Entry, entries, expr.order_by, Entry.lessThanOfAll);
+        } else {
+            std.sort.block(Entry, entries, expr.order_by, Entry.lessThan);
+        }
+        for (entries, 0..) |entry, i| {
+            const is_repeated = expr.distinct and i > 0 and
+                sort_key.equalAll(entries[i - 1].args, entry.args);
+            if (!is_repeated) try self.accumulator.add(entry.args);
+        }
+    }
+
+    /// percentile_cont, percentile_disc and mode, which read the sorted values of the group.
+    fn valueOfSet(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
+        const entries = self.entries.items;
+        if (entries.len == 0) return .null_value;
+        std.sort.block(Entry, entries, expr.order_by, Entry.lessThan);
+        if (expr.func == .mode) return modeOf(entries).dupe(gpa);
+
+        if (self.fraction == .null_value) return .null_value;
+        const fraction = try realOf(self.fraction);
+        if (!(fraction >= 0 and fraction <= 1)) return error.ValueOutOfRange;
+        if (expr.func == .percentile_cont) return .{ .real = try interpolated(entries, fraction) };
+        const count: f64 = @floatFromInt(entries.len);
+        const place: usize = @intFromFloat(@max(@ceil(fraction * count), 1));
+        return entries[place - 1].keys[0].dupe(gpa);
+    }
+};
 
 /// The most frequent of the sorted values, the first if there are several.
 fn modeOf(entries: []const Entry) Value {
@@ -475,7 +473,53 @@ fn interpolated(entries: []const Entry, fraction: f64) Error!f64 {
 
 // ── Operator ───────────────────────
 
-/// GROUP BY. Reads all rows, sorts them by the keys, and gives one row for each group.
+/// The rows with the same values for the keys of one grouping set.
+const Group = struct {
+    /// All values of GROUP BY in the first row.
+    keys: []const Value,
+    calls: []Call,
+    /// Another group of the set whose keys have the same hash.
+    next: ?*Group,
+
+    /// `set` has the places of the keys that count.
+    fn compare(set: []const usize, a: []const Value, b: []const Value) std.math.Order {
+        for (set) |place| {
+            const order = a[place].compare(b[place]);
+            if (order != .eq) return order;
+        }
+        return .eq;
+    }
+
+    fn lessThan(set: []const usize, a: *Group, b: *Group) bool {
+        return compare(set, a.keys, b.keys) == .lt;
+    }
+};
+
+/// The groups of one grouping set.
+const Grouping = struct {
+    /// The places of the keys that make a group.
+    set: []const usize,
+    groups: std.ArrayList(*Group) = .empty,
+    /// The first group with a hash.
+    places: std.AutoHashMapUnmanaged(u64, *Group) = .empty,
+
+    fn find(self: *const Grouping, hash: u64, keys: []const Value) ?*Group {
+        var next = self.places.get(hash);
+        while (next) |group| : (next = group.next) {
+            if (Group.compare(self.set, group.keys, keys) == .eq) return group;
+        }
+        return null;
+    }
+
+    fn hashOf(self: *const Grouping, keys: []const Value) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        for (self.set) |place| executor.hashValue(&hasher, keys[place]);
+        return hasher.final();
+    }
+};
+
+/// GROUP BY. Reads all rows and gives one row for each group, in the order of the keys. In memory
+/// are only the groups, and the values that a function has to sort.
 pub const AggregateOp = struct {
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -489,28 +533,10 @@ pub const AggregateOp = struct {
     catalog: ?*Catalog = null,
     /// The names of the columns of the result. See `columns`.
     names: []const []const u8 = &.{},
+    shared_names: SharedNames = .{},
     result_rows: std.ArrayList(Row) = .empty,
     index: usize = 0,
     is_materialized: bool = false,
-
-    /// A row and its values for `group_by`.
-    const Member = struct {
-        row: *const Row,
-        keys: []const Value,
-
-        /// `set` has the places of the keys that count.
-        fn compare(set: []const usize, a: Member, b: Member) std.math.Order {
-            for (set) |place| {
-                const order = a.keys[place].compare(b.keys[place]);
-                if (order != .eq) return order;
-            }
-            return .eq;
-        }
-
-        fn lessThan(set: []const usize, a: Member, b: Member) bool {
-            return compare(set, a, b) == .lt;
-        }
-    };
 
     pub fn init(
         io: Io,
@@ -533,69 +559,82 @@ pub const AggregateOp = struct {
         const gpa = self.allocator;
         self.names = try self.columns(gpa);
 
-        var rows: std.ArrayList(Row) = .empty;
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(gpa);
-        }
-        while (try self.input.next()) |next_row| {
-            var row = next_row;
-            errdefer row.deinit();
-            try rows.append(gpa, row);
-        }
-
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var evaluator: Evaluator = .{ .io = self.io, .gpa = arena, .catalog = self.catalog };
-        const members = try arena.alloc(Member, rows.items.len);
-        for (members, rows.items) |*member, *row| {
-            member.* = .{ .row = row, .keys = try evaluator.evalAll(self.group_by, row) };
-        }
+        const groupings = try self.openGroupings(arena);
+        defer for (groupings) |*grouping| for (grouping.groups.items) |group| {
+            for (group.calls) |*call| call.accumulator.deinit();
+        };
 
-        if (self.grouping_sets) |sets| {
-            for (sets) |set| try self.addGroups(arena, members, set);
-        } else {
-            const set = try arena.alloc(usize, self.group_by.len);
-            for (set, 0..) |*place, i| place.* = i;
-            try self.addGroups(arena, members, set);
+        const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
+        while (try self.input.next()) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            const keys = try evaluator.evalAll(self.group_by, &row);
+            defer sort_key.freeValues(gpa, keys);
+            for (groupings) |*grouping| {
+                const hash = grouping.hashOf(keys);
+                const group = grouping.find(hash, keys) orelse
+                    try self.addGroup(arena, grouping, hash, keys);
+                for (group.calls, self.aggregates) |*call, *expr| {
+                    if (expr.func != .grouping) try call.add(evaluator, arena, expr, &row);
+                }
+            }
+        }
+        for (groupings) |*grouping| {
+            std.sort.block(*Group, grouping.groups.items, grouping.set, Group.lessThan);
+            for (grouping.groups.items) |group| try self.addResult(grouping.set, group);
         }
         self.is_materialized = true;
     }
 
-    /// Add the groups of one grouping set to the result.
-    fn addGroups(
-        self: *AggregateOp,
-        arena: Allocator,
-        members: []Member,
-        set: []const usize,
-    ) ExecError!void {
-        std.sort.block(Member, members, set, Member.lessThan);
-        const rows = try arena.alloc(*const Row, members.len);
-        for (rows, members) |*row, member| row.* = member.row;
-
-        // Without a key there is one group, even without rows.
-        if (set.len == 0) return self.addGroup(members, rows, set);
-        var start: usize = 0;
-        for (members, 0..) |member, i| {
-            if (Member.compare(set, members[start], member) == .eq) continue;
-            try self.addGroup(members[start..i], rows[start..i], set);
-            start = i;
+    fn openGroupings(self: *const AggregateOp, arena: Allocator) ExecError![]Grouping {
+        const all = try arena.alloc(usize, self.group_by.len);
+        for (all, 0..) |*place, i| place.* = i;
+        const sets = self.grouping_sets orelse &.{all};
+        const groupings = try arena.alloc(Grouping, sets.len);
+        for (groupings, sets) |*grouping, set| {
+            grouping.* = .{ .set = set };
+            if (set.len > 0) continue;
+            // Without a key there is one group, even without rows.
+            const keys = try arena.alloc(Value, self.group_by.len);
+            @memset(keys, .null_value);
+            _ = try self.addGroup(arena, grouping, grouping.hashOf(keys), keys);
         }
-        if (start < members.len) try self.addGroup(members[start..], rows[start..], set);
+        return groupings;
     }
 
     fn addGroup(
-        self: *AggregateOp,
-        members: []const Member,
-        rows: []const *const Row,
-        set: []const usize,
-    ) ExecError!void {
-        assert(members.len == rows.len);
+        self: *const AggregateOp,
+        arena: Allocator,
+        grouping: *Grouping,
+        hash: u64,
+        keys: []const Value,
+    ) Allocator.Error!*Group {
+        const own_keys = try arena.alloc(Value, keys.len);
+        for (own_keys, keys) |*to, from| to.* = try from.dupe(arena);
+        const calls = try arena.alloc(Call, self.aggregates.len);
+        for (calls, self.aggregates) |*call, *expr| {
+            call.* = .{ .accumulator = .{ .gpa = self.allocator, .func = expr.func } };
+        }
+        const place = try grouping.places.getOrPut(arena, hash);
+        const group = try arena.create(Group);
+        group.* = .{
+            .keys = own_keys,
+            .calls = calls,
+            .next = if (place.found_existing) place.value_ptr.* else null,
+        };
+        place.value_ptr.* = group;
+        try grouping.groups.append(arena, group);
+        return group;
+    }
+
+    fn addResult(self: *AggregateOp, set: []const usize, group: *const Group) ExecError!void {
         const gpa = self.allocator;
-        const names = try gpa.dupe([]const u8, self.names);
-        errdefer gpa.free(names);
-        const values = try gpa.alloc(Value, names.len);
+        const names = try self.shared_names.of(gpa, self.names);
+        errdefer names.release();
+        const values = try gpa.alloc(Value, names.list.len);
         var count: usize = 0;
         errdefer {
             for (values[0..count]) |value| value.free(gpa);
@@ -603,19 +642,19 @@ pub const AggregateOp = struct {
         }
         for (0..self.group_by.len) |place| {
             const is_in_set = std.mem.findScalar(usize, set, place) != null;
-            values[count] = if (is_in_set) try members[0].keys[place].dupe(gpa) else .null_value;
+            values[count] = if (is_in_set) try group.keys[place].dupe(gpa) else .null_value;
             count += 1;
         }
-        const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
-        for (self.aggregates) |*call| {
-            values[count] = if (call.func == .grouping)
-                groupingOf(call.keys, set)
+        for (self.aggregates, group.calls) |*expr, *call| {
+            values[count] = if (expr.func == .grouping)
+                groupingOf(expr.keys, set)
             else
-                try compute(evaluator, call, rows);
+                try call.result(gpa, expr);
             count += 1;
         }
         try self.result_rows.append(gpa, .{
-            .columns = names,
+            .columns = names.list,
+            .names = names,
             .values = values,
             .allocator = gpa,
         });
@@ -640,6 +679,7 @@ pub const AggregateOp = struct {
     }
 
     pub fn close(self: *AggregateOp) void {
+        self.shared_names.close();
         for (self.result_rows.items[self.index..]) |*row| row.deinit();
         self.result_rows.deinit(self.allocator);
         self.input.close();

@@ -207,7 +207,7 @@ pub const UnfoldOp = struct {
             assert(row.values.len == 1);
             value.* = row.values[0];
             row.allocator.free(row.values);
-            row.allocator.free(row.columns);
+            row.freeNames();
             has_row = true;
         }
         return has_row;
