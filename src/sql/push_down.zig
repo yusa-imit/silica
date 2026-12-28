@@ -241,8 +241,7 @@ const Reader = struct {
         return if (self.add(&inputs, part)) inputs else null;
     }
 
-    /// Returns false for an expression that can fail, or that reads something else than a column
-    /// of an input.
+    /// Returns false for an expression that can fail, or that reads something else than columns.
     fn add(self: *const Reader, inputs: *BitSet, expr: *const Expr) bool {
         switch (expr.*) {
             .integer_literal,
@@ -255,7 +254,8 @@ const Reader = struct {
             .bind_parameter,
             => return true,
             .column_ref => |name| {
-                inputs.set(self.inputOf(name) orelse return false);
+                // One of a query around this one has the same value for all rows.
+                if (self.inputOf(name)) |input| inputs.set(input);
                 return true;
             },
             .paren => |inner| return self.add(inputs, inner),

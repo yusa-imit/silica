@@ -150,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ORDER BY ... LIMIT`, `min` and `max` read the first rows of an index**: `ORDER BY created_at DESC LIMIT 5` of
   100,000 rows took 0.17 seconds, and takes 0.001 now. ORDER BY can have more columns than the index, and WHERE can
   have conditions that no index knows. A LIMIT without an index keeps no more rows in memory than it needs.
+- **Joins use indexes.** The posts of one user, `users u JOIN posts p ON p.user_id = u.id WHERE u.id = 5`, took 0.09
+  seconds with 100,000 posts, and take 0.001 now. It works for each table of a longer join, and for
+  `ORDER BY p.created_at DESC LIMIT 20` with a table that is joined to `p`, which took 0.26 seconds.
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 
 ### Fixed

@@ -41,6 +41,10 @@ pub const Condition = struct {
     known: []const ?Value,
     /// The row of the query around this one, whose values are constants here.
     outer: ?*const Row = null,
+    /// What else the rows have to have in some columns.
+    listed: []const ListedColumn = &.{},
+
+    pub const ListedColumn = struct { place: u16, values: []const Value };
 
     /// `condition` is null if all rows of the table are wanted.
     pub fn read(
@@ -192,7 +196,14 @@ pub const Condition = struct {
             if (truth.value == other.value and self.same(truth.expr, other.expr)) return true;
         }
         if (wanted.* == .is_null and wanted.is_null.negated) {
-            for (self.parts) |part| if (self.needsValue(part, wanted.is_null.expr)) return true;
+            const expr = wanted.is_null.expr;
+            for (self.parts) |part| if (self.needsValue(part, expr)) return true;
+            // NULL is equal to nothing.
+            for (self.listed) |*own| {
+                const column = rewrite.bare(expr);
+                if (column.* != .column_ref) break;
+                if (self.table.columnIndex(column.column_ref.name) == own.place) return true;
+            }
         }
         if (wanted.* == .binary_op and wanted.binary_op.op == .@"or") {
             if (try self.impliesAll(wanted.binary_op.left)) return true;
