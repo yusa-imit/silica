@@ -48,7 +48,7 @@ CREATE TABLE table_name (
 - `REFERENCES table [(column)] [ON DELETE action] [ON UPDATE action]` — The value has to be in this
   column of a row of the other table, see "Foreign keys"
 
-**Table constraints:**
+**Table constraints**, which stand behind the columns or between them:
 - `PRIMARY KEY (col1, col2, ...)` — No two rows have the same values in all of these columns, and none
   has NULL in one of them
 - `UNIQUE (col1, col2, ...)` — No two rows have the same values in all of these columns. A row with
@@ -56,6 +56,14 @@ CREATE TABLE table_name (
 - `CHECK (expression)` — Table-level check
 - `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
   same for several columns together
+
+**Names of constraints:**
+
+Each constraint but NOT NULL can have a name: `CONSTRAINT price_is_positive CHECK (price > 0)`. Without
+one it gets the name that PostgreSQL would give it, with the table and the columns in it: `users_pkey`,
+`users_email_key`, `users_age_check`, `posts_user_id_fkey`. The errors say it, `ON CONFLICT ON CONSTRAINT`
+and `ALTER TABLE` use it, and a client gets it in a field of its own. The index of a PRIMARY KEY or
+UNIQUE has the same name. A table that gets another name keeps the names of its constraints.
 
 **Foreign keys:**
 
@@ -75,8 +83,8 @@ What happens to the rows that name a row, if it is deleted or gets another key:
 | `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
 
 All is checked at the end of a statement, so a row can name one that the same statement writes. In
-the file of a COPY, a row can only name one that comes before it. `DEFERRABLE` and `MATCH FULL` are not supported. An action fires the triggers of the other table, and
-row security does not hold it back.
+the file of a COPY, a row can only name one that comes before it. `DEFERRABLE` and `MATCH FULL` are not
+supported. An action fires the triggers of the other table, and row security does not hold it back.
 
 An action looks for the rows that name a row. Make an index on the columns of a foreign key if the
 table is large: there is none by itself, and without one, each deleted row costs a look at the whole
@@ -109,8 +117,14 @@ ALTER TABLE table_name
     ADD COLUMN column_name data_type [constraints];
 
 ALTER TABLE table_name
-    ADD [CONSTRAINT name] FOREIGN KEY (column_name, ...) REFERENCES other_table [(column_name, ...)]
-        [ON DELETE action] [ON UPDATE action];
+    ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
+        | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... };
+
+ALTER TABLE table_name
+    DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT];
+
+ALTER TABLE table_name
+    RENAME CONSTRAINT old_name TO new_name;
 
 ALTER TABLE table_name
     DROP COLUMN column_name;
@@ -128,9 +142,12 @@ ALTER TABLE table_name
     ALTER COLUMN serial_column RESTART [WITH next_number];
 ```
 
-`ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A ROLLBACK does
-not take ALTER TABLE back. A column that a foreign key names cannot be dropped. If a column of a
-foreign key goes, the foreign key goes with it.
+`ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A column that a
+foreign key names cannot be dropped. If a column of a foreign key goes, the foreign key goes with it.
+
+`ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY`
+makes its columns NOT NULL. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
+`CASCADE` drops the foreign key too.
 
 **Examples:**
 ```sql
@@ -138,6 +155,8 @@ ALTER TABLE users ADD COLUMN phone TEXT;
 ALTER TABLE users DROP COLUMN phone;
 ALTER TABLE users RENAME TO accounts;
 ALTER TABLE users RENAME COLUMN username TO login;
+ALTER TABLE posts ADD CONSTRAINT one_title UNIQUE (user_id, title);
+ALTER TABLE posts DROP CONSTRAINT posts_title_check;
 ```
 
 ### DROP TABLE
@@ -168,8 +187,8 @@ See [Indexes](#indexes) section.
 ```text
 INSERT INTO table_name [AS alias] [(column1, column2, ...)]
 { VALUES (value1, value2, ...) [, ...] | SELECT ... }
-[ON CONFLICT [(column, ...)] DO NOTHING]
-[ON CONFLICT (column, ...) DO UPDATE SET column = value, ... [WHERE condition]]
+[ON CONFLICT [(column, ...) | ON CONSTRAINT name] DO NOTHING]
+[ON CONFLICT {(column, ...) | ON CONSTRAINT name} DO UPDATE SET column = value, ... [WHERE condition]]
 [RETURNING columns];
 ```
 
@@ -183,7 +202,7 @@ same table. If one of the rows cannot be written, none is.
 `ON CONFLICT` is for a row whose key is there already. `DO NOTHING` leaves it out. `DO UPDATE` changes the
 row that is there, if the condition is true for it: a column alone, or with the name of the table, is the one
 of that row, and `excluded.column` is the value that was to be inserted. The columns in parentheses need a
-unique index. One statement can change a row only once.
+unique index, and the constraint has to be a PRIMARY KEY or UNIQUE. One statement can change a row only once.
 
 **Examples:**
 ```sql

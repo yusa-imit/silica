@@ -1340,8 +1340,10 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
 /// Say why a statement has failed, and show the place in it if there is one.
 fn printFailure(writer: anytype, failure: *const silica.failure.Failure, sql: []const u8) void {
     printError(writer, failure.message);
-    const position = failure.position orelse return;
-    silica.failure.writePlace(writer, sql, position) catch {};
+    if (failure.position) |position| {
+        silica.failure.writePlace(writer, sql, position) catch {};
+    }
+    if (failure.detail.len > 0) writer.print("DETAIL:  {s}\n", .{failure.detail}) catch {};
 }
 
 // ── Dot Commands ─────────────────────────
@@ -1501,10 +1503,8 @@ fn showAllIndexes(
 
 /// Print one index as `name (type [UNIQUE] on table.column)[ state]`.
 fn printIndexLine(stdout: anytype, table: *const TableInfo, index: *const IndexInfo) void {
-    // Those of PRIMARY KEY and UNIQUE have no name.
-    const name = if (index.index_name.len > 0) index.index_name else "(auto)";
     stdout.print("{s} ({t}{s} on {s}.{f}){s}\n", .{
-        name,
+        index.index_name,
         index.index_type,
         if (index.is_unique) " UNIQUE" else "",
         table.name,
@@ -3428,7 +3428,7 @@ test "handleDotCommand schema - all tables" {
     // Verify column types and constraints
     try std.testing.expect(std.mem.find(u8, output, "id INTEGER PRIMARY KEY") != null);
     try std.testing.expect(std.mem.find(u8, output, "name TEXT NOT NULL") != null);
-    try std.testing.expect(std.mem.find(u8, output, "UNIQUE (title)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "title TEXT UNIQUE") != null);
 }
 
 test "handleDotCommand schema - specific table" {

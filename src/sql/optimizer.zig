@@ -769,7 +769,7 @@ fn testSchema(alloc: Allocator) analyzer_mod.MemorySchema {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "age", .column_type = .integer, .flags = .{} },
@@ -778,7 +778,7 @@ fn testSchema(alloc: Allocator) analyzer_mod.MemorySchema {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "user_id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "amount", .column_type = .real, .flags = .{} },
@@ -2138,7 +2138,7 @@ test "an index covers its columns and the included ones" {
     const table: catalog_mod.TableInfo = .{
         .name = "t",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &.{index},
         .data_root_page_id = 2,
     };

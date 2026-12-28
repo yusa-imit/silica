@@ -811,7 +811,7 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -869,7 +869,7 @@ test "vacuumTable — removes committed deletes below horizon" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -923,7 +923,7 @@ test "vacuumTable — freezes old committed tuples" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -984,7 +984,7 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -1020,7 +1020,7 @@ test "vacuumTable — empty table" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -1250,7 +1250,7 @@ test "vacuumTable — all tuples dead" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -1303,7 +1303,7 @@ test "vacuumTable — all tuples live and freezable" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -1388,7 +1388,7 @@ test "vacuum updates FSM after dead tuple removal" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
     const result = try vacuumTable(
@@ -1446,7 +1446,7 @@ test "vacuum FSM reflects free space correctly" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
     const result = try vacuumTable(
@@ -1844,7 +1844,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
 
@@ -1878,7 +1878,7 @@ test "vacuumTable — handles invalid root page" {
     var table_info = catalog_mod.TableInfo{
         .name = "test",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = 999999, // Invalid page ID
     };
 

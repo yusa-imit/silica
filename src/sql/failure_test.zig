@@ -452,41 +452,46 @@ test "a row that breaks a rule is named" {
         .{
             "INSERT INTO t VALUES (3, NULL, 5)",
             "23502",
-            "NULL in column \"name\" of \"t\", which is NOT NULL",
+            "null value in column \"name\" of relation \"t\" violates not-null constraint",
             null,
         },
         .{
             "INSERT INTO t VALUES (2, 'x', 5)",
             "23505",
-            "duplicate key: \"t\" has a row with (id)=(2) already",
+            "duplicate key value violates unique constraint \"t_pkey\"",
             null,
         },
         .{
             "UPDATE t SET name = 'Ann' WHERE id = 2",
             "23505",
-            "duplicate key: \"t\" has a row with (name)=(Ann) already, and the index \"t_name\" " ++
-                "allows only one",
+            "duplicate key value violates unique constraint \"t_name\"",
             null,
         },
         .{
             "INSERT INTO t VALUES (3, 'x', -5)",
             "23514",
-            "a row of \"t\" violates CHECK (price > 0)",
+            "new row for relation \"t\" violates check constraint \"t_price_check\"",
             null,
         },
         .{
             "INSERT INTO u VALUES (2, 7, NULL)",
             "23503",
-            "foreign key of \"u\": \"t\" has no row with (id)=(7)",
+            "insert or update on table \"u\" violates foreign key constraint \"u_t_id_fkey\"",
             null,
         },
         .{
             "DELETE FROM t WHERE id = 1",
             "23503",
-            "foreign key of \"u\": it still names the row of \"t\" with (id)=(1)",
+            "update or delete on table \"t\" violates foreign key constraint \"u_t_id_fkey\" " ++
+                "on table \"u\"",
             null,
         },
-        .{ "DROP TABLE t", "2BP01", "a foreign key of \"u\" needs the table \"t\"", "t" },
+        .{
+            "DROP TABLE t",
+            "2BP01",
+            "cannot drop table \"t\" because other objects depend on it",
+            "t",
+        },
         .{
             "INSERT INTO g (a, b) VALUES (1, 2)",
             "428C9",
@@ -496,10 +501,34 @@ test "a row that breaks a rule is named" {
         .{
             "UPDATE v SET price = 100",
             "44000",
-            "a new row violates the CHECK OPTION of the view \"v\"",
+            "new row violates check option for view \"v\"",
             null,
         },
     });
+}
+
+test "the detail of an error says which values are in the way" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "INSERT INTO t VALUES (2, 'x', 5)", "Key (id)=(2) already exists." },
+        .{ "UPDATE t SET name = 'Ann' WHERE id = 2", "Key (name)=(Ann) already exists." },
+        .{ "INSERT INTO u VALUES (2, 7, NULL)", "Key (t_id)=(7) is not present in table \"t\"." },
+        .{ "DELETE FROM t WHERE id = 1", "Key (id)=(1) is still referenced from table \"u\"." },
+        .{
+            "DROP TABLE t",
+            "constraint \"u_t_id_fkey\" on table \"u\" depends on table \"t\"",
+        },
+        .{ "INSERT INTO t VALUES (3, 'x', -5)", "" },
+        .{ "SELECT nme FROM t", "" },
+    }) |case| {
+        const sql, const wanted = case;
+        const found = try session.failureOf(sql);
+        std.testing.expectEqualStrings(wanted, found.detail) catch |err| {
+            std.debug.print("{s}\n", .{sql});
+            return err;
+        };
+    }
 }
 
 test "a place in a text that the user has not written is left out" {

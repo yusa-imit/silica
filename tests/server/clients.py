@@ -66,9 +66,20 @@ libpq = load_libpq()
 
 
 class SqlError(Exception):
-    def __init__(self, sqlstate, message):
-        super().__init__(f"{sqlstate}: {message}")
-        self.sqlstate = sqlstate
+    """What a driver shows of an error. Drivers and ORMs tell errors apart by the constraint."""
+
+    FIELDS = {"detail": "D", "schema": "s", "table": "t", "column": "c", "constraint": "n"}
+
+    def __init__(self, result):
+        fields = {name: field_of(result, code) for name, code in self.FIELDS.items()}
+        self.sqlstate = field_of(result, "C") or "?????"
+        super().__init__(f"{self.sqlstate}: {field_of(result, 'M')}")
+        self.fields = {name: value for name, value in fields.items() if value is not None}
+
+
+def field_of(result, code):
+    value = libpq.PQresultErrorField(result, ord(code))
+    return None if value is None else value.decode()
 
 
 class Client:
@@ -124,9 +135,7 @@ def rows_of(result, result_format):
     try:
         status = libpq.PQresultStatus(result)
         if status not in (DONE, ROWS):
-            code = libpq.PQresultErrorField(result, ord("C")) or b"?????"
-            message = libpq.PQresultErrorField(result, ord("M")) or b"no message"
-            raise SqlError(code.decode(), message.decode())
+            raise SqlError(result)
         return [
             tuple(value_of(result, row, column, result_format) for column in range(width))
             for width in [libpq.PQnfields(result)]
@@ -150,11 +159,13 @@ def expect(found, expected):
 
 
 @contextlib.contextmanager
-def expect_error(sqlstate):
+def expect_error(sqlstate, **fields):
     try:
         yield
     except SqlError as error:
         expect(error.sqlstate, sqlstate)
+        if fields:
+            expect(error.fields, fields)
     else:
         raise AssertionError(f"expected the error {sqlstate}")
 
@@ -182,6 +193,34 @@ def check_values(server):
         with expect_error("22012"):
             client.query("SELECT 1 / CAST($1 AS INTEGER)", 0)
         expect(client.query("SELECT 1; SELECT 2"), [("2",)])
+
+
+def check_constraint_names(server):
+    with server.connect() as client:
+        client.query("CREATE TABLE people (id INTEGER PRIMARY KEY, mail TEXT NOT NULL UNIQUE)")
+        client.query("CREATE TABLE pets (owner INTEGER REFERENCES people, CHECK (owner > 0))")
+        client.query("INSERT INTO people VALUES (1, 'a@b.c')")
+        people = {"schema": "public", "table": "people"}
+        with expect_error(
+            "23505",
+            detail="Key (mail)=(a@b.c) already exists.",
+            constraint="people_mail_key",
+            **people,
+        ):
+            client.query("INSERT INTO people VALUES ($1, $2)", 2, "a@b.c")
+        with expect_error("23502", column="mail", **people):
+            client.query("INSERT INTO people (id) VALUES (2)")
+        with expect_error(
+            "23503",
+            detail='Key (owner)=(2) is not present in table "people".',
+            schema="public",
+            table="pets",
+            constraint="pets_owner_fkey",
+        ):
+            client.query("INSERT INTO pets VALUES (2)")
+        pets_check = {"schema": "public", "table": "pets", "constraint": "pets_owner_check"}
+        with expect_error("23514", **pets_check):
+            client.query("INSERT INTO pets VALUES (0)")
 
 
 def check_transactions(server):
@@ -411,6 +450,7 @@ class Server:
 
 CHECKS = [
     check_values,
+    check_constraint_names,
     check_transactions,
     check_waiting,
     check_lost_client,

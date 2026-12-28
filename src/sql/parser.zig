@@ -1784,18 +1784,12 @@ pub const Parser = struct {
         if (self.match(.kw_on)) {
             _ = try self.expect(.kw_conflict);
 
-            var conflict_target: ?[]const []const u8 = null;
-            if (self.match(.left_paren)) {
-                var target_cols = std.ArrayListUnmanaged([]const u8).empty;
-                while (true) {
-                    target_cols.append(
-                        a,
-                        try self.expectIdentifier(),
-                    ) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-                _ = try self.expect(.right_paren);
-                conflict_target = target_cols.toOwnedSlice(a) catch return error.OutOfMemory;
+            var conflict_target: ?ast.ConflictTarget = null;
+            if (try self.parseColumnNames()) |names| {
+                conflict_target = .{ .columns = names };
+            } else if (self.match(.kw_on)) {
+                _ = try self.expect(.kw_constraint);
+                conflict_target = .{ .constraint = try self.expectIdentifier() };
             }
 
             _ = try self.expect(.kw_do);
@@ -2233,10 +2227,7 @@ pub const Parser = struct {
         var table_constraints = std.ArrayListUnmanaged(ast.TableConstraint).empty;
 
         while (!self.check(.right_paren) and !self.check(.eof)) {
-            if (self.check(.kw_primary) or self.check(.kw_unique) or
-                self.check(.kw_check) or self.check(.kw_foreign) or
-                self.check(.kw_constraint))
-            {
+            if (self.peekIsTableConstraint()) {
                 table_constraints.append(
                     a,
                     try self.parseTableConstraint(),
@@ -2283,55 +2274,36 @@ pub const Parser = struct {
             return self.noType("");
         }
 
-        var constraints = std.ArrayListUnmanaged(ast.ColumnConstraint).empty;
-        while (self.peekIsColumnConstraint()) {
-            constraints.append(a, try self.parseColumnConstraint()) catch return error.OutOfMemory;
-        }
-
-        // Check for GENERATED ALWAYS AS (expr) STORED
+        var constraints: std.ArrayList(ast.ColumnConstraint) = .empty;
         var generated_expr_sql: ?[]const u8 = null;
-        if (self.peek().type == .identifier and
-            std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "generated"))
-        {
-            _ = self.advance(); // consume "generated"
-            // Consume "ALWAYS"
-            if (self.peek().type == .identifier and
-                std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "always"))
-            {
-                _ = self.advance();
-            }
-            // Expect AS
-            _ = try self.expect(.kw_as);
-            // Expect (
-            _ = try self.expect(.left_paren);
-            // Record start position for expr SQL extraction
-            const expr_start = self.tokens[self.pos].start;
-            // Parse the expression
-            _ = try self.parseExpr(0);
-            // Extract source text — expr_end is the start of the current token (which should be
-            // ))
-            const expr_end = self.tokens[self.pos].start;
-            generated_expr_sql = self.written[expr_start..expr_end];
-            // Expect )
-            _ = try self.expect(.right_paren);
-            // Consume "STORED"
-            if (self.peek().type == .identifier and
-                std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "stored"))
-            {
-                _ = self.advance();
-            }
+        while (true) {
+            if (self.peekIsColumnConstraint()) {
+                try constraints.append(a, try self.parseColumnConstraint() orelse continue);
+            } else if (generated_expr_sql == null and self.matchWord("generated")) {
+                generated_expr_sql = try self.parseGenerated();
+            } else break;
         }
 
         return .{
             .name = name,
             .data_type = if (type_name) |found| found.data_type else null,
             .modifier = if (type_name) |found| found.modifier else .{},
-            .constraints = if (constraints.items.len > 0)
-                constraints.toOwnedSlice(a) catch return error.OutOfMemory
-            else
-                &.{},
+            .constraints = constraints.items,
             .generated_expr_sql = generated_expr_sql,
         };
+    }
+
+    /// `ALWAYS AS (expression) STORED`
+    fn parseGenerated(self: *Parser) Error![]const u8 {
+        _ = self.matchWord("always");
+        _ = try self.expect(.kw_as);
+        _ = try self.expect(.left_paren);
+        const start = self.peek().start;
+        _ = try self.parseExpr(0);
+        const sql = self.sourceSince(start);
+        _ = try self.expect(.right_paren);
+        _ = self.matchWord("stored");
+        return sql;
     }
 
     /// A type without what can stand in parentheses after it. Null if there is no type.
@@ -2604,16 +2576,19 @@ pub const Parser = struct {
 
     fn peekIsColumnConstraint(self: *const Parser) bool {
         const t = self.peek().type;
-        return t == .kw_primary or t == .kw_not or t == .kw_unique or
+        return t == .kw_primary or t == .kw_not or t == .kw_unique or t == .kw_null or
             t == .kw_default or t == .kw_check or t == .kw_references or
             t == .kw_constraint;
     }
 
-    fn parseColumnConstraint(self: *Parser) Error!ast.ColumnConstraint {
-        if (self.match(.kw_constraint)) {
-            _ = try self.expectIdentifier();
-        }
+    /// Null for `NULL`, which says that the column is as any other.
+    fn parseColumnConstraint(self: *Parser) Error!?ast.ColumnConstraint {
+        const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
+        if (self.match(.kw_null)) return null;
+        return .{ .name = name, .rule = try self.parseColumnRule() };
+    }
 
+    fn parseColumnRule(self: *Parser) Error!ast.ColumnRule {
         if (self.match(.kw_primary)) {
             _ = try self.expect(.kw_key);
             var autoincrement = false;
@@ -2641,19 +2616,21 @@ pub const Parser = struct {
             return .{ .default = .{ .expr = expr, .sql = self.sourceSince(start) } };
         }
 
-        if (self.match(.kw_check)) {
-            _ = try self.expect(.left_paren);
-            const expr_start = self.tokens[self.pos].start;
-            const expr = try self.parseExpr(0);
-            const expr_end = self.tokens[self.pos].start;
-            _ = try self.expect(.right_paren);
-            return .{ .check = .{ .expr = expr, .sql = self.written[expr_start..expr_end] } };
-        }
+        if (self.match(.kw_check)) return .{ .check = try self.parseCheck() };
 
         if (self.match(.kw_references)) return .{ .foreign_key = try self.parseReferences() };
 
         try self.addError(self.peek(), "expected column constraint");
         return error.ParseFailed;
+    }
+
+    fn parseCheck(self: *Parser) Error!ast.Check {
+        _ = try self.expect(.left_paren);
+        const start = self.peek().start;
+        const expr = try self.parseExpr(0);
+        const sql = self.sourceSince(start);
+        _ = try self.expect(.right_paren);
+        return .{ .expr = expr, .sql = sql };
     }
 
     /// What follows FOREIGN.
@@ -2667,6 +2644,7 @@ pub const Parser = struct {
     fn parseReferences(self: *Parser) Error!ast.References {
         var references: ast.References = .{ .table = try self.expectRelation() };
         references.columns = try self.parseColumnNames() orelse &.{};
+        if (self.matchWord("match")) try self.expectWord("simple");
         var has_on_delete = false;
         var has_on_update = false;
         while (self.match(.kw_on)) {
@@ -2681,7 +2659,19 @@ pub const Parser = struct {
                 return error.ParseFailed;
             }
         }
+        try self.parseWhenChecked();
         return references;
+    }
+
+    /// Each statement checks what it changes. To check at the end of the transaction is another
+    /// rule, which would let more in.
+    fn parseWhenChecked(self: *Parser) Error!void {
+        _ = self.matchWords(&.{ "not", "deferrable" });
+        if (self.checkWord("deferrable")) {
+            const text = "a foreign key cannot be DEFERRABLE yet";
+            return self.refuse(self.peek(), not_supported, text, .{});
+        }
+        if (self.matchWord("initially")) try self.expectWord("immediate");
     }
 
     /// Like `parseColumnNames`, but the names have to be there.
@@ -2708,11 +2698,19 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
-    fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
-        if (self.match(.kw_constraint)) {
-            _ = try self.expectIdentifier();
-        }
+    fn peekIsTableConstraint(self: *const Parser) bool {
+        return switch (self.peek().type) {
+            .kw_constraint, .kw_primary, .kw_unique, .kw_check, .kw_foreign => true,
+            else => false,
+        };
+    }
 
+    fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
+        const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
+        return .{ .name = name, .rule = try self.parseTableRule() };
+    }
+
+    fn parseTableRule(self: *Parser) Error!ast.TableRule {
         if (self.match(.kw_primary)) {
             _ = try self.expect(.kw_key);
             return .{ .primary_key = .{ .columns = try self.parseKeyColumns() } };
@@ -2722,14 +2720,7 @@ pub const Parser = struct {
             return .{ .unique = .{ .columns = try self.parseKeyColumns() } };
         }
 
-        if (self.match(.kw_check)) {
-            _ = try self.expect(.left_paren);
-            const expr_start = self.tokens[self.pos].start;
-            const expr = try self.parseExpr(0);
-            const expr_end = self.tokens[self.pos].start;
-            _ = try self.expect(.right_paren);
-            return .{ .check = .{ .expr = expr, .sql = self.written[expr_start..expr_end] } };
-        }
+        if (self.match(.kw_check)) return .{ .check = try self.parseCheck() };
 
         if (self.match(.kw_foreign)) return .{ .foreign_key = try self.parseForeignKey() };
 
@@ -3391,14 +3382,16 @@ pub const Parser = struct {
         };
     }
 
-    /// The other constraints cannot be added later yet.
-    fn parseAddConstraint(self: *Parser, table_name: []const u8) Error!ast.Stmt {
-        if (self.match(.kw_constraint)) _ = try self.expectIdentifier();
-        _ = try self.expect(.kw_foreign);
-        const foreign_key = try self.parseForeignKey();
-        return .{ .alter_table = .{
-            .table_name = table_name,
-            .action = .{ .add_foreign_key = foreign_key },
+    fn parseDropConstraint(self: *Parser) Error!ast.AlterTableAction {
+        const if_exists = self.match(.kw_if);
+        if (if_exists) _ = try self.expect(.kw_exists);
+        const name = try self.expectIdentifier();
+        const cascade = self.match(.kw_cascade);
+        if (!cascade) _ = self.match(.kw_restrict);
+        return .{ .drop_constraint = .{
+            .name = name,
+            .if_exists = if_exists,
+            .cascade = cascade,
         } };
     }
 
@@ -3408,9 +3401,10 @@ pub const Parser = struct {
 
         // Check for structural mutations (ADD/DROP/RENAME COLUMN)
         if (self.match(.kw_add)) {
-            if (self.check(.kw_constraint) or self.check(.kw_foreign)) {
-                return self.parseAddConstraint(table_name);
-            }
+            if (self.peekIsTableConstraint()) return .{ .alter_table = .{
+                .table_name = table_name,
+                .action = .{ .add_constraint = try self.parseTableConstraint() },
+            } };
             // Optional COLUMN keyword
             _ = self.match(.kw_column);
             const if_not_exists = self.match(.kw_if);
@@ -3427,6 +3421,10 @@ pub const Parser = struct {
                 } },
             } };
         } else if (self.match(.kw_drop)) {
+            if (self.match(.kw_constraint)) return .{ .alter_table = .{
+                .table_name = table_name,
+                .action = try self.parseDropConstraint(),
+            } };
             // Optional COLUMN keyword
             _ = self.match(.kw_column);
             // IF EXISTS must come before the column name
@@ -3452,6 +3450,14 @@ pub const Parser = struct {
                 } },
             } };
         } else if (self.match(.kw_rename)) {
+            if (self.match(.kw_constraint)) {
+                const old_name = try self.expectIdentifier();
+                _ = try self.expect(.kw_to);
+                const new_name = try self.expectIdentifier();
+                return .{ .alter_table = .{ .table_name = table_name, .action = .{
+                    .rename_constraint = .{ .old_name = old_name, .new_name = new_name },
+                } } };
+            }
             // Check if COLUMN keyword follows
             if (self.match(.kw_column)) {
                 // RENAME COLUMN old_name TO new_name
@@ -5828,8 +5834,8 @@ test "parse CREATE TABLE" {
     try std.testing.expect(!ct.if_not_exists);
     try std.testing.expectEqualStrings("id", ct.columns[0].name);
     try std.testing.expectEqual(ast.DataType.type_integer, ct.columns[0].data_type.?);
-    try std.testing.expect(ct.columns[0].constraints[0].primary_key.autoincrement);
-    try std.testing.expect(ct.columns[1].constraints[0] == .not_null);
+    try std.testing.expect(ct.columns[0].constraints[0].rule.primary_key.autoincrement);
+    try std.testing.expect(ct.columns[1].constraints[0].rule == .not_null);
 }
 
 test "parse CREATE TABLE IF NOT EXISTS" {
@@ -5850,7 +5856,7 @@ test "parse CREATE TABLE with table constraints" {
     const ct = r.stmt.create_table;
     try std.testing.expectEqual(@as(usize, 2), ct.columns.len);
     try std.testing.expectEqual(@as(usize, 1), ct.table_constraints.len);
-    try std.testing.expectEqual(@as(usize, 2), ct.table_constraints[0].primary_key.columns.len);
+    try std.testing.expectEqual(2, ct.table_constraints[0].rule.primary_key.columns.len);
 }
 
 test "parse CREATE TABLE WITHOUT ROWID" {
@@ -5868,7 +5874,7 @@ test "parse CREATE TABLE STRICT" {
 test "parse CREATE TABLE with DEFAULT" {
     var r = try testParseWithArena("CREATE TABLE t (x INTEGER DEFAULT 0)");
     defer r.deinit();
-    try std.testing.expect(r.stmt.create_table.columns[0].constraints[0] == .default);
+    try std.testing.expect(r.stmt.create_table.columns[0].constraints[0].rule == .default);
 }
 
 test "parse CREATE TABLE with FOREIGN KEY" {
@@ -5880,7 +5886,7 @@ test "parse CREATE TABLE with FOREIGN KEY" {
     );
     defer r.deinit();
     const ct = r.stmt.create_table;
-    const fk = ct.columns[1].constraints[0].foreign_key;
+    const fk = ct.columns[1].constraints[0].rule.foreign_key;
     try std.testing.expectEqualStrings("users", fk.table);
     try std.testing.expectEqualStrings("id", fk.columns[0]);
     try std.testing.expectEqual(ast.ForeignKeyAction.cascade, fk.on_delete);

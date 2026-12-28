@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tables as they were before the statement.
 - **`JOIN ... USING (id)` and `NATURAL JOIN`**, for all kinds of joins. `*` has the shared columns once and first, and
   `id` alone is the value of the side that has one. `USING (id) AS k` gives them the table name `k`.
+- **Names for constraints**: `CONSTRAINT price_is_positive CHECK (price > 0)`, and those of PostgreSQL where
+  there is none, such as `users_email_key`. Names were read and forgotten. A table of an older version gets
+  them when it is opened. v2.0.0 cannot read a table that a later version has changed.
+- **`ALTER TABLE ... ADD CONSTRAINT`** for PRIMARY KEY, UNIQUE and CHECK too, `DROP CONSTRAINT` and
+  `RENAME CONSTRAINT`.
+- `ON CONFLICT ON CONSTRAINT users_pkey`.
+- `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `NOT DEFERRABLE`,
+  `INITIALLY IMMEDIATE` and `MATCH SIMPLE`, which say what is so anyway.
 
 ### Fixed
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
@@ -128,6 +136,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A comma after the last column of CREATE TABLE is a syntax error, as in PostgreSQL. It was passed over.
 - A view where a table is needed, and a view whose rows cannot be changed, are told as such. They were
   `TableNotFound`, and are `AnalysisError` in Zig.
+- **The errors of broken constraints have the words of PostgreSQL**, with the name of the constraint, and a second
+  line with the key: `duplicate key value violates unique constraint "users_email_key"`, `Key (email)=(a@b.c)
+  already exists.` The server sends the names of the table, the column and the constraint too, by which drivers
+  and ORMs tell errors apart.
+- An index cannot have the name of a table or of a constraint with an index, and the other way round. DROP INDEX does
+  not drop the index of a constraint.
+  In Zig, `TableInfo.constraints` has all constraints of a table, also those behind a column.
 
 ## [2.0.0] - 2026-12-27
 

@@ -10,6 +10,7 @@ const btree_mod = @import("../storage/btree.zig");
 const gin_index = @import("../storage/gin_index.zig");
 const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
+const constraint_mod = @import("constraint.zig");
 const stats_mod = @import("stats.zig");
 const table_record = @import("table_record.zig");
 
@@ -21,6 +22,8 @@ const Parser = @import("parser.zig").Parser;
 const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
 
+pub const Constraint = constraint_mod.Constraint;
+pub const ForeignKey = constraint_mod.ForeignKey;
 pub const TableStats = stats_mod.TableStats;
 pub const ColumnStats = stats_mod.ColumnStats;
 
@@ -129,15 +132,17 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
 
 // ── Constraint Flags ────────────────────────
 
-/// Bitfield for column-level constraints.
+/// What a column has beside its type. PRIMARY KEY, UNIQUE and CHECK are constraints of the table,
+/// also behind a column. Until Silica 2.0, a record had them here.
 pub const ConstraintFlags = packed struct(u8) {
-    primary_key: bool = false,
+    old_primary_key: bool = false,
     not_null: bool = false,
-    unique: bool = false,
+    old_unique: bool = false,
     autoincrement: bool = false,
     has_default: bool = false,
     is_generated: bool = false,
-    has_check: bool = false,
+    /// With no text of it anywhere: v1.0.x lost it.
+    old_check: bool = false,
     has_modifier: bool = false,
 };
 
@@ -181,24 +186,17 @@ pub const TypeModifier = struct {
     }
 };
 
-/// Extract constraint flags from AST column constraints.
-pub fn constraintFlagsFromAst(constraints: []const ast.ColumnConstraint) ConstraintFlags {
-    var flags = ConstraintFlags{};
-    for (constraints) |c| {
-        switch (c) {
-            .primary_key => |pk| {
-                flags.primary_key = true;
-                flags.autoincrement = pk.autoincrement;
-                // PRIMARY KEY implies NOT NULL
-                flags.not_null = true;
-            },
-            .not_null => flags.not_null = true,
-            .unique => flags.unique = true,
-            .default => flags.has_default = true,
-            .check => flags.has_check = true,
-            .foreign_key => {},
-        }
-    }
+fn constraintFlagsFromAst(constraints: []const ast.ColumnConstraint) ConstraintFlags {
+    var flags: ConstraintFlags = .{};
+    for (constraints) |constraint| switch (constraint.rule) {
+        .primary_key => |key| {
+            flags.autoincrement = key.autoincrement;
+            flags.not_null = true;
+        },
+        .not_null => flags.not_null = true,
+        .default => flags.has_default = true,
+        .unique, .check, .foreign_key => {},
+    };
     return flags;
 }
 
@@ -211,7 +209,6 @@ pub const ColumnInfo = struct {
     flags: ConstraintFlags,
     modifier: TypeModifier = .{},
     generated_expr: []const u8 = "",
-    check_expr: []const u8 = "",
     /// Empty with `has_default` in a table of v1.0.x: CREATE TABLE did not keep the expression.
     default_expr: []const u8 = "",
 
@@ -236,63 +233,12 @@ pub const ColumnInfo = struct {
             .modifier = modifier,
             .generated_expr = definition.generated_expr_sql orelse "",
         };
-        for (definition.constraints) |constraint| switch (constraint) {
-            // See `moreChecks`.
-            .check => |check| if (column.check_expr.len == 0) {
-                column.check_expr = check.sql;
-            },
-            .default => |default| column.default_expr = default.sql,
-            else => {},
-        };
+        for (definition.constraints) |constraint| {
+            if (constraint.rule == .default) column.default_expr = constraint.rule.default.sql;
+        }
         return column;
     }
 };
-
-/// A constraint that does not belong to one column.
-pub const TableConstraintInfo = union(enum) {
-    primary_key: []const []const u8,
-    unique: []const []const u8,
-    /// The condition as SQL.
-    check: []const u8,
-    foreign_key: ForeignKey,
-
-    /// The columns whose values may be in one row only.
-    pub fn keyColumns(self: TableConstraintInfo) ?[]const []const u8 {
-        return switch (self) {
-            .primary_key, .unique => |names| names,
-            .check, .foreign_key => null,
-        };
-    }
-
-    pub fn deinit(self: *const TableConstraintInfo, gpa: Allocator) void {
-        switch (self.*) {
-            .primary_key, .unique => |names| freeNames(gpa, names),
-            .check => |sql| gpa.free(sql),
-            .foreign_key => |*key| key.deinit(gpa),
-        }
-    }
-};
-
-/// The columns of a row that name a row of the table `parent`.
-pub const ForeignKey = struct {
-    columns: []const []const u8,
-    parent: []const u8,
-    /// Those that hold the values of `columns`, in the same order. They have a unique index.
-    parent_columns: []const []const u8,
-    on_delete: ast.ForeignKeyAction,
-    on_update: ast.ForeignKeyAction,
-
-    fn deinit(self: *const ForeignKey, gpa: Allocator) void {
-        freeNames(gpa, self.columns);
-        gpa.free(self.parent);
-        freeNames(gpa, self.parent_columns);
-    }
-};
-
-fn freeNames(gpa: Allocator, names: []const []const u8) void {
-    for (names) |name| gpa.free(name);
-    gpa.free(names);
-}
 
 /// Metadata for a secondary index on a table column.
 pub const IndexInfo = struct {
@@ -329,6 +275,12 @@ pub const IndexInfo = struct {
         return self.hasRowEntries() and self.included_columns.len > 0;
     }
 
+    /// Whether no two rows can have the same values in its columns.
+    pub fn allowsOne(self: *const IndexInfo) bool {
+        // CREATE INDEX of today refuses a unique index that only lists what is in the values.
+        return self.is_unique and self.hasRowEntries();
+    }
+
     pub fn columnCount(self: *const IndexInfo) usize {
         return 1 + self.other_columns.len;
     }
@@ -342,6 +294,13 @@ pub const IndexInfo = struct {
     pub fn hasColumn(self: *const IndexInfo, place: u16) bool {
         return self.column_index == place or
             std.mem.findScalar(u16, self.other_columns, place) != null;
+    }
+
+    /// Whether both have the same columns, in any order.
+    pub fn hasSameColumns(self: *const IndexInfo, other: *const IndexInfo) bool {
+        if (self.columnCount() != other.columnCount()) return false;
+        for (0..self.columnCount()) |i| if (!other.hasColumn(self.columnAt(i))) return false;
+        return true;
     }
 
     /// Whether the index has these columns and no others, in any order.
@@ -360,98 +319,32 @@ pub const IndexInfo = struct {
     }
 };
 
-/// A column keeps one CHECK. These are the others of its definition, as constraints of the table.
-pub fn moreChecks(
-    arena: Allocator,
-    definition: *const ast.ColumnDef,
-) Allocator.Error![]const TableConstraintInfo {
-    var checks: std.ArrayList(TableConstraintInfo) = .empty;
-    for (definition.constraints) |constraint| {
-        if (constraint == .check) try checks.append(arena, .{ .check = constraint.check.sql });
-    }
-    return if (checks.items.len > 1) checks.items[1..] else &.{};
-}
-
-/// The indexes that PRIMARY KEY and UNIQUE need, without their pages. They have no names. There is
-/// one for each set of columns, however often the definition says it.
-pub fn constraintIndexes(
-    arena: Allocator,
-    columns: []const ColumnInfo,
-    constraints: []const TableConstraintInfo,
-) error{ OutOfMemory, ColumnNotFound }![]IndexInfo {
-    var indexes: std.ArrayList(IndexInfo) = .empty;
-    for (columns, 0..) |column, place| {
-        if (!column.flags.primary_key and !column.flags.unique) continue;
-        try indexes.append(arena, .{
-            .column_name = column.name,
-            .column_index = @intCast(place),
-            .root_page_id = 0,
-            .is_unique = true,
-        });
-    }
-    for (constraints) |constraint| {
-        const names = constraint.keyColumns() orelse continue;
-        const places = try arena.alloc(u16, names.len);
-        for (places, names) |*place, name| {
-            place.* = placeOf(columns, name) orelse return error.ColumnNotFound;
-        }
-        const is_there = for (indexes.items) |*index| {
-            if (index.hasColumns(places)) break true;
-        } else false;
-        if (is_there) continue;
-        try indexes.append(arena, .{
-            .column_name = columns[places[0]].name,
-            .column_index = places[0],
-            .other_columns = places[1..],
-            .root_page_id = 0,
-            .is_unique = true,
-        });
-    }
-    return indexes.items;
-}
-
 /// The table that a statement describes, without its pages and its foreign keys, which need other
-/// tables (`foreign_key.zig`).
+/// tables (`foreign_key.zig`). `others` has the names that are taken, if they matter.
 pub fn tableFromAst(
     arena: Allocator,
+    others: ?*Catalog,
     stmt: *const ast.CreateTableStmt,
-) error{ OutOfMemory, ColumnNotFound }!TableInfo {
+) !TableInfo {
     const columns = try arena.alloc(ColumnInfo, stmt.columns.len);
     for (stmt.columns, columns) |*definition, *column| column.* = .fromAst(definition);
-    const constraints = try tableConstraints(arena, stmt);
-    for (constraints) |constraint| {
-        if (constraint != .primary_key) continue;
-        for (constraint.primary_key) |name| {
-            const place = placeOf(columns, name) orelse return error.ColumnNotFound;
-            columns[place].flags.not_null = true;
-        }
+    const list: constraint_mod.List = try .ofTable(arena, stmt);
+    const constraints = list.items.items;
+    var table: TableInfo = .{ .name = stmt.name, .columns = columns, .constraints = &.{} };
+    try constraint_mod.giveNames(arena, others, &table, constraints);
+    var indexes: std.ArrayList(IndexInfo) = .empty;
+    for (constraints) |*constraint| {
+        const index = try constraint_mod.indexOf(arena, columns, constraint) orelse continue;
+        try indexes.append(arena, index);
+        if (constraint.rule != .primary_key) continue;
+        for (0..index.columnCount()) |i| columns[index.columnAt(i)].flags.not_null = true;
     }
-    return .{
-        .name = stmt.name,
-        .columns = columns,
-        .table_constraints = constraints,
-        .indexes = try constraintIndexes(arena, columns, constraints),
-    };
+    table.constraints = constraints;
+    table.indexes = indexes.items;
+    return table;
 }
 
-fn tableConstraints(
-    arena: Allocator,
-    stmt: *const ast.CreateTableStmt,
-) Allocator.Error![]const TableConstraintInfo {
-    var constraints: std.ArrayList(TableConstraintInfo) = .empty;
-    for (stmt.table_constraints) |constraint| switch (constraint) {
-        .primary_key => |key| try constraints.append(arena, .{ .primary_key = key.columns }),
-        .unique => |unique| try constraints.append(arena, .{ .unique = unique.columns }),
-        .check => |check| try constraints.append(arena, .{ .check = check.sql }),
-        .foreign_key => {},
-    };
-    for (stmt.columns) |*definition| {
-        try constraints.appendSlice(arena, try moreChecks(arena, definition));
-    }
-    return constraints.items;
-}
-
-fn placeOf(columns: []const ColumnInfo, name: []const u8) ?u16 {
+pub fn placeOf(columns: []const ColumnInfo, name: []const u8) ?u16 {
     for (columns, 0..) |column, place| {
         if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(place);
     }
@@ -462,7 +355,7 @@ fn placeOf(columns: []const ColumnInfo, name: []const u8) ?u16 {
 pub const TableInfo = struct {
     name: []const u8,
     columns: []const ColumnInfo,
-    table_constraints: []const TableConstraintInfo,
+    constraints: []const Constraint,
     /// B+Tree root page ID for this table's row data (0 = not yet allocated).
     data_root_page_id: u32 = 0,
     /// Secondary indexes on this table.
@@ -475,17 +368,37 @@ pub const TableInfo = struct {
         return placeOf(self.columns, name);
     }
 
+    /// The names of the columns of the PRIMARY KEY.
+    pub fn primaryKey(self: *const TableInfo) ?[]const []const u8 {
+        for (self.constraints) |*constraint| {
+            if (constraint.rule == .primary_key) return constraint.rule.primary_key;
+        }
+        return null;
+    }
+
+    pub fn findConstraint(self: *const TableInfo, name: []const u8) ?*const Constraint {
+        for (self.constraints) |*constraint| {
+            if (std.mem.eql(u8, constraint.name, name)) return constraint;
+        }
+        return null;
+    }
+
+    /// Whether the index belongs to a PRIMARY KEY or a UNIQUE, and not to a CREATE INDEX.
+    pub fn isOfConstraint(self: *const TableInfo, index: *const IndexInfo) bool {
+        const constraint = self.findConstraint(index.index_name) orelse return false;
+        return constraint.keyColumns() != null;
+    }
+
     /// Free all heap-allocated memory owned by this TableInfo.
     pub fn deinit(self: *const TableInfo, allocator: Allocator) void {
         for (self.indexes) |*index| index.deinit(allocator);
         allocator.free(self.indexes);
-        for (self.table_constraints) |*constraint| constraint.deinit(allocator);
-        allocator.free(self.table_constraints);
-        freeNames(allocator, self.children);
+        for (self.constraints) |*constraint| constraint.deinit(allocator);
+        allocator.free(self.constraints);
+        constraint_mod.freeNames(allocator, self.children);
         for (self.columns) |col| {
             allocator.free(col.name);
             if (col.generated_expr.len > 0) allocator.free(col.generated_expr);
-            if (col.check_expr.len > 0) allocator.free(col.check_expr);
             if (col.default_expr.len > 0) allocator.free(col.default_expr);
         }
         allocator.free(self.columns);
@@ -565,13 +478,13 @@ pub const Catalog = struct {
         self: *Catalog,
         name: []const u8,
         columns: []const ColumnInfo,
-        table_constraints: []const TableConstraintInfo,
+        constraints: []const Constraint,
         data_root_page_id: u32,
     ) !void {
         return self.addTable(&.{
             .name = name,
             .columns = columns,
-            .table_constraints = table_constraints,
+            .constraints = constraints,
             .data_root_page_id = data_root_page_id,
         });
     }
@@ -590,7 +503,7 @@ pub const Catalog = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena_state.deinit();
 
-        const planned = try tableFromAst(arena_state.allocator(), stmt);
+        const planned = try tableFromAst(arena_state.allocator(), self, stmt);
         const indexes = try arena_state.allocator().dupe(IndexInfo, planned.indexes);
         var table = planned;
         table.data_root_page_id = try BTree.create(self.pages);
@@ -744,19 +657,14 @@ pub const Catalog = struct {
 
     /// Rename a table.
     pub fn renameTable(self: *Catalog, old_name: []const u8, new_name: []const u8) !void {
-        const value = (try self.tree.get(self.allocator, old_name)) orelse
-            return CatalogError.TableNotFound;
+        const table = try self.getTable(old_name);
+        defer table.deinit(self.allocator);
+        // The constraints keep their names, which a table of Silica 2.0 has not written down yet.
+        const value = try table_record.write(self.allocator, &table);
         defer self.allocator.free(value);
-
-        // Insert new table entry with same data
         try self.tree.insert(new_name, value);
-
-        // Delete old table entry
         try self.tree.delete(old_name);
-
-        const columns = try table_record.read(self.allocator, new_name, value);
-        defer columns.deinit(self.allocator);
-        for (columns.columns) |column| {
+        for (table.columns) |column| {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
     }
@@ -770,7 +678,6 @@ pub const Catalog = struct {
         const entries = [_]struct { kind: []const u8, value: []const u8 }{
             .{ .kind = "default", .value = column.default_expr },
             .{ .kind = "generated", .value = column.generated_expr },
-            .{ .kind = "check", .value = column.check_expr },
             .{ .kind = "modifier", .value = if (column.flags.has_modifier) &modifier else "" },
         };
         for (entries) |entry| {
@@ -853,7 +760,7 @@ pub const Catalog = struct {
             return CatalogError.TableNotFound;
         defer self.allocator.free(value);
 
-        const result = try table_record.read(self.allocator, name, value);
+        var result = try table_record.read(self.allocator, name, value);
 
         // Populate the expressions of the columns
         // Need to cast away const since we're populating the fields
@@ -866,15 +773,33 @@ pub const Catalog = struct {
             if (col.flags.is_generated) {
                 col.generated_expr = try self.columnEntry("generated", result.name, col.name);
             }
-            if (col.flags.has_check) {
-                col.check_expr = try self.columnEntry("check", result.name, col.name);
-            }
             if (col.flags.has_default) {
                 col.default_expr = try self.columnEntry("default", result.name, col.name);
+            }
+            if (col.flags.old_check) {
+                col.flags.old_check = !try self.addOldCheck(&result, col.name);
             }
         }
 
         return result;
+    }
+
+    /// Until Silica 2.0, the CHECK behind a column was an entry of its own. False if there is none,
+    /// because v1.0.x lost it.
+    fn addOldCheck(self: *Catalog, table: *TableInfo, column: []const u8) !bool {
+        const sql = try self.columnEntry("check", table.name, column);
+        if (sql.len == 0) return false;
+        var checks = [_]Constraint{.{ .rule = .{ .check = sql } }};
+        errdefer self.allocator.free(sql);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        try constraint_mod.giveNames(arena.allocator(), null, table, &checks);
+        checks[0].name = try self.allocator.dupe(u8, checks[0].name);
+        errdefer self.allocator.free(checks[0].name);
+        const old = table.constraints;
+        table.constraints = try std.mem.concat(self.allocator, Constraint, &.{ old, &checks });
+        self.allocator.free(old);
+        return true;
     }
 
     /// Check if a table exists.
@@ -3509,33 +3434,30 @@ test "ColumnType from AST DataType" {
 
 test "ConstraintFlags from AST constraints" {
     const flags1 = constraintFlagsFromAst(&.{
-        .{ .primary_key = .{ .autoincrement = true } },
+        .{ .rule = .{ .primary_key = .{ .autoincrement = true } } },
     });
-    try std.testing.expect(flags1.primary_key);
     try std.testing.expect(flags1.autoincrement);
     try std.testing.expect(flags1.not_null); // implied
 
     const flags2 = constraintFlagsFromAst(&.{
-        .not_null,
-        .unique,
+        .{ .rule = .not_null },
+        .{ .rule = .unique },
     });
-    try std.testing.expect(!flags2.primary_key);
-    try std.testing.expect(flags2.not_null);
-    try std.testing.expect(flags2.unique);
+    try std.testing.expectEqual(ConstraintFlags{ .not_null = true }, flags2);
 }
 
 test "ConstraintFlags bitfield roundtrip" {
     const flags = ConstraintFlags{
-        .primary_key = true,
+        .old_primary_key = true,
         .not_null = true,
-        .unique = false,
+        .old_unique = false,
         .autoincrement = true,
     };
     const byte: u8 = @bitCast(flags);
     const decoded: ConstraintFlags = @bitCast(byte);
-    try std.testing.expect(decoded.primary_key);
+    try std.testing.expect(decoded.old_primary_key);
     try std.testing.expect(decoded.not_null);
-    try std.testing.expect(!decoded.unique);
+    try std.testing.expect(!decoded.old_unique);
     try std.testing.expect(decoded.autoincrement);
 }
 
@@ -3546,21 +3468,21 @@ test "serialize and deserialize table" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "email", .column_type = .text, .flags = .{} },
         .{ .name = "age", .column_type = .integer, .flags = .{} },
     };
 
-    const tc = [_]TableConstraintInfo{
-        .{ .unique = &.{ "email", "name" } },
+    const tc = [_]Constraint{
+        .{ .name = "one_of_each", .rule = .{ .unique = &.{ "email", "name" } } },
     };
 
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &tc,
+        .constraints = &tc,
         .data_root_page_id = 42,
     });
     defer allocator.free(data);
@@ -3573,13 +3495,13 @@ test "serialize and deserialize table" {
     try std.testing.expectEqual(@as(usize, 4), table.columns.len);
     try std.testing.expectEqualStrings("id", table.columns[0].name);
     try std.testing.expectEqual(ColumnType.integer, table.columns[0].column_type);
-    try std.testing.expect(table.columns[0].flags.primary_key);
     try std.testing.expect(table.columns[0].flags.not_null);
     try std.testing.expectEqualStrings("name", table.columns[1].name);
     try std.testing.expectEqual(ColumnType.text, table.columns[1].column_type);
     try std.testing.expectEqualStrings("email", table.columns[2].name);
-    try std.testing.expectEqual(@as(usize, 1), table.table_constraints.len);
-    switch (table.table_constraints[0]) {
+    try std.testing.expectEqual(@as(usize, 1), table.constraints.len);
+    try std.testing.expectEqualStrings("one_of_each", table.constraints[0].name);
+    switch (table.constraints[0].rule) {
         .unique => |cols| {
             try std.testing.expectEqual(@as(usize, 2), cols.len);
             try std.testing.expectEqualStrings("email", cols[0]);
@@ -3595,7 +3517,7 @@ test "serialize empty table" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &.{},
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = 0,
     });
     defer allocator.free(data);
@@ -3606,7 +3528,7 @@ test "serialize empty table" {
     try std.testing.expectEqualStrings("empty", table.name);
     try std.testing.expectEqual(@as(u32, 0), table.data_root_page_id);
     try std.testing.expectEqual(@as(usize, 0), table.columns.len);
-    try std.testing.expectEqual(@as(usize, 0), table.table_constraints.len);
+    try std.testing.expectEqual(@as(usize, 0), table.constraints.len);
 }
 
 test "deserialize invalid data" {
@@ -3627,7 +3549,7 @@ test "serialize and deserialize JSON/JSONB columns" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "data", .column_type = .json, .flags = .{} },
         .{ .name = "metadata", .column_type = .jsonb, .flags = .{ .not_null = true } },
@@ -3637,7 +3559,7 @@ test "serialize and deserialize JSON/JSONB columns" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = 123,
     });
     defer allocator.free(data);
@@ -3672,7 +3594,7 @@ test "serialize and deserialize index with INCLUDE columns" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "email", .column_type = .text, .flags = .{} },
@@ -3692,7 +3614,7 @@ test "serialize and deserialize index with INCLUDE columns" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 42,
     });
@@ -3724,7 +3646,7 @@ test "serialize and deserialize hash index" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "email", .column_type = .text, .flags = .{ .not_null = true } },
     };
@@ -3743,7 +3665,7 @@ test "serialize and deserialize hash index" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 42,
     });
@@ -3769,7 +3691,7 @@ test "serialize and deserialize unique hash index" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "username", .column_type = .text, .flags = .{ .not_null = true } },
     };
@@ -3788,7 +3710,7 @@ test "serialize and deserialize unique hash index" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 50,
     });
@@ -3811,7 +3733,7 @@ test "serialize and deserialize unique btree index" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "ssn", .column_type = .text, .flags = .{ .not_null = true } },
     };
@@ -3830,7 +3752,7 @@ test "serialize and deserialize unique btree index" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 60,
     });
@@ -3871,7 +3793,7 @@ test "backward compatibility: deserialize old format without is_unique and index
     try buf.writer.writeAll("id");
     try buf.writer.writeByte(@backingInt(ColumnType.integer));
     try buf.writer.writeByte(
-        @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
+        @as(u8, @bitCast(ConstraintFlags{ .old_primary_key = true, .not_null = true })),
     );
 
     // Column 2: "name", text, not_null
@@ -3918,7 +3840,7 @@ test "round-trip: multiple indexes with mixed types" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "email", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "age", .column_type = .integer, .flags = .{} },
@@ -3955,7 +3877,7 @@ test "round-trip: multiple indexes with mixed types" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 80,
     });
@@ -3989,7 +3911,7 @@ test "hash index with INCLUDE columns" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "username", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "email", .column_type = .text, .flags = .{} },
@@ -4012,7 +3934,7 @@ test "hash index with INCLUDE columns" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 90,
     });
@@ -4038,7 +3960,7 @@ test "edge case: empty index name" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "data", .column_type = .text, .flags = .{} },
     };
@@ -4057,7 +3979,7 @@ test "edge case: empty index name" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 100,
     });
@@ -4104,7 +4026,7 @@ test "Catalog create and get table" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
     };
@@ -4192,7 +4114,7 @@ test "Catalog listTables returns nothing but tables" {
         .column_type = .integer,
         .flags = .{},
         .default_expr = "1",
-        .check_expr = "id > 0",
+        .generated_expr = "id > 0",
     });
 
     const names = try tc.catalog.listTables(allocator);
@@ -4250,25 +4172,24 @@ test "Catalog createTableFromAst" {
                 .name = "id",
                 .data_type = .type_integer,
                 .constraints = &.{
-                    .{ .primary_key = .{ .autoincrement = true } },
+                    .{ .rule = .{ .primary_key = .{ .autoincrement = true } } },
                 },
             },
             .{
                 .name = "name",
                 .data_type = .type_text,
                 .constraints = &.{
-                    .not_null,
+                    .{ .rule = .not_null },
                 },
             },
             .{
                 .name = "email",
                 .data_type = .type_varchar,
                 .constraints = &.{
-                    .unique,
+                    .{ .rule = .unique },
                 },
             },
         },
-        .table_constraints = &.{},
     };
 
     try tc.catalog.createTableFromAst(&create_stmt);
@@ -4280,13 +4201,15 @@ test "Catalog createTableFromAst" {
     try std.testing.expectEqual(@as(usize, 3), table.columns.len);
     try std.testing.expectEqualStrings("id", table.columns[0].name);
     try std.testing.expectEqual(ColumnType.integer, table.columns[0].column_type);
-    try std.testing.expect(table.columns[0].flags.primary_key);
+    try std.testing.expect(table.columns[0].flags.not_null);
     try std.testing.expect(table.columns[0].flags.autoincrement);
     try std.testing.expectEqualStrings("name", table.columns[1].name);
     try std.testing.expect(table.columns[1].flags.not_null);
     try std.testing.expectEqualStrings("email", table.columns[2].name);
     try std.testing.expectEqual(ColumnType.text, table.columns[2].column_type);
-    try std.testing.expect(table.columns[2].flags.unique);
+    try std.testing.expectEqualStrings("users_pkey", table.constraints[0].name);
+    try std.testing.expectEqualStrings("users_email_key", table.constraints[1].name);
+    try std.testing.expectEqualStrings("users_email_key", table.indexes[1].index_name);
 }
 
 test "Catalog createTableFromAst with IF NOT EXISTS" {
@@ -4318,7 +4241,7 @@ test "Catalog findColumn" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "email", .column_type = .text, .flags = .{} },
@@ -4353,7 +4276,7 @@ test "Catalog multiple tables with constraints" {
         .{ .name = "product_id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "quantity", .column_type = .integer, .flags = .{} },
     }, &.{
-        .{ .primary_key = &.{ "user_id", "product_id" } },
+        .{ .name = "orders_pkey", .rule = .{ .primary_key = &.{ "user_id", "product_id" } } },
     }, 0);
 
     // Table with unique constraint
@@ -4361,20 +4284,20 @@ test "Catalog multiple tables with constraints" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "sku", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "name", .column_type = .text, .flags = .{} },
     }, &.{
-        .{ .unique = &.{"sku"} },
+        .{ .name = "products_sku_key", .rule = .{ .unique = &.{"sku"} } },
     }, 0);
 
     // Verify orders
     const orders = try tc.catalog.getTable("orders");
     defer orders.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), orders.columns.len);
-    try std.testing.expectEqual(@as(usize, 1), orders.table_constraints.len);
-    switch (orders.table_constraints[0]) {
+    try std.testing.expectEqual(@as(usize, 1), orders.constraints.len);
+    switch (orders.constraints[0].rule) {
         .primary_key => |cols| {
             try std.testing.expectEqual(@as(usize, 2), cols.len);
             try std.testing.expectEqualStrings("user_id", cols[0]);
@@ -4387,7 +4310,7 @@ test "Catalog multiple tables with constraints" {
     const products = try tc.catalog.getTable("products");
     defer products.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), products.columns.len);
-    switch (products.table_constraints[0]) {
+    switch (products.constraints[0].rule) {
         .unique => |cols| {
             try std.testing.expectEqual(@as(usize, 1), cols.len);
             try std.testing.expectEqualStrings("sku", cols[0]);
@@ -4998,7 +4921,7 @@ test "Catalog createDomain conflicts with table" {
     defer tc.teardown(allocator);
 
     const cols = [_]ColumnInfo{.{ .name = "id", .column_type = .integer, .flags = .{} }};
-    try tc.catalog.createTable("users", &cols, &[_]TableConstraintInfo{}, 0);
+    try tc.catalog.createTable("users", &cols, &[_]Constraint{}, 0);
 
     try std.testing.expectError(
         CatalogError.TableAlreadyExists,
@@ -7557,7 +7480,7 @@ test "Catalog serialize and deserialize index with INCLUDE columns" {
 
     // Create table with some columns
     const columns = [_]ColumnInfo{
-        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "name", .column_type = .text, .flags = .{} },
         .{ .name = "email", .column_type = .text, .flags = .{} },
         .{ .name = "created_at", .column_type = .timestamp, .flags = .{} },
@@ -7630,7 +7553,7 @@ test "Create index concurrently on empty table succeeds" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "email",
@@ -7663,7 +7586,7 @@ test "Create unique index concurrently detects duplicates on transition to valid
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "email",
@@ -7698,7 +7621,7 @@ test "Index state transitions from building to valid" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "status",
@@ -7734,7 +7657,7 @@ test "Index state transitions from building to invalid on failure" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "email",
@@ -7771,7 +7694,7 @@ test "Query planner ignores building state indexes" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "name",
@@ -7804,7 +7727,7 @@ test "Query planner ignores invalid state indexes" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "email",
@@ -7837,7 +7760,7 @@ test "Drop index on invalid index succeeds" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "username",
@@ -7870,7 +7793,7 @@ test "Index build failure leaves index in invalid state" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "code",
@@ -7907,7 +7830,7 @@ test "Concurrent writes allowed while index is building" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "value",
@@ -7940,7 +7863,7 @@ test "Second CREATE INDEX CONCURRENTLY on same name fails" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "email",
@@ -7972,7 +7895,7 @@ test "Index state persists through serialization/deserialization" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{ .not_null = true },
         },
         .{
             .name = "status",
@@ -7998,7 +7921,7 @@ test "Index state persists through serialization/deserialization" {
     const serialized = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 100,
     });
@@ -8040,7 +7963,7 @@ test "serialize and deserialize IndexInfo with gin_opclass jsonb_ops" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "data", .column_type = .jsonb, .flags = .{} },
     };
@@ -8061,7 +7984,7 @@ test "serialize and deserialize IndexInfo with gin_opclass jsonb_ops" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 42,
     });
@@ -8089,7 +8012,7 @@ test "serialize and deserialize IndexInfo with gin_opclass array_ops" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "tags", .column_type = .array, .flags = .{} },
     };
@@ -8110,7 +8033,7 @@ test "serialize and deserialize IndexInfo with gin_opclass array_ops" {
     const data = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 43,
     });
@@ -8134,7 +8057,7 @@ test "serialize and deserialize IndexInfo with gin_opclass array_ops" {
 test "backward compatibility: every index of a table in the format of v1.0.x" {
     const allocator = std.testing.allocator;
     const columns = [_]ColumnInfo{
-        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "v", .column_type = .text, .flags = .{} },
     };
     const indexes = [_]IndexInfo{
@@ -8149,7 +8072,8 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
         },
         .{ .column_name = "v", .column_index = 1, .root_page_id = 5, .index_type = .hash },
     };
-    // A record of today has a mark before the indexes, and the names of other tables after them.
+    // A record of today has a mark before the indexes, and the names of other tables and of the
+    // constraints after them.
     // Each index has the count of its other columns behind its first one, and a byte more at its
     // end.
     var data: std.ArrayList(u8) = .empty;
@@ -8157,23 +8081,23 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
     const without_indexes = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &.{},
         .data_root_page_id = 2,
     });
     defer allocator.free(without_indexes);
-    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 7]);
+    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 9]);
     try data.appendSlice(allocator, &.{ indexes.len, 0 });
     for (indexes) |index| {
         const table = try table_record.write(allocator, &.{
             .name = "",
             .columns = &columns,
-            .table_constraints = &.{},
+            .constraints = &.{},
             .indexes = &.{index},
             .data_root_page_id = 2,
         });
         defer allocator.free(table);
-        const today = table[without_indexes.len - 2 .. table.len - 2];
+        const today = table[without_indexes.len - 4 .. table.len - 4];
         const count_at = 2 + index.index_name.len + 2 + index.column_name.len + 2;
         try data.appendSlice(allocator, today[0..count_at]);
         try data.appendSlice(allocator, today[count_at + 2 .. today.len - 1]);
@@ -8214,7 +8138,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     try buf.writer.writeAll("id");
     try buf.writer.writeByte(@backingInt(ColumnType.integer));
     try buf.writer.writeByte(
-        @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
+        @as(u8, @bitCast(ConstraintFlags{ .old_primary_key = true, .not_null = true })),
     );
 
     // Column 2: "data", jsonb
@@ -8289,7 +8213,7 @@ test "backward compatibility: an index record without covering_storage" {
     try buf.writer.writeAll("id");
     try buf.writer.writeByte(@backingInt(ColumnType.integer));
     try buf.writer.writeByte(
-        @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
+        @as(u8, @bitCast(ConstraintFlags{ .old_primary_key = true, .not_null = true })),
     );
 
     // Column 2: "name", text
@@ -8361,7 +8285,7 @@ test "backward compatibility: an index record without composite_key" {
     try buf.writer.writeAll("id");
     try buf.writer.writeByte(@backingInt(ColumnType.integer));
     try buf.writer.writeByte(
-        @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
+        @as(u8, @bitCast(ConstraintFlags{ .old_primary_key = true, .not_null = true })),
     );
 
     // Column 2: "value", text
@@ -8421,7 +8345,7 @@ test "Catalog: tables beyond the first schema page are found after a reopen" {
     defer tc.teardown(allocator);
 
     const columns = [_]ColumnInfo{
-        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "description", .column_type = .text, .flags = .{} },
     };
     const table_count = 200;

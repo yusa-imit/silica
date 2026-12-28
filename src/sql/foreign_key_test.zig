@@ -971,13 +971,13 @@ test "a record keeps the foreign keys of a table, and an older one has none" {
     const table: catalog.TableInfo = .{
         .name = "t",
         .columns = &.{.{ .name = "a", .column_type = .integer, .flags = .{} }},
-        .table_constraints = &.{.{ .foreign_key = .{
+        .constraints = &.{.{ .name = "a_is_a_p", .rule = .{ .foreign_key = .{
             .columns = &.{"a"},
             .parent = "p",
             .parent_columns = &.{"id"},
             .on_delete = .set_default,
             .on_update = .cascade,
-        } }},
+        } } }},
         .data_root_page_id = 7,
         .children = &.{ "one", "two" },
     };
@@ -995,13 +995,14 @@ test "a record keeps the foreign keys of a table, and an older one has none" {
     }
 
     var plain = table;
-    plain.table_constraints = &.{};
+    plain.constraints = &.{};
     plain.children = &.{};
     const new = try table_record.write(gpa, &plain);
     defer gpa.free(new);
-    // Before the end are the version, the number of the indexes, and that of the children.
-    const old = new[0 .. new.len - 2];
-    try testing.expectEqual(2, old[old.len - 3]);
+    // Before the end are the version and the numbers of the indexes, the children and the names of
+    // the constraints.
+    const old = new[0 .. new.len - 4];
+    try testing.expectEqual(3, old[old.len - 3]);
     old[old.len - 3] = 1;
     const read = try table_record.read(gpa, "t", old);
     defer read.deinit(gpa);

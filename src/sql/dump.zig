@@ -19,7 +19,8 @@ const Value = @import("executor.zig").Value;
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Database = engine.Database;
-const TableConstraintInfo = catalog.TableConstraintInfo;
+const Constraint = catalog.Constraint;
+const constraint_mod = @import("constraint.zig");
 const TableInfo = catalog.TableInfo;
 
 pub const Dump = struct {
@@ -82,7 +83,7 @@ pub const Dump = struct {
         defer exclusive.release();
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
-        try self.writeDefinition(&table, table.table_constraints);
+        try self.writeDefinition(&table, table.constraints);
         try self.writeIndexes(&table);
     }
 
@@ -106,10 +107,10 @@ pub const Dump = struct {
     fn withoutForeignKeys(
         self: *Dump,
         table: *const TableInfo,
-    ) Allocator.Error![]const TableConstraintInfo {
-        var constraints: std.ArrayList(TableConstraintInfo) = .empty;
-        for (table.table_constraints) |constraint| {
-            if (constraint == .foreign_key) continue;
+    ) Allocator.Error![]const Constraint {
+        var constraints: std.ArrayList(Constraint) = .empty;
+        for (table.constraints) |constraint| {
+            if (constraint.rule == .foreign_key) continue;
             try constraints.append(self.arena.allocator(), constraint);
         }
         return constraints.items;
@@ -120,18 +121,18 @@ pub const Dump = struct {
         self.object = name;
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
-        for (table.table_constraints) |constraint| {
-            if (constraint != .foreign_key) continue;
+        for (table.constraints) |*constraint| {
+            if (constraint.rule != .foreign_key) continue;
             try self.out.writeAll("ALTER TABLE ");
             try self.writeName(table.name);
-            try self.out.writeAll(" ADD ");
-            try self.writeForeignKey(&constraint.foreign_key);
+            try self.out.writeAll(" ADD");
+            try self.writeConstraint(&table, constraint);
             try self.out.writeAll(";\n");
         }
     }
 
     fn writeForeignKey(self: *Dump, key: *const catalog.ForeignKey) !void {
-        try self.out.writeAll("FOREIGN KEY ");
+        try self.out.writeAll(" FOREIGN KEY ");
         try self.writeNames(key.columns);
         try self.out.writeAll(" REFERENCES ");
         try self.writeName(key.parent);
@@ -153,43 +154,91 @@ pub const Dump = struct {
     fn writeDefinition(
         self: *Dump,
         table: *const TableInfo,
-        constraints: []const TableConstraintInfo,
+        constraints: []const Constraint,
     ) !void {
         try self.out.writeAll("CREATE TABLE ");
         try self.writeName(table.name);
         try self.out.writeAll(" (\n");
-        const count = table.columns.len + constraints.len;
+        var rest: []const Constraint = constraints;
         for (table.columns, 1..) |*column, number| {
-            try self.writeColumn(column);
-            try self.out.writeAll(if (number < count) ",\n" else "\n");
+            rest = try self.writeColumn(table, column, rest);
+            const is_last = number == table.columns.len and rest.len == 0;
+            try self.out.writeAll(if (is_last) "\n" else ",\n");
         }
-        for (constraints, table.columns.len + 1..) |constraint, number| {
-            switch (constraint) {
-                .primary_key => try self.out.writeAll("  PRIMARY KEY "),
-                .unique => try self.out.writeAll("  UNIQUE "),
-                .check => |sql| try self.writeExpression("  CHECK (", sql, ")"),
-                .foreign_key => |*key| {
-                    try self.out.writeAll("  ");
-                    try self.writeForeignKey(key);
-                },
-            }
-            if (constraint.keyColumns()) |names| try self.writeNames(names);
-            try self.out.writeAll(if (number < count) ",\n" else "\n");
+        for (rest, 1..) |*constraint, number| {
+            try self.out.writeAll(" ");
+            try self.writeConstraint(table, constraint);
+            try self.out.writeAll(if (number == rest.len) "\n" else ",\n");
         }
         try self.out.writeAll(");\n");
         for (table.columns) |*column| {
-            if (isSerial(column) and !column.flags.not_null) {
+            if (column.flags.autoincrement and !column.flags.not_null) {
                 try self.writeAlterColumn(table, column);
                 try self.out.writeAll("DROP NOT NULL;\n");
             }
         }
     }
 
-    fn writeColumn(self: *Dump, column: *const ColumnInfo) !void {
+    /// With a blank before it. The name is there if it is not the one that a new database would
+    /// give.
+    fn writeConstraint(
+        self: *Dump,
+        table: *const TableInfo,
+        constraint: *const Constraint,
+    ) !void {
+        try self.writeConstraintName(table, constraint);
+        switch (constraint.rule) {
+            .primary_key => try self.out.writeAll(" PRIMARY KEY "),
+            .unique => try self.out.writeAll(" UNIQUE "),
+            .check => |sql| try self.writeExpression(" CHECK (", sql, ")"),
+            .foreign_key => |*key| try self.writeForeignKey(key),
+        }
+        if (constraint.keyColumns()) |names| try self.writeNames(names);
+    }
+
+    fn writeConstraintName(
+        self: *Dump,
+        table: *const TableInfo,
+        constraint: *const Constraint,
+    ) !void {
+        const arena = self.arena.allocator();
+        const made = try constraint_mod.madeName(arena, table, &constraint.rule, 0);
+        if (std.mem.eql(u8, constraint.name, made)) return;
+        try self.out.writeAll(" CONSTRAINT ");
+        try self.writeName(constraint.name);
+    }
+
+    /// Whether the constraint is of this kind and can stand behind the column.
+    fn isBehind(
+        table: *const TableInfo,
+        column: *const ColumnInfo,
+        constraints: []const Constraint,
+        kind: std.meta.Tag(Constraint.Rule),
+    ) bool {
+        if (constraints.len == 0 or constraints[0].rule != kind) return false;
+        const only = switch (constraints[0].rule) {
+            .primary_key, .unique => |names| if (names.len == 1) names[0] else return false,
+            .check => |sql| constraint_mod.onlyColumn(table, sql),
+            .foreign_key => return false,
+        };
+        return std.ascii.eqlIgnoreCase(only, column.name);
+    }
+
+    /// Writes a column with the constraints that can stand behind it, as long as these come first,
+    /// so that they keep their order. Returns the others.
+    fn writeColumn(
+        self: *Dump,
+        table: *const TableInfo,
+        column: *const ColumnInfo,
+        constraints: []const Constraint,
+    ) ![]const Constraint {
         const flags = column.flags;
+        const has_key = isBehind(table, column, constraints, .primary_key);
+        const is_serial = flags.autoincrement and !has_key;
+        var rest = constraints;
         const lost = [_]struct { bool, []const u8 }{
             .{ flags.has_default and column.default_expr.len == 0, "DEFAULT" },
-            .{ flags.has_check and column.check_expr.len == 0, "CHECK" },
+            .{ flags.old_check, "CHECK" },
             .{ flags.is_generated and column.generated_expr.len == 0, "GENERATED" },
         };
         for (lost) |clause| if (clause[0]) try self.out.print(
@@ -199,29 +248,33 @@ pub const Dump = struct {
 
         try self.out.writeAll("  ");
         try self.writeName(column.name);
-        if (isSerial(column)) {
+        if (is_serial) {
             try self.out.writeAll(" SERIAL");
         } else if (column.column_type != .untyped) {
             try self.out.writeAll(" ");
             try self.writeType(column.column_type, column.modifier);
         }
-        if (flags.primary_key) try self.out.writeAll(" PRIMARY KEY");
-        if (flags.primary_key and flags.autoincrement) try self.out.writeAll(" AUTOINCREMENT");
-        const is_implied = flags.primary_key or isSerial(column);
-        if (flags.not_null and !is_implied) try self.out.writeAll(" NOT NULL");
-        if (flags.unique) try self.out.writeAll(" UNIQUE");
+        if (has_key) {
+            try self.writeConstraintName(table, &rest[0]);
+            try self.out.writeAll(" PRIMARY KEY");
+            if (flags.autoincrement) try self.out.writeAll(" AUTOINCREMENT");
+            rest = rest[1..];
+        }
+        if (flags.not_null and !has_key and !is_serial) try self.out.writeAll(" NOT NULL");
+        while (isBehind(table, column, rest, .unique)) : (rest = rest[1..]) {
+            try self.writeConstraintName(table, &rest[0]);
+            try self.out.writeAll(" UNIQUE");
+        }
         if (standsAlone(column.default_expr)) {
             try self.writeExpression(" DEFAULT ", column.default_expr, "");
         } else {
             try self.writeExpression(" DEFAULT (", column.default_expr, ")");
         }
-        try self.writeExpression(" CHECK (", column.check_expr, ")");
+        while (isBehind(table, column, rest, .check)) : (rest = rest[1..]) {
+            try self.writeConstraint(table, &rest[0]);
+        }
         try self.writeExpression(" GENERATED ALWAYS AS (", column.generated_expr, ") STORED");
-    }
-
-    /// Whether SERIAL stands for the type of a column.
-    fn isSerial(column: *const ColumnInfo) bool {
-        return column.flags.autoincrement and !column.flags.primary_key;
+        return rest;
     }
 
     fn writeType(
@@ -258,7 +311,7 @@ pub const Dump = struct {
     fn writeIndexes(self: *Dump, table: *const TableInfo) !void {
         for (table.indexes) |index| {
             // PRIMARY KEY and UNIQUE make theirs.
-            if (index.index_name.len == 0) continue;
+            if (table.isOfConstraint(&index)) continue;
             try self.out.writeAll(if (index.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
             try self.writeName(index.index_name);
             try self.out.writeAll(" ON ");
@@ -756,7 +809,8 @@ fn dumpText(db: *Database) ![]u8 {
     return text.toOwnedSlice();
 }
 
-/// Both catalogs have the same objects with the same definitions. Only the pages differ.
+/// Both catalogs have the same objects with the same definitions. Only the pages differ, and the
+/// order of the constraints and indexes, which are new behind ALTER TABLE.
 fn expectSameCatalog(a: *Database, b: *Database) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -778,10 +832,22 @@ fn expectSameCatalog(a: *Database, b: *Database) !void {
                 const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
                 for (indexes) |*index| index.root_page_id = 0;
                 table.indexes = indexes;
+                sortByName(catalog.IndexInfo, "index_name", indexes);
+                const constraints = try arena.dupe(catalog.Constraint, table.constraints);
+                table.constraints = constraints;
+                sortByName(catalog.Constraint, "name", constraints);
             }
             try testing.expectEqualDeep(table_a, table_b);
         }
     }
+}
+
+fn sortByName(comptime T: type, comptime field: []const u8, items: []T) void {
+    std.mem.sort(T, items, {}, struct {
+        fn isBefore(_: void, a: T, b: T) bool {
+            return std.mem.lessThan(u8, @field(a, field), @field(b, field));
+        }
+    }.isBefore);
 }
 
 /// Load the dump of a database into an empty one, and compare the two.
@@ -809,6 +875,22 @@ test "a dump makes constraints and indexes of several columns again" {
         \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
         \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
         \\
+    );
+}
+
+test "a dump keeps the names of constraints" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (a INTEGER CONSTRAINT "The key" PRIMARY KEY, b INTEGER,
+        \\  CONSTRAINT pair UNIQUE (a, b), CONSTRAINT small CHECK (b < 9), CHECK (b > 0));
+        \\CREATE TABLE u (a INTEGER CONSTRAINT up REFERENCES t, b INTEGER REFERENCES t);
+        \\INSERT INTO t VALUES (1, 2);
+        \\INSERT INTO u VALUES (1, 1);
+        \\ALTER TABLE t RENAME TO s;
+        \\ALTER TABLE s ADD CHECK (a > 0);
+        \\ALTER TABLE s ADD UNIQUE (b);
+        \\ALTER TABLE s DROP CONSTRAINT pair;
+        \\ALTER TABLE u ADD PRIMARY KEY (b);
+        \\ALTER TABLE u RENAME CONSTRAINT u_pkey TO by_b;
     );
 }
 

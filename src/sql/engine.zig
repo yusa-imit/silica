@@ -123,6 +123,7 @@ const ValuesOp = executor_mod.ValuesOp;
 const MaterializedOp = executor_mod.MaterializedOp;
 const with_query = @import("with_query.zig");
 const table_record = @import("table_record.zig");
+const constraint_mod = @import("constraint.zig");
 const table_rules = @import("table_rules.zig");
 const using_mod = @import("using.zig");
 const upgrade = @import("upgrade.zig");
@@ -2330,7 +2331,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: *const ast_mod.CreateTableStmt,
     ) EngineError!void {
-        if (self.catalog.tableExists(stmt.name) catch |err| return catalogError(err)) {
+        if (try constraint_mod.isRelation(self, stmt.name)) {
             return if (!stmt.if_not_exists) self.tableExists(stmt.name);
         }
         try self.checkStatement(.{ .create_table = stmt.* });
@@ -2338,6 +2339,11 @@ pub const Database = struct {
         for (stmt.columns) |*column| _ = try self.checkedDefault(arena, column);
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        if (foreign_keys.len > 0) {
+            const table = try self.openTable(stmt.name);
+            defer table.deinit(self.allocator);
+            try foreign_key.giveNames(self, arena.allocator(), &table, foreign_keys);
+        }
         try foreign_key.add(self, arena.allocator(), stmt.name, foreign_keys);
     }
 
@@ -4030,7 +4036,14 @@ pub const Database = struct {
     };
 
     /// The condition of a CHECK, and the text that the table has of it.
-    pub const Check = struct { expr: *const ast_mod.Expr, sql: []const u8 };
+    pub const Check = struct {
+        expr: *const ast_mod.Expr,
+        name: []const u8,
+
+        fn isBefore(_: void, a: Check, b: Check) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    };
 
     pub const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
 
@@ -4070,21 +4083,19 @@ pub const Database = struct {
             if (column.default_expr.len > 0) {
                 defaults[i] = try self.storedExpr(arena, &table, &.{}, column.default_expr);
             }
-            if (column.flags.has_check and column.check_expr.len > 0) {
-                const expr = try self.storedExpr(arena, &table, &.{}, column.check_expr);
-                try checks.append(arena.allocator(), .{ .expr = expr, .sql = column.check_expr });
-            }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
                 const expr = try self.storedExpr(arena, &table, &.{}, column.generated_expr);
                 try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
             }
         };
 
-        if (command.kind != .delete) for (table.table_constraints) |constraint| {
-            if (constraint != .check) continue;
-            const expr = try self.storedExpr(arena, &table, &.{}, constraint.check);
-            try checks.append(arena.allocator(), .{ .expr = expr, .sql = constraint.check });
+        if (command.kind != .delete) for (table.constraints) |constraint| {
+            if (constraint.rule != .check) continue;
+            const expr = try self.storedExpr(arena, &table, &.{}, constraint.rule.check);
+            try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
         };
+        // A row that breaks more than one is an error with the first name, as in PostgreSQL.
+        std.mem.sort(Check, checks.items, {}, Check.isBefore);
 
         const policies = try policy_mod.forWrite(self, arena, table.name, command);
         var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
@@ -4301,7 +4312,7 @@ pub const Database = struct {
 
     /// Whether a condition is true for a row. Null is unknown. Any error in it is an error of the
     /// statement.
-    fn truthOf(
+    pub fn truthOf(
         self: *Database,
         gpa: Allocator,
         condition: *const ast_mod.Expr,
@@ -4329,7 +4340,7 @@ pub const Database = struct {
     }
 
     /// A row to evaluate expressions with. It must not be changed or freed.
-    fn borrowedRow(gpa: Allocator, names: []const []const u8, values: []const Value) Row {
+    pub fn borrowedRow(gpa: Allocator, names: []const []const u8, values: []const Value) Row {
         std.debug.assert(names.len == values.len);
         return .{ .columns = names, .values = @constCast(values), .allocator = gpa };
     }
@@ -4466,12 +4477,12 @@ pub const Database = struct {
         for (target.checks) |check| {
             // Unknown is no violation, as in the SQL standard.
             if (try self.truthOf(gpa, check.expr, &row) == false) {
-                return self.breaksCheck(table.name, check.sql);
+                return self.breaksCheck(table.name, check.name);
             }
         }
         if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) {
-                const text = "a new row violates the CHECK OPTION of the view \"{s}\"";
+                const text = "new row violates check option for view \"{s}\"";
                 return self.fail(EngineError.CheckOptionViolation, "", text, .{target.named});
             }
         };
@@ -4479,14 +4490,29 @@ pub const Database = struct {
     }
 
     fn isNull(self: *Database, table: []const u8, column: []const u8) EngineError {
-        const text = "NULL in column \"{s}\" of \"{s}\", which is NOT NULL";
-        return self.fail(EngineError.ConstraintViolation, "", text, .{ column, table });
+        const err = self.fail(
+            EngineError.ConstraintViolation,
+            "",
+            "null value in column \"{s}\" of relation \"{s}\" violates not-null constraint",
+            .{ column, table },
+        );
+        self.detail.about(.{ .table = table, .column = column });
+        return err;
     }
 
-    fn breaksCheck(self: *Database, table: []const u8, check: []const u8) EngineError {
-        const text = "a row of \"{s}\" violates CHECK ({s})";
-        const args = .{ table, failure_mod.shortened(check) };
-        return self.fail(EngineError.CheckConstraintViolation, "", text, args);
+    /// As `isNull`, for a row that was there before its column got NOT NULL.
+    fn hasNull(self: *Database, table: []const u8, column: []const u8) EngineError {
+        const text = "column \"{s}\" of relation \"{s}\" contains null values";
+        const err = self.fail(EngineError.ConstraintViolation, "", text, .{ column, table });
+        self.detail.about(.{ .table = table, .column = column });
+        return err;
+    }
+
+    fn breaksCheck(self: *Database, table: []const u8, name: []const u8) EngineError {
+        const text = "new row for relation \"{s}\" violates check constraint \"{s}\"";
+        const err = self.fail(EngineError.CheckConstraintViolation, "", text, .{ table, name });
+        self.detail.about(.{ .table = table, .constraint = name });
+        return err;
     }
 
     pub fn checkPolicies(
@@ -4499,7 +4525,7 @@ pub const Database = struct {
         const row = borrowedRow(gpa, target.names, values);
         for (policies) |condition| {
             if (!try self.isTrue(gpa, condition, &row)) {
-                const text = "a new row violates a row security policy of \"{s}\"";
+                const text = "new row violates row-level security policy for table \"{s}\"";
                 return self.fail(EngineError.RlsPolicyViolation, "", text, .{target.table.name});
             }
         }
@@ -4687,8 +4713,8 @@ pub const Database = struct {
         header: RowHeader,
     ) !void {
         for (table_info.indexes) |idx| {
-            if (try self.hasValue(table_info, idx, vals)) {
-                return self.duplicateKey(table_info, &idx, vals);
+            if (try self.hasValue(idx, vals)) {
+                return self.duplicateKey(table_info, &idx, vals, .writing_row);
             }
             try self.insertIndexEntry(table_info, idx, vals, row_key, header);
         }
@@ -4730,23 +4756,13 @@ pub const Database = struct {
         return table_index.keyOf(self.allocator, self.pages, values, values.len);
     }
 
-    /// Whether two rows may not have the same values.
-    pub fn isUniqueIndex(table_info: *const TableInfo, idx: catalog_mod.IndexInfo) bool {
-        // CREATE INDEX of today refuses a unique index that only lists what is in the values.
-        if (!idx.hasRowEntries()) return false;
-        if (idx.is_unique) return true;
-        // v1.0.x did not say so for the index of a PRIMARY KEY.
-        return idx.index_name.len == 0 and table_info.columns[idx.column_index].flags.primary_key;
-    }
-
     /// Whether there is a row already with the values that `vals` have in a unique index.
     fn hasValue(
         self: *Database,
-        table_info: *const catalog_mod.TableInfo,
         idx: catalog_mod.IndexInfo,
         vals: []const Value,
     ) !bool {
-        if (!isUniqueIndex(table_info, idx)) return false;
+        if (!idx.allowsOne()) return false;
         const row_key = try self.findEqualRow(idx, vals) orelse return false;
         self.allocator.free(row_key);
         return true;
@@ -4768,28 +4784,48 @@ pub const Database = struct {
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         vals: []const Value,
-        /// The columns that ON CONFLICT names. Null means those of any index.
-        conflict_target: ?[]const []const u8,
+        /// Null means any index.
+        conflict_target: ?ast_mod.ConflictTarget,
     ) !?[]u8 {
         for (table_info.indexes) |idx| {
-            if (!isUniqueIndex(table_info, idx)) continue;
-            if (conflict_target) |names| if (!isIndexOf(table_info, idx, names)) continue;
+            if (!isTarget(table_info, idx, conflict_target)) continue;
             if (try self.findEqualRow(idx, vals)) |row_key| return row_key;
         }
         return null;
     }
 
-    /// The columns after ON CONFLICT have to be those of a unique index. Otherwise the clause would
-    /// say nothing about the rows that are there.
+    fn isTarget(
+        table: *const TableInfo,
+        index: catalog_mod.IndexInfo,
+        conflict_target: ?ast_mod.ConflictTarget,
+    ) bool {
+        if (!index.allowsOne()) return false;
+        return switch (conflict_target orelse return true) {
+            .columns => |names| isIndexOf(table, index, names),
+            .constraint => |name| std.mem.eql(u8, index.index_name, name),
+        };
+    }
+
+    /// The columns after ON CONFLICT have to be those of a unique index, and the constraint one
+    /// that has an index. Otherwise the clause would say nothing about the rows that are there.
     pub fn checkConflictTarget(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
-        conflict_target: ?[]const []const u8,
+        conflict_target: ?ast_mod.ConflictTarget,
     ) EngineError!void {
-        const names = conflict_target orelse return;
-        for (table_info.indexes) |idx| {
-            if (isUniqueIndex(table_info, idx) and isIndexOf(table_info, idx, names)) return;
+        const target = conflict_target orelse return;
+        if (target == .constraint) {
+            const name = target.constraint;
+            const constraint = table_info.findConstraint(name) orelse {
+                const text = "constraint \"{s}\" for table \"{s}\" does not exist";
+                return self.refuse("42704", name, text, .{ name, table_info.name });
+            };
+            if (constraint.keyColumns() != null) return;
+            const text = "constraint in ON CONFLICT clause has no associated index";
+            return self.refuse("42809", name, text, .{});
         }
+        for (table_info.indexes) |idx| if (isTarget(table_info, idx, target)) return;
+        const names = target.columns;
         const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
         const part = if (names.len > 0) names[0] else "";
         return self.refuse("42P10", part, text, .{table_info.name});
@@ -5030,8 +5066,8 @@ pub const Database = struct {
     ) !void {
         for (table_info.indexes) |idx| {
             if (try self.indexEntryStays(idx, update)) continue;
-            if (try self.hasValue(table_info, idx, update.new_values)) {
-                return self.duplicateKey(table_info, &idx, update.new_values);
+            if (try self.hasValue(idx, update.new_values)) {
+                return self.duplicateKey(table_info, &idx, update.new_values, .writing_row);
             }
             try self.insertIndexEntry(
                 table_info,
@@ -5620,7 +5656,22 @@ pub const Database = struct {
     ) EngineError!void {
         return switch (action.*) {
             .add_column => |*add| self.addColumn(arena, table, &add.col_def, add.if_not_exists),
-            .add_foreign_key => |definition| self.addForeignKey(arena, table, definition),
+            .add_constraint => |*definition| constraint_mod.add(self, arena, table, definition),
+            .drop_constraint => |named| constraint_mod.drop(
+                self,
+                arena.allocator(),
+                table,
+                named.name,
+                named.if_exists,
+                named.cascade,
+            ),
+            .rename_constraint => |names| constraint_mod.rename(
+                self,
+                arena.allocator(),
+                table,
+                names.old_name,
+                names.new_name,
+            ),
             .drop_column => |drop| self.dropColumn(arena, table, drop.name, drop.if_exists),
             .rename_column => |names| self.renameColumn(
                 arena,
@@ -5673,10 +5724,6 @@ pub const Database = struct {
         const gpa = arena.allocator();
         const column: catalog_mod.ColumnInfo = .fromAst(definition);
         const flags = column.flags;
-        if (flags.primary_key) {
-            const text = "adding a PRIMARY KEY to a table is not supported";
-            return self.refuse("0A000", definition.name, text, .{});
-        }
         const index: u16 = @intCast(table.columns.len);
         var altered = table.*;
         altered.columns = try std.mem.concat(
@@ -5685,20 +5732,12 @@ pub const Database = struct {
             &.{ table.columns, &.{column} },
         );
         try table_rules.checkColumn(self, arena, &altered, definition);
-        if (flags.unique) {
-            const unique: catalog_mod.IndexInfo = .{
-                .column_name = column.name,
-                .column_index = index,
-                .root_page_id = 0, // `rewriteTable` makes the index.
-                .is_unique = true,
-            };
-            altered.indexes = try std.mem.concat(
-                gpa,
-                catalog_mod.IndexInfo,
-                &.{ table.indexes, &.{unique} },
-            );
-        }
+        const added_constraints =
+            try constraint_mod.ofNewColumn(self, gpa, &altered, definition);
+        altered.constraints = added_constraints.constraints;
+        altered.indexes = added_constraints.indexes; // `rewriteTable` makes the new ones.
         const keys = try foreign_key.ofColumn(self, gpa, &altered, definition);
+        try foreign_key.giveNames(self, gpa, &altered, keys);
         const foreign_keys: foreign_key.Added = try .init(self, gpa, &altered, keys);
         defer foreign_keys.deinit(self);
         const added: AddedColumn = .{
@@ -5708,18 +5747,13 @@ pub const Database = struct {
                 try self.storedExpr(arena, table, &.{}, column.generated_expr)
             else
                 null,
-            .checks = try self.addedChecks(arena, &altered, definition),
+            .checks = try self.checksOf(arena, &altered, added_constraints.new),
             .foreign_keys = foreign_keys,
         };
-        altered.table_constraints = try std.mem.concat(
-            gpa,
-            catalog_mod.TableConstraintInfo,
-            &.{ table.table_constraints, try catalog_mod.moreChecks(gpa, definition) },
-        );
 
         // A row without a value for the last columns has NULL there.
         const is_null_everywhere = !flags.has_default and !flags.is_generated and
-            !flags.autoincrement and !flags.not_null and !flags.has_check and !flags.unique;
+            !flags.autoincrement and !flags.not_null and added_constraints.new.len == 0;
         if (is_null_everywhere) {
             self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
         } else {
@@ -5731,38 +5765,17 @@ pub const Database = struct {
         try foreign_key.add(self, gpa, table.name, keys);
     }
 
-    /// The rows that are there have to follow the new foreign key.
-    fn addForeignKey(
+    fn checksOf(
         self: *Database,
         arena: *AstArena,
         table: *const catalog_mod.TableInfo,
-        definition: ast_mod.ForeignKey,
-    ) EngineError!void {
-        const gpa = arena.allocator();
-        const keys = [_]catalog_mod.ForeignKey{
-            try foreign_key.resolve(self, gpa, table, definition),
-        };
-        const added: foreign_key.Added = try .init(self, gpa, table, &keys);
-        defer added.deinit(self);
-        var scan: RowScan = undefined;
-        try scan.init(self, table);
-        defer scan.deinit();
-        while (try scan.next()) |row| try added.check(self, scan.scratch.allocator(), row.values);
-        try foreign_key.add(self, gpa, table.name, &keys);
-    }
-
-    fn addedChecks(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        definition: *const ast_mod.ColumnDef,
+        constraints: []const catalog_mod.Constraint,
     ) EngineError![]const Check {
         var checks: std.ArrayList(Check) = .empty;
-        for (definition.constraints) |constraint| {
-            if (constraint != .check) continue;
-            const sql = constraint.check.sql;
-            const expr = try self.storedExpr(arena, table, &.{}, sql);
-            try checks.append(arena.allocator(), .{ .expr = expr, .sql = sql });
+        for (constraints) |constraint| {
+            if (constraint.rule != .check) continue;
+            const expr = try self.storedExpr(arena, table, &.{}, constraint.rule.check);
+            try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
         }
         return checks.items;
     }
@@ -5776,9 +5789,10 @@ pub const Database = struct {
     ) EngineError!?*const ast_mod.Expr {
         const column: catalog_mod.ColumnInfo = .fromAst(definition);
         for (definition.constraints) |constraint| {
-            if (constraint != .default) continue;
-            try self.checkDefault(arena.allocator(), &column, constraint.default.expr);
-            return constraint.default.expr;
+            if (constraint.rule != .default) continue;
+            const expr = constraint.rule.default.expr;
+            try self.checkDefault(arena.allocator(), &column, expr);
+            return expr;
         }
         return null;
     }
@@ -5849,9 +5863,8 @@ pub const Database = struct {
         var sources: std.ArrayList(?u16) = .empty;
         for (table.columns, 0..) |column, i| {
             if (i == dropped) continue;
-            // They would fail for every new row.
-            for ([_][]const u8{ column.generated_expr, column.check_expr }) |sql| {
-                if (!namesColumn(sql, name)) continue;
+            // It would fail for every new row.
+            if (namesColumn(column.generated_expr, name)) {
                 const text = "the expression of column \"{s}\" needs column \"{s}\"";
                 return self.refuse("2BP01", name, text, .{ column.name, name });
             }
@@ -5861,22 +5874,22 @@ pub const Database = struct {
 
         var altered = table.*;
         altered.columns = columns.items;
-        altered.table_constraints = try constraintsWithout(gpa, table.table_constraints, name);
+        altered.constraints = try constraintsWithout(gpa, table.constraints, name);
         altered.indexes = try indexesWithout(gpa, table.indexes, dropped, name);
         try self.rewriteTable(arena, table, altered, sources.items, null);
         self.catalog.deleteColumnEntries(table.name, table.columns[dropped].name) catch |err|
             return catalogError(err);
-        try foreign_key.forget(self, gpa, table, altered.table_constraints);
+        try foreign_key.forget(self, gpa, table, altered.constraints);
     }
 
     fn constraintsWithout(
         gpa: Allocator,
-        constraints: []const catalog_mod.TableConstraintInfo,
+        constraints: []const catalog_mod.Constraint,
         column: []const u8,
-    ) Allocator.Error![]const catalog_mod.TableConstraintInfo {
-        var rest: std.ArrayList(catalog_mod.TableConstraintInfo) = .empty;
+    ) Allocator.Error![]const catalog_mod.Constraint {
+        var rest: std.ArrayList(catalog_mod.Constraint) = .empty;
         for (constraints) |constraint| {
-            const needs_it = switch (constraint) {
+            const needs_it = switch (constraint.rule) {
                 .primary_key, .unique => |names| hasName(names, column),
                 .check => |sql| namesColumn(sql, column),
                 .foreign_key => |*key| hasName(key.columns, column),
@@ -6007,12 +6020,12 @@ pub const Database = struct {
             const added = self.added orelse return;
             const column = &self.new.columns[added.index];
             if (column.flags.not_null and values[added.index] == .null_value) {
-                return self.db.isNull(self.new.name, column.name);
+                return self.db.hasNull(self.new.name, column.name);
             }
             const row = borrowedRow(gpa, self.names, values);
             for (added.checks) |check| {
                 if (try self.db.truthOf(gpa, check.expr, &row) == false) {
-                    return self.db.breaksCheck(self.new.name, check.sql);
+                    return constraint_mod.isBroken(self.db, self.new.name, check.name);
                 }
             }
             try added.foreign_keys.check(self.db, gpa, values);
@@ -6041,8 +6054,8 @@ pub const Database = struct {
                 column.flags.not_null = true;
             },
             .drop_not_null => {
-                if (column.flags.primary_key) {
-                    const text = "column \"{s}\" is the PRIMARY KEY, which has no NULL";
+                if (hasName(table.primaryKey() orelse &.{}, name)) {
+                    const text = "column \"{s}\" is in a primary key";
                     return self.refuse("42P16", name, text, .{name});
                 }
                 column.flags.not_null = false;
@@ -6084,7 +6097,7 @@ pub const Database = struct {
         defer scan.deinit();
         while (try scan.next()) |stored| {
             if (stored.values[column] == .null_value) {
-                return self.isNull(table.name, table.columns[column].name);
+                return self.hasNull(table.name, table.columns[column].name);
             }
         }
     }
@@ -6124,10 +6137,9 @@ pub const Database = struct {
         columns[renamed].name = new_name;
         for (columns) |*column| {
             column.generated_expr = try renameInSql(gpa, column.generated_expr, old_name, new_name);
-            column.check_expr = try renameInSql(gpa, column.check_expr, old_name, new_name);
         }
-        const constraints = try gpa.dupe(catalog_mod.TableConstraintInfo, table.table_constraints);
-        for (constraints) |*constraint| switch (constraint.*) {
+        const constraints = try gpa.dupe(catalog_mod.Constraint, table.constraints);
+        for (constraints) |*constraint| switch (constraint.rule) {
             inline .primary_key, .unique => |*names| {
                 names.* = try renameInNames(gpa, names.*, old_name, new_name);
             },
@@ -6145,7 +6157,7 @@ pub const Database = struct {
 
         var altered = table.*;
         altered.columns = columns;
-        altered.table_constraints = constraints;
+        altered.constraints = constraints;
         altered.indexes = indexes;
         self.storeRenamedColumn(&altered, table.columns[renamed].name, new_name) catch |err|
             return catalogError(err);
@@ -6182,9 +6194,7 @@ pub const Database = struct {
         table: *const catalog_mod.TableInfo,
         new_name: []const u8,
     ) EngineError!void {
-        const is_taken = self.catalog.tableExists(new_name) catch |err| return catalogError(err);
-        const is_view = self.catalog.viewExists(new_name) catch |err| return catalogError(err);
-        if (is_taken or is_view) return self.tableExists(new_name);
+        if (try constraint_mod.isRelation(self, new_name)) return self.tableExists(new_name);
         // Triggers and policies name their table. Without them, the table would lose its rules.
         const has_rules = self.catalog.hasRules(gpa, table.name) catch |err|
             return catalogError(err);
@@ -6234,7 +6244,7 @@ pub const Database = struct {
         }
     };
 
-    fn namesColumn(sql: []const u8, column: []const u8) bool {
+    pub fn namesColumn(sql: []const u8, column: []const u8) bool {
         var names: ColumnNames = .init(sql);
         return names.next(column) != null;
     }
@@ -6620,7 +6630,7 @@ pub const Database = struct {
         return self.fail(EngineError.TableNotFound, name, text, .{name});
     }
 
-    fn tableExists(self: *Database, name: []const u8) EngineError {
+    pub fn tableExists(self: *Database, name: []const u8) EngineError {
         const err = EngineError.TableAlreadyExists;
         return self.fail(err, name, "relation \"{s}\" already exists", .{name});
     }
@@ -6635,6 +6645,7 @@ pub const Database = struct {
         table: *const TableInfo,
         index: *const catalog_mod.IndexInfo,
         row: []const Value,
+        when: enum { writing_row, making_index },
     ) EngineError {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
@@ -6645,15 +6656,29 @@ pub const Database = struct {
             name.* = table.columns[index.columnAt(i)].name;
             value.* = row[index.columnAt(i)];
         }
-        const err = EngineError.UniqueConstraintViolation;
         const key: KeyText = try .init(arena.allocator(), names, values);
-        if (index.index_name.len == 0) {
-            const text = "duplicate key: \"{s}\" has a row with {f} already";
-            return self.fail(err, "", text, .{ table.name, key });
+        const name = index.index_name;
+        const violation = EngineError.UniqueConstraintViolation;
+        const err = switch (when) {
+            .writing_row => self.fail(
+                violation,
+                "",
+                "duplicate key value violates unique constraint \"{s}\"",
+                .{name},
+            ),
+            .making_index => self.fail(
+                violation,
+                "",
+                "could not create unique index \"{s}\"",
+                .{name},
+            ),
+        };
+        self.detail.about(.{ .table = table.name, .constraint = name });
+        switch (when) {
+            .writing_row => self.detail.explain("Key {f} already exists.", .{key}),
+            .making_index => self.detail.explain("Key {f} is duplicated.", .{key}),
         }
-        const text = "duplicate key: \"{s}\" has a row with {f} already, and the index \"{s}\" " ++
-            "allows only one";
-        return self.fail(err, "", text, .{ table.name, key, index.index_name });
+        return err;
     }
 
     fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
@@ -7505,8 +7530,7 @@ pub const Database = struct {
         };
         defer table_info.deinit(self.allocator);
 
-        if (try self.findNamedIndex(stmt.name)) |found| {
-            found.table.deinit(self.allocator);
+        if (try constraint_mod.isRelation(self, stmt.name)) {
             if (stmt.if_not_exists) return .{ .message = message };
             return self.tableExists(stmt.name);
         }
@@ -7596,7 +7620,7 @@ pub const Database = struct {
     const NamedIndex = struct { table: catalog_mod.TableInfo, place: usize };
 
     /// The index with this name, and its table, which the caller frees.
-    fn findNamedIndex(self: *Database, name: []const u8) EngineError!?NamedIndex {
+    pub fn findNamedIndex(self: *Database, name: []const u8) EngineError!?NamedIndex {
         const table_names = self.catalog.listTables(self.allocator) catch |err|
             return catalogError(err);
         defer {
@@ -7606,8 +7630,6 @@ pub const Database = struct {
         for (table_names) |table_name| {
             const table = self.catalog.getTable(table_name) catch |err| return catalogError(err);
             for (table.indexes, 0..) |index, place| {
-                // Those of PRIMARY KEY and UNIQUE have no name.
-                if (index.index_name.len == 0) continue;
                 if (!std.ascii.eqlIgnoreCase(index.index_name, name)) continue;
                 return .{ .table = table, .place = place };
             }
@@ -7621,6 +7643,12 @@ pub const Database = struct {
             return if (!stmt.if_exists) self.noIndex(stmt.name);
         defer found.table.deinit(self.allocator);
         const indexes = found.table.indexes;
+        const name = indexes[found.place].index_name;
+        if (found.table.isOfConstraint(&indexes[found.place])) {
+            const text = "cannot drop index \"{s}\" because constraint \"{s}\" on table \"{s}\" " ++
+                "requires it";
+            return self.refuse("2BP01", stmt.name, text, .{ name, name, found.table.name });
+        }
         const rest = try std.mem.concat(
             self.allocator,
             catalog_mod.IndexInfo,
@@ -7631,7 +7659,10 @@ pub const Database = struct {
         altered.indexes = rest;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        try foreign_key.checkDropIndex(self, arena.allocator(), &altered, stmt.name);
+        const needing = try foreign_key.needing(self, arena.allocator(), &altered);
+        if (needing.len > 0) {
+            return foreign_key.isNeeded(self, "index", stmt.name, altered.name, needing[0]);
+        }
         self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
     }
 
@@ -7810,10 +7841,12 @@ pub const Database = struct {
                 return EngineError.StorageError;
             defer row.deinit(self.allocator);
 
-            const has_value = self.hasValue(table_info, index, row.values) catch |err|
+            const has_value = self.hasValue(index, row.values) catch |err|
                 return rowWriteError(err);
             if (has_value) switch (duplicates) {
-                .refuse_duplicates => return self.duplicateKey(table_info, &index, row.values),
+                .refuse_duplicates => {
+                    return self.duplicateKey(table_info, &index, row.values, .making_index);
+                },
                 .keep_duplicates => duplicate_count += 1,
             };
             self.insertIndexEntry(
@@ -7845,7 +7878,6 @@ pub const Database = struct {
         const indexes = try self.allocator.dupe(catalog_mod.IndexInfo, table_info.indexes);
         defer self.allocator.free(indexes);
         for (indexes) |*index| {
-            // Its name does not identify it: the indexes behind PRIMARY KEY and UNIQUE have none.
             if (index.root_page_id != old.root_page_id) continue;
             index.root_page_id = rebuilt.root_page_id;
             index.state = rebuilt.state;
@@ -8272,7 +8304,7 @@ pub const Database = struct {
             return .{
                 .name = arena_alloc.dupe(u8, name) catch return null,
                 .columns = columns,
-                .table_constraints = &.{},
+                .constraints = &.{},
                 .data_root_page_id = 0, // Views don't have a data root page
             };
         }
@@ -10527,7 +10559,7 @@ test "catalog index serialization roundtrip" {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
     };
@@ -10538,7 +10570,7 @@ test "catalog index serialization roundtrip" {
     const data = try table_record.write(testing.allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .indexes = &indexes,
         .data_root_page_id = 10,
     });
@@ -10564,7 +10596,7 @@ test "catalog index backward compatibility (no indexes)" {
     const data = try table_record.write(testing.allocator, &.{
         .name = "",
         .columns = &columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = 5,
     });
     defer testing.allocator.free(data);

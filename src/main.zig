@@ -60,6 +60,7 @@ pub const table_index = @import("sql/table_index.zig");
 pub const stored_row = @import("sql/stored_row.zig");
 pub const table_record = @import("sql/table_record.zig");
 pub const upgrade = @import("sql/upgrade.zig");
+pub const constraint = @import("sql/constraint.zig");
 pub const table_rules = @import("sql/table_rules.zig");
 pub const value_key = @import("sql/value_key.zig");
 pub const sql_function = @import("sql/sql_function.zig");
@@ -100,6 +101,7 @@ pub const bitmap = @import("sql/bitmap.zig");
 // Fixed: Tests now use unique DB paths instead of shared :memory: (Session 58)
 pub const conformance_test = @import("sql/conformance_test.zig");
 pub const constraint_test = @import("sql/constraint_test.zig");
+pub const constraint_name_test = @import("sql/constraint_name_test.zig");
 pub const failure_test = @import("sql/failure_test.zig");
 pub const foreign_key_test = @import("sql/foreign_key_test.zig");
 pub const open_test = @import("sql/open_test.zig");

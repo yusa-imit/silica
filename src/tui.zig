@@ -636,7 +636,8 @@ const App = struct {
             defer table_info.deinit(self.allocator);
 
             for (table_info.columns) |col| {
-                const label = formatColumnLabel(self.allocator, col) catch continue;
+                const keys: Keys = .of(&table_info, col.name);
+                const label = formatColumnLabel(self.allocator, col, keys) catch continue;
                 self.schema_items.append(self.allocator, label) catch {
                     self.allocator.free(label);
                     continue;
@@ -1881,6 +1882,7 @@ const App = struct {
 // ── Schema Helpers ─────────────────────────
 
 const ColumnInfo = silica.catalog.ColumnInfo;
+const TableInfo = silica.catalog.TableInfo;
 const ColumnType = silica.catalog.ColumnType;
 
 /// Find the table name for a given flat-list index.
@@ -1907,9 +1909,25 @@ fn schemaTableForIndex(
     return null;
 }
 
+/// The constraints that a column has on its own.
+const Keys = struct {
+    primary_key: bool = false,
+    unique: bool = false,
+
+    fn of(table: *const TableInfo, column: []const u8) Keys {
+        var keys: Keys = .{};
+        for (table.constraints) |*constraint| {
+            const names = constraint.keyColumns() orelse continue;
+            if (names.len != 1 or !std.ascii.eqlIgnoreCase(names[0], column)) continue;
+            if (constraint.rule == .primary_key) keys.primary_key = true else keys.unique = true;
+        }
+        return keys;
+    }
+};
+
 /// Format a column label for display in the schema sidebar.
 /// Example: "  id INTEGER PK" or "  name TEXT NOT NULL"
-fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo) ![]const u8 {
+fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo, keys: Keys) ![]const u8 {
     const type_str = switch (col.column_type) {
         .integer => "INTEGER",
         .real => "REAL",
@@ -1935,7 +1953,7 @@ fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo) ![]const u8 
     var suffix_buf: [64]u8 = undefined;
     var suffix_len: usize = 0;
 
-    if (col.flags.primary_key) {
+    if (keys.primary_key) {
         const pk = " PK";
         @memcpy(suffix_buf[suffix_len..][0..pk.len], pk);
         suffix_len += pk.len;
@@ -1945,7 +1963,7 @@ fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo) ![]const u8 
         @memcpy(suffix_buf[suffix_len..][0..nn.len], nn);
         suffix_len += nn.len;
     }
-    if (col.flags.unique) {
+    if (keys.unique) {
         const uq = " UQ";
         @memcpy(suffix_buf[suffix_len..][0..uq.len], uq);
         suffix_len += uq.len;
@@ -4685,9 +4703,9 @@ test "formatColumnLabel basic types and constraints" {
         const col = ColumnInfo{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true },
+            .flags = .{},
         };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{ .primary_key = true });
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  id INTEGER PK", label);
     }
@@ -4697,7 +4715,7 @@ test "formatColumnLabel basic types and constraints" {
             .column_type = .text,
             .flags = .{ .not_null = true },
         };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{});
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  name TEXT NN", label);
     }
@@ -4705,21 +4723,21 @@ test "formatColumnLabel basic types and constraints" {
         const col = ColumnInfo{
             .name = "email",
             .column_type = .text,
-            .flags = .{ .not_null = true, .unique = true },
+            .flags = .{ .not_null = true },
         };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{ .unique = true });
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  email TEXT NN UQ", label);
     }
     {
         const col = ColumnInfo{ .name = "data", .column_type = .untyped, .flags = .{} };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{});
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  data", label);
     }
     {
         const col = ColumnInfo{ .name = "config", .column_type = .json, .flags = .{} };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{});
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  config JSON", label);
     }
@@ -4729,7 +4747,7 @@ test "formatColumnLabel basic types and constraints" {
             .column_type = .jsonb,
             .flags = .{ .not_null = true },
         };
-        const label = try formatColumnLabel(allocator, col);
+        const label = try formatColumnLabel(allocator, col, .{});
         defer allocator.free(label);
         try std.testing.expectEqualStrings("  metadata JSONB NN", label);
     }

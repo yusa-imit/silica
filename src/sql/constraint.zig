@@ -1,0 +1,547 @@
+//! The constraints of a table. Each has a name: the one of the statement, or one that is made of
+//! the table and its columns as in PostgreSQL, such as `orders_pkey`, `orders_number_key`,
+//! `orders_total_check` and `orders_customer_id_fkey`. The index behind a PRIMARY KEY or a UNIQUE
+//! has the name of its constraint.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const catalog = @import("catalog.zig");
+const Catalog = catalog.Catalog;
+const ColumnInfo = catalog.ColumnInfo;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const foreign_key = @import("foreign_key.zig");
+const IndexInfo = catalog.IndexInfo;
+const table_record = @import("table_record.zig");
+const table_rules = @import("table_rules.zig");
+const TableInfo = catalog.TableInfo;
+
+/// As long as a name can be in PostgreSQL.
+const made_name_max = 63;
+
+pub const Constraint = struct {
+    /// Empty only until `giveNames` has run.
+    name: []const u8 = "",
+    rule: Rule,
+
+    pub const Rule = union(enum) {
+        primary_key: []const []const u8,
+        unique: []const []const u8,
+        /// The condition as SQL.
+        check: []const u8,
+        foreign_key: ForeignKey,
+    };
+
+    /// The columns whose values may be in one row only.
+    pub fn keyColumns(self: *const Constraint) ?[]const []const u8 {
+        return switch (self.rule) {
+            .primary_key, .unique => |names| names,
+            .check, .foreign_key => null,
+        };
+    }
+
+    pub fn dupe(self: *const Constraint, gpa: Allocator) Allocator.Error!Constraint {
+        const name = try gpa.dupe(u8, self.name);
+        errdefer gpa.free(name);
+        return .{ .name = name, .rule = switch (self.rule) {
+            .primary_key => |names| .{ .primary_key = try dupeNames(gpa, names) },
+            .unique => |names| .{ .unique = try dupeNames(gpa, names) },
+            .check => |sql| .{ .check = try gpa.dupe(u8, sql) },
+            .foreign_key => |*key| .{ .foreign_key = try key.dupe(gpa) },
+        } };
+    }
+
+    pub fn deinit(self: *const Constraint, gpa: Allocator) void {
+        gpa.free(self.name);
+        switch (self.rule) {
+            .primary_key, .unique => |names| freeNames(gpa, names),
+            .check => |sql| gpa.free(sql),
+            .foreign_key => |*key| key.deinit(gpa),
+        }
+    }
+};
+
+/// The columns of a row that name a row of the table `parent`.
+pub const ForeignKey = struct {
+    columns: []const []const u8,
+    parent: []const u8,
+    /// Those that hold the values of `columns`, in the same order. They have a unique index.
+    parent_columns: []const []const u8,
+    on_delete: ast.ForeignKeyAction,
+    on_update: ast.ForeignKeyAction,
+
+    fn dupe(self: *const ForeignKey, gpa: Allocator) Allocator.Error!ForeignKey {
+        const columns = try dupeNames(gpa, self.columns);
+        errdefer freeNames(gpa, columns);
+        const parent = try gpa.dupe(u8, self.parent);
+        errdefer gpa.free(parent);
+        return .{
+            .columns = columns,
+            .parent = parent,
+            .parent_columns = try dupeNames(gpa, self.parent_columns),
+            .on_delete = self.on_delete,
+            .on_update = self.on_update,
+        };
+    }
+
+    fn deinit(self: *const ForeignKey, gpa: Allocator) void {
+        freeNames(gpa, self.columns);
+        gpa.free(self.parent);
+        freeNames(gpa, self.parent_columns);
+    }
+};
+
+fn dupeNames(gpa: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+    var copies: std.ArrayList([]const u8) = try .initCapacity(gpa, names.len);
+    errdefer {
+        for (copies.items) |name| gpa.free(name);
+        copies.deinit(gpa);
+    }
+    for (names) |name| copies.appendAssumeCapacity(try gpa.dupe(u8, name));
+    return copies.toOwnedSlice(gpa);
+}
+
+pub fn freeNames(gpa: Allocator, names: []const []const u8) void {
+    for (names) |name| gpa.free(name);
+    gpa.free(names);
+}
+
+// ── What a statement describes ──
+
+/// The constraints in the order of the statement, without the foreign keys (`foreign_key.zig`).
+pub const List = struct {
+    arena: Allocator,
+    items: std.ArrayList(Constraint) = .empty,
+
+    pub fn ofTable(arena: Allocator, stmt: *const ast.CreateTableStmt) Allocator.Error!List {
+        var list: List = .{ .arena = arena };
+        for (stmt.columns) |*definition| try list.addColumn(definition);
+        for (stmt.table_constraints) |*definition| try list.addRule(definition);
+        return list;
+    }
+
+    pub fn addColumn(self: *List, definition: *const ast.ColumnDef) Allocator.Error!void {
+        for (definition.constraints) |constraint| {
+            const columns = &.{definition.name};
+            const rule: Constraint.Rule = switch (constraint.rule) {
+                .primary_key => .{ .primary_key = try self.arena.dupe([]const u8, columns) },
+                .unique => .{ .unique = try self.arena.dupe([]const u8, columns) },
+                .check => |check| .{ .check = check.sql },
+                .not_null, .default, .foreign_key => continue,
+            };
+            try self.add(.{ .name = constraint.name orelse "", .rule = rule });
+        }
+    }
+
+    fn addRule(self: *List, definition: *const ast.TableConstraint) Allocator.Error!void {
+        const rule: Constraint.Rule = switch (definition.rule) {
+            .primary_key => |key| .{ .primary_key = key.columns },
+            .unique => |key| .{ .unique = key.columns },
+            .check => |check| .{ .check = check.sql },
+            .foreign_key => return,
+        };
+        try self.add(.{ .name = definition.name orelse "", .rule = rule });
+    }
+
+    /// A UNIQUE with the columns of another key says nothing new. As in PostgreSQL, one of the two
+    /// is left: the PRIMARY KEY if there is one, with the first of the names.
+    fn add(self: *List, new: Constraint) Allocator.Error!void {
+        if (new.keyColumns()) |names| for (self.items.items) |*old| {
+            const old_names = old.keyColumns() orelse continue;
+            if (old_names.len != names.len) continue;
+            for (old_names, names) |old_name, name| {
+                if (!std.ascii.eqlIgnoreCase(old_name, name)) break;
+            } else return merge(old, new);
+        };
+        try self.items.append(self.arena, new);
+    }
+
+    /// As `add`, for a constraint of an old record, where one index served all keys that have the
+    /// same columns, in whatever order.
+    pub fn addOld(self: *List, rule: Constraint.Rule) Allocator.Error!void {
+        const new: Constraint = .{ .rule = rule };
+        if (new.keyColumns()) |names| for (self.items.items) |*old| {
+            const old_names = old.keyColumns() orelse continue;
+            if (old_names.len != names.len) continue;
+            for (names) |name| {
+                if (!Database.hasName(old_names, name)) break;
+            } else return merge(old, new);
+        };
+        try self.items.append(self.arena, new);
+    }
+
+    fn merge(old: *Constraint, new: Constraint) void {
+        const is_better = new.rule == .primary_key;
+        if (old.name.len == 0 or (is_better and new.name.len > 0)) old.name = new.name;
+        if (is_better) old.rule = new.rule;
+    }
+};
+
+/// The index that a PRIMARY KEY or a UNIQUE needs, without its pages. Null for the others.
+pub fn indexOf(
+    arena: Allocator,
+    columns: []const ColumnInfo,
+    constraint: *const Constraint,
+) error{ OutOfMemory, ColumnNotFound }!?IndexInfo {
+    const names = constraint.keyColumns() orelse return null;
+    const places = try arena.alloc(u16, names.len);
+    for (places, names) |*place, name| {
+        place.* = catalog.placeOf(columns, name) orelse return error.ColumnNotFound;
+    }
+    return .{
+        .index_name = constraint.name,
+        .column_name = columns[places[0]].name,
+        .column_index = places[0],
+        .other_columns = places[1..],
+        .root_page_id = 0,
+        .is_unique = true,
+    };
+}
+
+// ── Names ──
+
+/// Names the constraints of `new` that have no name yet. `table` has the columns that they name,
+/// and the constraints that are there. `others` is null if the names of other tables do not matter.
+pub fn giveNames(
+    arena: Allocator,
+    others: ?*Catalog,
+    table: *const TableInfo,
+    new: []Constraint,
+) !void {
+    var taken: std.StringHashMapUnmanaged(void) = .empty;
+    for (new) |*constraint| {
+        if (constraint.name.len > 0) continue;
+        if (taken.size == 0) {
+            if (others) |tables| try collectNames(arena, tables, &taken);
+            for (table.constraints) |*old| try taken.put(arena, old.name, {});
+            for (table.indexes) |*index| try taken.put(arena, index.index_name, {});
+            for (new) |*other| try taken.put(arena, other.name, {});
+        }
+        var number: usize = 0;
+        constraint.name = while (true) : (number += 1) {
+            const name = try madeName(arena, table, &constraint.rule, number);
+            if (!taken.contains(name)) break name;
+        };
+        try taken.put(arena, constraint.name, {});
+    }
+}
+
+/// The names of all tables and views, and of their indexes and constraints.
+fn collectNames(
+    arena: Allocator,
+    tables: *Catalog,
+    names: *std.StringHashMapUnmanaged(void),
+) !void {
+    for (try tables.listEntries(arena, .view)) |entry| try names.put(arena, entry.name, {});
+    for (try tables.listEntries(arena, .table)) |entry| {
+        try names.put(arena, entry.name, {});
+        // A damaged table has no names to keep.
+        const table = table_record.read(arena, entry.name, entry.value) catch |err|
+            if (err == error.OutOfMemory) return err else continue;
+        for (table.constraints) |*constraint| try names.put(arena, constraint.name, {});
+        for (table.indexes) |*index| try names.put(arena, index.index_name, {});
+    }
+}
+
+/// The name of a constraint that has none, as PostgreSQL makes it. `number` is behind it if
+/// something has the name already.
+pub fn madeName(
+    arena: Allocator,
+    table: *const TableInfo,
+    rule: *const Constraint.Rule,
+    number: usize,
+) Allocator.Error![]const u8 {
+    const only: [1][]const u8 = .{if (rule.* == .check) onlyColumn(table, rule.check) else ""};
+    const columns: []const []const u8 = switch (rule.*) {
+        .primary_key => &.{},
+        .unique => |names| names,
+        .check => if (only[0].len > 0) &only else &.{},
+        .foreign_key => |*key| key.columns,
+    };
+    const label = switch (rule.*) {
+        .primary_key => "pkey",
+        .unique => "key",
+        .check => "check",
+        .foreign_key => "fkey",
+    };
+    const suffix = if (number == 0)
+        label
+    else
+        try std.fmt.allocPrint(arena, "{s}{d}", .{ label, number });
+    const middle = try std.mem.join(arena, "_", columns);
+
+    // Both parts end early if there is no room for them, the longer one first.
+    var room: usize = made_name_max - suffix.len - 1;
+    if (middle.len == 0) {
+        return std.fmt.allocPrint(arena, "{s}_{s}", .{ start(table.name, room), suffix });
+    }
+    room -= 1;
+    var table_len = table.name.len;
+    var middle_len = middle.len;
+    if (table_len + middle_len > room) {
+        const half = room / 2;
+        if (middle_len <= half) {
+            table_len = room - middle_len;
+        } else if (table_len <= room - half) {
+            middle_len = room - table_len;
+        } else {
+            table_len = half;
+            middle_len = room - half;
+        }
+    }
+    const parts = .{ start(table.name, table_len), start(middle, middle_len), suffix };
+    return std.fmt.allocPrint(arena, "{s}_{s}_{s}", parts);
+}
+
+/// The first `len` bytes of a name, without a part of a character at the end.
+fn start(name: []const u8, len: usize) []const u8 {
+    if (name.len <= len) return name;
+    var end = len;
+    while (end > 0 and name[end] & 0xC0 == 0x80) end -= 1;
+    return name[0..end];
+}
+
+/// The column that a condition reads, or an empty text if it reads none or more than one.
+pub fn onlyColumn(table: *const TableInfo, sql: []const u8) []const u8 {
+    var only: []const u8 = "";
+    for (table.columns) |*column| {
+        if (!Database.namesColumn(sql, column.name)) continue;
+        if (only.len > 0) return "";
+        only = column.name;
+    }
+    return only;
+}
+
+/// Refuse a name that something else has. An index is a relation, as a table is.
+pub fn checkName(
+    db: *Database,
+    table: *const TableInfo,
+    name: []const u8,
+    is_key: bool,
+) EngineError!void {
+    if (is_key and try isRelation(db, name)) return db.tableExists(name);
+    if (table.findConstraint(name) != null) return exists(db, table.name, name);
+}
+
+pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
+    const text = "constraint \"{s}\" for relation \"{s}\" already exists";
+    return db.refuse("42710", name, text, .{ name, table });
+}
+
+pub fn isRelation(db: *Database, name: []const u8) EngineError!bool {
+    if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) return true;
+    if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return true;
+    const found = try db.findNamedIndex(name) orelse return false;
+    found.table.deinit(db.allocator);
+    return true;
+}
+
+pub fn notFound(db: *Database, table: []const u8, name: []const u8) EngineError {
+    const text = "constraint \"{s}\" of relation \"{s}\" does not exist";
+    return db.refuse("42704", name, text, .{ name, table });
+}
+
+// ── ALTER TABLE ──
+
+/// What a table has with one more column.
+pub const WithColumn = struct {
+    /// The constraints behind the new column.
+    new: []const Constraint,
+    constraints: []const Constraint,
+    /// Those of `new` have no pages yet.
+    indexes: []const IndexInfo,
+};
+
+/// `table` has the new column already, but not its constraints. The foreign keys are not among them
+/// (`foreign_key.zig`).
+pub fn ofNewColumn(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    definition: *const ast.ColumnDef,
+) EngineError!WithColumn {
+    for (definition.constraints) |constraint| {
+        const is_key = constraint.rule == .primary_key or constraint.rule == .unique;
+        if (constraint.name) |name| try checkName(db, table, name, is_key);
+        if (constraint.rule == .primary_key and table.primaryKey() != null) {
+            return table_rules.hasPrimaryKey(db, table.name);
+        }
+    }
+    var list: List = .{ .arena = gpa };
+    try list.addColumn(definition);
+    const new = list.items.items;
+    giveNames(gpa, &db.catalog, table, new) catch |err| return Database.catalogError(err);
+    var indexes: std.ArrayList(IndexInfo) = .empty;
+    try indexes.appendSlice(gpa, table.indexes);
+    for (new) |*constraint| {
+        const index = indexOf(gpa, table.columns, constraint) catch |err|
+            return Database.catalogError(err);
+        if (index) |planned| try indexes.append(gpa, planned);
+    }
+    return .{
+        .new = new,
+        .constraints = try std.mem.concat(gpa, Constraint, &.{ table.constraints, new }),
+        .indexes = indexes.items,
+    };
+}
+
+/// The rows that are there have to fulfil a new constraint.
+pub fn add(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    definition: *const ast.TableConstraint,
+) EngineError!void {
+    const gpa = arena.allocator();
+    if (definition.name) |name| {
+        const is_key = definition.rule == .primary_key or definition.rule == .unique;
+        try checkName(db, table, name, is_key);
+    }
+    const name = definition.name orelse "";
+    if (definition.rule == .foreign_key) {
+        return foreign_key.addToTable(db, gpa, table, name, definition.rule.foreign_key);
+    }
+    var list: List = .{ .arena = gpa };
+    try list.addRule(definition);
+    const new = list.items.items;
+    assert(new.len == 1);
+    giveNames(gpa, &db.catalog, table, new) catch |err| return Database.catalogError(err);
+
+    var altered = table.*;
+    altered.constraints = try std.mem.concat(gpa, Constraint, &.{ table.constraints, new });
+    switch (new[0].rule) {
+        .primary_key => |names| {
+            if (table.primaryKey() != null) return table_rules.hasPrimaryKey(db, table.name);
+            try table_rules.checkKey(db, table, names);
+            altered.columns = try withoutNull(db, gpa, table, names);
+        },
+        .unique => |names| try table_rules.checkKey(db, table, names),
+        .check => |sql| try checkRows(db, arena, table, new[0].name, sql),
+        .foreign_key => unreachable, // Has its own list.
+    }
+    const planned = indexOf(gpa, table.columns, &new[0]) catch |err|
+        return Database.catalogError(err);
+    if (planned) |without_pages| {
+        const index = try db.emptyIndex(without_pages);
+        try db.fillIndex(&altered, index, .refuse_duplicates);
+        altered.indexes = try std.mem.concat(gpa, IndexInfo, &.{ table.indexes, &.{index} });
+    }
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// The columns of a table, with NOT NULL for those of a new PRIMARY KEY.
+fn withoutNull(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    names: []const []const u8,
+) EngineError![]const ColumnInfo {
+    const columns = try gpa.dupe(ColumnInfo, table.columns);
+    for (names) |name| {
+        const place = table.columnIndex(name) orelse return db.noColumn(table.name, name);
+        if (columns[place].flags.not_null) continue;
+        try db.checkNoNull(table, place);
+        columns[place].flags.not_null = true;
+    }
+    return columns;
+}
+
+fn checkRows(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    name: []const u8,
+    sql: []const u8,
+) EngineError!void {
+    try table_rules.checkCondition(db, arena, table, sql);
+    const condition = try db.storedExpr(arena, table, &.{}, sql);
+    const names = try arena.allocator().alloc([]const u8, table.columns.len);
+    for (names, table.columns) |*column_name, *column| column_name.* = column.name;
+    var scan: Database.RowScan = undefined;
+    try scan.init(db, table);
+    defer scan.deinit();
+    while (try scan.next()) |stored| {
+        const row = Database.borrowedRow(scan.scratch.allocator(), names, stored.values);
+        if (try db.truthOf(scan.scratch.allocator(), condition, &row) != false) continue;
+        return isBroken(db, table.name, name);
+    }
+}
+
+/// The error for a row that was there before its table got a CHECK.
+pub fn isBroken(db: *Database, table: []const u8, name: []const u8) EngineError {
+    const text = "check constraint \"{s}\" of relation \"{s}\" is violated by some row";
+    const err = db.fail(EngineError.CheckConstraintViolation, "", text, .{ name, table });
+    db.detail.about(.{ .table = table, .constraint = name });
+    return err;
+}
+
+pub fn drop(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    name: []const u8,
+    if_exists: bool,
+    cascade: bool,
+) EngineError!void {
+    const dropped = table.findConstraint(name) orelse
+        return if (!if_exists) notFound(db, table.name, name);
+    var altered = table.*;
+    var constraints: std.ArrayList(Constraint) = .empty;
+    for (table.constraints) |*constraint| {
+        if (constraint != dropped) try constraints.append(gpa, constraint.*);
+    }
+    altered.constraints = constraints.items;
+    if (dropped.keyColumns() != null) {
+        var indexes: std.ArrayList(IndexInfo) = .empty;
+        for (table.indexes) |index| {
+            if (!std.mem.eql(u8, index.index_name, dropped.name)) try indexes.append(gpa, index);
+        }
+        altered.indexes = indexes.items;
+        // The foreign keys that find their rows by the index.
+        const others = try foreign_key.needing(db, gpa, &altered);
+        if (others.len > 0 and !cascade) {
+            return foreign_key.isNeeded(db, "constraint", name, table.name, others[0]);
+        }
+        for (others) |other| {
+            const child = try db.openTable(other.table);
+            defer child.deinit(db.allocator);
+            try drop(db, gpa, &child, other.constraint, false, false);
+        }
+        // One of them can be a constraint of this table.
+        if (others.len > 0) {
+            const again = try db.openTable(table.name);
+            defer again.deinit(db.allocator);
+            return drop(db, gpa, &again, name, if_exists, false);
+        }
+    }
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+    try foreign_key.forget(db, gpa, table, altered.constraints);
+}
+
+pub fn rename(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!void {
+    const renamed = table.findConstraint(old_name) orelse
+        return notFound(db, table.name, old_name);
+    try checkName(db, table, new_name, renamed.keyColumns() != null);
+    const constraints = try gpa.dupe(Constraint, table.constraints);
+    for (constraints) |*constraint| {
+        if (std.mem.eql(u8, constraint.name, old_name)) constraint.name = new_name;
+    }
+    const indexes = try gpa.dupe(IndexInfo, table.indexes);
+    for (indexes) |*index| {
+        if (std.mem.eql(u8, index.index_name, old_name)) index.index_name = new_name;
+    }
+    var altered = table.*;
+    altered.constraints = constraints;
+    altered.indexes = indexes;
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}

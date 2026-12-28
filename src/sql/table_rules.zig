@@ -7,6 +7,7 @@ const Analyzer = @import("analyzer.zig").Analyzer;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const catalog = @import("catalog.zig");
+const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const planner = @import("planner.zig");
@@ -22,36 +23,82 @@ pub fn checkTable(
     var primary_key_count: usize = 0;
     for (columns, stmt.columns) |*column, *definition| {
         column.* = .fromAst(definition);
-        primary_key_count += @intFromBool(column.flags.primary_key);
+        for (definition.constraints) |constraint| {
+            primary_key_count += @intFromBool(constraint.rule == .primary_key);
+        }
     }
     const table: catalog.TableInfo = .{
         .name = stmt.name,
         .columns = columns,
-        .table_constraints = &.{},
+        .constraints = &.{},
         .data_root_page_id = 0,
     };
     for (stmt.columns) |*definition| try checkColumn(db, arena, &table, definition);
-    for (stmt.table_constraints) |constraint| switch (constraint) {
+    for (stmt.table_constraints) |constraint| switch (constraint.rule) {
         .primary_key => |key| {
             primary_key_count += 1;
-            try checkKey(db, key.columns);
+            try checkKey(db, &table, key.columns);
         },
-        .unique => |key| try checkKey(db, key.columns),
+        .unique => |key| try checkKey(db, &table, key.columns),
         .check => |check| try checkCondition(db, arena, &table, check.sql),
         .foreign_key => {}, // See `foreign_key.zig`.
     };
-    if (primary_key_count > 1) {
-        const text = "\"{s}\" has more than one PRIMARY KEY";
-        return db.refuse("42P16", stmt.name, text, .{stmt.name});
-    }
+    if (primary_key_count > 1) return hasPrimaryKey(db, stmt.name);
+    try checkNames(db, arena.allocator(), &table, stmt);
 }
 
-fn checkKey(db: *Database, names: []const []const u8) EngineError!void {
-    try db.checkIndexWidth(names.len);
-    for (names, 0..) |name, i| for (names[0..i]) |other| {
-        if (!std.ascii.eqlIgnoreCase(name, other)) continue;
-        return db.refuse("42701", name, "column \"{s}\" appears twice in a key", .{name});
+/// The names that a statement gives to constraints. Nothing else can have them.
+fn checkNames(
+    db: *Database,
+    gpa: std.mem.Allocator,
+    table: *const catalog.TableInfo,
+    stmt: *const ast.CreateTableStmt,
+) EngineError!void {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stmt.columns) |*definition| {
+        for (definition.constraints) |constraint| {
+            const name = constraint.name orelse continue;
+            const is_key = switch (constraint.rule) {
+                .primary_key, .unique => true,
+                .check, .foreign_key => false,
+                .not_null, .default => continue,
+            };
+            try constraint_mod.checkName(db, table, name, is_key);
+            try names.append(gpa, name);
+        }
+    }
+    for (stmt.table_constraints) |constraint| {
+        const name = constraint.name orelse continue;
+        const is_key = constraint.rule == .primary_key or constraint.rule == .unique;
+        try constraint_mod.checkName(db, table, name, is_key);
+        try names.append(gpa, name);
+    }
+    for (names.items, 0..) |name, i| for (names.items[0..i]) |other| {
+        if (std.mem.eql(u8, name, other)) return constraint_mod.exists(db, table.name, name);
     };
+}
+
+pub fn hasPrimaryKey(db: *Database, table: []const u8) EngineError {
+    const text = "multiple primary keys for table \"{s}\" are not allowed";
+    return db.refuse("42P16", table, text, .{table});
+}
+
+pub fn checkKey(
+    db: *Database,
+    table: *const catalog.TableInfo,
+    names: []const []const u8,
+) EngineError!void {
+    try db.checkIndexWidth(names.len);
+    for (names, 0..) |name, i| {
+        if (table.columnIndex(name) == null) {
+            const text = "column \"{s}\" named in key does not exist";
+            return db.fail(EngineError.ColumnNotFound, name, text, .{name});
+        }
+        for (names[0..i]) |other| {
+            if (!std.ascii.eqlIgnoreCase(name, other)) continue;
+            return db.refuse("42701", name, "column \"{s}\" appears twice in a key", .{name});
+        }
+    }
 }
 
 /// `table` has the column already.
@@ -62,8 +109,8 @@ pub fn checkColumn(
     definition: *const ast.ColumnDef,
 ) EngineError!void {
     for (definition.constraints) |constraint| {
-        if (constraint != .check) continue;
-        try checkCondition(db, arena, table, constraint.check.sql);
+        if (constraint.rule != .check) continue;
+        try checkCondition(db, arena, table, constraint.rule.check.sql);
     }
     if (definition.generated_expr_sql) |sql| {
         const expr = try rowExpr(db, arena, table, sql);
@@ -75,7 +122,7 @@ pub fn checkColumn(
     }
 }
 
-fn checkCondition(
+pub fn checkCondition(
     db: *Database,
     arena: *ast.AstArena,
     table: *const catalog.TableInfo,
