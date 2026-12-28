@@ -47,6 +47,7 @@ const enum_type = @import("enum_type.zig");
 const Deferred = deferred_mod.Deferred;
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
+const search_entries = @import("search_entries.zig");
 const select_plan = @import("select_plan.zig");
 const json_function = @import("json_function.zig");
 const sequence = @import("sequence.zig");
@@ -171,7 +172,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
     return switch (op) {
         .array_ops => array_entries.class,
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
-        .tsvector_ops => gin_index_mod.TsvectorOpsOpClass.getOpClass(),
+        .tsvector_ops => search_entries.class,
         .none => unreachable,
     };
 }
@@ -361,6 +362,10 @@ pub const EngineError = error{
     InvalidPattern,
     /// A regular expression that has something that is not supported, or is too large.
     UnsupportedPattern,
+    /// A text that is no `tsvector` or `tsquery`.
+    InvalidSearchText,
+    /// A name that no text search configuration has.
+    UnknownSearchConfig,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
     /// A WITH query that reads itself has more rows than there is room for.
@@ -419,6 +424,8 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.InvalidArgument => EngineError.InvalidArgument,
         error.InvalidPattern => EngineError.InvalidPattern,
         error.UnsupportedPattern => EngineError.UnsupportedPattern,
+        error.InvalidSearchText => EngineError.InvalidSearchText,
+        error.UnknownSearchConfig => EngineError.UnknownSearchConfig,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
         error.UnknownParameter => EngineError.UnknownParameter,
@@ -3658,12 +3665,9 @@ pub const Database = struct {
     /// Whether an index can find the rows for a query. All of them can contain `{}`, and none has a
     /// key for it.
     fn hasGinKeys(gpa: Allocator, class: gin_index_mod.OpClass, query_value: []const u8) bool {
-        const keys = class.extractQuery(gpa, query_value) catch return false;
-        defer {
-            for (keys) |key| gpa.free(key);
-            gpa.free(keys);
-        }
-        return keys.len > 0;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        return (class.wantedBy(arena.allocator(), query_value) catch null) != null;
     }
 
     /// Try to use bitmap index scan for an AND/OR predicate on a scan.
@@ -5351,6 +5355,8 @@ pub const Database = struct {
             error.InvalidArgument,
             error.InvalidPattern,
             error.UnsupportedPattern,
+            error.InvalidSearchText,
+            error.UnknownSearchConfig,
             error.CardinalityViolation,
             => |of_expression| of_expression,
             else => EngineError.StorageError,
@@ -5889,6 +5895,8 @@ pub const Database = struct {
             error.InvalidArgument => error.InvalidArgument,
             error.InvalidPattern => error.InvalidPattern,
             error.UnsupportedPattern => error.UnsupportedPattern,
+            error.InvalidSearchText => error.InvalidSearchText,
+            error.UnknownSearchConfig => error.UnknownSearchConfig,
             else => error.UnsupportedExpression,
         };
     }
@@ -6999,6 +7007,11 @@ pub const Database = struct {
             },
             error.NotComparable => {
                 const text = "cannot compare values of an enum with values of another type";
+                return self.refuse("42883", "", text, .{});
+            },
+            error.InvalidSearchText => EngineError.InvalidSearchText,
+            error.NoOperator => {
+                const text = "the operator does not take values of these types";
                 return self.refuse("42883", "", text, .{});
             },
             error.EnumNeeded => {
@@ -21539,174 +21552,6 @@ test "unnest() without ORDINALITY still works (no regression)" {
     var row3 = (try r.rows.?.next()).?;
     defer row3.deinit();
     try testing.expect((try r.rows.?.next()) == null);
-}
-
-test "ts_rank: basic usage" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank(
-        \\  to_tsvector('the quick brown fox jumps over the lazy dog'),
-        \\  to_tsquery('fox & dog')
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 2.0), row.values[0].real); // 2 matches, no normalization
-}
-
-test "ts_rank: with normalization" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank(
-        \\  to_tsvector('brown fox jumps quick'),
-        \\  to_tsquery('fox & jumps'),
-        \\  1
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 0.5), row.values[0].real); // 2 matches / 4 tokens
-}
-
-test "ts_rank: no match returns zero" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank(
-        \\  to_tsvector('the quick brown fox'),
-        \\  to_tsquery('cat & dog')
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 0.0), row.values[0].real);
-}
-
-test "ts_rank: NULL propagation" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec("SELECT ts_rank(NULL, to_tsquery('fox'))");
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .null_value);
-}
-
-test "ts_rank_cd: basic usage" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank_cd(
-        \\  to_tsvector('the quick brown fox jumps over the lazy dog'),
-        \\  to_tsquery('fox & dog')
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 4.0), row.values[0].real); // 2 matches * 2 weight
-}
-
-test "ts_rank_cd: with normalization" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank_cd(
-        \\  to_tsvector('brown fox jumps quick'),
-        \\  to_tsquery('fox & jumps'),
-        \\  1
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 1.0), row.values[0].real); // 4 (2*2) / 4 tokens
-}
-
-test "ts_rank_cd: no match returns zero" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec(
-        \\SELECT ts_rank_cd(
-        \\  to_tsvector('the quick brown fox'),
-        \\  to_tsquery('cat & dog')
-        \\)
-    );
-    defer r.close(testing.allocator);
-
-    var row = (try r.rows.?.next()).?;
-    defer row.deinit();
-
-    try testing.expect(row.values[0] == .real);
-    try testing.expectEqual(@as(f64, 0.0), row.values[0].real);
-}
-
-test "ts_rank comparison: multiple terms" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    // Single document with 2 query terms - should score 2.0
-    var r1 = try db.exec(
-        \\SELECT ts_rank(
-        \\  to_tsvector('the quick brown fox jumps'),
-        \\  to_tsquery('fox & jumps')
-        \\)
-    );
-    defer r1.close(testing.allocator);
-
-    var row1 = (try r1.rows.?.next()).?;
-    defer row1.deinit();
-    try testing.expectEqual(@as(f64, 2.0), row1.values[0].real);
-
-    // Same document with 1 query term - should score 1.0
-    var r2 = try db.exec(
-        \\SELECT ts_rank(
-        \\  to_tsvector('the quick brown fox jumps'),
-        \\  to_tsquery('fox')
-        \\)
-    );
-    defer r2.close(testing.allocator);
-
-    var row2 = (try r2.rows.?.next()).?;
-    defer row2.deinit();
-    try testing.expectEqual(@as(f64, 1.0), row2.values[0].real);
 }
 
 test "ts_headline: basic usage" {

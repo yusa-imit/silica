@@ -231,6 +231,7 @@ WHERE search_vector @@ to_tsquery('optimization');
 -- Ranked search results
 SELECT
     title,
+    ts_headline(content, to_tsquery('database | web')) AS part,
     ts_rank(search_vector, to_tsquery('database | web')) AS relevance
 FROM documents
 WHERE search_vector @@ to_tsquery('database | web')

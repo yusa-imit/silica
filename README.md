@@ -31,6 +31,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
   [What a Commit Promises](#what-a-commit-promises).
 - **Indexes** for `column = value`, and GIN indexes for `@>` and `@@`. PRIMARY KEY and UNIQUE have one.
+- **Full-text search** with `to_tsvector`, all forms of queries, ranks and headlines, for English and for words as
+  they are.
 - **Server**: version 3 of PostgreSQL's protocol, with psql and the drivers for Python. See
   [What the Server Supports](docs/GETTING_STARTED.md#what-the-server-supports).
 - **Three servers** with the same database, that go on without one of them and lose no commit. See

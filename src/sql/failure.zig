@@ -289,6 +289,14 @@ fn describeStatement(err: anyerror) ?Failure {
             .message = "the CSV has a quote without an end or a wrong number of fields in a row",
         },
         error.InvalidPattern => .{ .sqlstate = "2201B", .message = "the pattern is not valid" },
+        error.InvalidSearchText => .{
+            .sqlstate = "42601",
+            .message = "syntax error in the text of a tsvector or tsquery",
+        },
+        error.UnknownSearchConfig => .{
+            .sqlstate = "42704",
+            .message = "text search configuration does not exist: there are simple and english",
+        },
         error.UnsupportedPattern => .{
             .sqlstate = "0A000",
             .message = "the regular expression has a part that is not supported, or is too large",

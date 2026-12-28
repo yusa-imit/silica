@@ -186,6 +186,8 @@ pub const TokenType = enum {
     type_cast, // ::
     power, // ^
     overlaps, // &&
+    followed_by, // <->
+    query_not, // !!
 
     // Punctuation
     left_paren,
@@ -620,10 +622,18 @@ pub const Tokenizer = struct {
                     self.pos += 1;
                     return .{ .type = .regex_no_match, .start = start, .len = 2 };
                 }
+                if (std.mem.startsWith(u8, self.source[start..], "!!")) {
+                    self.pos += 1;
+                    return .{ .type = .query_not, .start = start, .len = 2 };
+                }
                 return .{ .type = .invalid, .start = start, .len = 1 };
             },
             '<' => {
                 self.pos += 1;
+                if (std.mem.startsWith(u8, self.source[start..], "<->")) {
+                    self.pos += 2;
+                    return .{ .type = .followed_by, .start = start, .len = 3 };
+                }
                 if (self.pos < self.source.len) {
                     switch (self.source[self.pos]) {
                         '=' => {

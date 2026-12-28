@@ -19,6 +19,13 @@ that goes over that fails, and one with an element of more than 65,535 bytes end
 the index also misses equal elements that look different, such as 1.0 for `prices @> '{1.00}'`. Drop the index
 then: queries work without it.
 
+### Full-text search takes every query for a list of words
+
+A query finds the rows with all of its words, also if it says something else: `cat | dog` wants both, and `!`, `<->`
+and `:*` are not looked at. Words with letters other than A to Z are lost, so nothing finds a text in Korean.
+Many words have another stem than in PostgreSQL. A TSVECTOR that v2.0.0 has stored needs an
+`UPDATE articles SET document = to_tsvector(body)` in a later version.
+
 ## In v1.0.0 and v1.0.1
 
 All of these are fixed in v2.0.0. The first `open` with v2.0.0 writes such a file anew, with all its indexes,

@@ -148,6 +148,13 @@ pub const all = [_]Definition{
         .is_fixed = true,
     },
     .{
+        .name = "default_text_search_config",
+        .kind = .text,
+        .default = "pg_catalog.english",
+        .description = "The configuration for full-text search where a function names none",
+        .is_fixed = true,
+    },
+    .{
         .name = "standard_conforming_strings",
         .kind = on_only,
         .default = "on",

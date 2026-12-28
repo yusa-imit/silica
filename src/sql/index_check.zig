@@ -76,14 +76,14 @@ pub fn expectIndexPointsAt(
 ) !void {
     if (index.gin_opclass != .none) {
         if (values[0] == .null_value) return; // It has no elements.
-        const value = try executor.serializeValueBytes(allocator, values[0]);
-        defer allocator.free(value);
-        // Ask for all elements that the value has.
-        const extract = engine.ginOpClassImpl(index.gin_opclass).extractValue;
-        const class: gin_index.OpClass = .{ .extractValue = extract, .extractQuery = extract };
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const value = try executor.serializeValueBytes(arena.allocator(), values[0]);
+        const class = engine.ginOpClassImpl(index.gin_opclass);
+        const elements = try class.extractValue(arena.allocator(), value);
+        const wanted = try gin_index.Wanted.allOf(arena.allocator(), elements) orelse return;
         var gin: gin_index.GIN = .init(allocator, db.pages, index.root_page_id, class);
-        const found = gin.search(value) catch |err|
-            return if (err != error.NoElements) err;
+        const found = try gin.find(wanted);
         defer allocator.free(found);
         for (found) |*row| if (std.mem.eql(u8, row, row_key)) return;
         return error.TestIndexEntryMissing;

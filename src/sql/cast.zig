@@ -12,6 +12,8 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
+const search_query = @import("search_query.zig");
+const search_vector = @import("search_vector.zig");
 const Value = @import("executor.zig").Value;
 
 pub const ColumnType = catalog.ColumnType;
@@ -22,6 +24,8 @@ pub const Error = error{
     OutOfMemory,
     /// The text does not stand for a value of the type.
     InvalidValue,
+    /// The text is no `tsvector` or `tsquery`.
+    InvalidSearchText,
     /// The value has too many digits or characters for the type.
     ValueOutOfRange,
     /// There is no conversion between the two types.
@@ -178,8 +182,8 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
         .json => .{ .json = try toJson(gpa, value, context) },
         .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
-        .tsvector => .{ .tsvector = try searchText(gpa, value) },
-        .tsquery => .{ .tsquery = try searchText(gpa, value) },
+        .tsvector => .{ .tsvector = try toVector(gpa, value) },
+        .tsquery => .{ .tsquery = try toQuery(gpa, value) },
     };
 }
 
@@ -317,11 +321,22 @@ pub fn isOfType(value: Value, column_type: ColumnType) bool {
     };
 }
 
-fn searchText(gpa: Allocator, value: Value) Error![]u8 {
-    return switch (value) {
-        .text, .tsvector, .tsquery => |text| try gpa.dupe(u8, text),
-        else => Error.TypeError,
-    };
+fn toVector(gpa: Allocator, value: Value) Error![]u8 {
+    if (value == .tsvector) return gpa.dupe(u8, value.tsvector);
+    if (value != .text) return error.TypeError;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const vector: search_vector.Vector = try .parse(arena.allocator(), value.text);
+    return vector.toText(gpa);
+}
+
+fn toQuery(gpa: Allocator, value: Value) Error![]u8 {
+    if (value == .tsquery) return gpa.dupe(u8, value.tsquery);
+    if (value != .text) return error.TypeError;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const query: search_query.Query = try .parse(arena.allocator(), value.text);
+    return query.toText(gpa);
 }
 
 fn trimmed(text: []const u8) []const u8 {

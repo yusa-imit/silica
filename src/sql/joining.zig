@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
 const json_function = @import("json_function.zig");
+const search_function = @import("search_function.zig");
 const Value = @import("executor.zig").Value;
 const ColumnType = @FieldType(cast.Target, "column_type");
 
@@ -26,6 +27,9 @@ pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
     if (left == .blob and right == .blob) {
         return .{ .blob = try std.mem.concat(gpa, u8, &.{ left.blob, right.blob }) };
     }
+    const is_search = (left == .tsvector and right == .tsvector) or
+        (left == .tsquery and right == .tsquery);
+    if (is_search) return search_function.join(gpa, left, right);
     if (left == .text) {
         const text = try cast.format(gpa, right);
         defer gpa.free(text);
