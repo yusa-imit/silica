@@ -128,7 +128,7 @@ pub fn typeIn(
     schema: analyzer.SchemaProvider,
     expr: *const Expr,
     table: *const catalog.TableInfo,
-) Error!ColumnType {
+) Error!Target {
     const columns = try arena.allocator().alloc(Column, table.columns.len);
     for (columns, table.columns) |*to, *column| {
         to.* = .{ .table = table.name, .name = column.name, .type = .ofColumn(column) };
@@ -139,7 +139,7 @@ pub fn typeIn(
         .schema = schema,
         .parameters = &.{},
     };
-    return (try typing.typeOf(expr, &.{ .columns = columns })).column_type;
+    return typing.typeOf(expr, &.{ .columns = columns });
 }
 
 /// Finds the places whose values share a type.

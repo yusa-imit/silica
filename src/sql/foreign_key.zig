@@ -13,6 +13,7 @@ const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
 const constraint_mod = @import("constraint.zig");
+const column_names = @import("column_names.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -124,12 +125,7 @@ fn resolveIn(
     for (columns, parent_columns, child_places, parent_places) |*name, *parent_name, from, to| {
         const column = &child.columns[from];
         const wanted = &parent.columns[to];
-        if (!canName(column, wanted)) {
-            const text = "column \"{s}\" is {t}, and cannot name \"{s}\" of \"{s}\", which is {t}";
-            return db.fail(EngineError.TypeMismatch, column.name, text, .{
-                column.name, column.column_type, wanted.name, parent.name, wanted.column_type,
-            });
-        }
+        if (!canName(column, wanted)) return cannotName(db, column, wanted, parent);
         // The action could not write it.
         if (column.flags.is_generated and (changes_child or clears_child)) {
             const text = "a foreign key cannot change column \"{s}\", which is a generated column";
@@ -145,6 +141,18 @@ fn resolveIn(
         .on_delete = references.on_delete,
         .on_update = references.on_update,
     };
+}
+
+fn cannotName(
+    db: *Database,
+    column: *const ColumnInfo,
+    wanted: *const ColumnInfo,
+    parent: *const TableInfo,
+) EngineError {
+    const text = "column \"{s}\" is {t}, and cannot name \"{s}\" of \"{s}\", which is {t}";
+    return db.fail(EngineError.TypeMismatch, column.name, text, .{
+        column.name, column.column_type, wanted.name, parent.name, wanted.column_type,
+    });
 }
 
 fn checkNames(db: *Database, table: *const TableInfo, names: []const []const u8) EngineError!void {
@@ -430,6 +438,13 @@ pub const Added = struct {
             try reference.check(db, gpa, row);
         }
     }
+
+    fn checkRows(self: *const Added, db: *Database, child: *const TableInfo) EngineError!void {
+        var scan: Database.RowScan = undefined;
+        try scan.init(db, child);
+        defer scan.deinit();
+        while (try scan.next()) |row| try self.check(db, scan.scratch.allocator(), row.values);
+    }
 };
 
 /// ALTER TABLE ... ADD FOREIGN KEY. The rows that are there have to follow it.
@@ -445,11 +460,61 @@ pub fn addToTable(
     try giveNames(db, gpa, table, &keys);
     const added: Added = try .init(db, gpa, table, &keys);
     defer added.deinit(db);
-    var scan: Database.RowScan = undefined;
-    try scan.init(db, table);
-    defer scan.deinit();
-    while (try scan.next()) |row| try added.check(db, scan.scratch.allocator(), row.values);
+    try added.checkRows(db, table);
     try add(db, gpa, table.name, &keys);
+}
+
+/// For a table with columns that have got another type: their foreign keys, and those that name
+/// them, have to fit still, and so do the values.
+pub fn checkAgain(
+    db: *Database,
+    gpa: Allocator,
+    table_name: []const u8,
+    columns: []const []const u8,
+) EngineError!void {
+    const table = try db.openTable(table_name);
+    defer table.deinit(db.allocator);
+    try checkKeys(db, gpa, &table, table_name, columns);
+    for (table.children) |name| {
+        if (std.mem.eql(u8, name, table_name)) continue;
+        const child = try db.openTable(name);
+        defer child.deinit(db.allocator);
+        try checkKeys(db, gpa, &child, table_name, columns);
+    }
+}
+
+/// `child` can be the table with the changed columns itself.
+fn checkKeys(
+    db: *Database,
+    gpa: Allocator,
+    child: *const TableInfo,
+    table_name: []const u8,
+    changed: []const []const u8,
+) EngineError!void {
+    var keys: std.ArrayList(Constraint) = .empty;
+    for (child.constraints) |constraint| {
+        if (constraint.rule != .foreign_key) continue;
+        const key = &constraint.rule.foreign_key;
+        const is_changed = for (key.columns, key.parent_columns) |name, parent_name| {
+            if (std.mem.eql(u8, child.name, table_name) and column_names.has(changed, name)) {
+                break true;
+            }
+            if (std.mem.eql(u8, key.parent, table_name) and
+                column_names.has(changed, parent_name)) break true;
+        } else false;
+        if (is_changed) try keys.append(gpa, constraint);
+    }
+    if (keys.items.len == 0) return;
+    const added: Added = try .init(db, gpa, child, keys.items);
+    defer added.deinit(db);
+    for (added.references) |*reference| {
+        for (reference.places, 0..) |from, i| {
+            const column = &child.columns[from];
+            const wanted = &reference.parent.columns[reference.index.columnAt(i)];
+            if (!canName(column, wanted)) return cannotName(db, column, wanted, reference.parent);
+        }
+    }
+    try added.checkRows(db, child);
 }
 
 pub fn giveNames(
@@ -555,7 +620,7 @@ const RenameColumn = struct {
             const key = &constraint.rule.foreign_key;
             if (!std.mem.eql(u8, key.parent, self.parent)) continue;
             key.parent_columns =
-                try Database.renameInNames(gpa, key.parent_columns, self.old, self.new);
+                try column_names.renamed(gpa, key.parent_columns, self.old, self.new);
         }
         table.constraints = constraints;
     }
@@ -756,7 +821,7 @@ pub fn checkDropColumn(
     defer naming.close();
     while (try naming.next()) |constraint| {
         const names = constraint.rule.foreign_key.parent_columns;
-        if (!Database.hasName(names, column)) continue;
+        if (!column_names.has(names, column)) continue;
         const child = naming.child.?.name;
         const needing_one: Needing = .{ .table = child, .constraint = constraint.name };
         return isNeeded(db, "column", column, table.name, needing_one);

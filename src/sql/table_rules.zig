@@ -2,11 +2,15 @@
 //! be asked of a row would otherwise fail for every row, or say nothing.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 const Analyzer = @import("analyzer.zig").Analyzer;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
+const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const ColumnInfo = catalog.ColumnInfo;
+const TableInfo = catalog.TableInfo;
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -19,7 +23,7 @@ pub fn checkTable(
     arena: *ast.AstArena,
     stmt: *const ast.CreateTableStmt,
 ) EngineError!void {
-    const columns = try arena.allocator().alloc(catalog.ColumnInfo, stmt.columns.len);
+    const columns = try arena.allocator().alloc(ColumnInfo, stmt.columns.len);
     var primary_key_count: usize = 0;
     for (columns, stmt.columns) |*column, *definition| {
         column.* = .fromAst(definition);
@@ -27,7 +31,7 @@ pub fn checkTable(
             primary_key_count += @intFromBool(constraint.rule == .primary_key);
         }
     }
-    const table: catalog.TableInfo = .{
+    const table: TableInfo = .{
         .name = stmt.name,
         .columns = columns,
         .constraints = &.{},
@@ -50,8 +54,8 @@ pub fn checkTable(
 /// The names that a statement gives to constraints. Nothing else can have them.
 fn checkNames(
     db: *Database,
-    gpa: std.mem.Allocator,
-    table: *const catalog.TableInfo,
+    gpa: Allocator,
+    table: *const TableInfo,
     stmt: *const ast.CreateTableStmt,
 ) EngineError!void {
     var names: std.ArrayList([]const u8) = .empty;
@@ -85,7 +89,7 @@ pub fn hasPrimaryKey(db: *Database, table: []const u8) EngineError {
 
 pub fn checkKey(
     db: *Database,
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
     names: []const []const u8,
 ) EngineError!void {
     try db.checkIndexWidth(names.len);
@@ -105,7 +109,7 @@ pub fn checkKey(
 pub fn checkColumn(
     db: *Database,
     arena: *ast.AstArena,
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
     definition: *const ast.ColumnDef,
 ) EngineError!void {
     for (definition.constraints) |constraint| {
@@ -122,34 +126,101 @@ pub fn checkColumn(
     }
 }
 
+/// The DEFAULT of a column definition, or null if it has none. It has to give a value of the
+/// type of the column.
+pub fn checkedDefault(
+    db: *Database,
+    arena: *ast.AstArena,
+    definition: *const ast.ColumnDef,
+) EngineError!?*const ast.Expr {
+    const column: ColumnInfo = .fromAst(definition);
+    for (definition.constraints) |constraint| {
+        if (constraint.rule != .default) continue;
+        const expr = constraint.rule.default.expr;
+        try checkDefault(db, arena.allocator(), &column, expr);
+        return expr;
+    }
+    return null;
+}
+
+pub fn checkDefault(
+    db: *Database,
+    gpa: Allocator,
+    column: *const ColumnInfo,
+    expr: *const ast.Expr,
+) EngineError!void {
+    if (column.flags.is_generated) {
+        const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
+        return db.refuse("42601", column.name, text, .{column.name});
+    }
+    const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
+        if (err != error.ExecutionError) return err;
+        const text = "the DEFAULT of column \"{s}\" reads a column or rows";
+        return db.refuse("0A000", column.name, text, .{column.name});
+    };
+    value.free(gpa);
+}
+
+pub fn checksOf(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    constraints: []const catalog.Constraint,
+) EngineError![]const Database.Check {
+    var checks: std.ArrayList(Database.Check) = .empty;
+    for (constraints) |constraint| {
+        if (constraint.rule != .check) continue;
+        const expr = try db.storedExpr(arena, table, &.{}, constraint.rule.check);
+        try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
+    }
+    return checks.items;
+}
+
 pub fn checkCondition(
     db: *Database,
     arena: *ast.AstArena,
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
     sql: []const u8,
 ) EngineError!void {
     const expr = try rowExpr(db, arena, table, sql);
     const schema = db.schemaProvider();
-    const column_type = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
+    const found = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
         return db.typingError(err);
+    const column_type = found.column_type;
     // Only its value tells the type of `NULL`, and of some functions.
     if (column_type == .boolean or column_type == .untyped) return;
     const text = "a CHECK must be type boolean, not type {t}";
     return db.fail(EngineError.TypeMismatch, "", text, .{column_type});
 }
 
+pub const TypedExpr = struct { expr: *const Expr, type: cast.Target };
+
+/// What ALTER COLUMN ... TYPE ... USING makes from a row.
+pub fn usingExpr(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    sql: []const u8,
+) EngineError!TypedExpr {
+    const expr = try rowExpr(db, arena, table, sql);
+    const schema = db.schemaProvider();
+    const found = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
+        return db.typingError(err);
+    return .{ .expr = expr, .type = found };
+}
+
 /// An expression that needs nothing but one row of the table.
 fn rowExpr(
     db: *Database,
     arena: *ast.AstArena,
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
     sql: []const u8,
 ) EngineError!*const Expr {
     const expr = try db.storedExpr(arena, table, &.{}, sql);
-    if (rewrite.any(OtherRows{}, *const Expr, expr)) {
-        const text = "a CHECK or a generated column reads one row, so it has no subquery and no " ++
-            "aggregate function";
-        return db.refuse("0A000", "", text, .{});
+    for (std.enums.values(OtherRows.Reader)) |reader| {
+        if (!rewrite.any(OtherRows{ .reader = reader }, *const Expr, expr)) continue;
+        const text = "a CHECK, a generated column and USING read one row, so they have no {s}";
+        return db.refuse(reader.sqlstate(), "", text, .{reader.name()});
     }
     var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());
     defer analyzer.deinit();
@@ -160,19 +231,49 @@ fn rowExpr(
 
 /// Finds what reads more than one row.
 const OtherRows = struct {
+    reader: Reader,
+
     pub const enters_queries = true;
 
-    pub fn holds(_: OtherRows, expr: *const Expr) ?bool {
-        return switch (expr.*) {
-            .subquery, .array_subquery, .exists, .window_function, .ordered_set_agg => true,
-            .function_call => |call| if (planner.aggFuncFromName(call.name) != null) true else null,
-            else => null,
+    const Reader = enum {
+        query,
+        aggregate,
+        window,
+
+        fn sqlstate(reader: Reader) *const [5:0]u8 {
+            return switch (reader) {
+                .query => "0A000",
+                .aggregate => "42803",
+                .window => "42P20",
+            };
+        }
+
+        fn name(reader: Reader) []const u8 {
+            return switch (reader) {
+                .query => "subquery",
+                .aggregate => "aggregate function",
+                .window => "window function",
+            };
+        }
+    };
+
+    pub fn holds(self: OtherRows, expr: *const Expr) ?bool {
+        const reader: Reader = switch (expr.*) {
+            .subquery, .array_subquery, .exists => .query,
+            .window_function => .window,
+            .ordered_set_agg => .aggregate,
+            .function_call => |call| if (planner.aggFuncFromName(call.name) != null)
+                .aggregate
+            else
+                return null,
+            else => return null,
         };
+        return if (reader == self.reader) true else null;
     }
 };
 
 const GeneratedColumns = struct {
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
 
     pub const enters_queries = true;
 

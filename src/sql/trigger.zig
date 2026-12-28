@@ -276,12 +276,16 @@ const RowValues = struct {
     }
 };
 
+/// What of a trigger can name a column. What stands before its statements says when they run.
+pub const Parts = enum { conditions, all };
+
 /// Whether a trigger of a table needs one of its columns by name.
 pub fn namesColumn(
     db: *Database,
     arena: *ast.AstArena,
     table: []const u8,
     column: []const u8,
+    parts: Parts,
 ) EngineError!bool {
     const Reference = struct {
         column: []const u8,
@@ -306,6 +310,7 @@ pub fn namesColumn(
             const condition = db.parseStoredExpr(arena, sql) catch continue;
             if (rewrite.any(reference, *const Expr, condition)) return true;
         }
+        if (parts == .conditions) continue;
         const body = parseBody(db, arena, info.body) catch continue;
         for (body) |statement| if (rewrite.any(reference, ast.Stmt, statement)) return true;
     }

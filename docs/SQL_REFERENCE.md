@@ -113,37 +113,40 @@ CREATE TABLE posts (
 ### ALTER TABLE
 
 ```text
-ALTER TABLE table_name
-    ADD COLUMN column_name data_type [constraints];
-
-ALTER TABLE table_name
-    ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
-        | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... };
-
-ALTER TABLE table_name
-    DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT];
-
-ALTER TABLE table_name
-    RENAME CONSTRAINT old_name TO new_name;
-
-ALTER TABLE table_name
-    DROP COLUMN column_name;
-
-ALTER TABLE table_name
-    RENAME TO new_table_name;
-
-ALTER TABLE table_name
-    RENAME COLUMN old_name TO new_name;
-
-ALTER TABLE table_name
-    ALTER COLUMN column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL };
-
-ALTER TABLE table_name
-    ALTER COLUMN serial_column RESTART [WITH next_number];
+ALTER TABLE [IF EXISTS] table_name action [, action ...];
+ALTER TABLE [IF EXISTS] table_name RENAME TO new_table_name;
+ALTER TABLE [IF EXISTS] table_name RENAME [COLUMN] old_name TO new_name;
+ALTER TABLE [IF EXISTS] table_name RENAME CONSTRAINT old_name TO new_name;
 ```
 
-`ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A column that a
-foreign key names cannot be dropped. If a column of a foreign key goes, the foreign key goes with it.
+An action is one of these:
+
+```text
+ADD [COLUMN] [IF NOT EXISTS] column_name data_type [constraints]
+DROP [COLUMN] [IF EXISTS] column_name [CASCADE | RESTRICT]
+ALTER [COLUMN] column_name [SET DATA] TYPE data_type [USING expression]
+ALTER [COLUMN] column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL }
+ALTER [COLUMN] serial_column RESTART [WITH next_number]
+ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
+    | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... }
+DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
+{ ENABLE | DISABLE } ROW LEVEL SECURITY
+```
+
+If one action of a statement fails, none is done. They are done in the order of PostgreSQL, whatever
+their order in the statement: first what goes, then new types, new columns, NOT NULL, keys, and the
+other constraints and defaults. So a constraint can be about a column that comes behind it.
+
+`ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
+column that a foreign key names cannot be dropped. If a column of a foreign key goes, the foreign key
+goes with it.
+
+`TYPE` makes the values as an INSERT into the new column would: an INTEGER becomes a NUMERIC or a TEXT.
+A TEXT does not become an INTEGER by itself, so that needs `USING column_name::INTEGER`. The expression
+can read all columns of the row, as they were before the statement. The indexes, constraints and foreign
+keys of the column have to fit its new values. A DEFAULT gets the new type too, and has to be dropped
+first if its value cannot. The column of a policy, of the condition of a trigger or of a generated column
+keeps its type.
 
 `ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY`
 makes its columns NOT NULL. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
@@ -152,7 +155,9 @@ makes its columns NOT NULL. `DROP CONSTRAINT` of a key that a foreign key needs 
 **Examples:**
 ```sql
 ALTER TABLE users ADD COLUMN phone TEXT;
-ALTER TABLE users DROP COLUMN phone;
+ALTER TABLE users DROP COLUMN phone, ADD COLUMN IF NOT EXISTS age INTEGER DEFAULT 0;
+ALTER TABLE users ALTER COLUMN age TYPE NUMERIC(5, 1), ALTER COLUMN age DROP DEFAULT;
+ALTER TABLE users ALTER COLUMN age TYPE INTEGER USING round(age)::INTEGER;
 ALTER TABLE users RENAME TO accounts;
 ALTER TABLE users RENAME COLUMN username TO login;
 ALTER TABLE posts ADD CONSTRAINT one_title UNIQUE (user_id, title);
@@ -1650,7 +1655,8 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
-- The policies hold for everybody, also for whoever made the table.
+- The policies hold for everybody, also for whoever made the table. So `FORCE ROW LEVEL SECURITY` and
+  `NO FORCE` change nothing.
 
 ```text
 ALTER TABLE orders DISABLE ROW LEVEL SECURITY;

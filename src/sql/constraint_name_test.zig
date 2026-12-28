@@ -8,7 +8,7 @@ const Session = @import("answer_test.zig").Session;
 /// of the constraint or of the column that the error is about.
 const Step = struct { []const u8, []const u8 };
 
-fn expectOutcomes(steps: []const Step) !void {
+pub fn expectOutcomes(steps: []const Step) !void {
     var session: Session = try .init(&.{});
     defer session.deinit();
     var failed: usize = 0;

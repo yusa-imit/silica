@@ -123,6 +123,8 @@ const ValuesOp = executor_mod.ValuesOp;
 const MaterializedOp = executor_mod.MaterializedOp;
 const with_query = @import("with_query.zig");
 const table_record = @import("table_record.zig");
+const alter_table = @import("alter_table.zig");
+const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const table_rules = @import("table_rules.zig");
 const using_mod = @import("using.zig");
@@ -146,19 +148,6 @@ const planColumns = planner_mod.planColumns;
 const view_depth_max = planner_mod.view_depth_max;
 
 // ── Index Key Encoding ───────────────────────
-
-/// Resolve which native GIN operator class (if any) applies to a column type.
-/// Returns .none for types without a native opclass — callers must keep the
-/// existing B+Tree-fallback behavior in that case (do not error; GIN on a
-/// scalar column is a pre-existing, intentionally-supported no-op decoration).
-fn resolveGinOpClass(column_type: catalog_mod.ColumnType) catalog_mod.GinOpClass {
-    return switch (column_type) {
-        .array => .array_ops,
-        .json, .jsonb => .jsonb_ops,
-        .tsvector => .tsvector_ops,
-        else => .none,
-    };
-}
 
 /// Map a catalog GinOpClass to its storage-layer OpClass implementation.
 /// Must only be called with a non-.none opclass.
@@ -2336,7 +2325,7 @@ pub const Database = struct {
         }
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
-        for (stmt.columns) |*column| _ = try self.checkedDefault(arena, column);
+        for (stmt.columns) |*column| _ = try table_rules.checkedDefault(self, arena, column);
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
         if (foreign_keys.len > 0) {
@@ -4241,7 +4230,7 @@ pub const Database = struct {
     // ── The rows that a statement writes ─────────────────
 
     /// For an expression outside of any table.
-    const no_columns: Row = .{
+    pub const no_columns: Row = .{
         .columns = &.{},
         .values = &.{},
         .allocator = std.mem.Allocator.failing,
@@ -4258,7 +4247,7 @@ pub const Database = struct {
     }
 
     /// The value of an expression as a value of the type of a column.
-    fn columnValueOf(
+    pub fn columnValueOf(
         self: *Database,
         gpa: Allocator,
         column: *const catalog_mod.ColumnInfo,
@@ -4269,7 +4258,7 @@ pub const Database = struct {
     }
 
     /// A value as the column has it that it goes into.
-    fn valueFor(
+    pub fn valueFor(
         self: *Database,
         gpa: Allocator,
         column: *const catalog_mod.ColumnInfo,
@@ -4290,7 +4279,8 @@ pub const Database = struct {
                 error.ValueOutOfRange => {
                     const text = "\"{s}\" is too big or too long for column \"{s}\"";
                     const shown = try KeyText.textOf(arena.allocator(), value);
-                    return self.fail(err, "", text, .{ shown, name });
+                    const state = if (column.column_type == .text) "22001" else "22003";
+                    return self.failAs(state, err, "", text, .{ shown, name });
                 },
                 error.TypeMismatch => {
                     const text = "column \"{s}\" is {t}, and the value is {t}";
@@ -4501,7 +4491,7 @@ pub const Database = struct {
     }
 
     /// As `isNull`, for a row that was there before its column got NOT NULL.
-    fn hasNull(self: *Database, table: []const u8, column: []const u8) EngineError {
+    pub fn hasNull(self: *Database, table: []const u8, column: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" contains null values";
         const err = self.fail(EngineError.ConstraintViolation, "", text, .{ column, table });
         self.detail.about(.{ .table = table, .column = column });
@@ -4604,7 +4594,7 @@ pub const Database = struct {
     }
 
     /// Give a SERIAL column its next number, or count on from the number that it was given.
-    fn fillSerial(
+    pub fn fillSerial(
         self: *Database,
         table_name: []const u8,
         column_name: []const u8,
@@ -4705,7 +4695,7 @@ pub const Database = struct {
     // ── Index Maintenance ──────────────────────
 
     /// Add a new row to the indexes of its table, or fail with `error.UniqueConstraintViolation`.
-    fn insertIndexEntries(
+    pub fn insertIndexEntries(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         vals: []const Value,
@@ -5633,57 +5623,6 @@ pub const Database = struct {
         return .{ .message = "OK" };
     }
 
-    // ── ALTER TABLE ──────────────────────
-
-    fn executeAlterTable(
-        self: *Database,
-        arena: *AstArena,
-        stmt: *const ast_mod.AlterTableStmt,
-    ) EngineError!void {
-        const table = try self.openTable(stmt.table_name);
-        defer table.deinit(self.allocator);
-
-        // The rows that the statement before this one wrote are there too.
-        try self.advanceStatement();
-        try self.alterTable(arena, &table, &stmt.action);
-    }
-
-    fn alterTable(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        action: *const ast_mod.AlterTableAction,
-    ) EngineError!void {
-        return switch (action.*) {
-            .add_column => |*add| self.addColumn(arena, table, &add.col_def, add.if_not_exists),
-            .add_constraint => |*definition| constraint_mod.add(self, arena, table, definition),
-            .drop_constraint => |named| constraint_mod.drop(
-                self,
-                arena.allocator(),
-                table,
-                named.name,
-                named.if_exists,
-                named.cascade,
-            ),
-            .rename_constraint => |names| constraint_mod.rename(
-                self,
-                arena.allocator(),
-                table,
-                names.old_name,
-                names.new_name,
-            ),
-            .drop_column => |drop| self.dropColumn(arena, table, drop.name, drop.if_exists),
-            .rename_column => |names| self.renameColumn(
-                arena,
-                table,
-                names.old_name,
-                names.new_name,
-            ),
-            .rename_to => |name| self.renameTable(arena.allocator(), table, name),
-            .alter_column => |*alter| self.alterColumn(arena, table, alter.col_name, alter.action),
-        };
-    }
-
     /// The table with this name. The caller calls `deinit`.
     pub fn openTable(self: *Database, name: []const u8) EngineError!TableInfo {
         return self.catalog.getTable(name) catch |err| return switch (err) {
@@ -5702,391 +5641,6 @@ pub const Database = struct {
         };
     }
 
-    /// The expressions of a column that ALTER TABLE adds.
-    const AddedColumn = struct {
-        index: u16,
-        default: ?*const ast_mod.Expr,
-        generated: ?*const ast_mod.Expr,
-        checks: []const Check,
-        foreign_keys: foreign_key.Added,
-    };
-
-    fn addColumn(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        definition: *const ast_mod.ColumnDef,
-        if_not_exists: bool,
-    ) EngineError!void {
-        if (table.columnIndex(definition.name) != null) {
-            return if (!if_not_exists) self.columnExists(table.name, definition.name);
-        }
-        const gpa = arena.allocator();
-        const column: catalog_mod.ColumnInfo = .fromAst(definition);
-        const flags = column.flags;
-        const index: u16 = @intCast(table.columns.len);
-        var altered = table.*;
-        altered.columns = try std.mem.concat(
-            gpa,
-            catalog_mod.ColumnInfo,
-            &.{ table.columns, &.{column} },
-        );
-        try table_rules.checkColumn(self, arena, &altered, definition);
-        const added_constraints =
-            try constraint_mod.ofNewColumn(self, gpa, &altered, definition);
-        altered.constraints = added_constraints.constraints;
-        altered.indexes = added_constraints.indexes; // `rewriteTable` makes the new ones.
-        const keys = try foreign_key.ofColumn(self, gpa, &altered, definition);
-        try foreign_key.giveNames(self, gpa, &altered, keys);
-        const foreign_keys: foreign_key.Added = try .init(self, gpa, &altered, keys);
-        defer foreign_keys.deinit(self);
-        const added: AddedColumn = .{
-            .index = index,
-            .default = try self.checkedDefault(arena, definition),
-            .generated = if (flags.is_generated)
-                try self.storedExpr(arena, table, &.{}, column.generated_expr)
-            else
-                null,
-            .checks = try self.checksOf(arena, &altered, added_constraints.new),
-            .foreign_keys = foreign_keys,
-        };
-
-        // A row without a value for the last columns has NULL there.
-        const is_null_everywhere = !flags.has_default and !flags.is_generated and
-            !flags.autoincrement and !flags.not_null and added_constraints.new.len == 0;
-        if (is_null_everywhere) {
-            self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
-        } else {
-            const sources = try gpa.alloc(?u16, altered.columns.len);
-            for (sources, 0..) |*source, i| source.* = if (i == index) null else @intCast(i);
-            try self.rewriteTable(arena, table, altered, sources, added);
-        }
-        self.catalog.storeColumnEntries(table.name, &column) catch |err| return catalogError(err);
-        try foreign_key.add(self, gpa, table.name, keys);
-    }
-
-    fn checksOf(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        constraints: []const catalog_mod.Constraint,
-    ) EngineError![]const Check {
-        var checks: std.ArrayList(Check) = .empty;
-        for (constraints) |constraint| {
-            if (constraint.rule != .check) continue;
-            const expr = try self.storedExpr(arena, table, &.{}, constraint.rule.check);
-            try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
-        }
-        return checks.items;
-    }
-
-    /// The DEFAULT of a column definition, or null if it has none. It has to give a value of the
-    /// type of the column.
-    fn checkedDefault(
-        self: *Database,
-        arena: *AstArena,
-        definition: *const ast_mod.ColumnDef,
-    ) EngineError!?*const ast_mod.Expr {
-        const column: catalog_mod.ColumnInfo = .fromAst(definition);
-        for (definition.constraints) |constraint| {
-            if (constraint.rule != .default) continue;
-            const expr = constraint.rule.default.expr;
-            try self.checkDefault(arena.allocator(), &column, expr);
-            return expr;
-        }
-        return null;
-    }
-
-    fn checkDefault(
-        self: *Database,
-        gpa: Allocator,
-        column: *const catalog_mod.ColumnInfo,
-        expr: *const ast_mod.Expr,
-    ) EngineError!void {
-        if (column.flags.is_generated) {
-            const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
-            return self.refuse("42601", column.name, text, .{column.name});
-        }
-        const value = self.columnValueOf(gpa, column, expr, &no_columns) catch |err| {
-            if (err != error.ExecutionError) return err;
-            const text = "the DEFAULT of column \"{s}\" reads a column or rows";
-            return self.refuse("0A000", column.name, text, .{column.name});
-        };
-        value.free(gpa);
-    }
-
-    /// Triggers and policies keep the names of columns that they were made with. An UPDATE OF for a
-    /// column that has another name now would never fire.
-    fn checkRulesWithout(
-        self: *Database,
-        arena: *AstArena,
-        table_name: []const u8,
-        column: []const u8,
-    ) EngineError!void {
-        const gpa = arena.allocator();
-        if (try trigger_mod.namesColumn(self, arena, table_name, column)) {
-            const text = "a trigger of \"{s}\" needs column \"{s}\", drop it first";
-            return self.refuse("2BP01", column, text, .{ table_name, column });
-        }
-        const policies = self.catalog.listPoliciesForTable(gpa, table_name) catch |err|
-            return catalogError(err);
-        for (policies) |name| {
-            const policy = self.catalog.getPolicy(table_name, name) catch |err|
-                return catalogError(err);
-            defer policy.deinit();
-            for ([_]?[]const u8{ policy.using_expr, policy.with_check_expr }) |sql| {
-                if (!namesColumn(sql orelse continue, column)) continue;
-                const text = "the policy \"{s}\" needs column \"{s}\", drop it first";
-                return self.refuse("2BP01", column, text, .{ name, column });
-            }
-        }
-    }
-
-    fn dropColumn(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        name: []const u8,
-        if_exists: bool,
-    ) EngineError!void {
-        const dropped = table.columnIndex(name) orelse
-            return if (!if_exists) self.noColumn(table.name, name);
-        if (table.columns.len == 1) {
-            const text = "a table needs a column, and \"{s}\" is the only one of \"{s}\"";
-            return self.refuse("0A000", name, text, .{ name, table.name });
-        }
-        try foreign_key.checkDropColumn(self, table, name);
-        try self.checkRulesWithout(arena, table.name, name);
-
-        const gpa = arena.allocator();
-        var columns: std.ArrayList(catalog_mod.ColumnInfo) = .empty;
-        var sources: std.ArrayList(?u16) = .empty;
-        for (table.columns, 0..) |column, i| {
-            if (i == dropped) continue;
-            // It would fail for every new row.
-            if (namesColumn(column.generated_expr, name)) {
-                const text = "the expression of column \"{s}\" needs column \"{s}\"";
-                return self.refuse("2BP01", name, text, .{ column.name, name });
-            }
-            try columns.append(gpa, column);
-            try sources.append(gpa, @intCast(i));
-        }
-
-        var altered = table.*;
-        altered.columns = columns.items;
-        altered.constraints = try constraintsWithout(gpa, table.constraints, name);
-        altered.indexes = try indexesWithout(gpa, table.indexes, dropped, name);
-        try self.rewriteTable(arena, table, altered, sources.items, null);
-        self.catalog.deleteColumnEntries(table.name, table.columns[dropped].name) catch |err|
-            return catalogError(err);
-        try foreign_key.forget(self, gpa, table, altered.constraints);
-    }
-
-    fn constraintsWithout(
-        gpa: Allocator,
-        constraints: []const catalog_mod.Constraint,
-        column: []const u8,
-    ) Allocator.Error![]const catalog_mod.Constraint {
-        var rest: std.ArrayList(catalog_mod.Constraint) = .empty;
-        for (constraints) |constraint| {
-            const needs_it = switch (constraint.rule) {
-                .primary_key, .unique => |names| hasName(names, column),
-                .check => |sql| namesColumn(sql, column),
-                .foreign_key => |*key| hasName(key.columns, column),
-            };
-            if (!needs_it) try rest.append(gpa, constraint);
-        }
-        return rest.items;
-    }
-
-    /// The indexes that do not need the column at `dropped`, with the new places of their columns.
-    fn indexesWithout(
-        gpa: Allocator,
-        indexes: []const catalog_mod.IndexInfo,
-        dropped: u16,
-        column: []const u8,
-    ) Allocator.Error![]const catalog_mod.IndexInfo {
-        var rest: std.ArrayList(catalog_mod.IndexInfo) = .empty;
-        for (indexes) |index| {
-            if (index.hasColumn(dropped) or hasName(index.included_columns, column)) continue;
-            const others = try gpa.dupe(u16, index.other_columns);
-            for (others) |*place| place.* -= @intFromBool(place.* > dropped);
-            var moved = index;
-            moved.column_index -= @intFromBool(moved.column_index > dropped);
-            moved.other_columns = others;
-            try rest.append(gpa, moved);
-        }
-        return rest.items;
-    }
-
-    pub fn hasName(names: []const []const u8, wanted: []const u8) bool {
-        for (names) |name| {
-            if (std.ascii.eqlIgnoreCase(name, wanted)) return true;
-        }
-        return false;
-    }
-
-    /// Write all rows of a table in the form that `altered` has, with new indexes, and make it the
-    /// table. `sources` has the place in `table` of each column, or null for the one in `added`.
-    fn rewriteTable(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        altered: catalog_mod.TableInfo,
-        sources: []const ?u16,
-        added: ?AddedColumn,
-    ) EngineError!void {
-        assert(sources.len == altered.columns.len);
-        const names = try arena.allocator().alloc([]const u8, altered.columns.len);
-        for (names, altered.columns) |*name, column| name.* = column.name;
-        const indexes = try arena.allocator().dupe(catalog_mod.IndexInfo, altered.indexes);
-        for (indexes) |*index| index.* = try self.emptyIndex(index.*);
-
-        var table_rewrite: TableRewrite = .{
-            .db = self,
-            .old = table,
-            .new = altered,
-            .names = names,
-            .sources = sources,
-            .added = added,
-        };
-        table_rewrite.new.indexes = indexes;
-        table_rewrite.new.data_root_page_id = BTree.create(self.pages) catch |err|
-            return catalogError(err);
-        try table_rewrite.copyRows();
-        self.catalog.replaceTable(&table_rewrite.new) catch |err| return catalogError(err);
-    }
-
-    const TableRewrite = struct {
-        db: *Database,
-        old: *const catalog_mod.TableInfo,
-        new: catalog_mod.TableInfo,
-        /// The names of the columns of `new`.
-        names: []const []const u8,
-        sources: []const ?u16,
-        added: ?AddedColumn,
-
-        fn copyRows(self: *const TableRewrite) EngineError!void {
-            var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
-            defer arena.deinit();
-            const gpa = arena.allocator();
-            var tree = BTree.init(self.db.pages, self.new.data_root_page_id);
-            var scan: RowScan = undefined;
-            try scan.init(self.db, self.old);
-            defer scan.deinit();
-            while (try scan.next()) |stored| {
-                _ = arena.reset(.retain_capacity);
-                const values = try self.newValues(gpa, stored.values);
-                try self.checkAdded(gpa, values);
-                const header = stored_row.split(stored.data).header;
-                const data = try stored_row.write(gpa, header, values);
-                tree.insert(stored.key, data) catch |err| return rowWriteError(err);
-                self.db.insertIndexEntries(
-                    &self.new,
-                    values,
-                    stored.key,
-                    header,
-                ) catch |err| return rowWriteError(err);
-            }
-        }
-
-        fn newValues(
-            self: *const TableRewrite,
-            gpa: Allocator,
-            old_values: []const Value,
-        ) EngineError![]Value {
-            const values = try gpa.alloc(Value, self.sources.len);
-            for (values, self.sources) |*value, source| {
-                value.* = if (source) |index| old_values[index] else .null_value;
-            }
-            const added = self.added orelse return values;
-            const column = &self.new.columns[added.index];
-            const row = borrowedRow(gpa, self.names, values);
-            if (added.default orelse added.generated) |expr| {
-                values[added.index] = try self.db.columnValueOf(gpa, column, expr, &row);
-            }
-            if (column.flags.autoincrement) {
-                try self.db.fillSerial(self.new.name, column.name, &values[added.index]);
-            }
-            return values;
-        }
-
-        /// The rows that are there have to fulfil the rules of a new column.
-        fn checkAdded(
-            self: *const TableRewrite,
-            gpa: Allocator,
-            values: []const Value,
-        ) EngineError!void {
-            const added = self.added orelse return;
-            const column = &self.new.columns[added.index];
-            if (column.flags.not_null and values[added.index] == .null_value) {
-                return self.db.hasNull(self.new.name, column.name);
-            }
-            const row = borrowedRow(gpa, self.names, values);
-            for (added.checks) |check| {
-                if (try self.db.truthOf(gpa, check.expr, &row) == false) {
-                    return constraint_mod.isBroken(self.db, self.new.name, check.name);
-                }
-            }
-            try added.foreign_keys.check(self.db, gpa, values);
-        }
-    };
-
-    fn alterColumn(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        name: []const u8,
-        action: ast_mod.AlterColumnAction,
-    ) EngineError!void {
-        const gpa = arena.allocator();
-        const index = table.columnIndex(name) orelse return self.noColumn(table.name, name);
-        const columns = try gpa.dupe(catalog_mod.ColumnInfo, table.columns);
-        const column = &columns[index];
-        switch (action) {
-            .set_default => |default| {
-                try self.checkDefault(gpa, column, default.expr);
-                column.default_expr = default.sql;
-            },
-            .drop_default => column.default_expr = "",
-            .set_not_null => {
-                try self.checkNoNull(table, index);
-                column.flags.not_null = true;
-            },
-            .drop_not_null => {
-                if (hasName(table.primaryKey() orelse &.{}, name)) {
-                    const text = "column \"{s}\" is in a primary key";
-                    return self.refuse("42P16", name, text, .{name});
-                }
-                column.flags.not_null = false;
-            },
-            .restart => |next| {
-                if (!column.flags.autoincrement) {
-                    const text = "column \"{s}\" does not number its rows";
-                    return self.refuse("55000", name, text, .{name});
-                }
-                return self.catalog.setSequence(table.name, column.name, next -| 1) catch |err|
-                    return catalogError(err);
-            },
-        }
-        column.flags.has_default = column.default_expr.len > 0;
-
-        var altered = table.*;
-        altered.columns = columns;
-        const is_default = action == .set_default or action == .drop_default;
-        if (is_default and try self.hasShortRows(table)) {
-            // They would take the new DEFAULT for what they had until now.
-            const sources = try gpa.alloc(?u16, columns.len);
-            for (sources, 0..) |*source, i| source.* = @intCast(i);
-            try self.rewriteTable(arena, table, altered, sources, null);
-        } else {
-            self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
-        }
-        if (is_default) {
-            self.catalog.storeDefault(table.name, column) catch |err| return catalogError(err);
-        }
-    }
-
     pub fn checkNoNull(
         self: *Database,
         table: *const catalog_mod.TableInfo,
@@ -6100,170 +5654,6 @@ pub const Database = struct {
                 return self.hasNull(table.name, table.columns[column].name);
             }
         }
-    }
-
-    /// Whether a row has fewer values than the table has columns, see `missingValue`.
-    fn hasShortRows(self: *Database, table: *const catalog_mod.TableInfo) EngineError!bool {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        var scan: RowScan = undefined;
-        try scan.init(self, table);
-        defer scan.deinit();
-        while (try scan.next()) |stored| {
-            _ = arena.reset(.retain_capacity);
-            const row = StoredRow.decode(arena.allocator(), stored.data) catch
-                return EngineError.StorageError;
-            if (row.values.len < table.columns.len) return true;
-        }
-        return false;
-    }
-
-    fn renameColumn(
-        self: *Database,
-        arena: *AstArena,
-        table: *const catalog_mod.TableInfo,
-        old_name: []const u8,
-        new_name: []const u8,
-    ) EngineError!void {
-        const renamed = table.columnIndex(old_name) orelse
-            return self.noColumn(table.name, old_name);
-        if (table.columnIndex(new_name)) |other| {
-            if (other != renamed) return self.columnExists(table.name, new_name);
-        }
-        try self.checkRulesWithout(arena, table.name, old_name);
-
-        const gpa = arena.allocator();
-        const columns = try gpa.dupe(catalog_mod.ColumnInfo, table.columns);
-        columns[renamed].name = new_name;
-        for (columns) |*column| {
-            column.generated_expr = try renameInSql(gpa, column.generated_expr, old_name, new_name);
-        }
-        const constraints = try gpa.dupe(catalog_mod.Constraint, table.constraints);
-        for (constraints) |*constraint| switch (constraint.rule) {
-            inline .primary_key, .unique => |*names| {
-                names.* = try renameInNames(gpa, names.*, old_name, new_name);
-            },
-            .check => |*sql| sql.* = try renameInSql(gpa, sql.*, old_name, new_name),
-            .foreign_key => |*key| {
-                key.columns = try renameInNames(gpa, key.columns, old_name, new_name);
-            },
-        };
-        const indexes = try gpa.dupe(catalog_mod.IndexInfo, table.indexes);
-        for (indexes) |*index| {
-            if (index.column_index == renamed) index.column_name = new_name;
-            index.included_columns =
-                try renameInNames(gpa, index.included_columns, old_name, new_name);
-        }
-
-        var altered = table.*;
-        altered.columns = columns;
-        altered.constraints = constraints;
-        altered.indexes = indexes;
-        self.storeRenamedColumn(&altered, table.columns[renamed].name, new_name) catch |err|
-            return catalogError(err);
-        try foreign_key.renameColumn(self, gpa, table, old_name, new_name);
-    }
-
-    fn storeRenamedColumn(
-        self: *Database,
-        table: *const catalog_mod.TableInfo,
-        old_name: []const u8,
-        new_name: []const u8,
-    ) !void {
-        try self.catalog.replaceTable(table);
-        try self.catalog.moveColumnEntries(table.name, old_name, table.name, new_name);
-        for (table.columns) |*column| try self.catalog.storeColumnEntries(table.name, column);
-    }
-
-    pub fn renameInNames(
-        gpa: Allocator,
-        names: []const []const u8,
-        old_name: []const u8,
-        new_name: []const u8,
-    ) Allocator.Error![]const []const u8 {
-        const renamed = try gpa.dupe([]const u8, names);
-        for (renamed) |*name| {
-            if (std.ascii.eqlIgnoreCase(name.*, old_name)) name.* = new_name;
-        }
-        return renamed;
-    }
-
-    fn renameTable(
-        self: *Database,
-        gpa: Allocator,
-        table: *const catalog_mod.TableInfo,
-        new_name: []const u8,
-    ) EngineError!void {
-        if (try constraint_mod.isRelation(self, new_name)) return self.tableExists(new_name);
-        // Triggers and policies name their table. Without them, the table would lose its rules.
-        const has_rules = self.catalog.hasRules(gpa, table.name) catch |err|
-            return catalogError(err);
-        if (has_rules) {
-            const text = "\"{s}\" has a trigger or a policy, drop them first";
-            return self.refuse("2BP01", "", text, .{table.name});
-        }
-
-        self.catalog.renameTable(table.name, new_name) catch |err| return catalogError(err);
-        try foreign_key.renameTable(self, gpa, table, new_name);
-    }
-
-    /// The names in the text of an expression that stand for a column.
-    const ColumnNames = struct {
-        tokenizer: tokenizer_mod.Tokenizer,
-        previous: tokenizer_mod.TokenType = .eof,
-        following: tokenizer_mod.Token,
-
-        fn init(sql: []const u8) ColumnNames {
-            var tokenizer: tokenizer_mod.Tokenizer = .init(sql);
-            const first = tokenizer.next();
-            return .{ .tokenizer = tokenizer, .following = first };
-        }
-
-        /// The next place where `column` is named.
-        fn next(self: *ColumnNames, column: []const u8) ?tokenizer_mod.Token {
-            while (self.following.type != .eof) {
-                const before = self.previous;
-                const token = self.following;
-                self.previous = token.type;
-                self.following = self.tokenizer.next();
-                if (before == .type_cast or before == .kw_as) continue; // The name of a type.
-                const text = self.tokenizer.source[token.start..][0..token.len];
-                const name = switch (token.type) {
-                    .string_literal, .blob_literal => continue,
-                    .quoted_identifier => text[1 .. text.len - 1],
-                    else => text,
-                };
-                switch (self.following.type) {
-                    // A function, the table of the column, or a type as in `DATE '2024-01-01'`.
-                    .left_paren, .dot, .string_literal => continue,
-                    else => {},
-                }
-                if (std.ascii.eqlIgnoreCase(name, column)) return token;
-            }
-            return null;
-        }
-    };
-
-    pub fn namesColumn(sql: []const u8, column: []const u8) bool {
-        var names: ColumnNames = .init(sql);
-        return names.next(column) != null;
-    }
-
-    fn renameInSql(
-        gpa: Allocator,
-        sql: []const u8,
-        old_name: []const u8,
-        new_name: []const u8,
-    ) Allocator.Error![]const u8 {
-        var renamed: std.ArrayList(u8) = .empty;
-        var names: ColumnNames = .init(sql);
-        var end: usize = 0;
-        while (names.next(old_name)) |token| {
-            try renamed.print(gpa, "{s}\"{s}\"", .{ sql[end..token.start], new_name });
-            end = token.start + token.len;
-        }
-        try renamed.appendSlice(gpa, sql[end..]);
-        return renamed.items;
     }
 
     fn setTransactionTime(self: *Database) void {
@@ -6681,7 +6071,7 @@ pub const Database = struct {
         return err;
     }
 
-    fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
+    pub fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" already exists";
         return self.refuse("42701", name, text, .{ name, table });
     }
@@ -7091,15 +6481,6 @@ pub const Database = struct {
                 };
                 return .{ .message = "DROP POLICY" };
             },
-            .alter_table_rls => |rls| {
-                try self.checkStatement(stmt);
-                if (rls.enable) {
-                    try self.catalog.enableRLS(rls.table_name);
-                } else {
-                    try self.catalog.disableRLS(rls.table_name);
-                }
-                return .{ .message = "ALTER TABLE" };
-            },
             .alter_table => |at| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
@@ -7109,7 +6490,7 @@ pub const Database = struct {
                     };
                 };
 
-                try self.executeAlterTable(arena.?, &at);
+                try alter_table.execute(self, arena.?, &at);
                 return .{ .message = "ALTER TABLE" };
             },
             .create_index => |ci| {
@@ -7549,7 +6930,7 @@ pub const Database = struct {
         }
         const first = &table_info.columns[places[0]];
         const gin_opclass: catalog_mod.GinOpClass = if (index_type == .gin)
-            resolveGinOpClass(first.column_type)
+            .of(first.column_type)
         else
             .none;
         // It lists what is in the values, and does not know the values themselves.
@@ -8353,11 +7734,11 @@ pub const Database = struct {
         // Dupe SQL into infra_arena so AST string references survive view_info.deinit()
         defer view_info.deinit();
         const duped_sql = infra_arena.allocator().dupe(u8, view_info.sql) catch return null;
-        const column_names = infra_arena.allocator().alloc(
+        const own_names = infra_arena.allocator().alloc(
             []const u8,
             view_info.column_names.len,
         ) catch return null;
-        for (column_names, view_info.column_names) |*copy, name| {
+        for (own_names, view_info.column_names) |*copy, name| {
             copy.* = infra_arena.allocator().dupe(u8, name) catch return null;
         }
         const check_opt = view_info.check_option;
@@ -8424,7 +7805,7 @@ pub const Database = struct {
             .where_clause = view_select.where,
             .view_columns = view_select.columns,
             .check_option = check_opt,
-            .column_names = column_names,
+            .column_names = own_names,
         };
     }
 

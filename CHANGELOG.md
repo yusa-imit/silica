@@ -54,10 +54,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER TABLE ... ADD CONSTRAINT`** for PRIMARY KEY, UNIQUE and CHECK too, `DROP CONSTRAINT` and
   `RENAME CONSTRAINT`.
 - `ON CONFLICT ON CONSTRAINT users_pkey`.
+- **`ALTER TABLE ... ALTER COLUMN price TYPE NUMERIC(8, 2)`**, with `USING expression` where the old values do not
+  fit by themselves. Indexes, constraints, foreign keys and the DEFAULT follow.
+- **Several actions in one `ALTER TABLE`**, such as `ADD COLUMN a INTEGER, DROP COLUMN b`. All are done, or none.
+- `ALTER TABLE IF EXISTS`, `ALTER TABLE ONLY`, `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, and ADD, ALTER,
+  DROP and RENAME without the word COLUMN.
+- Errors can have a hint, `HINT` in the shell and the field `H` for clients.
 - `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `NOT DEFERRABLE`,
   `INITIALLY IMMEDIATE` and `MATCH SIMPLE`, which say what is so anyway.
 
 ### Fixed
+- **`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` switched the policies of the table off**, so that everybody saw all
+  rows. It and FORCE change nothing now: the policies hold for whoever made the table anyway. FORCE alone does
+  not switch them on any more, as in PostgreSQL. That is `ENABLE ROW LEVEL SECURITY`.
+- A text that is too long for its column has the SQLSTATE 22001, and not the 22003 of numbers.
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
   is the default of the column there now. A statement with the same key twice changed the row that it had just
   written, and is an error now, as in PostgreSQL.

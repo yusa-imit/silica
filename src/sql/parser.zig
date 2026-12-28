@@ -3382,219 +3382,150 @@ pub const Parser = struct {
         };
     }
 
-    fn parseDropConstraint(self: *Parser) Error!ast.AlterTableAction {
-        const if_exists = self.match(.kw_if);
-        if (if_exists) _ = try self.expect(.kw_exists);
-        const name = try self.expectIdentifier();
-        const cascade = self.match(.kw_cascade);
-        if (!cascade) _ = self.match(.kw_restrict);
-        return .{ .drop_constraint = .{
-            .name = name,
+    fn parseAlterTable(self: *Parser) Error!ast.Stmt {
+        _ = try self.expect(.kw_table);
+        const if_exists = try self.matchIfExists();
+        _ = self.matchWord("only"); // No table inherits from another one.
+        const table_name = try self.expectRelation();
+        var actions: std.ArrayList(ast.AlterTableAction) = .empty;
+        if (self.match(.kw_rename)) {
+            try actions.append(self.alloc(), try self.parseRename());
+        } else while (true) {
+            try actions.append(self.alloc(), try self.parseAlterTableAction());
+            if (!self.match(.comma)) break;
+        }
+        return .{ .alter_table = .{
+            .table_name = table_name,
             .if_exists = if_exists,
-            .cascade = cascade,
+            .actions = actions.items,
         } };
     }
 
-    fn parseAlterTable(self: *Parser) Error!ast.Stmt {
-        _ = try self.expect(.kw_table);
-        const table_name = try self.expectRelation();
+    fn matchIfExists(self: *Parser) Error!bool {
+        if (!self.match(.kw_if)) return false;
+        _ = try self.expect(.kw_exists);
+        return true;
+    }
 
-        // Check for structural mutations (ADD/DROP/RENAME COLUMN)
-        if (self.match(.kw_add)) {
-            if (self.peekIsTableConstraint()) return .{ .alter_table = .{
-                .table_name = table_name,
-                .action = .{ .add_constraint = try self.parseTableConstraint() },
-            } };
-            // Optional COLUMN keyword
-            _ = self.match(.kw_column);
-            const if_not_exists = self.match(.kw_if);
-            if (if_not_exists) {
-                _ = try self.expect(.kw_not);
-                _ = try self.expect(.kw_exists);
-            }
-            const col_def = try self.parseColumnDef();
-            return .{ .alter_table = .{
-                .table_name = table_name,
-                .action = .{ .add_column = .{
-                    .col_def = col_def,
-                    .if_not_exists = if_not_exists,
-                } },
-            } };
-        } else if (self.match(.kw_drop)) {
-            if (self.match(.kw_constraint)) return .{ .alter_table = .{
-                .table_name = table_name,
-                .action = try self.parseDropConstraint(),
-            } };
-            // Optional COLUMN keyword
-            _ = self.match(.kw_column);
-            // IF EXISTS must come before the column name
-            var if_exists = false;
-            if (self.match(.kw_if)) {
-                _ = try self.expect(.kw_exists);
-                if_exists = true;
-            }
-            const col_name = try self.expectIdentifier();
-            var cascade = false;
-            // Optional CASCADE or RESTRICT
-            if (self.match(.kw_cascade)) {
-                cascade = true;
-            } else {
-                _ = self.match(.kw_restrict);
-            }
-            return .{ .alter_table = .{
-                .table_name = table_name,
-                .action = .{ .drop_column = .{
-                    .name = col_name,
-                    .if_exists = if_exists,
-                    .cascade = cascade,
-                } },
-            } };
-        } else if (self.match(.kw_rename)) {
-            if (self.match(.kw_constraint)) {
-                const old_name = try self.expectIdentifier();
-                _ = try self.expect(.kw_to);
-                const new_name = try self.expectIdentifier();
-                return .{ .alter_table = .{ .table_name = table_name, .action = .{
-                    .rename_constraint = .{ .old_name = old_name, .new_name = new_name },
-                } } };
-            }
-            // Check if COLUMN keyword follows
-            if (self.match(.kw_column)) {
-                // RENAME COLUMN old_name TO new_name
-                const old_name = try self.expectIdentifier();
-                _ = try self.expect(.kw_to);
-                const new_name = try self.expectIdentifier();
-                return .{ .alter_table = .{
-                    .table_name = table_name,
-                    .action = .{ .rename_column = .{
-                        .old_name = old_name,
-                        .new_name = new_name,
-                    } },
-                } };
-            } else if (self.check(.kw_to)) {
-                // RENAME TO new_name (no COLUMN keyword)
-                _ = try self.expect(.kw_to);
-                const new_name = try self.expectIdentifier();
-                return .{ .alter_table = .{
-                    .table_name = table_name,
-                    .action = .{ .rename_to = new_name },
-                } };
-            } else {
-                // Try parsing as RENAME col_name TO new_name (without COLUMN keyword)
-                const old_name = try self.expectIdentifier();
-                _ = try self.expect(.kw_to);
-                const new_name = try self.expectIdentifier();
-                return .{ .alter_table = .{
-                    .table_name = table_name,
-                    .action = .{ .rename_column = .{
-                        .old_name = old_name,
-                        .new_name = new_name,
-                    } },
-                } };
-            }
-        } else if (self.match(.kw_enable)) {
-            // ROW LEVEL SECURITY
-            return try self.parseAlterTableRLS(table_name, true);
-        } else if (self.match(.kw_disable)) {
-            // ROW LEVEL SECURITY
-            return try self.parseAlterTableRLS(table_name, false);
-        } else if (self.match(.kw_force)) {
-            _ = try self.expect(.kw_row);
-            _ = try self.expect(.kw_level);
-            _ = try self.expect(.kw_security);
-            return .{ .alter_table_rls = .{
-                .table_name = table_name,
-                .enable = true,
-                .force = true,
-            } };
-        } else if (self.match(.kw_no)) {
+    /// PostgreSQL takes no other action beside this one.
+    fn parseRename(self: *Parser) Error!ast.AlterTableAction {
+        if (self.match(.kw_to)) return .{ .rename_to = try self.expectIdentifier() };
+        const is_constraint = self.match(.kw_constraint);
+        if (!is_constraint) _ = self.match(.kw_column);
+        const old_name = try self.expectIdentifier();
+        _ = try self.expect(.kw_to);
+        const names: ast.NewName = .{
+            .old_name = old_name,
+            .new_name = try self.expectIdentifier(),
+        };
+        return if (is_constraint) .{ .rename_constraint = names } else .{ .rename_column = names };
+    }
+
+    fn parseAlterTableAction(self: *Parser) Error!ast.AlterTableAction {
+        if (self.match(.kw_add)) return self.parseAddToTable();
+        if (self.match(.kw_drop)) return self.parseDropFromTable();
+        if (self.match(.kw_alter)) return self.parseAlterColumn();
+        const token = self.peek();
+        const change: ast.RowSecurity = if (self.match(.kw_enable))
+            .enable
+        else if (self.match(.kw_disable))
+            .disable
+        else if (self.match(.kw_force))
+            .force
+        else if (self.match(.kw_no)) no: {
             _ = try self.expect(.kw_force);
-            _ = try self.expect(.kw_row);
-            _ = try self.expect(.kw_level);
-            _ = try self.expect(.kw_security);
-            return .{ .alter_table_rls = .{
-                .table_name = table_name,
-                .enable = false,
-                .force = false,
-            } };
-        } else if (self.match(.kw_alter)) {
-            // ALTER COLUMN col_name SET DEFAULT expr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
-            _ = self.match(.kw_column); // optional COLUMN keyword
-            const col_name = try self.expectIdentifier();
-
-            if (self.match(.kw_set)) {
-                if (self.match(.kw_default)) {
-                    // SET DEFAULT expr — capture the SQL source text
-                    const start = self.peek().start;
-                    const expr = try self.parseExpr(0);
-                    const sql = self.sourceSince(start);
-                    return .{ .alter_table = .{
-                        .table_name = table_name,
-                        .action = .{ .alter_column = .{
-                            .col_name = col_name,
-                            .action = .{ .set_default = .{ .expr = expr, .sql = sql } },
-                        } },
-                    } };
-                } else if (self.match(.kw_not)) {
-                    _ = try self.expect(.kw_null);
-                    return .{ .alter_table = .{
-                        .table_name = table_name,
-                        .action = .{ .alter_column = .{
-                            .col_name = col_name,
-                            .action = .set_not_null,
-                        } },
-                    } };
-                }
-                try self.addError(
-                    self.peek(),
-                    "expected DEFAULT or NOT NULL after SET in ALTER COLUMN",
-                );
-                return error.ParseFailed;
-            } else if (self.match(.kw_drop)) {
-                if (self.match(.kw_default)) {
-                    return .{ .alter_table = .{
-                        .table_name = table_name,
-                        .action = .{ .alter_column = .{
-                            .col_name = col_name,
-                            .action = .drop_default,
-                        } },
-                    } };
-                } else if (self.match(.kw_not)) {
-                    _ = try self.expect(.kw_null);
-                    return .{ .alter_table = .{
-                        .table_name = table_name,
-                        .action = .{ .alter_column = .{
-                            .col_name = col_name,
-                            .action = .drop_not_null,
-                        } },
-                    } };
-                }
-                try self.addError(
-                    self.peek(),
-                    "expected DEFAULT or NOT NULL after DROP in ALTER COLUMN",
-                );
-                return error.ParseFailed;
-            }
-            const token = self.peek();
-            if (std.ascii.eqlIgnoreCase(self.lexeme(token), "restart")) {
-                _ = self.advance();
-                return .{ .alter_table = .{
-                    .table_name = table_name,
-                    .action = .{ .alter_column = .{
-                        .col_name = col_name,
-                        .action = .{ .restart = try self.parseRestart() },
-                    } },
-                } };
-            }
-            try self.addError(token, "expected SET, DROP or RESTART after ALTER COLUMN col_name");
+            break :no .no_force;
+        } else {
+            try self.addError(token, "expected ADD, DROP, ALTER, RENAME, ENABLE, DISABLE, FORCE " ++
+                "or NO FORCE after ALTER TABLE");
             return error.ParseFailed;
-        }
+        };
+        _ = try self.expect(.kw_row);
+        _ = try self.expect(.kw_level);
+        _ = try self.expect(.kw_security);
+        return .{ .row_security = change };
+    }
 
-        try self.addError(
-            self.peek(),
-            "expected ADD, DROP, RENAME, ALTER, ENABLE, DISABLE, FORCE, or NO after ALTER TABLE",
-        );
+    fn parseAddToTable(self: *Parser) Error!ast.AlterTableAction {
+        if (self.peekIsTableConstraint()) {
+            return .{ .add_constraint = try self.parseTableConstraint() };
+        }
+        _ = self.match(.kw_column);
+        const if_not_exists = self.match(.kw_if);
+        if (if_not_exists) {
+            _ = try self.expect(.kw_not);
+            _ = try self.expect(.kw_exists);
+        }
+        return .{ .add_column = .{
+            .col_def = try self.parseColumnDef(),
+            .if_not_exists = if_not_exists,
+        } };
+    }
+
+    fn parseDropFromTable(self: *Parser) Error!ast.AlterTableAction {
+        const is_constraint = self.match(.kw_constraint);
+        if (!is_constraint) _ = self.match(.kw_column);
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectIdentifier();
+        const cascade = self.match(.kw_cascade);
+        if (!cascade) _ = self.match(.kw_restrict);
+        const dropped: ast.DroppedPart = .{
+            .name = name,
+            .if_exists = if_exists,
+            .cascade = cascade,
+        };
+        return if (is_constraint) .{ .drop_constraint = dropped } else .{ .drop_column = dropped };
+    }
+
+    fn parseAlterColumn(self: *Parser) Error!ast.AlterTableAction {
+        _ = self.match(.kw_column);
+        const name = try self.expectIdentifier();
+        return .{ .alter_column = .{
+            .col_name = name,
+            .action = try self.parseAlterColumnAction(),
+        } };
+    }
+
+    fn parseAlterColumnAction(self: *Parser) Error!ast.AlterColumnAction {
+        const token = self.peek();
+        if (self.match(.kw_type)) return .{ .set_type = try self.parseNewType() };
+        if (self.matchWord("restart")) return .{ .restart = try self.parseRestart() };
+        if (self.match(.kw_set)) {
+            if (self.match(.kw_default)) {
+                const start = self.peek().start;
+                const expr = try self.parseExpr(0);
+                return .{ .set_default = .{ .expr = expr, .sql = self.sourceSince(start) } };
+            }
+            if (self.match(.kw_not)) {
+                _ = try self.expect(.kw_null);
+                return .set_not_null;
+            }
+            if (self.matchWord("data")) {
+                _ = try self.expect(.kw_type);
+                return .{ .set_type = try self.parseNewType() };
+            }
+        } else if (self.match(.kw_drop)) {
+            if (self.match(.kw_default)) return .drop_default;
+            if (self.match(.kw_not)) {
+                _ = try self.expect(.kw_null);
+                return .drop_not_null;
+            }
+        }
+        try self.addError(token, "expected TYPE, SET DATA TYPE, SET DEFAULT, DROP DEFAULT, " ++
+            "SET NOT NULL, DROP NOT NULL or RESTART after the name of the column");
         return error.ParseFailed;
+    }
+
+    fn parseNewType(self: *Parser) Error!ast.NewType {
+        const type_name = try self.parseTypeName() orelse return self.noType("expected a type");
+        if (self.matchWord("collate")) try self.parseCollation();
+        if (!self.match(.kw_using)) return .{ .type_name = type_name };
+        const start = self.peek().start;
+        const expr = try self.parseExpr(0);
+        return .{
+            .type_name = type_name,
+            .using = .{ .expr = expr, .sql = self.sourceSince(start) },
+        };
     }
 
     /// The number after `RESTART`, with or without `WITH` before it.
@@ -3605,25 +3536,6 @@ pub const Parser = struct {
             try self.addError(token, "number out of range");
             return error.ParseFailed;
         };
-    }
-
-    fn parseAlterTableRLS(self: *Parser, table_name: []const u8, enable: bool) Error!ast.Stmt {
-        // Already consumed ENABLE or DISABLE
-
-        var force = false;
-        if (self.match(.kw_force)) {
-            force = true;
-        }
-
-        _ = try self.expect(.kw_row);
-        _ = try self.expect(.kw_level);
-        _ = try self.expect(.kw_security);
-
-        return .{ .alter_table_rls = .{
-            .table_name = table_name,
-            .enable = enable,
-            .force = force,
-        } };
     }
 
     // ── CREATE VIEW / DROP VIEW ────────────────────
@@ -7967,54 +7879,23 @@ test "parse DROP POLICY IF EXISTS" {
     try std.testing.expect(drop.if_exists);
 }
 
-test "parse ALTER TABLE ENABLE ROW LEVEL SECURITY" {
-    var r = try testParseWithArena("ALTER TABLE users ENABLE ROW LEVEL SECURITY");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
-    try std.testing.expectEqualStrings("users", alter.table_name);
-    try std.testing.expect(alter.enable);
-    try std.testing.expect(!alter.force);
-}
-
-test "parse ALTER TABLE DISABLE ROW LEVEL SECURITY" {
-    var r = try testParseWithArena("ALTER TABLE logs DISABLE ROW LEVEL SECURITY");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
-    try std.testing.expectEqualStrings("logs", alter.table_name);
-    try std.testing.expect(!alter.enable);
-    try std.testing.expect(!alter.force);
-}
-
-test "parse ALTER TABLE ENABLE FORCE ROW LEVEL SECURITY" {
-    var r = try testParseWithArena("ALTER TABLE sensitive ENABLE FORCE ROW LEVEL SECURITY");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
-    try std.testing.expectEqualStrings("sensitive", alter.table_name);
-    try std.testing.expect(alter.enable);
-    try std.testing.expect(alter.force);
-}
-
-test "parse ALTER TABLE FORCE ROW LEVEL SECURITY" {
-    var r = try testParseWithArena("ALTER TABLE audit FORCE ROW LEVEL SECURITY");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
-    try std.testing.expectEqualStrings("audit", alter.table_name);
-    try std.testing.expect(alter.enable);
-    try std.testing.expect(alter.force);
-}
-
-test "parse ALTER TABLE NO FORCE ROW LEVEL SECURITY" {
-    var r = try testParseWithArena("ALTER TABLE public_data NO FORCE ROW LEVEL SECURITY");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
-    try std.testing.expectEqualStrings("public_data", alter.table_name);
-    try std.testing.expect(!alter.enable);
-    try std.testing.expect(!alter.force);
+test "parse ALTER TABLE ... ROW LEVEL SECURITY" {
+    for ([_]struct { []const u8, ast.RowSecurity }{
+        .{ "ENABLE", .enable },
+        .{ "DISABLE", .disable },
+        .{ "FORCE", .force },
+        .{ "NO FORCE", .no_force },
+    }) |case| {
+        const words, const wanted = case;
+        var buffer: [80]u8 = undefined;
+        const format = "ALTER TABLE users {s} ROW LEVEL SECURITY";
+        var r = try testParseWithArena(try std.fmt.bufPrint(&buffer, format, .{words}));
+        defer r.deinit();
+        const alter = r.stmt.alter_table;
+        try std.testing.expectEqualStrings("users", alter.table_name);
+        try std.testing.expectEqual(1, alter.actions.len);
+        try std.testing.expectEqual(wanted, alter.actions[0].row_security);
+    }
 }
 
 // ── RLS Parser Edge Cases ──────────────────────
@@ -8090,10 +7971,10 @@ test "parse DROP POLICY with quoted identifiers" {
 test "parse ALTER TABLE with quoted table name" {
     var r = try testParseWithArena("ALTER TABLE \"my-table\" ENABLE ROW LEVEL SECURITY");
     defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_table_rls);
-    const alter = r.stmt.alter_table_rls;
+    const alter = r.stmt.alter_table;
     try std.testing.expectEqualStrings("my-table", alter.table_name);
-    try std.testing.expect(alter.enable);
+    try std.testing.expectEqual(1, alter.actions.len);
+    try std.testing.expectEqual(.enable, alter.actions[0].row_security);
 }
 
 test "parse CREATE POLICY FOR INSERT with WITH CHECK (no USING)" {

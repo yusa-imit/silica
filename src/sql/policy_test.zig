@@ -206,5 +206,5 @@ test "a policy names columns of its table" {
         error.AnalysisError,
         "CREATE POLICY bad ON f FOR INSERT USING (id = 1)",
     );
-    try session.expectError(error.AnalysisError, "ALTER TABLE nothing ENABLE ROW LEVEL SECURITY");
+    try session.expectError(error.TableNotFound, "ALTER TABLE nothing ENABLE ROW LEVEL SECURITY");
 }

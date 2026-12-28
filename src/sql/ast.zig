@@ -1277,66 +1277,58 @@ pub const DropPolicyStmt = struct {
     if_exists: bool = false,
 };
 
-/// ALTER TABLE ENABLE/DISABLE ROW LEVEL SECURITY statement
-pub const AlterTableRLSStmt = struct {
-    table_name: []const u8,
-    enable: bool, // true = ENABLE, false = DISABLE
-    force: bool = false, // FORCE ROW LEVEL SECURITY (applies even to table owner)
-};
-
-/// ALTER COLUMN action variants
 pub const AlterColumnAction = union(enum) {
-    set_default: struct { expr: *const Expr, sql: []const u8 },
+    set_default: SqlExpr,
     drop_default,
     set_not_null,
     drop_not_null,
+    set_type: NewType,
     /// The next value of a SERIAL column.
     restart: i64,
 };
 
-/// ALTER TABLE structural mutations (ADD/DROP/RENAME COLUMN)
+/// An expression with its text.
+pub const SqlExpr = struct { expr: *const Expr, sql: []const u8 };
+
+pub const NewType = struct {
+    type_name: TypeName,
+    /// What gives the new value of each row, from all of its columns.
+    using: ?SqlExpr = null,
+};
+
+pub const NewName = struct { old_name: []const u8, new_name: []const u8 };
+
+pub const DroppedPart = struct {
+    name: []const u8,
+    if_exists: bool = false,
+    cascade: bool = false,
+};
+
+/// FORCE is for the owner of the table. Here the policies hold for everybody anyway.
+pub const RowSecurity = enum { enable, disable, force, no_force };
+
 pub const AlterTableAction = union(enum) {
-    /// ADD [COLUMN] col_def
     add_column: struct {
         col_def: ColumnDef,
         if_not_exists: bool = false,
     },
-    /// ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY
     add_constraint: TableConstraint,
-    /// DROP CONSTRAINT [IF EXISTS] name [CASCADE|RESTRICT]
-    drop_constraint: struct {
-        name: []const u8,
-        if_exists: bool = false,
-        cascade: bool = false,
-    },
-    /// RENAME CONSTRAINT old_name TO new_name
-    rename_constraint: struct {
-        old_name: []const u8,
-        new_name: []const u8,
-    },
-    /// DROP [COLUMN] [IF EXISTS] col_name [CASCADE|RESTRICT]
-    drop_column: struct {
-        name: []const u8,
-        if_exists: bool = false,
-        cascade: bool = false,
-    },
-    /// RENAME [COLUMN] old_name TO new_name
-    rename_column: struct {
-        old_name: []const u8,
-        new_name: []const u8,
-    },
-    /// RENAME TO new_name
-    rename_to: []const u8,
-    /// ALTER COLUMN col SET DEFAULT expr | DROP DEFAULT | SET NOT NULL | DROP NOT NULL
+    drop_column: DroppedPart,
+    drop_constraint: DroppedPart,
     alter_column: struct {
         col_name: []const u8,
         action: AlterColumnAction,
     },
+    row_security: RowSecurity,
+    rename_column: NewName,
+    rename_constraint: NewName,
+    rename_to: []const u8,
 };
 
 pub const AlterTableStmt = struct {
     table_name: []const u8,
-    action: AlterTableAction,
+    if_exists: bool = false,
+    actions: []const AlterTableAction,
 };
 
 /// SET statement: SET parameter_name = value | SET parameter_name TO value
@@ -1420,7 +1412,6 @@ pub const Stmt = union(enum) {
     revoke_role: RevokeRoleStmt,
     create_policy: CreatePolicyStmt,
     drop_policy: DropPolicyStmt,
-    alter_table_rls: AlterTableRLSStmt,
     alter_table: AlterTableStmt,
     set: SetStmt,
     show: ShowStmt,
@@ -2142,40 +2133,6 @@ test "DropPolicyStmt with if exists" {
     try std.testing.expectEqualStrings("maybe_policy", stmt.policy_name);
     try std.testing.expectEqualStrings("logs", stmt.table_name);
     try std.testing.expect(stmt.if_exists);
-}
-
-test "AlterTableRLSStmt enable" {
-    const stmt = AlterTableRLSStmt{
-        .table_name = "sensitive_data",
-        .enable = true,
-    };
-
-    try std.testing.expectEqualStrings("sensitive_data", stmt.table_name);
-    try std.testing.expect(stmt.enable);
-    try std.testing.expect(!stmt.force);
-}
-
-test "AlterTableRLSStmt disable" {
-    const stmt = AlterTableRLSStmt{
-        .table_name = "public_data",
-        .enable = false,
-    };
-
-    try std.testing.expectEqualStrings("public_data", stmt.table_name);
-    try std.testing.expect(!stmt.enable);
-    try std.testing.expect(!stmt.force);
-}
-
-test "AlterTableRLSStmt force enable" {
-    const stmt = AlterTableRLSStmt{
-        .table_name = "audit_log",
-        .enable = true,
-        .force = true,
-    };
-
-    try std.testing.expectEqualStrings("audit_log", stmt.table_name);
-    try std.testing.expect(stmt.enable);
-    try std.testing.expect(stmt.force);
 }
 
 test "AnalyzeStmt with table name" {
