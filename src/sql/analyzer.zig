@@ -860,8 +860,28 @@ pub const Analyzer = struct {
             const columns = self.analyzeSelect(query);
             if (columns.len > 0) self.checkValueCount(&table_info, stmt.columns, columns.len);
         }
-        if (!self.addTableToScope(stmt.table, null)) return;
+        const name = stmt.alias orelse stmt.table;
+        if (!self.addToScope(name, stmt.table, table_info.columns)) return;
+        if (stmt.on_conflict) |clause| self.analyzeOnConflict(stmt, &table_info, clause);
         self.analyzeReturning(stmt.returning);
+    }
+
+    fn analyzeOnConflict(
+        self: *Analyzer,
+        stmt: *const ast.InsertStmt,
+        table: *const TableInfo,
+        clause: *const ast.OnConflictClause,
+    ) void {
+        // A column without a table means the row that is there, as in SQLite. PostgreSQL does not
+        // take it. So the new row is in a scope around that one.
+        if (!self.openScope()) return;
+        defer self.closeScope();
+        if (!self.addToScope("excluded", stmt.table, table.columns)) return;
+        if (!self.openScope()) return;
+        defer self.closeScope();
+        if (!self.addToScope(stmt.alias orelse stmt.table, stmt.table, table.columns)) return;
+        self.analyzeAssignments(stmt.table, table, clause.assignments);
+        if (clause.where) |where| self.analyzeCondition(where);
     }
 
     /// The rows that INSERT or MERGE adds to a table.
@@ -943,18 +963,28 @@ pub const Analyzer = struct {
     }
 
     fn analyzeUpdate(self: *Analyzer, stmt: *const ast.UpdateStmt) void {
-        if (!self.schema.tableExists(stmt.table)) {
-            self.noteMissingTable(stmt.table);
-            return;
-        }
-
-        _ = self.addTableToScope(stmt.table, null);
+        if (!self.addTarget(stmt.table, stmt.alias, stmt.from)) return;
 
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
         self.analyzeAssignments(stmt.table, &table_info, stmt.assignments);
         if (stmt.where) |where| self.analyzeCondition(where);
         self.analyzeReturning(stmt.returning);
+    }
+
+    /// The table that an UPDATE or a DELETE changes, and the ones beside it, which do not see it.
+    fn addTarget(
+        self: *Analyzer,
+        table: []const u8,
+        alias: ?[]const u8,
+        beside: ?ast.JoinedTables,
+    ) bool {
+        if (!self.schema.tableExists(table)) {
+            self.noteMissingTable(table);
+            return false;
+        }
+        if (beside) |tables| self.analyzeJoinedTables(tables);
+        return self.addTableToScope(table, alias);
     }
 
     /// SET of an UPDATE or a MERGE.
@@ -984,13 +1014,7 @@ pub const Analyzer = struct {
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
-        if (!self.schema.tableExists(stmt.table)) {
-            self.noteMissingTable(stmt.table);
-            return;
-        }
-
-        _ = self.addTableToScope(stmt.table, null);
-
+        if (!self.addTarget(stmt.table, stmt.alias, stmt.using)) return;
         if (stmt.where) |where| self.analyzeCondition(where);
         self.analyzeReturning(stmt.returning);
     }
@@ -1537,6 +1561,10 @@ pub const Analyzer = struct {
             },
             .subquery => |query| {
                 const own = self.analyzeFromQuery(query.select, query.is_lateral);
+                if (query.names_all and own.len > 0 and own.len != query.column_names.len) {
+                    const text = "number of columns does not match number of values";
+                    return self.addError(.column_count_mismatch, text, .{});
+                }
                 const columns = self.renamed(own, query.alias, query.column_names);
                 _ = self.addToScope(query.alias, query.alias, columns);
             },

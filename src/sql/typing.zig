@@ -340,13 +340,17 @@ const Typing = struct {
             .select => |select| return try self.query(&select, &self.outer),
             .insert => |insert| return self.insertRows(&insert),
             .update => |update| {
-                const scope: Scope = .{ .columns = try self.tableColumns(update.table, null) };
+                const scope: Scope = .{
+                    .columns = try self.changedColumns(update.table, update.alias, update.from),
+                };
                 try self.assign(update.assignments, &scope);
                 if (update.where) |where| try self.want(where, &scope, .boolean);
                 return self.returning(update.returning, &scope);
             },
             .delete => |delete| {
-                const scope: Scope = .{ .columns = try self.tableColumns(delete.table, null) };
+                const scope: Scope = .{
+                    .columns = try self.changedColumns(delete.table, delete.alias, delete.using),
+                };
                 if (delete.where) |where| try self.want(where, &scope, .boolean);
                 return self.returning(delete.returning, &scope);
             },
@@ -375,7 +379,7 @@ const Typing = struct {
     }
 
     fn insertRows(self: *Typing, insert: *const ast.InsertStmt) Error!?[]const Column {
-        const columns = try self.tableColumns(insert.table, null);
+        const columns = try self.tableColumns(insert.table, insert.alias);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
             _ = try self.typeOf(value, &.{});
@@ -395,8 +399,22 @@ const Typing = struct {
                 .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
             };
             try self.assign(clause.assignments, &both);
+            if (clause.where) |where| try self.want(where, &both, .boolean);
         }
         return self.returning(insert.returning, &scope);
+    }
+
+    /// What an UPDATE or a DELETE can read: its table, and then the ones beside it, which do not
+    /// see that table.
+    fn changedColumns(
+        self: *Typing,
+        table: []const u8,
+        alias: ?[]const u8,
+        beside: ?ast.JoinedTables,
+    ) Error![]const Column {
+        const own = try self.tableColumns(table, alias);
+        const others = try self.joinedColumns(beside orelse return own, &.{});
+        return std.mem.concat(self.arena.allocator(), Column, &.{ own, others });
     }
 
     /// The type of the column that gets the value in place `i` of a new row.

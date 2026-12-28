@@ -381,6 +381,8 @@ pub const Optimizer = struct {
         if (self.catalog == null or scan.columns.len == 0 or scan.is_cte) {
             return self.createNode(.{ .scan = scan });
         }
+        // The keys of the rows are not in an index.
+        if (scan.command != null) return self.createNode(.{ .scan = scan });
         const cat = self.catalog.?;
         const table_info = cat.getTable(scan.table) catch {
             return self.createNode(.{ .scan = scan });

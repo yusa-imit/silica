@@ -1685,6 +1685,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_into);
 
         const table = try self.expectRelation();
+        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else null;
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
         var columns = if (has_columns) try self.parseColumnNames() else null;
@@ -1728,6 +1729,7 @@ pub const Parser = struct {
 
             var action: ast.OnConflictAction = .nothing;
             var assignments: []const ast.Assignment = &.{};
+            var condition: ?*const ast.Expr = null;
 
             if (self.match(.kw_nothing)) {
                 action = .nothing;
@@ -1737,6 +1739,7 @@ pub const Parser = struct {
 
                 action = .update;
                 assignments = try self.parseAssignments();
+                if (self.match(.kw_where)) condition = try self.parseExpr(0);
             }
 
             const oc = try a.create(ast.OnConflictClause);
@@ -1744,6 +1747,7 @@ pub const Parser = struct {
                 .conflict_target = conflict_target,
                 .action = action,
                 .assignments = assignments,
+                .where = condition,
             };
             on_conflict = oc;
         }
@@ -1755,6 +1759,7 @@ pub const Parser = struct {
 
         return .{
             .table = table,
+            .alias = alias,
             .columns = columns,
             .values = rows.toOwnedSlice(a) catch return error.OutOfMemory,
             .query = query,
@@ -1800,9 +1805,11 @@ pub const Parser = struct {
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
         const table = try self.expectRelation();
+        const alias = try self.parseTargetAlias();
         _ = try self.expect(.kw_set);
 
         const assignments = try self.parseAssignments();
+        const from = if (self.match(.kw_from)) try self.parseTables() else null;
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
@@ -1816,21 +1823,95 @@ pub const Parser = struct {
 
         return .{
             .table = table,
+            .alias = alias,
             .assignments = assignments,
+            .from = from,
             .where = where,
             .returning = returning,
         };
     }
 
-    /// `a = 1, b = DEFAULT`, behind SET.
+    /// Another name for the table that UPDATE, DELETE or MERGE changes. AS can be left out.
+    fn parseTargetAlias(self: *Parser) Error!?[]const u8 {
+        const is_name = self.check(.identifier) or self.check(.quoted_identifier);
+        return if (self.match(.kw_as) or is_name) try self.expectIdentifier() else null;
+    }
+
+    /// `a = 1, b = DEFAULT, (c, d) = (2, 3)`, behind SET.
     fn parseAssignments(self: *Parser) Error![]const ast.Assignment {
         var assignments: std.ArrayList(ast.Assignment) = .empty;
         while (true) {
-            const column = try self.expectIdentifier();
-            _ = try self.expect(.equals);
-            const value = try self.parseNewValue();
-            try assignments.append(self.alloc(), .{ .column = column, .value = value });
+            if (self.check(.left_paren)) {
+                try self.parseRowAssignment(&assignments);
+            } else {
+                const column = try self.expectIdentifier();
+                _ = try self.expect(.equals);
+                const value = try self.parseNewValue();
+                try assignments.append(self.alloc(), .{ .column = column, .value = value });
+            }
             if (!self.match(.comma)) return assignments.items;
+        }
+    }
+
+    /// `(a, b) = (1, 2)`, `(a, b) = ROW(1, 2)` or `(a, b) = (SELECT ...)`.
+    fn parseRowAssignment(
+        self: *Parser,
+        assignments: *std.ArrayList(ast.Assignment),
+    ) Error!void {
+        const columns = (try self.parseColumnNames()).?;
+        _ = try self.expect(.equals);
+        const start = self.peek();
+        if (start.type == .left_paren and try self.isQueryAt(self.pos + 1)) {
+            _ = self.advance();
+            const query = try self.parseSelect();
+            _ = try self.expect(.right_paren);
+            return self.assignQuery(assignments, columns, query);
+        }
+
+        const is_named = self.match(.kw_row);
+        const values = if (is_named or self.check(.left_paren)) try self.parseInsertRow() else &.{};
+        // One value in parentheses is that value, and no row.
+        if (!is_named and values.len < 2) {
+            const text = "source for a multiple-column UPDATE item must be a sub-SELECT or " ++
+                "ROW() expression";
+            return self.refuse(start, "0A000", text, .{});
+        }
+        if (values.len != columns.len) {
+            const text = "number of columns does not match number of values";
+            return self.refuse(start, syntax_error, text, .{});
+        }
+        for (columns, values) |column, value| {
+            try assignments.append(self.alloc(), .{ .column = column, .value = value });
+        }
+    }
+
+    /// Each column gets a query of its own for its place in the row of `query`.
+    fn assignQuery(
+        self: *Parser,
+        assignments: *std.ArrayList(ast.Assignment),
+        columns: []const []const u8,
+        query: ast.SelectStmt,
+    ) Error!void {
+        const name = try self.unnamed();
+        const row = try self.arena.create(ast.TableRef, .{ .subquery = .{
+            .select = try self.arena.create(ast.SelectStmt, query),
+            .alias = name,
+            .column_names = columns,
+            .names_all = true,
+        } });
+        for (columns) |column| {
+            const value = try self.arena.create(ast.Expr, .{
+                .column_ref = .{ .name = column, .prefix = name },
+            });
+            const outputs = [_]ast.ResultColumn{.{ .expr = .{ .value = value } }};
+            const select = try self.arena.create(ast.SelectStmt, .{
+                .columns = try self.arena.dupeSlice(ast.ResultColumn, &outputs),
+                .from = row,
+            });
+            try assignments.append(self.alloc(), .{
+                .column = column,
+                .value = try self.arena.create(ast.Expr, .{ .subquery = select }),
+            });
         }
     }
 
@@ -1840,6 +1921,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
         const table = try self.expectRelation();
+        const alias = try self.parseTargetAlias();
+        const using = if (self.match(.kw_using)) try self.parseTables() else null;
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
@@ -1851,7 +1934,13 @@ pub const Parser = struct {
             returning = try self.parseResultColumns();
         }
 
-        return .{ .table = table, .where = where, .returning = returning };
+        return .{
+            .table = table,
+            .alias = alias,
+            .using = using,
+            .where = where,
+            .returning = returning,
+        };
     }
 
     // ── MERGE ──────────────────────────
@@ -1860,9 +1949,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
         const target = try self.expectRelation();
-        const has_alias = self.match(.kw_as) or self.check(.identifier) or
-            self.check(.quoted_identifier);
-        const target_alias = if (has_alias) try self.expectIdentifier() else null;
+        const target_alias = try self.parseTargetAlias();
 
         _ = try self.expect(.kw_using);
         const source = try self.parseTableRef();
