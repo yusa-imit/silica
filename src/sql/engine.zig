@@ -109,6 +109,7 @@ const IsolationLevel = mvcc_mod.IsolationLevel;
 const lock_mod = @import("../tx/lock.zig");
 const stats_mod = @import("stats.zig");
 const LockManager = lock_mod.LockManager;
+const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const LockTarget = lock_mod.LockTarget;
 const LockMode = lock_mod.LockMode;
 const standby_mod = @import("../replication/standby.zig");
@@ -327,11 +328,15 @@ pub const EngineError = error{
     TransactionTooLarge,
     /// SET, SHOW or RESET of a setting that does not exist.
     UnknownParameter,
+    /// SET of a name with a dot whose parts are no names.
+    InvalidParameterName,
     /// A setting has no such value, or silica does not support it.
     InvalidParameterValue,
     /// A setting that cannot be changed.
     FixedParameter,
     LockConflict,
+    /// The session waits for an advisory lock of one that waits for this one.
+    DeadlockDetected,
     SavepointNotFound,
     SerializationFailure,
     CheckOptionViolation,
@@ -430,7 +435,10 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.UnknownSearchConfig => EngineError.UnknownSearchConfig,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
+        error.LockConflict => EngineError.LockConflict,
+        error.DeadlockDetected => EngineError.DeadlockDetected,
         error.UnknownParameter => EngineError.UnknownParameter,
+        error.InvalidParameterName => EngineError.InvalidParameterName,
         error.InvalidParameterValue => EngineError.InvalidParameterValue,
         error.FixedParameter => EngineError.FixedParameter,
         error.CheckConstraintViolation => EngineError.CheckConstraintViolation,
@@ -444,7 +452,6 @@ pub fn rowError(err: executor_mod.ExecError) EngineError {
     return switch (err) {
         error.StorageError => EngineError.StorageError,
         error.TableNotFound => EngineError.TableNotFound,
-        error.LockConflict => EngineError.LockConflict,
         error.TransactionEnded => EngineError.TransactionError,
         error.RecursionTooLong => EngineError.RecursionTooLong,
         error.InvalidRowData, error.ExecutionError => EngineError.ExecutionError,
@@ -496,6 +503,8 @@ pub const Savepoint = struct {
     number: ?u32,
     /// Its place among the changes of the settings.
     settings: usize,
+    /// Its place among the advisory locks of the transaction.
+    advisory_locks: usize,
     deferred: Deferred.Mark,
 };
 
@@ -702,8 +711,6 @@ pub const OperatorChain = struct {
     activity_tracker: ?*const executor_mod.ActivityTracker = null,
     /// StatActivityScanOp for pg_stat_activity.
     stat_activity_scan: ?*executor_mod.StatActivityScanOp = null,
-    /// LocksScanOp for pg_locks.
-    locks_scan: ?*executor_mod.LocksScanOp = null,
     /// LATERAL join operator.
     lateral_join: ?*LateralJoinOp = null,
     arrange: ?*ArrangeOp = null,
@@ -843,7 +850,6 @@ pub const OperatorChain = struct {
         if (self.window) |w| allocator.destroy(w);
         if (self.match_recognize) |mr| allocator.destroy(mr);
         if (self.stat_activity_scan) |s| allocator.destroy(s);
-        if (self.locks_scan) |l| allocator.destroy(l);
         if (self.lateral_join) |lj| allocator.destroy(lj);
         for (self.common_scans.items) |op| op.destroy(allocator);
         self.common_scans.deinit(allocator);
@@ -876,6 +882,9 @@ const OpenRows = struct {
     /// Whether nothing comes after `kept`, or this error.
     is_read: bool = false,
     failure: ?ExecError = null,
+    /// Whether the end of the rows is the end of a statement that the user has written.
+    is_statement: bool = false,
+    has_failed: bool = false,
 
     fn init(db: *Database, rows: RowIterator) OpenRows {
         const source = db.pages.source;
@@ -893,6 +902,7 @@ const OpenRows = struct {
         if (self.is_read) return self.failure orelse null;
         const outer = self.enter();
         defer self.pages.source = outer;
+        errdefer self.has_failed = true;
         return self.rows.next();
     }
 
@@ -927,6 +937,8 @@ const OpenRows = struct {
             .transaction => self.db.changing_rows.remove(&self.node),
         }
         self.source = .idle;
+        if (self.is_statement) self.db.endStatement(self.has_failed);
+        self.is_statement = false;
     }
 
     pub fn columns(self: *OpenRows, gpa: Allocator) Allocator.Error![]const []const u8 {
@@ -1167,6 +1179,8 @@ pub const Database = struct {
     /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
+    /// The advisory locks that the session has.
+    advisory_locks: *AdvisorySession,
     /// See `OpenOptions.lock_timeout_ms`.
     lock_timeout_ms: u32 = 0,
     /// What a transaction is that does not say it.
@@ -1286,6 +1300,8 @@ pub const Database = struct {
             const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
             try config.setInitial("lock_timeout", text);
         }
+        const advisory_locks = try storage.advisory_locks.join(io, allocator);
+        errdefer advisory_locks.leave(io);
         var db: Database = .{
             .io = io,
             .allocator = allocator,
@@ -1296,6 +1312,7 @@ pub const Database = struct {
             .domain_checks = .init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .lock_manager = LockManager.init(io, allocator),
+            .advisory_locks = advisory_locks,
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
@@ -1350,6 +1367,7 @@ pub const Database = struct {
         self.domain_checks.deinit();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
+        self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
         self.catalog.close();
         self.config.deinit();
@@ -1680,7 +1698,7 @@ pub const Database = struct {
 
     /// Whether the database can be changed here now: other servers may have it too, and then only
     /// one of them does that.
-    fn takesChanges(self: *const Database) bool {
+    pub fn takesChanges(self: *const Database) bool {
         const quorum = self.pages.quorum orelse return true;
         return quorum.leads();
     }
@@ -1699,9 +1717,7 @@ pub const Database = struct {
         if (self.config.isOn(name) == is_standby) return;
         self.config.setFixed(name, if (is_standby) "on" else "off") catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownParameter, error.InvalidParameterValue, error.FixedParameter => {
-                unreachable; // SAFETY: it is one of `parameters.all`.
-            },
+            else => unreachable, // SAFETY: it is one of `parameters.all`.
         };
     }
 
@@ -1899,6 +1915,7 @@ pub const Database = struct {
         const txn = &(self.current_txn orelse return);
         if (self.pages.is_writing) self.pages.rollback();
         self.config.rollback(); // A transaction that was committed has no changes left.
+        self.advisory_locks.giveBackTo(self.io, 0);
         self.lock_manager.releaseAllLocks(@truncate(txn.xid));
         txn.deinit(self.pages);
         self.current_txn = null;
@@ -1911,6 +1928,7 @@ pub const Database = struct {
         txn.is_failed = true;
         txn.forgetSavepoints(0);
         if (self.pages.is_writing) self.pages.rollback();
+        self.advisory_locks.giveBackTo(self.io, 0);
     }
 
     // ── Savepoints ─────────────────────
@@ -1929,6 +1947,7 @@ pub const Database = struct {
             .name = owned_name,
             .number = number,
             .settings = self.config.mark(),
+            .advisory_locks = self.advisory_locks.mark(),
             .deferred = txn.deferred.mark(),
         });
     }
@@ -1951,6 +1970,7 @@ pub const Database = struct {
             try self.takeBackTo(number);
         }
         self.config.rollbackTo(txn.savepoints.items[place].settings);
+        self.advisory_locks.giveBackTo(self.io, txn.savepoints.items[place].advisory_locks);
         txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
         txn.forgetSavepoints(place + 1);
     }
@@ -1998,6 +2018,18 @@ pub const Database = struct {
         self.isolation = isolationOf(level.?);
     }
 
+    /// How long to wait for an advisory lock. Whoever has one may well keep it for longer than a
+    /// transaction takes, so the default of lock_timeout is no limit here, unless the wait would
+    /// hold back everybody who wants to change something.
+    pub fn advisoryTimeout(self: *const Database) Io.Timeout {
+        const setting = self.config.find("lock_timeout").?;
+        const is_default = std.mem.eql(u8, setting.value(), setting.definition.default);
+        const has_no_limit = self.lock_timeout_ms == std.math.maxInt(u32);
+        if (has_no_limit or (is_default and !self.pages.is_writing)) return .none;
+        const wait: Io.Duration = .fromMilliseconds(self.lock_timeout_ms);
+        return .{ .duration = .{ .raw = wait, .clock = .awake } };
+    }
+
     fn levelNamed(name: []const u8) ?ast_mod.IsolationLevel {
         for (std.enums.values(ast_mod.IsolationLevel)) |level| {
             if (std.mem.eql(u8, isolationName(level), name)) return level;
@@ -2022,13 +2054,27 @@ pub const Database = struct {
             if (levelNamed(text)) |level| return self.characterize(&.{ .isolation_level = level });
             return self.characterize(&.{ .is_read_only = std.mem.eql(u8, text, "on") });
         }
-        const text = value orelse initial: {
-            const setting = self.config.find(name) orelse return EngineError.UnknownParameter;
-            break :initial setting.initial;
-        };
+        const initial = if (self.config.find(name)) |setting| setting.initial else "";
+        const text = value orelse initial;
         const outcome =
             if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
-        outcome catch |err| return settingError(err);
+        outcome catch |err| switch (err) {
+            error.UnknownParameter => return self.unknownSetting(name),
+            error.InvalidParameterName => {
+                const code = EngineError.InvalidParameterName;
+                const why = "invalid configuration parameter name \"{s}\"";
+                const failed = self.failAs("42602", code, "", why, .{name});
+                self.detail.explain("Custom parameter names must be two or more simple " ++
+                    "identifiers separated by dots.", .{});
+                return failed;
+            },
+            else => return settingError(err),
+        };
+    }
+
+    fn unknownSetting(self: *Database, name: []const u8) EngineError {
+        const text = "unrecognized configuration parameter \"{s}\"";
+        return self.fail(EngineError.UnknownParameter, "", text, .{name});
     }
 
     /// The value of a setting as SHOW prints it, valid until the next change.
@@ -2060,7 +2106,9 @@ pub const Database = struct {
         var shown: std.ArrayList(*const config_mod.Definition) = .empty;
         defer shown.deinit(self.allocator);
         if (name) |one| {
-            const definition = settings_mod.find(one) orelse return EngineError.UnknownParameter;
+            const custom = if (self.config.find(one)) |setting| setting.definition else null;
+            const definition = settings_mod.find(one) orelse custom orelse
+                return self.unknownSetting(one);
             try shown.append(self.allocator, definition);
         } else {
             for (definitions) |list| {
@@ -2145,6 +2193,7 @@ pub const Database = struct {
         return switch (err) {
             error.OutOfMemory => EngineError.OutOfMemory,
             error.UnknownParameter => EngineError.UnknownParameter,
+            error.InvalidParameterName => EngineError.InvalidParameterName,
             error.InvalidParameterValue => EngineError.InvalidParameterValue,
             error.FixedParameter => EngineError.FixedParameter,
         };
@@ -2235,6 +2284,13 @@ pub const Database = struct {
         if (is_read_only or !self.takesChanges()) return EngineError.ReadOnlyTransaction;
     }
 
+    /// A statement outside of a transaction is one of its own for the settings and the locks.
+    fn endStatement(self: *Database, has_failed: bool) void {
+        if (self.current_txn != null) return;
+        self.config.endStatement(has_failed);
+        self.advisory_locks.giveBackTo(self.io, 0);
+    }
+
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
         self.applySettings();
@@ -2287,13 +2343,19 @@ pub const Database = struct {
         if (scope.access != .none) if (self.current_txn) |*txn| {
             txn.has_read = true;
         };
+        const is_statement = scope.outer_statement == null;
+        errdefer if (is_statement) self.endStatement(true);
         var result = outcome catch |err| {
             self.takeBack(scope);
             return err;
         };
         errdefer result.close(self.allocator);
         if (scope.access != .write) {
-            if (result.rows != null) try self.keepReading(&result, scope.skips_all);
+            if (result.rows != null) {
+                try self.keepReading(&result, scope);
+            } else if (is_statement) {
+                self.endStatement(false);
+            }
             return result;
         }
         if (self.pages.failure_count != scope.failure_count) {
@@ -2322,12 +2384,13 @@ pub const Database = struct {
 
     /// The rows of a result are read when the caller asks for them. They come from the pages that
     /// the statement had.
-    fn keepReading(self: *Database, result: *QueryResult, skips_all: bool) EngineError!void {
+    fn keepReading(self: *Database, result: *QueryResult, scope: *const Scope) EngineError!void {
         const ops = result._ops.?;
         assert(ops.open_rows == null);
         const open_rows = try self.allocator.create(OpenRows);
         open_rows.* = .init(self, result.rows.?);
-        open_rows.skips_all = skips_all;
+        open_rows.skips_all = scope.skips_all;
+        open_rows.is_statement = scope.outer_statement == null;
         if (open_rows.source == .transaction) self.changing_rows.append(&open_rows.node);
         ops.open_rows = open_rows;
         result.rows = .from(open_rows);
@@ -2829,9 +2892,6 @@ pub const Database = struct {
         if (std.mem.eql(u8, scan.table, "pg_stat_activity")) {
             return self.buildStatActivityScan(scan, ops);
         }
-        if (std.mem.eql(u8, scan.table, "pg_locks")) {
-            return self.buildLocksScan(scan, ops);
-        }
 
         // Check if the name refers to a table
         if (self.catalog.getTable(scan.table)) |_table_info| {
@@ -3186,29 +3246,6 @@ pub const Database = struct {
         ops.stat_activity_scan = stat_op;
 
         return stat_op.iterator();
-    }
-
-    /// Build a scan for pg_locks system table
-    fn buildLocksScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        ops: *OperatorChain,
-    ) EngineError!RowIterator {
-        _ = scan; // scan.alias not used for now — column names are always pg_locks.*
-
-        // Create LocksScanOp
-        const locks_op = self.allocator.create(
-            executor_mod.LocksScanOp,
-        ) catch return EngineError.OutOfMemory;
-        locks_op.* = executor_mod.LocksScanOp.init(self.allocator);
-
-        // Set the lock manager (always available in Database)
-        locks_op.setLockManager(&self.lock_manager);
-
-        // Store operator in chain for cleanup
-        ops.locks_scan = locks_op;
-
-        return locks_op.iterator();
     }
 
     // ── CTE execution ────────────────────────
@@ -5792,6 +5829,7 @@ pub const Database = struct {
             .eval_array_fn = &Database.sqEvalArray,
             .check_domain_fn = &Database.sqCheckDomain,
             .setting_fn = &Database.sqSetting,
+            .has_setting_fn = &Database.sqHasSetting,
             .set_setting_fn = &Database.sqSetSetting,
             .sequence_fn = &Database.sqSequence,
             .catalog_fn = &Database.sqCatalog,
@@ -5873,9 +5911,18 @@ pub const Database = struct {
         };
     }
 
-    fn sqSetting(ptr: *const anyopaque, name: []const u8) ?[]const u8 {
+    fn sqSetting(ptr: *anyopaque, name: []const u8) executor_mod.EvalError![]const u8 {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        return db.settingValue(name) orelse {
+            const failed = db.unknownSetting(name);
+            assert(failed == error.UnknownParameter);
+            return error.UnknownParameter;
+        };
+    }
+
+    fn sqHasSetting(ptr: *const anyopaque, name: []const u8) bool {
         const db: *const Database = @ptrCast(@alignCast(ptr));
-        return db.settingValue(name);
+        return db.settingValue(name) != null;
     }
 
     fn sqSetSetting(
@@ -5888,6 +5935,7 @@ pub const Database = struct {
         db.setSetting(name, value, is_local) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnknownParameter => error.UnknownParameter,
+            error.InvalidParameterName => error.InvalidParameterName,
             error.FixedParameter => error.FixedParameter,
             else => error.InvalidParameterValue,
         };
@@ -6373,7 +6421,8 @@ pub const Database = struct {
                     .set_constraints => |*given| {
                         if (given.names) |names| try deferred_mod.checkNames(self, names);
                         const current = &(self.current_txn orelse return .{
-                            .message = "WARNING: SET CONSTRAINTS can only be used in a transaction",
+                            .message = "WARNING: SET CONSTRAINTS can only be used in " ++
+                                "transaction blocks",
                         });
                         try self.advanceStatement();
                         try current.deferred.set(self, given);
@@ -6710,7 +6759,7 @@ pub const Database = struct {
             .set => |set| {
                 try self.setSetting(set.parameter, set.value, set.is_local);
                 return .{ .message = if (set.is_local and self.current_txn == null)
-                    "WARNING: SET LOCAL can only be used in a transaction"
+                    "WARNING: SET LOCAL can only be used in transaction blocks"
                 else
                     "SET" };
             },
@@ -6724,6 +6773,7 @@ pub const Database = struct {
                 } else {
                     self.config.resetAll() catch |err| return settingError(err);
                 }
+                if (reset.is_discard) self.advisory_locks.giveBackAll(self.io);
                 return .{ .message = if (reset.is_discard) "DISCARD ALL" else "RESET" };
             },
             .explain => |ex| {
@@ -6995,7 +7045,6 @@ pub const Database = struct {
                 const args = .{ wrong.type_name, failure_mod.shortened(wrong.text) };
                 return self.fail(EngineError.InvalidValue, wrong.text, wrong_label_text, args);
             },
-            error.UnknownParameter => EngineError.UnknownParameter,
         };
     }
 

@@ -170,6 +170,13 @@ test "only the server that leads takes changes" {
     try std.testing.expectEqualStrings("on", standby.settingValue("in_hot_standby").?);
     try std.testing.expectEqual(0, try pair.number(1, "SELECT count(*) FROM t"));
 
+    // Sessions on two servers would both have it.
+    const take = "SELECT CASE WHEN pg_try_advisory_lock(1) THEN 1 ELSE 0 END";
+    try std.testing.expectEqual(1, try pair.number(0, take));
+    try std.testing.expectError(error.InvalidArgument, pair.number(1, take));
+    const failure = standby.failure(error.InvalidArgument);
+    try std.testing.expectEqualStrings("25006", failure.sqlstate);
+
     // For drivers that look for the server that takes changes
     const in_recovery = "SELECT CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END";
     for (0..2) |_| {

@@ -57,6 +57,7 @@ const Rows = struct {
             .pg_enum => try self.addLabels(),
             .pg_index => try self.addIndexes(),
             .pg_language => try self.addLanguages(),
+            .pg_locks => try self.addLocks(),
             .pg_namespace => try self.addSchemas(),
             .pg_policy => try self.addPolicies(),
             .pg_proc => try self.addFunctions(),
@@ -1022,7 +1023,7 @@ const Rows = struct {
 
     fn addDatabase(self: *Rows) !void {
         try self.add(.pg_database, .{
-            .oid = 5,
+            .oid = system_catalog.database_number,
             .datname = system_catalog.own_name,
             .datdba = system_catalog.owner,
             .encoding = utf8,
@@ -1102,6 +1103,47 @@ const Rows = struct {
             .lanowner = system_catalog.owner,
             .lanpltrusted = true,
         });
+    }
+
+    /// The advisory locks of all sessions, and the rows that this one has locked.
+    fn addLocks(self: *Rows) !void {
+        const db = self.snapshot.db;
+        const advisory = &db.storage.advisory_locks;
+        for (try advisory.list(db.io, self.arena)) |lock| try self.add(.pg_locks, .{
+            .locktype = "advisory",
+            .database = system_catalog.database_number,
+            .classid = lock.key.class,
+            .objid = lock.key.object,
+            .objsubid = if (lock.key.has_two_numbers) @as(u8, 2) else 1,
+            .pid = lock.session,
+            .mode = if (lock.mode == .exclusive) "ExclusiveLock" else "ShareLock",
+            .granted = !lock.is_waiting,
+            .fastpath = false,
+        });
+        var targets = db.lock_manager.row_locks.iterator();
+        while (targets.next()) |entry| try self.add(.pg_locks, .{
+            .locktype = "tuple",
+            .database = system_catalog.database_number,
+            .relation = self.tableAt(entry.key_ptr.table_page_id),
+            .tuple = entry.key_ptr.row_key,
+            .pid = db.advisory_locks.number,
+            .mode = switch (entry.value_ptr.mode) {
+                .shared => "RowShareLock",
+                .exclusive => "RowExclusiveLock",
+            },
+            .granted = true,
+            .fastpath = false,
+        });
+    }
+
+    /// The number of the table that begins at a page.
+    fn tableAt(self: *const Rows, page_id: u32) ?u32 {
+        var relations = self.snapshot.relations.iterator();
+        return while (relations.next()) |entry| {
+            const relation = entry.value_ptr;
+            if (relation.kind != .table) continue;
+            if (relation.kind.table.data_root_page_id == page_id) break relation.number;
+        } else null;
     }
 
     fn addSettings(self: *Rows) !void {

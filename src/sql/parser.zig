@@ -5106,12 +5106,20 @@ pub const Parser = struct {
                 .is_local = is_local,
             } };
         }
-        const parameter = try self.expectIdentifier();
+        const parameter = try self.parseDottedName();
         if (!self.match(.equals) and !self.match(.kw_to)) {
             try self.addError(self.peek(), "expected '=' or 'TO' after parameter name");
             return error.ParseFailed;
         }
+        const start = self.pos;
         const value = try self.parseSettingValue();
+        if (std.mem.findScalar(u8, parameter, '.') != null) {
+            for (self.tokens[start..self.pos]) |token| {
+                if (token.type != .comma) continue;
+                const text = "SET {s} takes only one argument";
+                return self.refuse(token, "22023", text, .{parameter});
+            }
+        }
         return .{ .set = .{ .parameter = parameter, .value = value, .is_local = is_local } };
     }
 
@@ -5148,7 +5156,7 @@ pub const Parser = struct {
                 .string_literal => try self.stringText(t),
                 .integer_literal, .float_literal => self.lexeme(t),
                 .quoted_identifier => self.nameOf(t),
-                else => if (isName(t)) t.lexeme(self.written) else {
+                else => if (isName(t) and t.type != .kw_null) t.lexeme(self.written) else {
                     try self.addError(t, "expected value after '=' or 'TO'");
                     return error.ParseFailed;
                 },
@@ -5172,9 +5180,21 @@ pub const Parser = struct {
             try self.expectWord("ZONE");
             return "TimeZone";
         }
-        if (t.type == .identifier or t.type.isKeyword()) return self.expectIdentifier();
+        const is_word = t.type == .identifier or t.type == .quoted_identifier or
+            t.type.isKeyword();
+        if (is_word) return self.parseDottedName();
         try self.addError(t, message);
         return error.ParseFailed;
+    }
+
+    /// A setting of an application has a dot in its name, as in `app.user_id`.
+    fn parseDottedName(self: *Parser) Error![]const u8 {
+        var name = try self.expectIdentifier();
+        while (self.match(.dot)) {
+            const part = try self.expectIdentifier();
+            name = try std.mem.join(self.alloc(), ".", &.{ name, part });
+        }
+        return name;
     }
 
     fn parseShow(self: *Parser) Error!ast.ShowStmt {

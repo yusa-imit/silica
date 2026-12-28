@@ -67,7 +67,6 @@ fn typeOfNumber(number: i64) Target {
 
 pub const Error = Allocator.Error || error{
     /// SHOW of a setting that does not exist.
-    UnknownParameter,
     /// Views read views too deep.
     TooManyViews,
     /// Values that share a place have types that have nothing in common, such as a date and a
@@ -653,7 +652,9 @@ const Typing = struct {
             .show => |show| {
                 const name = show.parameter orelse
                     return try self.textColumns(&settings_mod.columns);
-                const definition = settings_mod.find(name) orelse return error.UnknownParameter;
+                // If there is no such setting, the statement says so when it runs.
+                const definition = settings_mod.find(name) orelse
+                    return try self.textColumns(&.{name});
                 return try self.textColumns(&.{definition.name});
             },
             else => return null,
@@ -2242,6 +2243,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "decode", gives(.blob) },
     .{ "encode", gives(.text) },
     .{ "format", gives(.text) },
+    .{ "hashtext", gives_integer },
+    .{ "hashtextextended", gives_bigint },
     .{ "initcap", gives(.text) },
     .{ "left", gives(.text) },
     .{ "length", gives_integer },

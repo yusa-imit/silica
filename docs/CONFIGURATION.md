@@ -22,6 +22,18 @@ SHOW ALL;
   SET as a function.
 - A name that does not exist is an error (42704), and so is a value that the setting cannot have (22023).
 
+An application can have settings of its own, with a dot in their names:
+
+```sql
+SET app.user_id = 5;
+SELECT current_setting('app.user_id')::INTEGER;
+SELECT set_config('app.user_id', '6', true);
+```
+
+SET makes such a setting, and its value is a text. `current_setting('app.user_id', true)` is NULL while nobody has set
+it, and an empty text once it was set and taken back. `SHOW ALL` leaves these settings out.
+[Row level security](SQL_REFERENCE.md#row-level-security) reads them to know for whom a connection works.
+
 An amount of time has a unit: `ms`, `s`, `min`, `h` or `d`. Without one it is in milliseconds. An amount of
 memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 
@@ -31,7 +43,7 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 |---|---|---|
 | `default_transaction_isolation` | `read committed` | The isolation level of a transaction that names none |
 | `default_transaction_read_only` | `off` | Whether a transaction that does not say so can only read |
-| `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit |
+| `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit. For an [advisory lock](SQL_REFERENCE.md#advisory-locks) a session waits as long as it takes, unless this is not the default or the transaction has changed something |
 | `transaction_isolation` | | The isolation level of the open transaction. Can be set before its first query |
 | `transaction_read_only` | | Whether the open transaction can only read |
 

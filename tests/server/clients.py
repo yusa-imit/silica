@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent import futures
 
 TEXT, BINARY = 0, 1
 IDLE, IN_TRANSACTION, FAILED = 0, 2, 3
@@ -374,6 +375,45 @@ def check_waiting(server):
         expect(a.query("SELECT n FROM w"), [("2",)])
 
 
+def check_advisory_locks(server):
+    """One client waits for the lock of another, which can end the wait by leaving."""
+    take = "SELECT pg_advisory_lock($1)"
+    ask = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+    with server.connect() as first, server.connect() as second, server.connect() as third:
+        first.query(take, "72707369")
+        with futures.ThreadPoolExecutor(2) as pool:
+            waits = [pool.submit(client.query, take, "72707369") for client in (second, third)]
+            expect_soon(server, ask, "2")
+            expect([wait.done() for wait in waits], [False, False])
+            first.close()
+            done, _ = futures.wait(waits, timeout=10, return_when=futures.FIRST_COMPLETED)
+            expect([wait.result() for wait in done], [[("",)]])
+            expect_soon(server, ask, "1")
+            holder = second if waits[0].done() else third
+            expect(holder.query("SELECT pg_advisory_unlock($1)", "72707369"), [("t",)])
+            expect([wait.result() for wait in waits], [[("",)]] * 2)
+    # A circle ends at once.
+    with server.connect() as first, server.connect() as second:
+        first.query(take, "1")
+        second.query(take, "2")
+        with futures.ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(first.query, take, "2")
+            expect_soon(server, ask, "1")
+            with expect_error("40P01"):
+                second.query(take, "1")
+            second.query("SELECT pg_advisory_unlock_all()")
+            expect(waiting.result(), [("",)])
+
+
+def expect_soon(server, sql, expected):
+    """Somebody else gets this value within some seconds."""
+    with server.connect() as client:
+        end = time.monotonic() + 10
+        while (found := client.query(sql)) != [(expected,)] and time.monotonic() < end:
+            time.sleep(0.01)
+        expect(found, [(expected,)])
+
+
 def check_lost_client(server):
     """The transaction of a client that is gone does not stop the others."""
     with server.connect() as a:
@@ -669,6 +709,7 @@ CHECKS = [
     check_sequences,
     check_transactions,
     check_waiting,
+    check_advisory_locks,
     check_lost_client,
     check_pipeline,
     check_copy,

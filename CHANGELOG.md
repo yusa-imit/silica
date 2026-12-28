@@ -130,6 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ts_filter`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector` and `tsvector_to_array`. Two documents
   can be joined with `||`, and queries with `&&`, `||`, `!!` and `<->`. `to_tsvector` takes JSON too. The functions
   take the configurations `english` and `simple`. GIN indexes answer queries with `|` and `:*`.
+- **Settings of an application**, with a dot in their names: `SET app.user_id = 5`, `set_config('app.user_id', '5', true)`
+  and `current_setting('app.user_id', true)`. Row security often reads them. They were errors.
+- **`pg_advisory_lock`** and the ten functions around it. Prisma, golang-migrate, Flyway and Rails take such a lock
+  before they change the tables. `hashtext` and `hashtextextended` make numbers for them.
+- `pg_backend_pid()`.
 
 ### Fixed
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
@@ -214,6 +219,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
+- **`SELECT mode FROM pg_locks` was an error**, and so was each other query that names its columns. It has the columns
+  of PostgreSQL now.
+- **A statement that failed kept what its `set_config` had changed** outside of a transaction, and
+  `set_config(name, value, true)` had no effect there on the rest of the statement.
+- An error for a setting that does not exist says its name.
 
 ### Changed
 - The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not

@@ -54,6 +54,8 @@ pub const Schema = enum(u32) {
 
 /// The number of the role that every database has.
 pub const owner = 10;
+/// The one database that a file is.
+pub const database_number = 5;
 /// The name of that role, and of the database.
 pub const own_name = "silica";
 
@@ -148,9 +150,10 @@ pub const Snapshot = struct {
     pub fn open(db: *Database) EngineError!*Snapshot {
         const version: Version = .now(db.pages);
         if (db.system_snapshot) |known| {
-            // The settings can change without the catalog.
-            const has_settings = known.rows.get(.pg_settings) != null;
-            if (known.version.isSame(version) and !has_settings) return known.share();
+            // The settings and the locks can change without the catalog.
+            const has_more = known.rows.get(.pg_settings) != null or
+                known.rows.get(.pg_locks) != null;
+            if (known.version.isSame(version) and !has_more) return known.share();
             db.system_snapshot = null;
             known.release();
         }
