@@ -214,6 +214,13 @@ test "NULLIF compares as the operator does" {
         .{ "SELECT nullif(d, '2023-1-1') FROM t ORDER BY id", "2024-05-01;NULL;NULL" },
         .{ "SELECT nullif(i, '24 hours') FROM t ORDER BY id", "NULL;NULL;2 days" },
         .{ "SELECT nullif(NULL, 1), nullif(1, NULL), nullif(1, 2) / 2", "NULL|1|0" },
+        .{ "SELECT nullif(3, 2.5) / 2", "1.5000000000000000" },
+        .{ "SELECT nullif(3, CAST(NULL AS NUMERIC)) / 2", "1.5000000000000000" },
+        .{ "SELECT nullif(3, CAST(2.5 AS REAL)) / 2", "1.5" },
+        .{ "SELECT nullif(1.5, 3), nullif(3.0, 3)", "1.5|NULL" },
+        .{ "SELECT nullif('5', 4) + 1, nullif('5', 5), nullif('5', '05')", "6|NULL|5" },
+        .{ "SELECT nullif(d, TIMESTAMP '2024-05-01 10:00') FROM t WHERE id = 1", "2024-05-01" },
+        .{ "SELECT nullif('x', 4)", error.InvalidValue },
     });
 }
 

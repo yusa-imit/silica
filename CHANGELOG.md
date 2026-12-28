@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SELECT * FROM (SELECT ... FOR UPDATE) q` had no lock.
 - **A WITH query with the name of a table gave the rows of the table** if WHERE compared a column that has an index:
   `WITH t AS (SELECT 9 AS id) SELECT * FROM t WHERE id = 1` found the 1 of the table.
+- `NULLIF(3, 2.5)` gave an INTEGER, so `NULLIF(3, 2.5) / 2` was 1 and is 1.5 now. PostgreSQL compares both as NUMERIC
+  and gives the left one of these. `NULLIF('5', 4)` is an INTEGER for the same reason.
 - Two tables whose names differ only in their letters, `"Order"` and `"order"`, could not be in one FROM, and a
   subquery that has one took columns of the other for its own.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
