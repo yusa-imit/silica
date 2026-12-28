@@ -843,6 +843,31 @@ class Generator:
             rule = f"ADD CONSTRAINT c{self.names} {make(table.columns)}"
         return Node("run", f"ALTER TABLE {table.name} {rule}")
 
+    def new_values(self):
+        """ALTER COLUMN ... TYPE for columns that keep their type and get other values."""
+        table = self.random.choice(self.tables)
+        columns = self.random.sample(table.columns[1:], self.random.randint(1, 3))
+        scope = [Node(kind, name) for name, kind in table.columns]
+        values = [self.typed_expression(kind, 2, scope) for _, kind in columns]
+        self.names += 1
+        rule = self.random.choice(
+            [
+                f"DROP CONSTRAINT IF EXISTS c{self.random.randint(1, self.names)}",
+                f"ADD CONSTRAINT c{self.names} {self.check(table.columns)}",
+                f"ALTER {columns[0][0]} SET NOT NULL",
+                f"ALTER {columns[0][0]} DROP NOT NULL",
+            ]
+        )
+        texts = []
+        for side in (0, 1):
+            actions = [
+                f"ALTER {name} TYPE {TYPES[kind][side]} USING {{{i}}}"
+                for i, (name, kind) in enumerate(columns)
+            ]
+            actions.insert(0, rule)
+            texts.append(f"ALTER TABLE {table.name} {', '.join(actions)}")
+        return Node("run", texts[0], values, texts[1])
+
     def row(self, table, number):
         values = []
         for name, kind in table.columns:
@@ -1347,6 +1372,8 @@ class Generator:
                 statements.append(Node("run", self.random.choice(["COMMIT", "ROLLBACK"])))
             elif chance < 0.03:
                 statements.append(self.other_constraint())
+            elif chance < 0.035:
+                statements.append(self.new_values())
             elif chance < 0.2:
                 statements.append(self.change())
                 table = self.random.choice(self.tables)

@@ -13,6 +13,8 @@ pub const Failure = struct {
     position: ?usize = null,
     /// More about it, such as the values that are there twice. Empty if there is no more.
     detail: []const u8 = "",
+    /// What the user can do about it. Empty if nothing comes to mind.
+    hint: []const u8 = "",
     /// What of the database the statement would have broken, for programs.
     object: Object = .{},
 };
@@ -35,6 +37,7 @@ pub const Detail = struct {
     text_len: usize = 0,
     /// The other texts of the failure. They are in `room`, because a `Detail` can be copied.
     explanation: Part = .{},
+    hint: Part = .{},
     table: Part = .{},
     column: Part = .{},
     constraint: Part = .{},
@@ -61,6 +64,7 @@ pub const Detail = struct {
         self.sqlstate = sqlstate;
         self.position = position;
         self.explanation = .{};
+        self.hint = .{};
         self.table = .{};
         self.column = .{};
         self.constraint = .{};
@@ -76,6 +80,10 @@ pub const Detail = struct {
 
     pub fn explain(self: *Detail, comptime format: []const u8, args: anytype) void {
         self.explanation = self.keep(format, args);
+    }
+
+    pub fn suggest(self: *Detail, comptime format: []const u8, args: anytype) void {
+        self.hint = self.keep(format, args);
     }
 
     /// Empty if there is no room for all of it.
@@ -98,6 +106,7 @@ pub const Detail = struct {
             .message = self.text[0..self.text_len],
             .position = self.position,
             .detail = self.textOf(self.explanation),
+            .hint = self.textOf(self.hint),
             .object = .{
                 .table = self.textOf(self.table),
                 .column = self.textOf(self.column),

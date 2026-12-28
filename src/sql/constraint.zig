@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
+const column_names = @import("column_names.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -168,7 +169,7 @@ pub const List = struct {
             const old_names = old.keyColumns() orelse continue;
             if (old_names.len != names.len) continue;
             for (names) |name| {
-                if (!Database.hasName(old_names, name)) break;
+                if (!column_names.has(old_names, name)) break;
             } else return merge(old, new);
         };
         try self.items.append(self.arena, new);
@@ -309,7 +310,7 @@ fn start(name: []const u8, len: usize) []const u8 {
 pub fn onlyColumn(table: *const TableInfo, sql: []const u8) []const u8 {
     var only: []const u8 = "";
     for (table.columns) |*column| {
-        if (!Database.namesColumn(sql, column.name)) continue;
+        if (!column_names.isIn(sql, column.name)) continue;
         if (only.len > 0) return "";
         only = column.name;
     }
@@ -483,12 +484,11 @@ pub fn drop(
     db: *Database,
     gpa: Allocator,
     table: *const TableInfo,
-    name: []const u8,
-    if_exists: bool,
-    cascade: bool,
+    part: *const ast.DroppedPart,
 ) EngineError!void {
+    const name = part.name;
     const dropped = table.findConstraint(name) orelse
-        return if (!if_exists) notFound(db, table.name, name);
+        return if (!part.if_exists) notFound(db, table.name, name);
     var altered = table.*;
     var constraints: std.ArrayList(Constraint) = .empty;
     for (table.constraints) |*constraint| {
@@ -503,19 +503,19 @@ pub fn drop(
         altered.indexes = indexes.items;
         // The foreign keys that find their rows by the index.
         const others = try foreign_key.needing(db, gpa, &altered);
-        if (others.len > 0 and !cascade) {
+        if (others.len > 0 and !part.cascade) {
             return foreign_key.isNeeded(db, "constraint", name, table.name, others[0]);
         }
         for (others) |other| {
             const child = try db.openTable(other.table);
             defer child.deinit(db.allocator);
-            try drop(db, gpa, &child, other.constraint, false, false);
+            try drop(db, gpa, &child, &.{ .name = other.constraint });
         }
         // One of them can be a constraint of this table.
         if (others.len > 0) {
             const again = try db.openTable(table.name);
             defer again.deinit(db.allocator);
-            return drop(db, gpa, &again, name, if_exists, false);
+            return drop(db, gpa, &again, &.{ .name = name, .if_exists = part.if_exists });
         }
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
@@ -526,9 +526,10 @@ pub fn rename(
     db: *Database,
     gpa: Allocator,
     table: *const TableInfo,
-    old_name: []const u8,
-    new_name: []const u8,
+    names: *const ast.NewName,
 ) EngineError!void {
+    const old_name = names.old_name;
+    const new_name = names.new_name;
     const renamed = table.findConstraint(old_name) orelse
         return notFound(db, table.name, old_name);
     try checkName(db, table, new_name, renamed.keyColumns() != null);

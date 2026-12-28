@@ -68,7 +68,14 @@ libpq = load_libpq()
 class SqlError(Exception):
     """What a driver shows of an error. Drivers and ORMs tell errors apart by the constraint."""
 
-    FIELDS = {"detail": "D", "schema": "s", "table": "t", "column": "c", "constraint": "n"}
+    FIELDS = {
+        "detail": "D",
+        "hint": "H",
+        "schema": "s",
+        "table": "t",
+        "column": "c",
+        "constraint": "n",
+    }
 
     def __init__(self, result):
         fields = {name: field_of(result, code) for name, code in self.FIELDS.items()}
@@ -221,6 +228,8 @@ def check_constraint_names(server):
         pets_check = {"schema": "public", "table": "pets", "constraint": "pets_owner_check"}
         with expect_error("23514", **pets_check):
             client.query("INSERT INTO pets VALUES (0)")
+        with expect_error("42804", hint='You might need to specify "USING mail::INTEGER".'):
+            client.query("ALTER TABLE people ALTER mail TYPE INTEGER")
 
 
 def check_transactions(server):

@@ -252,7 +252,7 @@ pub const Dump = struct {
             try self.out.writeAll(" SERIAL");
         } else if (column.column_type != .untyped) {
             try self.out.writeAll(" ");
-            try self.writeType(column.column_type, column.modifier);
+            try writeType(self.out, .ofColumn(column));
         }
         if (has_key) {
             try self.writeConstraintName(table, &rest[0]);
@@ -277,37 +277,6 @@ pub const Dump = struct {
         return rest;
     }
 
-    fn writeType(
-        self: *Dump,
-        column_type: catalog.ColumnType,
-        modifier: catalog.TypeModifier,
-    ) Writer.Error!void {
-        switch (column_type) {
-            .array => {
-                if (modifier.element == .untyped) return self.out.writeAll("ARRAY");
-                assert(modifier.element != .array);
-                try self.writeType(modifier.element, modifier);
-                try self.out.writeAll("[]");
-            },
-            .text => if (modifier.length > 0) {
-                try self.out.print("VARCHAR({d})", .{modifier.length});
-            } else {
-                try self.out.writeAll("TEXT");
-            },
-            .numeric => {
-                try self.out.writeAll("NUMERIC");
-                if (modifier.precision == 0) return;
-                try self.out.print("({d}, {d})", .{ modifier.precision, modifier.scale });
-            },
-            .time, .timestamp, .timestamptz, .interval => {
-                try self.writeUpper(@tagName(column_type));
-                if (modifier.precision > 0) try self.out.print("({d})", .{modifier.scale});
-            },
-            .untyped => unreachable,
-            else => try self.writeUpper(@tagName(column_type)),
-        }
-    }
-
     fn writeIndexes(self: *Dump, table: *const TableInfo) !void {
         for (table.indexes) |index| {
             // PRIMARY KEY and UNIQUE make theirs.
@@ -318,7 +287,7 @@ pub const Dump = struct {
             try self.writeName(table.name);
             if (index.index_type != .btree) {
                 try self.out.writeAll(" USING ");
-                try self.writeUpper(@tagName(index.index_type));
+                try writeUpper(self.out, @tagName(index.index_type));
             }
             try self.out.writeAll(" ");
             const names = try self.arena.allocator().alloc([]const u8, index.columnCount());
@@ -450,7 +419,7 @@ pub const Dump = struct {
         try self.out.writeAll("CAST(");
         try self.writeText(try cast.format(gpa, value));
         try self.out.writeAll(" AS ");
-        try self.writeType(cast.typeOf(value), .{});
+        try writeType(self.out, .{ .column_type = cast.typeOf(value) });
         try self.out.writeAll(")");
     }
 
@@ -615,9 +584,9 @@ pub const Dump = struct {
             try self.out.writeAll(" ON ");
             try self.writeName(table);
             try self.out.writeAll(" AS ");
-            try self.writeUpper(@tagName(info.policy_type));
+            try writeUpper(self.out, @tagName(info.policy_type));
             try self.out.writeAll(" FOR ");
-            try self.writeUpper(@tagName(info.command));
+            try writeUpper(self.out, @tagName(info.command));
             try self.writeExpression(" USING (", info.using_expr orelse "", ")");
             try self.writeExpression(" WITH CHECK (", info.with_check_expr orelse "", ")");
             try self.out.writeAll(";\n");
@@ -650,7 +619,7 @@ pub const Dump = struct {
             .after => " AFTER ",
             .instead_of => " INSTEAD OF ",
         });
-        try self.writeUpper(@tagName(info.event));
+        try writeUpper(self.out, @tagName(info.event));
         for (info.update_columns, 0..) |column, i| {
             try self.out.writeAll(if (i == 0) " OF " else ", ");
             try self.writeName(column);
@@ -658,7 +627,7 @@ pub const Dump = struct {
         try self.out.writeAll(" ON ");
         try self.writeName(info.table_name);
         try self.out.writeAll(" FOR EACH ");
-        try self.writeUpper(@tagName(info.level));
+        try writeUpper(self.out, @tagName(info.level));
         try self.writeExpression(" WHEN (", info.when_condition orelse "", ")");
         try self.out.writeAll(" AS ");
         try self.writeText(try self.withQuotes(info.body));
@@ -742,13 +711,48 @@ pub const Dump = struct {
 
     fn writeDataType(self: *Dump, data_type: ast.DataType) !void {
         const tag = @tagName(data_type);
-        try self.writeUpper(tag["type_".len..]);
-    }
-
-    fn writeUpper(self: *Dump, text: []const u8) !void {
-        for (text) |byte| try self.out.writeByte(std.ascii.toUpper(byte));
+        try writeUpper(self.out, tag["type_".len..]);
     }
 };
+
+/// A type as SQL has it.
+pub fn typeText(gpa: Allocator, column_type: cast.Target) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(gpa);
+    writeType(&out.writer, column_type) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
+    const modifier = target.modifier;
+    switch (target.column_type) {
+        .array => {
+            if (modifier.element == .untyped) return out.writeAll("ARRAY");
+            assert(modifier.element != .array);
+            try writeType(out, .{ .column_type = modifier.element, .modifier = modifier });
+            try out.writeAll("[]");
+        },
+        .text => if (modifier.length > 0) {
+            try out.print("VARCHAR({d})", .{modifier.length});
+        } else {
+            try out.writeAll("TEXT");
+        },
+        .numeric => {
+            try out.writeAll("NUMERIC");
+            if (modifier.precision == 0) return;
+            try out.print("({d}, {d})", .{ modifier.precision, modifier.scale });
+        },
+        .time, .timestamp, .timestamptz, .interval => |found| {
+            try writeUpper(out, @tagName(found));
+            if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
+        },
+        .untyped => unreachable,
+        else => |found| try writeUpper(out, @tagName(found)),
+    }
+}
+
+fn writeUpper(out: *Writer, text: []const u8) Writer.Error!void {
+    for (text) |byte| try out.writeByte(std.ascii.toUpper(byte));
+}
 
 /// The two names of an entry for a pair of objects.
 fn splitName(pair: []const u8) ![2][]const u8 {
@@ -891,6 +895,18 @@ test "a dump keeps the names of constraints" {
         \\ALTER TABLE s DROP CONSTRAINT pair;
         \\ALTER TABLE u ADD PRIMARY KEY (b);
         \\ALTER TABLE u RENAME CONSTRAINT u_pkey TO by_b;
+    );
+}
+
+test "a dump makes columns that got another type again" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (a INTEGER DEFAULT 1 + 1, b TEXT DEFAULT 'x', c REAL DEFAULT 1,
+        \\  d INTEGER GENERATED ALWAYS AS (length(b) + 1) STORED, e NUMERIC(5, 2) UNIQUE);
+        \\INSERT INTO t (e) VALUES (1.25), (NULL);
+        \\ALTER TABLE t ALTER a TYPE VARCHAR(7), ALTER c TYPE NUMERIC(4, 1), ALTER d TYPE TEXT,
+        \\  ALTER e TYPE TEXT, ADD COLUMN f TIMESTAMP(3) DEFAULT '2024-01-02 03:04:05';
+        \\ALTER TABLE t ALTER e TYPE NUMERIC USING e::NUMERIC, ALTER f TYPE TIMESTAMPTZ(0);
+        \\INSERT INTO t (e) VALUES (7);
     );
 }
 

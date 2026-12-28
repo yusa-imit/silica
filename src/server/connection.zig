@@ -1006,6 +1006,7 @@ fn writeFailure(
         .{ .code = 'C', .value = failure.sqlstate },
         .{ .code = 'M', .value = failure.message },
         .{ .code = 'D', .value = failure.detail },
+        .{ .code = 'H', .value = failure.hint },
         .{ .code = 'P', .value = place },
         .{ .code = 's', .value = if (object.table.len > 0) "public" else "" },
         .{ .code = 't', .value = object.table },

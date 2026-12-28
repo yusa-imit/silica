@@ -112,6 +112,44 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
     };
 }
 
+/// Whether PostgreSQL makes values of one type into those of another without a CAST, when a column
+/// takes them. Text goes nowhere, and everything goes into text.
+pub fn isAssignable(from: Target, to: Target) bool {
+    const old = from.column_type;
+    if (old == .untyped or to.column_type == .untyped) return true;
+    if (old == .array and to.column_type == .array) {
+        const element: Target = .{ .column_type = from.modifier.element };
+        return isAssignable(element, .{ .column_type = to.modifier.element });
+    }
+    if (old == to.column_type) return true;
+    return switch (to.column_type) {
+        .text => true,
+        .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
+        .date => old == .timestamp or old == .timestamptz,
+        .timestamp => old == .date or old == .timestamptz,
+        .timestamptz => old == .date or old == .timestamp,
+        .time => old == .timestamp or old == .timestamptz or old == .interval,
+        .interval => old == .time,
+        .json => old == .jsonb,
+        .jsonb => old == .json,
+        else => false,
+    };
+}
+
+/// Whether each value of one type is as it is one of the other type too.
+pub fn keepsAll(from: Target, to: Target) bool {
+    if (from.column_type != to.column_type) return false;
+    if (std.meta.eql(from.modifier, to.modifier)) return true;
+    return switch (to.column_type) {
+        .text => to.modifier.length == 0 or
+            (from.modifier.length != 0 and from.modifier.length <= to.modifier.length),
+        .numeric => to.modifier.precision == 0 or (from.modifier.precision != 0 and
+            from.modifier.scale == to.modifier.scale and
+            from.modifier.precision <= to.modifier.precision),
+        else => false,
+    };
+}
+
 /// The value as a value of the type, or null if it would lose something, such as the .6 of 1.6 for
 /// an INTEGER. The caller owns the result.
 pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemory}!?Value {

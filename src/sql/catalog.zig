@@ -46,6 +46,16 @@ pub const GinOpClass = enum(u8) {
     array_ops = 1,
     jsonb_ops = 2,
     tsvector_ops = 3,
+
+    /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
+    pub fn of(column_type: ColumnType) GinOpClass {
+        return switch (column_type) {
+            .array => .array_ops,
+            .json, .jsonb => .jsonb_ops,
+            .tsvector => .tsvector_ops,
+            else => .none,
+        };
+    }
 };
 
 /// Index build state for concurrent index creation.
@@ -681,11 +691,10 @@ pub const Catalog = struct {
             .{ .kind = "modifier", .value = if (column.flags.has_modifier) &modifier else "" },
         };
         for (entries) |entry| {
-            if (entry.value.len == 0) continue;
             const key = try self.columnEntryKey(entry.kind, table, column.name);
             defer self.allocator.free(key);
             try self.deleteEntry(key);
-            try self.tree.insert(key, entry.value);
+            if (entry.value.len > 0) try self.tree.insert(key, entry.value);
         }
     }
 

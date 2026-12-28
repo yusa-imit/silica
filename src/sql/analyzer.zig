@@ -482,7 +482,6 @@ pub const Analyzer = struct {
             .revoke_role => |s| self.analyzeRevokeRole(&s),
             .create_policy => |s| self.analyzeCreatePolicy(&s),
             .drop_policy => |s| self.analyzeDropPolicy(&s),
-            .alter_table_rls => |s| self.analyzeAlterTableRLS(&s),
             .alter_table => {}, // ALTER TABLE needs no semantic analysis at this stage
             .reindex => {},
             .explain => |s| self.analyze(s.stmt.*),
@@ -1525,28 +1524,6 @@ pub const Analyzer = struct {
         }
 
         // Note: Policy existence is checked at catalog layer (IF EXISTS handled there)
-    }
-
-    fn analyzeAlterTableRLS(self: *Analyzer, stmt: *const ast.AlterTableRLSStmt) void {
-        // Validate table name is not empty
-        if (stmt.table_name.len == 0) {
-            self.addError(
-                .invalid_expression,
-                "table name cannot be empty for ALTER TABLE RLS",
-                .{},
-            );
-        }
-
-        // Validate logical consistency: FORCE only makes sense with ENABLE
-        if (stmt.force and !stmt.enable) {
-            self.addError(
-                .invalid_expression,
-                "FORCE ROW LEVEL SECURITY requires ENABLE ROW LEVEL SECURITY",
-                .{},
-            );
-        }
-
-        _ = self.addTableToScope(stmt.table_name, null);
     }
 
     // ── WITH ───────────────────────────
@@ -4022,99 +3999,6 @@ test "DROP POLICY: empty table name fails" {
     defer analyzer.deinit();
 
     analyzer.analyzeDropPolicy(&stmt);
-    try std.testing.expect(analyzer.hasErrors());
-}
-
-test "ALTER TABLE RLS: valid ENABLE passes" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-    schema.addTable("sensitive_data", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
-
-    const stmt = ast.AlterTableRLSStmt{
-        .table_name = "sensitive_data",
-        .enable = true,
-        .force = false,
-    };
-
-    var analyzer = Analyzer.init(allocator, schema.provider());
-    defer analyzer.deinit();
-
-    analyzer.analyzeAlterTableRLS(&stmt);
-    try std.testing.expect(!analyzer.hasErrors());
-}
-
-test "ALTER TABLE RLS: valid DISABLE passes" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-    schema.addTable("public_data", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
-
-    const stmt = ast.AlterTableRLSStmt{
-        .table_name = "public_data",
-        .enable = false,
-        .force = false,
-    };
-
-    var analyzer = Analyzer.init(allocator, schema.provider());
-    defer analyzer.deinit();
-
-    analyzer.analyzeAlterTableRLS(&stmt);
-    try std.testing.expect(!analyzer.hasErrors());
-}
-
-test "ALTER TABLE RLS: valid FORCE ENABLE passes" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-    schema.addTable("audit_log", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
-
-    const stmt = ast.AlterTableRLSStmt{
-        .table_name = "audit_log",
-        .enable = true,
-        .force = true,
-    };
-
-    var analyzer = Analyzer.init(allocator, schema.provider());
-    defer analyzer.deinit();
-
-    analyzer.analyzeAlterTableRLS(&stmt);
-    try std.testing.expect(!analyzer.hasErrors());
-}
-
-test "ALTER TABLE RLS: empty table name fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    const stmt = ast.AlterTableRLSStmt{
-        .table_name = "", // Empty!
-        .enable = true,
-        .force = false,
-    };
-
-    var analyzer = Analyzer.init(allocator, schema.provider());
-    defer analyzer.deinit();
-
-    analyzer.analyzeAlterTableRLS(&stmt);
-    try std.testing.expect(analyzer.hasErrors());
-}
-
-test "ALTER TABLE RLS: FORCE without ENABLE fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    const stmt = ast.AlterTableRLSStmt{
-        .table_name = "data",
-        .enable = false, // DISABLE
-        .force = true, // FORCE requires ENABLE!
-    };
-
-    var analyzer = Analyzer.init(allocator, schema.provider());
-    defer analyzer.deinit();
-
-    analyzer.analyzeAlterTableRLS(&stmt);
     try std.testing.expect(analyzer.hasErrors());
 }
 

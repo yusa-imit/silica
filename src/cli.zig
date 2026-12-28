@@ -1269,9 +1269,6 @@ fn printStmtInfoAccess(writer: anytype, stmt: silica.ast.Stmt) void {
                 .{ p.policy_name, p.table_name },
             ) catch {};
         },
-        .alter_table_rls => |a| {
-            writer.print("Parsed: ALTER TABLE {s} (RLS)\n", .{a.table_name}) catch {};
-        },
         .alter_table => |a| {
             writer.print("Parsed: ALTER TABLE {s}\n", .{a.table_name}) catch {};
         },
@@ -1344,6 +1341,7 @@ fn printFailure(writer: anytype, failure: *const silica.failure.Failure, sql: []
         silica.failure.writePlace(writer, sql, position) catch {};
     }
     if (failure.detail.len > 0) writer.print("DETAIL:  {s}\n", .{failure.detail}) catch {};
+    if (failure.hint.len > 0) writer.print("HINT:  {s}\n", .{failure.hint}) catch {};
 }
 
 // ── Dot Commands ─────────────────────────
