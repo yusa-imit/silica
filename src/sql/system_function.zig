@@ -34,6 +34,7 @@ const Snapshot = system_catalog.Snapshot;
 const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
+const temporary = @import("temporary.zig");
 const Target = cast.Target;
 
 const number_oid: Target = objectTarget(.oid);
@@ -98,6 +99,8 @@ pub const Kind = union(enum) {
     encoding_number,
     own_encoding,
     is_table,
+    temporary_schema,
+    is_other_temporary,
     /// What a statement can do to the rows, as the bits of UPDATE, INSERT and DELETE.
     updatable,
     column_updatable,
@@ -294,6 +297,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_try_advisory_xact_lock_shared", advisory(.{
         .try_take = .{ .shared, .transaction },
     }) },
+    .{ "pg_my_temp_schema", call(.temporary_schema, &.{}, 0, number_oid) },
+    .{ "pg_is_other_temp_schema", call(.is_other_temporary, &.{number_oid}, 1, boolean) },
     .{ "pg_ts_config_is_visible", visible() },
     .{ "pg_ts_dict_is_visible", visible() },
     .{ "pg_ts_parser_is_visible", visible() },
@@ -700,7 +705,12 @@ const Call = struct {
             },
             .schemas => {
                 var all: std.ArrayList(Value) = .empty;
-                const has_own = self.db.catalog.path.has(schema_mod.own);
+                const path = &self.db.catalog.path;
+                const has_own = path.has(schema_mod.own);
+                if (self.flag(0) and !path.has(temporary.alias)) {
+                    const name = temporary.schemaOf(&self.db.catalog, path);
+                    if (name) |found| try all.append(self.arena, .{ .text = found });
+                }
                 // It comes first unless the path says something else.
                 if (self.flag(0) and !has_own) {
                     try all.append(self.arena, .{ .text = schema_mod.own });
@@ -723,6 +733,9 @@ const Call = struct {
                 return .{ .integer = if (is_utf8) utf8 else -1 };
             },
             .own_encoding => return .{ .text = "UTF8" },
+            .temporary_schema => return .{ .integer = snapshot.temporarySchema() orelse 0 },
+            // Those of the others are hidden.
+            .is_other_temporary => return .{ .boolean = false },
             .is_table => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 return .{ .boolean = found.kind == .table };
@@ -866,7 +879,11 @@ const Call = struct {
         }
         if (count == 1) return .{ null, parts[0] };
         if (count == 3 and !std.mem.eql(u8, parts[0], system_catalog.own_name)) return null;
-        return .{ parts[count - 2], parts[count - 1] };
+        const schema = parts[count - 2];
+        const is_temporary = std.mem.eql(u8, schema, temporary.alias) and
+            self.snapshot.temporarySchema() != null;
+        const found = if (is_temporary) self.db.catalog.temporary.name else schema;
+        return .{ found, parts[count - 1] };
     }
 
     /// The type that a text names, as in `'character varying(20)'::regtype`.

@@ -40,6 +40,7 @@ pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
 pub const schema = @import("sql/schema.zig");
+pub const temporary = @import("sql/temporary.zig");
 pub const tokenizer = @import("sql/tokenizer.zig");
 pub const tokenizer_fuzz = @import("sql/tokenizer_fuzz.zig");
 pub const ast = @import("sql/ast.zig");
@@ -146,6 +147,7 @@ pub const activity_test = @import("sql/activity_test.zig");
 pub const advisory_lock_test = @import("sql/advisory_lock_test.zig");
 pub const extension_test = @import("sql/extension_test.zig");
 pub const schema_test = @import("sql/schema_test.zig");
+pub const temporary_test = @import("sql/temporary_test.zig");
 pub const alter_table_test = @import("sql/alter_table_test.zig");
 pub const constraint_name_test = @import("sql/constraint_name_test.zig");
 pub const deferred_test = @import("sql/deferred_test.zig");

@@ -1015,9 +1015,17 @@ pub const CreateTableStmt = struct {
     without_rowid: bool = false,
     strict: bool = false,
     likes: []const LikeClause = &.{},
-    /// Optional SELECT statement for CREATE TABLE AS SELECT
+    /// The query of CREATE TABLE AS. Its columns can get other names, and `WITH NO DATA` does not
+    /// run it.
     as_select: ?*const SelectStmt = null,
+    column_names: []const []const u8 = &.{},
+    has_data: bool = true,
+    /// Null without ON COMMIT.
+    on_commit: ?OnCommit = null,
 };
+
+/// What the end of a transaction does with a temporary table.
+pub const OnCommit = enum { preserve_rows, delete_rows, drop };
 
 /// `LIKE table INCLUDING ...` among the columns of CREATE TABLE.
 pub const LikeClause = struct {
@@ -1198,6 +1206,8 @@ pub const CreateViewStmt = struct {
     column_names: []const []const u8 = &.{},
     /// WITH [LOCAL | CASCADED] CHECK OPTION
     check_option: CheckOption = .none,
+    /// Whether it is a temporary one only because it reads something temporary.
+    becomes_temporary: bool = false,
 };
 
 /// ALTER INDEX ... RENAME TO.
@@ -1718,6 +1728,8 @@ pub const AlterTableAction = union(enum) {
     trigger: TriggerSwitch,
     /// OWNER TO, which changes nothing.
     owner,
+    /// It says only how PostgreSQL stores the rows.
+    no_change,
     rename_column: NewName,
     rename_constraint: NewName,
     rename_to: []const u8,
@@ -1748,9 +1760,10 @@ pub const ShowStmt = struct {
 /// RESET statement: RESET parameter_name | RESET ALL
 pub const ResetStmt = struct {
     parameter: ?[]const u8, // null means RESET ALL
-    /// DISCARD ALL: the server forgets the prepared statements too.
-    is_discard: bool = false,
 };
+
+/// What a session forgets with DISCARD.
+pub const Discard = enum { all, plans, sequences, temporary };
 
 /// COPY: rows of a file or a client into a table, or out of a table or a query.
 pub const CopyDirection = enum { from, to };
@@ -1860,6 +1873,7 @@ pub const Stmt = union(enum) {
     set: SetStmt,
     show: ShowStmt,
     reset: ResetStmt,
+    discard: Discard,
     copy: CopyStmt,
     truncate: TruncateStmt,
     create_sequence: CreateSequenceStmt,
@@ -1870,6 +1884,11 @@ pub const Stmt = union(enum) {
         _ = self;
         _ = allocator;
         // AST nodes are allocated in an arena; no individual deallocation needed.
+    }
+
+    /// The query of CREATE TABLE AS.
+    pub fn queryOfTable(self: *const Stmt) ?*const SelectStmt {
+        return if (self.* == .create_table) self.create_table.as_select else null;
     }
 
     /// The RETURNING of a statement that changes rows, or null.

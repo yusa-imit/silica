@@ -32,6 +32,7 @@ const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
 const stored_time = @import("stored_time.zig");
 const table_rules = @import("table_rules.zig");
+const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
 const trigger = @import("trigger.zig");
 const Value = executor.Value;
@@ -102,6 +103,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_identity => .others,
         },
         .validate_constraint, .alter_constraint, .row_security, .trigger, .owner => .others,
+        .no_change => .others,
         // Alone in their statement.
         .rename_column, .rename_constraint, .rename_to, .set_schema => .others,
     };
@@ -160,7 +162,7 @@ fn alterTable(
         .trigger => |own| {
             return routine.enableTriggers(db, gpa, table.name, own.name, own.is_enabled);
         },
-        .owner => {},
+        .owner, .no_change => {},
     };
 }
 
@@ -959,6 +961,10 @@ fn moveTable(
     table: *const TableInfo,
     new_name: []const u8,
 ) EngineError!void {
+    if (temporary.isName(table.name) or temporary.isName(new_name)) {
+        const text = "cannot move objects into or out of temporary schemas";
+        return db.refuse("0A000", "", text, .{});
+    }
     if (std.mem.eql(u8, table.name, new_name)) return;
     const gpa = arena.allocator();
     if (try constraint_mod.isRelation(db, new_name)) return schema.isTaken(db, new_name);

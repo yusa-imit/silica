@@ -1019,7 +1019,7 @@ pub const Planner = struct {
             // handled early in engine, should never reach planner
             .vacuum => self.planTransaction(),
             // Placeholder: config commands return empty plan
-            .set, .show, .reset => self.planTransaction(),
+            .set, .show, .reset, .discard => self.planTransaction(),
             .analyze => self.planTransaction(), // Milestone 20A: ANALYZE command
             .create_view => self.planTransaction(), // handled early in engine
             .drop_view => self.planTransaction(), // handled early in engine

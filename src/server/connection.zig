@@ -147,7 +147,9 @@ const Command = enum {
             const token = tokenizer.next();
             if (token.type == .left_paren) continue;
             if (isWord(sql, token, "DEALLOCATE")) return .deallocate;
-            if (isWord(sql, token, "DISCARD")) return .discard;
+            if (isWord(sql, token, "DISCARD")) {
+                return if (tokenizer.next().type == .kw_all) .discard else .other;
+            }
             if (isWord(sql, token, "RAFT")) return .raft;
             if (isWord(sql, token, "START")) return .start;
             if (isWord(sql, token, "END")) return .commit;
@@ -218,7 +220,12 @@ const Command = enum {
             .deallocate => "DEALLOCATE",
             .discard => "DISCARD ALL",
             .raft => "RAFT",
-            .savepoint, .other => message,
+            .savepoint => message,
+            // CREATE TABLE AS has the one of its query.
+            .other => if (std.mem.eql(u8, message, "SELECT"))
+                try std.fmt.bufPrint(&buffer, "SELECT {d}", .{rows})
+            else
+                message,
         };
         try (wire.CommandComplete{ .tag = tag }).write(writer);
     }
@@ -649,7 +656,8 @@ pub const Connection = struct {
                 writer,
             );
         }
-        const count = if (command == .select) row_count else result.rows_affected;
+        const has_rows = command == .select and result.rows != null;
+        const count = if (has_rows) row_count else result.rows_affected;
         try self.writeNotices(writer);
         try command.writeTag(writer, count, result.message);
     }

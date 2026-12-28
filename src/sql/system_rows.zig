@@ -178,7 +178,7 @@ const Rows = struct {
                 .relam = methodNumber(index.info),
                 .relfilenode = index.info.root_page_id,
                 .relkind = "i",
-                .relpersistence = "p",
+                .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
                 .relnatts = index.info.columnCount() + index.info.included_columns.len,
                 .relispopulated = true,
@@ -190,7 +190,7 @@ const Rows = struct {
                 .reltype = relation.row_type,
                 .relowner = system_catalog.owner,
                 .relkind = "v",
-                .relpersistence = "p",
+                .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
                 .relnatts = view.columns.len,
                 // PostgreSQL keeps the query of a view as a rule.
@@ -209,7 +209,7 @@ const Rows = struct {
                 .relnamespace = relation.schema,
                 .relowner = system_catalog.owner,
                 .relkind = "S",
-                .relpersistence = "p",
+                .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
                 .relnatts = 3,
                 .reltuples = 1.0,
@@ -242,6 +242,11 @@ const Rows = struct {
         };
     }
 
+    fn persistenceOf(self: *const Rows, relation: *const Relation) []const u8 {
+        const own_schema = self.snapshot.temporarySchema() orelse return "p";
+        return if (relation.schema == own_schema) "t" else "p";
+    }
+
     fn addTableClass(self: *Rows, relation: *const Relation) !void {
         const table = relation.kind.table;
         const statistics = try self.snapshot.catalog.getTableStats(table.name);
@@ -262,7 +267,7 @@ const Rows = struct {
             .relfilenode = table.data_root_page_id,
             .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
             .relkind = "r",
-            .relpersistence = "p",
+            .relpersistence = self.persistenceOf(relation),
             .relreplident = "d",
             .relhasindex = table.indexes.len > 0,
             .relnatts = table.columns.len,

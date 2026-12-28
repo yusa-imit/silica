@@ -63,6 +63,7 @@ const routine = @import("routine.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const system_catalog = @import("system_catalog.zig");
+const temporary = @import("temporary.zig");
 const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
@@ -667,15 +668,8 @@ pub const PreparedStatement = struct {
     /// Unlocked implementation of execute, for callers that hold exec_mutex.
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         if (self.db.isTransactionFailed()) return error.TransactionError;
-        if (self.text) |sql| return self.db.execSQLUnlocked(sql);
-
-        // Validate all parameters are bound
-        for (self.bound_flags, 0..) |bound, i| {
-            if (!bound) {
-                return error.UnboundParameter;
-            }
-            _ = i; // Suppress unused
-        }
+        for (self.bound_flags) |is_bound| if (!is_bound) return error.UnboundParameter;
+        if (self.text) |sql| return self.db.execWith(sql, self.bound_params);
 
         // Create a fresh execution arena for this execution.
         // This arena is used for parameter substitution (creating new AST nodes)
@@ -1407,6 +1401,8 @@ pub const Database = struct {
         }
         const advisory_locks = try storage.advisory_locks.join(io, allocator);
         errdefer advisory_locks.leave(io);
+        const temporary_name = try temporary.nameFor(allocator, advisory_locks.place);
+        errdefer allocator.free(temporary_name);
         var db: Database = .{
             .io = io,
             .allocator = allocator,
@@ -1423,6 +1419,7 @@ pub const Database = struct {
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
+        db.catalog.temporary.name = temporary_name;
         db.applySettings();
         if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
         return db;
@@ -1469,6 +1466,8 @@ pub const Database = struct {
     /// file cannot be written now, `<path>-wal` keeps it for the next `open`.
     pub fn close(self: *Database) void {
         self.finishTransaction();
+        temporary.leave(self);
+        self.allocator.free(self.catalog.temporary.name);
         if (self.system_snapshot) |snapshot| snapshot.release();
         self.index_rules.deinit();
         self.functions.deinit(self.allocator);
@@ -1631,7 +1630,8 @@ pub const Database = struct {
             .select_query, .insert, .update, .delete, .merge, .call => null,
             else => try arena.allocator().dupe(u8, sql),
         };
-        if (text != null and param_count > 0) {
+        const takes_parameters = text == null or stmt == .explain or stmt.queryOfTable() != null;
+        if (param_count > 0 and !takes_parameters) {
             const message = "a statement of this kind takes no parameters";
             return self.fail(EngineError.UnboundParameter, "", message, .{});
         }
@@ -1646,7 +1646,7 @@ pub const Database = struct {
         @memset(bound_flags, false);
 
         return PreparedStatement{
-            .access = if (plan.needsWriting()) .write else accessOf(&stmt),
+            .access = if (plan.needsWriting()) .write else self.accessOf(&stmt),
             .db = self,
             .allocator = allocator,
             .template_arena = arena,
@@ -1704,7 +1704,9 @@ pub const Database = struct {
             .select, .insert, .update, .delete, .merge, .explain, .call => {
                 try self.checkStatement(stmt);
             },
-            else => {},
+            else => if (stmt.queryOfTable()) |query| {
+                try self.checkStatement(.{ .select = query.* });
+            },
         }
         return self.describeStatement(arena, stmt, given);
     }
@@ -1781,6 +1783,18 @@ pub const Database = struct {
         self.setStatementContext();
         // Pass execution_arena to executor — it will be freed in executor's defer block
         return self.finishStatement(&scope, self.executePlan(execution_arena, substituted_plan));
+    }
+
+    fn bindAll(
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+        values: []const ?Value,
+    ) EngineError!ast_mod.Stmt {
+        var bound: BoundParameters = .{ .arena = arena, .params = values };
+        return rewrite.map(arena.allocator(), &bound, ast_mod.Stmt, stmt) catch |err| switch (err) {
+            error.OutOfMemory => EngineError.OutOfMemory,
+            else => EngineError.UnboundParameter,
+        };
     }
 
     /// Puts the values of parameters in their places.
@@ -2026,12 +2040,13 @@ pub const Database = struct {
             try self.rollbackTransaction();
             return EngineError.TransactionError;
         }
-        if (txn.deferred.broken.items.len > 0) {
+        const has_temporary = self.pages.is_writing and self.catalog.temporary.mark != null;
+        if (txn.deferred.broken.items.len > 0 or has_temporary) {
             const outer_source = self.pages.source;
             defer self.pages.source = outer_source;
             self.pages.source = .{ .transaction = self.pages.transaction_count };
             try self.advanceStatement();
-            txn.deferred.check(self) catch |err| {
+            self.endChanges(txn, has_temporary) catch |err| {
                 self.finishTransaction();
                 self.keepNumbers();
                 return err;
@@ -2042,6 +2057,37 @@ pub const Database = struct {
             return storageError(err);
         };
         self.config.commit();
+    }
+
+    fn discard(self: *Database, what: ast_mod.Discard, arena: *AstArena) EngineError!QueryResult {
+        const has_temporary = self.catalog.temporary.mark != null;
+        switch (what) {
+            .all => {
+                const is_alone = self.current_txn == null or self.scope.?.is_transaction;
+                if (!is_alone) return EngineError.TransactionInProgress;
+                self.config.resetAll() catch |err| return settingError(err);
+                self.advisory_locks.giveBackAll(self.io);
+                self.sequences.forgetNumbers();
+                if (has_temporary) try temporary.discard(self, arena);
+                return .{ .message = "DISCARD ALL" };
+            },
+            // The session keeps none.
+            .plans => return .{ .message = "DISCARD PLANS" },
+            .sequences => {
+                self.sequences.forgetNumbers();
+                return .{ .message = "DISCARD SEQUENCES" };
+            },
+            .temporary => {
+                if (has_temporary) try temporary.discard(self, arena);
+                return .{ .message = "DISCARD TEMP" };
+            },
+        }
+    }
+
+    /// What the changes of a transaction still need before they are committed.
+    fn endChanges(self: *Database, txn: *TransactionContext, has_temporary: bool) EngineError!void {
+        if (txn.deferred.broken.items.len > 0) try txn.deferred.check(self);
+        if (has_temporary) try temporary.endTransaction(self);
     }
 
     /// Whether a procedure or a block that the statement calls can end its transaction. The client
@@ -2514,6 +2560,7 @@ pub const Database = struct {
     }
 
     pub fn showsNotice(self: *Database, level: notice_mod.Level) bool {
+        if (self.notices.is_quiet) return false;
         return Notices.isShown(level, self.config.get("client_min_messages").?);
     }
 
@@ -2666,10 +2713,14 @@ pub const Database = struct {
         }
     }
 
-    fn accessOf(stmt: *const ast_mod.Stmt) Access {
+    fn accessOf(self: *const Database, stmt: *const ast_mod.Stmt) Access {
         return switch (stmt.*) {
             .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
             .set, .show, .reset => .none,
+            .discard => |what| switch (what) {
+                .plans, .sequences => .none,
+                .all, .temporary => if (self.catalog.temporary.mark == null) .none else .write,
+            },
             .vacuum => .read,
             .explain => |*explain| if (explain.analyze and sequence_text.changesSequences(stmt))
                 .write
@@ -2791,6 +2842,7 @@ pub const Database = struct {
             try foreign_key.giveNames(self, arena.allocator(), &table, foreign_keys);
         }
         try foreign_key.add(self, arena.allocator(), stmt.name, foreign_keys);
+        try temporary.noteOnCommit(self, stmt);
     }
 
     fn createTableAs(
@@ -2798,42 +2850,50 @@ pub const Database = struct {
         arena: *AstArena,
         create: *const ast_mod.CreateTableStmt,
     ) EngineError!QueryResult {
-        const message = "CREATE TABLE";
         if (try constraint_mod.isRelation(self, create.name)) {
             try self.checkTaken(create.name, create.if_not_exists);
-            return .{ .message = message };
+            return .{ .message = "CREATE TABLE AS" };
         }
         try enum_type.checkTableName(self, create.name);
         const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
         try self.checkStatement(query);
-        const columns = try self.columnsOfQuery(arena, query);
+        const columns = try self.columnsOfQuery(arena, query, create.column_names);
 
-        const count = try self.writeNewTable(arena, create.name, columns, query);
-        return .{ .message = message, .rows_affected = count };
+        const rows = if (create.has_data) query else null;
+        const count = try self.writeNewTable(arena, create.name, columns, rows);
+        try temporary.noteOnCommit(self, create);
+        if (!create.has_data) return .{ .message = "CREATE TABLE AS" };
+        // As PostgreSQL has it, with the number of the rows.
+        return .{ .message = "SELECT", .rows_affected = count };
     }
 
-    /// The columns of a table that has the rows of `query`.
+    /// The columns of a table that has the rows of `query`. The first ones get `names`.
     pub fn columnsOfQuery(
         self: *Database,
         arena: *AstArena,
         query: ast_mod.Stmt,
+        names: []const []const u8,
     ) EngineError![]const ColumnInfo {
         const description = try self.describeStatement(arena, query, &.{});
         const own = description.columns.?;
+        if (names.len > own.len) {
+            return self.refuse("42601", "", "too many column names were specified", .{});
+        }
         const columns = try arena.allocator().alloc(ColumnInfo, own.len);
         for (columns, own, 0..) |*column, from, i| {
-            for (own[0..i]) |other| {
-                if (!std.ascii.eqlIgnoreCase(other.name, from.name)) continue;
+            const name = if (i < names.len) names[i] else from.name;
+            for (columns[0..i]) |other| {
+                if (!std.ascii.eqlIgnoreCase(other.name, name)) continue;
                 const text = "column \"{s}\" specified more than once";
-                return self.refuse("42701", from.name, text, .{from.name});
+                return self.refuse("42701", name, text, .{name});
             }
             if (from.type.column_type == .record) {
                 const text = "column \"{s}\" has pseudo-type record";
-                return self.refuse("42P16", "", text, .{from.name});
+                return self.refuse("42P16", "", text, .{name});
             }
             const is_typed = from.type.column_type != .untyped;
             column.* = .{
-                .name = from.name,
+                .name = name,
                 .column_type = if (is_typed) from.type.column_type else .text,
                 .flags = .{ .has_modifier = !std.meta.eql(from.type.modifier, .{}) },
                 .modifier = from.type.modifier,
@@ -2849,8 +2909,26 @@ pub const Database = struct {
         arena: *AstArena,
         name: []const u8,
         columns: []const ColumnInfo,
-        query: ast_mod.Stmt,
+        query: ?ast_mod.Stmt,
     ) EngineError!u64 {
+        const rows = if (query) |own| try self.rowsFor(arena, columns, own) else &.{};
+        const root = BTree.create(self.pages) catch return EngineError.StorageError;
+        self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
+        if (rows.len == 0) return 0;
+        const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
+        defer target.table.deinit(self.allocator);
+        const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
+        const written = try self.insertRows(arena, &target, rows, null, &triggers);
+        return written.len;
+    }
+
+    /// The rows of `query` with the types of `columns`.
+    fn rowsFor(
+        self: *Database,
+        arena: *AstArena,
+        columns: []const ColumnInfo,
+        query: ast_mod.Stmt,
+    ) EngineError![]const ChangedRow {
         // The query sees what the statements before it in the transaction have done.
         try self.advanceStatement();
         const gpa = arena.allocator();
@@ -2870,14 +2948,7 @@ pub const Database = struct {
             }
             try rows.append(gpa, .{ .old = null, .new = values });
         }
-
-        const root = BTree.create(self.pages) catch return EngineError.StorageError;
-        self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
-        const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
-        defer target.table.deinit(self.allocator);
-        const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
-        const written = try self.insertRows(arena, &target, rows.items, null, &triggers);
-        return written.len;
+        return rows.items;
     }
 
     /// Runs a plan. `arena` belongs to the result then, or is gone.
@@ -5852,7 +5923,7 @@ pub const Database = struct {
     }
 
     /// Remove all rows of a table.
-    fn truncateTable(self: *Database, table_name: []const u8) !void {
+    pub fn truncateTable(self: *Database, table_name: []const u8) !void {
         const table_info = try self.catalog.getTable(table_name);
         defer table_info.deinit(self.allocator);
 
@@ -6826,16 +6897,26 @@ pub const Database = struct {
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
     pub fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
+        return self.execWith(sql, &.{});
+    }
+
+    /// As `execSQLUnlocked`, with the values of the parameters.
+    fn execWith(
+        self: *Database,
+        sql: []const u8,
+        parameters: []const ?Value,
+    ) EngineError!QueryResult {
         // A query can turn out to take numbers from a sequence only when its views are read.
         {
             var scope = self.enter(sql);
             defer self.leave(&scope);
-            const outcome = self.finishStatement(&scope, self.runSQL(sql, &scope, null));
-            if (!scope.has_to_write) return outcome;
+            const outcome = self.runSQL(sql, parameters, &scope, null);
+            const result = self.finishStatement(&scope, outcome);
+            if (!scope.has_to_write) return result;
         }
         var scope = self.enter(sql);
         defer self.leave(&scope);
-        return self.finishStatement(&scope, self.runSQL(sql, &scope, .write));
+        return self.finishStatement(&scope, self.runSQL(sql, parameters, &scope, .write));
     }
 
     /// The one statement of a text.
@@ -6880,8 +6961,14 @@ pub const Database = struct {
         const user = system_catalog.own_name;
         const path = try schema_mod.Path.parse(self.path_arena.allocator(), text, user);
         // SAFETY: the setting takes nothing else.
-        self.catalog.path = path orelse unreachable;
+        self.setPath(path orelse unreachable);
         self.path_setting = setting;
+    }
+
+    fn setPath(self: *Database, path: schema_mod.Path) void {
+        self.catalog.path = path;
+        self.catalog.path.is_of_session = true;
+        self.catalog.path.has_temporary = self.catalog.temporary.mark != null;
     }
 
     /// Before a function that has `path` of its own, if it has one. Returns what `leavePath` needs.
@@ -6892,14 +6979,14 @@ pub const Database = struct {
             .path = if (path == null) null else self.catalog.path,
             .setting = self.path_setting,
         };
-        if (path) |own| self.catalog.path = own;
+        if (path) |own| self.setPath(own);
         self.path_users += 1;
         return outer;
     }
 
     pub fn leavePath(self: *Database, outer: OuterPath) void {
         self.path_users -= 1;
-        self.catalog.path = outer.path orelse return;
+        self.setPath(outer.path orelse return);
         if (self.path_setting == outer.setting) return;
         // The function has changed the setting.
         self.path_setting = null;
@@ -7113,6 +7200,7 @@ pub const Database = struct {
     fn runSQL(
         self: *Database,
         sql: []const u8,
+        parameters: []const ?Value,
         scope: *Scope,
         /// Null for what the statement seems to need.
         access: ?Access,
@@ -7141,8 +7229,8 @@ pub const Database = struct {
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
         }
-        if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
-        try self.startStatement(scope, access orelse accessOf(&stmt));
+        if (countParameters(&stmt) > parameters.len) return EngineError.UnboundParameter;
+        try self.startStatement(scope, access orelse self.accessOf(&stmt));
         if (scope.access != .none) {
             try self.restoreNames(&p);
             if (p.names_own_type) {
@@ -7150,7 +7238,9 @@ pub const Database = struct {
                 stmt = try self.parseText(&p);
             }
         }
+        if (parameters.len > 0) stmt = try bindAll(arena.?, stmt, parameters);
         self.setStatementContext();
+        try temporary.prepare(self, arena.?, &stmt);
 
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
@@ -7163,6 +7253,7 @@ pub const Database = struct {
                     };
                 };
 
+                try temporary.checkOnCommit(self, &ct);
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
                 try self.createTable(arena.?, &ct);
@@ -7310,6 +7401,11 @@ pub const Database = struct {
                     try sequence.exists(self, cv.name);
                 if (is_taken) return self.tableExists(cv.name);
                 try enum_type.checkTableName(self, cv.name);
+                if (cv.becomes_temporary) {
+                    const own_name = schema_mod.ownName(cv.name);
+                    const told = "view \"{s}\" will be a temporary view";
+                    try notice_mod.tell(self, told, .{own_name});
+                }
                 // The parser has read the statement, so only room for the text can be missing.
                 const text = p.wholeText() catch return EngineError.OutOfMemory;
                 self.catalog.createView(
@@ -7531,17 +7627,14 @@ pub const Database = struct {
             },
             .show => |show| return self.showSettings(show.parameter),
             .reset => |reset| {
-                if (reset.is_discard and self.current_txn != null) {
-                    return EngineError.TransactionInProgress;
-                }
                 if (reset.parameter) |name| {
                     try self.setSetting(name, null, false);
                 } else {
                     self.config.resetAll() catch |err| return settingError(err);
                 }
-                if (reset.is_discard) self.advisory_locks.giveBackAll(self.io);
-                return .{ .message = if (reset.is_discard) "DISCARD ALL" else "RESET" };
+                return .{ .message = "RESET" };
             },
+            .discard => |what| return self.discard(what, arena.?),
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
                 const provider = self.schemaProvider();

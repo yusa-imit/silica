@@ -195,3 +195,11 @@ test "functions and the search path" {
 test "functions in a DEFAULT" {
     try expectAnswers("default_function");
 }
+
+test "temporary tables" {
+    try expectAnswers("temporary");
+}
+
+test "tables with the rows of a query" {
+    try expectAnswers("table_as");
+}

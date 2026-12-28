@@ -130,6 +130,60 @@ CREATE TABLE posts (
 CREATE TABLE old_posts (LIKE posts INCLUDING ALL, archived_at TIMESTAMP);
 ```
 
+`CREATE UNLOGGED TABLE` makes a table like any other: its rows are as safe as those of the others, and it is not
+faster.
+
+### CREATE TABLE AS
+
+```text
+CREATE [TEMP] TABLE [IF NOT EXISTS] table_name [(column_name, ...)] [ON COMMIT ...] AS query
+    [WITH [NO] DATA];
+SELECT columns INTO [TEMP] [TABLE] table_name FROM ...;
+```
+
+A new table with the columns and the rows of a query. It has no constraint, no DEFAULT and no index of the tables
+that the query reads. `WITH NO DATA` leaves it empty. `SELECT ... INTO` does the same. In PL/pgSQL, INTO names
+variables instead.
+
+```sql
+CREATE TABLE drafts AS SELECT id, title FROM posts WHERE status = 'draft';
+SELECT id, title INTO old_drafts FROM posts WHERE status = 'draft';
+```
+
+### Temporary Tables
+
+```text
+CREATE { TEMP | TEMPORARY } TABLE table_name (...)
+    [ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP }];
+CREATE [OR REPLACE] { TEMP | TEMPORARY } VIEW view_name AS query;
+CREATE { TEMP | TEMPORARY } SEQUENCE sequence_name;
+DISCARD { TEMP | TEMPORARY };
+```
+
+Only the session that has made a temporary table can use it, and it is gone when the session ends. Each session can
+have its own one with the same name.
+
+```sql
+CREATE TEMP TABLE wanted (id INTEGER PRIMARY KEY) ON COMMIT DROP;
+INSERT INTO wanted VALUES (1), (2);
+DELETE FROM posts USING wanted WHERE posts.id = wanted.id;
+```
+
+- `ON COMMIT DELETE ROWS` empties the table at the end of each transaction, and `ON COMMIT DROP` drops it at the end
+  of this one. Without a BEGIN, that is the end of the statement.
+- A temporary table comes before one with the same name in the search path. `public.users` still is the other one,
+  and `pg_temp.users` is always the temporary one.
+- `CREATE TYPE pg_temp.mood` and `CREATE FUNCTION pg_temp.twice` make a temporary type and function. The function is
+  only found with `pg_temp` before its name.
+- A view that reads something temporary is temporary too, and a notice says so.
+- A foreign key cannot tie a temporary table to one that stays.
+- `DISCARD TEMP` drops all that is temporary, and so does `DISCARD ALL`, which poolers of connections send.
+- `.dump` leaves out what is temporary.
+
+The rows are in the file of the database, as those of other tables. So a transaction that writes to a temporary table
+is the one writer that a database can have, and a READ ONLY transaction cannot write to it. In PostgreSQL, both is
+possible.
+
 ### ALTER TABLE
 
 ```text

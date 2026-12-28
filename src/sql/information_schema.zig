@@ -19,7 +19,8 @@ pub const views = [_]View.Entry{
         \\table_catalog: current_database()
         \\table_schema: n.nspname
         \\table_name: c.relname
-        \\table_type: CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'BASE TABLE' END
+        \\table_type: CASE WHEN c.relpersistence = 't' THEN 'LOCAL TEMPORARY'
+        \\    WHEN c.relkind = 'v' THEN 'VIEW' ELSE 'BASE TABLE' END
         \\self_referencing_column_name, reference_generation, user_defined_type_catalog: NULL
         \\user_defined_type_schema, user_defined_type_name: NULL
         \\is_insertable_into: CASE WHEN pg_relation_is_updatable(c.oid, false) & 8 = 8

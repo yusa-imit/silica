@@ -880,6 +880,10 @@ const Typing = struct {
                 return null;
             },
             .call => |*call| return self.outputsOf(call),
+            .create_table => {
+                if (stmt.queryOfTable()) |select| _ = try self.query(select, &self.outer);
+                return null;
+            },
             .explain => |explain| {
                 _ = try self.statement(explain.stmt.*);
                 return try self.textColumns(&.{"QUERY PLAN"});
