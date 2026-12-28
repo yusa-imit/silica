@@ -1970,7 +1970,6 @@ fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo, keys: Keys) 
 fn valueToString(allocator: std.mem.Allocator, val: Value) ![]const u8 {
     return switch (val) {
         .integer => |v| try std.fmt.allocPrint(allocator, "{d}", .{v}),
-        .real => |v| try std.fmt.allocPrint(allocator, "{d}", .{v}),
         .text => |v| try allocator.dupe(u8, v),
         .blob => |v| blk: {
             const hex_len = 2 + v.len * 2 + 1;
@@ -1988,7 +1987,7 @@ fn valueToString(allocator: std.mem.Allocator, val: Value) ![]const u8 {
         .boolean => |v| try allocator.dupe(u8, if (v) "TRUE" else "FALSE"),
         .date => |v| try executor.formatDate(allocator, v),
         .time => |v| try executor.formatTime(allocator, v),
-        .timestamp, .timestamptz, .@"enum" => try silica.cast.format(allocator, val),
+        .real, .timestamp, .timestamptz, .@"enum" => try silica.cast.format(allocator, val),
         .interval => |v| try executor.formatInterval(allocator, v),
         .numeric => |v| try executor.formatNumeric(allocator, v),
         .uuid => |v| try executor.formatUuid(allocator, v),

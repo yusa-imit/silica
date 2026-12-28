@@ -200,6 +200,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
 
 ### Changed
+- The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
+  `100000000000000000000`.
 - **`to_tsvector` gives other words than before, and their places.** A TSVECTOR that is stored in a table keeps the old
   ones, so that some queries do not find it: run `UPDATE articles SET document = to_tsvector(body)` once, and
   `UPDATE articles SET id = id` for a generated column.

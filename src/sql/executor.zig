@@ -1487,15 +1487,14 @@ noinline fn evalInRange(
     defer value.free(gpa);
     const low = try evalExpr(io, gpa, between.low, row, catalog);
     defer low.free(gpa);
-    const high = try evalExpr(io, gpa, between.high, row, catalog);
-    defer high.free(gpa);
     const operand: Operand = .{ .value = value, .expr = between.expr };
     const low_end: Operand = .{ .value = low, .expr = between.low };
+    const is_above = try compareOperands(gpa, .greater_than_or_equal, operand, low_end);
+    if (is_above == false) return false;
+    const high = try evalExpr(io, gpa, between.high, row, catalog);
+    defer high.free(gpa);
     const high_end: Operand = .{ .value = high, .expr = between.high };
-    return truthAnd(
-        try compareOperands(gpa, .greater_than_or_equal, operand, low_end),
-        try compareOperands(gpa, .less_than_or_equal, operand, high_end),
-    );
+    return truthAnd(is_above, try compareOperands(gpa, .less_than_or_equal, operand, high_end));
 }
 
 noinline fn evalLike(
