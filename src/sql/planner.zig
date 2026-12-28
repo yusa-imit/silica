@@ -50,6 +50,7 @@ pub const ValueType = enum {
     tsvector,
     tsquery,
     @"enum",
+    record,
     null_type,
 
     pub fn fromColumnType(ct: ColumnType) ValueType {
@@ -72,6 +73,7 @@ pub const ValueType = enum {
             .tsvector => .tsvector,
             .tsquery => .tsquery,
             .@"enum" => .@"enum",
+            .record => .record,
             .untyped => .text, // default untyped to text
         };
     }
@@ -96,6 +98,7 @@ pub const ValueType = enum {
             .tsvector => .tsvector,
             .tsquery => .tsquery,
             .@"enum" => .@"enum",
+            .record => .record,
             .null_type => .untyped,
         };
     }
@@ -502,10 +505,20 @@ pub const LogicalPlan = struct {
     /// Whether a query takes numbers from a sequence or sets one, itself or in a view or a function
     /// that it names. Then it runs to its end before it gives its first row. Set by `Database`.
     changes_sequences: bool = false,
+    /// Whether the statement calls a function that may change rows. Then a query runs to its end
+    /// too. Set by `Database`.
+    calls_writer: bool = false,
+    /// Whether it calls a function that sees what the statement has done so far. Set by `Database`.
+    calls_reader: bool = false,
+
+    /// Whether a statement that seems to read only needs the pages for writing.
+    pub fn needsWriting(self: *const LogicalPlan) bool {
+        return self.changes_sequences or self.calls_writer;
+    }
 
     /// Whether a query changes something.
     pub fn hasChanges(self: *const LogicalPlan) bool {
-        if (self.changes_sequences) return true;
+        if (self.needsWriting()) return true;
         for (self.ctes) |cte| if (cte.change != null) return true;
         return false;
     }
@@ -553,6 +566,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .numeric => 1700, // NUMERIC
         .uuid => 2950, // UUID
         .array => 2277, // ANYARRAY
+        .record => 2249, // RECORD
         .json => 114, // JSON
         .jsonb => 3802, // JSONB
         .tsvector => 3614, // TSVECTOR
@@ -1011,6 +1025,7 @@ pub const Planner = struct {
             .create_domain => self.planTransaction(), // handled early in engine
             .alter_domain, .drop_domain => self.planTransaction(), // handled early in engine
             .create_function => self.planTransaction(), // handled early in engine
+            .do_block => self.planTransaction(), // handled early in engine
             .drop_function => self.planTransaction(), // handled early in engine
             .create_trigger => self.planTransaction(), // handled early in engine
             .drop_trigger => self.planTransaction(), // handled early in engine
@@ -3045,7 +3060,7 @@ test "plan CREATE FUNCTION scalar" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE FUNCTION add(x INTEGER, y INTEGER) RETURNS INTEGER LANGUAGE sfl AS 'RETURN x " ++
+        "CREATE FUNCTION add(x INTEGER, y INTEGER) RETURNS INTEGER LANGUAGE sql AS 'RETURN x " ++
             "+ y;';",
         &arena,
         &schema,
@@ -3063,7 +3078,7 @@ test "plan CREATE FUNCTION with OR REPLACE" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE OR REPLACE FUNCTION add(x INTEGER) RETURNS INTEGER LANGUAGE sfl AS 'RETURN x;';",
+        "CREATE OR REPLACE FUNCTION add(x INTEGER) RETURNS INTEGER LANGUAGE sql AS 'RETURN x;';",
         &arena,
         &schema,
     );
@@ -3079,7 +3094,7 @@ test "plan CREATE FUNCTION table return" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE FUNCTION get_users() RETURNS TABLE (id INTEGER, name TEXT) LANGUAGE sfl AS " ++
+        "CREATE FUNCTION get_users() RETURNS TABLE (id INTEGER, name TEXT) LANGUAGE sql AS " ++
             "'SELECT 1, ''test'';';",
         &arena,
         &schema,
@@ -3097,7 +3112,7 @@ test "plan CREATE FUNCTION setof return" {
     const plan = try parseAndPlan(
         testing.allocator,
         "CREATE FUNCTION generate_series(start INTEGER, stop INTEGER) RETURNS SETOF INTEGER " ++
-            "LANGUAGE sfl AS 'RETURN start;';",
+            "LANGUAGE sql AS 'RETURN start;';",
         &arena,
         &schema,
     );
@@ -3113,7 +3128,7 @@ test "plan CREATE FUNCTION with volatility IMMUTABLE" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE FUNCTION pi() RETURNS REAL LANGUAGE sfl IMMUTABLE AS 'RETURN 3.14159;';",
+        "CREATE FUNCTION pi() RETURNS REAL LANGUAGE sql IMMUTABLE AS 'RETURN 3.14159;';",
         &arena,
         &schema,
     );
@@ -3129,7 +3144,7 @@ test "plan CREATE FUNCTION with volatility STABLE" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE FUNCTION current_user() RETURNS TEXT LANGUAGE sfl STABLE AS 'RETURN ''admin'';';",
+        "CREATE FUNCTION current_user() RETURNS TEXT LANGUAGE sql STABLE AS 'RETURN ''admin'';';",
         &arena,
         &schema,
     );
@@ -3145,7 +3160,7 @@ test "plan CREATE FUNCTION with volatility VOLATILE" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "CREATE FUNCTION random() RETURNS REAL LANGUAGE sfl VOLATILE AS 'RETURN 0.5;';",
+        "CREATE FUNCTION random() RETURNS REAL LANGUAGE sql VOLATILE AS 'RETURN 0.5;';",
         &arena,
         &schema,
     );

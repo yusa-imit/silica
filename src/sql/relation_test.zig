@@ -451,12 +451,12 @@ test "a view takes its triggers with it" {
     defer session.deinit();
     // Only older versions made one for a view.
     try session.db.beginWriting();
-    try session.db.catalog.createTrigger(.{
+    try session.db.catalog.createTrigger(&.{
         .name = "instead",
         .table_name = "v",
         .timing = .instead_of,
-        .event = .insert,
-        .body = "SELECT 1",
+        .events = .initOne(.insert),
+        .action = .{ .statements = "SELECT 1" },
     });
     try session.db.commitTransaction();
     try session.expectError(error.ViewNotUpdatable, "INSERT INTO v VALUES (1)");

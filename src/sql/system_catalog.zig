@@ -23,6 +23,7 @@ const Domain = @import("domain.zig").Domain;
 const Enumeration = enumeration.Enumeration;
 const Pages = @import("../storage/pages.zig").Pages;
 const sequence = @import("sequence.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const Sequence = sequence.Sequence;
 const system_rows = @import("system_rows.zig");
 const system_tables = @import("system_tables.zig");
@@ -100,7 +101,7 @@ pub const OwnType = struct {
     },
 };
 
-pub const Function = struct { number: u32, info: Catalog.FunctionInfo };
+pub const Function = struct { number: u32, info: *const StoredFunction };
 
 /// The objects of a database as one statement sees them. A session keeps it for the next statement,
 /// and whoever reads rows of it holds it.
@@ -134,6 +135,7 @@ pub const Snapshot = struct {
         fn now(pages: *const Pages) Version {
             return switch (pages.source) {
                 .lease => |lease| .{ .commit = lease.snapshot.lsn },
+                .past => .unknown,
                 .idle, .transaction => if (!pages.is_writing) .unknown else .{ .change = .{
                     .transaction = pages.transaction_count,
                     .count = pages.schema_change_count,

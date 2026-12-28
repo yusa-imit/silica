@@ -129,6 +129,8 @@ pub const timestamptz = 1184;
 pub const interval = 1186;
 pub const numeric = 1700;
 pub const record = 2249;
+pub const void_type = 2278;
+pub const trigger = 2279;
 pub const uuid = 2950;
 pub const jsonb = 3802;
 
@@ -162,8 +164,8 @@ pub const types = [_]Type{
     .of(2205, "regclass", "regclass", 4, 'N', 2210, 'i'),
     .of(2206, "regtype", "regtype", 4, 'N', 2211, 'i'),
     .of(record, "record", "record", -1, 'P', 2287, 'd'),
-    .of(2278, "void", "void", 4, 'P', 0, 'i'),
-    .of(2279, "trigger", "trigger", 4, 'P', 0, 'i'),
+    .of(void_type, "void", "void", 4, 'P', 0, 'i'),
+    .of(trigger, "trigger", "trigger", 4, 'P', 0, 'i'),
     .of(uuid, "uuid", "uuid", 16, 'U', 2951, 'c'),
     .of(3614, "tsvector", "tsvector", -1, 'U', 3643, 'i'),
     .of(3615, "tsquery", "tsquery", -1, 'U', 3645, 'i'),
@@ -235,6 +237,7 @@ pub fn numberOf(target: Target) ?u32 {
         .jsonb => jsonb,
         .tsvector => 3614,
         .tsquery => 3615,
+        .record => record,
         .array => {
             const element = numberOf(target.element()) orelse return null;
             if (!target.isVector()) return arrayOf(element);

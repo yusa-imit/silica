@@ -22,6 +22,7 @@ const Reference = foreign_key.Reference;
 const PlanNode = @import("planner.zig").PlanNode;
 const StoredEntry = Database.RowScan.StoredEntry;
 const TableInfo = @import("catalog.zig").TableInfo;
+const RowWriter = @import("row_writer.zig").RowWriter;
 const trigger = @import("trigger.zig");
 const ChangedRow = trigger.ChangedRow;
 const Triggers = trigger.Triggers;
@@ -367,14 +368,13 @@ const Cascade = struct {
         const db = self.db;
         const statement = try self.begin(child, .delete);
         const triggers = &statement.triggers;
-        const table = &statement.target.table;
-        const changes = try Database.deletedRows(self.arena.allocator(), rows);
-        if (try triggers.beforeRows(changes)) for (rows) |row| {
-            try db.checkUnchanged(table, row.key, row.data);
-        };
-        for (rows) |row| try db.lockRow(table, row.key);
-        try db.deleteRows(table, rows);
-        try self.wait(child.table, triggers, changes);
+        var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
+        for (rows) |row| {
+            try db.lockRow(&statement.target.table, row.key);
+            _ = try writer.delete(row);
+        }
+        try writer.finish();
+        try self.wait(child.table, triggers, writer.done.items);
         try self.waitForEnd(child.table, triggers, .delete);
         try db.advanceStatement();
     }
@@ -389,23 +389,17 @@ const Cascade = struct {
         const gpa = self.arena.allocator();
         const statement = try self.begin(child, .update);
         const triggers = &statement.triggers;
-        const table = &statement.target.table;
         const places = child.reference.places;
         const assignments = try self.assignmentsOf(&child.reference, new_key);
-        const updates = try gpa.alloc(Database.RowUpdate, rows.len);
-        for (updates, rows) |*update, row| {
-            // The assignments read no column.
-            const no_columns: executor.Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
-            const target = &statement.target;
-            update.* = try db.updateOf(gpa, target, row, assignments, places, &no_columns);
+        // The assignments read no column.
+        const no_columns: executor.Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
+        var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
+        for (rows) |row| {
+            try db.lockRow(&statement.target.table, row.key);
+            _ = try writer.update(row, assignments, places, &no_columns);
         }
-        const changes = try Database.updatedRows(gpa, updates);
-        if (try triggers.beforeRows(changes)) for (rows) |row| {
-            try db.checkUnchanged(table, row.key, row.data);
-        };
-        for (rows) |row| try db.lockRow(table, row.key);
-        try db.updateRows(table, updates);
-        try self.wait(child.table, triggers, changes);
+        try writer.finish();
+        try self.wait(child.table, triggers, writer.done.items);
         try self.waitForEnd(child.table, triggers, .update);
         try db.advanceStatement();
     }

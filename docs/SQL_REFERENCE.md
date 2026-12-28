@@ -2062,16 +2062,40 @@ until it is made again.
 
 ```text
 CREATE [OR REPLACE] TRIGGER trigger_name
-{BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE}
+{BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE} [OR ...]
 ON table_name
 [FOR EACH {ROW | STATEMENT}]
 [WHEN (condition)]
-AS 'statement; ...';
+{EXECUTE FUNCTION function_name('argument', ...) | AS 'statement; ...'};
 ```
 
-The body has one or more `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `SELECT` statements. Double the
-quotes in it. In a trigger for each row, `NEW.column` and `OLD.column` stand for the values of the row
-after and before the change, in WHEN and in the body. INSERT has no `OLD`, and DELETE has no `NEW`.
+The function is one in [PL/pgSQL](#plpgsql) that `RETURNS trigger`. `NEW` is the row after the change and
+`OLD` the one before, in the function and in WHEN. INSERT has no `OLD` and DELETE has no `NEW`: their columns
+are NULL.
+
+```sql
+CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER orders_updated_at
+BEFORE UPDATE ON orders
+FOR EACH ROW
+WHEN (OLD.* IS DISTINCT FROM NEW.*)
+EXECUTE FUNCTION set_updated_at();
+```
+
+- What a BEFORE trigger for each row returns is the row that is written. With NULL, nothing happens to this
+  row. What other triggers return does not matter.
+- The function also has `TG_OP` (`'INSERT'` and so on), `TG_TABLE_NAME`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL` and the
+  arguments in `TG_ARGV[0]` to `TG_ARGV[TG_NARGS - 1]`.
+- `to_jsonb(NEW)` and `ROW(NEW.*)` take the whole row, for a table that keeps what has changed.
+
+With AS, the body stands in the trigger itself. It has one or more `INSERT`, `UPDATE`, `DELETE`, `MERGE` or
+`SELECT` statements, and cannot give the row other values:
 
 ```sql
 CREATE TRIGGER note_price
@@ -2081,18 +2105,20 @@ WHEN (NEW.price <> OLD.price)
 AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD.price, NEW.price)';
 ```
 
-- The body is a part of the statement that fired the trigger. An error in the body or in WHEN is an
-  error of that statement, and nothing of it stays.
+- A trigger is a part of the statement that fired it. An error in it is an error of that statement, and
+  nothing of it stays.
 - Triggers for each statement run once, also if no row changes: BEFORE ones first and AFTER ones last.
-  Triggers for each row run row by row. For the same row, they go by name. BEFORE triggers run for all
-  rows before the first row is written.
-- A trigger can fire others and itself, up to 32 deep.
-- A BEFORE trigger that changes the row itself is an error (`TriggeredDataChange`, SQLSTATE 27000), and
-  a trigger cannot give the new row other values.
-- `INSTEAD OF` is not supported. ALTER TABLE does not rename or drop a column that a trigger names.
+  BEFORE triggers for each row run before their row is written, and AFTER triggers when all rows are. For the
+  same row, they go by name.
+- A BEFORE trigger that changes the row in the table by a statement is an error (SQLSTATE 27000).
+- A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are. Without an end, it is
+  the error `stack depth limit exceeded` (54001).
 - Without FOR EACH, a trigger is for each statement.
+- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported. ALTER TABLE does not rename or drop a column that a
+  trigger names, nor DROP FUNCTION a function that one calls.
 
-`ALTER TRIGGER trigger_name {ENABLE | DISABLE}` turns a trigger on and off.
+`ALTER TABLE table_name {ENABLE | DISABLE} TRIGGER {trigger_name | ALL}` turns triggers on and off, and so does
+`ALTER TRIGGER trigger_name {ENABLE | DISABLE}`.
 
 ### DROP TRIGGER
 
@@ -2107,31 +2133,95 @@ DROP TRIGGER [IF EXISTS] trigger_name ON table_name;
 ### CREATE FUNCTION
 
 ```text
-CREATE [OR REPLACE] FUNCTION function_name(parameter type, ...)
-RETURNS type
-LANGUAGE sql
-AS 'SELECT ...';
+CREATE [OR REPLACE] FUNCTION function_name([parameter] type [DEFAULT expression], ...)
+RETURNS {type | table.column%TYPE | void | trigger}
+[LANGUAGE {sql | plpgsql}]
+[IMMUTABLE | STABLE | VOLATILE]
+[STRICT]
+AS 'body';
 ```
 
-The body is one query with one column, or an expression alone (`'x + 1'` is `'SELECT x + 1'`). It
-reads the arguments by the name of the parameter (`x`, or `function_name.x`) or by its number (`$1`).
-A column of the query comes before a parameter with the same name. The first row gives the result, and
-no row gives NULL.
+The parts behind RETURNS can have any order. A body with quotes in it reads best between dollars, as in
+`AS $$ ... $$`. A function has one name: another one with the same name and other parameters is an error.
+
+- A call gives the arguments by their place or by name, as in `add(1, b => 2)`. Those with a DEFAULT can be
+  left out.
+- A STRICT function gives NULL without running if an argument is NULL.
+- A VOLATILE function, which it is without a word, can change tables, and sees what the statement that calls
+  it has changed so far. The others can only read.
+- CREATE FUNCTION does not look for the tables and columns that the body names. A name that is not there is
+  an error of the call.
+- A function can call others and itself. Without an end, it is the error `stack depth limit exceeded` (54001).
+- `RETURNS SETOF`, `RETURNS TABLE`, `OUT` parameters and `CREATE PROCEDURE` are not supported yet.
+
+#### In SQL
+
+The body is a list of statements, and the first row of the last one gives the result. No row gives NULL. A
+parameter is read by its name (`x`, or `function_name.x`) or by its number (`$1`). A column comes before a
+parameter with the same name. An expression alone is a body too: `'x + 1'` is `'SELECT x + 1'`, and so is
+`RETURN x + 1` without AS.
 
 ```sql
-CREATE FUNCTION open_orders(customer INTEGER) RETURNS INTEGER LANGUAGE sql
+CREATE FUNCTION open_orders(customer INTEGER) RETURNS INTEGER LANGUAGE sql STABLE
 AS 'SELECT count(*) FROM orders WHERE customer_id = customer AND paid IS NULL';
 
 SELECT name, open_orders(id) FROM customers;
 ```
 
-A function can call others and itself, up to 64 calls deep. CREATE FUNCTION does not look for the
-tables and columns of the query. A name that is not there is an error of the call.
+#### PL/pgSQL
+
+```sql
+CREATE FUNCTION take_from_stock(item INTEGER, wanted INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE
+  there INTEGER;
+BEGIN
+  SELECT count INTO there FROM stock WHERE item_id = item FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'there is no item %', item USING ERRCODE = 'no_data_found';
+  ELSIF there < wanted THEN
+    RAISE EXCEPTION 'only % left', there;
+  END IF;
+  UPDATE stock SET count = count - wanted WHERE item_id = item;
+  RETURN there - wanted;
+END;
+$$;
+```
+
+This is the language of PostgreSQL, with:
+
+- Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`, `table%ROWTYPE`,
+  `record` and arrays, and `ALIAS FOR`.
+- `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`, `EXIT` and `CONTINUE`.
+- All statements of SQL but those of transactions, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
+- `EXECUTE format('...') USING ...` for SQL that is made when it runs.
+- `EXCEPTION WHEN unique_violation THEN ...`, which takes back what the block has done, `SQLSTATE`, `SQLERRM` and
+  `GET STACKED DIAGNOSTICS`.
+- `RAISE` with its levels, parameters and options. psql and the drivers show a NOTICE, and so does the shell.
+- `ASSERT` and `RETURN`.
+
+There are no cursors, `RETURN NEXT` and `RETURN QUERY`, and no COMMIT and ROLLBACK.
+
+### DO
+
+```text
+DO $$ block $$;
+```
+
+Runs a block in PL/pgSQL once, without a name:
+
+```sql
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM users WHERE name = 'admin') THEN
+    INSERT INTO users (name) VALUES ('admin');
+  END IF;
+END $$;
+```
 
 ### DROP FUNCTION
 
 ```text
-DROP FUNCTION [IF EXISTS] function_name;
+DROP FUNCTION [IF EXISTS] function_name[(type, ...)];
 ```
 
 ## Row Level Security

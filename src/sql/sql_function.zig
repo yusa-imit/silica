@@ -1,12 +1,16 @@
-//! Runs the functions of a database whose language is SQL.
+//! Calls the functions that a user has made, and runs the simple ones in SQL.
 //!
-//! The body is a query, or one expression, which stands for `SELECT expression`. It runs like a
-//! subquery with the arguments as the row around it: a name that is no column of its tables is a
-//! parameter. The first row gives the result, and no row gives NULL.
+//! The body of these is a query, or one expression, which stands for `SELECT expression`. It runs
+//! like a subquery with the arguments as the row around it: a name that is no column of its tables
+//! is a parameter. The first row gives the result, and no row gives NULL.
+//!
+//! `plpgsql.zig` runs the ones in PL/pgSQL, and those in SQL that have several statements, change
+//! rows, or have to see what the statement around them has done.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -17,42 +21,78 @@ const Value = executor_mod.Value;
 const Parser = @import("parser.zig").Parser;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
+const stored_function = @import("stored_function.zig");
+const Language = stored_function.Language;
+const StoredFunction = stored_function.StoredFunction;
+const sequence_text = @import("sequence_text.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
-
-/// A function that calls itself without an end has to stop before the stack is full.
-const depth_max = 64;
+const TokenType = @import("tokenizer.zig").TokenType;
 
 /// The result of a function. `row` is the one that the arguments read. The caller owns the result.
 pub fn call(
     io: Io,
     gpa: Allocator,
     catalog: *Catalog,
-    function: *const Catalog.FunctionInfo,
+    function: *const StoredFunction,
     arguments: []const *const ast.Expr,
     row: *const Row,
 ) EvalError!Value {
-    if (!isSql(function.language)) return error.UnsupportedExpression;
-    const result: cast.Target = switch (function.return_type) {
-        .scalar => |data_type| .fromAst(data_type, .{}),
-        .table, .setof => return error.UnsupportedExpression,
-    };
-    if (arguments.len != function.parameters.len) return error.TypeError;
-
+    if (function.result == .trigger) {
+        const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
+        return evaluator.call_function_fn(evaluator.ptr, gpa, function, &.{}); // It refuses.
+    }
+    if (!function.givesValue() or function.language == .unknown) return error.UnsupportedExpression;
     var arena: ast.AstArena = .init(gpa);
     defer arena.deinit();
-    const parameters = try bindArguments(io, arena.allocator(), catalog, function, arguments, row);
-    const query = parse(catalog, &arena, function.body, arguments.len) catch |err| switch (err) {
+    const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
+    const values = try readArguments(io, arena.allocator(), catalog, function, arguments, row);
+    if (function.is_strict) for (values) |value| if (value == .null_value) return .null_value;
+    if (function.has_statements) {
+        return evaluator.call_function_fn(evaluator.ptr, gpa, function, values);
+    }
+
+    const count = function.parameters.len;
+    const query = parse(catalog, &arena, function.body, count) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseFailed, error.UnknownParameter => return error.UnsupportedExpression,
     };
-
-    if (catalog.function_depth == depth_max) return error.UnsupportedExpression;
-    catalog.function_depth += 1;
-    defer catalog.function_depth -= 1;
-    const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
+    try catalog.stack_depth.enter();
+    defer catalog.stack_depth.leave();
+    const parameters = try rowOf(arena.allocator(), function, values);
     const value = try evaluator.evalScalar(gpa, &query, &parameters, .any_number);
+    if (function.result == .nothing) {
+        value.free(gpa);
+        return .null_value;
+    }
     defer value.free(gpa);
-    return cast.cast(gpa, value, result, .assignment);
+    return cast.cast(gpa, value, function.result.value, .assignment);
+}
+
+/// Whether a body is more than a query that can run like a subquery.
+pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool {
+    var tokens: Tokenizer = .init(body);
+    switch (tokens.next().type) {
+        .kw_select, .kw_with, .kw_values, .kw_table => {},
+        else => |first| return isStatement(first),
+    }
+    if (volatility == .vol) {
+        if (sequence_text.mayChangeRows(body) or sequence_text.mayReadRows(body)) return true;
+    }
+    while (true) switch (tokens.next().type) {
+        .semicolon => return tokens.next().type != .eof,
+        .eof => return false,
+        else => {},
+    };
+}
+
+/// Whether a body that begins with it is no expression.
+fn isStatement(first: TokenType) bool {
+    return switch (first) {
+        .kw_insert, .kw_update, .kw_delete, .kw_merge, .kw_create, .kw_drop, .kw_alter => true,
+        .kw_truncate, .kw_set, .kw_grant, .kw_revoke => true,
+        .eof => true, // Nothing at all, which is no query.
+        else => false,
+    };
 }
 
 /// Refuse a function that cannot run. Tables and columns can still come after it, so the names in
@@ -62,38 +102,59 @@ pub fn check(
     catalog: *Catalog,
     function: *const ast.CreateFunctionStmt,
 ) error{ OutOfMemory, ParseFailed, UnknownParameter, NotOneColumn }!void {
-    if (!isSql(function.language) or function.return_type != .scalar) return;
+    if (Language.of(function.language) != .sql) return;
+    if (function.returns != .scalar and function.returns != .nothing) return;
+    assert(!hasStatements(function.body, function.volatility));
     var arena: ast.AstArena = .init(gpa);
     defer arena.deinit();
     const query = try parse(catalog, &arena, function.body, function.parameters.len);
     if (query.columns.len != 1) return error.NotOneColumn;
 }
 
-fn isSql(language: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(language, "sql");
-}
-
-/// The arguments as a row. Each has the name of its parameter, `f.x`, and its number, `$1`.
-fn bindArguments(
+/// The values of the parameters. Those that the call does not give have their DEFAULT.
+fn readArguments(
     io: Io,
     arena: Allocator,
     catalog: *Catalog,
-    function: *const Catalog.FunctionInfo,
+    function: *const StoredFunction,
     arguments: []const *const ast.Expr,
     row: *const Row,
-) EvalError!Row {
+) EvalError![]const Value {
+    const has_fitting_count = arguments.len <= function.parameters.len and
+        arguments.len >= function.requiredCount();
+    if (!has_fitting_count) return error.TypeError;
+    const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
+    const values = try arena.alloc(Value, function.parameters.len);
+    for (values, function.parameters, 0..) |*to, *parameter, i| {
+        if (i >= arguments.len) {
+            to.* = try evaluator.parameter_default_fn(evaluator.ptr, arena, parameter);
+            continue;
+        }
+        const value = try executor_mod.evalExpr(io, arena, arguments[i], row, catalog);
+        const operand: executor_mod.Operand = .{ .value = value, .expr = arguments[i] };
+        if (!operand.isUntyped() and !isAccepted(value, parameter.type.column_type)) {
+            return error.TypeError;
+        }
+        to.* = try cast.cast(arena, value, parameter.type, .assignment);
+        if (parameter.type.modifier.domain) |domain| {
+            try evaluator.check_domain_fn(evaluator.ptr, arena, domain, to.*);
+        }
+    }
+    return values;
+}
+
+/// The arguments as a row. Each has the name of its parameter, `f.x`, and its number, `$1`.
+fn rowOf(
+    arena: Allocator,
+    function: *const StoredFunction,
+    arguments: []const Value,
+) Allocator.Error!Row {
     const count = arguments.len;
     const names = try arena.alloc([]const u8, 2 * count);
     const values = try arena.alloc(Value, 2 * count);
-    for (arguments, function.parameters, 0..) |argument, parameter, i| {
-        const value = try executor_mod.evalExpr(io, arena, argument, row, catalog);
-        const target: cast.Target = .fromAst(parameter.data_type, .{});
-        const operand: executor_mod.Operand = .{ .value = value, .expr = argument };
-        if (!operand.isUntyped() and !isAccepted(value, target.column_type)) {
-            return error.TypeError;
-        }
-        values[i] = try cast.cast(arena, value, target, .assignment);
-        values[count + i] = values[i];
+    for (arguments, function.parameters, 0..) |value, *parameter, i| {
+        values[i] = value;
+        values[count + i] = value;
         names[i] = try executor_mod.qualifiedName(arena, function.name, parameter.name);
         names[count + i] = try numberName(arena, i);
     }
@@ -122,7 +183,7 @@ fn numberName(arena: Allocator, index: usize) Allocator.Error![]const u8 {
 pub fn queryText(arena: Allocator, body: []const u8) Allocator.Error![]const u8 {
     var tokens: Tokenizer = .init(body);
     return switch (tokens.next().type) {
-        .kw_select, .kw_with => body,
+        .kw_select, .kw_with, .kw_values, .kw_table => body,
         else => try std.mem.concat(arena, u8, &.{ "SELECT ", body }),
     };
 }

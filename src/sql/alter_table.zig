@@ -26,6 +26,7 @@ const IndexInfo = catalog.IndexInfo;
 const index_rule = @import("index_rule.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
+const routine = @import("routine.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
 const table_rules = @import("table_rules.zig");
@@ -92,7 +93,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_default, .add_identity => .add_constraint,
             .set_identity => .others,
         },
-        .validate_constraint, .alter_constraint, .row_security, .owner => .others,
+        .validate_constraint, .alter_constraint, .row_security, .trigger, .owner => .others,
         .rename_column, .rename_constraint, .rename_to => .others, // Alone in their statement.
     };
 }
@@ -146,6 +147,9 @@ fn alterTable(
         .rename_to => |name| renameTable(db, gpa, table, name),
         .alter_column => |*alter| alterColumn(db, arena, table, alter.col_name, alter.action),
         .row_security => |change| setRowSecurity(db, table.name, change),
+        .trigger => |own| {
+            return routine.enableTriggers(db, gpa, table.name, own.name, own.is_enabled);
+        },
         .owner => {},
     };
 }

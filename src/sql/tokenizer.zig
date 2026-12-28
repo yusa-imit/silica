@@ -503,11 +503,14 @@ pub const StatementIterator = struct {
     /// comments before it. Null when there is none left; `rest` has what comes after the last one.
     pub fn next(self: *StatementIterator) ?[]const u8 {
         var first: ?u32 = null;
+        var routine: RoutineBody = .{};
         while (true) {
             const token = self.tokenizer.next();
+            routine.add(token.type);
             switch (token.type) {
                 .eof => return null,
                 .semicolon => {
+                    if (routine.depth > 0) continue;
                     self.start = self.tokenizer.pos;
                     const begin = first orelse continue; // An empty statement.
                     return self.tokenizer.source[begin..self.start];
@@ -532,6 +535,38 @@ pub const StatementIterator = struct {
         const text = self.rest();
         self.start = @intCast(self.tokenizer.source.len);
         return if (text.len == 0) null else text;
+    }
+};
+
+/// `CREATE FUNCTION ... BEGIN ATOMIC SELECT 1; SELECT 2; END` is one statement, with semicolons in
+/// it. Finds them by the words, as psql does.
+const RoutineBody = struct {
+    /// How many of the words `CREATE [OR REPLACE] FUNCTION` have come, or null if others did.
+    words: ?enum { none, create, @"or", replace, function } = .none,
+    /// How many BEGIN and CASE wait for their END.
+    depth: u32 = 0,
+
+    fn add(self: *RoutineBody, token: TokenType) void {
+        const words = self.words orelse return;
+        self.words = switch (words) {
+            .none => if (token == .kw_create) .create else null,
+            .create => switch (token) {
+                .kw_or => .@"or",
+                .kw_function => .function,
+                else => null,
+            },
+            .@"or" => if (token == .kw_replace) .replace else null,
+            .replace => if (token == .kw_function) .function else null,
+            .function => {
+                switch (token) {
+                    .kw_begin => self.depth += 1,
+                    .kw_case => self.depth += @intFromBool(self.depth > 0),
+                    .kw_end => self.depth -|= 1,
+                    else => {},
+                }
+                return;
+            },
+        };
     }
 };
 
@@ -1520,6 +1555,19 @@ test "StatementIterator" {
     // What has no end yet: a reader waits for more text.
     try expectStatements("a; b ';\n", &.{"a;"}, "b ';\n");
     try expectStatements("a; /* b; ", &.{"a;"}, "/* b; ");
+}
+
+test "the semicolons in the body of a routine belong to it" {
+    const body = "BEGIN ATOMIC SELECT CASE 1 WHEN 1 THEN 2 END; SELECT 3; END;";
+    try expectStatements(
+        "CREATE FUNCTION f() " ++ body ++ " CREATE or replace FUNCTION g() " ++ body ++ " b; c",
+        &.{ "CREATE FUNCTION f() " ++ body, "CREATE or replace FUNCTION g() " ++ body, "b;" },
+        "c",
+    );
+    const open = "CREATE FUNCTION f() BEGIN a; END";
+    try expectStatements(open, &.{}, open);
+    const table = "CREATE TABLE begin (a);";
+    try expectStatements("BEGIN; " ++ table ++ table, &.{ "BEGIN;", table, table }, "");
 }
 
 test "the semicolons in a text belong to it" {

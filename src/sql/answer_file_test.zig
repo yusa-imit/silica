@@ -1,0 +1,125 @@
+//! Runs files of statements that have the answers of PostgreSQL behind each of them.
+//! `tests/postgres/answers.py` writes the answers.
+
+const std = @import("std");
+const allocator = std.testing.allocator;
+
+const ast = @import("ast.zig");
+const Session = @import("answer_test.zig").Session;
+const StatementIterator = @import("tokenizer.zig").StatementIterator;
+
+const mark = "-->";
+
+fn expectAnswers(comptime name: []const u8) !void {
+    const text = @embedFile("testdata/" ++ name ++ ".sql");
+    var session: Session = try .init(&.{});
+    defer session.deinit();
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var wrong_count: usize = 0;
+    var start: usize = 0;
+    while (endOf(text[start..])) |length| {
+        const statement = text[start..][0..length];
+        const answers_start = start + length + 1;
+        start = answers_start;
+        while (std.mem.startsWith(u8, text[start..], mark)) {
+            start = 1 + std.mem.findScalarPos(u8, text, start, '\n').?;
+        }
+        const wanted = text[answers_start..start];
+        output.clearRetainingCapacity();
+        try writeAnswer(&session, statement, &output.writer);
+        if (std.mem.eql(u8, wanted, output.written())) continue;
+        wrong_count += 1;
+        const sql = std.mem.trimStart(u8, statement, "\n");
+        std.debug.print("{s}\n{s}instead of\n{s}\n", .{ sql, output.written(), wanted });
+    }
+    try std.testing.expectEqual(0, wrong_count);
+}
+
+/// The length of the first statement with its semicolon, or null if there is none.
+fn endOf(text: []const u8) ?usize {
+    var statements: StatementIterator = .init(text);
+    _ = statements.next() orelse return null;
+    return statements.start;
+}
+
+fn writeAnswer(session: *Session, sql: []const u8, output: *std.Io.Writer) !void {
+    const db = &session.db;
+    const rows = session.linesOf(sql);
+    for (db.notices.items.items) |*notice| {
+        const parts = [_][]const u8{ notice.level.name(), ": ", notice.message };
+        const text = try std.mem.concat(allocator, u8, &parts);
+        defer allocator.free(text);
+        try writeLines(text, output);
+    }
+    db.notices.clear();
+    if (rows) |found| if (found) |text| {
+        defer allocator.free(text);
+        try writeLines(text, output);
+    } else {} else |err| {
+        const failure = db.failure(err);
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "ERROR {s}: {s}",
+            .{ failure.sqlstate, failure.message },
+        );
+        defer allocator.free(text);
+        try writeLines(text, output);
+    }
+}
+
+fn writeLines(text: []const u8, output: *std.Io.Writer) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const blank = if (line.len > 0) " " else "";
+        try output.print(mark ++ "{s}{s}\n", .{ blank, line });
+    }
+}
+
+test "functions in PL/pgSQL" {
+    try expectAnswers("plpgsql_function");
+}
+
+test "the statements of PL/pgSQL" {
+    try expectAnswers("plpgsql_statement");
+}
+
+test "errors in PL/pgSQL" {
+    try expectAnswers("plpgsql_error");
+}
+
+test "rows as values in PL/pgSQL" {
+    try expectAnswers("plpgsql_record");
+}
+
+test "functions that triggers call" {
+    try expectAnswers("trigger_function");
+}
+
+test "triggers that keep whole rows" {
+    try expectAnswers("trigger_record");
+}
+
+test "conditions of triggers" {
+    try expectAnswers("trigger_condition");
+}
+
+test "functions and triggers that call themselves" {
+    try expectAnswers("plpgsql_depth");
+}
+
+test "functions in SQL that change rows" {
+    try expectAnswers("sql_function");
+}
+
+test "rows as values" {
+    try expectAnswers("record");
+}
+
+test "the context of an error has the place in each function" {
+    try expectAnswers("plpgsql_context");
+}
+
+test "functions and triggers of the reference" {
+    try expectAnswers("routine");
+}

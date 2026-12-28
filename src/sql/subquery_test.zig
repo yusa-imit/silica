@@ -202,8 +202,8 @@ test "an error in a function is an error of the statement" {
     try session.expect("SELECT part(1), number('12'), at(1)", "1|12|2");
     try session.expectError(error.DivisionByZero, "SELECT part(0)");
     try session.expectError(error.InvalidValue, "SELECT number('zz')");
-    try session.expectError(error.UnsupportedExpression, "SELECT endless(1)");
-    try session.expectError(error.ValueOutOfRange, "SELECT at(-1)");
+    try session.expectError(error.StackTooDeep, "SELECT endless(1)");
+    try session.expectError(error.FunctionFailed, "SELECT at(-1)");
     try session.expectError(error.InvalidValue, "SELECT part('abc')");
     try session.expectError(error.TypeError, "SELECT part(t) FROM n");
     try session.expectError(error.TypeError, "SELECT number(x) FROM n");

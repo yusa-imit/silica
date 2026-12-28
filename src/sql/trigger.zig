@@ -1,8 +1,10 @@
-//! Triggers: SQL that runs before or after a statement changes the rows of a table.
+//! Triggers: what runs before or after a statement changes the rows of a table.
 //!
-//! The body has one or more statements, in which `NEW.x` and `OLD.x` stand for the values of the
-//! row that changes. They are a part of the statement that fired the trigger: they see what it has
-//! written, and an error in them is its error, so that nothing of it stays.
+//! A trigger calls a function, as in PostgreSQL, or has statements of its own, in which `NEW.x` and
+//! `OLD.x` stand for the values of the row that changes. Both are a part of the statement that
+//! fired the trigger: they see what it has written, and an error in them is its error, so that
+//! nothing of it stays. A function that runs before a row is written can give it other values, or
+//! leave the row out.
 //!
 //! The order is the one of PostgreSQL. The triggers for the statement come first and last, also if
 //! no row changes. Between them are those for each row, row by row. Triggers for the same event go
@@ -13,19 +15,22 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
-const Catalog = @import("catalog.zig").Catalog;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Expr = ast.Expr;
+const inside = @import("inside.zig");
 const Parser = @import("parser.zig").Parser;
+const plpgsql = @import("plpgsql.zig");
+const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
 const Row = executor.Row;
 const executor = @import("executor.zig");
+const stored_trigger = @import("stored_trigger.zig");
+const EventSet = stored_trigger.Events;
+const StoredFunction = @import("stored_function.zig").StoredFunction;
+const StoredTrigger = stored_trigger.StoredTrigger;
 const Value = executor.Value;
-
-/// A trigger whose body fires it again has to stop before the stack is full.
-const depth_max = 32;
 
 /// A row before and after a statement. `old` is null for a new row, and `new` for a deleted one.
 pub const ChangedRow = struct {
@@ -51,32 +56,54 @@ pub const Events = struct {
     delete: bool = false,
     truncate: bool = false,
 
-    fn has(self: Events, trigger: *const Catalog.TriggerInfo) bool {
-        return switch (trigger.event) {
-            .insert => self.insert,
-            .delete => self.delete,
-            .truncate => self.truncate,
-            .update => {
-                const set = self.update orelse return false;
-                if (trigger.update_columns.len == 0) return true;
-                for (set) |name| if (indexOf(trigger.update_columns, name) != null) return true;
-                return false;
-            },
+    /// What of this fires a trigger.
+    fn of(self: Events, trigger: *const StoredTrigger) EventSet {
+        const updates = updates: {
+            const set = self.update orelse break :updates false;
+            if (trigger.update_columns.len == 0) break :updates true;
+            for (set) |name| if (indexOf(trigger.update_columns, name) != null) break :updates true;
+            break :updates false;
         };
+        const all: EventSet = .init(.{
+            .insert = self.insert,
+            .update = updates,
+            .delete = self.delete,
+            .truncate = self.truncate,
+        });
+        return all.intersectWith(trigger.events);
     }
 };
 
-const Trigger = struct {
-    event: ast.TriggerEvent,
+pub const Trigger = struct {
+    name: []const u8,
+    /// Those that the statement has.
+    events: EventSet,
     timing: ast.TriggerTiming,
     level: ast.TriggerLevel,
     condition: ?*const Expr,
-    body: []const ast.Stmt,
+    action: Action,
+    /// Of the call of a function.
+    arguments: []const []const u8 = &.{},
+
+    const Action = union(enum) {
+        statements: []const ast.Stmt,
+        function: *const StoredFunction,
+    };
+
+    fn fires(
+        self: *const Trigger,
+        event: ast.TriggerEvent,
+        timing: ast.TriggerTiming,
+        level: ast.TriggerLevel,
+    ) bool {
+        return self.events.contains(event) and self.timing == timing and self.level == level;
+    }
 };
 
 /// The triggers of a table that a statement fires.
 pub const Triggers = struct {
     db: *Database,
+    table: []const u8,
     /// The columns of the table.
     names: []const []const u8,
     /// Their types, or nothing if there is no trigger.
@@ -110,29 +137,39 @@ pub const Triggers = struct {
         events: Events,
     ) EngineError!Triggers {
         const gpa = arena.allocator();
-        const stored = db.catalog.listTriggersForTable(db.allocator, table) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
-        defer {
-            for (stored) |info| info.deinit();
-            db.allocator.free(stored);
-        }
         var items: std.ArrayList(Trigger) = .empty;
-        for (stored) |*info| {
-            if (!info.enabled or !events.has(info)) continue;
-            const condition: ?*const Expr = if (info.when_condition) |sql|
-                try conditionOf(db, arena, table, sql)
+        const stored = db.catalog.triggersOf(gpa, table) catch |err| return storageError(err);
+        for (stored) |trigger| {
+            const fired = events.of(trigger);
+            if (!trigger.is_enabled or fired.count() == 0) continue;
+            const condition: ?*const Expr = if (trigger.when_sql.len > 0)
+                try conditionOf(db, arena, table, trigger.when_sql)
             else
                 null;
             try items.append(gpa, .{
-                .event = info.event,
-                .timing = info.timing,
-                .level = info.level,
+                .name = trigger.name,
+                .events = fired,
+                .timing = trigger.timing,
+                .level = trigger.level,
                 .condition = condition,
-                .body = try parseBody(db, arena, info.body),
+                .action = switch (trigger.action) {
+                    .statements => |sql| .{ .statements = try parseBody(db, arena, sql) },
+                    .function => |*call| .{ .function = try functionOf(db, call.name) },
+                },
+                .arguments = switch (trigger.action) {
+                    .statements => &.{},
+                    .function => |*call| call.arguments,
+                },
             });
         }
         const types = if (items.items.len > 0) try typesOf(db, gpa, table, names) else &.{};
-        return .{ .db = db, .names = names, .types = types, .items = items.items };
+        return .{
+            .db = db,
+            .table = table,
+            .names = names,
+            .types = types,
+            .items = items.items,
+        };
     }
 
     fn typesOf(
@@ -165,7 +202,13 @@ pub const Triggers = struct {
             else => return EngineError.StorageError,
         };
         defer info.deinit(db.allocator);
-        return db.storedExpr(arena, &info, &.{ "new", "old" }, sql);
+        const names = try arena.allocator().alloc([]const u8, info.columns.len);
+        for (names, info.columns) |*name, column| {
+            name.* = try arena.allocator().dupe(u8, column.name);
+        }
+        var rows: WholeRows = .{ .arena = arena.allocator(), .names = names };
+        const condition = try rows.expr(try db.parseStoredExpr(arena, sql));
+        return db.typedRowExpr(arena, &info, &.{ "new", "old" }, condition);
     }
 
     /// Before the statement looks for its rows.
@@ -178,20 +221,67 @@ pub const Triggers = struct {
     /// Whether `beforeStatement` has fired a trigger for an event.
     pub fn hasBefore(self: *const Triggers, event: ast.TriggerEvent) bool {
         for (self.items) |trigger| {
-            if (trigger.event != event or trigger.level != .statement) continue;
-            if (trigger.timing == .before) return true;
+            if (trigger.fires(event, .before, .statement)) return true;
         }
         return false;
     }
 
-    /// Before the first of `rows` is written. Returns whether a trigger could have changed the
-    /// table, so that the caller has to look whether the rows are still what they were.
-    pub fn beforeRows(self: *const Triggers, rows: []const ChangedRow) EngineError!bool {
-        for (rows) |row| try self.fireAll(row.event(), .before, .row, row);
+    /// Whether something runs before a row changes, so that `beforeRow` has to be asked.
+    pub fn hasBeforeRow(self: *const Triggers) bool {
         for (self.items) |trigger| {
-            if (trigger.timing == .before and trigger.level == .row) return rows.len > 0;
+            if (trigger.timing == .before and trigger.level == .row) return true;
         }
         return false;
+    }
+
+    /// Whether something runs before the statement or before a row.
+    pub fn hasAnyBefore(self: *const Triggers) bool {
+        for (self.items) |trigger| if (trigger.timing == .before) return true;
+        return false;
+    }
+
+    /// The values that a row gets: what the statement has `given`, then what the BEFORE triggers
+    /// make of it, and last the generated columns. Null if a trigger leaves the row as it is. They
+    /// have been checked. `change` has the old row.
+    pub fn complete(
+        self: *const Triggers,
+        arena: Allocator,
+        target: *const Database.WriteTarget,
+        change: ChangedRow,
+        given: []Value,
+    ) EngineError!?[]Value {
+        var values = given;
+        if (self.hasBeforeRow()) {
+            // The triggers see no value in them, as in PostgreSQL.
+            for (target.generated) |column| given[column.index] = .null_value;
+            const proposed: ChangedRow = .{ .old = change.old, .new = given, .key = change.key };
+            const changed = try self.beforeRow(arena, proposed) orelse return null;
+            values = try arena.dupe(Value, changed.new.?);
+        }
+        try self.db.completeRow(arena, target, values);
+        return values;
+    }
+
+    /// Runs the triggers before a row changes. The result has the values that they give to the row,
+    /// or is null if one of them leaves the row as it is. `arena` owns the values.
+    pub fn beforeRow(
+        self: *const Triggers,
+        arena: Allocator,
+        row: ChangedRow,
+    ) EngineError!?ChangedRow {
+        const event = row.event();
+        var changed = row;
+        for (self.items) |*trigger| {
+            if (!trigger.fires(event, .before, .row)) continue;
+            switch (try self.fire(arena, trigger, event, changed)) {
+                .same => {},
+                .left_out => return null,
+                .values => |values| if (event != .delete) {
+                    changed.new = values;
+                },
+            }
+        }
+        return changed;
     }
 
     /// After all rows are written.
@@ -216,17 +306,36 @@ pub const Triggers = struct {
         row: ?ChangedRow,
     ) EngineError!void {
         assert((row != null) == (level == .row));
+        var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
+        defer arena.deinit();
         for (self.items) |*trigger| {
-            if (trigger.event != event or trigger.timing != timing) continue;
-            if (trigger.level == level) try self.fire(trigger, row);
+            if (!trigger.fires(event, timing, level)) continue;
+            _ = try self.fire(arena.allocator(), trigger, event, row);
+            _ = arena.reset(.retain_capacity);
         }
     }
 
-    fn fire(self: *const Triggers, trigger: *const Trigger, row: ?ChangedRow) EngineError!void {
+    const Outcome = union(enum) {
+        same,
+        left_out,
+        values: []const Value,
+    };
+
+    /// `result_arena` owns the values of the result.
+    fn fire(
+        self: *const Triggers,
+        result_arena: Allocator,
+        trigger: *const Trigger,
+        event: ast.TriggerEvent,
+        row: ?ChangedRow,
+    ) EngineError!Outcome {
         const db = self.db;
-        if (db.trigger_depth == depth_max) return EngineError.ExecutionError;
+        try db.catalog.stack_depth.enter();
+        defer db.catalog.stack_depth.leave();
         db.trigger_depth += 1;
         defer db.trigger_depth -= 1;
+        const outer = try inside.enterNow(db);
+        defer db.pages.source = outer;
 
         var arena: ast.AstArena = .init(db.allocator);
         defer arena.deinit();
@@ -240,13 +349,39 @@ pub const Triggers = struct {
         if (trigger.condition) |stored| {
             const condition = try values.expr(stored);
             const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
-            if (!try db.isTrue(gpa, condition, &no_row)) return;
+            if (!try db.isTrue(gpa, condition, &no_row)) return .same;
         }
-        for (trigger.body) |statement| {
-            try db.runInside(try rewrite.map(gpa, &values, ast.Stmt, statement));
+        switch (trigger.action) {
+            .statements => |statements| for (statements) |statement| {
+                try inside.run(db, try rewrite.map(gpa, &values, ast.Stmt, statement));
+            },
+            .function => |function| {
+                const given = try plpgsql.fire(db, result_arena, function, &.{
+                    .trigger = trigger,
+                    .event = event,
+                    .table = self.table,
+                    .names = self.names,
+                    .types = self.types,
+                    .row = row,
+                });
+                return if (given) |own| .{ .values = own } else .left_out;
+            },
         }
+        return .same;
     }
 };
+
+fn storageError(err: anyerror) EngineError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+}
+
+/// The function that a trigger calls.
+fn functionOf(db: *Database, name: []const u8) EngineError!*const StoredFunction {
+    return db.catalog.getFunction(name) catch |err| switch (err) {
+        error.TypeNotFound => db.refuse("42883", name, "function {s}() does not exist", .{name}),
+        else => storageError(err),
+    };
+}
 
 /// The statements of a body.
 fn parseBody(
@@ -279,6 +414,57 @@ fn rowReference(expr: *const Expr) ?struct { is_new: bool, column: []const u8 } 
     if (!is_new and !std.ascii.eqlIgnoreCase(prefix, "old")) return null;
     return .{ .is_new = is_new, .column = expr.column_ref.name };
 }
+
+/// `NEW`, `NEW.*` and those of OLD in a condition, which has no columns without a table.
+fn wholeRow(expr: *const Expr) ?[]const u8 {
+    if (expr.* != .column_ref) return null;
+    const name = expr.column_ref;
+    if (name.prefix != null and !std.mem.eql(u8, name.name, "*")) return null;
+    const row = name.prefix orelse name.name;
+    const is_row = std.ascii.eqlIgnoreCase(row, "new") or std.ascii.eqlIgnoreCase(row, "old");
+    return if (is_row) row else null;
+}
+
+/// Writes the columns of a row in the places of `NEW` and `OLD` in a condition.
+const WholeRows = struct {
+    arena: Allocator,
+    names: []const []const u8,
+
+    pub const Error = Allocator.Error;
+    pub const enters_queries = true;
+
+    pub fn expr(self: *WholeRows, from: *const Expr) Error!*const Expr {
+        const to = try self.arena.create(Expr);
+        if (wholeRow(from)) |row| {
+            to.* = .{ .record = .{
+                .names = try record_mod.joinNames(self.arena, self.names),
+                .values = try self.fieldsOf(row),
+            } };
+            return to;
+        }
+        if (from.* != .row_constructor) return rewrite.children(self.arena, self, from);
+        // `ROW(NEW.*)` has the columns as its own.
+        var list: std.ArrayList(*const Expr) = .empty;
+        for (from.row_constructor) |value| {
+            const row = wholeRow(value);
+            if (row != null and value.column_ref.prefix != null) {
+                try list.appendSlice(self.arena, try self.fieldsOf(row.?));
+            } else try list.append(self.arena, try self.expr(value));
+        }
+        to.* = .{ .row_constructor = list.items };
+        return to;
+    }
+
+    fn fieldsOf(self: *const WholeRows, row: []const u8) Error![]const *const Expr {
+        const fields = try self.arena.alloc(*const Expr, self.names.len);
+        for (fields, self.names) |*field, name| {
+            const own = try self.arena.create(Expr);
+            own.* = .{ .column_ref = .{ .prefix = row, .name = name } };
+            field.* = own;
+        }
+        return fields;
+    }
+};
 
 /// Writes the values of the row in the places of NEW.x and OLD.x.
 const RowValues = struct {
@@ -325,20 +511,17 @@ pub fn namesColumn(
         }
     };
     const reference: Reference = .{ .column = column };
-    const stored = db.catalog.listTriggersForTable(db.allocator, table) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
-    defer {
-        for (stored) |info| info.deinit();
-        db.allocator.free(stored);
-    }
-    for (stored) |info| {
-        if (indexOf(info.update_columns, column) != null) return true;
-        if (info.when_condition) |sql| {
-            const condition = db.parseStoredExpr(arena, sql) catch continue;
+    const stored = db.catalog.triggersOf(arena.allocator(), table) catch |err|
+        return storageError(err);
+    for (stored) |trigger| {
+        if (indexOf(trigger.update_columns, column) != null) return true;
+        if (trigger.when_sql.len > 0) {
+            const condition = db.parseStoredExpr(arena, trigger.when_sql) catch continue;
             if (rewrite.any(reference, *const Expr, condition)) return true;
         }
-        if (parts == .conditions) continue;
-        const body = parseBody(db, arena, info.body) catch continue;
+        // A function looks its names up when it runs, as in PostgreSQL.
+        if (parts == .conditions or trigger.action == .function) continue;
+        const body = parseBody(db, arena, trigger.action.statements) catch continue;
         for (body) |statement| if (rewrite.any(reference, ast.Stmt, statement)) return true;
     }
     return false;
@@ -364,24 +547,29 @@ pub fn check(
     for (stmt.update_columns) |name| {
         if (indexOf(names, name) == null) return db.noColumn(stmt.table_name, name);
     }
-    if (stmt.event == .truncate and stmt.level == .row) {
+    if (stmt.events.contains(.truncate) and stmt.level == .row) {
         const text = "a trigger for TRUNCATE has to be FOR EACH STATEMENT";
         return db.refuse("0A000", stmt.name, text, .{});
     }
 
     const references: WrongReference = .{
         .names = names,
-        .event = stmt.event,
+        .events = stmt.events,
         .level = stmt.level,
     };
     if (stmt.when_condition) |condition| {
-        if (rewrite.any(references, *const Expr, condition)) return wrongReference(db, stmt);
-        if (rewrite.any(OtherColumn{}, *const Expr, condition)) {
-            const text = "WHEN of a trigger reads only NEW and OLD, as in NEW.id";
-            return db.refuse("42P17", stmt.name, text, .{});
-        }
+        try checkCondition(db, stmt, names, condition);
     }
-    const body = parseBody(db, arena, stmt.body) catch |err| {
+    const sql = switch (stmt.action) {
+        .statements => |sql| sql,
+        .function => |*call| {
+            const function = try functionOf(db, call.name);
+            if (function.result == .trigger) return;
+            const text = "function {s} must return type trigger";
+            return db.refuse("42P17", call.name, text, .{call.name});
+        },
+    };
+    const body = parseBody(db, arena, sql) catch |err| {
         if (err != error.ParseError) return err;
         const text = "the body of the trigger \"{s}\" has a syntax error";
         return db.fail(err, stmt.name, text, .{stmt.name});
@@ -404,6 +592,75 @@ pub fn check(
     }
 }
 
+/// Refuse a condition that reads something other than the rows that the trigger has.
+fn checkCondition(
+    db: *Database,
+    stmt: *const ast.CreateTriggerStmt,
+    names: []const []const u8,
+    condition: *const Expr,
+) EngineError!void {
+    const Search = struct {
+        names: []const []const u8,
+        found: *?*const Expr,
+        kind: enum { parameter, other_column, new, old, no_column },
+
+        pub const enters_queries = true;
+
+        pub fn holds(self: @This(), expr: *const Expr) ?bool {
+            if (self.kind == .parameter) return if (expr.* == .bind_parameter) true else null;
+            if (expr.* != .column_ref) return null;
+            const reference = rowReference(expr);
+            const is_row = wholeRow(expr) != null or reference != null;
+            const is_found = switch (self.kind) {
+                .parameter => unreachable,
+                .other_column => !is_row,
+                .new, .old => |kind| is_row and isRowOf(expr, @tagName(kind)),
+                .no_column => if (wholeRow(expr) != null) false else if (reference) |own|
+                    indexOf(self.names, own.column) == null
+                else
+                    false,
+            };
+            if (is_found) self.found.* = expr;
+            return is_found;
+        }
+
+        fn isRowOf(expr: *const Expr, row: []const u8) bool {
+            const name = expr.column_ref.prefix orelse expr.column_ref.name;
+            return std.ascii.eqlIgnoreCase(name, row);
+        }
+    };
+    var found: ?*const Expr = null;
+    var search: Search = .{ .names = names, .found = &found, .kind = .parameter };
+    if (rewrite.any(search, *const Expr, condition)) return wrongReference(db, stmt);
+    search.kind = .other_column;
+    if (rewrite.any(search, *const Expr, condition)) {
+        const text = "WHEN of a trigger reads only NEW and OLD, as in NEW.id";
+        return db.refuse("42P17", stmt.name, text, .{});
+    }
+    inline for (.{ .new, .old }) |row| {
+        search.kind = row;
+        if (rewrite.any(search, *const Expr, condition)) {
+            const missing = if (row == .new) .delete else .insert;
+            const rows = if (row == .new) "NEW" else "OLD";
+            const event = if (row == .new) "DELETE" else "INSERT";
+            if (stmt.level == .statement) {
+                const text = "statement trigger's WHEN condition cannot reference column values";
+                return db.refuse("42P17", "", text, .{});
+            }
+            if (stmt.events.contains(missing)) {
+                const text = "{s} trigger's WHEN condition cannot reference {s} values";
+                return db.refuse("42P17", "", text, .{ event, rows });
+            }
+        }
+    }
+    search.kind = .no_column;
+    if (rewrite.any(search, *const Expr, condition)) {
+        const name = found.?.column_ref;
+        const text = "column {s}.{s} does not exist";
+        return db.refuse("42703", name.name, text, .{ name.prefix.?, name.name });
+    }
+}
+
 fn wrongReference(db: *Database, stmt: *const ast.CreateTriggerStmt) EngineError {
     const text = "the trigger \"{s}\" has a parameter, or a NEW or OLD that is not there for it";
     return db.refuse("42P17", stmt.name, text, .{stmt.name});
@@ -412,7 +669,7 @@ fn wrongReference(db: *Database, stmt: *const ast.CreateTriggerStmt) EngineError
 /// Finds a value that the trigger does not have: a parameter, or NEW or OLD where there is none.
 const WrongReference = struct {
     names: []const []const u8,
-    event: ast.TriggerEvent,
+    events: EventSet,
     level: ast.TriggerLevel,
 
     pub const enters_queries = true;
@@ -421,17 +678,8 @@ const WrongReference = struct {
         if (expr.* == .bind_parameter) return true;
         const reference = rowReference(expr) orelse return null;
         if (self.level == .statement) return true;
-        if (self.event == if (reference.is_new) ast.TriggerEvent.delete else .insert) return true;
+        if (self.events.contains(if (reference.is_new) .delete else .insert)) return true;
+        if (std.mem.eql(u8, reference.column, "*")) return false;
         return indexOf(self.names, reference.column) == null;
-    }
-};
-
-/// Finds a column in WHEN that is neither one of NEW nor of OLD.
-const OtherColumn = struct {
-    pub const enters_queries = false;
-
-    pub fn holds(_: OtherColumn, expr: *const Expr) ?bool {
-        if (expr.* != .column_ref) return null;
-        return rowReference(expr) == null;
     }
 };

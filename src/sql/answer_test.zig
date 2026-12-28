@@ -97,24 +97,50 @@ pub const Session = struct {
         return textOf(&result, forecast.columns.?);
     }
 
+    /// The rows of any statement, each on a line, or null if there are none. The caller owns them.
+    pub fn linesOf(self: *Session, sql: []const u8) !?[]u8 {
+        var arena: ast.AstArena = .init(allocator);
+        defer arena.deinit();
+        const forecast = self.db.describe(&arena, sql, &.{});
+        var result = try self.db.exec(sql);
+        defer result.close(allocator);
+        if (result.rows == null) return null;
+        var output: Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        const columns = (try forecast).columns.?;
+        const rows_count = try writeRows(&result, columns, '\n', &output.writer);
+        return if (rows_count > 0) try output.toOwnedSlice() else null;
+    }
+
     fn textOf(result: *engine_mod.QueryResult, columns: []const typing.Column) ![]u8 {
         var output: Writer.Allocating = .init(allocator);
         defer output.deinit();
+        _ = try writeRows(result, columns, ';', &output.writer);
+        return output.toOwnedSlice();
+    }
+
+    /// Returns how many rows there are.
+    fn writeRows(
+        result: *engine_mod.QueryResult,
+        columns: []const typing.Column,
+        separator: u8,
+        output: *Writer,
+    ) !u32 {
         var rows = result.rows orelse return error.NoRows;
         var rows_count: u32 = 0;
         while (try rows.next()) |next_row| : (rows_count += 1) {
             var row = next_row;
             defer row.deinit();
-            if (rows_count > 0) try output.writer.writeByte(';');
+            if (rows_count > 0) try output.writeByte(separator);
             try std.testing.expectEqual(columns.len, row.values.len);
             for (row.values, row.columns, columns, 0..) |value, name, column, i| {
-                if (i > 0) try output.writer.writeByte('|');
-                try print(value, &output.writer);
+                if (i > 0) try output.writeByte('|');
+                try print(value, output);
                 try std.testing.expectEqualStrings(column.name, name);
                 try expectType(value, column.type);
             }
         }
-        return output.toOwnedSlice();
+        return rows_count;
     }
 
     fn expectType(value: Value, expected: cast.Target) !void {

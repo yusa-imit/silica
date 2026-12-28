@@ -350,7 +350,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
         .paren => |inner| ownName(inner),
         .case_expr => |case| if (case.else_expr) |value| ownName(value) else null,
         .array_constructor, .array_subquery => "array",
-        .row_constructor => "row",
+        .row_constructor, .record => "row",
         .exists => |exists| if (exists.negated) null else "exists",
         .subquery => |query| switch (query.columns[0]) {
             .expr => |column| column.alias orelse ownName(column.value),
@@ -545,6 +545,9 @@ pub const Expr = union(enum) {
     },
     /// ROW(expr, expr, ...) or (expr, expr, ...) — row value constructor (SQL:2003)
     row_constructor: []const *const Expr,
+
+    /// A row whose fields have names. `names` is as in record.zig.
+    record: struct { names: []const u8, values: []const *const Expr },
     /// Bind parameter: ?
     bind_parameter: u32,
 };
@@ -1263,18 +1266,23 @@ pub const AlterDomainStmt = struct {
 
 /// Function parameter definition.
 pub const FunctionParam = struct {
+    /// Empty if it has none.
     name: []const u8,
-    data_type: DataType,
+    type: TypeName,
+    /// Empty if a call has to give a value.
+    default_sql: []const u8 = "",
 };
 
-/// Function return type specification.
+/// What stands behind RETURNS.
 pub const FunctionReturn = union(enum) {
-    /// RETURNS type_name
-    scalar: DataType,
-    /// RETURNS TABLE(col1 type1, col2 type2, ...)
-    table: []const ColumnDef,
-    /// RETURNS SETOF type_name
-    setof: DataType,
+    scalar: TypeName,
+    /// TABLE (name type, ...)
+    table: []const FunctionParam,
+    /// SETOF type
+    setof: TypeName,
+    /// void
+    nothing,
+    trigger,
 };
 
 /// Function volatility category.
@@ -1288,19 +1296,22 @@ pub const FunctionVolatility = enum {
 pub const CreateFunctionStmt = struct {
     name: []const u8,
     parameters: []const FunctionParam = &.{},
-    return_type: FunctionReturn,
-    language: []const u8, // e.g., "sfl" for Silica Function Language
-    body: []const u8, // Function body (SQL or SFL code)
+    returns: FunctionReturn,
+    language: []const u8,
+    body: []const u8,
     volatility: FunctionVolatility = .vol,
+    /// STRICT, or RETURNS NULL ON NULL INPUT.
+    is_strict: bool = false,
     or_replace: bool = false,
 };
 
 /// DROP FUNCTION statement.
 pub const DropFunctionStmt = struct {
     name: []const u8,
-    /// Optional parameter types for overload resolution
-    param_types: []const DataType = &.{},
+    /// Null if the statement does not have them.
+    parameters: ?[]const FunctionParam = null,
     if_exists: bool = false,
+    is_cascade: bool = false,
 };
 
 /// Trigger timing: when the trigger fires relative to the event.
@@ -1329,7 +1340,7 @@ pub const CreateTriggerStmt = struct {
     name: []const u8,
     table_name: []const u8,
     timing: TriggerTiming,
-    event: TriggerEvent,
+    events: std.EnumSet(TriggerEvent),
     /// Columns for UPDATE OF clause (empty for other events)
     update_columns: []const []const u8 = &.{},
     level: TriggerLevel = .row,
@@ -1337,9 +1348,16 @@ pub const CreateTriggerStmt = struct {
     when_condition: ?*const Expr = null,
     /// Source text of WHEN condition
     when_condition_sql: ?[]const u8 = null,
-    /// Trigger body (SQL statements to execute)
-    body: []const u8,
+    action: TriggerAction,
     or_replace: bool = false,
+};
+
+/// What a trigger does.
+pub const TriggerAction = union(enum) {
+    /// `AS 'INSERT ...; UPDATE ...'`, which only this database has.
+    statements: []const u8,
+    /// `EXECUTE FUNCTION name('argument', ...)`
+    function: struct { name: []const u8, arguments: []const []const u8 },
 };
 
 /// DROP TRIGGER statement.
@@ -1546,6 +1564,13 @@ pub const DroppedPart = struct {
 /// FORCE is for the owner of the table. Here the policies hold for everybody anyway.
 pub const RowSecurity = enum { enable, disable, force, no_force };
 
+/// ENABLE or DISABLE TRIGGER
+pub const TriggerSwitch = struct {
+    /// Null for ALL and USER.
+    name: ?[]const u8,
+    is_enabled: bool,
+};
+
 pub const AlterTableAction = union(enum) {
     add_column: struct {
         col_def: ColumnDef,
@@ -1562,6 +1587,7 @@ pub const AlterTableAction = union(enum) {
         action: AlterColumnAction,
     },
     row_security: RowSecurity,
+    trigger: TriggerSwitch,
     /// OWNER TO, which changes nothing.
     owner,
     rename_column: NewName,
@@ -1685,6 +1711,8 @@ pub const Stmt = union(enum) {
     drop_function: DropFunctionStmt,
     create_trigger: CreateTriggerStmt,
     drop_trigger: DropTriggerStmt,
+    /// DO, with the text of the block.
+    do_block: []const u8,
     alter_trigger: AlterTriggerStmt,
     create_role: CreateRoleStmt,
     drop_role: DropRoleStmt,
@@ -2010,123 +2038,6 @@ test "JSON binary operators" {
         .json_delete_path,
     };
     try std.testing.expectEqual(@as(usize, 10), ops.len);
-}
-
-test "CreateFunctionStmt basic structure" {
-    var arena = AstArena.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const params = try arena.dupeSlice(FunctionParam, &.{
-        .{ .name = "x", .data_type = .type_integer },
-        .{ .name = "y", .data_type = .type_integer },
-    });
-
-    const stmt = CreateFunctionStmt{
-        .name = "add_numbers",
-        .parameters = params,
-        .return_type = .{ .scalar = .type_integer },
-        .language = "sfl",
-        .body = "RETURN x + y;",
-        .volatility = .immutable,
-    };
-
-    try std.testing.expectEqualStrings("add_numbers", stmt.name);
-    try std.testing.expectEqual(@as(usize, 2), stmt.parameters.len);
-    try std.testing.expectEqualStrings("x", stmt.parameters[0].name);
-    try std.testing.expectEqual(DataType.type_integer, stmt.parameters[0].data_type);
-    try std.testing.expectEqual(FunctionVolatility.immutable, stmt.volatility);
-}
-
-test "FunctionReturn variants" {
-    // Test scalar return
-    const scalar_ret = FunctionReturn{ .scalar = .type_text };
-    try std.testing.expectEqual(DataType.type_text, scalar_ret.scalar);
-
-    // Test setof return
-    const setof_ret = FunctionReturn{ .setof = .type_integer };
-    try std.testing.expectEqual(DataType.type_integer, setof_ret.setof);
-
-    // Table return is tested via its presence in the union
-    var arena = AstArena.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const cols = try arena.dupeSlice(ColumnDef, &.{
-        .{ .name = "id", .data_type = .type_integer },
-    });
-    const table_ret = FunctionReturn{ .table = cols };
-    try std.testing.expectEqual(@as(usize, 1), table_ret.table.len);
-}
-
-test "DropFunctionStmt with overload resolution" {
-    var arena = AstArena.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const param_types = try arena.dupeSlice(DataType, &.{
-        .type_integer,
-        .type_text,
-    });
-
-    const stmt = DropFunctionStmt{
-        .name = "process",
-        .param_types = param_types,
-        .if_exists = true,
-    };
-
-    try std.testing.expectEqualStrings("process", stmt.name);
-    try std.testing.expectEqual(@as(usize, 2), stmt.param_types.len);
-    try std.testing.expect(stmt.if_exists);
-}
-
-test "CreateTriggerStmt row-level AFTER INSERT" {
-    const stmt = CreateTriggerStmt{
-        .name = "audit_insert",
-        .table_name = "users",
-        .timing = .after,
-        .event = .insert,
-        .level = .row,
-        .body = "INSERT INTO audit_log VALUES (NEW.id, NOW());",
-    };
-
-    try std.testing.expectEqualStrings("audit_insert", stmt.name);
-    try std.testing.expectEqualStrings("users", stmt.table_name);
-    try std.testing.expectEqual(TriggerTiming.after, stmt.timing);
-    try std.testing.expectEqual(TriggerEvent.insert, stmt.event);
-    try std.testing.expectEqual(TriggerLevel.row, stmt.level);
-    try std.testing.expect(!stmt.or_replace);
-}
-
-test "CreateTriggerStmt UPDATE OF with columns" {
-    var arena = AstArena.init(std.testing.allocator);
-    defer arena.deinit();
-
-    const update_cols = try arena.dupeSlice([]const u8, &.{ "name", "email" });
-
-    const stmt = CreateTriggerStmt{
-        .name = "check_update",
-        .table_name = "users",
-        .timing = .before,
-        .event = .update,
-        .update_columns = update_cols,
-        .level = .row,
-        .body = "SELECT validate_email(NEW.email);",
-    };
-
-    try std.testing.expectEqual(@as(usize, 2), stmt.update_columns.len);
-    try std.testing.expectEqualStrings("name", stmt.update_columns[0]);
-    try std.testing.expectEqualStrings("email", stmt.update_columns[1]);
-}
-
-test "CreateTriggerStmt INSTEAD OF for views" {
-    const stmt = CreateTriggerStmt{
-        .name = "view_insert",
-        .table_name = "user_view",
-        .timing = .instead_of,
-        .event = .insert,
-        .level = .row,
-        .body = "INSERT INTO users (id, name) VALUES (NEW.id, NEW.name);",
-    };
-
-    try std.testing.expectEqual(TriggerTiming.instead_of, stmt.timing);
 }
 
 test "DropTriggerStmt with table name" {

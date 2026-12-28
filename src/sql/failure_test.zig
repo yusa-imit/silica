@@ -217,7 +217,7 @@ test "a name that does not exist has its place" {
         },
         .{ "DROP INDEX i", "42704", "index \"i\" does not exist", "i" },
         .{ "DROP VIEW w", "42P01", "view \"w\" does not exist", "w" },
-        .{ "DROP FUNCTION h", "42883", "function \"h\" does not exist", "h" },
+        .{ "DROP FUNCTION h", "42883", "could not find a function named \"h\"", "h" },
         .{ "TRUNCATE tt", "42P01", missing_table, "tt" },
         .{ "EXPLAIN SELECT nme FROM t", "42703", "column \"nme\" does not exist", "nme FROM t" },
         .{
@@ -248,13 +248,13 @@ test "each kind of object has its own words" {
         .{
             "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
             "42723",
-            "function \"f\" already exists",
+            "function \"f\" already exists with same argument types",
             "f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
         },
         .{
             "CREATE TRIGGER g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
             "42710",
-            "trigger \"g\" already exists",
+            "trigger \"g\" for relation \"u\" already exists",
             "g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
         },
         .{ "CREATE ROLE r", "42710", "role \"r\" already exists", "r" },

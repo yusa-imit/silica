@@ -9,9 +9,9 @@
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .strata = .{
-            // The commit of its release v0.7.0
-            .url = "https://github.com/yusa-imit/strata/archive/e3cd8f0cc7626d0393a13947edfd037847b072a8.tar.gz",
-            .hash = "strata-0.7.0-eginAcxUIACL0midq_uFuDzyomIpiY0bccnL0YGIYAZy",
+            // v0.7.0, and reading the pages as they were at a savepoint
+            .url = "https://github.com/yusa-imit/strata/archive/63494d2221cea2588adc4eaaba9efb1c0854454a.tar.gz",
+            .hash = "strata-0.7.0-eginASd-IADi1w539IJBEOWelFGdxNKhKC-we8j5zLLz",
         },
         .synod = .{
             // v0.6.0, and a new server that is a voter only when the group can go on with it

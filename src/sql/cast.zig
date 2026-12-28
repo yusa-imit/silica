@@ -12,6 +12,7 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
+const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
 const Value = @import("executor.zig").Value;
@@ -125,7 +126,7 @@ pub const Target = struct {
 
     fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
-            .untyped => null,
+            .untyped, .record => null,
             .integer => switch (modifier.precision) {
                 0 => .type_bigint,
                 2 => .type_smallint,
@@ -188,6 +189,7 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         } },
         .array => .{ .array = try toArray(gpa, value, target.element(), context) },
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
+        .record => if (value == .record) try value.dupe(gpa) else return Error.TypeError,
         .json => .{ .json = try toJson(gpa, value, context) },
         .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
         .tsvector => .{ .tsvector = try toVector(gpa, value) },
@@ -322,6 +324,7 @@ pub fn typeOf(value: Value) ColumnType {
         .json => .json,
         .jsonb => .jsonb,
         .@"enum" => .@"enum",
+        .record => .record,
     };
 }
 
@@ -1304,6 +1307,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .numeric => |v| formatNumeric(gpa, v),
         .uuid => |v| formatUuid(gpa, v),
         .array => |v| formatArray(gpa, v),
+        .record => |v| record_mod.format(gpa, v),
     };
 }
 
@@ -1441,6 +1445,29 @@ pub fn columnToExpr(
     } };
 }
 
+/// An expression that has the value and the type of a variable, also for NULL.
+pub fn variableToExpr(
+    arena: Allocator,
+    value: Value,
+    target: Target,
+) error{OutOfMemory}!ast.Expr {
+    const type_name = target.withoutDomain().toAst() orelse return toExpr(arena, value);
+    if (type_name.data_type == .type_object) return toExpr(arena, value);
+    const own = try arena.create(ast.Expr);
+    own.* = switch (value) {
+        .integer, .real, .boolean, .blob, .null_value => try toExpr(arena, value),
+        .text, .tsvector, .tsquery => |text| .{ .string_literal = text },
+        .@"enum" => |label| .{ .string_literal = label.text },
+        .array => |elements| .{ .string_literal = try formatArray(arena, elements) },
+        else => .{ .string_literal = try format(arena, value) },
+    };
+    return .{ .cast = .{
+        .expr = own,
+        .target_type = type_name.data_type,
+        .modifier = type_name.modifier,
+    } };
+}
+
 /// An expression that has the value, and the type of it. The label of an enum is a text that takes
 /// its type from its place, as an array does.
 pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
@@ -1452,6 +1479,15 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .null_value => return .null_literal,
         .boolean => |boolean| return .{ .boolean_literal = boolean },
         .array => |elements| return .{ .string_literal = try formatArray(arena, elements) },
+        .record => |record| {
+            const values = try arena.alloc(*const ast.Expr, record.values.len);
+            for (values, record.values) |*to, field| {
+                const own = try arena.create(ast.Expr);
+                own.* = try toExpr(arena, field);
+                to.* = own;
+            }
+            return .{ .record = .{ .names = record.names, .values = values } };
+        },
         .@"enum" => |label| return .{ .string_literal = label.text },
         .text => .type_text,
         .json => .type_json,

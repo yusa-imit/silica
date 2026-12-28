@@ -321,8 +321,9 @@ pg_dump mydb > mydb.sql
 silica mydb.db < mydb.sql
 ```
 
-What Silica does not have is an error, and the rest goes on: functions and triggers in PL/pgSQL, for
-example, have to be written anew. Look at the errors before you trust the copy.
+Functions and triggers in PL/pgSQL come along. What Silica does not have is an error, and the rest goes on:
+schemas other than `public`, for example, and functions that return a set of rows. Look at the errors before
+you trust the copy.
 
 ## Copies of a Database
 

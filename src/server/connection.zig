@@ -371,6 +371,7 @@ pub const Connection = struct {
         err: anyerror,
         writer: *Writer,
     ) !void {
+        try self.writeNotices(writer);
         const why = self.takeDetail(); // The next statement forgets it.
         if (query.is_block) self.rollBackOpenTransaction() else self.abortTransaction();
         try writeFailure(writer, why.failure(err), query.text, self.statement_start);
@@ -433,6 +434,7 @@ pub const Connection = struct {
     }
 
     fn writeReady(self: *Connection, writer: *Writer) !void {
+        try self.writeNotices(writer);
         try self.db.noteStandby();
         while (try self.db.config.takeReport()) |setting| try writeSetting(writer, setting);
         const status = self.transactionStatus();
@@ -440,8 +442,15 @@ pub const Connection = struct {
         try (wire.ReadyForQuery{ .status = status }).write(writer);
     }
 
+    /// What functions and triggers have told since the last time.
+    fn writeNotices(self: *Connection, writer: *Writer) !void {
+        defer self.db.notices.clear();
+        for (self.db.notices.items.items) |*notice| try writeNotice(writer, notice);
+    }
+
     /// Tells the client about an error in the extended protocol.
     fn fail(self: *Connection, writer: *Writer, err: anyerror) !void {
+        try self.writeNotices(writer);
         const why = self.takeDetail();
         self.abortTransaction();
         self.awaits_sync = true;
@@ -597,6 +606,7 @@ pub const Connection = struct {
             );
         }
         const count = if (command == .select) row_count else result.rows_affected;
+        try self.writeNotices(writer);
         try command.writeTag(writer, count, result.message);
     }
 
@@ -867,6 +877,7 @@ pub const Connection = struct {
         if (direction) |known| return self.copyPortal(portal, known, writer);
         if (portal.outcome == null) {
             const outcome = try self.runPortal(portal);
+            try self.writeNotices(writer);
             try checkMessage(outcome.command, outcome.message, writer);
             self.endAborted(outcome.command);
             portal.outcome = outcome;
@@ -1105,11 +1116,11 @@ fn checkMessage(command: Command, message: []const u8, writer: *Writer) !void {
     const warning = "WARNING: ";
     const failure = "ERROR: ";
     if (std.mem.startsWith(u8, message, warning)) {
-        return writeNotice(writer, "25P01", message[warning.len..]);
+        return writeWarning(writer, "25P01", message[warning.len..]);
     }
     if (!std.mem.startsWith(u8, message, failure) or command == .explain) return;
     if (command == .begin or command == .start) {
-        return writeNotice(writer, "25001", message[failure.len..]);
+        return writeWarning(writer, "25001", message[failure.len..]);
     }
     const is_savepoint = std.mem.endsWith(u8, message, "savepoint not found");
     return if (is_savepoint) error.SavepointNotFound else error.NoActiveTransaction;
@@ -1121,13 +1132,31 @@ pub fn writeSetting(writer: *Writer, setting: *const silica.config_manager.Setti
     try (wire.ParameterStatus{ .name = name, .value = setting.value() }).write(writer);
 }
 
-fn writeNotice(writer: *Writer, sqlstate: []const u8, message: []const u8) !void {
-    try (wire.ErrorResponse{ .message_type = .notice_response, .fields = &.{
-        .{ .code = 'S', .value = "WARNING" },
-        .{ .code = 'V', .value = "WARNING" },
-        .{ .code = 'C', .value = sqlstate },
-        .{ .code = 'M', .value = message },
-    } }).write(writer);
+fn writeWarning(writer: *Writer, sqlstate: *const [5:0]u8, message: []const u8) !void {
+    try writeNotice(writer, &.{ .level = .warning, .sqlstate = sqlstate.*, .message = message });
+}
+
+fn writeNotice(writer: *Writer, notice: *const silica.notice.Notice) !void {
+    const level = notice.level.name();
+    const all = [_]wire.ErrorResponse.Field{
+        .{ .code = 'S', .value = level },
+        .{ .code = 'V', .value = level },
+        .{ .code = 'C', .value = &notice.sqlstate },
+        .{ .code = 'M', .value = notice.message },
+        .{ .code = 'D', .value = notice.detail },
+        .{ .code = 'H', .value = notice.hint },
+    };
+    // Only those that say something.
+    var fields: [all.len]wire.ErrorResponse.Field = undefined;
+    var count: usize = 0;
+    for (all) |field| if (field.value.len > 0) {
+        fields[count] = field;
+        count += 1;
+    };
+    try (wire.ErrorResponse{
+        .message_type = .notice_response,
+        .fields = fields[0..count],
+    }).write(writer);
 }
 
 /// `query` is the text of the client, whose byte `start` is the first one of the statement that has

@@ -485,7 +485,7 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
         // A number that is too large for the column is in no row, and so not in the index either.
         .integer => if (constant == .integer) return constant,
         // These need memory for their value.
-        .json, .jsonb, .blob, .array, .tsvector, .tsquery => return null,
+        .json, .jsonb, .blob, .array, .record, .tsvector, .tsquery => return null,
         else => {},
     }
     // No type that is left allocates memory.

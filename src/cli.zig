@@ -610,6 +610,7 @@ fn execAndDisplay(
         };
         break :run db.exec(sql_to_execute);
     } catch |err| {
+        printNotices(stderr, &db.notices);
         printFailure(stderr, &db.failure(err), sql_to_execute);
         return false;
     };
@@ -627,9 +628,11 @@ fn execAndDisplay(
         null_display,
         stdout,
     ) catch |err| {
+        printNotices(stderr, &db.notices);
         printError(stderr, db.failure(err).message);
         return false;
     };
+    printNotices(stderr, &db.notices);
 
     if (show_timer or show_stats) {
         const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
@@ -877,6 +880,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
         .array => |v| executor.formatArray(allocator, v) catch null,
+        .record => cast.format(allocator, val) catch null,
         .tsvector => |v| allocator.dupe(u8, v) catch null,
         .tsquery, .json, .jsonb => |v| allocator.dupe(u8, v) catch null,
         .null_value => allocator.dupe(u8, null_display) catch null,
@@ -1092,8 +1096,8 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
-        .array => |v| {
-            const s = executor.formatArray(allocator, v) catch return;
+        .array, .record => {
+            const s = cast.format(allocator, val) catch return;
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
@@ -2649,6 +2653,16 @@ var has_color = true;
 fn writeRed(writer: anytype, text: []const u8) void {
     if (!has_color) return writer.writeAll(text) catch {};
     sailor.color.writeStyled(writer, sailor.color.semantic.err, text) catch {};
+}
+
+/// Prints what functions and triggers have told, as psql does.
+fn printNotices(writer: anytype, notices: *silica.notice.Notices) void {
+    defer notices.clear();
+    for (notices.items.items) |*notice| {
+        writer.print("{s}:  {s}\n", .{ notice.level.name(), notice.message }) catch {};
+        if (notice.detail.len > 0) writer.print("DETAIL:  {s}\n", .{notice.detail}) catch {};
+        if (notice.hint.len > 0) writer.print("HINT:  {s}\n", .{notice.hint}) catch {};
+    }
 }
 
 fn printError(writer: anytype, message: []const u8) void {

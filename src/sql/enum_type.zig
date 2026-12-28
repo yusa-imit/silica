@@ -631,7 +631,7 @@ const Uses = struct {
             .domain_default => unreachable, // `add` has the domain itself.
             .policy => |of| db.catalog.dropPolicy(of.table, of.name, true) catch |err|
                 return Database.catalogError(err),
-            .trigger => |name| db.catalog.dropTrigger(name, true) catch |err|
+            .trigger => |trigger| db.catalog.dropTrigger(trigger) catch |err|
                 return Database.catalogError(err),
             .function => |name| db.catalog.dropFunction(name, true) catch |err|
                 return Database.catalogError(err),

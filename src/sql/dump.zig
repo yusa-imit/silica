@@ -20,7 +20,9 @@ const domain_mod = @import("domain.zig");
 const Domain = domain_mod.Domain;
 const engine = @import("engine.zig");
 const rewrite = @import("rewrite.zig");
+const stored_function = @import("stored_function.zig");
 const stored_text = @import("stored_text.zig");
+const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const tokenizer = @import("tokenizer.zig");
 const Value = @import("executor.zig").Value;
 
@@ -66,7 +68,11 @@ pub const Dump = struct {
             .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
             .sequence => for (sequences) |*lone| try self.writeSequence(lone),
             .function => {
-                for (try self.entries(kind)) |entry| try self.writeFunction(entry.name);
+                const functions = try self.entries(kind);
+                // PostgreSQL looks for the tables in the body of a function, and they come later.
+                const no_check = "SET LOCAL check_function_bodies = false;\n";
+                if (functions.len > 0) try self.out.writeAll(no_check);
+                for (functions) |entry| try self.writeFunction(entry.name);
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
             .table => {
@@ -80,7 +86,7 @@ pub const Dump = struct {
             // Only after all rows, because they apply to INSERT.
             .policy => for (tables) |entry| try self.writePolicies(entry.name),
             .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
-            .trigger => for (try self.entries(kind)) |entry| try self.writeTrigger(entry.name),
+            .trigger => try self.writeTriggers(),
             .comment => try self.writeComments(tables),
             // The table writes them.
             .column_default,
@@ -866,44 +872,51 @@ pub const Dump = struct {
 
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
-        const info = try self.db.catalog.getFunction(name);
-        defer info.deinit();
+        const function = try self.db.catalog.getFunction(name);
         try self.out.writeAll("CREATE FUNCTION ");
         try self.writeName(name);
-        try self.out.writeAll("(");
-        for (info.parameters, 0..) |parameter, i| {
-            if (i > 0) try self.out.writeAll(", ");
-            try self.writeName(parameter.name);
-            try self.out.writeAll(" ");
-            try self.writeDataType(parameter.data_type);
-        }
-        try self.out.writeAll(") RETURNS ");
-        switch (info.return_type) {
-            .scalar => |data_type| try self.writeDataType(data_type),
-            .setof => |data_type| {
+        try self.writeParameters("(", function.parameters);
+        try self.out.writeAll(" RETURNS ");
+        switch (function.result) {
+            .value => |target| try writeType(self.out, target),
+            .values => |target| {
                 try self.out.writeAll("SETOF ");
-                try self.writeDataType(data_type);
+                try writeType(self.out, target);
             },
-            .table => |columns| {
-                try self.out.writeAll("TABLE (");
-                for (columns, 0..) |column, i| {
-                    if (i > 0) try self.out.writeAll(", ");
-                    try self.writeName(column.name);
-                    try self.out.writeAll(" ");
-                    try self.writeDataType(column.data_type);
-                }
-                try self.out.writeAll(")");
-            },
+            .rows => |columns| try self.writeParameters("TABLE (", columns),
+            .nothing => try self.out.writeAll("void"),
+            .trigger => try self.out.writeAll("trigger"),
         }
         try self.out.writeAll(" LANGUAGE ");
-        try self.writeName(info.language);
-        try self.out.writeAll(switch (info.volatility) {
+        try self.writeName(function.language_name);
+        try self.out.writeAll(switch (function.volatility) {
             .immutable => " IMMUTABLE",
             .stable => " STABLE",
             .vol => " VOLATILE",
         });
+        if (function.is_strict) try self.out.writeAll(" STRICT");
         try self.out.writeAll(" AS ");
-        try self.writeText(try self.withQuotes(info.body));
+        // The names in the text of another language are not those of a statement.
+        const is_sql = function.language == .sql;
+        try self.writeText(if (is_sql) try self.withQuotes(function.body) else function.body);
+    }
+
+    fn writeParameters(
+        self: *Dump,
+        start: []const u8,
+        parameters: []const stored_function.Parameter,
+    ) !void {
+        try self.out.writeAll(start);
+        for (parameters, 0..) |*parameter, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            if (parameter.name.len > 0) {
+                try self.writeName(parameter.name);
+                try self.out.writeAll(" ");
+            }
+            try writeType(self.out, parameter.type);
+            try self.writeExpression(" DEFAULT ", parameter.default_sql, "");
+        }
+        try self.out.writeAll(")");
     }
 
     /// The catalog has the statement that made the view.
@@ -971,47 +984,74 @@ pub const Dump = struct {
     }
 
     /// Triggers come last, so that they do not run for the rows of the dump.
-    fn writeTrigger(self: *Dump, name: []const u8) !void {
-        self.object = name;
-        const info = try self.db.catalog.getTrigger(name);
-        defer info.deinit();
-        try self.out.writeAll("\n");
-        const has_target = try self.db.catalog.tableExists(info.table_name) or
-            try self.db.catalog.viewExists(info.table_name);
-        if (!has_target) {
-            // DROP TABLE of an earlier version kept them.
-            return self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
+    fn writeTriggers(self: *Dump) !void {
+        for (try self.db.catalog.listTriggers(self.arena.allocator())) |trigger| {
+            self.object = trigger.name;
+            try self.out.writeAll("\n");
+            const has_target = try self.db.catalog.tableExists(trigger.table) or
+                try self.db.catalog.viewExists(trigger.table);
+            if (!has_target) {
+                // DROP TABLE of an earlier version kept them.
+                try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
+                continue;
+            }
+            try self.writeTriggerStatement(trigger, "");
+            try self.out.writeAll(";\n");
+            if (trigger.is_enabled) continue;
+            try self.out.writeAll("ALTER TABLE ");
+            try self.writeName(trigger.table);
+            try self.out.writeAll(" DISABLE TRIGGER ");
+            try self.writeName(trigger.name);
+            try self.out.writeAll(";\n");
         }
-        try self.writeTriggerStatement(name);
-        try self.out.writeAll(";\n");
-        if (info.enabled) return;
-        try self.out.writeAll("ALTER TRIGGER ");
-        try self.writeName(name);
-        try self.out.writeAll(" DISABLE;\n");
     }
 
-    pub fn writeTriggerStatement(self: *Dump, name: []const u8) !void {
-        const info = try self.db.catalog.getTrigger(name);
-        defer info.deinit();
+    /// `schema` stands before the name of the table.
+    pub fn writeTriggerStatement(
+        self: *Dump,
+        trigger: *const StoredTrigger,
+        schema: []const u8,
+    ) !void {
         try self.out.writeAll("CREATE TRIGGER ");
-        try self.writeName(name);
-        try self.out.writeAll(switch (info.timing) {
-            .before => " BEFORE ",
-            .after => " AFTER ",
-            .instead_of => " INSTEAD OF ",
+        try self.writeName(trigger.name);
+        try self.out.writeAll(switch (trigger.timing) {
+            .before => " BEFORE",
+            .after => " AFTER",
+            .instead_of => " INSTEAD OF",
         });
-        try writeUpper(self.out, @tagName(info.event));
-        for (info.update_columns, 0..) |column, i| {
-            try self.out.writeAll(if (i == 0) " OF " else ", ");
-            try self.writeName(column);
+        // The order of PostgreSQL.
+        var separator: []const u8 = " ";
+        for ([_]ast.TriggerEvent{ .insert, .delete, .update, .truncate }) |event| {
+            if (!trigger.events.contains(event)) continue;
+            try self.out.writeAll(separator);
+            separator = " OR ";
+            try writeUpper(self.out, @tagName(event));
+            if (event == .update) for (trigger.update_columns, 0..) |column, i| {
+                try self.out.writeAll(if (i == 0) " OF " else ", ");
+                try self.writeName(column);
+            };
         }
-        try self.out.writeAll(" ON ");
-        try self.writeName(info.table_name);
+        try self.out.print(" ON {s}", .{schema});
+        try self.writeName(trigger.table);
         try self.out.writeAll(" FOR EACH ");
-        try writeUpper(self.out, @tagName(info.level));
-        try self.writeExpression(" WHEN (", info.when_condition orelse "", ")");
-        try self.out.writeAll(" AS ");
-        try self.writeText(try self.withQuotes(info.body));
+        try writeUpper(self.out, @tagName(trigger.level));
+        try self.writeExpression(" WHEN (", trigger.when_sql, ")");
+        switch (trigger.action) {
+            .statements => |sql| {
+                try self.out.writeAll(" AS ");
+                try self.writeText(try self.withQuotes(sql));
+            },
+            .function => |*call| {
+                try self.out.writeAll(" EXECUTE FUNCTION ");
+                try self.writeName(call.name);
+                try self.out.writeAll("(");
+                for (call.arguments, 0..) |argument, i| {
+                    if (i > 0) try self.out.writeAll(", ");
+                    try self.writeText(argument);
+                }
+                try self.out.writeAll(")");
+            },
+        }
     }
 
     // ── Parts of statements ──

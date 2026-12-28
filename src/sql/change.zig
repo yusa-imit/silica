@@ -1,17 +1,16 @@
 //! Runs the statements that change tables: INSERT, UPDATE, DELETE and MERGE, alone or in WITH.
 //!
-//! A change goes in four steps. It begins with the BEFORE triggers for the statement. Then it
-//! decides: it finds its rows, computes the new values and checks them. Then it writes, after the
-//! BEFORE triggers for the rows. At last it looks after the foreign keys and fires the AFTER
-//! triggers.
+//! A change begins with the BEFORE triggers for the statement. Then it finds its rows, computes the
+//! new values and gives them to a `RowWriter`. When all changes of the statement are written, each
+//! of them looks after its foreign keys and fires its AFTER triggers.
 //!
-//! All changes of a statement take each step before the first of them takes the next one. So every
-//! part of the statement reads the tables as they were before it, as in PostgreSQL, and only
-//! RETURNING tells one part what another does.
+//! Every part of the statement reads the tables as they were before it, as in PostgreSQL, and only
+//! RETURNING tells one part what another does. Where one part, a function or a trigger can write
+//! while another part still reads, the statement is frozen for that (`inside.zig`).
 //!
-//! The order in which they decide matters when two of them want the same row: the first one gets
-//! it, and the others leave it out. A change in WITH comes when another part needs its rows. Those
-//! that nobody asks for come after the statement itself, the last one first. That is the order of
+//! The order of the changes matters when two of them want the same row: the first one gets it, and
+//! the others leave it out. A change in WITH comes when another part needs its rows. Those that
+//! nobody asks for come after the statement itself, the last one first. That is the order of
 //! PostgreSQL too.
 
 const std = @import("std");
@@ -24,10 +23,12 @@ const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const inside = @import("inside.zig");
 const merge_mod = @import("merge.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
 const query_once = @import("query_once.zig");
+const RowWriter = @import("row_writer.zig").RowWriter;
 const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -42,8 +43,6 @@ const MaterializedOp = executor.MaterializedOp;
 const OperatorChain = engine.OperatorChain;
 const PlanNode = planner.PlanNode;
 const Row = executor.Row;
-const RowScan = Database.RowScan;
-const RowUpdate = Database.RowUpdate;
 const Triggers = trigger.Triggers;
 const Value = executor.Value;
 const WriteTarget = Database.WriteTarget;
@@ -62,64 +61,81 @@ pub fn execute(
     const ops = try db.allocator.create(OperatorChain);
     ops.* = .{};
     defer ops.deinit(db.allocator);
-    if (query_once.hasQueries(LogicalPlan, plan)) try db.keepResults(ops);
-    var statement: Statement = .{ .db = db, .arena = arena, .ops = ops };
+    const has_queries = query_once.hasQueries(LogicalPlan, plan);
+    if (has_queries) try db.keepResults(ops);
+    var statement: Statement = .{
+        .db = db,
+        .arena = arena,
+        .plan = &plan,
+        .has_queries = has_queries,
+        .ops = ops,
+    };
     defer statement.deinit();
-    return statement.run(plan);
+    return statement.run();
 }
 
 const Statement = struct {
     db: *Database,
     arena: *ast.AstArena,
+    plan: *const LogicalPlan,
+    /// Whether an expression has a query.
+    has_queries: bool,
     /// Has the tables of WITH.
     ops: *OperatorChain,
     /// The changes in WITH, in the places that they have there. Null for a query.
     parts: []?Part = &.{},
-    /// Those that have decided, in the order in which they write.
+    /// Those that have begun, and those that have written, each in their order.
+    begun: std.ArrayList(*Change) = .empty,
     changes: std.ArrayList(*Change) = .empty,
     /// The rows of these. Null if there is one change alone.
     taken: ?changed_rows.Taken = null,
     /// The tables of all targets.
     tables: std.ArrayList(TableInfo) = .empty,
-    /// Whether a trigger has run since the first change decided. It can have written to a row that
-    /// a change has read.
-    has_fired: bool = false,
+    frozen: ?inside.Frozen = null,
 
     const Part = struct {
         change: *Change,
         /// Gives the rows of RETURNING to the rest of the statement.
         table: *CommonTable = undefined,
         has_begun: bool = false,
-        has_decided: bool = false,
+        has_run: bool = false,
     };
 
     fn deinit(self: *Statement) void {
         const gpa = self.db.allocator;
-        for (self.changes.items) |change| change.discardReturned();
+        for (self.begun.items) |change| change.discardReturned();
         for (self.tables.items) |table| table.deinit(gpa);
         if (self.taken) |*taken| taken.deinit(gpa);
     }
 
-    fn run(self: *Statement, plan: LogicalPlan) EngineError!engine.QueryResult {
+    fn run(self: *Statement) EngineError!engine.QueryResult {
+        const db = self.db;
+        const plan = self.plan;
         const main: ?*Change = if (plan.plan_type == .select_query) null else try self.add(plan);
         try self.addParts(plan.ctes);
+        const is_change = main != null or self.taken != null;
+        db.change_depth += @intFromBool(is_change);
+        defer db.change_depth -= @intFromBool(is_change);
         try self.begin(main, plan.changes_read);
+        if (self.hasCompany()) self.frozen = try inside.freeze(db);
+        defer self.thaw();
+        for (self.begun.items) |change| try change.triggers.beforeStatement();
         try self.openWith(plan.ctes);
 
-        for (plan.changes_read) |place| try self.decidePart(place);
+        for (plan.changes_read) |place| try self.runPart(place);
         const change = main orelse {
             self.ops.locking_clauses = plan.locking_clauses;
-            const rows = try self.db.materializePlan(plan.root, self.ops, null, &.{});
+            const rows = try db.materializePlan(plan.root, self.ops, null, &.{});
             errdefer {
                 rows.close();
-                self.db.allocator.destroy(rows);
+                db.allocator.destroy(rows);
             }
             try self.finish();
             return self.result("", 0, rows);
         };
-        try self.decide(change, self.ops);
+        try self.runChange(change, self.ops);
         try self.finish();
-        const count = change.rows.len;
+        const count = change.writer.done.items.len;
         const message = switch (plan.plan_type) {
             .insert => "INSERT",
             .update => "UPDATE",
@@ -129,6 +145,28 @@ const Statement = struct {
         };
         if (plan.returning == null) return .{ .rows_affected = count, .message = message };
         return self.result(message, count, try change.takeReturned());
+    }
+
+    /// Whether something can write while the statement still reads.
+    fn hasCompany(self: *const Statement) bool {
+        if (self.callsCompany() or self.taken != null) return true;
+        for (self.begun.items) |change| {
+            if (change.triggers.hasAnyBefore()) return true;
+            // A query in ON CONFLICT or RETURNING runs when some rows are written.
+            if (change.conflictClause() != null and self.has_queries) return true;
+        }
+        return false;
+    }
+
+    /// Whether a function in an expression writes, or looks at what is written.
+    fn callsCompany(self: *const Statement) bool {
+        return self.plan.calls_writer or self.plan.calls_reader;
+    }
+
+    fn thaw(self: *Statement) void {
+        const frozen = self.frozen orelse return;
+        self.frozen = null;
+        inside.thaw(self.db, &frozen);
     }
 
     fn result(
@@ -152,7 +190,7 @@ const Statement = struct {
         };
     }
 
-    fn add(self: *Statement, plan: LogicalPlan) Allocator.Error!*Change {
+    fn add(self: *Statement, plan: *const LogicalPlan) Allocator.Error!*Change {
         const change = try self.arena.allocator().create(Change);
         change.* = .{ .statement = self, .plan = plan };
         return change;
@@ -163,15 +201,21 @@ const Statement = struct {
         @memset(self.parts, null);
         for (self.parts, ctes) |*part, cte| {
             const plan = cte.change orelse continue;
-            part.* = .{ .change = try self.add(plan.*) };
+            part.* = .{ .change = try self.add(plan) };
             self.taken = .empty;
         }
+    }
+
+    fn beginChange(self: *Statement, change: *Change) EngineError!void {
+        try self.begun.ensureUnusedCapacity(self.arena.allocator(), 1);
+        try change.begin();
+        self.begun.appendAssumeCapacity(change);
     }
 
     /// Lets all changes begin, before anything reads a table: first the statement itself and what
     /// it reads.
     fn begin(self: *Statement, main: ?*Change, changes_read: []const usize) EngineError!void {
-        if (main) |change| try change.begin();
+        if (main) |change| try self.beginChange(change);
         for (changes_read) |place| try self.beginPart(place);
         var place = self.parts.len;
         while (place > 0) {
@@ -184,7 +228,7 @@ const Statement = struct {
         const part = &(self.parts[place] orelse return);
         if (part.has_begun) return;
         part.has_begun = true;
-        try part.change.begin();
+        try self.beginChange(part.change);
         for (part.change.plan.changes_read) |other| {
             assert(other < place);
             try self.beginPart(other);
@@ -212,40 +256,38 @@ const Statement = struct {
         }
     }
 
-    /// Lets the change at a place of WITH decide, unless it has already. First come those that it
+    /// Runs the change at a place of WITH, unless it has run already. First come those that it
     /// reads.
-    fn decidePart(self: *Statement, place: usize) EngineError!void {
+    fn runPart(self: *Statement, place: usize) EngineError!void {
         const part = &(self.parts[place] orelse return);
-        if (part.has_decided) return;
-        part.has_decided = true;
+        if (part.has_run) return;
+        part.has_run = true;
         const change = part.change;
-        for (change.plan.changes_read) |other| try self.decidePart(other);
+        for (change.plan.changes_read) |other| try self.runPart(other);
         try self.db.openCommonTables(change.plan.ctes, change.ops);
-        try self.decide(change, change.ops);
-        const returned = change.returned orelse return;
-        change.returned = null;
-        try part.table.give(returned);
+        try self.runChange(change, change.ops);
+        if (change.plan.returning == null) return;
+        try part.table.give(try change.returned.toOwnedSlice(self.db.allocator));
     }
 
     /// `ops` has the queries of WITH that the change can read.
-    fn decide(self: *Statement, change: *Change, ops: *OperatorChain) EngineError!void {
+    fn runChange(self: *Statement, change: *Change, ops: *OperatorChain) EngineError!void {
         change.ops = ops;
         change.target.scope = ops.outer_row;
-        errdefer change.discardReturned();
-        try change.decide();
+        try change.run();
         try self.changes.append(self.arena.allocator(), change);
     }
 
-    /// Lets the rest of the changes decide, and does what all have decided.
+    /// Runs the rest of the changes, and does what comes after all of them.
     fn finish(self: *Statement) EngineError!void {
         var place = self.parts.len;
         while (place > 0) {
             place -= 1;
-            try self.decidePart(place);
+            try self.runPart(place);
         }
-        for (self.changes.items) |change| try change.write();
+        self.thaw();
         for (self.changes.items) |change| {
-            try cascade.finish(&change.target.table, &change.triggers, change.rows);
+            try cascade.finish(&change.target.table, &change.triggers, change.writer.done.items);
         }
     }
 
@@ -264,29 +306,24 @@ const Statement = struct {
 /// One INSERT, UPDATE, DELETE or MERGE.
 const Change = struct {
     statement: *Statement,
-    plan: LogicalPlan,
+    plan: *const LogicalPlan,
     ops: *OperatorChain = undefined,
     target: WriteTarget = undefined,
     triggers: Triggers = undefined,
     work: Work = undefined,
-    /// What became of each row, once `write` has run.
-    rows: []const ChangedRow = &.{},
+    writer: RowWriter = undefined,
     /// What RETURNING gives. The allocator of the database owns it.
-    returned: ?[]const []Value = null,
-    has_returned: bool = false,
+    returned: std.ArrayList([]Value) = .empty,
 
     const Work = union(enum) {
-        insert: []const ChangedRow,
-        update: struct {
-            /// The columns that SET names, in its order.
-            columns: []const u16,
-            rows: []const RowUpdate = &.{},
-        },
-        delete: []const RowScan.StoredEntry,
+        insert,
+        /// The columns that SET names, in its order.
+        update: []const u16,
+        delete,
         merge: merge_mod.Merge,
     };
 
-    /// Looks at the table, and fires the triggers that come before the statement finds its rows.
+    /// Looks at the table.
     fn begin(self: *Change) EngineError!void {
         const events = switch (self.plan.plan_type) {
             .insert => try self.beginInsert(self.plan.root.values),
@@ -296,62 +333,26 @@ const Change = struct {
             else => return EngineError.ExecutionError,
         };
         const statement = self.statement;
-        self.triggers = try .load(statement.db, statement.arena, &self.target, events);
-        try self.triggers.beforeStatement();
+        const db = statement.db;
+        self.triggers = try .load(db, statement.arena, &self.target, events);
+        const calls_company = statement.callsCompany();
+        self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
     }
 
-    fn decide(self: *Change) EngineError!void {
+    fn run(self: *Change) EngineError!void {
         switch (self.work) {
-            .insert => try self.decideInsert(self.plan.root.values),
-            .update => try self.decideUpdate(self.plan.root.project),
-            .delete => try self.decideDelete(),
+            .insert => try self.insertRows(self.plan.root.values),
+            .update => |columns| try self.updateRows(self.plan.root.project, columns),
+            .delete => try self.deleteRows(),
             .merge => |*merge| {
                 const taken = if (self.statement.taken) |*taken| taken else null;
-                try merge.decide(self.plan.root, self.ops, taken);
+                try merge.run(self.plan.root, self.ops, taken, &self.writer);
             },
         }
     }
 
-    /// Does what has been decided. It can be done again after the statement has gone back to a
-    /// savepoint.
-    fn write(self: *Change) EngineError!void {
-        const db = self.statement.db;
-        const arena = self.statement.arena;
-        const gpa = arena.allocator();
-        const table = &self.target.table;
-        switch (self.work) {
-            .insert => |rows| {
-                try self.fireBefore(rows);
-                const clause = self.plan.root.values.on_conflict;
-                self.rows =
-                    try db.insertRows(arena, &self.target, rows, clause, &self.triggers);
-                if (!self.has_returned) try self.returnNewRows(self.rows);
-            },
-            .update => |update| {
-                self.rows = try Database.updatedRows(gpa, update.rows);
-                try self.fireBefore(self.rows);
-                if (self.statement.has_fired) for (update.rows) |row| {
-                    try db.checkUnchanged(table, row.key, row.old_data);
-                };
-                try db.updateRows(table, update.rows);
-            },
-            .delete => |deletes| {
-                self.rows = try Database.deletedRows(gpa, deletes);
-                try self.fireBefore(self.rows);
-                if (self.statement.has_fired) for (deletes) |stored| {
-                    try db.checkUnchanged(table, stored.key, stored.data);
-                };
-                try db.deleteRows(table, deletes);
-            },
-            .merge => |*merge| {
-                try self.fireBefore(try merge.changes());
-                self.rows = try merge.write(&self.triggers, self.statement.has_fired);
-            },
-        }
-    }
-
-    fn fireBefore(self: *Change, rows: []const ChangedRow) EngineError!void {
-        if (try self.triggers.beforeRows(rows)) self.statement.has_fired = true;
+    fn conflictClause(self: *const Change) ?*const ast.OnConflictClause {
+        return if (self.work == .insert) self.plan.root.values.on_conflict else null;
     }
 
     // ── INSERT ──
@@ -362,77 +363,97 @@ const Change = struct {
             .reads_rows = insert.returning != null,
         });
         self.target.overriding = insert.overriding;
-        self.work = .{ .insert = &.{} };
+        self.work = .insert;
         const clause = insert.on_conflict orelse return .{ .insert = true };
         const db = self.statement.db;
         try db.checkConflictTarget(&self.target.table, clause.conflict_target);
         return .{ .insert = true, .update = try self.updatedOnConflict(clause) };
     }
 
-    fn decideInsert(self: *Change, insert: PlanNode.Values) EngineError!void {
-        const rows = try self.newRows(insert);
-        self.work = .{ .insert = rows };
-        if (insert.on_conflict == null) {
-            try self.returnNewRows(rows);
-        } else if (self.statement.taken != null) {
-            try self.tryInsert();
-        }
-    }
-
-    /// What ON CONFLICT makes of the new rows shows when they are written. If another part of the
-    /// statement waits for the answer, they are written for that, and then it is all taken back.
-    fn tryInsert(self: *Change) EngineError!void {
-        const db = self.statement.db;
-        const savepoint = try db.newSavepoint();
-        for (self.statement.changes.items) |before| try before.write();
-        try self.write();
-        const taken = &self.statement.taken.?;
-        for (self.rows) |row| {
-            if (row.old == null) continue;
-            const entry = try taken.getOrPut(db.allocator, .of(&self.target.table, row.key));
-            // `insertRows` refuses to change a row twice, also one that another change has written.
-            assert(!entry.found_existing);
-        }
-        try db.takeBackTo(savepoint);
-        db.endSavepoint(savepoint);
-    }
-
-    /// The rows that INSERT writes. All are there before the first is written: a query in them
-    /// does not see the rows of this statement.
-    fn newRows(self: *Change, insert: PlanNode.Values) EngineError![]ChangedRow {
+    fn insertRows(self: *Change, insert: PlanNode.Values) EngineError!void {
         const db = self.statement.db;
         const arena = self.statement.arena;
         const gpa = arena.allocator();
-        const found: Database.QueryRows = if (insert.query) |query|
-            try db.readSelect(arena, query, self.ops)
-        else
-            .{ .columns = &.{}, .rows = &.{} };
         const target = &self.target;
-        const width = if (insert.query != null) found.columns.len else insert.rows[0].len;
-        const targets = try db.insertTargets(gpa, target, insert.columns, width);
-        try sequence.checkInserted(db, target, targets, insert.rows, insert.query != null);
-        const rows = try gpa.alloc(ChangedRow, insert.rows.len + found.rows.len);
-        const no_columns: Row = .{
-            .columns = &.{},
-            .values = &.{},
-            .allocator = Allocator.failing,
-            .outer = self.ops.outer_row,
-        };
-        for (rows[0..insert.rows.len], insert.rows) |*row, exprs| {
-            const values = try db.evalInsertRow(gpa, target, targets, exprs, &no_columns);
-            row.* = .{ .old = null, .new = values };
+        if (insert.query) |query| {
+            const ops = try db.allocator.create(OperatorChain);
+            ops.* = .{};
+            defer ops.deinit(db.allocator);
+            const found = try db.openSelect(arena, query, self.ops, ops);
+            defer found.close();
+            try self.insertFound(insert, found);
+        } else {
+            const targets = try db.insertTargets(gpa, target, insert.columns, insert.rows[0].len);
+            try sequence.checkInserted(db, target, targets, insert.rows, false);
+            const no_columns: Row = .{
+                .columns = &.{},
+                .values = &.{},
+                .allocator = Allocator.failing,
+                .outer = self.ops.outer_row,
+            };
+            for (insert.rows) |exprs| {
+                try self.insertRow(try db.evalInsertRow(gpa, target, targets, exprs, &no_columns));
+            }
         }
-        for (rows[insert.rows.len..], found.rows) |*row, own| {
-            if (own.len != targets.len) return db.wrongWidth(own.len, targets.len);
+        if (self.writer.is_prompt) return;
+        try self.writer.finishInserts(target, insert.on_conflict);
+        const written = self.writer.done.items;
+        if (insert.on_conflict != null) for (written) |row| try self.takeInserted(row);
+    }
+
+    /// Inserts the rows of a query.
+    fn insertFound(
+        self: *Change,
+        insert: PlanNode.Values,
+        found: executor.RowIterator,
+    ) EngineError!void {
+        const db = self.statement.db;
+        const gpa = self.statement.arena.allocator();
+        const target = &self.target;
+        const width = width: {
+            const columns = try found.columns(db.allocator);
+            defer db.allocator.free(columns);
+            break :width columns.len;
+        };
+        const targets = try db.insertTargets(gpa, target, insert.columns, width);
+        try sequence.checkInserted(db, target, targets, insert.rows, true);
+        while (found.next() catch |err| return engine.rowError(err)) |next| {
+            var row = next;
+            defer row.deinit();
+            if (row.values.len != targets.len) return db.wrongWidth(row.values.len, targets.len);
             const given = try gpa.alloc(?Value, target.table.columns.len);
             @memset(given, null);
-            for (own, targets) |value, index| {
+            for (row.values, targets) |value, index| {
                 if (target.takesValueOf(index)) given[index] = value;
             }
-            row.* = .{ .old = null, .new = try db.wholeRow(gpa, target, given) };
+            try self.insertRow(try db.wholeRow(gpa, target, given));
         }
-        for (rows) |row| try db.checkNewRow(gpa, target, row.new.?);
-        return rows;
+    }
+
+    fn insertRow(self: *Change, values: []Value) EngineError!void {
+        const clause = self.plan.root.values.on_conflict;
+        const row = try self.writer.insert(&self.target, values, clause) orelse return;
+        // What ON CONFLICT makes of the row shows when it is written.
+        if (clause == null) return self.returnInserted(row);
+        if (self.writer.is_prompt) try self.takeInserted(row);
+    }
+
+    /// Takes down what became of a row with ON CONFLICT.
+    fn takeInserted(self: *Change, row: ChangedRow) EngineError!void {
+        const db = self.statement.db;
+        if (row.old != null) if (self.statement.taken) |*taken| {
+            const entry = try taken.getOrPut(db.allocator, .of(&self.target.table, row.key));
+            // `insertRows` refuses to change a row twice, also one that another change has written.
+            assert(!entry.found_existing);
+        };
+        try self.returnInserted(row);
+    }
+
+    fn returnInserted(self: *Change, row: ChangedRow) EngineError!void {
+        if (self.plan.returning == null) return;
+        const gpa = self.statement.arena.allocator();
+        const shown = try self.statement.db.namedRow(gpa, &self.target, row.new.?);
+        try self.returnRow(&shown);
     }
 
     /// The columns of the table that ON CONFLICT DO UPDATE sets, or null if it updates nothing.
@@ -473,29 +494,33 @@ const Change = struct {
             try sequence.checkAssigned(db, &self.target.table, index, assignment.expr);
         }
         for (names, columns) |*name, index| name.* = self.target.names[index];
-        self.work = .{ .update = .{ .columns = columns } };
+        self.work = .{ .update = columns };
         return .{ .update = names };
     }
 
-    fn decideUpdate(self: *Change, set: PlanNode.Project) EngineError!void {
-        const db = self.statement.db;
-        const gpa = self.statement.arena.allocator();
-        const columns = self.work.update.columns;
-        var updates: std.ArrayList(RowUpdate) = .empty;
-        var shown: std.ArrayList(Row) = .empty;
+    fn updateRows(
+        self: *Change,
+        set: PlanNode.Project,
+        columns: []const u16,
+    ) EngineError!void {
         var rows: ChangedRows = undefined;
         try self.findRows(&rows, set.input);
         defer rows.deinit();
         while (try rows.next()) |found| {
-            const target = &self.target;
-            const update =
-                try db.updateOf(gpa, target, found.stored, set.columns, columns, &found.row);
-            try updates.append(gpa, update);
-            if (self.plan.returning == null) continue;
-            try shown.append(gpa, try rows.after(gpa, update.new_values));
+            const values = try self.writer.update(found.stored, set.columns, columns, &found.row);
+            try self.returnChanged(&rows, values orelse continue);
         }
-        self.work.update.rows = updates.items;
-        try self.returnRows(shown.items);
+        try self.writer.finish();
+    }
+
+    fn returnChanged(
+        self: *Change,
+        rows: *ChangedRows,
+        values: []const Value,
+    ) EngineError!void {
+        if (self.plan.returning == null) return;
+        const shown = try rows.after(self.statement.arena.allocator(), values);
+        try self.returnRow(&shown);
     }
 
     fn beginDelete(self: *Change) EngineError!trigger.Events {
@@ -503,25 +528,19 @@ const Change = struct {
             .kind = .delete,
             .reads_rows = self.plan.root.* != .scan or self.plan.returning != null,
         });
-        self.work = .{ .delete = &.{} };
+        self.work = .delete;
         return .{ .delete = true };
     }
 
-    fn decideDelete(self: *Change) EngineError!void {
-        const gpa = self.statement.arena.allocator();
-        var deletes: std.ArrayList(RowScan.StoredEntry) = .empty;
-        var shown: std.ArrayList(Row) = .empty;
+    fn deleteRows(self: *Change) EngineError!void {
         var rows: ChangedRows = undefined;
         try self.findRows(&rows, self.plan.root);
         defer rows.deinit();
         while (try rows.next()) |found| {
-            const stored = try found.stored.dupe(gpa);
-            try deletes.append(gpa, stored);
-            if (self.plan.returning == null) continue;
-            try shown.append(gpa, try rows.after(gpa, stored.values));
+            const values = try self.writer.delete(found.stored);
+            try self.returnChanged(&rows, values orelse continue);
         }
-        self.work = .{ .delete = deletes.items };
-        try self.returnRows(shown.items);
+        try self.writer.finish();
     }
 
     fn openChanged(self: *Change, write_policy: policy.Write) EngineError!WriteTarget {
@@ -533,7 +552,7 @@ const Change = struct {
         return db.failAs("0A000", EngineError.ViewNotUpdatable, named.table, text, .{named.table});
     }
 
-    /// Finds the rows that an UPDATE or a DELETE changes. Nothing is written before the last one.
+    /// Finds the rows that an UPDATE or a DELETE changes.
     fn findRows(self: *Change, rows: *ChangedRows, plan: *const PlanNode) EngineError!void {
         const statement = self.statement;
         const taken = if (statement.taken) |*taken| taken else null;
@@ -559,37 +578,16 @@ const Change = struct {
 
     // ── RETURNING ──
 
-    fn returnNewRows(self: *Change, rows: []const ChangedRow) EngineError!void {
-        if (self.plan.returning == null) return;
-        const gpa = self.statement.arena.allocator();
-        const shown = try gpa.alloc(Row, rows.len);
-        for (shown, rows) |*to, row| {
-            to.* = try self.statement.db.namedRow(gpa, &self.target, row.new.?);
-        }
-        try self.returnRows(shown);
-    }
-
-    /// Computes what RETURNING gives for `rows`.
-    fn returnRows(self: *Change, rows: []const Row) EngineError!void {
+    /// Computes what RETURNING gives for a row.
+    fn returnRow(self: *Change, row: *const Row) EngineError!void {
         const returning = self.plan.returning orelse return;
-        assert(!self.has_returned);
         const gpa = self.statement.db.allocator;
-        const width = try self.returningWidth(returning);
-        const results = try gpa.alloc([]Value, rows.len);
-        var count: usize = 0;
-        errdefer {
-            for (results[0..count]) |values| freeValues(gpa, values);
-            gpa.free(results);
-        }
-        for (rows) |*row| {
-            results[count] = try self.returningRow(returning, row, width);
-            count += 1;
-        }
-        self.returned = results;
-        self.has_returned = true;
+        try self.returned.ensureUnusedCapacity(gpa, 1);
+        const width = self.returningWidth(returning);
+        self.returned.appendAssumeCapacity(try self.returningRow(returning, row, width));
     }
 
-    fn returningWidth(self: *Change, returning: []const ast.ResultColumn) EngineError!usize {
+    fn returningWidth(self: *const Change, returning: []const ast.ResultColumn) usize {
         var width: usize = 0;
         for (returning) |item| switch (item) {
             .all_columns, .table_all_columns => width += self.target.columns.len,
@@ -642,8 +640,11 @@ const Change = struct {
         };
         const op = try gpa.create(MaterializedOp);
         errdefer gpa.destroy(op);
-        op.* = .init(gpa, try names.toOwnedSlice(gpa), self.returned.?);
-        self.returned = null;
+        const rows = try self.returned.toOwnedSlice(gpa);
+        op.* = .init(gpa, names.toOwnedSlice(gpa) catch |err| {
+            self.returned = .fromOwnedSlice(rows);
+            return err;
+        }, rows);
         return op;
     }
 
@@ -658,10 +659,8 @@ const Change = struct {
 
     fn discardReturned(self: *Change) void {
         const gpa = self.statement.db.allocator;
-        const rows = self.returned orelse return;
-        for (rows) |values| freeValues(gpa, values);
-        gpa.free(rows);
-        self.returned = null;
+        for (self.returned.items) |values| freeValues(gpa, values);
+        self.returned.clearAndFree(gpa);
     }
 };
 
