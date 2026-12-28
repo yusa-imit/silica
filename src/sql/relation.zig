@@ -13,6 +13,7 @@ const EngineError = @import("engine.zig").EngineError;
 const foreign_key = @import("foreign_key.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
+const system_catalog = @import("system_catalog.zig");
 const with_query = @import("with_query.zig");
 
 pub const Kind = enum { table, view, index, sequence };
@@ -41,7 +42,14 @@ fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
 }
 
 fn notFound(db: *Database, name: []const u8) EngineError {
+    if (system_catalog.has(name)) return isOfSystem(db, name);
     return db.fail(EngineError.TableNotFound, name, "relation \"{s}\" does not exist", .{name});
+}
+
+/// For a statement that would change a table of the system.
+pub fn isOfSystem(db: *Database, name: []const u8) EngineError {
+    const text = "permission denied: \"{s}\" is a system catalog";
+    return db.refuse("42501", name, text, .{name});
 }
 
 /// The object that DROP names, or null if the statement can do without it.
@@ -52,6 +60,7 @@ fn dropped(
     if_exists: bool,
 ) EngineError!?Kind {
     const found = try kindOf(db, name) orelse {
+        if (system_catalog.has(name)) return isOfSystem(db, name);
         if (if_exists) return null;
         const text = "{t} \"{s}\" does not exist";
         const args = .{ wanted, name };

@@ -19,6 +19,7 @@ const function_mod = @import("function.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
+const system_catalog = @import("system_catalog.zig");
 const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
@@ -54,6 +55,8 @@ pub const ErrorKind = enum {
     invalid_expression,
     star_not_allowed,
     not_supported,
+    /// A statement would change a table of the system.
+    system_table,
 
     pub fn sqlstate(self: ErrorKind) *const [5:0]u8 {
         return switch (self) {
@@ -71,6 +74,7 @@ pub const ErrorKind = enum {
             .type_mismatch => "42804",
             .column_count_mismatch, .invalid_expression, .star_not_allowed => "42601",
             .not_supported => "0A000",
+            .system_table => "42501",
         };
     }
 };
@@ -376,6 +380,10 @@ pub const Analyzer = struct {
     }
 
     fn noteMissingTable(self: *Analyzer, name: []const u8) void {
+        if (system_catalog.has(name)) {
+            const text = "permission denied: \"{s}\" is a system catalog";
+            return self.addErrorAt(name, .system_table, text, .{name});
+        }
         self.addErrorAt(name, .table_not_found, "relation \"{s}\" does not exist", .{name});
     }
 
@@ -1286,7 +1294,8 @@ pub const Analyzer = struct {
         }
 
         // Check that table doesn't already exist (unless IF NOT EXISTS)
-        if (!stmt.if_not_exists and self.schema.tableExists(stmt.name)) {
+        const is_there = self.schema.tableExists(stmt.name) or system_catalog.has(stmt.name);
+        if (is_there and !stmt.if_not_exists) {
             const text = "relation \"{s}\" already exists";
             self.addErrorAt(stmt.name, .table_exists, text, .{stmt.name});
         }

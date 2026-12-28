@@ -1,0 +1,1083 @@
+//! The rows of the tables of `pg_catalog`, from the objects of a `system_catalog.Snapshot`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const ColumnInfo = catalog.ColumnInfo;
+const Constraint = catalog.Constraint;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const settings = @import("../config/parameters.zig");
+const system_catalog = @import("system_catalog.zig");
+const Counter = system_catalog.Counter;
+const Relation = system_catalog.Relation;
+const Schema = system_catalog.Schema;
+const Snapshot = system_catalog.Snapshot;
+const system_operators = @import("system_operators.zig");
+const system_tables = @import("system_tables.zig");
+const Id = system_tables.Id;
+const system_text = @import("system_text.zig");
+const system_types = @import("system_types.zig");
+const typing = @import("typing.zig");
+const Value = @import("executor.zig").Value;
+
+/// The arena of the snapshot owns the result.
+pub fn make(snapshot: *Snapshot, id: Id) EngineError![]const []const Value {
+    var rows: Rows = .{ .snapshot = snapshot, .arena = snapshot.arena.allocator() };
+    rows.fill(id) catch |err| return Database.catalogError(err);
+    return rows.list.items;
+}
+
+const Rows = struct {
+    snapshot: *Snapshot,
+    arena: Allocator,
+    list: std.ArrayList([]const Value) = .empty,
+
+    fn fill(self: *Rows, id: Id) !void {
+        switch (id) {
+            .pg_am => try self.addAccessMethods(),
+            .pg_opclass => try self.addOperatorClasses(),
+            .pg_opfamily => try self.addOperatorFamilies(),
+            .pg_attrdef => try self.addDefaults(),
+            .pg_attribute => try self.addAttributes(),
+            .pg_auth_members => try self.addMembers(),
+            .pg_class => try self.addClasses(),
+            .pg_collation => try self.addCollations(),
+            .pg_constraint => try self.addConstraints(),
+            .pg_database => try self.addDatabase(),
+            .pg_depend => try self.addDependencies(),
+            .pg_description => try self.addDescriptions(),
+            .pg_enum => try self.addLabels(),
+            .pg_index => try self.addIndexes(),
+            .pg_language => try self.addLanguages(),
+            .pg_namespace => try self.addSchemas(),
+            .pg_policy => try self.addPolicies(),
+            .pg_proc => try self.addFunctions(),
+            .pg_roles => try self.addRoles(),
+            .pg_sequence => try self.addSequences(),
+            .pg_settings => try self.addSettings(),
+            .pg_tablespace => {
+                for ([_][]const u8{ "pg_default", "pg_global" }, 1663..) |name, number| {
+                    try self.add(.pg_tablespace, .{
+                        .oid = number,
+                        .spcname = name,
+                        .spcowner = system_catalog.owner,
+                    });
+                }
+            },
+            .pg_trigger => try self.addTriggers(),
+            .pg_type => try self.addTypes(),
+            // There are no such objects here.
+            .pg_cast,
+            .pg_conversion,
+            .pg_event_trigger,
+            .pg_extension,
+            .pg_foreign_data_wrapper,
+            .pg_foreign_server,
+            .pg_foreign_table,
+            .pg_inherits,
+            .pg_operator,
+            .pg_partitioned_table,
+            .pg_publication,
+            .pg_publication_namespace,
+            .pg_publication_rel,
+            .pg_range,
+            .pg_rewrite,
+            .pg_shdescription,
+            .pg_statistic_ext,
+            .pg_ts_config,
+            .pg_ts_dict,
+            .pg_ts_parser,
+            .pg_ts_template,
+            => {},
+        }
+    }
+
+    /// Adds a row. `fields` has the columns that are not NULL, 0, false or empty.
+    fn add(self: *Rows, comptime id: Id, fields: anytype) Allocator.Error!void {
+        const table = &system_tables.tables[@backingInt(id)];
+        const Fields = @TypeOf(fields);
+        comptime {
+            @setEvalBranchQuota(20_000);
+            for (@typeInfo(Fields).@"struct".field_names) |name| {
+                if (catalog.placeOf(table.columns, name) == null) @compileError(name);
+            }
+        }
+        const values = try self.arena.alloc(Value, table.columns.len);
+        inline for (table.columns, table.nullable, values) |column, is_nullable, *value| {
+            value.* = if (@hasField(Fields, column.name))
+                try self.valueOf(@field(fields, column.name))
+            else if (is_nullable)
+                .null_value
+            else
+                emptyValue(&column);
+        }
+        try self.list.append(self.arena, values);
+    }
+
+    fn emptyValue(column: *const ColumnInfo) Value {
+        return switch (column.column_type) {
+            .integer => .{ .integer = 0 },
+            .real => .{ .real = 0 },
+            .boolean => .{ .boolean = false },
+            .text => .{ .text = "" },
+            .blob => .{ .blob = "" },
+            .array => .{ .array = &.{} },
+            else => .null_value,
+        };
+    }
+
+    fn valueOf(self: *Rows, from: anytype) Allocator.Error!Value {
+        const From = @TypeOf(from);
+        switch (@typeInfo(From)) {
+            .int, .comptime_int => return .{ .integer = @intCast(from) },
+            .float, .comptime_float => return .{ .real = from },
+            .bool => return .{ .boolean = from },
+            .optional => return if (from) |value| self.valueOf(value) else .null_value,
+            .@"enum" => return .{ .integer = @backingInt(from) },
+            .pointer => |pointer| {
+                if (From == []const Value) return .{ .array = from };
+                if (pointer.size == .one) return .{ .text = from };
+                if (pointer.child == u8) return .{ .text = from };
+                const elements = try self.arena.alloc(Value, from.len);
+                for (elements, from) |*to, element| to.* = try self.valueOf(element);
+                return .{ .array = elements };
+            },
+            else => comptime unreachable,
+        }
+    }
+
+    // ── Relations ──
+
+    fn addClasses(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| switch (relation.kind) {
+            .table => try self.addTableClass(relation),
+            .index => |index| try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.name,
+                .relnamespace = relation.schema,
+                .relowner = system_catalog.owner,
+                .relam = methodNumber(index.info),
+                .relfilenode = index.info.root_page_id,
+                .relkind = "i",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = index.info.columnCount() + index.info.included_columns.len,
+                .relispopulated = true,
+            }),
+            .view => |view| try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.name,
+                .relnamespace = relation.schema,
+                .relowner = system_catalog.owner,
+                .relkind = "v",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = view.columns.len,
+                // PostgreSQL keeps the query of a view as a rule.
+                .relhasrules = true,
+                .relhastriggers = try self.hasTriggers(relation.name),
+                .relispopulated = true,
+            }),
+            .sequence => try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.name,
+                .relnamespace = relation.schema,
+                .relowner = system_catalog.owner,
+                .relkind = "S",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = 3,
+                .reltuples = 1.0,
+                .relispopulated = true,
+            }),
+            .system_view => |view| try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.name,
+                .relnamespace = relation.schema,
+                .relowner = system_catalog.owner,
+                .relkind = "v",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = view.columns.len,
+                .relispopulated = true,
+            }),
+            .system => |table| try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.name,
+                .relnamespace = relation.schema,
+                .relowner = system_catalog.owner,
+                .relam = heap,
+                .reltuples = -1.0,
+                .relkind = if (table.isView()) "v" else "r",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = table.columns.len,
+                .relispopulated = true,
+            }),
+        };
+    }
+
+    fn addTableClass(self: *Rows, relation: *const Relation) !void {
+        const table = relation.kind.table;
+        const statistics = try self.snapshot.catalog.getTableStats(table.name);
+        var checks_count: usize = 0;
+        for (table.constraints) |constraint| {
+            checks_count += @intFromBool(constraint.rule == .check);
+        }
+        const has_keys = for (table.constraints) |constraint| {
+            if (constraint.rule == .foreign_key) break true;
+        } else table.children.len > 0;
+        try self.add(.pg_class, .{
+            .oid = relation.number,
+            .relname = relation.name,
+            .relnamespace = relation.schema,
+            .relowner = system_catalog.owner,
+            .relam = heap,
+            .relfilenode = table.data_root_page_id,
+            .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
+            .relkind = "r",
+            .relpersistence = "p",
+            .relreplident = "d",
+            .relhasindex = table.indexes.len > 0,
+            .relnatts = table.columns.len,
+            .relchecks = checks_count,
+            // As in PostgreSQL, a foreign key is kept by triggers.
+            .relhastriggers = has_keys or try self.hasTriggers(table.name),
+            .relrowsecurity = try self.snapshot.catalog.isRLSEnabled(table.name),
+            .relispopulated = true,
+        });
+    }
+
+    fn hasTriggers(self: *Rows, name: []const u8) !bool {
+        const names = try self.snapshot.catalog.listTriggersForTable(self.arena, name);
+        return names.len > 0;
+    }
+
+    fn addAttributes(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| switch (relation.kind) {
+            .table => |table| for (table.columns, 1..) |*column, number| {
+                const identity = column.numbering.identity;
+                try self.addAttribute(relation.number, number, column.name, .ofColumn(column), .{
+                    .is_not_null = column.flags.not_null,
+                    .has_default = system_text.hasDefault(column),
+                    .identity = if (identity) |kind| switch (kind) {
+                        .always => "a",
+                        .by_default => "d",
+                    } else "",
+                    .generated = if (column.flags.is_generated) "s" else "",
+                });
+            },
+            .index => |index| {
+                const info = index.info;
+                for (0..info.columnCount()) |i| {
+                    const column = &index.table.columns[info.columnAt(i)];
+                    try self.addAttribute(
+                        relation.number,
+                        i + 1,
+                        column.name,
+                        .ofColumn(column),
+                        .{},
+                    );
+                }
+                for (info.included_columns, info.columnCount() + 1..) |name, number| {
+                    const place = index.table.columnIndex(name) orelse continue;
+                    const column = &index.table.columns[place];
+                    try self.addAttribute(relation.number, number, name, .ofColumn(column), .{});
+                }
+            },
+            .view => |view| for (view.columns, 1..) |*column, number| {
+                try self.addAttribute(relation.number, number, column.name, column.type, .{});
+            },
+            .sequence => {
+                const number = relation.number;
+                const bigint: cast.Target = .{ .column_type = .integer };
+                try self.addAttribute(number, 1, "last_value", bigint, .{ .is_not_null = true });
+                try self.addAttribute(number, 2, "log_cnt", bigint, .{ .is_not_null = true });
+                const boolean: cast.Target = .{ .column_type = .boolean };
+                try self.addAttribute(number, 3, "is_called", boolean, .{ .is_not_null = true });
+            },
+            .system_view => {
+                var tree: ast.AstArena = .init(self.arena); // Goes with the arena.
+                const source = self.snapshot.db.typeSource();
+                const columns = try typing.columnsOfView(&tree, source, relation.name);
+                for (columns, 1..) |column, i| {
+                    try self.addAttribute(relation.number, i, column.name, column.type, .{});
+                }
+            },
+            .system => |table| for (table.columns, table.nullable, 1..) |*column, can_be_null, i| {
+                try self.addAttribute(relation.number, i, column.name, .ofColumn(column), .{
+                    .is_not_null = !can_be_null,
+                });
+            },
+        };
+    }
+
+    const AttributeFlags = struct {
+        is_not_null: bool = false,
+        has_default: bool = false,
+        identity: []const u8 = "",
+        generated: []const u8 = "",
+    };
+
+    fn addAttribute(
+        self: *Rows,
+        relation: u32,
+        number: usize,
+        name: []const u8,
+        target: cast.Target,
+        flags: AttributeFlags,
+    ) !void {
+        // PostgreSQL gives a view a TEXT where nothing says what a value is.
+        const found = self.snapshot.typeNumber(target);
+        const type_number = if (found == 0) system_types.text else found;
+        const shape: Shape = .of(type_number);
+        try self.add(.pg_attribute, .{
+            .attrelid = relation,
+            .attname = name,
+            .atttypid = type_number,
+            .attlen = shape.size,
+            .attnum = number,
+            .attcacheoff = -1,
+            .atttypmod = system_types.limitsOf(target),
+            .attndims = @intFromBool(target.column_type == .array and !target.isVector()),
+            .attbyval = shape.is_by_value,
+            .attalign = shape.alignment,
+            .attstorage = shape.storage,
+            .attnotnull = flags.is_not_null,
+            .atthasdef = flags.has_default,
+            .attidentity = flags.identity,
+            .attgenerated = flags.generated,
+            .attislocal = true,
+            .attstattarget = -1,
+            .attcollation = shape.collation,
+        });
+    }
+
+    fn addDefaults(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table) continue;
+            const table = relation.kind.table;
+            for (table.columns, 1..) |*column, number| {
+                const text = try system_text.defaultOf(self.snapshot, table, column) orelse
+                    continue;
+                try self.add(.pg_attrdef, .{
+                    .oid = try self.snapshot.numberFor("default", table.name, column.name),
+                    .adrelid = relation.number,
+                    .adnum = number,
+                    .adbin = text,
+                });
+            }
+        }
+    }
+
+    // ── Indexes and constraints ──
+
+    fn addIndexes(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .index) continue;
+            const table = relation.kind.index.table;
+            const index = relation.kind.index.info;
+            const key_count = index.columnCount();
+            const count = key_count + index.included_columns.len;
+            const places = try self.arena.alloc(u32, count);
+            for (places[0..key_count], 0..) |*place, i| place.* = index.columnAt(i) + 1;
+            for (places[key_count..], index.included_columns) |*place, name| {
+                place.* = (table.columnIndex(name) orelse 0) + 1;
+            }
+            const collations = try self.arena.alloc(u32, key_count);
+            const classes = try self.arena.alloc(u32, key_count);
+            for (collations, classes, places[0..key_count]) |*collation, *class, place| {
+                const target: cast.Target = .ofColumn(&table.columns[place - 1]);
+                const type_number = self.snapshot.typeNumber(target);
+                collation.* = Shape.of(type_number).collation;
+                class.* = system_operators.numberFor(index.index_type, type_number);
+            }
+            const options = try self.arena.alloc(u32, key_count);
+            @memset(options, 0);
+            const constraint = table.findConstraint(index.index_name);
+            const is_deferrable = if (constraint) |found| found.flags.is_deferrable else false;
+            try self.add(.pg_index, .{
+                .indexrelid = relation.number,
+                .indrelid = relation.kind.index.table_number,
+                .indnatts = count,
+                .indnkeyatts = key_count,
+                .indisunique = index.is_unique,
+                .indisprimary = if (constraint) |found| found.rule == .primary_key else false,
+                .indimmediate = !is_deferrable,
+                .indisvalid = index.state == .valid,
+                .indisready = index.state == .valid,
+                .indislive = true,
+                .indkey = places,
+                .indcollation = collations,
+                .indclass = classes,
+                .indoption = options,
+            });
+        }
+    }
+
+    fn addConstraints(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table) continue;
+            const table = relation.kind.table;
+            for (table.constraints) |*constraint| {
+                try self.addConstraint(relation, constraint);
+            }
+        }
+    }
+
+    fn addConstraint(
+        self: *Rows,
+        relation: *const Relation,
+        constraint: *const Constraint,
+    ) !void {
+        const snapshot = self.snapshot;
+        const table = relation.kind.table;
+        const number = try constraintNumber(snapshot, table.name, constraint.name);
+        const flags = constraint.flags;
+        switch (constraint.rule) {
+            .primary_key, .unique => |names| {
+                const index = snapshot.findRelation(constraint.name);
+                try self.add(.pg_constraint, .{
+                    .oid = number,
+                    .conname = constraint.name,
+                    .connamespace = Schema.public,
+                    .contype = if (constraint.rule == .primary_key) "p" else "u",
+                    .condeferrable = flags.is_deferrable,
+                    .condeferred = flags.is_deferred,
+                    .convalidated = true,
+                    .conrelid = relation.number,
+                    .conindid = if (index) |found| found.number else 0,
+                    .conislocal = true,
+                    .connoinherit = true,
+                    .conkey = try self.placesOf(table, names),
+                });
+            },
+            .check => |sql| try self.add(.pg_constraint, .{
+                .oid = number,
+                .conname = constraint.name,
+                .connamespace = Schema.public,
+                .contype = "c",
+                .convalidated = !flags.is_not_valid,
+                .conrelid = relation.number,
+                .conislocal = true,
+                .conkey = try system_text.columnsIn(self.arena, table, sql),
+                .conbin = sql,
+            }),
+            .foreign_key => |*key| {
+                const parent = snapshot.findRelation(key.parent) orelse return;
+                if (parent.kind != .table) return;
+                const places = try self.placesOf(parent.kind.table, key.parent_columns);
+                try self.add(.pg_constraint, .{
+                    .oid = number,
+                    .conname = constraint.name,
+                    .connamespace = Schema.public,
+                    .contype = "f",
+                    .condeferrable = flags.is_deferrable,
+                    .condeferred = flags.is_deferred,
+                    .convalidated = !flags.is_not_valid,
+                    .conrelid = relation.number,
+                    .conindid = indexWith(snapshot, parent.kind.table, places),
+                    .confrelid = parent.number,
+                    .confupdtype = actionLetter(key.on_update),
+                    .confdeltype = actionLetter(key.on_delete),
+                    .confmatchtype = "s",
+                    .conislocal = true,
+                    .connoinherit = true,
+                    .conkey = try self.placesOf(table, key.columns),
+                    .confkey = places,
+                });
+            },
+        }
+    }
+
+    /// The numbers of columns, which begin at 1.
+    fn placesOf(
+        self: *Rows,
+        table: *const catalog.TableInfo,
+        names: []const []const u8,
+    ) Allocator.Error![]const u16 {
+        const places = try self.arena.alloc(u16, names.len);
+        for (places, names) |*place, name| place.* = (table.columnIndex(name) orelse 0) + 1;
+        return places;
+    }
+
+    /// The index that a foreign key needs in the other table.
+    fn indexWith(
+        snapshot: *const Snapshot,
+        table: *const catalog.TableInfo,
+        places: []const u16,
+    ) u32 {
+        for (table.indexes) |*index| {
+            if (!index.allowsOne() or index.columnCount() != places.len) continue;
+            const has_all = for (places) |place| {
+                if (!index.hasColumn(place - 1)) break false;
+            } else true;
+            if (has_all) return snapshot.findRelation(index.index_name).?.number;
+        }
+        return 0;
+    }
+
+    fn actionLetter(action: ast.ForeignKeyAction) []const u8 {
+        return switch (action) {
+            .no_action => "a",
+            .restrict => "r",
+            .cascade => "c",
+            .set_null => "n",
+            .set_default => "d",
+        };
+    }
+
+    // ── Sequences ──
+
+    fn addSequences(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .sequence) continue;
+            const sequence = &relation.kind.sequence.sequence;
+            try self.add(.pg_sequence, .{
+                .seqrelid = relation.number,
+                .seqtypid = @as(u32, switch (sequence.type) {
+                    .smallint => system_types.int2,
+                    .integer => system_types.int4,
+                    .bigint => system_types.int8,
+                }),
+                .seqstart = sequence.start,
+                .seqincrement = sequence.increment,
+                .seqmax = sequence.max,
+                .seqmin = sequence.min,
+                .seqcache = 1,
+                .seqcycle = sequence.cycles,
+            });
+        }
+    }
+
+    /// Which sequence goes with which column, and which index with which constraint.
+    fn addDependencies(self: *Rows) !void {
+        const class_table = numberOfTable(.pg_class);
+        for (self.snapshot.relations.values()) |*relation| switch (relation.kind) {
+            .sequence => |counter| {
+                const owner = counter.sequence.owner orelse continue;
+                const table = self.snapshot.findRelation(owner.table) orelse continue;
+                if (table.kind != .table) continue;
+                const columns = table.kind.table.columns;
+                const place = catalog.placeOf(columns, owner.column) orelse continue;
+                try self.add(.pg_depend, .{
+                    .classid = class_table,
+                    .objid = relation.number,
+                    .refclassid = class_table,
+                    .refobjid = table.number,
+                    .refobjsubid = place + 1,
+                    .deptype = if (columns[place].numbering.identity == null) "a" else "i",
+                });
+            },
+            .index => |index| {
+                if (!index.table.isOfConstraint(index.info)) continue;
+                try self.add(.pg_depend, .{
+                    .classid = class_table,
+                    .objid = relation.number,
+                    .refclassid = numberOfTable(.pg_constraint),
+                    .refobjid = try constraintNumber(
+                        self.snapshot,
+                        index.table.name,
+                        index.info.index_name,
+                    ),
+                    .deptype = "i",
+                });
+            },
+            else => {},
+        };
+    }
+
+    // ── Comments ──
+
+    fn addDescriptions(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind == .system or relation.kind == .system_view) continue;
+            try self.addDescription(relation, 0, "");
+            if (relation.kind != .table) continue;
+            for (relation.kind.table.columns, 1..) |*column, number| {
+                try self.addDescription(relation, number, column.name);
+            }
+        }
+    }
+
+    fn addDescription(
+        self: *Rows,
+        relation: *const Relation,
+        number: usize,
+        column: []const u8,
+    ) !void {
+        const own_catalog = &self.snapshot.catalog;
+        const text = try own_catalog.getComment(self.arena, relation.name, column) orelse return;
+        try self.add(.pg_description, .{
+            .objoid = relation.number,
+            .classoid = numberOfTable(.pg_class),
+            .objsubid = number,
+            .description = text,
+        });
+    }
+
+    // ── Types ──
+
+    fn addTypes(self: *Rows) !void {
+        for (&system_types.types) |*each| {
+            const functions = system_text.ownFunctionNumber(each.name);
+            try self.add(.pg_type, .{
+                .oid = each.number,
+                .typname = each.name,
+                .typnamespace = Schema.pg_catalog,
+                .typowner = system_catalog.owner,
+                .typlen = each.size,
+                .typbyval = each.isByValue(),
+                .typtype = if (each.isPseudo()) "p" else "b",
+                .typcategory = try self.arena.dupe(u8, &.{each.category}),
+                .typispreferred = each.isPreferred(),
+                .typisdefined = true,
+                .typdelim = ",",
+                .typelem = each.element(),
+                .typarray = each.array,
+                .typinput = functions,
+                .typoutput = functions + 1,
+                .typreceive = functions + 2,
+                .typsend = functions + 3,
+                .typalign = try self.arena.dupe(u8, &.{each.alignment}),
+                .typstorage = each.storage(),
+                .typtypmod = -1,
+                .typcollation = Shape.of(each.number).collation,
+            });
+        }
+        for (&system_types.types) |*each| {
+            if (each.array == 0) continue;
+            const name = try std.mem.concat(self.arena, u8, &.{ "_", each.name });
+            try self.addArrayType(each.array, name, .pg_catalog, each.number);
+        }
+        for (self.snapshot.types.values()) |*own| {
+            const functions = system_text.ownFunctionNumber("enum");
+            const name = own.enumeration.name;
+            try self.add(.pg_type, .{
+                .oid = own.number,
+                .typname = name,
+                .typnamespace = Schema.public,
+                .typowner = system_catalog.owner,
+                .typlen = 4,
+                .typbyval = true,
+                .typtype = "e",
+                .typcategory = "E",
+                .typisdefined = true,
+                .typdelim = ",",
+                .typarray = own.array,
+                .typinput = functions,
+                .typoutput = functions + 1,
+                .typreceive = functions + 2,
+                .typsend = functions + 3,
+                .typalign = "i",
+                .typstorage = "p",
+                .typtypmod = -1,
+            });
+            const array_name = try std.mem.concat(self.arena, u8, &.{ "_", name });
+            try self.addArrayType(own.array, array_name, .public, own.number);
+        }
+    }
+
+    fn addArrayType(
+        self: *Rows,
+        number: u32,
+        name: []const u8,
+        schema: Schema,
+        element: u32,
+    ) !void {
+        const functions = system_text.ownFunctionNumber("array");
+        try self.add(.pg_type, .{
+            .oid = number,
+            .typname = name,
+            .typnamespace = schema,
+            .typowner = system_catalog.owner,
+            .typlen = -1,
+            .typtype = if (element == system_types.record) "p" else "b",
+            .typcategory = "A",
+            .typisdefined = true,
+            .typdelim = ",",
+            .typelem = element,
+            .typinput = functions,
+            .typoutput = functions + 1,
+            .typreceive = functions + 2,
+            .typsend = functions + 3,
+            .typalign = "i",
+            .typstorage = "x",
+            .typtypmod = -1,
+            .typcollation = Shape.of(element).collation,
+        });
+    }
+
+    fn addLabels(self: *Rows) !void {
+        for (self.snapshot.types.values()) |*own| {
+            const name = own.enumeration.name;
+            for (own.enumeration.labels, 1..) |label, place| try self.add(.pg_enum, .{
+                .oid = try self.snapshot.numberFor("label", name, label.text),
+                .enumtypid = own.number,
+                .enumsortorder = @as(f64, @floatFromInt(place)),
+                .enumlabel = label.text,
+            });
+        }
+    }
+
+    // ── Functions, triggers and policies ──
+
+    fn addFunctions(self: *Rows) !void {
+        for (0..system_text.own_function_count) |place| {
+            const number, const name = try system_text.ownFunctionAt(self.arena, place);
+            try self.add(.pg_proc, .{
+                .oid = number,
+                .proname = name,
+                .pronamespace = Schema.pg_catalog,
+                .proowner = system_catalog.owner,
+                .prolang = internal_language,
+                .procost = 1.0,
+                .prokind = "f",
+                .proisstrict = true,
+                .provolatile = "i",
+                .proparallel = "s",
+                .pronargs = 1,
+                .prorettype = system_types.text,
+                .prosrc = name,
+            });
+        }
+        for (self.snapshot.functions.values()) |*function| {
+            const info = &function.info;
+            const types = try self.arena.alloc(u32, info.parameters.len);
+            const names = try self.arena.alloc([]const u8, info.parameters.len);
+            for (types, names, info.parameters) |*number, *name, *parameter| {
+                number.* = system_types.numberOf(.fromAst(parameter.data_type, .{})) orelse 0;
+                name.* = parameter.name;
+            }
+            const returned: u32 = switch (info.return_type) {
+                .scalar, .setof => |data_type| number: {
+                    break :number system_types.numberOf(.fromAst(data_type, .{})) orelse 0;
+                },
+                .table => system_types.record,
+            };
+            try self.add(.pg_proc, .{
+                .oid = function.number,
+                .proname = info.name,
+                .pronamespace = Schema.public,
+                .proowner = system_catalog.owner,
+                .prolang = sql_language,
+                .procost = 100.0,
+                .prorows = @as(f64, if (info.return_type == .scalar) 0 else 1000),
+                .prokind = "f",
+                .proretset = info.return_type != .scalar,
+                .provolatile = switch (info.volatility) {
+                    .immutable => "i",
+                    .stable => "s",
+                    .vol => "v",
+                },
+                .proparallel = "u",
+                .pronargs = types.len,
+                .prorettype = returned,
+                .proargtypes = types,
+                .proargnames = if (names.len == 0) null else @as(?[]const []const u8, names),
+                .prosrc = info.body,
+            });
+        }
+    }
+
+    fn addTriggers(self: *Rows) !void {
+        const own_catalog = &self.snapshot.catalog;
+        for (try own_catalog.listEntries(self.arena, .trigger)) |entry| {
+            const info = try own_catalog.getTrigger(entry.name);
+            defer info.deinit();
+            const relation = self.snapshot.findRelation(info.table_name) orelse continue;
+            try self.add(.pg_trigger, .{
+                .oid = try self.snapshot.numberFor("trigger", entry.name, ""),
+                .tgrelid = relation.number,
+                .tgname = entry.name,
+                .tgtype = triggerBits(&info),
+                .tgenabled = if (info.enabled) "O" else "D",
+                .tgqual = if (info.when_condition) |sql|
+                    @as(?[]const u8, try self.arena.dupe(u8, sql))
+                else
+                    null,
+            });
+        }
+    }
+
+    fn triggerBits(info: *const catalog.Catalog.TriggerInfo) u16 {
+        const level: u16 = if (info.level == .row) 1 else 0;
+        const timing: u16 = switch (info.timing) {
+            .before => 2,
+            .after => 0,
+            .instead_of => 64,
+        };
+        const event: u16 = switch (info.event) {
+            .insert => 4,
+            .delete => 8,
+            .update => 16,
+            .truncate => 32,
+        };
+        return level | timing | event;
+    }
+
+    fn addPolicies(self: *Rows) !void {
+        const own_catalog = &self.snapshot.catalog;
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table) continue;
+            const names = try own_catalog.listPoliciesForTable(self.arena, relation.name);
+            for (names) |name| {
+                const info = try own_catalog.getPolicy(relation.name, name);
+                defer info.deinit();
+                try self.add(.pg_policy, .{
+                    .oid = try self.snapshot.numberFor("policy", relation.name, name),
+                    .polname = name,
+                    .polrelid = relation.number,
+                    .polcmd = switch (info.command) {
+                        .all => "*",
+                        .select => "r",
+                        .insert => "a",
+                        .update => "w",
+                        .delete => "d",
+                    },
+                    .polpermissive = info.policy_type == .permissive,
+                    .polroles = @as([]const u32, &.{0}), // Everybody.
+                    .polqual = try self.copyOf(info.using_expr),
+                    .polwithcheck = try self.copyOf(info.with_check_expr),
+                });
+            }
+        }
+    }
+
+    fn copyOf(self: *Rows, text: ?[]const u8) Allocator.Error!?[]const u8 {
+        return if (text) |found| try self.arena.dupe(u8, found) else null;
+    }
+
+    // ── Roles ──
+
+    fn addRoles(self: *Rows) !void {
+        try self.add(.pg_roles, .{
+            .rolname = system_catalog.own_name,
+            .rolsuper = true,
+            .rolinherit = true,
+            .rolcreaterole = true,
+            .rolcreatedb = true,
+            .rolcanlogin = true,
+            .rolreplication = true,
+            .rolconnlimit = -1,
+            .rolpassword = "********",
+            .rolbypassrls = false,
+            .oid = system_catalog.owner,
+        });
+        var entries = self.snapshot.roles.iterator();
+        while (entries.next()) |entry| try self.add(.pg_roles, .{
+            .rolname = entry.value_ptr.name,
+            .rolsuper = entry.value_ptr.superuser,
+            .rolinherit = entry.value_ptr.inherit,
+            .rolcreaterole = entry.value_ptr.createrole,
+            .rolcreatedb = entry.value_ptr.createdb,
+            .rolcanlogin = entry.value_ptr.login,
+            .rolreplication = false,
+            .rolconnlimit = -1,
+            .rolpassword = "********",
+            .rolbypassrls = false,
+            .oid = entry.key_ptr.*,
+        });
+    }
+
+    fn addMembers(self: *Rows) !void {
+        for (self.snapshot.roles.keys(), self.snapshot.roles.values()) |number, *role| {
+            const members = try self.snapshot.catalog.getRoleMembers(self.arena, role.name);
+            for (members) |name| try self.add(.pg_auth_members, .{
+                .oid = try self.snapshot.numberFor("member", role.name, name),
+                .roleid = number,
+                .member = system_text.roleNamed(self.snapshot, name) orelse continue,
+                .grantor = system_catalog.owner,
+                .inherit_option = true,
+                .set_option = true,
+            });
+        }
+    }
+
+    // ── What is the same in every database ──
+
+    fn addSchemas(self: *Rows) !void {
+        for (std.enums.values(Schema)) |schema| try self.add(.pg_namespace, .{
+            .oid = schema,
+            .nspname = @tagName(schema),
+            .nspowner = system_catalog.owner,
+        });
+    }
+
+    fn addDatabase(self: *Rows) !void {
+        try self.add(.pg_database, .{
+            .oid = 5,
+            .datname = system_catalog.own_name,
+            .datdba = system_catalog.owner,
+            .encoding = utf8,
+            .datlocprovider = "c",
+            .datallowconn = true,
+            .datconnlimit = -1,
+            .dattablespace = 1663,
+            .datcollate = "C",
+            .datctype = "C",
+        });
+    }
+
+    fn addAccessMethods(self: *Rows) !void {
+        try self.add(.pg_am, .{ .oid = heap, .amname = "heap", .amtype = "t" });
+        for (std.enums.values(catalog.IndexType)) |index_type| try self.add(.pg_am, .{
+            .oid = numberOfMethod(index_type),
+            .amname = @tagName(index_type),
+            .amtype = "i",
+        });
+    }
+
+    fn addOperatorClasses(self: *Rows) !void {
+        for (&system_operators.classes) |*class| try self.add(.pg_opclass, .{
+            .oid = class.number,
+            .opcmethod = numberOfMethod(class.method),
+            .opcname = class.name,
+            .opcnamespace = Schema.pg_catalog,
+            .opcowner = system_catalog.owner,
+            .opcfamily = class.family_number,
+            .opcintype = class.of_type,
+            .opcdefault = class.isDefault(),
+            .opckeytype = class.key_type,
+        });
+    }
+
+    fn addOperatorFamilies(self: *Rows) !void {
+        for (&system_operators.classes) |*class| {
+            if (!class.isFirstOfFamily()) continue;
+            try self.add(.pg_opfamily, .{
+                .oid = class.family_number,
+                .opfmethod = numberOfMethod(class.method),
+                .opfname = class.family,
+                .opfnamespace = Schema.pg_catalog,
+                .opfowner = system_catalog.owner,
+            });
+        }
+    }
+
+    fn addCollations(self: *Rows) !void {
+        const collations = [_]struct { u32, []const u8, []const u8, ?[]const u8 }{
+            .{ 100, "default", "d", null },
+            .{ 950, "C", "c", "C" },
+            .{ 951, "POSIX", "c", "POSIX" },
+        };
+        for (collations) |collation| try self.add(.pg_collation, .{
+            .oid = collation[0],
+            .collname = collation[1],
+            .collnamespace = Schema.pg_catalog,
+            .collowner = system_catalog.owner,
+            .collprovider = collation[2],
+            .collisdeterministic = true,
+            .collencoding = -1,
+            .collcollate = collation[3],
+            .collctype = collation[3],
+        });
+    }
+
+    fn addLanguages(self: *Rows) !void {
+        try self.add(.pg_language, .{
+            .oid = internal_language,
+            .lanname = "internal",
+            .lanowner = system_catalog.owner,
+        });
+        try self.add(.pg_language, .{
+            .oid = sql_language,
+            .lanname = "sql",
+            .lanowner = system_catalog.owner,
+            .lanpltrusted = true,
+        });
+    }
+
+    fn addSettings(self: *Rows) !void {
+        const db = self.snapshot.db;
+        for (&settings.all) |*definition| {
+            const value = db.settingValue(definition.name) orelse continue;
+            try self.add(.pg_settings, .{
+                .name = definition.name,
+                .setting = try self.arena.dupe(u8, value),
+                .category = "Silica",
+                .short_desc = definition.description,
+                .context = "user",
+                .vartype = "string",
+                .source = "default",
+                .boot_val = definition.default,
+                .reset_val = definition.default,
+                .pending_restart = false,
+            });
+        }
+    }
+};
+
+/// How PostgreSQL has a value of a type in memory.
+const Shape = struct {
+    size: i16,
+    alignment: []const u8,
+    collation: u32,
+    storage: []const u8,
+    is_by_value: bool,
+
+    fn of(type_number: u32) Shape {
+        const found = system_types.find(type_number) orelse return .{
+            .size = 4,
+            .alignment = "i",
+            .collation = 0,
+            .storage = "p",
+            .is_by_value = true,
+        };
+        const collation: u32 = switch (found.type.number) {
+            system_types.name => 950,
+            else => if (found.type.hasCollation()) 100 else 0,
+        };
+        return .{
+            .size = if (found.is_array) -1 else found.type.size,
+            .alignment = if (found.is_array) "i" else switch (found.type.alignment) {
+                'c' => "c",
+                's' => "s",
+                'i' => "i",
+                'd' => "d",
+                else => unreachable,
+            },
+            .collation = collation,
+            .storage = if (found.is_array) "x" else found.type.storage(),
+            .is_by_value = !found.is_array and found.type.isByValue(),
+        };
+    }
+};
+
+/// The access method of tables.
+const heap = 2;
+const internal_language = 12;
+const sql_language = 14;
+/// The number of the encoding.
+const utf8 = 6;
+
+fn methodNumber(index: *const catalog.IndexInfo) u32 {
+    return numberOfMethod(index.index_type);
+}
+
+fn numberOfMethod(index_type: catalog.IndexType) u32 {
+    return switch (index_type) {
+        .btree => 403,
+        .hash => 405,
+        .gist => 783,
+        .gin => 2742,
+    };
+}
+
+pub fn numberOfTable(id: Id) u32 {
+    return system_tables.tables[@backingInt(id)].number;
+}
+
+pub fn constraintNumber(
+    snapshot: *Snapshot,
+    table: []const u8,
+    name: []const u8,
+) Allocator.Error!u32 {
+    return snapshot.numberFor("constraint", table, name);
+}

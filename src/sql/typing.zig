@@ -24,6 +24,10 @@ const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const rewrite = @import("rewrite.zig");
+const system_function = @import("system_function.zig");
+const system_tables = @import("system_tables.zig");
+const system_text = @import("system_text.zig");
+const system_types = @import("system_types.zig");
 const Target = cast.Target;
 const with_query = @import("with_query.zig");
 
@@ -110,7 +114,24 @@ pub fn describe(
         .source = source,
         .parameters = parameters,
     };
-    return .{ .columns = try typing.statement(stmt), .parameters = parameters };
+    const columns = try typing.statement(stmt);
+    if (stmt != .select or !hasNamedNumbers(columns)) {
+        return .{ .columns = columns, .parameters = parameters };
+    }
+    const shown = try arena.allocator().dupe(Column, columns.?);
+    for (shown) |*column| {
+        if (system_function.textFunction(column.type) == null) continue;
+        const is_list = column.type.column_type == .array and !column.type.isVector();
+        column.type = if (is_list) arrayOf(plain(.text)) else plain(.text);
+    }
+    return .{ .columns = shown, .parameters = parameters };
+}
+
+/// Whether a column has a type such as `regclass`, of which a client gets a text.
+fn hasNamedNumbers(columns: ?[]const Column) bool {
+    return for (columns orelse return false) |*column| {
+        if (system_function.textFunction(column.type) != null) break true;
+    } else false;
 }
 
 /// A statement in which values that share a place have the same type: the results of a CASE, the
@@ -139,8 +160,10 @@ pub fn shareTypes(
         .shared = &shared,
         .outer = .{ .columns = known.outer },
     };
-    _ = try typing.statement(stmt);
-    return rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
+    const columns = try typing.statement(stmt);
+    const typed = try rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
+    if (typed != .select or !hasNamedNumbers(columns)) return typed;
+    return .{ .select = try shared.withNames(&typed.select, columns.?) };
 }
 
 /// As `shareTypes`, for an expression that can read `columns`.
@@ -164,6 +187,16 @@ pub fn shareTypesIn(
     };
     _ = try typing.typeOf(expr, &.{ .columns = columns });
     return shared.expr(expr);
+}
+
+/// The columns of a view.
+pub fn columnsOfView(
+    arena: *ast.AstArena,
+    source: Source,
+    name: []const u8,
+) Error![]const Column {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    return try typing.viewColumns(name) orelse &.{};
 }
 
 /// The type of an expression that reads a row of a table.
@@ -196,6 +229,7 @@ const SharedPlaces = struct {
                 if (conversion.modifier.enumeration != null) return true;
                 if (conversion.target_type == .type_char) return true;
                 if (conversion.modifier.element == .type_char) return true;
+                if (conversion.target_type == .type_object) return true;
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift => return true,
@@ -204,6 +238,7 @@ const SharedPlaces = struct {
             .function_call => |call| {
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
+                if (system_function.find(call.name) != null) return true;
             },
             .window_function => |call| {
                 if (takesDefault(call.name) or isSum(call.name)) return true;
@@ -229,6 +264,10 @@ const SharedPlaces = struct {
         return std.ascii.eqlIgnoreCase(name, "sum");
     }
 
+    fn isTypeOf(name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(name, "pg_typeof");
+    }
+
     fn isNullIf(name: []const u8) bool {
         return std.ascii.eqlIgnoreCase(name, "nullif");
     }
@@ -249,6 +288,14 @@ const Shared = struct {
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
     /// The calls of `enum_range` and its like. Their arguments can be NULL and only have a type.
     ranges: std.AutoHashMapUnmanaged(*const Expr, *const Enumeration) = .empty,
+    /// The functions that make a text of the number of an object, or the number of a text.
+    names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The calls of `pg_typeof`, with the name of the type.
+    type_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The elements of an `int2vector` and an `oidvector`, which begin at 0.
+    subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The calls that give the places of such elements.
+    places: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
 
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
@@ -267,8 +314,58 @@ const Shared = struct {
         }
     }
 
+    /// `value` is of a type whose text is not that of its number.
+    fn addName(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
+        const name = system_function.textFunction(target) orelse return;
+        try self.names.put(self.arena, value, name);
+    }
+
+    /// The query with the names of the objects in the place of their numbers. It is a query around
+    /// the other one, because its ORDER BY and GROUP BY can go by the numbers.
+    fn withNames(
+        self: *Shared,
+        select: *const ast.SelectStmt,
+        columns: []const Column,
+    ) Allocator.Error!ast.SelectStmt {
+        const alias = "result";
+        const inner = try self.arena.create(ast.SelectStmt);
+        inner.* = select.*;
+        const names = try self.arena.alloc([]const u8, columns.len);
+        const items = try self.arena.alloc(ast.ResultColumn, columns.len);
+        for (names, items, columns, 1..) |*name, *item, *column, place| {
+            name.* = try std.fmt.allocPrint(self.arena, "column{d}", .{place});
+            const value = try self.arena.create(Expr);
+            value.* = .{ .column_ref = .{ .prefix = alias, .name = name.* } };
+            const function = system_function.textFunction(column.type);
+            item.* = .{ .expr = .{
+                .value = if (function) |own| try self.callOf(own, value) else value,
+                .alias = column.name,
+            } };
+        }
+        const from = try self.arena.create(ast.TableRef);
+        from.* = .{ .subquery = .{ .select = inner, .alias = alias, .column_names = names } };
+        return .{ .columns = items, .from = from };
+    }
+
+    fn callOf(
+        self: *Shared,
+        name: []const u8,
+        argument: *const Expr,
+    ) Allocator.Error!*const Expr {
+        const result = try self.arena.create(Expr);
+        const arguments = try self.arena.dupe(*const Expr, &.{argument});
+        result.* = .{ .function_call = .{ .name = name, .args = arguments } };
+        return result;
+    }
+
     /// A text or a parameter beside the value of an enum or of a CHAR.
     fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
+        if (inputFunction(target)) |name| {
+            if (rewrite.bare(value).* == .string_literal) {
+                try self.names.put(self.arena, value, name);
+            }
+            return;
+        }
         if (target.modifier.enumeration == null and !target.hasCharacters()) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
@@ -353,7 +450,18 @@ const Shared = struct {
 
     /// Puts a CAST around the values that change, and a function in the place of some operators.
     pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
-        const copy = try rewrite.children(self.arena, self, from);
+        const value = try self.changed(from, try rewrite.children(self.arena, self, from));
+        if (self.names.get(from)) |name| return self.callOf(name, value);
+        const target = self.exprs.get(from) orelse return value;
+        return self.castTo(value, target);
+    }
+
+    /// The expression itself with what its own types make of it.
+    fn changed(
+        self: *Shared,
+        from: *const Expr,
+        copy: *const Expr,
+    ) Allocator.Error!*const Expr {
         if (self.operators.get(from)) |name| {
             const sides = [_]*const Expr{ copy.binary_op.left, copy.binary_op.right };
             const call = try self.arena.create(Expr);
@@ -365,9 +473,19 @@ const Shared = struct {
             } };
             return call;
         }
+        if (self.type_names.get(from)) |name| {
+            const literal = try self.arena.create(Expr);
+            literal.* = .{ .string_literal = name };
+            const both = [_]*const Expr{ literal, copy.function_call.args[0] };
+            const call = try self.arena.create(Expr);
+            call.* = copy.*;
+            call.function_call.args = try self.arena.dupe(*const Expr, &both);
+            return call;
+        }
+        if (self.subscripts.contains(from)) return self.fromOne(copy);
+        if (self.places.contains(from)) return self.moved(.subtract, copy);
         if (self.ranges.get(from)) |enumeration| return self.withLabels(copy, enumeration);
-        const target = self.exprs.get(from) orelse return copy;
-        return self.castTo(copy, target);
+        return copy;
     }
 
     fn castTo(
@@ -375,6 +493,10 @@ const Shared = struct {
         value: *const Expr,
         target: ast.TypeName,
     ) Allocator.Error!*const Expr {
+        if (value.* == .string_literal) {
+            const wanted: Target = .fromAst(target.data_type, target.modifier);
+            if (inputFunction(wanted)) |name| return self.callOf(name, value);
+        }
         const conversion = try self.arena.create(Expr);
         conversion.* = .{ .cast = .{
             .expr = value,
@@ -382,6 +504,24 @@ const Shared = struct {
             .modifier = target.modifier,
         } };
         return conversion;
+    }
+
+    /// The subscript for an array whose first element has the number 1.
+    fn fromOne(self: *Shared, subscript: *const Expr) Allocator.Error!*const Expr {
+        const result = try self.arena.create(Expr);
+        result.* = .{ .array_subscript = .{
+            .array = subscript.array_subscript.array,
+            .index = try self.moved(.add, subscript.array_subscript.index),
+        } };
+        return result;
+    }
+
+    fn moved(self: *Shared, op: ast.BinaryOp, place: *const Expr) Allocator.Error!*const Expr {
+        const one = try self.arena.create(Expr);
+        one.* = .{ .integer_literal = 1 };
+        const result = try self.arena.create(Expr);
+        result.* = .{ .binary_op = .{ .op = op, .left = place, .right = one } };
+        return result;
     }
 
     /// The call with all values of the enum as one more argument in front.
@@ -404,13 +544,25 @@ const Shared = struct {
         all.* = .{ .array_constructor = values };
         const result = try self.arena.create(Expr);
         result.* = call.*;
-        result.function_call.written = call.function_call.name;
         result.function_call.name = enum_functions.get(call.function_call.name).?;
         result.function_call.args = try std.mem.concat(self.arena, *const Expr, &.{
             &.{all},
             call.function_call.args,
         });
         return result;
+    }
+
+    /// A result has the name of what the statement says, and not of the functions in its place.
+    pub fn resultColumn(
+        self: *Shared,
+        from: ast.ResultColumn,
+        copy: ast.ResultColumn,
+    ) ast.ResultColumn {
+        _ = self;
+        if (from != .expr or from.expr.alias != null) return copy;
+        const name = ast.outputName(from.expr.value);
+        if (std.mem.eql(u8, name, ast.outputName(copy.expr.value))) return copy;
+        return .{ .expr = .{ .value = copy.expr.value, .alias = name } };
     }
 
     pub fn setOperation(
@@ -872,15 +1024,17 @@ const Typing = struct {
 
     fn tableColumns(self: *Typing, name: []const u8, alias: ?[]const u8) Error![]const Column {
         const arena = self.arena.allocator();
-        const info = self.source.catalog.getTable(name) catch {
+        const info = self.source.catalog.getTable(name) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             if (try self.viewColumns(name)) |columns| {
                 return self.withTable(columns, alias orelse name, &.{});
             }
-            // The planner has the tables of the system.
-            const ref = try self.arena.create(ast.TableRef, .{
-                .table_name = .{ .name = name, .alias = alias },
-            });
-            return self.plannedColumns(ref, &.{});
+            const table = system_tables.find(name) orelse return &.{};
+            const columns = try arena.alloc(Column, table.columns.len);
+            for (columns, table.columns) |*to, *column| {
+                to.* = .{ .name = column.name, .type = .ofColumn(column) };
+            }
+            return self.withTable(columns, alias orelse name, &.{});
         };
         defer info.deinit(self.source.catalog.allocator);
         const columns = try arena.alloc(Column, info.columns.len);
@@ -894,13 +1048,18 @@ const Typing = struct {
 
     fn viewColumns(self: *Typing, name: []const u8) Error!?[]const Column {
         const arena = self.arena.allocator();
-        const view = self.source.catalog.getView(name) catch return null;
+        const view = self.source.catalog.getView(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
         defer view.deinit();
         if (self.view_depth >= planner.view_depth_max) return error.TooManyViews;
 
-        var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
-        self.source.catalog.restoreNames(&parser) catch return null;
-        const stmt = (parser.parseStatement() catch return null) orelse return null;
+        var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch
+            return error.OutOfMemory;
+        self.source.catalog.restoreNames(&parser) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const found = parser.parseStatement() catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const stmt = found orelse return null;
         const select = switch (stmt) {
             .create_view => |create| create.select,
             .select => |select| select,
@@ -1182,8 +1341,20 @@ const Typing = struct {
                 const own = try self.typeOf(conversion.expr, scope);
                 if (own.isOtherEnum(target)) return error.EnumsDiffer;
                 try self.checkLabel(conversion.expr, target);
+                if (inputFunction(target)) |name| {
+                    self.giveParameter(conversion.expr, plain(.text));
+                    const is_text = !isTyped(own) or own.column_type == .text;
+                    if (self.shared) |shared| if (is_text) {
+                        try shared.names.put(shared.arena, conversion.expr, name);
+                    };
+                    return target;
+                }
                 self.giveParameter(conversion.expr, target);
-                return target;
+                if (target.column_type == .text) {
+                    if (self.shared) |shared| try shared.addName(conversion.expr, own);
+                }
+                // An array of a vector still begins at 0.
+                return if (target.column_type == .array and own.isVector()) own else target;
             },
             .case_expr => |case| return self.caseType(&case, scope),
             .subquery => |subquery| {
@@ -1220,6 +1391,9 @@ const Typing = struct {
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
                 try self.want(subscript.index, scope, integer);
+                if (self.shared) |shared| if (array.isVector()) {
+                    try shared.subscripts.put(shared.arena, expr, {});
+                };
                 return elementOf(array);
             },
             .row_constructor => |values| {
@@ -1312,6 +1486,10 @@ const Typing = struct {
             if (self.shared) |shared| try shared.addJoin(join, a, b);
             return joinedArray(a, b);
         }
+        if (self.shared) |shared| {
+            try shared.addName(left, a);
+            try shared.addName(right, b);
+        }
         const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
         const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
         const joined = if ((own == .blob or own == .jsonb) and is_same) own else .text;
@@ -1331,10 +1509,9 @@ const Typing = struct {
         const shared = self.shared orelse return target;
         if (target.column_type != .integer) return target;
         const name = switch (target.modifier.precision) {
-            0 => return target,
             2 => if (is_left) "int2shl" else "int2shr",
             4 => if (is_left) "int4shl" else "int4shr",
-            else => unreachable,
+            else => return target,
         };
         try shared.operators.put(shared.arena, shift, name);
         return target;
@@ -1461,6 +1638,16 @@ const Typing = struct {
         .{ "set_config", &.{ .text, .text, .boolean } },
     });
 
+    /// The functions that show a value of any type as a text.
+    const functions_of_texts = std.StaticStringMap(void).initComptime(.{
+        .{"array_to_string"},   .{"concat"},             .{"concat_ws"},
+        .{"format"},            .{"json_agg"},           .{"json_build_array"},
+        .{"json_build_object"}, .{"json_object_agg"},    .{"jsonb_agg"},
+        .{"jsonb_build_array"}, .{"jsonb_build_object"}, .{"jsonb_object_agg"},
+        .{"quote_literal"},     .{"quote_nullable"},     .{"to_json"},
+        .{"to_jsonb"},
+    });
+
     /// The type of a call of a function, an aggregate or a window function.
     fn callType(
         self: *Typing,
@@ -1469,13 +1656,68 @@ const Typing = struct {
         args: []const *const Expr,
         scope: *const Scope,
     ) Error!Target {
+        if (args.len == 1 and SharedPlaces.isTypeOf(name)) {
+            return self.typeOfType(call, args[0], scope);
+        }
         const target = try self.functionType(name, args, scope);
         const shared = self.shared orelse return target;
         if (target.column_type == .numeric and SharedPlaces.isSum(name)) {
             // The sum of whole numbers is one, until the statement needs the NUMERIC.
             try shared.exprs.put(shared.arena, call, target.toAst().?);
         }
+        for ([_][]const u8{
+            "array_lower",
+            "array_position",
+            "array_upper",
+        }) |other| {
+            if (!std.ascii.eqlIgnoreCase(name, other) or args.len == 0) continue;
+            if (!(try self.typeOf(args[0], scope)).isVector()) continue;
+            try shared.places.put(shared.arena, call, {});
+        }
         return target;
+    }
+
+    /// `pg_typeof(value)`
+    fn typeOfType(
+        self: *Typing,
+        call: *const Expr,
+        value: *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        const result = system_function.objectTarget(.regtype);
+        const target = try self.typeOf(value, scope);
+        const shared = self.shared orelse return result;
+        var text: std.Io.Writer.Allocating = .init(shared.arena);
+        const enumeration = target.modifier.enumeration;
+        const own_number: u32 = if (enumeration == null) system_types.unknown else 0;
+        const number = system_types.numberOf(target) orelse own_number;
+        const is_known = system_types.write(&text.writer, number, null) catch
+            return error.OutOfMemory;
+        if (!is_known) if (enumeration) |own| {
+            system_text.writeName(&text.writer, own.name) catch return error.OutOfMemory;
+            const end = if (target.column_type == .array) "[]" else "";
+            text.writer.writeAll(end) catch return error.OutOfMemory;
+        };
+        try shared.type_names.put(shared.arena, call, text.written());
+        return result;
+    }
+
+    /// The type of a function about the objects of the catalog.
+    fn catalogType(
+        self: *Typing,
+        function: *const system_function.Function,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        for (args, 0..) |arg, i| {
+            const own = try self.typeOf(arg, scope);
+            if (i == function.arguments.len) break;
+            const wanted = function.arguments[i];
+            self.giveParameter(arg, if (inputFunction(wanted) == null) wanted else plain(.text));
+            if (wanted.column_type != .text) continue;
+            if (self.shared) |shared| try shared.addName(arg, own);
+        }
+        return function.result;
     }
 
     fn functionType(
@@ -1489,6 +1731,7 @@ const Typing = struct {
         if (set_function.find(lower) != null) {
             return rowFunctionType(lower, 0, try self.typesOf(args, scope));
         }
+        if (system_function.find(lower)) |function| return self.catalogType(function, args, scope);
         const result = function_results.get(lower) orelse {
             _ = try self.typesOf(args, scope);
             const columns = try self.returnedColumns(name) orelse return untyped;
@@ -1503,6 +1746,9 @@ const Typing = struct {
         }
         const types = try self.typesOf(args, scope);
         try self.giveArguments(lower, args, types);
+        if (self.shared) |shared| if (functions_of_texts.has(lower)) {
+            for (args, types) |arg, own| try shared.addName(arg, own);
+        };
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {
             .common => unreachable,
@@ -1537,6 +1783,20 @@ const Typing = struct {
 };
 
 // ── Types ──
+
+/// The function that finds the object with a name, for a type such as `regclass`.
+fn inputFunction(target: Target) ?[]const u8 {
+    if (target.column_type != .integer) return null;
+    return switch (target.objectType() orelse return null) {
+        .oid => null,
+        .regclass => "regclassin",
+        .regnamespace => "regnamespacein",
+        .regproc => "regprocin",
+        .regprocedure => "regprocedurein",
+        .regrole => "regrolein",
+        .regtype => "regtypein",
+    };
+}
 
 fn isTyped(target: Target) bool {
     return target.column_type != .untyped;
@@ -1616,6 +1876,12 @@ fn common(a: Target, b: Target) Target {
     if (!isTyped(a)) return if (b.hasCharacters()) withoutLength(b) else b;
     if (!isTyped(b)) return if (a.hasCharacters()) withoutLength(a) else a;
     if (a.hasIntegers() and b.hasIntegers() and a.column_type == b.column_type) {
+        if (a.objectType() != null and b.objectType() != null) {
+            // Of two types of objects, all that is left is the number.
+            var numbers = a;
+            numbers.modifier.precision = @backingInt(catalog.ObjectType.oid);
+            return numbers;
+        }
         const is_wider = a.modifier.precision == 0 or
             (b.modifier.precision != 0 and a.modifier.precision > b.modifier.precision);
         return if (is_wider) a else b;
@@ -1656,6 +1922,7 @@ fn instantOf(column_type: ColumnType) ColumnType {
 fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
     const left = a.column_type;
     const right = b.column_type;
+    if (a.objectType() != null or b.objectType() != null) return bigint;
     if (isNumber(left) and isNumber(right)) return withoutLimits(common(a, b));
     if (!isTyped(a) and isNumber(right)) return withoutLimits(b);
     if (!isTyped(b) and isNumber(left)) return withoutLimits(a);

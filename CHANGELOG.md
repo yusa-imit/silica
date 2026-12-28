@@ -94,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `generate_subscripts`, `string_to_table`, `regexp_split_to_table`, `regexp_split_to_array` and
   `json_object_keys`, also for JSONB.
 - A function that gives one value in FROM, as a table with one row: `SELECT * FROM current_schema()`.
+- **The tables of `pg_catalog`**, with the columns and the answers of PostgreSQL. `\d` in psql shows a table with its
+  indexes and constraints, and the questions that Django, Rails, SQLAlchemy, TypeORM, Prisma, asyncpg, Npgsql and
+  the JDBC driver ask about a database have the answers they expect. `pg_tables`, `pg_indexes`, `pg_views`,
+  `pg_sequences` and `pg_user` are there too.
+- `'users'::regclass`, `regtype`, `regproc`, `regprocedure`, `regnamespace` and `regrole`, with `to_regclass` and its
+  like, and about 80 functions, such as `format_type`, `pg_typeof`, `pg_get_indexdef`, `pg_get_constraintdef`,
+  `obj_description`, `current_schemas` and `pg_size_pretty`.
 
 ### Fixed
 - A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and

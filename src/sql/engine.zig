@@ -52,6 +52,10 @@ const sequence = @import("sequence.zig");
 const SequenceSession = @import("sequence_session.zig").Session;
 const sequence_text = @import("sequence_text.zig");
 const sql_function = @import("sql_function.zig");
+const system_catalog = @import("system_catalog.zig");
+const Snapshot = system_catalog.Snapshot;
+const system_function = @import("system_function.zig");
+const system_tables = @import("system_tables.zig");
 const trigger_mod = @import("trigger.zig");
 const typing = @import("typing.zig");
 const Triggers = trigger_mod.Triggers;
@@ -806,6 +810,7 @@ pub const OperatorChain = struct {
     common: ?*const CommonTable = null,
     common_tables: std.ArrayList(*CommonTable) = .empty,
     common_scans: std.ArrayList(*CommonScanOp) = .empty,
+    system_scans: std.ArrayList(*SystemScanOp) = .empty,
     /// Activity tracker for pg_stat_activity (reference, not owned).
     activity_tracker: ?*const executor_mod.ActivityTracker = null,
     /// StatActivityScanOp for pg_stat_activity.
@@ -955,6 +960,8 @@ pub const OperatorChain = struct {
         if (self.lateral_join) |lj| allocator.destroy(lj);
         for (self.common_scans.items) |op| op.destroy(allocator);
         self.common_scans.deinit(allocator);
+        for (self.system_scans.items) |op| op.destroy();
+        self.system_scans.deinit(allocator);
         // The rows of a WITH query come from operators in the chains below.
         for (self.common_tables.items) |table| table.closeSource();
         for (self.children.items) |chain| chain.deinit(allocator);
@@ -1065,6 +1072,55 @@ fn tfsColumns(gpa: Allocator, tfs: PlanNode.TableFunctionScan) Allocator.Error![
     }
     return names;
 }
+
+/// The rows of a table of the system.
+const SystemScanOp = struct {
+    gpa: Allocator,
+    snapshot: *Snapshot,
+    /// Parts of `snapshot`.
+    rows: []const []const Value,
+    names: []const []const u8,
+    place: usize = 0,
+
+    pub fn next(self: *SystemScanOp) ExecError!?Row {
+        if (self.place == self.rows.len) return null;
+        const values = try self.gpa.alloc(Value, self.names.len);
+        var count: usize = 0;
+        errdefer {
+            for (values[0..count]) |value| value.free(self.gpa);
+            self.gpa.free(values);
+        }
+        for (values, self.rows[self.place]) |*to, value| {
+            to.* = try value.dupe(self.gpa);
+            count += 1;
+        }
+        self.place += 1;
+        return .{
+            .columns = try self.gpa.dupe([]const u8, self.names),
+            .values = values,
+            .allocator = self.gpa,
+        };
+    }
+
+    /// The names stay for the rows that somebody has.
+    pub fn close(_: *SystemScanOp) void {}
+
+    fn destroy(self: *SystemScanOp) void {
+        const gpa = self.gpa;
+        for (self.names) |name| gpa.free(name);
+        gpa.free(self.names);
+        self.snapshot.release();
+        gpa.destroy(self);
+    }
+
+    pub fn columns(self: *SystemScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.names);
+    }
+
+    fn iterator(self: *SystemScanOp) RowIterator {
+        return .from(self);
+    }
+};
 
 /// A join whose right side reads the row of the left side: it runs once for each of them.
 const LateralJoinOp = struct {
@@ -1248,6 +1304,8 @@ pub const Database = struct {
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
     has_too_many_views: bool = false,
+    /// What the last statement that asked for it has found in the catalog.
+    system_snapshot: ?*Snapshot = null,
     /// See `typing.Source`. The statement owns the text.
     wrong_label: ?typing.WrongLabel = null,
     /// Currently active transaction (null = auto-commit mode).
@@ -1394,6 +1452,7 @@ pub const Database = struct {
     /// file cannot be written now, `<path>-wal` keeps it for the next `open`.
     pub fn close(self: *Database) void {
         self.finishTransaction();
+        if (self.system_snapshot) |snapshot| snapshot.release();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.sequences.deinit(self.allocator);
@@ -2882,12 +2941,42 @@ pub const Database = struct {
             return self.buildTableScan(scan, ops, &table_info);
         } else |_| {
             // Table not found — check if it's a view
-            const view_info = self.catalog.getView(
-                scan.table,
-            ) catch return EngineError.TableNotFound;
+            const view_info = self.catalog.getView(scan.table) catch
+                return self.buildSystemScan(scan, ops);
             defer view_info.deinit();
             return self.buildViewScan(scan, ops, view_info);
         }
+    }
+
+    fn buildSystemScan(
+        self: *Database,
+        scan: PlanNode.Scan,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const table = system_tables.find(scan.table) orelse return EngineError.TableNotFound;
+        const gpa = self.allocator;
+        const op = try gpa.create(SystemScanOp);
+        errdefer gpa.destroy(op);
+        const names = try gpa.alloc([]const u8, table.columns.len);
+        var count: usize = 0;
+        errdefer {
+            for (names[0..count]) |name| gpa.free(name);
+            gpa.free(names);
+        }
+        for (names, table.columns) |*name, *column| {
+            name.* = try scanColumn(gpa, scan, column.name);
+            count += 1;
+        }
+        const snapshot: *Snapshot = try .open(self);
+        errdefer snapshot.release();
+        op.* = .{
+            .gpa = gpa,
+            .snapshot = snapshot,
+            .rows = try snapshot.rowsOf(table.id),
+            .names = names,
+        };
+        try ops.system_scans.append(gpa, op);
+        return op.iterator();
     }
 
     pub fn buildTableFunctionScan(
@@ -5724,7 +5813,8 @@ pub const Database = struct {
         name: []const u8,
         listed: []const []const u8,
     ) EngineError![]const u8 {
-        const is_view = self.catalog.viewExists(name) catch |err| return catalogError(err);
+        const is_view = system_catalog.has(name) or
+            self.catalog.viewExists(name) catch |err| return catalogError(err);
         if (is_view and listed.len == 0) {
             return std.fmt.allocPrint(arena, "SELECT * FROM \"{s}\"", .{name});
         }
@@ -5854,6 +5944,7 @@ pub const Database = struct {
             .setting_fn = &Database.sqSetting,
             .set_setting_fn = &Database.sqSetSetting,
             .sequence_fn = &Database.sqSequence,
+            .catalog_fn = &Database.sqCatalog,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
         self.has_too_many_views = false;
@@ -5953,6 +6044,15 @@ pub const Database = struct {
         arguments: []const Value,
     ) executor_mod.EvalError!Value {
         return sequence.call(@ptrCast(@alignCast(ptr)), gpa, function, arguments);
+    }
+
+    fn sqCatalog(
+        ptr: *anyopaque,
+        gpa: Allocator,
+        function: *const system_function.Function,
+        arguments: []const Value,
+    ) executor_mod.EvalError!Value {
+        return system_function.run(@ptrCast(@alignCast(ptr)), gpa, function, arguments);
     }
 
     fn sqEvalScalar(
@@ -6223,6 +6323,7 @@ pub const Database = struct {
             const text = "\"{s}\" is a sequence, and not a table";
             return self.refuse("42809", name, text, .{name});
         }
+        if (system_catalog.has(name)) return relation.isOfSystem(self, name);
         const text = "relation \"{s}\" does not exist";
         return self.fail(EngineError.TableNotFound, name, text, .{name});
     }
@@ -6480,7 +6581,9 @@ pub const Database = struct {
                     .local => 1,
                     .cascaded => 2,
                 };
-                if (try sequence.exists(self, cv.name)) return self.tableExists(cv.name);
+                const is_taken = system_catalog.has(cv.name) or
+                    try sequence.exists(self, cv.name);
+                if (is_taken) return self.tableExists(cv.name);
                 try enum_type.checkTableName(self, cv.name);
                 self.catalog.createView(
                     cv.name,
@@ -7937,7 +8040,7 @@ pub const Database = struct {
         }
 
         // Not a real table — check if it's a view
-        return self.resolveViewAsTable(name);
+        return self.resolveViewAsTable(name) orelse system_catalog.tableInfo(name);
     }
 
     /// Resolve a view as a synthetic TableInfo for the analyzer/planner.

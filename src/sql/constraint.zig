@@ -18,6 +18,7 @@ const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const relation = @import("relation.zig");
+const system_catalog = @import("system_catalog.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
@@ -348,12 +349,13 @@ pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
     return db.refuse("42710", name, text, .{ name, table });
 }
 
-/// Whether a table, a view, an index or a sequence has the name.
+/// Whether a table, a view, an index or a sequence has the name, or a table of the system.
 pub fn isRelation(db: *Database, name: []const u8) EngineError!bool {
-    return try relation.kindOf(db, name) != null;
+    return system_catalog.has(name) or try relation.kindOf(db, name) != null;
 }
 
 pub fn isTableOrIndex(db: *Database, name: []const u8) EngineError!bool {
+    if (system_catalog.has(name)) return true;
     if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) return true;
     if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return true;
     const found = try db.findNamedIndex(name) orelse return false;

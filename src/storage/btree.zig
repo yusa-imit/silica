@@ -284,6 +284,7 @@ pub const BTree = struct {
     /// + overflow page chain.
     pub fn insert(self: *BTree, key: []const u8, value: []const u8) InsertError!void {
         if (key.len > maxKeySize(self.pages.page_size)) return BTreeError.KeyTooLarge;
+        self.countChange();
 
         // Encode the value with overflow support
         const encoded_value = try self.encodeValueForInsert(key, value);
@@ -439,7 +440,12 @@ pub const BTree = struct {
 
     /// Delete a key. Returns error.KeyNotFound if key does not exist.
     /// Performs leaf and internal node merging/redistribution on underflow.
+    fn countChange(self: *BTree) void {
+        if (self.root_page_id == self.pages.schemaRoot()) self.pages.schema_change_count += 1;
+    }
+
     pub fn delete(self: *BTree, key: []const u8) anyerror!void {
+        self.countChange();
         _ = try self.deleteFromNode(self.root_page_id, 0, key);
         while (try self.shrinkRoot()) {}
     }

@@ -34,6 +34,8 @@ pub const Function = struct {
         elements_of: []const u8,
         /// The places in a dimension of an array.
         subscripts,
+        /// No rows.
+        nothing,
     };
 
     pub fn takes(self: Function, args_count: usize) bool {
@@ -58,6 +60,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_each", Function{ .is_pairs = true } },
     .{ "jsonb_each_text", Function{ .is_pairs = true } },
     .{ "jsonb_object_keys", Function{} },
+    // No table has partitions here.
+    .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
     .{ "regexp_split_to_table", Function{
         .args_min = 2,
         .args_max = 3,
@@ -87,6 +91,14 @@ pub fn standardCall(arena: Allocator, call: Call) Allocator.Error!Call {
             const args = try arena.alloc(*const Expr, 1);
             args[0] = try exprOf(arena, .{ .name = name, .args = call.args });
             return .{ .name = "unnest", .args = args };
+        },
+        .nothing => {
+            const range = try arena.dupe(Expr, &.{
+                .{ .integer_literal = 1 },
+                .{ .integer_literal = 0 },
+            });
+            const args = try arena.dupe(*const Expr, &.{ &range[0], &range[1] });
+            return .{ .name = "generate_series", .args = args };
         },
         .subscripts => {
             const args = try arena.alloc(*const Expr, 2);
