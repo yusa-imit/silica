@@ -38,8 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An alias in double quotes without AS: `SELECT id "userId" FROM users "User"`.
 - **The schema before a name**: `public.users`, `"public"."User"."id"`, `public.users.*`, `pg_catalog.now()` and
   `'1'::pg_catalog.int4`. There is no other schema. `CREATE SCHEMA IF NOT EXISTS public` does nothing.
+- **`UPDATE t SET ... FROM u WHERE ...` and `DELETE FROM t USING u WHERE ...`**, with joins, queries and LATERAL
+  behind FROM and USING. A row is changed once, also if several rows of `u` fit it.
+- An alias for the table that a statement changes: `UPDATE t AS k`, `DELETE FROM t k`, `INSERT INTO t AS k`.
+- `SET (a, b) = (1, 2)`, `= ROW(1, 2)` and `= (SELECT x, y ...)`, also in MERGE and ON CONFLICT DO UPDATE.
+- `ON CONFLICT (id) DO UPDATE SET ... WHERE condition`, which leaves rows as they are.
 
 ### Fixed
+- `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
+  is the default of the column there now. A statement with the same key twice changed the row that it had just
+  written, and is an error now, as in PostgreSQL.
 - **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
   table. A join of 50,000 rows with 1,000 took 21 seconds, and takes 0.02 now, as with JOIN ... ON. Each part of
   WHERE goes to the first table or join that has what it reads, and tables that equal columns tie together are

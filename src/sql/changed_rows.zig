@@ -233,7 +233,8 @@ pub const TargetScanOp = struct {
         values[count] = .{ .blob = try gpa.dupe(u8, stored.key) };
         count += 1;
         assert(count == values.len);
-        return .{ .columns = try gpa.dupe([]const u8, self.names), .values = values, .allocator = gpa };
+        const names = try gpa.dupe([]const u8, self.names);
+        return .{ .columns = names, .values = values, .allocator = gpa };
     }
 
     /// `destroy` does the rest.

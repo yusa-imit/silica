@@ -166,16 +166,11 @@ See [Indexes](#indexes) section.
 ### INSERT
 
 ```text
-INSERT INTO table_name [(column1, column2, ...)]
-VALUES (value1, value2, ...),
-       (value1, value2, ...);
-
-INSERT INTO table_name [(column1, column2, ...)]
-SELECT ...;
-
-INSERT INTO table_name [(column1, column2, ...)]
-VALUES (...)
-RETURNING column1, column2, ...;
+INSERT INTO table_name [AS alias] [(column1, column2, ...)]
+{ VALUES (value1, value2, ...) [, ...] | SELECT ... }
+[ON CONFLICT [(column, ...)] DO NOTHING]
+[ON CONFLICT (column, ...) DO UPDATE SET column = value, ... [WHERE condition]]
+[RETURNING columns];
 ```
 
 Without a list of columns, the values are for the columns in their order. The last ones can be left out
@@ -184,6 +179,11 @@ give a value for each of the others, or name the columns.
 
 The query of `INSERT ... SELECT` runs to its end before the first row is written, so it can read the
 same table. If one of the rows cannot be written, none is.
+
+`ON CONFLICT` is for a row whose key is there already. `DO NOTHING` leaves it out. `DO UPDATE` changes the
+row that is there, if the condition is true for it: a column alone, or with the name of the table, is the one
+of that row, and `excluded.column` is the value that was to be inserted. The columns in parentheses need a
+unique index. One statement can change a row only once.
 
 **Examples:**
 ```sql
@@ -204,16 +204,27 @@ SELECT * FROM users WHERE last_login < current_timestamp - INTERVAL '1 year';
 INSERT INTO users (username, email)
 VALUES ('dave', 'dave@example.com')
 RETURNING id;  -- Returns the auto-generated id
+
+-- Insert or change
+INSERT INTO stock AS s (product, pieces) VALUES ('nails', 100)
+ON CONFLICT (product) DO UPDATE SET pieces = s.pieces + excluded.pieces;
 ```
 
 ### UPDATE
 
 ```text
-UPDATE table_name
-SET column1 = value1, column2 = value2, ...
+UPDATE table_name [[AS] alias]
+SET { column = value | (column, ...) = (value, ...) | (column, ...) = (SELECT ...) } [, ...]
+[FROM table [JOIN ...] [, ...]]
 [WHERE condition]
 [RETURNING columns];
 ```
+
+- The tables behind FROM are joined with the changed one: put what ties them together into WHERE. A
+  query or a condition inside of FROM cannot read the changed table, not even behind `LATERAL`.
+- If several rows of the other tables fit a row, one of them counts, and which one is not defined.
+- `RETURNING *` has the columns of the changed table first, then those of FROM.
+- `DEFAULT` as a value is the default of the column.
 
 **Examples:**
 ```sql
@@ -233,21 +244,34 @@ WHERE id = 42;
 
 -- With RETURNING
 UPDATE users SET email = 'new@example.com' WHERE id = 1 RETURNING username;
+
+-- With the rows of another table
+UPDATE products AS p SET price = s.price
+FROM suppliers s WHERE s.product_id = p.id AND s.price < p.price;
+
+-- Several columns from one row
+UPDATE orders o SET (total, pieces) = (
+    SELECT sum(price), count(*) FROM order_items i WHERE i.order_id = o.id
+);
 ```
 
 ### DELETE
 
 ```text
-DELETE FROM table_name
+DELETE FROM table_name [[AS] alias]
+[USING table [JOIN ...] [, ...]]
 [WHERE condition]
 [RETURNING columns];
 ```
+
+The tables behind USING are joined with the one that loses rows, as those of `UPDATE ... FROM` are.
 
 **Examples:**
 ```sql
 DELETE FROM users WHERE id = 1;
 DELETE FROM posts WHERE created_at < current_timestamp - INTERVAL '1 year';
 DELETE FROM users WHERE id IN (SELECT user_id FROM banned_users);
+DELETE FROM users u USING banned_users b WHERE b.user_id = u.id;
 
 -- With RETURNING
 DELETE FROM users WHERE id = 1 RETURNING username, email;

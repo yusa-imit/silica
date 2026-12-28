@@ -253,7 +253,8 @@ pub fn planBeside(
     };
     var scan = (try planner.planTableRef(&table)).scan;
     const key = [_]ColumnRef{.{ .table = target.table, .column = row_key, .col_type = .blob }};
-    scan.columns = try std.mem.concat(planner.arena.allocator(), ColumnRef, &.{ scan.columns, &key });
+    const gpa = planner.arena.allocator();
+    scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ scan.columns, &key });
     scan.command = command;
     return planJoin(planner, try planner.createNode(.{ .scan = scan }), .{
         .join_type = .cross,

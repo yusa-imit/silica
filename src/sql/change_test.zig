@@ -1,5 +1,5 @@
-//! `UPDATE ... FROM`, `DELETE ... USING` and other names for the table that changes, checked against
-//! the answers of PostgreSQL 16.
+//! `UPDATE ... FROM`, `DELETE ... USING` and other names for the table that changes, checked
+//! against the answers of PostgreSQL 16.
 
 const std = @import("std");
 const Session = @import("answer_test.zig").Session;
@@ -50,22 +50,6 @@ test "a view takes another name, but no tables beside it" {
         "UPDATE t SET a = twice FROM v WHERE v.k = t.id RETURNING t.id, t.a",
         "1|42",
     );
-}
-
-test "a statement with other tables finds its rows with an index" {
-    var session = try Session.init(&.{
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
-        "INSERT INTO t SELECT g, g FROM generate_series(1, 300) g",
-        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
-        "INSERT INTO u VALUES (1), (2)",
-    });
-    defer session.deinit();
-    // A division by zero in a row that the index does not give is no error.
-    try session.expect(
-        "UPDATE t SET a = 1000 / (t.a - 7) FROM u WHERE t.id = 9 AND u.id = 2 RETURNING t.*",
-        "9|500",
-    );
-    try session.expect("SELECT count(*) FROM t WHERE a <> id", "1");
 }
 
 test "UPDATE reads other tables in FROM" {

@@ -49,9 +49,9 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
   tables, sequences, schemas, materialized views, columns of an enum type or a domain, `CHAR(n)`,
-  indexes on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, UPDATE
-  with FROM, DELETE with USING, JOIN with USING, WITH inside of a subquery, PREPARE, COMMENT, LISTEN,
-  `information_schema` and most of `pg_catalog`.
+  indexes on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, JOIN
+  with USING, WITH before INSERT, UPDATE and DELETE, PREPARE, COMMENT, LISTEN, `information_schema` and
+  most of `pg_catalog`.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

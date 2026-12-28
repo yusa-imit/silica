@@ -3980,7 +3980,10 @@ pub const Database = struct {
         row_policies: []const *const ast_mod.Expr,
 
         /// `condition`, if its names are those of the table's columns.
-        pub fn onTable(self: *const WriteTarget, condition: ?*const ast_mod.Expr) ?*const ast_mod.Expr {
+        pub fn onTable(
+            self: *const WriteTarget,
+            condition: ?*const ast_mod.Expr,
+        ) ?*const ast_mod.Expr {
             return if (self.view == null) condition else null;
         }
     };
