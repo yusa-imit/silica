@@ -1152,7 +1152,11 @@ class Generator:
     def change(self):
         if self.random.random() < 0.15:
             return self.change_with_others()
-        node = self.plain_change()
+        table = self.random.choice(self.tables)
+        if self.random.random() < 0.15:
+            node = self.joined_change(table)
+        else:
+            node = self.plain_change(table)
         return self.returning(node) if self.random.random() < 0.4 else node
 
     @staticmethod
@@ -1163,36 +1167,42 @@ class Generator:
         )
 
     def change_with_others(self):
-        """Changes inside WITH. All parts read the tables as they were before the statement."""
+        """Changes inside WITH. All parts read the tables as they were before the statement. Two
+        parts change one table only if the later one reads all rows of the earlier one first,
+        because PostgreSQL does not say which of them changes a row, or takes an id, otherwise."""
         self.names += 1
         first, second = f"w{self.names}", f"x{self.names}"
-        parts = [self.returning(self.plain_change(takes_joins=False))]
+        table = self.random.choice(self.tables)
+        others = list(self.tables)  # What the second part does not change.
+        parts = [self.returning(self.plain_change(table))]
         heads = [f"{first} AS ({{0}})"]
-        style = self.random.random()
-        if style < 0.5:
+        if self.random.random() < 0.5:
+            other = self.random.choice([other for other in self.tables if other is not table])
             if self.random.random() < 0.4:
-                table = self.random.choice(self.tables)
-                node = Node(
-                    "run", f"DELETE FROM {table.name} WHERE id IN (SELECT id + 1 FROM {first})"
-                )
+                other = self.random.choice(self.tables)
+                text = f"DELETE FROM {other.name} WHERE id IN (SELECT id + 1 FROM {first})"
+                node = Node("run", text)
             else:
-                node = self.plain_change(takes_joins=False)
+                node = self.plain_change(other)
             parts.append(self.returning(node))
             heads.append(f"{second} AS ({{1}})")
+            others.remove(other)
         head = "WITH " + ", ".join(heads) + " "
+        free = [other for other in others if other is not table]
         style = self.random.random()
         if style < 0.2:
             return Node("returning", head + f"SELECT * FROM {first}", parts)
-        if style < 0.4:
+        if style < 0.4 or (style >= 0.6 and not free):
             counts = [f"(SELECT count(*) FROM {name})" for name in (first, second)[: len(parts)]]
             table = self.random.choice(self.tables)
             text = f"SELECT {table.name}.*, {', '.join(counts)} FROM {table.name}"
             return Node("returning", head + text, parts)
-        table = self.random.choice(self.tables)
         place = len(parts)
         if style < 0.6:
+            table = self.random.choice(others)
             text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + {place} FROM {first})"
             return Node("returning", head + text + " RETURNING *", parts)
+        table = self.random.choice(free)
         if style < 0.8:
             name, kind = self.random.choice(table.columns[1:])
             scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
@@ -1202,7 +1212,7 @@ class Generator:
                 f" WHERE {first}.id = {table.name}.id RETURNING {table.name}.*"
             )
             return Node("returning", head + text, parts)
-        parts.append(self.returning(self.plain_change(takes_joins=False)))
+        parts.append(self.returning(self.plain_change(table)))
         return Node("returning", head + f"{{{place}}}", parts)
 
     def beside(self, table):
@@ -1260,10 +1270,7 @@ class Generator:
             return f"({', '.join(names)}) = ROW({', '.join(places)})", values
         return ", ".join(f"{name} = {place}" for name, place in zip(names, places)), values
 
-    def plain_change(self, takes_joins=True):
-        table = self.random.choice(self.tables)
-        if takes_joins and self.random.random() < 0.15:
-            return self.joined_change(table)
+    def plain_change(self, table):
         scope = [Node(kind, name) for name, kind in table.columns]
         choice = self.random.random()
         condition = (
