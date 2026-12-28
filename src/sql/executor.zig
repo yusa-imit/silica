@@ -917,14 +917,15 @@ pub fn qualifiedName(gpa: Allocator, table: []const u8, column: []const u8) Allo
 }
 
 fn isOfTable(column: []const u8, table: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(tableName(column) orelse return false, table);
+    return std.mem.eql(u8, tableName(column) orelse return false, table);
 }
 
 test findColumn {
     const row = [_][]const u8{ "t.a", "u.a", "u.b", "c", "count(*)" };
     const cases = [_]struct { ast.Name, ?usize }{
         .{ .{ .prefix = "t", .name = "a" }, 0 },
-        .{ .{ .prefix = "U", .name = "A" }, 1 },
+        .{ .{ .prefix = "u", .name = "A" }, 1 },
+        .{ .{ .prefix = "U", .name = "a" }, null },
         .{ .{ .prefix = "t", .name = "b" }, null }, // Not `u.b`.
         .{ .{ .prefix = "x", .name = "a" }, null },
         .{ .{ .prefix = "t", .name = "c" }, 3 },

@@ -1479,6 +1479,7 @@ pub const Database = struct {
 
         var parser = Parser.init(allocator, sql, arena) catch return EngineError.OutOfMemory;
         defer parser.deinit();
+        try self.restoreNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
         const plan = try self.planOf(arena, stmt);
@@ -1539,6 +1540,7 @@ pub const Database = struct {
         try self.startStatement(&scope, .read);
         const gpa = arena.allocator();
         var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
+        try self.restoreNames(&parser);
         const stmt = try self.parseText(&parser);
         switch (stmt) {
             .select, .insert, .update, .delete, .merge, .explain => try self.checkStatement(stmt),
@@ -2601,19 +2603,15 @@ pub const Database = struct {
         scan: PlanNode.Scan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        if (!try self.hasPolicies(scan, ops)) return self.buildScan(scan, ops);
+        if (!try self.hasPolicies(scan)) return self.buildScan(scan, ops);
         var whole = scan;
         // The policies can read columns that the statement does not.
         whole.index_only = false;
         return self.readableRows(scan, try self.buildScan(whole, ops), ops);
     }
 
-    fn hasPolicies(
-        self: *Database,
-        scan: PlanNode.Scan,
-        ops: *const OperatorChain,
-    ) EngineError!bool {
-        if (CommonTable.find(ops.common, scan.table) != null) return false;
+    fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
+        if (scan.is_cte) return false;
         return self.catalog.isRLSEnabled(scan.table);
     }
 
@@ -2663,7 +2661,9 @@ pub const Database = struct {
         scan: PlanNode.Scan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        if (CommonTable.find(ops.common, scan.table)) |table| {
+        if (scan.is_cte) {
+            const table = CommonTable.find(ops.common, scan.table) orelse
+                return EngineError.ExecutionError;
             const op: *CommonScanOp = try .create(table, scan.alias orelse scan.table);
             errdefer op.destroy(self.allocator);
             try ops.common_scans.append(self.allocator, op);
@@ -2906,6 +2906,7 @@ pub const Database = struct {
         var p = Parser.init(infra_alloc.allocator(), view_info.sql, &view_arena) catch
             return EngineError.ParseError;
         defer p.deinit();
+        try self.restoreNames(&p);
         const stmt = (p.parseStatement() catch return EngineError.ParseError) orelse
             return EngineError.ParseError;
         const view_select = switch (stmt) {
@@ -3260,7 +3261,7 @@ pub const Database = struct {
                     // Apply if no specific tables listed, or this table is in the list
                     const applies = lc.tables.len == 0 or blk: {
                         for (lc.tables) |t| {
-                            if (std.ascii.eqlIgnoreCase(t, scan.table)) break :blk true;
+                            if (std.mem.eql(u8, t, scan.table)) break :blk true;
                         }
                         break :blk false;
                     };
@@ -3293,16 +3294,17 @@ pub const Database = struct {
         // Try index selection: if the predicate is `col = literal` and the
         // input is a table scan on a table with an index that begins with that column,
         // use IndexScanOp for a direct B+Tree lookup instead of full scan.
-        const is_scan = filter.input.* == .scan;
-        const has_policies = is_scan and try self.hasPolicies(filter.input.scan, ops);
-        if (is_scan and extractEqualityPredicate(filter.predicate) != null) {
+        // A WITH query can have the name of a table, but it has none of its indexes.
+        const is_table = filter.input.* == .scan and !filter.input.scan.is_cte;
+        const has_policies = is_table and try self.hasPolicies(filter.input.scan);
+        if (is_table and extractEqualityPredicate(filter.predicate) != null) {
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
                 return if (has_policies) self.readableRows(filter.input.scan, iter, ops) else iter;
             }
         }
         // The indexes below give rows that the condition reads again. It must not read rows that
         // the policies hide, because its errors tell what is in them.
-        if (is_scan and !has_policies) {
+        if (is_table and !has_policies) {
             // An index of several columns finds what an AND says of them. The rest of the AND is
             // for the condition.
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 2, ops)) |iter| {
@@ -4460,11 +4462,16 @@ pub const Database = struct {
     }
 
     /// Parse an expression that the catalog keeps as text.
-    pub fn parseStoredExpr(arena: *AstArena, sql: []const u8) EngineError!*const ast_mod.Expr {
+    pub fn parseStoredExpr(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+    ) EngineError!*const ast_mod.Expr {
         const text = try arena.allocator().dupe(u8, sql);
         var parser = Parser.init(arena.allocator(), text, arena) catch
             return EngineError.ParseError;
         defer parser.deinit();
+        try self.restoreNames(&parser);
         return parser.parseExpr(0) catch EngineError.ParseError;
     }
 
@@ -4477,7 +4484,7 @@ pub const Database = struct {
         row_names: []const []const u8,
         sql: []const u8,
     ) EngineError!*const ast_mod.Expr {
-        const expr = try parseStoredExpr(arena, sql);
+        const expr = try self.parseStoredExpr(arena, sql);
         var columns: std.ArrayList(typing.Column) = .empty;
         for (table.columns) |*column| {
             const target: cast.Target = .ofColumn(column);
@@ -6723,6 +6730,8 @@ pub const Database = struct {
 
     /// The one statement of a text.
     fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
+        // The names that errors have come from there.
+        self.statement = parser.source;
         const stmt = parser.parseOnlyStatement() catch |err| {
             if (err == error.OutOfMemory) return EngineError.OutOfMemory;
             if (parser.unknownType()) |name| if (self.isOwnType(name)) {
@@ -6735,6 +6744,12 @@ pub const Database = struct {
             return code;
         };
         return stmt orelse self.fail(EngineError.ParseError, "", "there is no statement", .{});
+    }
+
+    /// See `Catalog.restoreNames`. The statement has to have its pages.
+    pub fn restoreNames(self: *Database, parser: *Parser) EngineError!void {
+        return self.catalog.restoreNames(parser) catch |err|
+            if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
     /// Whether somebody has made a type with this name.
@@ -6929,6 +6944,7 @@ pub const Database = struct {
         }
         if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
         try self.startStatement(scope, accessOf(&stmt));
+        if (scope.access != .none) try self.restoreNames(&p);
         self.setStatementContext();
 
         // Handle DDL directly (before analysis/planning)
@@ -7102,6 +7118,7 @@ pub const Database = struct {
                 };
                 return .{ .message = "DROP VIEW" };
             },
+            .create_schema => return .{ .message = "CREATE SCHEMA" },
             .create_type => |ct| {
                 self.catalog.createEnumType(ct.name, ct.values) catch |err| {
                     return switch (err) {
@@ -7150,7 +7167,8 @@ pub const Database = struct {
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {
-                sql_function.check(self.allocator, &cf) catch |err| return switch (err) {
+                const checked = sql_function.check(self.allocator, &self.catalog, &cf);
+                checked catch |err| return switch (err) {
                     error.OutOfMemory => EngineError.OutOfMemory,
                     error.ParseFailed => EngineError.ParseError,
                     error.UnknownParameter => EngineError.UnboundParameter,
@@ -8468,6 +8486,7 @@ pub const Database = struct {
 
         var p = Parser.init(infra_alloc.allocator(), view_info.sql, &view_arena) catch return null;
         defer p.deinit();
+        self.restoreNames(&p) catch return null;
 
         const stmt = (p.parseStatement() catch return null) orelse return null;
 
@@ -8566,6 +8585,7 @@ pub const Database = struct {
 
         var p = Parser.init(infra_arena.allocator(), duped_sql, view_arena) catch return null;
         defer p.deinit();
+        self.restoreNames(&p) catch return null;
 
         const stmt = (p.parseStatement() catch return null) orelse return null;
 

@@ -510,7 +510,7 @@ pub const Dump = struct {
             .vol => " VOLATILE",
         });
         try self.out.writeAll(" AS ");
-        try self.writeText(info.body);
+        try self.writeText(try self.withQuotes(info.body));
         try self.out.writeAll(";\n");
     }
 
@@ -519,7 +519,7 @@ pub const Dump = struct {
         self.object = name;
         const info = try self.db.catalog.getView(name);
         defer info.deinit();
-        const sql = std.mem.trimEnd(u8, info.sql, " \t\r\n;");
+        const sql = std.mem.trimEnd(u8, try self.withQuotes(info.sql), " \t\r\n;");
         try self.out.writeAll("\n");
         try self.out.writeAll(sql);
         // The statement can end with a comment.
@@ -608,7 +608,7 @@ pub const Dump = struct {
         try self.writeUpper(@tagName(info.level));
         try self.writeExpression(" WHEN (", info.when_condition orelse "", ")");
         try self.out.writeAll(" AS ");
-        try self.writeText(info.body);
+        try self.writeText(try self.withQuotes(info.body));
         try self.out.writeAll(";\n");
         if (info.enabled) return;
         try self.out.writeAll("ALTER TRIGGER ");
@@ -622,12 +622,33 @@ pub const Dump = struct {
     fn writeExpression(self: *Dump, before: []const u8, sql: []const u8, after: []const u8) !void {
         if (sql.len == 0) return;
         try self.out.writeAll(before);
-        try self.out.writeAll(sql);
+        try self.out.writeAll(try self.withQuotes(sql));
         // The source can end with a comment.
         if (std.mem.findLast(u8, sql, "--")) |comment| {
             if (std.mem.findScalar(u8, sql[comment..], '\n') == null) try self.out.writeAll("\n");
         }
         try self.out.writeAll(after);
+    }
+
+    /// A text of the catalog for a new database, which reads names without quotes in small letters.
+    /// This one can be of Silica 2.0, see `FileInfo.folds_names`.
+    fn withQuotes(self: *Dump, sql: []const u8) ![]const u8 {
+        if (try self.db.catalog.foldsNames()) return sql;
+        const arena = self.arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        var tokens: tokenizer.Tokenizer = .init(sql);
+        var written: usize = 0;
+        while (true) {
+            const token = tokens.next();
+            if (token.type == .eof) break;
+            const name = token.lexeme(sql);
+            if (token.type != .identifier or !tokenizer.hasCapital(name)) continue;
+            if (!try self.db.catalog.hasName(name)) continue;
+            try text.print(arena, "{s}\"{s}\"", .{ sql[written..token.start], name });
+            written = token.start + token.len;
+        }
+        try text.appendSlice(arena, sql[written..]);
+        return text.items;
     }
 
     fn writeNames(self: *Dump, names: []const []const u8) !void {
@@ -642,7 +663,7 @@ pub const Dump = struct {
 
     /// The catalog keeps a quote in a name doubled, as the statement had it.
     fn writeName(self: *Dump, name: []const u8) !void {
-        const quote = if (isPlainName(name)) "" else "\"";
+        const quote = if (tokenizer.isPlainName(name)) "" else "\"";
         try self.out.writeAll(quote);
         try self.out.writeAll(name);
         try self.out.writeAll(quote);
@@ -700,14 +721,6 @@ fn standsAlone(sql: []const u8) bool {
             else => {},
         }
     }
-}
-
-fn isPlainName(name: []const u8) bool {
-    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
-    for (name) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
-    }
-    return !tokenizer.isKeyword(name);
 }
 
 // ── Tests ──

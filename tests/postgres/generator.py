@@ -1073,16 +1073,22 @@ class Generator:
         columns = [(f"c{i}", kind) for i, kind in enumerate(kinds)]
         children = [self.typed_expression(kind, 1, inner) for kind in kinds]
         children.append(self.expression("boolean", 1, inner))
-        table = Table(f"w{self.names}", [("id", "integer")] + columns)
+        # It can hide a table, which needs its schema then.
+        hidden = self.random.choice(["t", "u", None, None, None])
+        table = Table(hidden or f"w{self.names}", [("id", "integer")] + columns)
         places = ", ".join(f"{{{i}}}" for i in range(len(kinds)))
         names = ", ".join(name for name, _ in table.columns)
         text = (
             f"WITH {table.name} ({names}) AS (SELECT {alias}.id, {places} FROM {source.name} {alias}"
             f" WHERE {{{len(kinds)}}}) {{{len(kinds) + 1}}}"
         )
-        self.tables += [table, table]
+        tables = self.tables
+        self.tables = [
+            Table(f"public.{other.name}", other.columns) if other.name == hidden else other
+            for other in tables
+        ] + [table, table]
         node = self.plain_query()
-        del self.tables[-2:]
+        self.tables = tables
         return Node(node.type, text, children + [node])
 
     def plain_query(self):

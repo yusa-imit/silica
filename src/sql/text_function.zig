@@ -640,17 +640,8 @@ fn appendIdentifier(
     out: *std.ArrayList(u8),
     name: []const u8,
 ) Allocator.Error!void {
-    if (isPlainName(name)) return out.appendSlice(gpa, name);
+    if (tokenizer.isPlainName(name)) return out.appendSlice(gpa, name);
     try appendQuoted(gpa, out, name, '"');
-}
-
-fn isPlainName(name: []const u8) bool {
-    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
-    for (name) |byte| switch (byte) {
-        'a'...'z', '0'...'9', '_' => {},
-        else => return false,
-    };
-    return !tokenizer.isKeyword(name);
 }
 
 fn appendQuoted(

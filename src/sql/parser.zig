@@ -24,7 +24,13 @@ pub const ParseError = struct {
 const syntax_error = "42601";
 const not_supported = "0A000";
 const no_such_type = "42704";
+const no_such_schema = "3F000";
 const too_complex = "54001";
+
+/// The schema of all tables, functions and types that somebody has made. There is no other.
+const public_schema = "public";
+/// The schema of the types and functions that are there from the start.
+const own_schema = "pg_catalog";
 
 /// How many levels of expressions and queries a statement can have. Each one takes a part of the
 /// stack while the statement is read, checked and run, and a debug build takes more of it.
@@ -37,7 +43,12 @@ pub const parts_max = 1000;
 /// Recursive descent SQL parser.
 /// Produces a typed AST from a token stream. Uses arena allocation for all AST nodes.
 pub const Parser = struct {
+    /// The statement with its names as PostgreSQL reads them: in small letters, without quotes.
     source: []const u8,
+    /// `source`, if that is not `written`.
+    folded: ?[]u8,
+    /// The statement as somebody wrote it. It is as long as `source`.
+    written: []const u8,
     tokens: []const Token,
     pos: u32,
     arena: *ast.AstArena,
@@ -69,14 +80,23 @@ pub const Parser = struct {
     pub fn init(infra_alloc: Allocator, source: []const u8, arena: *ast.AstArena) Error!Parser {
         var tok = Tokenizer.init(source);
         var token_list = std.ArrayListUnmanaged(Token).empty;
+        var folded: ?[]u8 = null;
         while (true) {
             const t = tok.next();
             token_list.append(infra_alloc, t) catch return error.OutOfMemory;
             if (t.type == .eof) break;
+            if (t.type != .identifier and !t.type.isKeyword()) continue;
+            const text = t.lexeme(source);
+            if (!tokenizer.hasCapital(text)) continue;
+            const copy = folded orelse try arena.allocator().dupe(u8, source);
+            _ = std.ascii.lowerString(copy[t.start..], text);
+            folded = copy;
         }
 
         return .{
-            .source = source,
+            .source = folded orelse source,
+            .folded = folded,
+            .written = source,
             .tokens = token_list.toOwnedSlice(infra_alloc) catch return error.OutOfMemory,
             .pos = 0,
             .arena = arena,
@@ -85,6 +105,18 @@ pub const Parser = struct {
             .bind_param_index = 0,
             .uses_numbered_params = false,
         };
+    }
+
+    /// Take back that names were read in small letters, for those that `names.hasName` knows as
+    /// they are written. All names that the parser has given or gives are parts of `source`.
+    pub fn restoreNames(self: *Parser, names: anytype) !void {
+        const folded = self.folded orelse return;
+        for (self.tokens) |token| {
+            if (token.type != .identifier and !token.type.isKeyword()) continue;
+            const name = token.lexeme(self.written);
+            if (!tokenizer.hasCapital(name) or !try names.hasName(name)) continue;
+            @memcpy(folded[token.start..][0..name.len], name);
+        }
     }
 
     pub fn deinit(self: *Parser) void {
@@ -99,7 +131,7 @@ pub const Parser = struct {
 
     /// The text of the statement from `start` up to the next token.
     fn sourceSince(self: *const Parser, start: usize) []const u8 {
-        return std.mem.trim(u8, self.source[start..self.peek().start], " \t\n\r");
+        return std.mem.trim(u8, self.written[start..self.peek().start], " \t\n\r");
     }
 
     /// Begin a part of the statement one level below. The caller takes that back from `depth`.
@@ -226,7 +258,7 @@ pub const Parser = struct {
             }),
             .position = position,
         };
-        const near = failure_mod.shortened(self.lexeme(last.token));
+        const near = failure_mod.shortened(last.token.lexeme(self.written));
         const mistake: []const u8 = if (last.token.type != .invalid)
             "syntax error"
         else switch (near[0]) {
@@ -291,18 +323,53 @@ pub const Parser = struct {
     }
 
     fn expectIdentifier(self: *Parser) Error![]const u8 {
-        const t = self.peek();
-        if (t.type == .identifier or t.type == .quoted_identifier) {
-            _ = self.advance();
-            return self.nameOf(t);
+        const token = self.peek();
+        if (!isName(token)) {
+            try self.addError(token, "expected identifier");
+            return error.ParseFailed;
         }
-        // Allow type keywords as identifiers (common in SQL)
-        if (t.type.isKeyword()) {
-            _ = self.advance();
-            return self.lexeme(t);
-        }
-        try self.addError(t, "expected identifier");
-        return error.ParseFailed;
+        _ = self.advance();
+        return self.nameOf(token);
+    }
+
+    /// Keywords are names as well, such as `name` and `key`.
+    fn isName(token: Token) bool {
+        return token.type == .identifier or token.type == .quoted_identifier or
+            token.type.isKeyword();
+    }
+
+    /// The name of a table, a view or an index that the statement uses. Its schema can stand before
+    /// it.
+    fn expectRelation(self: *Parser) Error![]const u8 {
+        const token = self.peek();
+        const schema = self.takeSchema() orelse return self.expectIdentifier();
+        const name = try self.expectIdentifier();
+        if (std.mem.eql(u8, schema, public_schema)) return name;
+        const text = "relation \"{s}.{s}\" does not exist";
+        return self.refuse(token, "42P01", text, .{ schema, name });
+    }
+
+    /// The name of something that the statement makes or drops, or that is no table. Its schema can
+    /// stand before it.
+    fn expectName(self: *Parser) Error![]const u8 {
+        try self.skipSchema();
+        return self.expectIdentifier();
+    }
+
+    fn skipSchema(self: *Parser) Error!void {
+        const token = self.peek();
+        const schema = self.takeSchema() orelse return;
+        if (std.mem.eql(u8, schema, public_schema)) return;
+        if (std.mem.eql(u8, schema, own_schema)) return;
+        return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
+    }
+
+    /// Takes a name and the point behind it, if both come.
+    fn takeSchema(self: *Parser) ?[]const u8 {
+        const token = self.peek();
+        if (!isName(token) or !self.checkAhead(.dot, 1)) return null;
+        self.pos += 2;
+        return self.nameOf(token);
     }
 
     // ── Public API ─────────────────────────
@@ -348,8 +415,8 @@ pub const Parser = struct {
             .kw_savepoint => .{ .transaction = try self.parseSavepoint() },
             .kw_release => .{ .transaction = try self.parseRelease() },
             .kw_explain => .{ .explain = try self.parseExplain() },
-            .kw_analyze => .{ .analyze = self.parseAnalyze() },
-            .kw_vacuum => .{ .vacuum = self.parseVacuum() },
+            .kw_analyze => .{ .analyze = try self.parseAnalyze() },
+            .kw_vacuum => .{ .vacuum = try self.parseVacuum() },
             .kw_reindex => .{ .reindex = try self.parseReindex() },
             .kw_grant => try self.parseGrant(),
             .kw_revoke => try self.parseRevoke(),
@@ -522,7 +589,10 @@ pub const Parser = struct {
             .values_table = .{ .rows = try self.parseRows(), .alias = values_name },
         }));
         if (self.match(.kw_table)) return self.rowsOf(try self.arena.create(ast.TableRef, .{
-            .table_name = .{ .name = try self.expectIdentifier() },
+            .table_name = .{
+                .is_in_schema = self.checkAhead(.dot, 1),
+                .name = try self.expectRelation(),
+            },
         }));
         return self.parseSelectBody(.{});
     }
@@ -984,15 +1054,13 @@ pub const Parser = struct {
     fn parseResultColumn(self: *Parser) Error!ast.ResultColumn {
         if (self.match(.star)) return .all_columns;
 
-        // table.*
-        if ((self.peek().type == .identifier or self.peek().type == .quoted_identifier) and
-            self.pos + 2 < self.tokens.len and
-            self.tokens[self.pos + 1].type == .dot and
-            self.tokens[self.pos + 2].type == .star)
-        {
-            const name = self.lexeme(self.advance());
-            _ = self.advance(); // dot
-            _ = self.advance(); // star
+        // table.*, or public.table.*
+        const has_schema = self.checkAhead(.dot, 1) and self.checkAhead(.dot, 3);
+        const star_at: u32 = if (has_schema) 4 else 2;
+        const is_name = self.check(.identifier) or self.check(.quoted_identifier);
+        if (is_name and self.checkAhead(.dot, star_at - 1) and self.checkAhead(.star, star_at)) {
+            const name = if (has_schema) try self.expectRelation() else try self.expectIdentifier();
+            self.pos += 2;
             return .{ .table_all_columns = name };
         }
 
@@ -1109,7 +1177,9 @@ pub const Parser = struct {
             return self.arena.create(ast.TableRef, .{ .joined = joined });
         }
 
-        const name = try self.expectIdentifier();
+        const is_in_schema = self.checkAhead(.dot, 1);
+        const is_function = self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
+        const name = if (is_function) try self.expectName() else try self.expectRelation();
 
         // Check for function call: name(...)
         if (self.match(.left_paren)) {
@@ -1170,7 +1240,12 @@ pub const Parser = struct {
         }
 
         const table_ref = self.arena.create(ast.TableRef, .{
-            .table_name = .{ .name = name, .alias = alias.name, .tablesample = tablesample },
+            .table_name = .{
+                .name = name,
+                .is_in_schema = is_in_schema,
+                .alias = alias.name,
+                .tablesample = tablesample,
+            },
         }) catch return error.OutOfMemory;
         if (alias.column_names.len > 0) {
             return self.arena.create(ast.TableRef, .{ .subquery = .{
@@ -1609,7 +1684,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_insert);
         _ = try self.expect(.kw_into);
 
-        const table = try self.expectIdentifier();
+        const table = try self.expectRelation();
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
         var columns = if (has_columns) try self.parseColumnNames() else null;
@@ -1724,7 +1799,7 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
-        const table = try self.expectIdentifier();
+        const table = try self.expectRelation();
         _ = try self.expect(.kw_set);
 
         const assignments = try self.parseAssignments();
@@ -1764,7 +1839,7 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
-        const table = try self.expectIdentifier();
+        const table = try self.expectRelation();
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
@@ -1784,8 +1859,9 @@ pub const Parser = struct {
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
-        const target = try self.expectIdentifier();
-        const has_alias = self.match(.kw_as) or self.check(.identifier);
+        const target = try self.expectRelation();
+        const has_alias = self.match(.kw_as) or self.check(.identifier) or
+            self.check(.quoted_identifier);
         const target_alias = if (has_alias) try self.expectIdentifier() else null;
 
         _ = try self.expect(.kw_using);
@@ -1874,6 +1950,23 @@ pub const Parser = struct {
 
     // ── CREATE ──────────────────────────
 
+    /// The one schema is there from the start, so there is nothing to make.
+    fn parseCreateSchema(self: *Parser) Error!ast.CreateSchemaStmt {
+        const if_not_exists = self.match(.kw_if);
+        if (if_not_exists) {
+            _ = try self.expect(.kw_not);
+            _ = try self.expect(.kw_exists);
+        }
+        const token = self.peek();
+        const name = try self.expectIdentifier();
+        if (!std.mem.eql(u8, name, public_schema)) {
+            const text = "there is only the schema \"public\"";
+            return self.refuse(token, not_supported, text, .{});
+        }
+        if (if_not_exists) return .{};
+        return self.refuse(token, "42P06", "schema \"{s}\" already exists", .{name});
+    }
+
     fn parseCreate(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_create);
 
@@ -1933,6 +2026,7 @@ pub const Parser = struct {
         if (self.check(.kw_policy)) {
             return .{ .create_policy = try self.parseCreatePolicy() };
         }
+        if (self.matchWord("SCHEMA")) return .{ .create_schema = try self.parseCreateSchema() };
 
         try self.addError(
             self.peek(),
@@ -1953,7 +2047,7 @@ pub const Parser = struct {
             if_not_exists = true;
         }
 
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
 
         // Check for CREATE TABLE AS SELECT
         if (self.match(.kw_as)) {
@@ -2057,7 +2151,7 @@ pub const Parser = struct {
             // Extract source text — expr_end is the start of the current token (which should be
             // ))
             const expr_end = self.tokens[self.pos].start;
-            generated_expr_sql = self.source[expr_start..expr_end];
+            generated_expr_sql = self.written[expr_start..expr_end];
             // Expect )
             _ = try self.expect(.right_paren);
             // Consume "STORED"
@@ -2088,6 +2182,7 @@ pub const Parser = struct {
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
     /// none.
     fn parseTypeName(self: *Parser) Error!?ast.TypeName {
+        try self.skipSchema();
         const start = self.peek();
         var data_type = self.matchDataType() orelse return null;
         if (data_type == .type_array) return .{ .data_type = .type_array };
@@ -2392,7 +2487,7 @@ pub const Parser = struct {
             const expr = try self.parseExpr(0);
             const expr_end = self.tokens[self.pos].start;
             _ = try self.expect(.right_paren);
-            return .{ .check = .{ .expr = expr, .sql = self.source[expr_start..expr_end] } };
+            return .{ .check = .{ .expr = expr, .sql = self.written[expr_start..expr_end] } };
         }
 
         if (self.match(.kw_references)) return .{ .foreign_key = try self.parseReferences() };
@@ -2410,7 +2505,7 @@ pub const Parser = struct {
     }
 
     fn parseReferences(self: *Parser) Error!ast.References {
-        var references: ast.References = .{ .table = try self.expectIdentifier() };
+        var references: ast.References = .{ .table = try self.expectRelation() };
         references.columns = try self.parseColumnNames() orelse &.{};
         var has_on_delete = false;
         var has_on_update = false;
@@ -2473,7 +2568,7 @@ pub const Parser = struct {
             const expr = try self.parseExpr(0);
             const expr_end = self.tokens[self.pos].start;
             _ = try self.expect(.right_paren);
-            return .{ .check = .{ .expr = expr, .sql = self.source[expr_start..expr_end] } };
+            return .{ .check = .{ .expr = expr, .sql = self.written[expr_start..expr_end] } };
         }
 
         if (self.match(.kw_foreign)) return .{ .foreign_key = try self.parseForeignKey() };
@@ -2505,7 +2600,7 @@ pub const Parser = struct {
 
         const name = try self.expectIdentifier();
         _ = try self.expect(.kw_on);
-        const table = try self.expectIdentifier();
+        const table = try self.expectRelation();
         // PostgreSQL has it here. Behind the columns, it is Silica's own.
         const index_type = try self.parseIndexMethod();
         _ = try self.expect(.left_paren);
@@ -2631,9 +2726,9 @@ pub const Parser = struct {
         _ = self.match(.kw_table); // optional TABLE keyword
         const a = self.arena.allocator();
         var names = std.ArrayListUnmanaged([]const u8).empty;
-        try names.append(a, try self.expectIdentifier());
+        try names.append(a, try self.expectRelation());
         while (self.match(.comma)) {
-            try names.append(a, try self.expectIdentifier());
+            try names.append(a, try self.expectRelation());
         }
         return .{ .names = try names.toOwnedSlice(a) };
     }
@@ -2645,7 +2740,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_exists);
             if_exists = true;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
+        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     fn parseDropIndex(self: *Parser) Error!ast.DropIndexStmt {
@@ -2655,7 +2750,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_exists);
             if_exists = true;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
+        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     // ── ALTER ──────────────────────────
@@ -2677,7 +2772,7 @@ pub const Parser = struct {
         // Optional ON table_name (some SQL dialects require it, some don't)
         var table_name: ?[]const u8 = null;
         if (self.match(.kw_on)) {
-            table_name = try self.expectIdentifier();
+            table_name = try self.expectRelation();
         }
 
         // Parse ENABLE or DISABLE
@@ -2870,14 +2965,14 @@ pub const Parser = struct {
 
         const object_type: ast.ObjectType = if (self.match(.kw_table))
             .table
-        else if (self.check(.identifier)) // Default to table if just name
+        else if (isName(self.peek())) // Default to table if just name
             .table
         else {
             try self.addError(self.peek(), "expected TABLE or object name");
             return error.ParseFailed;
         };
 
-        const object_name = try self.expectIdentifier();
+        const object_name = try self.expectRelation();
 
         // TO role_name
         _ = try self.expect(.kw_to);
@@ -2979,14 +3074,14 @@ pub const Parser = struct {
 
         const object_type: ast.ObjectType = if (self.match(.kw_table))
             .table
-        else if (self.check(.identifier))
+        else if (isName(self.peek()))
             .table
         else {
             try self.addError(self.peek(), "expected TABLE or object name");
             return error.ParseFailed;
         };
 
-        const object_name = try self.expectIdentifier();
+        const object_name = try self.expectRelation();
 
         // FROM role_name (not TO!)
         if (self.match(.kw_to)) {
@@ -3035,7 +3130,7 @@ pub const Parser = struct {
         const policy_name = try self.expectIdentifier();
 
         _ = try self.expect(.kw_on);
-        const table_name = try self.expectIdentifier();
+        const table_name = try self.expectRelation();
 
         // Optional AS {PERMISSIVE | RESTRICTIVE}
         var policy_type: ast.PolicyType = .permissive;
@@ -3081,7 +3176,7 @@ pub const Parser = struct {
             const expr = try self.parseExpr(0);
             using_expr = expr.*;
             const using_end = self.peek().start; // position of closing ')'
-            using_expr_sql = std.mem.trim(u8, self.source[using_start..using_end], " \t\n\r");
+            using_expr_sql = std.mem.trim(u8, self.written[using_start..using_end], " \t\n\r");
             _ = try self.expect(.right_paren);
         }
 
@@ -3097,7 +3192,7 @@ pub const Parser = struct {
             const with_check_end = self.peek().start; // position of closing ')'
             with_check_expr_sql = std.mem.trim(
                 u8,
-                self.source[with_check_start..with_check_end],
+                self.written[with_check_start..with_check_end],
                 " \t\n\r",
             );
             _ = try self.expect(.right_paren);
@@ -3127,7 +3222,7 @@ pub const Parser = struct {
         const policy_name = try self.expectIdentifier();
 
         _ = try self.expect(.kw_on);
-        const table_name = try self.expectIdentifier();
+        const table_name = try self.expectRelation();
 
         return .{
             .policy_name = policy_name,
@@ -3149,7 +3244,7 @@ pub const Parser = struct {
 
     fn parseAlterTable(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_table);
-        const table_name = try self.expectIdentifier();
+        const table_name = try self.expectRelation();
 
         // Check for structural mutations (ADD/DROP/RENAME COLUMN)
         if (self.match(.kw_add)) {
@@ -3387,7 +3482,7 @@ pub const Parser = struct {
             if_not_exists = true;
         }
 
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
 
         // Optional column list: CREATE VIEW v (col1, col2) AS ...
         var column_names = std.ArrayListUnmanaged([]const u8).empty;
@@ -3443,7 +3538,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_exists);
             if_exists = true;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
+        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     // ── CREATE TYPE / DROP TYPE ────────────────────
@@ -3451,7 +3546,7 @@ pub const Parser = struct {
     fn parseCreateType(self: *Parser) Error!ast.CreateTypeStmt {
         const a = self.alloc();
         _ = try self.expect(.kw_type);
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
         _ = try self.expect(.kw_as);
         _ = try self.expect(.kw_enum);
         _ = try self.expect(.left_paren);
@@ -3483,12 +3578,12 @@ pub const Parser = struct {
             _ = try self.expect(.kw_exists);
             if_exists = true;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
+        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
         _ = try self.expect(.kw_domain);
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
         _ = try self.expect(.kw_as);
         const base_type = try self.parseDataType() orelse
             return self.noType("expected data type after AS");
@@ -3510,7 +3605,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_exists);
             if_exists = true;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
+        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     // ── CREATE FUNCTION / DROP FUNCTION ──────────────────
@@ -3528,7 +3623,7 @@ pub const Parser = struct {
 
         _ = try self.expect(.kw_function);
 
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
 
         // Parse parameter list: (param1 type1, param2 type2, ...)
         _ = try self.expect(.left_paren);
@@ -3625,7 +3720,7 @@ pub const Parser = struct {
             if_exists = true;
         }
 
-        const name = try self.expectIdentifier();
+        const name = try self.expectName();
 
         // Optional parameter type list for overload resolution: DROP FUNCTION foo(INTEGER, TEXT)
         var param_types = std.ArrayListUnmanaged(ast.DataType).empty;
@@ -3711,7 +3806,7 @@ pub const Parser = struct {
 
         // Parse ON table_name
         _ = try self.expect(.kw_on);
-        const table_name = try self.expectIdentifier();
+        const table_name = try self.expectRelation();
 
         // Parse FOR EACH [ROW | STATEMENT]. As in PostgreSQL, STATEMENT is the default.
         var level: ast.TriggerLevel = .statement;
@@ -3735,7 +3830,7 @@ pub const Parser = struct {
             const when_start = self.peek().start;
             when_condition = try self.parseExpr(0);
             const when_end = self.peek().start; // position of closing ')'
-            when_condition_sql = std.mem.trim(u8, self.source[when_start..when_end], " \t\n\r");
+            when_condition_sql = std.mem.trim(u8, self.written[when_start..when_end], " \t\n\r");
             _ = try self.expect(.right_paren);
         }
 
@@ -3772,7 +3867,7 @@ pub const Parser = struct {
         // Optional ON table_name (some SQL dialects require it, some don't)
         var table_name: ?[]const u8 = null;
         if (self.match(.kw_on)) {
-            table_name = try self.expectIdentifier();
+            table_name = try self.expectRelation();
         }
 
         return .{
@@ -3887,28 +3982,14 @@ pub const Parser = struct {
 
     // ── VACUUM ──────────────────────────
 
-    fn parseVacuum(self: *Parser) ast.VacuumStmt {
-        _ = self.advance(); // consume VACUUM keyword
-        // Optional table name
-        const table_name = if (self.check(.identifier))
-            self.advance().lexeme(self.source)
-        else if (self.peek().type.isKeyword())
-            self.advance().lexeme(self.source) // allow keywords as table names
-        else
-            null;
-        return .{ .table_name = table_name };
+    fn parseVacuum(self: *Parser) Error!ast.VacuumStmt {
+        _ = try self.expect(.kw_vacuum);
+        return .{ .table_name = if (isName(self.peek())) try self.expectRelation() else null };
     }
 
-    fn parseAnalyze(self: *Parser) ast.AnalyzeStmt {
-        _ = self.advance(); // consume ANALYZE keyword
-        // Optional table name
-        const table_name = if (self.check(.identifier))
-            self.advance().lexeme(self.source)
-        else if (self.peek().type.isKeyword())
-            self.advance().lexeme(self.source) // allow keywords as table names
-        else
-            null;
-        return .{ .table_name = table_name };
+    fn parseAnalyze(self: *Parser) Error!ast.AnalyzeStmt {
+        _ = try self.expect(.kw_analyze);
+        return .{ .table_name = if (isName(self.peek())) try self.expectRelation() else null };
     }
 
     fn parseReindex(self: *Parser) Error!ast.ReindexStmt {
@@ -3919,12 +4000,10 @@ pub const Parser = struct {
 
         if (self.match(.kw_index)) {
             // REINDEX INDEX <index_name>
-            const name = try self.expect(.identifier);
-            return .{ .index = name.lexeme(self.source) };
+            return .{ .index = try self.expectRelation() };
         } else if (self.match(.kw_table)) {
             // REINDEX TABLE <table_name>
-            const name = try self.expect(.identifier);
-            return .{ .table = name.lexeme(self.source) };
+            return .{ .table = try self.expectRelation() };
         } else if (self.match(.kw_database)) {
             // REINDEX DATABASE
             return .{ .database = {} };
@@ -3991,8 +4070,8 @@ pub const Parser = struct {
             const text = switch (t.type) {
                 .string_literal => try self.stringText(t),
                 .integer_literal, .float_literal => self.lexeme(t),
-                .quoted_identifier => self.lexeme(t)[1 .. self.lexeme(t).len - 1],
-                else => if (t.type == .identifier or t.type.isKeyword()) self.lexeme(t) else {
+                .quoted_identifier => self.nameOf(t),
+                else => if (isName(t)) t.lexeme(self.written) else {
                     try self.addError(t, "expected value after '=' or 'TO'");
                     return error.ParseFailed;
                 },
@@ -4056,7 +4135,7 @@ pub const Parser = struct {
             _ = try self.expect(.right_paren);
             break :blk .{ .query = .{ .select = select, .sql = sql } };
         } else .{ .table = .{
-            .name = try self.expectIdentifier(),
+            .name = try self.expectRelation(),
             .columns = if (self.check(.left_paren)) try self.parseNameList() else &.{},
         } };
 
@@ -4564,9 +4643,9 @@ pub const Parser = struct {
             .kw_case => return self.parseCaseExpr(),
             .kw_cast => return self.parseCastExpr(),
             .identifier, .quoted_identifier => {
-                if (self.pos + 1 < self.tokens.len and
-                    self.tokens[self.pos + 1].type == .left_paren)
-                {
+                if (self.checkAhead(.left_paren, 1)) return self.parseFunctionCall();
+                if (self.checkAhead(.dot, 1) and self.checkAhead(.left_paren, 3)) {
+                    try self.skipSchema();
                     return self.parseFunctionCall();
                 }
                 return self.parseColumnRef();
@@ -4597,32 +4676,27 @@ pub const Parser = struct {
     }
 
     fn parseColumnRef(self: *Parser) Error!*const ast.Expr {
-        const t = self.advance();
-        var name_text = self.lexeme(t);
-        if (t.type == .quoted_identifier and name_text.len >= 2) {
-            name_text = name_text[1 .. name_text.len - 1];
-        }
-
+        const token = self.advance();
+        var column: ast.Name = .{ .name = self.nameOf(token) };
         if (self.match(.dot)) {
-            const col_token = self.advance();
-            var col_text = self.lexeme(col_token);
-            if (col_token.type == .quoted_identifier and col_text.len >= 2) {
-                col_text = col_text[1 .. col_text.len - 1];
+            column = .{ .prefix = column.name, .name = try self.expectMember() };
+            // The table can have its schema before it.
+            const is_public = std.mem.eql(u8, column.prefix.?, public_schema);
+            if (is_public and self.match(.dot)) {
+                column = .{ .prefix = column.name, .name = try self.expectMember() };
             }
-            return self.arena.create(ast.Expr, .{ .column_ref = .{
-                .name = col_text,
-                .prefix = name_text,
-            } }) catch return error.OutOfMemory;
+        } else if (token.type == .identifier) {
+            if (functionWithoutParens(column.name)) |function| {
+                const call: ast.Expr = .{ .function_call = .{ .name = function, .args = &.{} } };
+                return self.arena.create(ast.Expr, call);
+            }
         }
+        return self.arena.create(ast.Expr, .{ .column_ref = column });
+    }
 
-        if (t.type == .identifier) if (functionWithoutParens(name_text)) |function| {
-            const call: ast.Expr = .{ .function_call = .{ .name = function, .args = &.{} } };
-            return self.arena.create(ast.Expr, call) catch return error.OutOfMemory;
-        };
-        return self.arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = name_text } },
-        ) catch return error.OutOfMemory;
+    /// What comes behind the point in `table.column` and `table.*`.
+    fn expectMember(self: *Parser) Error![]const u8 {
+        return if (self.match(.star)) "*" else self.expectIdentifier();
     }
 
     /// The function that a name stands for, for those that the SQL standard writes without `()`.
@@ -4687,8 +4761,7 @@ pub const Parser = struct {
 
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
-        const name_token = self.advance();
-        const name = self.lexeme(name_token);
+        const name = try self.expectIdentifier();
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
@@ -5973,7 +6046,7 @@ test "parse function call COUNT(*)" {
     defer r.deinit();
     const expr = r.stmt.select.columns[0].expr.value;
     try std.testing.expect(expr.* == .function_call);
-    try std.testing.expectEqualStrings("COUNT", expr.function_call.name);
+    try std.testing.expectEqualStrings("count", expr.function_call.name);
 }
 
 test "parse COUNT DISTINCT" {
@@ -6094,9 +6167,9 @@ test "parse nested function calls" {
     var r = try testParseWithArena("SELECT MAX(ABS(x)) FROM t");
     defer r.deinit();
     const outer = r.stmt.select.columns[0].expr.value.function_call;
-    try std.testing.expectEqualStrings("MAX", outer.name);
+    try std.testing.expectEqualStrings("max", outer.name);
     const inner = outer.args[0].function_call;
-    try std.testing.expectEqualStrings("ABS", inner.name);
+    try std.testing.expectEqualStrings("abs", inner.name);
 }
 
 // ── Stabilization: Parser Error & Edge Case Tests ──────────────
@@ -6528,7 +6601,7 @@ test "parse ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC)" {
     try std.testing.expectEqual(@as(usize, 1), sel.columns.len);
     const col_expr = sel.columns[0].expr.value;
     const wf = col_expr.window_function;
-    try std.testing.expectEqualStrings("ROW_NUMBER", wf.name);
+    try std.testing.expectEqualStrings("row_number", wf.name);
     try std.testing.expectEqual(@as(usize, 0), wf.args.len);
     try std.testing.expectEqual(@as(usize, 1), wf.partition_by.len);
     try std.testing.expectEqual(@as(usize, 1), wf.order_by.len);
@@ -6542,7 +6615,7 @@ test "parse SUM(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)" {
     );
     defer r.deinit();
     const wf = r.stmt.select.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("SUM", wf.name);
+    try std.testing.expectEqualStrings("sum", wf.name);
     try std.testing.expectEqual(@as(usize, 1), wf.args.len);
     try std.testing.expect(wf.frame != null);
     try std.testing.expectEqual(ast.WindowFrameMode.rows, wf.frame.?.mode);
@@ -6554,7 +6627,7 @@ test "parse RANK() OVER (ORDER BY score)" {
     var r = try testParseWithArena("SELECT RANK() OVER (ORDER BY score) FROM t");
     defer r.deinit();
     const wf = r.stmt.select.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("RANK", wf.name);
+    try std.testing.expectEqualStrings("rank", wf.name);
     try std.testing.expectEqual(@as(usize, 0), wf.partition_by.len);
     try std.testing.expectEqual(@as(usize, 1), wf.order_by.len);
 }
@@ -6565,7 +6638,7 @@ test "parse LAG(salary, 1) OVER (PARTITION BY dept ORDER BY id)" {
     );
     defer r.deinit();
     const wf = r.stmt.select.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("LAG", wf.name);
+    try std.testing.expectEqualStrings("lag", wf.name);
     try std.testing.expectEqual(@as(usize, 2), wf.args.len);
     try std.testing.expectEqual(@as(usize, 1), wf.partition_by.len);
 }
@@ -6604,7 +6677,7 @@ test "parse DENSE_RANK with empty OVER()" {
     var r = try testParseWithArena("SELECT DENSE_RANK() OVER () FROM t");
     defer r.deinit();
     const wf = r.stmt.select.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("DENSE_RANK", wf.name);
+    try std.testing.expectEqualStrings("dense_rank", wf.name);
     try std.testing.expectEqual(@as(usize, 0), wf.partition_by.len);
     try std.testing.expectEqual(@as(usize, 0), wf.order_by.len);
     try std.testing.expect(wf.frame == null);
@@ -6614,7 +6687,7 @@ test "parse aggregate as window function: COUNT(*) OVER ()" {
     var r = try testParseWithArena("SELECT COUNT(*) OVER () FROM t");
     defer r.deinit();
     const wf = r.stmt.select.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("COUNT", wf.name);
+    try std.testing.expectEqualStrings("count", wf.name);
     try std.testing.expectEqual(@as(usize, 1), wf.args.len);
 }
 
@@ -6627,8 +6700,8 @@ test "parse multiple window functions in SELECT" {
     try std.testing.expectEqual(@as(usize, 2), sel.columns.len);
     const wf1 = sel.columns[0].expr.value.window_function;
     const wf2 = sel.columns[1].expr.value.window_function;
-    try std.testing.expectEqualStrings("ROW_NUMBER", wf1.name);
-    try std.testing.expectEqualStrings("RANK", wf2.name);
+    try std.testing.expectEqualStrings("row_number", wf1.name);
+    try std.testing.expectEqualStrings("rank", wf2.name);
 }
 
 test "parse GROUPS frame mode" {
@@ -6648,7 +6721,7 @@ test "parse WINDOW clause with named window definition" {
     const sel = r.stmt.select;
     // Check window function references named window
     const wf = sel.columns[0].expr.value.window_function;
-    try std.testing.expectEqualStrings("ROW_NUMBER", wf.name);
+    try std.testing.expectEqualStrings("row_number", wf.name);
     try std.testing.expectEqualStrings("w", wf.window_name.?);
     try std.testing.expectEqual(@as(usize, 0), wf.partition_by.len);
     // Check window definition
@@ -9014,8 +9087,8 @@ test "MATCH_RECOGNIZE: full clause parses into TableRef.match_recognize" {
     try std.testing.expectEqual(ast.RowsPerMatch.one_row, spec.rows_per_match);
     try std.testing.expectEqual(ast.AfterMatchSkip.past_last_row, spec.after_match_skip);
     try std.testing.expectEqual(@as(usize, 2), spec.define.len);
-    try std.testing.expectEqualStrings("B", spec.define[0].variable);
-    try std.testing.expectEqualStrings("C", spec.define[1].variable);
+    try std.testing.expectEqualStrings("b", spec.define[0].variable);
+    try std.testing.expectEqualStrings("c", spec.define[1].variable);
 }
 
 test "MATCH_RECOGNIZE: PATTERN with precedence (A (B | C)+ D?) parses correct nesting" {
@@ -9038,7 +9111,7 @@ test "MATCH_RECOGNIZE: PATTERN with precedence (A (B | C)+ D?) parses correct ne
 
     // First node: A (variable)
     try std.testing.expect(concat_nodes[0].* == .variable);
-    try std.testing.expectEqualStrings("A", concat_nodes[0].variable);
+    try std.testing.expectEqualStrings("a", concat_nodes[0].variable);
 
     // Second node: (B | C)+ (quantified group wrapping alternation)
     try std.testing.expect(concat_nodes[1].* == .quantified);
@@ -9051,16 +9124,16 @@ test "MATCH_RECOGNIZE: PATTERN with precedence (A (B | C)+ D?) parses correct ne
     const alt_nodes = group_alternation.alternation;
     try std.testing.expectEqual(@as(usize, 2), alt_nodes.len);
     try std.testing.expect(alt_nodes[0].* == .variable);
-    try std.testing.expectEqualStrings("B", alt_nodes[0].variable);
+    try std.testing.expectEqualStrings("b", alt_nodes[0].variable);
     try std.testing.expect(alt_nodes[1].* == .variable);
-    try std.testing.expectEqualStrings("C", alt_nodes[1].variable);
+    try std.testing.expectEqualStrings("c", alt_nodes[1].variable);
 
     // Third node: D? (quantified variable)
     try std.testing.expect(concat_nodes[2].* == .quantified);
     const node_d = concat_nodes[2].quantified;
     try std.testing.expectEqual(ast.PatternQuantifier.zero_or_one, node_d.quantifier);
     try std.testing.expect(node_d.node.* == .variable);
-    try std.testing.expectEqualStrings("D", node_d.node.variable);
+    try std.testing.expectEqualStrings("d", node_d.node.variable);
 }
 
 test "MATCH_RECOGNIZE: missing PATTERN clause returns parse error" {

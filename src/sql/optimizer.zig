@@ -312,7 +312,7 @@ pub const Optimizer = struct {
         fn requiredOf(self: ColumnCollector, table: []const u8) ?*RequiredColumns {
             var entries = self.result.iterator();
             while (entries.next()) |entry| {
-                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, table)) return entry.value_ptr;
+                if (std.mem.eql(u8, entry.key_ptr.*, table)) return entry.value_ptr;
             }
             return null;
         }
@@ -746,7 +746,7 @@ fn exprUsesOnlyTable(expr: *const ast.Expr, table: []const u8) bool {
         .boolean_literal,
         .null_literal,
         => true,
-        .column_ref => |name| std.ascii.eqlIgnoreCase(name.prefix orelse return false, table),
+        .column_ref => |name| std.mem.eql(u8, name.prefix orelse return false, table),
         .binary_op => |op| exprUsesOnlyTable(op.left, table) and exprUsesOnlyTable(op.right, table),
         .unary_op => |op| exprUsesOnlyTable(op.operand, table),
         .paren => |inner| exprUsesOnlyTable(inner, table),

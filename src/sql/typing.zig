@@ -148,7 +148,7 @@ const SharedPlaces = struct {
         switch (expr.*) {
             .case_expr, .array_constructor => return true,
             .binary_op => |binary| if (binary.op == .concat) return true,
-            .function_call => |call| if (isShared(call.name)) return true,
+            .function_call => |call| if (isShared(call.name) or isNullIf(call.name)) return true,
             .window_function => |call| if (takesDefault(call.name)) return true,
             else => {},
         }
@@ -164,6 +164,10 @@ const SharedPlaces = struct {
             if (std.ascii.eqlIgnoreCase(name, shared)) return true;
         }
         return false;
+    }
+
+    fn isNullIf(name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(name, "nullif");
     }
 
     /// Whether the third argument is a value for the place of the first one.
@@ -308,7 +312,7 @@ const Scope = struct {
         while (scope) |inner| : (scope = inner.outer) {
             for (inner.columns) |column| {
                 const table = name.prefix orelse column.table;
-                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                if (!std.mem.eql(u8, table, column.table)) continue;
                 if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
             }
         }
@@ -562,7 +566,7 @@ const Typing = struct {
                 try columns.append(arena, .{ .name = column.name, .type = column.type });
             },
             .table_all_columns => |table| for (scope.columns) |column| {
-                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                if (!std.mem.eql(u8, table, column.table)) continue;
                 try columns.append(arena, .{ .name = column.name, .type = column.type });
             },
             .expr => |output| try columns.append(arena, .{
@@ -602,11 +606,11 @@ const Typing = struct {
     ) Error![]const Column {
         switch (ref.*) {
             .table_name => |table| {
-                var i = self.ctes.items.len;
+                var i = if (table.is_in_schema) 0 else self.ctes.items.len;
                 while (i > 0) {
                     i -= 1;
                     const cte = self.ctes.items[i];
-                    if (!std.ascii.eqlIgnoreCase(cte.name, table.name)) continue;
+                    if (!std.mem.eql(u8, cte.name, table.name)) continue;
                     return self.withTable(cte.columns, table.alias orelse table.name, &.{});
                 }
                 return self.tableColumns(table.name, table.alias);
@@ -683,6 +687,7 @@ const Typing = struct {
         if (self.view_depth >= planner.view_depth_max) return error.TooManyViews;
 
         var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
+        self.catalog.restoreNames(&parser) catch return null;
         const stmt = (parser.parseStatement() catch return null) orelse return null;
         const select = switch (stmt) {
             .create_view => |create| create.select,
@@ -1080,6 +1085,18 @@ const Typing = struct {
         }
     }
 
+    /// NULLIF compares its arguments with `=` and gives the left side of that: NULLIF(1, 2.5) is a
+    /// NUMERIC, and NULLIF('1', 2) an INTEGER.
+    fn nullIfType(self: *Typing, args: []const *const Expr, scope: *const Scope) Error!Target {
+        const own = try self.typesOf(args, scope);
+        const left, const right = .{ own[0], own[1] };
+        const has_numbers = isNumber(left.column_type) and isNumber(right.column_type);
+        const target = if (has_numbers or !isTyped(left)) common(left, right) else left;
+        if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
+        for (args) |arg| self.give(arg, target);
+        return withoutLimits(target);
+    }
+
     const setting_functions = std.StaticStringMap([]const ColumnType).initComptime(.{
         .{ "current_setting", &.{ .text, .boolean } },
         .{ "set_config", &.{ .text, .text, .boolean } },
@@ -1099,6 +1116,7 @@ const Typing = struct {
             return if (columns.len > 0) columns[0].type else untyped;
         };
         if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
+        if (args.len == 2 and SharedPlaces.isNullIf(name)) return self.nullIfType(args, scope);
         if (result == .common) return self.oneType(args, scope);
         if (args.len == 3 and SharedPlaces.takesDefault(name)) {
             try self.want(args[1], scope, .integer);

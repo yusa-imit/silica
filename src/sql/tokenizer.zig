@@ -119,6 +119,22 @@ pub fn quoteString(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
     return literal;
 }
 
+/// Whether PostgreSQL reads a name without quotes as it is.
+pub fn isPlainName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |byte| switch (byte) {
+        'a'...'z', '0'...'9', '_' => {},
+        else => return false,
+    };
+    return !isKeyword(name);
+}
+
+/// Whether PostgreSQL reads a name without quotes in other letters.
+pub fn hasCapital(name: []const u8) bool {
+    for (name) |byte| if (std.ascii.isUpper(byte)) return true;
+    return false;
+}
+
 /// SQL token types
 pub const TokenType = enum {
     // Literals

@@ -348,7 +348,7 @@ const SelectPlan = struct {
     }
 
     fn starTakes(star: ast.Name, column: ColumnRef) bool {
-        return std.ascii.eqlIgnoreCase(star.prefix orelse return true, column.table);
+        return std.mem.eql(u8, star.prefix orelse return true, column.table);
     }
 
     fn expandOutputs(self: *SelectPlan) PlanError![]const Output {
@@ -386,7 +386,7 @@ const SelectPlan = struct {
 
     fn isNamed(column: ColumnRef, name: ast.Name) bool {
         if (!std.ascii.eqlIgnoreCase(column.column, name.name)) return false;
-        return std.ascii.eqlIgnoreCase(name.prefix orelse return true, column.table);
+        return std.mem.eql(u8, name.prefix orelse return true, column.table);
     }
 
     /// The place of a column in the rows of FROM. Null if it belongs to a query around this one.
@@ -549,7 +549,7 @@ const SelectPlan = struct {
         for (self.keys.items) |key| {
             if (key.expr.* != .column_ref) continue;
             const column = self.input[self.placeOf(key.expr.column_ref) orelse continue];
-            if (column.is_key and std.ascii.eqlIgnoreCase(column.table, table)) return true;
+            if (column.is_key and std.mem.eql(u8, column.table, table)) return true;
         }
         return false;
     }
@@ -756,7 +756,7 @@ const SelectPlan = struct {
             // `a` alone is a whole row in row_to_json(a).
             for (self.input) |column| {
                 if (name.prefix != null) break;
-                if (std.ascii.eqlIgnoreCase(column.table, name.name)) return self.noKey(name);
+                if (std.mem.eql(u8, column.table, name.name)) return self.noKey(name);
             }
             return from;
         };
