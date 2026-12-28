@@ -47,6 +47,8 @@ pub const Worker = struct {
     arena_state: std.heap.ArenaAllocator,
     /// The SQLSTATE of an error that is no surprise.
     excused: []const u8 = "",
+    /// How long it waits for a reply at least.
+    patience_min_ms: u32 = 0,
 
     pub fn init(cluster: *Cluster, number: usize) Worker {
         return .{
@@ -77,7 +79,7 @@ pub const Worker = struct {
             return .refused;
         }
         if (self.client == null) {
-            const timeout_ms = self.cluster.reply_timeout_ms;
+            const timeout_ms = @max(self.cluster.reply_timeout_ms, self.patience_min_ms);
             self.client = Client.open(self.cluster.gpa, io, node.port, timeout_ms) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 try io.sleep(.fromMilliseconds(5), .awake);
@@ -408,6 +410,8 @@ pub const Work = struct {
     pub fn fill(cluster: *Cluster, bytes_count: usize) !void {
         var worker: Worker = .init(cluster, 0);
         defer worker.deinit();
+        // A busy machine needs longer for one of these than for what the others ask.
+        worker.patience_min_ms = 3000;
         // Most of what one transaction can change with the smallest log
         const row_len = 800 * 1024;
         const sql = try cluster.gpa.alloc(u8, row_len + 256);

@@ -1572,6 +1572,21 @@ pub const Database = struct {
         return self.describeUnlocked(arena, sql, given);
     }
 
+    /// What the rows of `result` are, that `sql` has given. This reads the same commit as they do,
+    /// so no other server has to be asked again whether there is a newer one.
+    pub fn describeResult(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+        result: *const QueryResult,
+    ) EngineError!typing.Description {
+        const operators = result._ops orelse return self.describe(arena, sql, &.{});
+        const open_rows = operators.open_rows orelse return self.describe(arena, sql, &.{});
+        const outer = open_rows.enter();
+        defer self.pages.source = outer;
+        return self.describe(arena, sql, &.{});
+    }
+
     fn describeUnlocked(
         self: *Database,
         arena: *AstArena,
@@ -1796,6 +1811,28 @@ pub const Database = struct {
         errdefer self.finishTransaction();
         try self.startWriting();
     }
+
+    /// Lets all statements up to `letGo` read one commit, the newest one now. Whoever prepares a
+    /// statement and runs it at once has to ask the other servers only once then.
+    pub fn hold(self: *Database) EngineError!Held {
+        const has_pages = self.pages.source != .idle or self.pages.is_writing or
+            (if (self.current_txn) |*txn| txn.lease != null else false);
+        if (has_pages) return .{ .db = self, .lease = null };
+        const lease = try self.newestLease();
+        self.pages.source = .{ .lease = lease };
+        return .{ .db = self, .lease = lease };
+    }
+
+    pub const Held = struct {
+        db: *Database,
+        lease: ?*Lease,
+
+        pub fn letGo(self: Held) void {
+            const lease = self.lease orelse return;
+            self.db.pages.source = .idle;
+            self.db.pages.releaseLease(lease);
+        }
+    };
 
     fn newestLease(self: *Database) EngineError!*Lease {
         return self.pages.newestLease() catch |err| storageError(err);
