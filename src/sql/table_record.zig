@@ -44,16 +44,28 @@ pub const ReadError = error{ OutOfMemory, InvalidSchemaData };
 
 // ── Writing ──
 
+pub const WriteError = error{ OutOfMemory, DefinitionTooLarge };
+
 /// The caller owns the record. `table.name` is not in it.
-pub fn write(gpa: Allocator, table: *const TableInfo) Allocator.Error![]u8 {
+pub fn write(gpa: Allocator, table: *const TableInfo) WriteError![]u8 {
     var buffer: Writer.Allocating = .init(gpa);
     errdefer buffer.deinit();
-    // An Allocating writer can only fail for lack of memory.
-    writeTable(&buffer.writer, table) catch return error.OutOfMemory;
+    writeTable(&buffer.writer, table) catch |err| return switch (err) {
+        // An Allocating writer can only fail for lack of memory.
+        error.WriteFailed => error.OutOfMemory,
+        error.DefinitionTooLarge => error.DefinitionTooLarge,
+    };
     return buffer.toOwnedSlice();
 }
 
-fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
+/// The length of a text or a list, for which the entries of the catalog have 16 bits.
+pub fn count16(count: usize) error{DefinitionTooLarge}!u16 {
+    return std.math.cast(u16, count) orelse error.DefinitionTooLarge;
+}
+
+const PartError = Writer.Error || error{DefinitionTooLarge};
+
+fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
     try out.writeInt(u32, table.data_root_page_id, .little);
     try writeCount(out, table.columns.len);
     for (table.columns) |*column| {
@@ -108,7 +120,7 @@ fn typeByte(column: *const ColumnInfo) u8 {
     return @backingInt(column.column_type);
 }
 
-fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
+fn writeIndex(out: *Writer, index: *const IndexInfo) PartError!void {
     try writeText(out, index.index_name);
     try writeText(out, index.column_name);
     try out.writeInt(u16, index.column_index, .little);
@@ -127,16 +139,16 @@ fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
     try writeNames(out, index.classes);
 }
 
-fn writeCount(out: *Writer, count: usize) Writer.Error!void {
-    try out.writeInt(u16, @intCast(count), .little);
+fn writeCount(out: *Writer, count: usize) PartError!void {
+    try out.writeInt(u16, try count16(count), .little);
 }
 
-fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
+fn writeText(out: *Writer, text: []const u8) PartError!void {
     try writeCount(out, text.len);
     try out.writeAll(text);
 }
 
-fn writeNames(out: *Writer, names: []const []const u8) Writer.Error!void {
+fn writeNames(out: *Writer, names: []const []const u8) PartError!void {
     try writeCount(out, names.len);
     for (names) |name| try writeText(out, name);
 }

@@ -1473,6 +1473,7 @@ pub const GIN = struct {
 
     /// Insert a new entry into the page.
     fn insertNewEntry(_: *GIN, page: []u8, key: []const u8, tuple_id: ItemPointer) !void {
+        if (key.len >= page.len) return error.PageFull;
         const entry_count = readEntryCount(page);
 
         // CRITICAL ORDER OF OPERATIONS:

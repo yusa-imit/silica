@@ -142,6 +142,7 @@ pub const standard_test = @import("sql/standard_test.zig");
 pub const depth_test = @import("sql/depth_test.zig");
 pub const typing_test = @import("sql/typing_test.zig");
 pub const with_query_test = @import("sql/with_query_test.zig");
+pub const long_definition_test = @import("sql/long_definition_test.zig");
 pub const name_test = @import("sql/name_test.zig");
 pub const change_test = @import("sql/change_test.zig");
 pub const with_change_test = @import("sql/with_change_test.zig");

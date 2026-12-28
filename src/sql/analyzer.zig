@@ -1095,7 +1095,8 @@ pub const Analyzer = struct {
             for (cols, 0..) |col_name, i| {
                 for (cols[0..i]) |name_before| {
                     if (!std.ascii.eqlIgnoreCase(name_before, col_name)) continue;
-                    self.noteSecondColumn(col_name);
+                    // One is enough, and a list of thousands would have millions.
+                    return self.noteSecondColumn(col_name);
                 }
                 var found = false;
                 for (table.columns) |tc| {
@@ -1263,8 +1264,7 @@ pub const Analyzer = struct {
         for (stmt.columns, 0..) |col, i| {
             for (stmt.columns[i + 1 ..]) |other| {
                 if (std.ascii.eqlIgnoreCase(col.name, other.name)) {
-                    self.noteSecondColumn(other.name);
-                    break;
+                    return self.noteSecondColumn(other.name);
                 }
             }
         }

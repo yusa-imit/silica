@@ -344,6 +344,10 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "54000",
             .message = "a query of WITH RECURSIVE has too many rows, or no end",
         },
+        error.DefinitionTooLarge => .{
+            .sqlstate = "54000",
+            .message = "the definition is too large: a name, an expression or a list is too long",
+        },
         error.RlsPolicyViolation => .{
             .sqlstate = "42501",
             .message = "the row violates a row security policy",

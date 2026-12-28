@@ -364,6 +364,8 @@ pub const EngineError = error{
     TriggeredDataChange,
     /// A WITH query that reads itself has more rows than there is room for.
     RecursionTooLong,
+    /// A name, an expression or a list is longer than the catalog can keep.
+    DefinitionTooLarge,
 };
 
 /// The values of a key for a message, as in `(id, name)=(1, Ann)`.
@@ -5789,6 +5791,8 @@ pub const Database = struct {
             error.TableAlreadyExists => EngineError.TableAlreadyExists,
             error.ColumnNotFound => EngineError.ColumnNotFound,
             error.OutOfMemory => EngineError.OutOfMemory,
+            // The names of tables, views and others are the keys of their entries.
+            error.DefinitionTooLarge, error.KeyTooLarge => EngineError.DefinitionTooLarge,
             else => EngineError.StorageError,
         };
     }
@@ -6476,8 +6480,7 @@ pub const Database = struct {
                         error.ViewAlreadyExists, error.TableAlreadyExists => {
                             return self.tableExists(cv.name);
                         },
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE VIEW" };
@@ -6508,8 +6511,7 @@ pub const Database = struct {
                         error.TypeAlreadyExists, error.TableAlreadyExists => {
                             return self.objectExists("42710", "domain", cd.name);
                         },
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE DOMAIN" };
@@ -6535,8 +6537,7 @@ pub const Database = struct {
                 self.catalog.createFunction(cf) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => self.objectExists("42723", "function", cf.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE FUNCTION" };
@@ -6558,8 +6559,7 @@ pub const Database = struct {
                 self.catalog.createTrigger(ct) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => self.objectExists("42710", "trigger", ct.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE TRIGGER" };
@@ -6588,8 +6588,7 @@ pub const Database = struct {
                 self.catalog.createRole(cr) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => self.objectExists("42710", "role", cr.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE ROLE" };
@@ -6661,8 +6660,7 @@ pub const Database = struct {
                         error.TypeAlreadyExists,
                         error.TableAlreadyExists,
                         => self.objectExists("42710", "policy", cp.policy_name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
+                        else => catalogError(err),
                     };
                 };
                 return .{ .message = "CREATE POLICY" };
@@ -7629,7 +7627,9 @@ pub const Database = struct {
 
         for (values) |val| {
             if (val.len > 0 and val[0] != 0x00) { // Skip NULL marker
-                non_null.append(self.allocator, val) catch return EngineError.OutOfMemory;
+                // A few articles or files must not make the statistics as large as the table.
+                const bound = val[0..@min(val.len, stats_mod.bound_length_max)];
+                non_null.append(self.allocator, bound) catch return EngineError.OutOfMemory;
             }
         }
 

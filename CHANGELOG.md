@@ -174,6 +174,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `day = current_date`, kept any index from its use, and does not now.
 - A CHECK or a generated column that names its table, as in `CHECK (t.a > 0)`, broke the table once it had another
   name: ALTER COLUMN TYPE, `CREATE TABLE ... (LIKE t)` and a dump failed.
+- **Something longer than 65,535 bytes ended the server or the shell**: a text in a table for ANALYZE, a text in the
+  array or the document for a GIN index, a CHECK, and the name of a column, a constraint or an index. ANALYZE
+  works, and the others are errors with the SQLSTATE 54000 and 58030.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >

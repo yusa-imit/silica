@@ -16,6 +16,7 @@ const stats_mod = @import("stats.zig");
 const sequence_text = @import("sequence_text.zig");
 const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
+const count16 = table_record.count16;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -620,6 +621,8 @@ pub const CatalogError = error{
     ViewNotFound,
     TypeAlreadyExists,
     TypeNotFound,
+    /// A name, an expression or a list is longer than an entry of the catalog can say.
+    DefinitionTooLarge,
 };
 
 /// Schema catalog backed by a B+Tree on the schema root page (page 1).
@@ -1340,10 +1343,10 @@ pub const Catalog = struct {
         defer self.allocator.free(value);
 
         var offset: usize = 0;
-        std.mem.writeInt(u16, value[offset..][0..2], @intCast(column_names.len), .little);
+        std.mem.writeInt(u16, value[offset..][0..2], try count16(column_names.len), .little);
         offset += 2;
         for (column_names) |cn| {
-            std.mem.writeInt(u16, value[offset..][0..2], @intCast(cn.len), .little);
+            std.mem.writeInt(u16, value[offset..][0..2], try count16(cn.len), .little);
             offset += 2;
             @memcpy(value[offset..][0..cn.len], cn);
             offset += cn.len;
@@ -1352,12 +1355,7 @@ pub const Catalog = struct {
         offset += 1;
         @memcpy(value[offset..], sql);
 
-        self.tree.insert(key, value) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => CatalogError.OutOfMemory,
-                else => CatalogError.InvalidSchemaData,
-            };
-        };
+        try self.tree.insert(key, value);
     }
 
     pub fn dropView(self: *Catalog, name: []const u8) !void {
@@ -1674,7 +1672,7 @@ pub const Catalog = struct {
 
         // Serialize: [base_type: u8][has_constraint: u8][constraint_len: u16][constraint_text]
         const has_constraint: u8 = if (constraint != null) 1 else 0;
-        const constraint_len: u16 = if (constraint) |c| @intCast(c.len) else 0;
+        const constraint_len: u16 = if (constraint) |c| try count16(c.len) else 0;
         const total_size: usize = 1 + 1 + 2 + constraint_len;
 
         const data = try self.allocator.alloc(u8, total_size);
@@ -1888,10 +1886,10 @@ pub const Catalog = struct {
         var offset: usize = 0;
 
         // Serialize parameters
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(stmt.parameters.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.parameters.len), .little);
         offset += 2;
         for (stmt.parameters) |param| {
-            std.mem.writeInt(u16, data[offset..][0..2], @intCast(param.name.len), .little);
+            std.mem.writeInt(u16, data[offset..][0..2], try count16(param.name.len), .little);
             offset += 2;
             @memcpy(data[offset..][0..param.name.len], param.name);
             offset += param.name.len;
@@ -1912,10 +1910,10 @@ pub const Catalog = struct {
                 offset += 1;
             },
             .table => |cols| {
-                std.mem.writeInt(u16, data[offset..][0..2], @intCast(cols.len), .little);
+                std.mem.writeInt(u16, data[offset..][0..2], try count16(cols.len), .little);
                 offset += 2;
                 for (cols) |col| {
-                    std.mem.writeInt(u16, data[offset..][0..2], @intCast(col.name.len), .little);
+                    std.mem.writeInt(u16, data[offset..][0..2], try count16(col.name.len), .little);
                     offset += 2;
                     @memcpy(data[offset..][0..col.name.len], col.name);
                     offset += col.name.len;
@@ -1931,7 +1929,7 @@ pub const Catalog = struct {
         }
 
         // Serialize language
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(stmt.language.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.language.len), .little);
         offset += 2;
         @memcpy(data[offset..][0..stmt.language.len], stmt.language);
         offset += stmt.language.len;
@@ -2286,7 +2284,7 @@ pub const Catalog = struct {
         var offset: usize = 0;
 
         // Write table name
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(stmt.table_name.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.table_name.len), .little);
         offset += 2;
         @memcpy(data[offset..][0..stmt.table_name.len], stmt.table_name);
         offset += stmt.table_name.len;
@@ -2300,10 +2298,10 @@ pub const Catalog = struct {
         offset += 1;
 
         // Write update columns
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(stmt.update_columns.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(stmt.update_columns.len), .little);
         offset += 2;
         for (stmt.update_columns) |col| {
-            std.mem.writeInt(u16, data[offset..][0..2], @intCast(col.len), .little);
+            std.mem.writeInt(u16, data[offset..][0..2], try count16(col.len), .little);
             offset += 2;
             @memcpy(data[offset..][0..col.len], col);
             offset += col.len;
@@ -2501,7 +2499,7 @@ pub const Catalog = struct {
         var offset: usize = 0;
 
         // Write table name
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(info.table_name.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(info.table_name.len), .little);
         offset += 2;
         @memcpy(data[offset..][0..info.table_name.len], info.table_name);
         offset += info.table_name.len;
@@ -2515,10 +2513,10 @@ pub const Catalog = struct {
         offset += 1;
 
         // Write update columns
-        std.mem.writeInt(u16, data[offset..][0..2], @intCast(info.update_columns.len), .little);
+        std.mem.writeInt(u16, data[offset..][0..2], try count16(info.update_columns.len), .little);
         offset += 2;
         for (info.update_columns) |col| {
-            std.mem.writeInt(u16, data[offset..][0..2], @intCast(col.len), .little);
+            std.mem.writeInt(u16, data[offset..][0..2], try count16(col.len), .little);
             offset += 2;
             @memcpy(data[offset..][0..col.len], col);
             offset += col.len;
@@ -2717,7 +2715,7 @@ pub const Catalog = struct {
         var offset: usize = 0;
 
         // Table name
-        std.mem.writeInt(u16, value_buf[offset..][0..2], @intCast(stmt.table_name.len), .little);
+        std.mem.writeInt(u16, value_buf[offset..][0..2], try count16(stmt.table_name.len), .little);
         offset += 2;
         @memcpy(value_buf[offset..][0..stmt.table_name.len], stmt.table_name);
         offset += stmt.table_name.len;
