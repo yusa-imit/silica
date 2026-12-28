@@ -176,20 +176,11 @@ pub const all = [_]Definition{
         .description = "The time zone of times",
         .is_reported = true,
     },
-
-    // Kept and shown, without an effect.
-    .{
-        .name = "application_name",
-        .kind = .text,
-        .default = "",
-        .description = "The name of the program",
-        .is_reported = true,
-    },
     .{
         .name = "check_function_bodies",
         .kind = .boolean,
         .default = "on",
-        .description = "No effect",
+        .description = "Whether CREATE FUNCTION reads the body",
     },
     .{
         .name = "client_min_messages",
@@ -199,6 +190,15 @@ pub const all = [_]Definition{
         } },
         .default = "notice",
         .description = "Which messages of RAISE a client gets",
+    },
+
+    // Kept and shown, without an effect.
+    .{
+        .name = "application_name",
+        .kind = .text,
+        .default = "",
+        .description = "The name of the program",
+        .is_reported = true,
     },
     .{
         .name = "default_table_access_method",

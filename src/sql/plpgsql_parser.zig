@@ -30,9 +30,19 @@ pub const Source = struct {
     given: []const tree.Variable,
     /// How many of these are parameters. They come first.
     parameter_count: usize = 0,
-    returns: Returns = .value,
+    returns: Returns,
 
-    pub const Returns = enum { value, nothing };
+    pub const Returns = struct {
+        /// Any number of rows, and not one.
+        is_set: bool = false,
+        value: enum {
+            /// RETURN has it.
+            one,
+            /// The OUT parameters have it.
+            outputs,
+            nothing,
+        },
+    };
 };
 
 pub const Reader = struct {
@@ -332,6 +342,7 @@ pub const Reader = struct {
         }
         sql.pos = start;
         const found = try sql.parseTypeName() orelse {
+            if (try sql.parseRowType()) |table| return .{ .row = table };
             const text = "type \"{s}\" does not exist";
             return sql.refuse(token, "42704", text, .{sql.nameOf(token)});
         };
@@ -775,18 +786,26 @@ pub const Reader = struct {
 
     fn readReturn(self: *Reader) Error!tree.Action {
         const start = self.sql.peek();
-        if (self.sql.match(.semicolon)) {
-            if (self.returns == .nothing) return .{ .give = null };
-            const text = "missing expression at or near \";\"";
-            return self.sql.refuse(start, "42601", text, .{});
-        }
+        const returns = self.returns;
         if (self.sql.matchWord("next")) {
-            if (self.sql.match(.semicolon)) return .{ .give_next = null };
+            if (!returns.is_set) {
+                const text = "cannot use RETURN NEXT in a non-SETOF function";
+                return self.sql.refuse(start, "42804", text, .{});
+            }
+            if (returns.value == .outputs) {
+                if (self.sql.match(.semicolon)) return .{ .give_next = null };
+                const text = "RETURN NEXT cannot have a parameter in function with OUT parameters";
+                return self.sql.refuse(start, "42804", text, .{});
+            }
             const value = try self.readExpression();
             try self.endStatement();
             return .{ .give_next = value };
         }
         if (self.sql.matchWord("query")) {
+            if (!returns.is_set) {
+                const text = "cannot use RETURN QUERY in a non-SETOF function";
+                return self.sql.refuse(start, "42804", text, .{});
+            }
             if (!self.sql.matchWord("execute")) {
                 return .{ .give_query = .{ .plain = try self.readSql(null) } };
             }
@@ -794,9 +813,21 @@ pub const Reader = struct {
             try self.endStatement();
             return .{ .give_query = .{ .dynamic = query } };
         }
-        if (self.returns == .nothing) {
-            const text = "RETURN cannot have a parameter in function returning void";
-            return self.sql.refuse(start, "42804", text, .{});
+        const has_no_value = returns.is_set or returns.value != .one;
+        if (self.sql.match(.semicolon)) {
+            if (has_no_value) return .{ .give = null };
+            const text = "missing expression at or near \";\"";
+            return self.sql.refuse(start, "42601", text, .{});
+        }
+        if (has_no_value) {
+            const kind: []const u8 = if (returns.is_set)
+                "returning set"
+            else if (returns.value == .nothing)
+                "returning void"
+            else
+                "with OUT parameters";
+            const text = "RETURN cannot have a parameter in function {s}";
+            return self.sql.refuse(start, "42804", text, .{kind});
         }
         const value = try self.readExpression();
         try self.endStatement();

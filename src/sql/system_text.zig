@@ -419,9 +419,20 @@ pub fn writeParameters(
     out: *Writer,
     snapshot: *const Snapshot,
     parameters: []const stored_function.Parameter,
+    /// Whether it writes the columns of TABLE, or all others.
+    kind: enum { table, others },
 ) Writer.Error!void {
-    for (parameters, 0..) |*parameter, i| {
-        if (i > 0) try out.writeAll(", ");
+    var is_first = true;
+    for (parameters) |*parameter| {
+        if ((parameter.mode == .table) != (kind == .table)) continue;
+        if (!is_first) try out.writeAll(", ");
+        is_first = false;
+        try out.writeAll(switch (parameter.mode) {
+            .in, .table => "",
+            .out => "OUT ",
+            .inout => "INOUT ",
+            .variadic => "VARIADIC ",
+        });
         if (parameter.name.len > 0) {
             try writeName(out, parameter.name);
             try out.writeAll(" ");
@@ -436,19 +447,17 @@ pub fn writeResult(
     snapshot: *const Snapshot,
     function: *const StoredFunction,
 ) Writer.Error!void {
-    switch (function.result) {
+    if (function.hasTable()) {
+        try out.writeAll("TABLE(");
+        try writeParameters(out, snapshot, function.outputs, .table);
+        return out.writeAll(")");
+    }
+    if (function.result.is_set) try out.writeAll("SETOF ");
+    switch (function.result.kind) {
         .value => |target| try writeTarget(out, snapshot, target),
-        .values => |target| {
-            try out.writeAll("SETOF ");
-            try writeTarget(out, snapshot, target);
-        },
-        .rows => |columns| {
-            try out.writeAll("TABLE(");
-            try writeParameters(out, snapshot, columns);
-            try out.writeAll(")");
-        },
+        .row => |table| try writeName(out, table),
+        .record, .trigger => |_, tag| try out.writeAll(@tagName(tag)),
         .nothing => try out.writeAll("void"),
-        .trigger => try out.writeAll("trigger"),
     }
 }
 
@@ -461,7 +470,7 @@ pub fn writeFunction(
     try out.writeAll("CREATE OR REPLACE FUNCTION public.");
     try writeName(out, function.name);
     try out.writeAll("(");
-    try writeParameters(out, snapshot, function.parameters);
+    try writeParameters(out, snapshot, function.declared, .others);
     try out.writeAll(")\n RETURNS ");
     try writeResult(out, snapshot, function);
     try out.print("\n LANGUAGE {s}\n", .{function.language_name});

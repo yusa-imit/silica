@@ -122,16 +122,12 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
             .is_expression = false,
             .owner = owner,
         });
-        for (function.parameters) |*parameter| {
+        for (function.declared) |*parameter| {
             try add(arena, &texts, parameter.default_sql, owner);
             try addType(arena, &texts, parameter.type, owner);
         }
-        switch (function.result) {
-            .value, .values => |target| try addType(arena, &texts, target, owner),
-            .rows => |columns| for (columns) |*column| {
-                try addType(arena, &texts, column.type, owner);
-            },
-            .nothing, .trigger => {},
+        if (function.result.kind == .value) {
+            try addType(arena, &texts, function.result.kind.value, owner);
         }
     }
     return texts.items;

@@ -54,6 +54,7 @@ pub const copy_test = @import("sql/copy_test.zig");
 pub const copy_text = @import("sql/copy_text.zig");
 pub const csv = @import("sql/csv.zig");
 pub const foreign_key = @import("sql/foreign_key.zig");
+pub const function_rows = @import("sql/function_rows.zig");
 pub const merge = @import("sql/merge.zig");
 pub const notice = @import("sql/notice.zig");
 pub const condition_names = @import("sql/condition_names.zig");

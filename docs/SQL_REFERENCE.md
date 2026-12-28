@@ -2162,8 +2162,10 @@ DROP TRIGGER [IF EXISTS] trigger_name ON table_name;
 ### CREATE FUNCTION
 
 ```text
-CREATE [OR REPLACE] FUNCTION function_name([parameter] type [DEFAULT expression], ...)
-RETURNS {type | table.column%TYPE | void | trigger}
+CREATE [OR REPLACE] FUNCTION function_name(
+    [IN | OUT | INOUT | VARIADIC] [parameter] type [DEFAULT expression], ...
+)
+[RETURNS {[SETOF] type | TABLE (column type, ...) | void | trigger}]
 [LANGUAGE {sql | plpgsql}]
 [IMMUTABLE | STABLE | VOLATILE]
 [STRICT]
@@ -2181,7 +2183,10 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - CREATE FUNCTION does not look for the tables and columns that the body names. A name that is not there is
   an error of the call.
 - A function can call others and itself. Without an end, it is the error `stack depth limit exceeded` (54001).
-- `RETURNS SETOF`, `RETURNS TABLE`, `OUT` parameters and `CREATE PROCEDURE` are not supported yet.
+- A type can be `table.column%TYPE`, and behind RETURNS the name of a table, for a row of it. `record` is a row
+  of any kind.
+- `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
+- `CREATE PROCEDURE`, `SECURITY DEFINER` and several functions with one name are not supported yet.
 
 #### In SQL
 
@@ -2196,6 +2201,47 @@ AS 'SELECT count(*) FROM orders WHERE customer_id = customer AND paid IS NULL';
 
 SELECT name, open_orders(id) FROM customers;
 ```
+
+#### Functions with Many Rows
+
+`RETURNS TABLE (...)` gives any number of rows with these columns, `RETURNS SETOF users` rows of a table, and
+`RETURNS SETOF text` single values. The function stands in FROM like a table, and can read the tables before it:
+
+```sql
+CREATE FUNCTION last_orders(customer INTEGER, wanted INTEGER DEFAULT 3)
+RETURNS TABLE (order_id INTEGER, day DATE) LANGUAGE sql STABLE AS $$
+  SELECT id, created FROM orders WHERE customer_id = customer ORDER BY created DESC LIMIT wanted
+$$;
+
+SELECT * FROM last_orders(7);
+SELECT c.name, o.day FROM customers c, last_orders(c.id, 1) o;
+```
+
+In PL/pgSQL, `RETURN NEXT` gives one row, the one that the columns have at that moment, and `RETURN QUERY` the rows
+of a query. Both can come more than once:
+
+```sql
+CREATE FUNCTION countdown(first INTEGER) RETURNS TABLE (n INTEGER, name TEXT) LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN REVERSE first..1 LOOP
+    n := i;
+    name := 'number ' || i;
+    RETURN NEXT;
+  END LOOP;
+  RETURN QUERY SELECT 0, 'liftoff';
+END $$;
+
+SELECT * FROM countdown(3);
+```
+
+- `OUT` parameters are columns too, for one row, or for many with `RETURNS SETOF record`. A call leaves them out:
+  `f(a INTEGER, OUT low INTEGER, OUT high INTEGER)` is `SELECT * FROM f(1)`. A body in PL/pgSQL assigns them.
+- In a SELECT list, `f(1)` is the row as one value, `(f(1)).low` a column of it, and `(f(1)).*` all of them.
+- With `RETURNS SETOF record` and no OUT parameters, the query says which columns there are:
+  `FROM f() AS t (id INTEGER, name TEXT)`.
+- The function runs to its end, and keeps all of its rows until then. A condition outside of it uses no index inside,
+  so give it what it needs as an argument.
+- `DROP TABLE users` is an error as long as a function gives rows of `users`. With CASCADE, the function goes too.
 
 #### PL/pgSQL
 
@@ -2226,9 +2272,9 @@ This is the language of PostgreSQL, with:
 - `EXCEPTION WHEN unique_violation THEN ...`, which takes back what the block has done, `SQLSTATE`, `SQLERRM` and
   `GET STACKED DIAGNOSTICS`.
 - `RAISE` with its levels, parameters and options. psql and the drivers show a NOTICE, and so does the shell.
-- `ASSERT` and `RETURN`.
+- `ASSERT`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `RETURN QUERY EXECUTE`.
 
-There are no cursors, `RETURN NEXT` and `RETURN QUERY`, and no COMMIT and ROLLBACK.
+There are no cursors, and no COMMIT and ROLLBACK.
 
 ### DO
 

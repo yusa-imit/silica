@@ -22,7 +22,6 @@ const Parser = @import("parser.zig").Parser;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const stored_function = @import("stored_function.zig");
-const Language = stored_function.Language;
 const StoredFunction = stored_function.StoredFunction;
 const sequence_text = @import("sequence_text.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
@@ -37,35 +36,54 @@ pub fn call(
     arguments: []const *const ast.Expr,
     row: *const Row,
 ) EvalError!Value {
-    if (function.result == .trigger) {
+    if (function.result.kind == .trigger or function.result.is_set) {
         const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
         return evaluator.call_function_fn(evaluator.ptr, gpa, function, &.{}); // It refuses.
     }
-    if (!function.givesValue() or function.language == .unknown) return error.UnsupportedExpression;
-    var arena: ast.AstArena = .init(gpa);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
     const values = try readArguments(io, arena.allocator(), catalog, function, arguments, row);
     if (function.is_strict) for (values) |value| if (value == .null_value) return .null_value;
+    return callWith(gpa, catalog, function, values);
+}
+
+/// The result of a function that gives one value. The caller owns it.
+pub fn callWith(
+    gpa: Allocator,
+    catalog: *Catalog,
+    function: *const StoredFunction,
+    values: []const Value,
+) EvalError!Value {
+    if (function.language == .unknown) return error.UnsupportedExpression;
+    const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
     if (function.has_statements) {
         return evaluator.call_function_fn(evaluator.ptr, gpa, function, values);
     }
 
+    var arena: ast.AstArena = .init(gpa);
+    defer arena.deinit();
     const count = function.parameters.len;
     const query = parse(catalog, &arena, function.body, count) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ParseFailed, error.UnknownParameter => return error.UnsupportedExpression,
+        // CREATE FUNCTION did not read the body. The other way to run it says what is wrong.
+        error.ParseFailed => {
+            return evaluator.call_function_fn(evaluator.ptr, gpa, function, values);
+        },
+        error.UnknownParameter => return error.UnsupportedExpression,
     };
+    if (query.columns.len > 1) {
+        return evaluator.call_function_fn(evaluator.ptr, gpa, function, values);
+    }
     try catalog.stack_depth.enter();
     defer catalog.stack_depth.leave();
     const parameters = try rowOf(arena.allocator(), function, values);
     const value = try evaluator.evalScalar(gpa, &query, &parameters, .any_number);
-    if (function.result == .nothing) {
+    if (function.result.kind == .nothing) {
         value.free(gpa);
         return .null_value;
     }
     defer value.free(gpa);
-    return cast.cast(gpa, value, function.result.value, .assignment);
+    return cast.cast(gpa, value, function.result.kind.value, .assignment);
 }
 
 /// Whether a body is more than a query that can run like a subquery.
@@ -100,19 +118,38 @@ fn isStatement(first: TokenType) bool {
 pub fn check(
     gpa: Allocator,
     catalog: *Catalog,
-    function: *const ast.CreateFunctionStmt,
-) error{ OutOfMemory, ParseFailed, UnknownParameter, NotOneColumn }!void {
-    if (Language.of(function.language) != .sql) return;
-    if (function.returns != .scalar and function.returns != .nothing) return;
-    assert(!hasStatements(function.body, function.volatility));
+    function: *const StoredFunction,
+) error{ OutOfMemory, ParseFailed, UnknownParameter }!void {
+    assert(function.language == .sql and !function.has_statements);
     var arena: ast.AstArena = .init(gpa);
     defer arena.deinit();
-    const query = try parse(catalog, &arena, function.body, function.parameters.len);
-    if (query.columns.len != 1) return error.NotOneColumn;
+    _ = try parse(catalog, &arena, function.body, function.parameters.len);
+}
+
+/// How many columns a statement gives. Null if only its tables say that, or nothing.
+pub fn countOf(
+    catalog: *Catalog,
+    arena: *ast.AstArena,
+    text: []const u8,
+) Allocator.Error!?usize {
+    var parser = Parser.init(arena.allocator(), text, arena) catch return null;
+    catalog.restoreNames(&parser) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const statement = parser.parseOnlyStatement() catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const columns = switch (statement orelse return null) {
+        .select => |query| query.columns,
+        .insert => |insert| insert.returning,
+        .update => |update| update.returning,
+        .delete => |delete| delete.returning,
+        else => null,
+    } orelse return null;
+    for (columns) |*column| if (column.* != .expr) return null;
+    return columns.len;
 }
 
 /// The values of the parameters. Those that the call does not give have their DEFAULT.
-fn readArguments(
+pub fn readArguments(
     io: Io,
     arena: Allocator,
     catalog: *Catalog,

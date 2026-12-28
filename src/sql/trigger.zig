@@ -564,7 +564,7 @@ pub fn check(
         .statements => |sql| sql,
         .function => |*call| {
             const function = try functionOf(db, call.name);
-            if (function.result == .trigger) return;
+            if (function.result.kind == .trigger) return;
             const text = "function {s} must return type trigger";
             return db.refuse("42P17", call.name, text, .{call.name});
         },

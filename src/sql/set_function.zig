@@ -79,6 +79,11 @@ pub fn find(name: []const u8) ?Function {
     return functions.get(name);
 }
 
+/// Whether a call gives a set of rows.
+pub fn isSet(call: *const @FieldType(Expr, "function_call")) bool {
+    return call.is_set or find(call.name) != null;
+}
+
 pub const Call = struct { name: []const u8, args: []const *const Expr };
 
 /// The same call for a function that is another way to write `unnest` or `generate_series`.

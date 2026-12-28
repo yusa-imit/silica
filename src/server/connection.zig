@@ -594,6 +594,7 @@ pub const Connection = struct {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var row_count: u64 = 0;
+        try self.writeNotices(writer); // The description of the rows would forget them.
         if (command == .explain) {
             row_count = try writeExplanation(arena.allocator(), result.message, writer);
         } else if (result.rows != null) {

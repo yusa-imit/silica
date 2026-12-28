@@ -12,6 +12,7 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
+const routine = @import("routine.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -118,6 +119,25 @@ pub fn dropViews(
     try going.drop(true);
 }
 
+/// The functions that give rows of a table. `arena` owns them.
+pub fn functionsOf(
+    db: *Database,
+    arena: Allocator,
+    table: []const u8,
+) EngineError![]const []const u8 {
+    const names = db.catalog.listFunctions(arena) catch |err| return Database.catalogError(err);
+    var found: std.ArrayList([]const u8) = .empty;
+    for (names) |name| {
+        const function = db.catalog.getFunction(name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue, // A damaged one says nothing of its rows.
+        };
+        const kind = function.result.kind;
+        if (kind == .row and std.mem.eql(u8, kind.row, table)) try found.append(arena, name);
+    }
+    return found.items;
+}
+
 /// The tables and views that a DROP removes, with the foreign keys of tables that stay.
 const Going = struct {
     db: *Database,
@@ -125,6 +145,8 @@ const Going = struct {
     tables: std.ArrayList([]const u8) = .empty,
     views: std.ArrayList([]const u8) = .empty,
     foreign_keys: std.ArrayList(foreign_key.Needing) = .empty,
+    /// Those that give rows of the tables.
+    functions: std.ArrayList([]const u8) = .empty,
     /// Why each of them goes that the statement does not name.
     reasons: std.ArrayList([]const u8) = .empty,
 
@@ -148,6 +170,12 @@ const Going = struct {
         const all_views = try viewsOf(self.db, self.arena);
         // Only views depend on what is found here, and nothing else depends on a foreign key.
         for (self.tables.items) |name| try self.addForeignKeys(name);
+        for (self.tables.items) |name| {
+            for (try functionsOf(self.db, self.arena.allocator(), name)) |function| {
+                _ = try self.add(&self.functions, function);
+                try self.addReason("function {s}() depends on type {s}", .{ function, name });
+            }
+        }
         for (self.tables.items) |name| try self.addReaders(all_views, .table, name);
         const named_count = self.views.items.len;
         for (0..named_count) |i| try self.addReaders(all_views, .view, self.views.items[i]);
@@ -211,6 +239,10 @@ const Going = struct {
         try sequence.dropOf(db, gpa, self.tables.items, null, cascade);
         for (self.views.items) |name| {
             db.catalog.dropView(name) catch |err| return Database.catalogError(err);
+        }
+        for (self.functions.items) |name| {
+            const drop_function: ast.DropFunctionStmt = .{ .name = name, .is_cascade = true };
+            try routine.dropFunction(db, gpa, &drop_function);
         }
         for (self.tables.items) |name| {
             db.catalog.dropTable(name, false) catch |err| return Database.catalogError(err);

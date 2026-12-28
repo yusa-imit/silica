@@ -864,14 +864,28 @@ const Rows = struct {
     fn addFunction(self: *Rows, function: *const system_catalog.Function) !void {
         const info = function.info;
         const types = try self.arena.alloc(u32, info.parameters.len);
-        const names = try self.arena.alloc([]const u8, info.parameters.len);
+        for (types, info.parameters) |*number, *parameter| {
+            number.* = self.snapshot.typeNumber(parameter.type);
+        }
+        const all_types = try self.arena.alloc(u32, info.declared.len);
+        const names = try self.arena.alloc([]const u8, info.declared.len);
+        const modes = try self.arena.alloc([]const u8, info.declared.len);
         var has_names = false;
-        for (types, names, info.parameters) |*number, *name, *parameter| {
+        var has_modes = false;
+        for (all_types, names, modes, info.declared) |*number, *name, *mode, *parameter| {
             number.* = self.snapshot.typeNumber(parameter.type);
             name.* = parameter.name;
+            mode.* = switch (parameter.mode) {
+                .in => "i",
+                .out => "o",
+                .inout => "b",
+                .variadic => "v",
+                .table => "t",
+            };
             if (parameter.name.len > 0) has_names = true;
+            if (parameter.mode != .in) has_modes = true;
         }
-        const has_rows = info.result == .values or info.result == .rows;
+        const has_rows = info.result.is_set;
         try self.add(.pg_proc, .{
             .oid = function.number,
             .proname = info.name,
@@ -891,13 +905,23 @@ const Rows = struct {
             .proparallel = "u",
             .pronargs = types.len,
             .pronargdefaults = types.len - info.requiredCount(),
-            .prorettype = switch (info.result) {
-                .value, .values => |target| self.snapshot.typeNumber(target),
-                .rows => system_types.record,
+            .prorettype = switch (info.result.kind) {
+                .value => |target| self.snapshot.typeNumber(target),
+                .row => |table| if (self.snapshot.findRelation(table)) |relation|
+                    relation.row_type
+                else
+                    system_types.record,
+                .record => system_types.record,
                 .nothing => system_types.void_type,
                 .trigger => system_types.trigger,
             },
+            .provariadic = if (info.isVariadic())
+                self.snapshot.typeNumber(info.parameters[info.parameters.len - 1].type.element())
+            else
+                0,
             .proargtypes = types,
+            .proallargtypes = if (has_modes) @as(?[]const u32, all_types) else null,
+            .proargmodes = if (has_modes) @as(?[]const []const u8, modes) else null,
             .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
             .prosrc = info.body,
         });

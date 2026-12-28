@@ -166,8 +166,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 - **Functions in PL/pgSQL**, the language of PostgreSQL: `CREATE FUNCTION ... LANGUAGE plpgsql`, with variables,
   IF, CASE, all loops, `SELECT ... INTO`, EXECUTE, `EXCEPTION WHEN unique_violation THEN`, RAISE and
-  `GET DIAGNOSTICS`. An error says the line and the statement in the function. Only the functions that give a set of
-  rows are missing, and cursors.
+  `GET DIAGNOSTICS`. An error says the line and the statement in the function. Cursors are missing.
+- **Functions that give rows**: `RETURNS TABLE (id INTEGER, name TEXT)`, `RETURNS SETOF users` and `RETURNS SETOF
+  record`, in SQL and in PL/pgSQL with `RETURN QUERY` and `RETURN NEXT`. `SELECT * FROM orders_of(7)` reads one like a
+  table, also behind a table whose columns it takes, and with `WITH ORDINALITY`. They were an error.
+- **`OUT`, `INOUT` and `VARIADIC` parameters** of functions, and `(f(1)).name` and `(f(1)).*` for a part of the row that
+  a function gives.
 - **`CREATE TRIGGER ... EXECUTE FUNCTION f()`**, with functions that `RETURNS trigger`, and `NEW`, `OLD`, `TG_OP`,
   `TG_ARGV` and the others in them. `NEW.updated_at := now()` in a BEFORE trigger gives the row another value, and
   `RETURN NULL` leaves it out. Rails, Django and Supabase make such triggers. They were a syntax error.

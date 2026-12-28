@@ -39,6 +39,19 @@ CREATE DOMAIN public.positive AS integer
 
 ALTER DOMAIN public.positive OWNER TO tester;
 
+--
+-- Name: count_authors(text[]); Type: FUNCTION; Schema: public; Owner: tester
+--
+
+CREATE FUNCTION public.count_authors(VARIADIC emails text[], OUT total bigint, OUT last_id integer) RETURNS record
+    LANGUAGE sql
+    AS $$
+  SELECT count(*), max(id) FROM public.authors WHERE email = ANY (emails)
+$$;
+
+
+ALTER FUNCTION public.count_authors(VARIADIC emails text[], OUT total bigint, OUT last_id integer) OWNER TO tester;
+
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
@@ -74,6 +87,36 @@ COMMENT ON TABLE public.authors IS 'who writes';
 
 COMMENT ON COLUMN public.authors.email IS 'where to write';
 
+
+--
+-- Name: last_author(); Type: FUNCTION; Schema: public; Owner: tester
+--
+
+CREATE FUNCTION public.last_author() RETURNS public.authors
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  found public.authors%ROWTYPE;
+BEGIN
+  SELECT * INTO found FROM public.authors ORDER BY id DESC LIMIT 1;
+  RETURN found;
+END $$;
+
+
+ALTER FUNCTION public.last_author() OWNER TO tester;
+
+--
+-- Name: posts_of(integer, integer); Type: FUNCTION; Schema: public; Owner: tester
+--
+
+CREATE FUNCTION public.posts_of(person integer, wanted integer DEFAULT 2) RETURNS TABLE(id integer, title text)
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT p.id, p.title FROM public.posts p WHERE p.person = posts_of.person ORDER BY p.id LIMIT wanted
+$$;
+
+
+ALTER FUNCTION public.posts_of(person integer, wanted integer) OWNER TO tester;
 
 --
 -- Name: authors_id_seq; Type: SEQUENCE; Schema: public; Owner: tester

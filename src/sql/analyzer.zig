@@ -404,6 +404,10 @@ pub const Analyzer = struct {
     /// Register a table function's output columns in scope.
     fn addTableFunctionToScope(self: *Analyzer, ref: *const ast.TableRef) void {
         const call = ref.table_function;
+        if (call.columns.len > 0) { // The parser has looked at the arguments.
+            _ = self.schema.functionExists(call.name); // What it does counts.
+            return self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
+        }
         const function = set_function.find(call.name).?; // The parser makes no others.
         // The arrays of `unnest` are side by side.
         const is_unnest = std.ascii.eqlIgnoreCase(call.name, "unnest") and call.args.len > 0;
@@ -424,10 +428,15 @@ pub const Analyzer = struct {
             .alias = call.alias,
             .with_ordinality = call.with_ordinality,
             .column_names = call.column_names,
+            .columns = call.columns,
         });
         const columns = try arena.alloc(ColumnInfo, names.len);
-        for (columns, names) |*column, name| {
-            column.* = .{ .name = name, .column_type = .untyped, .flags = .{} };
+        for (columns, names, 0..) |*column, name, i| {
+            const target: cast.Target = if (i < call.columns.len)
+                .fromAst(call.columns[i].type.data_type, call.columns[i].type.modifier)
+            else
+                .{ .column_type = .untyped };
+            column.* = .{ .name = name, .column_type = target.column_type, .flags = .{} };
         }
         if (call.with_ordinality) columns[columns.len - 1].column_type = .integer;
         _ = self.addToScope(call.alias orelse call.name, call.name, columns);
@@ -480,6 +489,11 @@ pub const Analyzer = struct {
             },
             .no_table => {
                 const table = name.prefix.?;
+                // `(r).a` for a column `r` that has a row.
+                if (name.is_field and self.findColumn(.{ .name = table }) == .column) {
+                    self.needs_types = true;
+                    return null;
+                }
                 const text = "missing FROM-clause entry for table \"{s}\"";
                 self.addErrorAt(table, .table_not_found, text, .{table});
             },
@@ -1364,28 +1378,8 @@ pub const Analyzer = struct {
             return;
         }
 
-        self.checkFunctionNames(stmt.parameters, "parameter name \"{s}\" used more than once");
-        if (stmt.returns == .table) {
-            const text = "column name \"{s}\" used more than once";
-            self.checkFunctionNames(stmt.returns.table, text);
-        }
-
         // Note: We don't validate if function already exists here (unless or_replace=false)
         // The catalog layer will handle existence checks during execution
-    }
-
-    fn checkFunctionNames(
-        self: *Analyzer,
-        parameters: []const ast.FunctionParam,
-        comptime text: []const u8,
-    ) void {
-        for (parameters, 0..) |*parameter, i| {
-            if (parameter.name.len == 0) continue;
-            for (parameters[0..i]) |*before| {
-                if (!std.ascii.eqlIgnoreCase(parameter.name, before.name)) continue;
-                self.addError(.duplicate_alias, text, .{parameter.name});
-            }
-        }
     }
 
     fn analyzeDropFunction(self: *Analyzer, stmt: *const ast.DropFunctionStmt) void {
@@ -2004,6 +1998,7 @@ pub const Analyzer = struct {
             .function_call => |f| {
                 if (!isMatchRecognizeNavFunction(f.name)) {
                     self.checkFunction(f.name, f.written orelse f.name, f.args.len);
+                    if (f.is_set) self.checkSetPlace(f.name);
                 } else if (self.mr_pattern_vars == null) {
                     self.addErrorAt(
                         f.name,
@@ -2124,6 +2119,10 @@ pub const Analyzer = struct {
                 for (elements) |elem| self.analyzeExpr(elem);
             },
             .record => |record| for (record.values) |value| self.analyzeExpr(value),
+            .field => |field| {
+                self.needs_types = true;
+                self.analyzeExpr(field.row);
+            },
             .bind_parameter => {},
         }
     }
@@ -2169,14 +2168,18 @@ pub const Analyzer = struct {
         function: set_function.Function,
         count: usize,
     ) void {
-        if (self.set_place) |place| {
-            const text = "{s} gives a set of rows, which is not allowed in {s}";
-            return self.addErrorAt(name, .not_supported, text, .{ name, place.text() });
-        }
+        if (self.set_place != null) return self.checkSetPlace(name);
         if (!function.takes(count)) return self.noteArgumentCount(name, count);
         if (!function.is_pairs) return;
         const text = "{s} gives rows of two columns, which is only supported in FROM";
         self.addErrorAt(name, .not_supported, text, .{name});
+    }
+
+    /// Refuse a function that gives a set of rows where there is one row.
+    fn checkSetPlace(self: *Analyzer, name: []const u8) void {
+        const place = self.set_place orelse return;
+        const text = "{s} gives a set of rows, which is not allowed in {s}";
+        self.addErrorAt(name, .not_supported, text, .{ name, place.text() });
     }
 
     fn checkArithmetic(
@@ -3235,46 +3238,6 @@ test "CREATE FUNCTION: valid setof return function passes" {
     defer analyzer.deinit();
 
     try std.testing.expect(!analyzer.hasErrors());
-}
-
-test "CREATE FUNCTION: duplicate parameter names fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    var analyzer = try parseAndAnalyze(
-        allocator,
-        "CREATE FUNCTION bad(x INTEGER, x TEXT) RETURNS INTEGER LANGUAGE sql AS 'RETURN x;';",
-        schema.provider(),
-    );
-    defer analyzer.deinit();
-
-    try std.testing.expect(analyzer.hasErrors());
-    var found_duplicate = false;
-    for (analyzer.errors.items) |err| {
-        if (err.kind == .duplicate_alias) found_duplicate = true;
-    }
-    try std.testing.expect(found_duplicate);
-}
-
-test "CREATE FUNCTION: duplicate column names in table return fails" {
-    const allocator = std.testing.allocator;
-    var schema = MemorySchema.init(allocator);
-    defer schema.deinit();
-
-    var analyzer = try parseAndAnalyze(
-        allocator,
-        "CREATE FUNCTION bad() RETURNS TABLE (x INTEGER, x TEXT) LANGUAGE sql AS 'SELECT 1, 2;';",
-        schema.provider(),
-    );
-    defer analyzer.deinit();
-
-    try std.testing.expect(analyzer.hasErrors());
-    var found_duplicate = false;
-    for (analyzer.errors.items) |err| {
-        if (err.kind == .duplicate_alias) found_duplicate = true;
-    }
-    try std.testing.expect(found_duplicate);
 }
 
 test "DROP FUNCTION: valid drop passes" {
