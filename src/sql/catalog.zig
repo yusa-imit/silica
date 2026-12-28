@@ -565,6 +565,10 @@ pub const Catalog = struct {
             try self.deleteColumnEntries(name, column.name);
             try self.dropColumnStats(name, column.name);
         }
+        for (if (table) |info| info.indexes else &.{}) |index| {
+            try self.setComment(index.index_name, "", "");
+        }
+        try self.setComment(name, "", "");
         try self.dropTableStats(name);
         try self.disableRLS(name);
         try self.dropPoliciesOf(name);
@@ -618,6 +622,12 @@ pub const Catalog = struct {
         const old = table_record.read(self.allocator, table.name, old_value) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory;
         defer old.deinit(self.allocator);
+        for (old.indexes) |old_index| {
+            const is_there = for (table.indexes) |index| {
+                if (std.mem.eql(u8, index.index_name, old_index.index_name)) break true;
+            } else false;
+            if (!is_there) try self.setComment(old_index.index_name, "", "");
+        }
         try self.freeUnused(&old, table);
     }
 
@@ -708,12 +718,13 @@ pub const Catalog = struct {
         for (table.columns) |column| {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
+        try self.moveComment(old_name, new_name);
     }
 
     /// What a column has beside its entry in the table, each under a key of its own. Before there
     /// were sequences, `seq` had the last number of a column.
     const column_entry_kinds = [_][]const u8{
-        "default", "generated", "check", "modifier", "seq", "numbers",
+        "default", "generated", "check", "modifier", "seq", "numbers", "comment",
     };
 
     /// Store what a new column has beside its entry in the table.
@@ -783,6 +794,42 @@ pub const Catalog = struct {
         defer self.allocator.free(bytes);
         if (bytes.len != 8) return error.InvalidSchemaData;
         return std.mem.readInt(i64, bytes[0..8], .big);
+    }
+
+    // ── Comments ──
+
+    /// Store what COMMENT ON says about a column, or without one about a table, a view, an index or
+    /// a sequence. An empty text takes the comment away.
+    pub fn setComment(
+        self: *Catalog,
+        name: []const u8,
+        column: []const u8,
+        text: []const u8,
+    ) !void {
+        const key = try self.columnEntryKey("comment", name, column);
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+        if (text.len > 0) try self.tree.insert(key, text);
+    }
+
+    /// Null without a comment. The caller owns the text.
+    pub fn getComment(
+        self: *Catalog,
+        gpa: Allocator,
+        name: []const u8,
+        column: []const u8,
+    ) !?[]u8 {
+        const key = try self.columnEntryKey("comment", name, column);
+        defer self.allocator.free(key);
+        return self.tree.get(gpa, key);
+    }
+
+    /// The object has another name now. Those of its columns move with what else they have.
+    pub fn moveComment(self: *Catalog, old_name: []const u8, new_name: []const u8) !void {
+        const text = try self.getComment(self.allocator, old_name, "") orelse return;
+        defer self.allocator.free(text);
+        try self.setComment(old_name, "", "");
+        try self.setComment(new_name, "", text);
     }
 
     // ── Entries of any kind ──
@@ -953,6 +1000,7 @@ pub const Catalog = struct {
         policy,
         row_security,
         trigger,
+        comment,
         statistics,
 
         /// What the key has before the name. The names of tables stand alone.
@@ -976,6 +1024,7 @@ pub const Catalog = struct {
                 .policy => "policy:",
                 .row_security => "rls_enabled:",
                 .trigger => "trig:",
+                .comment => "comment:",
                 .statistics => STATS_KEY_PREFIX,
             };
         }
@@ -1140,25 +1189,12 @@ pub const Catalog = struct {
         };
     }
 
-    /// Drop a view from the catalog.
-    pub fn dropView(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const key = try self.makeViewKey(name);
-        defer self.allocator.free(key);
-
-        const existing = try self.tree.get(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-        } else {
-            if (if_exists) return;
-            return CatalogError.ViewNotFound;
-        }
-
-        self.tree.delete(key) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => CatalogError.OutOfMemory,
-                else => err,
-            };
-        };
+    pub fn dropView(self: *Catalog, name: []const u8) !void {
+        if (!try self.viewExists(name)) return CatalogError.ViewNotFound;
+        // Another view with this name must not take over anything.
+        try self.dropTriggersOf(name);
+        try self.setComment(name, "", "");
+        try self.removeEntry(.view, name);
     }
 
     /// View definition returned from catalog lookup.
@@ -1249,6 +1285,30 @@ pub const Catalog = struct {
             .check_option = check_opt,
             .allocator = self.allocator,
         };
+    }
+
+    /// The query of a view, or null if nobody can read it.
+    pub fn viewQuery(
+        self: *Catalog,
+        arena: *ast.AstArena,
+        name: []const u8,
+    ) !?*const ast.SelectStmt {
+        const view = try self.getView(name);
+        defer view.deinit();
+        const gpa = arena.allocator();
+        const sql = try gpa.dupe(u8, view.sql);
+        var parser = Parser.init(gpa, sql, arena) catch |err|
+            return if (err == error.OutOfMemory) err else null;
+        try self.restoreNames(&parser);
+        const stmt = parser.parseStatement() catch |err|
+            return if (err == error.OutOfMemory) err else null;
+        const query = try gpa.create(ast.SelectStmt);
+        query.* = switch (stmt orelse return null) {
+            .create_view => |create| create.select,
+            .select => |select| select,
+            else => return null,
+        };
+        return query;
     }
 
     /// Check if a view exists.
@@ -4562,7 +4622,7 @@ test "Catalog dropView" {
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
     try std.testing.expect(try tc.catalog.viewExists("v1"));
 
-    try tc.catalog.dropView("v1", false);
+    try tc.catalog.dropView("v1");
     try std.testing.expect(!try tc.catalog.viewExists("v1"));
 }
 
@@ -4571,8 +4631,7 @@ test "Catalog dropView nonexistent error" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try std.testing.expectError(CatalogError.ViewNotFound, tc.catalog.dropView("ghost", false));
-    try tc.catalog.dropView("ghost", true); // IF EXISTS — no error
+    try std.testing.expectError(CatalogError.ViewNotFound, tc.catalog.dropView("ghost"));
 }
 
 test "Catalog viewExists" {

@@ -1008,6 +1008,7 @@ pub const Planner = struct {
             .copy => self.planTransaction(), // handled early in engine
             .truncate => self.planTransaction(), // handled early in engine
             .create_sequence, .alter_sequence, .drop_sequence => self.planTransaction(),
+            .alter_index, .alter_owner, .comment => self.planTransaction(),
         };
     }
 
@@ -1468,11 +1469,11 @@ pub const Planner = struct {
         return .{ .root = node, .plan_type = .create_table };
     }
 
-    fn planDropTable(self: *Planner, stmt: ast.DropTableStmt) PlanError!LogicalPlan {
+    fn planDropTable(self: *Planner, stmt: ast.DropStmt) PlanError!LogicalPlan {
         const desc = std.fmt.allocPrint(
             self.arena.allocator(),
             "DROP TABLE {s}",
-            .{stmt.name},
+            .{stmt.names[0]},
         ) catch
             return error.OutOfMemory;
         const node = try self.createNode(.{ .empty = .{ .description = desc } });
@@ -1490,11 +1491,11 @@ pub const Planner = struct {
         return .{ .root = node, .plan_type = .create_index };
     }
 
-    fn planDropIndex(self: *Planner, stmt: ast.DropIndexStmt) PlanError!LogicalPlan {
+    fn planDropIndex(self: *Planner, stmt: ast.DropStmt) PlanError!LogicalPlan {
         const desc = std.fmt.allocPrint(
             self.arena.allocator(),
             "DROP INDEX {s}",
-            .{stmt.name},
+            .{stmt.names[0]},
         ) catch
             return error.OutOfMemory;
         const node = try self.createNode(.{ .empty = .{ .description = desc } });

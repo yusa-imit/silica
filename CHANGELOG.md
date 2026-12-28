@@ -70,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pg_get_serial_sequence`. A SERIAL column has a sequence with the name that PostgreSQL gives it, also in a table of
   an older version.
 - `TRUNCATE ... RESTART IDENTITY` and `CONTINUE IDENTITY`.
+- **`DROP TABLE a, b CASCADE`**, and the same for DROP VIEW and DROP INDEX. CASCADE drops the foreign keys and views
+  that need them. `TRUNCATE ... CASCADE` empties the tables with foreign keys too, and
+  `ALTER TABLE ... DROP COLUMN ... CASCADE` drops foreign keys to the column.
+- **`ALTER INDEX ... RENAME TO`**, which Rails writes, `DROP INDEX CONCURRENTLY`, and `CREATE INDEX ON t (a)`, which
+  makes a name for the index.
+- **`CREATE TABLE b (LIKE a INCLUDING ALL)`**, with all choices of INCLUDING and EXCLUDING, also between other columns.
+- `COMMENT ON` for tables, columns, views, indexes and sequences. `.dump` writes the comments.
+- `OWNER TO` and `ONLY`, which `pg_dump` writes, are taken and change nothing.
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
 - `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `MATCH SIMPLE`, which say what
   is so anyway.
@@ -78,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` switched the policies of the table off**, so that everybody saw all
   rows. It and FORCE change nothing now: the policies hold for whoever made the table anyway. FORCE alone does
   not switch them on any more, as in PostgreSQL. That is `ENABLE ROW LEVEL SECURITY`.
+- `INSERT INTO t VALUES (1)` can leave out the last columns too if a SERIAL or a generated column is among them, as
+  in PostgreSQL. It was an error.
+- A view that was dropped left its triggers behind for the next one with its name.
 - A text that is too long for its column has the SQLSTATE 22001, and not the 22003 of numbers.
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
   is the default of the column there now. A statement with the same key twice changed the row that it had just
@@ -120,6 +131,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
 
 ### Changed
+- **`DROP TABLE` of a table that a view reads is an error**, as in PostgreSQL, and so is DROP VIEW of a view that
+  another one reads. The view was left behind, and failed when somebody read it. CASCADE drops it too.
 - **The number that an INSERT takes for a SERIAL column stays taken** if the statement fails or its transaction is
   rolled back, as in PostgreSQL. The next row got the same number before.
 - **A name without quotes is one in small letters**, as in PostgreSQL: `CREATE TABLE Users` makes `users`, which

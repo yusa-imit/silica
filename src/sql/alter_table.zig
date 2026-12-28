@@ -19,6 +19,7 @@ const dump = @import("dump.zig");
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
@@ -86,7 +87,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_default, .add_identity => .add_constraint,
             .set_identity => .others,
         },
-        .validate_constraint, .alter_constraint, .row_security => .others,
+        .validate_constraint, .alter_constraint, .row_security, .owner => .others,
         .rename_column, .rename_constraint, .rename_to => .others, // Alone in their statement.
     };
 }
@@ -140,6 +141,7 @@ fn alterTable(
         .rename_to => |name| renameTable(db, gpa, table, name),
         .alter_column => |*alter| alterColumn(db, arena, table, alter.col_name, alter.action),
         .row_security => |change| setRowSecurity(db, table.name, change),
+        .owner => {},
     };
 }
 
@@ -262,11 +264,19 @@ fn dropColumn(
         const text = "a table needs a column, and \"{s}\" is the only one of \"{s}\"";
         return db.refuse("0A000", name, text, .{ name, table.name });
     }
-    try foreign_key.checkDropColumn(db, table, name);
-    try checkRules(db, arena, table.name, name, .all);
-
     const gpa = arena.allocator();
-    try sequence.dropOf(db, gpa, table.name, table.columns[dropped].name, part.cascade);
+    const naming = try foreign_key.namingOf(db, gpa, table, name);
+    if (naming.len > 0) {
+        const args = .{ name, table.name };
+        const column = try std.fmt.allocPrint(gpa, "column {s} of table {s}", args);
+        if (!part.cascade) return relation.refusePart(db, gpa, name, column, column, naming);
+        try constraint_mod.dropAll(db, gpa, naming);
+        const again = try db.openTable(table.name);
+        defer again.deinit(db.allocator);
+        return dropColumn(db, arena, &again, part);
+    }
+    try checkRules(db, arena, table.name, name, .all);
+    try sequence.dropOf(db, gpa, &.{table.name}, table.columns[dropped].name, part.cascade);
     var columns: std.ArrayList(ColumnInfo) = .empty;
     var sources: std.ArrayList(?u16) = .empty;
     for (table.columns, 0..) |column, i| {

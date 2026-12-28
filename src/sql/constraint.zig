@@ -17,7 +17,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
-const sequence = @import("sequence.zig");
+const relation = @import("relation.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
@@ -350,7 +350,7 @@ pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
 
 /// Whether a table, a view, an index or a sequence has the name.
 pub fn isRelation(db: *Database, name: []const u8) EngineError!bool {
-    return try isTableOrIndex(db, name) or try sequence.exists(db, name);
+    return try relation.kindOf(db, name) != null;
 }
 
 pub fn isTableOrIndex(db: *Database, name: []const u8) EngineError!bool {
@@ -528,13 +528,12 @@ pub fn drop(
         // The foreign keys that find their rows by the index.
         const others = try foreign_key.needing(db, gpa, &altered);
         if (others.len > 0 and !part.cascade) {
-            return foreign_key.isNeeded(db, "constraint", name, table.name, others[0]);
+            const args = .{ name, table.name };
+            const what = try std.fmt.allocPrint(gpa, "constraint {s} on table {s}", args);
+            const index = try std.fmt.allocPrint(gpa, "index {s}", .{dropped.name});
+            return relation.refusePart(db, gpa, name, what, index, others);
         }
-        for (others) |other| {
-            const child = try db.openTable(other.table);
-            defer child.deinit(db.allocator);
-            try drop(db, gpa, &child, &.{ .name = other.constraint });
-        }
+        try dropAll(db, gpa, others);
         // One of them can be a constraint of this table.
         if (others.len > 0) {
             const again = try db.openTable(table.name);
@@ -544,6 +543,15 @@ pub fn drop(
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
     try foreign_key.forget(db, gpa, table, altered.constraints);
+}
+
+/// Drops foreign keys, for a CASCADE.
+pub fn dropAll(db: *Database, gpa: Allocator, keys: []const foreign_key.Needing) EngineError!void {
+    for (keys) |key| {
+        const child = try db.openTable(key.table);
+        defer child.deinit(db.allocator);
+        try drop(db, gpa, &child, &.{ .name = key.constraint });
+    }
 }
 
 /// VALIDATE CONSTRAINT looks at the rows that NOT VALID has passed over.
@@ -627,5 +635,8 @@ pub fn rename(
     var altered = table.*;
     altered.constraints = constraints;
     altered.indexes = indexes;
+    if (renamed.keyColumns() != null) {
+        db.catalog.moveComment(old_name, new_name) catch |err| return Database.catalogError(err);
+    }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
 }

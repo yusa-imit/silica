@@ -71,10 +71,14 @@ pub fn children(
 /// Whether something holds for one of the expressions in `value`. `context.holds` gives null to
 /// be asked about the expressions inside. `enters_queries` is as for `map`. With `holdsFor`, the
 /// context is asked about the types of all other nodes too, and `holdsForTable` is as `holds` for
-/// the tables of queries. `holdsForLock` has the answer for the FOR UPDATE of queries.
+/// the tables of queries. `holdsForLock` has the answer for the FOR UPDATE of queries, and
+/// `holdsForQuery` the one for a query inside something else.
 pub fn any(context: anytype, comptime T: type, value: T) bool {
     if (T == *const Expr) return context.holds(value) orelse any(context, Expr, value.*);
-    if (T == *const ast.SelectStmt and !@TypeOf(context).enters_queries) return false;
+    if (T == *const ast.SelectStmt) {
+        if (!@TypeOf(context).enters_queries) return false;
+        if (@hasDecl(@TypeOf(context), "holdsForQuery")) return context.holdsForQuery(value);
+    }
     if (@hasDecl(@TypeOf(context), "holdsFor") and context.holdsFor(T)) return true;
     if (T == ast.LockingClause and @hasDecl(@TypeOf(context), "holdsForLock")) {
         return context.holdsForLock(value);

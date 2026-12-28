@@ -138,6 +138,42 @@ fn references(name: []const u8, comptime T: type, value: T) usize {
     return count;
 }
 
+/// Whether a query reads the table or view `name`, and not a query of a WITH that has its name.
+pub fn readsTable(stmt: *const ast.SelectStmt, name: []const u8) bool {
+    const Context = struct {
+        name: []const u8,
+
+        pub const enters_queries = true;
+
+        pub fn holds(_: @This(), _: *const ast.Expr) ?bool {
+            return null;
+        }
+
+        pub fn holdsForTable(context: @This(), table: *const ast.TableRef) ?bool {
+            if (table.* != .table_name) return null;
+            return if (std.mem.eql(u8, table.table_name.name, context.name)) true else null;
+        }
+
+        pub fn holdsForQuery(context: @This(), query: *const ast.SelectStmt) bool {
+            for (query.with.queries) |*cte| {
+                if (!std.mem.eql(u8, cte.name, context.name)) continue;
+                if (query.with.is_recursive) return false;
+                break;
+            }
+            for (query.with.queries) |*cte| {
+                if (rewrite.any(context, ast.CteDefinition.Body, cte.body)) return true;
+                // Those behind it and the query itself mean this one.
+                if (std.mem.eql(u8, cte.name, context.name)) return false;
+            }
+            var rest = query.*;
+            rest.with = .{};
+            return rewrite.any(context, ast.SelectStmt, rest);
+        }
+    };
+    const context: Context = .{ .name = name };
+    return context.holdsForQuery(stmt);
+}
+
 /// The places of the queries among `before` that change a table and give rows that `part` needs, or
 /// that another query needs which it reads.
 pub fn changesRead(
