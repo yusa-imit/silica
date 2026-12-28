@@ -613,6 +613,57 @@ def check_ended_sessions(server):
         expect_end(client, lambda: client.query("SELECT 1"), reason)
 
 
+def check_activity(server):
+    """What a client does, as another one sees it."""
+    with server.connect() as client, server.connect() as other:
+        about = f"FROM pg_stat_activity WHERE pid = {client.number}"
+
+        def expect_facts(*facts):
+            sql = f"SELECT state, wait_event, query, xact_start IS NULL {about}"
+            expect(other.query(sql), [facts])
+
+        def expect_wait(sql, wait):
+            with futures.ThreadPoolExecutor(1) as pool:
+                waiting = pool.submit(client.query, sql)
+                kind = f"SELECT wait_event_type || '/' || wait_event {about} AND query = '{sql}'"
+                expect_soon(server, kind, wait)
+                client.stop()
+                with expect_error("57014"):
+                    waiting.result(10)
+            expect_facts("idle", "ClientRead", sql, "t")
+
+        expect_facts("idle", "ClientRead", "", "t")
+        expect(
+            client.query(f"SELECT state, wait_event, usename, client_addr, client_port > 0 {about}"),
+            [("active", None, "tester", "127.0.0.1", "t")],
+        )
+        client.query("BEGIN")
+        expect_facts("idle in transaction", "ClientRead", "BEGIN", "f")
+        with expect_error("22012"):
+            client.query("SELECT 1 / $1", 0)
+        expect_facts("idle in transaction (aborted)", "ClientRead", "SELECT 1 / $1", "f")
+        client.query("ROLLBACK")
+        client.prepare("addition", "SELECT 1 + $1::INTEGER")
+        client.query("SELECT 2")
+        client.execute("addition", 4)
+        expect_facts("idle", "ClientRead", "SELECT 1 + $1::INTEGER", "t")
+        client.query("SET application_name = 'import'")
+        expect(other.query(f"SELECT application_name {about}"), [("import",)])
+
+        expect_wait("SELECT pg_sleep(1000)", "Timeout/PgSleep")
+        other.query("SELECT pg_advisory_lock(98)")
+        expect_wait("SELECT pg_advisory_lock(98)", "Lock/advisory")
+        client.query("SET lock_timeout = 0")
+        other.query("CREATE TABLE busy (n INTEGER)")
+        other.query("BEGIN")
+        other.query("INSERT INTO busy VALUES (1)")
+        expect_wait("INSERT INTO busy VALUES (2)", "Lock/transactionid")
+        other.query("COMMIT")
+
+        clients = "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'"
+        expect_soon(server, clients, "3")
+
+
 def check_lost_client(server):
     """The transaction of a client that is gone does not stop the others."""
     with server.connect() as a:
@@ -1012,6 +1063,7 @@ CHECKS = [
     check_advisory_locks,
     check_stopping,
     check_ended_sessions,
+    check_activity,
     check_lost_client,
     check_pipeline,
     check_copy,

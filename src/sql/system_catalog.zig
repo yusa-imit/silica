@@ -155,6 +155,7 @@ pub const Snapshot = struct {
             // These change without the catalog.
             const has_more = known.rows.get(.pg_settings) != null or
                 known.rows.get(.pg_locks) != null or
+                known.rows.get(.pg_stat_activity) != null or
                 known.rows.get(.pg_timezone_abbrevs) != null or
                 known.rows.get(.pg_timezone_names) != null;
             if (known.version.isSame(version) and !has_more) return known.share();

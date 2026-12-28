@@ -382,6 +382,7 @@ pub const Connection = struct {
     /// fails undoes the others. A message that begins or ends a transaction itself is left alone.
     /// The unnamed statement of the extended protocol is gone after it.
     pub fn handleSimpleQuery(self: *Connection, message: wire.Query, writer: *Writer) !void {
+        self.db.noteQuery(message.query);
         self.close(&self.statements, "");
         self.endImplicit() catch |err| try self.writeError(writer, err);
         self.statement_start = 0;
@@ -416,6 +417,7 @@ pub const Connection = struct {
     }
 
     pub fn handleParse(self: *Connection, message: wire.Parse, writer: *Writer) !void {
+        self.db.noteQuery(message.query);
         self.parse(&message) catch |err| {
             try self.checkEnded(err);
             const why = self.takeDetail();
@@ -478,6 +480,7 @@ pub const Connection = struct {
         const status = self.transactionStatus();
         if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
         try (wire.ReadyForQuery{ .status = status }).write(writer);
+        self.db.noteRest(status == .failed_transaction);
         self.is_idle = true;
     }
 
@@ -912,6 +915,7 @@ pub const Connection = struct {
         writer: *Writer,
     ) !void {
         const portal = self.portals.getPtr(portal_name) orelse return error.PortalNotFound;
+        self.db.noteQuery(portal.query);
         if (portal.is_empty) return (wire.EmptyQueryResponse{}).write(writer);
         const has_rows = portal.columns != null;
         if (portal.outcome != null and !has_rows) return error.PortalDone;

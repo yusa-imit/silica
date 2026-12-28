@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A statement can stop**: with Ctrl-C in psql and what the drivers have for it, with `pg_cancel_backend` and
   `pg_terminate_backend`, and after `statement_timeout`. Only loops in PL/pgSQL could until now.
   `idle_in_transaction_session_timeout` ends a connection that leaves its transaction open. `pg_sleep`.
+- **`pg_stat_activity`** has the sessions: who is connected, which query runs since when, and what it waits for.
+  It was always empty.
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.
 - `extract(timezone FROM t)` for a TIMESTAMPTZ, with `timezone_hour` and `timezone_minute`.

@@ -9,15 +9,18 @@
 //! an error for the one that closes it.
 //!
 //! A session can also want another one to stop its statement or to leave. That one does so when it
-//! looks at `wish`.
+//! looks at `wish`. `activity` says what each session does.
 //!
-//! Thread-safety: `Locks` and what the sessions have are behind one mutex, but for `wish`. The
-//! functions of a `Session` are for the thread that runs its statements.
+//! Thread-safety: `Locks` and what the sessions have are behind one mutex, but for `wish` and
+//! `activity`. The functions of a `Session` are for the thread that runs its statements.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const assert = std.debug.assert;
+
+const activity_mod = @import("activity.zig");
+const Activity = activity_mod.Activity;
 
 /// A lock is on one BIGINT or on two INTEGERs. These are never the same one.
 pub const Key = struct {
@@ -82,10 +85,16 @@ pub const Locks = struct {
     /// The session leaves with `Session.leave`, before the end of `self`.
     pub fn join(self: *Locks, io: Io, gpa: Allocator) Allocator.Error!*Session {
         const session = try gpa.create(Session);
+        const activity: Activity = .init(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.session_number = @max(1, self.session_number +% 1);
-        session.* = .{ .locks = self, .gpa = gpa, .number = self.session_number };
+        session.* = .{
+            .locks = self,
+            .gpa = gpa,
+            .number = self.session_number,
+            .activity = activity,
+        };
         self.sessions.append(&session.node);
         return session;
     }
@@ -130,6 +139,21 @@ pub const Locks = struct {
         return infos.toOwnedSlice(gpa);
     }
 
+    /// What each session does. The caller owns the result.
+    pub fn activities(self: *Locks, io: Io, gpa: Allocator) Allocator.Error![]Doing {
+        var all: std.ArrayList(Doing) = .empty;
+        errdefer all.deinit(gpa);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var sessions = self.iterate();
+        while (sessions.next()) |session| {
+            const doing = try all.addOne(gpa);
+            doing.* = .{ .session = session.number, .facts = session.activity.read(io) };
+            if (session.wait != null) doing.facts.wait = .advisory_lock;
+        }
+        return all.toOwnedSlice(gpa);
+    }
+
     /// Whether a session has ended before `timeout`.
     pub fn awaitEnd(self: *Locks, io: Io, number: u32, timeout: Io.Timeout) Io.Cancelable!bool {
         const deadline = timeout.toDeadline(io);
@@ -167,6 +191,7 @@ pub const Locks = struct {
 };
 
 pub const Info = struct { session: u32, key: Key, mode: Mode, is_waiting: bool };
+pub const Doing = struct { session: u32, facts: activity_mod.Facts };
 
 pub const Session = struct {
     locks: *Locks,
@@ -182,6 +207,7 @@ pub const Session = struct {
     /// What others want of the session. They set it.
     wish: std.atomic.Value(Wish) = .init(.none),
     host: ?Host = null,
+    activity: Activity,
     /// For `closesCircle`.
     is_reached: bool = false,
     is_looked_at: bool = false,
@@ -249,6 +275,8 @@ pub const Session = struct {
     pub fn sleep(self: *Session, io: Io, timeout: Io.Timeout) Io.Cancelable!void {
         const locks = self.locks;
         const deadline = timeout.toDeadline(io);
+        self.activity.setWait(io, .sleep);
+        defer self.activity.setWait(io, null);
         locks.mutex.lockUncancelable(io);
         defer locks.mutex.unlock(io);
         while (self.wish.load(.monotonic) == .none) {

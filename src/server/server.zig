@@ -142,6 +142,7 @@ pub const Server = struct {
             .is_of_group = config.group != null,
         });
         errdefer database.close();
+        database.advisory_locks.activity.setServer(io);
 
         // Create the TCP listener
         var listener = try listener_mod.listen(io, address, connections_waiting_max);
@@ -342,6 +343,8 @@ pub const Server = struct {
             .context = &entry,
             .wake = Clients.Client.wake,
         });
+        const seen = &session.advisory_locks.activity;
+        seen.setClient(self.io, startup.user, client.socket.address);
         self.greet(client, &startup, &session, entry.key) catch |err| {
             log.warn("Startup handshake failed: {any}", .{err});
             return;
@@ -406,6 +409,7 @@ pub const Server = struct {
             };
         }
         try session.noteStandby();
+        session.noteRest(false);
         while (try session.config.takeReport()) |_| {} // They are all told now.
         var write_buf: Io.Writer.Allocating = .init(self.allocator);
         defer write_buf.deinit();
