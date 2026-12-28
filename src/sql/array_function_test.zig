@@ -212,3 +212,12 @@ test "|| takes a NULL for an element or for an array, by its type" {
     try session.run("UPDATE t SET a = a || n");
     try session.expect("SELECT a FROM t ORDER BY id", "{1,2};{1,NULL};{2};{NULL}");
 }
+
+test "trim_array drops the end" {
+    try expectCases(&.{
+        .{ "trim_array(ARRAY[1, 2, 3], 1)", "{1,2}" },
+        .{ "trim_array(ARRAY[1, 2, 3], 3)", "{}" },
+        .{ "trim_array(ARRAY[1, NULL], 0)", "{1,NULL}" },
+        .{ "trim_array(NULL::INTEGER[], 1)", "NULL" },
+    });
+}

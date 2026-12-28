@@ -5930,11 +5930,16 @@ pub const Parser = struct {
                     .operand = operand,
                 } }) catch return error.OutOfMemory;
             },
-            .query_not => {
-                _ = self.advance();
+            .query_not, .square_root, .cube_root, .absolute => {
+                const operator = self.advance().type;
                 const args = [_]*const ast.Expr{try self.parseExpr(precedence.other + 1)};
                 return self.arena.create(ast.Expr, .{ .function_call = .{
-                    .name = "tsquery_not",
+                    .name = switch (operator) {
+                        .query_not => "tsquery_not",
+                        .square_root => "sqrt",
+                        .cube_root => "cbrt",
+                        else => "abs",
+                    },
                     .args = try self.arena.dupeSlice(*const ast.Expr, &args),
                     .is_operator = true,
                 } }) catch return error.OutOfMemory;
@@ -6170,6 +6175,9 @@ pub const Parser = struct {
             defer self.takes_regclass = outer_takes_regclass;
             self.takes_regclass = sequence_text.takesName(name);
             while (true) : (self.takes_regclass = false) {
+                if (try self.parsePartOfInterval(name, &args)) {
+                    if (self.match(.comma)) continue else break;
+                }
                 args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                 if (try self.matchArgumentWord(name, &args)) continue;
                 // After each arg: check for inline aggregate ORDER BY
@@ -6238,6 +6246,40 @@ pub const Parser = struct {
             .filter_clause = filter_clause,
             .order_by = agg_order_by,
         } }) catch return error.OutOfMemory;
+    }
+
+    /// `days => 3` in `make_interval(days => 3)`, at the place that it has without the name. Those
+    /// before it that are not there are 0. No other function takes its arguments by name.
+    fn parsePartOfInterval(
+        self: *Parser,
+        function: []const u8,
+        args: *std.ArrayList(*const ast.Expr),
+    ) Error!bool {
+        const absent = struct {
+            const zero: ast.Expr = .{ .integer_literal = 0 };
+        };
+        if (!std.ascii.eqlIgnoreCase(function, "make_interval")) return false;
+        const token = self.peek();
+        const is_named = isName(token) and self.checkAhead(.equals, 1) and
+            self.checkAhead(.greater_than, 2);
+        if (!is_named) return false;
+        const name = try self.expectIdentifier();
+        _ = self.advance();
+        _ = self.advance();
+        const names = [_][]const u8{ "years", "months", "weeks", "days", "hours", "mins", "secs" };
+        const place = for (names, 0..) |known, i| {
+            if (std.ascii.eqlIgnoreCase(known, name)) break i;
+        } else {
+            const text = "function make_interval has no argument \"{s}\"";
+            return self.refuse(token, "42883", text, .{name});
+        };
+        while (args.items.len <= place) try args.append(self.alloc(), &absent.zero);
+        if (args.items[place] != &absent.zero) {
+            const text = "argument name \"{s}\" used more than once";
+            return self.refuse(token, "42601", text, .{name});
+        }
+        args.items[place] = try self.parseExpr(0);
+        return true;
     }
 
     /// `FILTER (WHERE condition)` after a call of an aggregate, if it is there.
@@ -6767,7 +6809,8 @@ pub const Parser = struct {
             .kw_glob,
             .kw_similar,
             => precedence.membership,
-            .concat, .bitwise_and, .bitwise_or, .left_shift, .right_shift => precedence.other,
+            .concat, .bitwise_and, .bitwise_or, .bitwise_xor => precedence.other,
+            .left_shift, .right_shift => precedence.other,
             .bitwise_not,
             .regex_match_any_case,
             .regex_no_match,
@@ -6806,6 +6849,7 @@ pub const Parser = struct {
             .concat => .concat,
             .bitwise_and => .bitwise_and,
             .bitwise_or => .bitwise_or,
+            .bitwise_xor => .bitwise_xor,
             .left_shift => .left_shift,
             .right_shift => .right_shift,
             // JSON operators

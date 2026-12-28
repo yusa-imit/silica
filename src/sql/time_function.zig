@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const arithmetic = @import("arithmetic.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
@@ -25,14 +26,28 @@ const micros_per_day = calendar.micros_per_day;
 
 pub const functions = [_]Entry{
     .{ "age", ofTimes(&.{ .moment, .moment }, age) },
+    .{ "date_add", ofTimes(&.{ .moment, .interval }, dateAdd) },
+    .{ "date_bin", ofTimes(&.{ .interval, .moment, .moment }, dateBin) },
     .{ "date_part", ofTimes(&.{ .text, .time }, datePart) },
+    .{ "date_subtract", ofTimes(&.{ .moment, .interval }, dateSubtract) },
     .{ "date_trunc", ofTimes(&.{ .text, .time }, dateTrunc) },
     .{ "extract", ofTimes(&.{ .text, .time }, extract) },
+    // All dates and times have an end here.
+    .{ "isfinite", ofTimes(&.{.time}, isFinite) },
+    .{ "justify_days", ofTimes(&.{.interval}, justifyDays) },
+    .{ "justify_hours", ofTimes(&.{.interval}, justifyHours) },
+    .{ "justify_interval", ofTimes(&.{.interval}, justifyInterval) },
     .{ "make_date", ofTimes(&.{ .integer, .integer, .integer }, makeDate) },
+    .{ "make_interval", withDefaults(&.{
+        .integer, .integer, .integer, .integer, .integer, .integer, .number,
+    }, makeInterval) },
     .{ "make_time", ofTimes(&.{ .integer, .integer, .number }, makeTime) },
     .{ "make_timestamp", ofTimes(&.{
         .integer, .integer, .integer, .integer, .integer, .number,
     }, makeTimestamp) },
+    .{ "make_timestamptz", ofTimes(&.{
+        .integer, .integer, .integer, .integer, .integer, .number,
+    }, makeTimestamptz) },
     .{ "to_char", Function{ .arguments = &.{ .shown, .text }, .required = 2, .call = toChar } },
     .{ "to_date", ofTimes(&.{ .text, .text }, toDate) },
     .{ "to_number", ofTimes(&.{ .text, .text }, toNumber) },
@@ -42,6 +57,16 @@ pub const functions = [_]Entry{
         .call = toTimestamp,
     } },
 };
+
+/// A function that needs no memory. All arguments can be left out.
+fn withDefaults(
+    comptime arguments: []const Argument,
+    comptime function: fn ([]const Value) Error!Value,
+) Function {
+    var result = ofTimes(arguments, function);
+    result.required = 0;
+    return result;
+}
 
 /// A function that needs no memory, and all of its arguments.
 fn ofTimes(
@@ -332,6 +357,30 @@ fn makeTimestamp(values: []const Value) Error!Value {
     return .{ .timestamp = std.math.add(i64, midnight, time) catch return error.ValueOutOfRange };
 }
 
+fn makeTimestamptz(values: []const Value) Error!Value {
+    return .{ .timestamptz = (try makeTimestamp(values)).timestamp };
+}
+
+/// Of years, months, weeks, days, hours, minutes and seconds.
+fn makeInterval(values: []const Value) Error!Value {
+    var numbers: [6]i64 = @splat(0);
+    for (numbers[0..@min(values.len, 6)], values[0..@min(values.len, 6)]) |*number, value| {
+        number.* = value.integer;
+    }
+    const seconds = if (values.len == 7) try cast.toReal(values[6]) else 0;
+    const part = halfToEven(seconds * calendar.micros_per_second);
+    if (!(@abs(part) < 0x1p63)) return error.ValueOutOfRange; // NaN too.
+    const minutes = @as(i128, numbers[4]) * 60 + numbers[5];
+    const micros = minutes * calendar.micros_per_minute + @as(i64, @intFromFloat(part));
+    const months = @as(i128, numbers[0]) * 12 + numbers[1];
+    const days = @as(i128, numbers[2]) * 7 + numbers[3];
+    return .{ .interval = .{
+        .months = std.math.cast(i32, months) orelse return error.ValueOutOfRange,
+        .days = std.math.cast(i32, days) orelse return error.ValueOutOfRange,
+        .micros = std.math.cast(i64, micros) orelse return error.ValueOutOfRange,
+    } };
+}
+
 /// The year -1 is 1 BC, and there is no year 0.
 fn dateOf(values: *const [3]Value) Error!i32 {
     const year = values[0].integer;
@@ -356,7 +405,110 @@ fn timeOf(values: *const [3]Value) Error!i64 {
     return if (micros > micros_per_day) error.ValueOutOfRange else micros;
 }
 
-const halfToEven = @import("arithmetic.zig").halfToEven;
+const halfToEven = arithmetic.halfToEven;
+
+// ── Intervals ──
+
+/// 30 days for a month.
+fn justifyDays(values: []const Value) Error!Value {
+    var interval = values[0].interval;
+    try carryDays(&interval);
+    if (interval.months > 0 and interval.days < 0) {
+        interval.days += 30;
+        interval.months -= 1;
+    } else if (interval.months < 0 and interval.days > 0) {
+        interval.days -= 30;
+        interval.months += 1;
+    }
+    return .{ .interval = interval };
+}
+
+/// 24 hours for a day.
+fn justifyHours(values: []const Value) Error!Value {
+    var interval = values[0].interval;
+    try carryHours(&interval);
+    matchHours(&interval);
+    return .{ .interval = interval };
+}
+
+/// Both, so that all parts have the same sign.
+fn justifyInterval(values: []const Value) Error!Value {
+    var interval = values[0].interval;
+    // With the same sign, the sum of the days could be too large before.
+    if ((interval.days > 0) == (interval.micros > 0)) try carryDays(&interval);
+    try carryHours(&interval);
+    try carryDays(&interval);
+    const micros = interval.micros;
+    const is_below = interval.days < 0 or (interval.days == 0 and micros < 0);
+    const is_above = interval.days > 0 or (interval.days == 0 and micros > 0);
+    if (interval.months > 0 and is_below) {
+        interval.days += 30;
+        interval.months -= 1;
+    } else if (interval.months < 0 and is_above) {
+        interval.days -= 30;
+        interval.months += 1;
+    }
+    matchHours(&interval);
+    return .{ .interval = interval };
+}
+
+fn carryDays(interval: *Value.Interval) Error!void {
+    const months = @divTrunc(interval.days, 30);
+    interval.days -= months * 30;
+    interval.months = std.math.add(i32, interval.months, months) catch
+        return error.ValueOutOfRange;
+}
+
+fn carryHours(interval: *Value.Interval) Error!void {
+    const days = @divTrunc(interval.micros, micros_per_day);
+    interval.micros -= days * micros_per_day;
+    const sum = days + interval.days;
+    interval.days = std.math.cast(i32, sum) orelse return error.ValueOutOfRange;
+}
+
+/// Gives the hours the sign of the days.
+fn matchHours(interval: *Value.Interval) void {
+    if (interval.days > 0 and interval.micros < 0) {
+        interval.micros += micros_per_day;
+        interval.days -= 1;
+    } else if (interval.days < 0 and interval.micros > 0) {
+        interval.micros -= micros_per_day;
+        interval.days += 1;
+    }
+}
+
+fn isFinite(_: []const Value) Error!Value {
+    return .{ .boolean = true };
+}
+
+fn dateAdd(values: []const Value) Error!Value {
+    return moved(.add, values);
+}
+
+fn dateSubtract(values: []const Value) Error!Value {
+    return moved(.subtract, values);
+}
+
+fn moved(operator: arithmetic.Operator, values: []const Value) Error!Value {
+    const from: Value = .{ .timestamptz = try timestampOf(values[0]) };
+    return arithmetic.apply(operator, from, values[1]);
+}
+
+/// `date_bin(width, time, origin)`: the begin of the part of time that has the time, where all
+/// parts have the same width and one begins at the origin.
+fn dateBin(values: []const Value) Error!Value {
+    const width = values[0].interval;
+    if (width.months != 0) return error.InvalidArgument;
+    const total = @as(i128, width.days) * micros_per_day + width.micros;
+    const step = std.math.cast(i64, total) orelse return error.ValueOutOfRange;
+    if (step <= 0) return error.InvalidArgument;
+    const origin: i128 = try timestampOf(values[2]);
+    const distance = try timestampOf(values[1]) - origin;
+    const start = std.math.cast(i64, origin + @divFloor(distance, step) * step) orelse
+        return error.ValueOutOfRange;
+    const has_zone = values[1] != .timestamp;
+    return if (has_zone) .{ .timestamptz = start } else .{ .timestamp = start };
+}
 
 // ── Templates ────────────────────────
 

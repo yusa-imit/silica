@@ -494,3 +494,129 @@ fn randomNumeric(random: std.Random) Value.Numeric {
     const value = random.int(i64) >> @intCast(63 - @as(u6, @min(bits_count, 63)));
     return .{ .value = value, .scale = random.uintAtMost(u8, 9) };
 }
+
+test "gcd, lcm, div and factorial" {
+    try expectCases(&.{
+        .{ "gcd(12, 18)", "6" },
+        .{ "gcd(0, 0)", "0" },
+        .{ "gcd(-4, 6)", "2" },
+        .{ "gcd(NULL, 3)", "NULL" },
+        .{ "gcd(1.5, 0.6)", "0.3" },
+        .{ "gcd(3, 1.5)", "1.5" },
+        .{ "pg_typeof(gcd(1, 2::BIGINT))", "bigint" },
+        .{ "gcd((-9223372036854775808)::BIGINT, 6)", "2" },
+        .{ "gcd((-9223372036854775808)::BIGINT, 0)", error.ValueOutOfRange },
+        .{ "lcm(4, 6)", "12" },
+        .{ "lcm(0, 5)", "0" },
+        .{ "lcm(-4, 6)", "12" },
+        .{ "lcm(1.5, 0.6)", "3.0" },
+        .{ "lcm(9223372036854775807, 2)", error.ValueOutOfRange },
+        .{ "div(9, 4)", "2" },
+        .{ "div(-9, 4)", "-2" },
+        .{ "div(9.5, 2)", "4" },
+        .{ "div(1.234, 0.1)", "12" },
+        .{ "div(1, 0)", error.DivisionByZero },
+        .{ "factorial(0)", "1" },
+        .{ "factorial(20)", "2432902008176640000" },
+        .{ "factorial(33)", "8683317618811886495518194401280000000" },
+        .{ "factorial(-1)", error.ValueOutOfRange },
+    });
+}
+
+test "the decimals that a number needs" {
+    try expectCases(&.{
+        .{ "scale(1.500)", "3" },
+        .{ "scale(5)", "0" },
+        .{ "min_scale(1.500)", "1" },
+        .{ "min_scale(0.00)", "0" },
+        .{ "trim_scale(1.500)", "1.5" },
+        .{ "trim_scale(100.00)", "100" },
+    });
+}
+
+test "# is the exclusive or of two whole numbers" {
+    try expectCases(&.{
+        .{ "5 # 3", "6" },
+        .{ "-1 # 0", "-1" },
+        .{ "NULL # 3", "NULL" },
+        .{ "'5' # 3", "6" },
+        .{ "'5' | 3", "7" },
+        .{ "7#3", "4" },
+        .{ "1 | 2 # 3 & 4", "0" },
+        .{ "2 + 1 # 7", "4" },
+        .{ "5 # 3 = 6", "t" },
+        .{ "pg_typeof(5::SMALLINT # 3::SMALLINT)", "smallint" },
+        .{ "'{\"a\":1}'::JSONB #> '{a}'", "1" },
+    });
+}
+
+test "roots and the absolute value have operators" {
+    try expectCases(&.{
+        .{ "|/ 25", "5" },
+        .{ "||/ 1000.0", "10" },
+        .{ "@ -5.5", "5.5" },
+        .{ "|/ 25 + 11", "6" },
+        .{ "@ -5 + 3", "2" },
+        .{ "@ -5 * 2", "10" },
+        .{ "1 + @ -5", "6" },
+        .{ "- @ -5", "-5" },
+        .{ "'a' || @ -5", "a5" },
+        .{ "|/ -1.0", error.InvalidArgument },
+        .{ "1|/*c*/2", "3" },
+    });
+}
+
+test "functions of an angle in degrees are exact" {
+    try expectCases(&.{
+        .{ "sind(30)", "0.5" },
+        .{ "cosd(60)", "0.5" },
+        .{ "tand(45)", "1" },
+        .{ "cotd(45)", "1" },
+        .{ "sind(-750)", "-0.5" },
+        .{ "cosd(210)", "-0.8660254037844387" },
+        .{ "tand(135)", "-1" },
+        .{ "tand(90)", "Infinity" },
+        .{ "cotd(180)", "-Infinity" },
+        .{ "asind(0.5)", "30" },
+        .{ "acosd(-0.5)", "120" },
+        .{ "atand(1)", "45" },
+        .{ "atan2d(1, -1)", "135" },
+        .{ "asind(1.5)", error.ValueOutOfRange },
+        .{ "sind('Infinity')", error.ValueOutOfRange },
+        .{ "sind('NaN')", "NaN" },
+    });
+}
+
+test "hyperbolic functions" {
+    try expectCases(&.{
+        .{ "sinh(0)", "0" },
+        .{ "cosh(0)", "1" },
+        .{ "tanh(0)", "0" },
+        .{ "asinh(0)", "0" },
+        .{ "acosh(1)", "0" },
+        .{ "atanh(0)", "0" },
+        .{ "atanh(-1)", "-Infinity" },
+        .{ "cosh('-Infinity')", "Infinity" },
+        .{ "acosh(0.5)", error.ValueOutOfRange },
+        .{ "atanh(1.5)", error.ValueOutOfRange },
+        .{ "round(sinh(1)::NUMERIC, 10)", "1.1752011936" },
+        .{ "round(asinh(1)::NUMERIC, 10)", "0.8813735870" },
+        .{ "log10(1000)", "3" },
+        .{ "log10(0)", error.InvalidArgument },
+        .{ "cbrt(-8)", "-2" },
+    });
+}
+
+test "bit_xor and any_value of many rows" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (n INTEGER, s SMALLINT, name TEXT)",
+        "INSERT INTO t VALUES (NULL, 6, NULL), (5, 3, 'b'), (3, NULL, 'b')",
+    });
+    defer session.deinit();
+    try session.expect("SELECT bit_xor(n), bit_xor(s) FROM t", "6|5");
+    try session.expect("SELECT pg_typeof(bit_xor(s)) FROM t", "smallint");
+    try session.expect("SELECT any_value(name), pg_typeof(any_value(n)) FROM t", "b|integer");
+    try session.expect("SELECT bit_xor(n), any_value(name) FROM t WHERE n > 9", "NULL|NULL");
+    try session.expect("SELECT any_value(n) FROM t WHERE name IS NULL", "NULL");
+    try session.expect("SELECT name, bit_xor(n) FROM t GROUP BY 1 ORDER BY 1", "b|6;NULL|NULL");
+}

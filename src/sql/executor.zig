@@ -1123,6 +1123,8 @@ noinline fn evalOperands(
         return json_function.without(gpa, left.value.jsonb, right.value);
     }
     const operator = arithmeticOperator(op) orelse {
+        const has_text = left.isUntyped() != right.isUntyped();
+        if (has_text and isBitwise(op)) return evalBitsOfText(gpa, op, left.value, right.value);
         return evalBinaryOp(gpa, op, left.value, right.value);
     };
     if (left.isUntyped() and right.isUntyped()) return EvalError.TypeError;
@@ -1187,6 +1189,23 @@ fn arithmeticOperator(op: ast.BinaryOp) ?arithmetic.Operator {
         .modulo => .remainder,
         else => null,
     };
+}
+
+fn isBitwise(op: ast.BinaryOp) bool {
+    return switch (op) {
+        .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => true,
+        else => false,
+    };
+}
+
+/// An operator for bits with a text of the statement on one side: `'5' & 3`.
+fn evalBitsOfText(gpa: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
+    const target: cast.Target = .{ .column_type = .integer };
+    if (left == .null_value or right == .null_value) return .null_value;
+    if (left != .integer and right != .integer) return EvalError.TypeError;
+    const a = if (left == .text) try cast.cast(gpa, left, target, .assignment) else left;
+    const b = if (right == .text) try cast.cast(gpa, right, target, .assignment) else right;
+    return evalBinaryOp(gpa, op, a, b);
 }
 
 /// An arithmetic operator with a text of the statement on one side: `ts + '1 day'`.
@@ -1727,7 +1746,7 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
 
         .concat => joining.join(allocator, left, right),
 
-        .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
+        .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => {
             if (left != .integer or right != .integer) return EvalError.TypeError;
             return .{ .integer = evalBitwise(op, left.integer, right.integer) };
         },
@@ -1760,9 +1779,10 @@ fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
     return switch (op) {
         .bitwise_and => left & right,
         .bitwise_or => left | right,
+        .bitwise_xor => left ^ right,
         .left_shift => left << distance,
         .right_shift => left >> distance,
-        else => unreachable, // The caller has only these four.
+        else => unreachable, // The caller has only these five.
     };
 }
 

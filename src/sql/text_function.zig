@@ -32,6 +32,8 @@ pub const functions = [_]Entry{
         .call = arrayToString,
     } },
     .{ "ascii", fixed(&.{.text}, ascii) },
+    .{ "bit_count", fixed(&.{.bytes}, bitCount) },
+    .{ "bit_length", fixed(&.{.text_or_bytes}, bitLength) },
     .{ "btrim", optional(&.{ .text, .text }, 1, trimBoth) },
     .{ "char_length", fixed(&.{.text}, length) },
     .{ "character_length", fixed(&.{.text}, length) },
@@ -47,6 +49,8 @@ pub const functions = [_]Entry{
         .takes_null = true,
         .call = format,
     } },
+    .{ "get_bit", fixed(&.{ .bytes, .integer }, getBit) },
+    .{ "get_byte", fixed(&.{ .bytes, .integer }, getByte) },
     .{ "hashtext", fixed(&.{.text}, hashText) },
     .{ "hashtextextended", fixed(&.{ .text, .integer }, hashTextExtended) },
     .{ "initcap", fixed(&.{.text}, initcap) },
@@ -79,6 +83,12 @@ pub const functions = [_]Entry{
     .{ "right", fixed(&.{ .text, .integer }, right) },
     .{ "rpad", optional(&.{ .text, .integer, .text }, 2, padRight) },
     .{ "rtrim", optional(&.{ .text, .text }, 1, trimEnd) },
+    .{ "set_bit", fixed(&.{ .bytes, .integer, .integer }, setBit) },
+    .{ "set_byte", fixed(&.{ .bytes, .integer, .integer }, setByte) },
+    .{ "sha224", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha224)) },
+    .{ "sha256", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha256)) },
+    .{ "sha384", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha384)) },
+    .{ "sha512", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha512)) },
     .{ "split_part", fixed(&.{ .text, .text, .integer }, splitPart) },
     .{ "starts_with", fixed(&.{ .text, .text }, startsWith) },
     .{ "string_to_array", Function{
@@ -460,6 +470,64 @@ fn md5(gpa: Allocator, arguments: []const Value) Error!Value {
     var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
     std.crypto.hash.Md5.hash(bytesOf(arguments[0]), &digest, .{});
     return copyOf(gpa, &std.fmt.bytesToHex(digest, .lower));
+}
+
+/// `sha256` and its like.
+fn digestOf(comptime Hash: type) fn (Allocator, []const Value) Error!Value {
+    return struct {
+        fn call(gpa: Allocator, arguments: []const Value) Error!Value {
+            var digest: [Hash.digest_length]u8 = undefined;
+            Hash.hash(arguments[0].blob, &digest, .{});
+            return .{ .blob = try gpa.dupe(u8, &digest) };
+        }
+    }.call;
+}
+
+// ── Bits ──
+
+fn bitLength(_: Allocator, arguments: []const Value) Error!Value {
+    return .{ .integer = @intCast(8 * bytesOf(arguments[0]).len) };
+}
+
+fn bitCount(_: Allocator, arguments: []const Value) Error!Value {
+    var count: i64 = 0;
+    for (arguments[0].blob) |byte| count += @popCount(byte);
+    return .{ .integer = count };
+}
+
+/// The place of a byte, or an error if there is none.
+fn placeIn(bytes: []const u8, place: i64) Error!usize {
+    return if (place < 0 or place >= bytes.len) error.ValueOutOfRange else @intCast(place);
+}
+
+fn getByte(_: Allocator, arguments: []const Value) Error!Value {
+    const bytes = arguments[0].blob;
+    return .{ .integer = bytes[try placeIn(bytes, arguments[1].integer)] };
+}
+
+fn setByte(gpa: Allocator, arguments: []const Value) Error!Value {
+    const place = try placeIn(arguments[0].blob, arguments[1].integer);
+    const bytes = try gpa.dupe(u8, arguments[0].blob);
+    bytes[place] = @truncate(@as(u64, @bitCast(arguments[2].integer)));
+    return .{ .blob = bytes };
+}
+
+/// The first bit of a byte is the one that counts 1.
+fn getBit(_: Allocator, arguments: []const Value) Error!Value {
+    const bytes = arguments[0].blob;
+    const number = arguments[1].integer;
+    const place = try placeIn(bytes, @divFloor(number, 8));
+    return .{ .integer = bytes[place] >> @intCast(@mod(number, 8)) & 1 };
+}
+
+fn setBit(gpa: Allocator, arguments: []const Value) Error!Value {
+    const number = arguments[1].integer;
+    const place = try placeIn(arguments[0].blob, @divFloor(number, 8));
+    if (arguments[2].integer != 0 and arguments[2].integer != 1) return error.InvalidArgument;
+    const bytes = try gpa.dupe(u8, arguments[0].blob);
+    const bit = @as(u8, 1) << @intCast(@mod(number, 8));
+    if (arguments[2].integer == 1) bytes[place] |= bit else bytes[place] &= ~bit;
+    return .{ .blob = bytes };
 }
 
 const Encoding = enum { hex, base64, escape };

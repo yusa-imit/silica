@@ -586,6 +586,7 @@ pub const BinaryOp = enum {
     // Bitwise
     bitwise_and,
     bitwise_or,
+    bitwise_xor,
     left_shift,
     right_shift,
 

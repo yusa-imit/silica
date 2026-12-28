@@ -71,6 +71,10 @@ pub const Accumulator = struct {
             .bool_or => self.truth = try truthOf(args[0]) or self.truth orelse false,
             .bit_and => self.bits = try integerOf(args[0]) & (self.bits orelse -1),
             .bit_or => self.bits = try integerOf(args[0]) | (self.bits orelse 0),
+            .bit_xor => self.bits = try integerOf(args[0]) ^ (self.bits orelse 0),
+            .any_value => if (self.best == .null_value) {
+                self.best = try args[0].dupe(self.gpa);
+            },
             .array_agg => {
                 try self.elements.ensureUnusedCapacity(self.gpa, 1);
                 self.elements.appendAssumeCapacity(try args[0].dupe(self.gpa));
@@ -161,9 +165,9 @@ pub const Accumulator = struct {
             .count, .count_star, .regr_count => .{ .integer = self.count },
             .sum => self.sum.total(),
             .avg => self.sum.average(self.count),
-            .min, .max => try self.best.dupe(self.gpa),
+            .min, .max, .any_value => try self.best.dupe(self.gpa),
             .bool_and, .bool_or, .every => .{ .boolean = self.truth.? },
-            .bit_and, .bit_or => .{ .integer = self.bits.? },
+            .bit_and, .bit_or, .bit_xor => .{ .integer = self.bits.? },
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),
             .string_agg => .{ .text = try self.gpa.dupe(u8, self.text.items) },
             .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg => try self.jsonResult(),
@@ -743,6 +747,9 @@ test "functions of one number" {
         .{ .bit_and, integers(&.{42}), .{ .integer = 42 } },
         .{ .bit_or, integers(&.{ 1, null, 2, 4 }), .{ .integer = 7 } },
         .{ .bit_or, integers(&.{ null, null }), .null_value },
+        .{ .bit_xor, integers(&.{ 1, null, 2, 6 }), .{ .integer = 5 } },
+        .{ .bit_xor, integers(&.{null}), .null_value },
+        .{ .any_value, integers(&.{ null, 7, 8 }), .{ .integer = 7 } },
         .{ .var_pop, reals(&.{ 1, 2, 3 }), .{ .real = 2.0 / 3.0 } },
         .{ .var_pop, reals(&.{ 2, null, 4 }), .{ .real = 1 } },
         .{ .var_pop, reals(&.{5}), .{ .real = 0 } },

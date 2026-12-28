@@ -80,6 +80,41 @@ pub fn divide(a: Numeric, b: Numeric) Error!Numeric {
     return exact(roundedQuotient(@as(i256, a.value) * powerOfTen(@intCast(shift)), b.value), scale);
 }
 
+/// The quotient without its decimals.
+pub fn wholeQuotient(a: Numeric, b: Numeric) Error!Numeric {
+    if (b.value == 0) return error.DivisionByZero;
+    const pair: Pair = .of(a, b);
+    return exact(@divTrunc(pair.a, pair.b), 0);
+}
+
+/// The largest number that goes into both without a rest.
+pub fn commonDivisor(a: Numeric, b: Numeric) Error!Numeric {
+    const pair: Pair = .of(a, b);
+    const one, const other = .{ @abs(pair.a), @abs(pair.b) };
+    const divisor = if (one == 0 or other == 0) one | other else std.math.gcd(one, other);
+    return exact(@intCast(divisor), pair.scale);
+}
+
+/// The smallest number that both go into without a rest.
+pub fn commonMultiple(a: Numeric, b: Numeric) Error!Numeric {
+    const pair: Pair = .of(a, b);
+    if (pair.a == 0 or pair.b == 0) return .{ .value = 0, .scale = pair.scale };
+    const larger: i512 = @intCast(@abs(pair.a));
+    const other: i512 = @intCast(@abs(pair.b));
+    const divisor: i512 = @intCast(std.math.gcd(@abs(pair.a), @abs(pair.b)));
+    const multiple = @divExact(larger, divisor) * other;
+    return exact(std.math.cast(i256, multiple) orelse return error.ValueOutOfRange, pair.scale);
+}
+
+/// The same number without the zeros at its end that stand behind the point.
+pub fn trimmed(numeric: Numeric) Numeric {
+    var result = numeric;
+    while (result.scale > 0 and @rem(result.value, 10) == 0) {
+        result = .{ .value = @divExact(result.value, 10), .scale = result.scale - 1 };
+    }
+    return result;
+}
+
 /// How many whole parts of `b / count` there are in `a`. The two have the same sign, and `a` is not
 /// larger than `b`.
 pub fn wholeParts(a: Numeric, b: Numeric, count: i64) i64 {

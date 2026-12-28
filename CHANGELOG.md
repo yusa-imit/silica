@@ -135,6 +135,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`pg_advisory_lock`** and the ten functions around it. Prisma, golang-migrate, Flyway and Rails take such a lock
   before they change the tables. `hashtext` and `hashtextextended` make numbers for them.
 - `pg_backend_pid()`.
+- **About 60 functions of PostgreSQL for numbers, times, bytes and arrays**: `gcd`, `lcm`, `div`, `factorial`,
+  `scale`, `min_scale`, `trim_scale`, `cbrt`, `log10`, the hyperbolic functions and those for degrees such as `sind`,
+  `make_interval(days => 3)`, `make_timestamptz`, `justify_days`, `justify_hours`, `justify_interval`, `date_add`,
+  `date_subtract`, `date_bin`, `isfinite`, `sha224` to `sha512`, `bit_length`, `bit_count`, `get_bit`, `set_bit`,
+  `get_byte`, `set_byte` and `trim_array`, and the aggregates `bit_xor` and `any_value`.
+- The operators `#` (exclusive or), `@` (absolute value), `|/` and `||/` (square and cube root).
 
 ### Fixed
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
@@ -224,6 +230,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A statement that failed kept what its `set_config` had changed** outside of a transaction, and
   `set_config(name, value, true)` had no effect there on the rest of the statement.
 - An error for a setting that does not exist says its name.
+- `'5' & 3` was an error: `&`, `|`, `<<` and `>>` read a text of the statement as a number, as `+` does.
 
 ### Changed
 - The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
