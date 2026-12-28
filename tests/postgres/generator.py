@@ -1150,12 +1150,60 @@ class Generator:
         return node
 
     def change(self):
+        if self.random.random() < 0.15:
+            return self.change_with_others()
         node = self.plain_change()
-        if self.random.random() < 0.4:
-            return Node(
-                "returning", node.text + " RETURNING *", node.children, node.pg + " RETURNING *"
+        return self.returning(node) if self.random.random() < 0.4 else node
+
+    @staticmethod
+    def returning(node):
+        """A change that gives its rows."""
+        return Node(
+            "returning", node.text + " RETURNING *", node.children, node.pg + " RETURNING *"
+        )
+
+    def change_with_others(self):
+        """Changes inside WITH. All parts read the tables as they were before the statement."""
+        self.names += 1
+        first, second = f"w{self.names}", f"x{self.names}"
+        parts = [self.returning(self.plain_change(takes_joins=False))]
+        heads = [f"{first} AS ({{0}})"]
+        style = self.random.random()
+        if style < 0.5:
+            if self.random.random() < 0.4:
+                table = self.random.choice(self.tables)
+                node = Node(
+                    "run", f"DELETE FROM {table.name} WHERE id IN (SELECT id + 1 FROM {first})"
+                )
+            else:
+                node = self.plain_change(takes_joins=False)
+            parts.append(self.returning(node))
+            heads.append(f"{second} AS ({{1}})")
+        head = "WITH " + ", ".join(heads) + " "
+        style = self.random.random()
+        if style < 0.2:
+            return Node("returning", head + f"SELECT * FROM {first}", parts)
+        if style < 0.4:
+            counts = [f"(SELECT count(*) FROM {name})" for name in (first, second)[: len(parts)]]
+            table = self.random.choice(self.tables)
+            text = f"SELECT {table.name}.*, {', '.join(counts)} FROM {table.name}"
+            return Node("returning", head + text, parts)
+        table = self.random.choice(self.tables)
+        place = len(parts)
+        if style < 0.6:
+            text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + {place} FROM {first})"
+            return Node("returning", head + text + " RETURNING *", parts)
+        if style < 0.8:
+            name, kind = self.random.choice(table.columns[1:])
+            scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
+            parts.append(self.expression(kind, 1, scope))
+            text = (
+                f"UPDATE {table.name} SET {name} = {{{place}}} FROM {first}"
+                f" WHERE {first}.id = {table.name}.id RETURNING {table.name}.*"
             )
-        return node
+            return Node("returning", head + text, parts)
+        parts.append(self.returning(self.plain_change(takes_joins=False)))
+        return Node("returning", head + f"{{{place}}}", parts)
 
     def beside(self, table):
         """The start of an UPDATE or a DELETE with other tables: the name of the table that changes,
@@ -1212,9 +1260,9 @@ class Generator:
             return f"({', '.join(names)}) = ROW({', '.join(places)})", values
         return ", ".join(f"{name} = {place}" for name, place in zip(names, places)), values
 
-    def plain_change(self):
+    def plain_change(self, takes_joins=True):
         table = self.random.choice(self.tables)
-        if self.random.random() < 0.15:
+        if takes_joins and self.random.random() < 0.15:
             return self.joined_change(table)
         scope = [Node(kind, name) for name, kind in table.columns]
         choice = self.random.random()

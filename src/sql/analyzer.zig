@@ -141,6 +141,8 @@ const Lookup = union(enum) {
 const Cte = struct {
     name: []const u8,
     columns: []const ColumnInfo,
+    /// False for a statement that changes a table and has no RETURNING.
+    has_rows: bool = true,
 };
 
 /// How deep queries can be inside each other.
@@ -281,6 +283,11 @@ pub const Analyzer = struct {
             i -= 1;
             const cte = ctes[i];
             if (!std.mem.eql(u8, cte.name, table_name)) continue;
+            if (!cte.has_rows) {
+                const text = "WITH query \"{s}\" does not have a RETURNING clause";
+                self.addErrorAt(table_name, .not_supported, text, .{table_name});
+                return false;
+            }
             return self.addToScope(visible_name, cte.name, cte.columns);
         }
         const table_info = self.schema.getTable(self.allocator, table_name) orelse {
@@ -494,13 +501,7 @@ pub const Analyzer = struct {
     ) []const ColumnInfo {
         const ctes_len = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
-        for (stmt.ctes, 0..) |*cte, i| {
-            for (stmt.ctes[0..i]) |other| if (std.mem.eql(u8, cte.name, other.name)) {
-                const text = "WITH query name \"{s}\" specified more than once";
-                self.addErrorAt(cte.name, .duplicate_alias, text, .{cte.name});
-            };
-            self.analyzeCte(cte, stmt.recursive);
-        }
+        self.analyzeWith(&stmt.with);
 
         // There is one LIMIT for all rows, so it cannot read them. The tables are not there yet.
         assert(self.currentTables().len == 0);
@@ -508,7 +509,7 @@ pub const Analyzer = struct {
         if (stmt.offset) |offset| self.analyzeExpr(offset);
 
         self.analyzeSelectBody(stmt);
-        const columns = self.outputColumns(stmt);
+        const columns = self.outputColumns(stmt.columns);
         // Its first SELECT gives the columns. The ones after it read them.
         if (recursive_cte) |cte| {
             var inner = cte.*;
@@ -577,7 +578,7 @@ pub const Analyzer = struct {
         if (!self.openScope()) return &.{};
         defer self.closeScope();
         self.analyzeSelectBody(stmt);
-        return self.outputColumns(stmt);
+        return self.outputColumns(stmt.columns);
     }
 
     /// Analyze a query in FROM. It sees the tables beside it only if it is LATERAL.
@@ -677,7 +678,7 @@ pub const Analyzer = struct {
         // WHERE
         if (stmt.where) |where| self.analyzeCondition(where);
 
-        const columns = self.outputColumns(stmt);
+        const columns = self.outputColumns(stmt.columns);
         for (stmt.distinct_on) |expr| if (!isOutputName(columns, expr)) self.analyzeExpr(expr);
 
         // GROUP BY
@@ -746,10 +747,10 @@ pub const Analyzer = struct {
     }
 
     /// The columns that a SELECT gives, with the tables of its FROM in the current scope.
-    fn outputColumns(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
+    fn outputColumns(self: *Analyzer, items: []const ast.ResultColumn) []const ColumnInfo {
         const arena = self.arena.allocator();
         var columns = std.ArrayListUnmanaged(ColumnInfo).empty;
-        for (stmt.columns) |item| {
+        for (items) |item| {
             switch (item) {
                 .all_columns => for (self.currentTables()) |table| {
                     columns.appendSlice(arena, table.columns) catch return &.{};
@@ -845,6 +846,7 @@ pub const Analyzer = struct {
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
+        self.analyzeWith(&stmt.with);
         // Check table exists
         if (!self.schema.tableExists(stmt.table)) {
             self.noteMissingTable(stmt.table);
@@ -963,6 +965,7 @@ pub const Analyzer = struct {
     }
 
     fn analyzeUpdate(self: *Analyzer, stmt: *const ast.UpdateStmt) void {
+        self.analyzeWith(&stmt.with);
         if (!self.addTarget(stmt.table, stmt.alias, stmt.from)) return;
 
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
@@ -1014,12 +1017,14 @@ pub const Analyzer = struct {
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
+        self.analyzeWith(&stmt.with);
         if (!self.addTarget(stmt.table, stmt.alias, stmt.using)) return;
         if (stmt.where) |where| self.analyzeCondition(where);
         self.analyzeReturning(stmt.returning);
     }
 
     fn analyzeMerge(self: *Analyzer, stmt: *const ast.MergeStmt) void {
+        self.analyzeWith(&stmt.with);
         if (!self.schema.tableExists(stmt.target)) {
             self.noteMissingTable(stmt.target);
             return;
@@ -1453,6 +1458,17 @@ pub const Analyzer = struct {
 
     // ── WITH ───────────────────────────
 
+    /// Lets the statement behind it read the queries of `with`, until `ctes` gets shorter again.
+    fn analyzeWith(self: *Analyzer, with: *const ast.With) void {
+        for (with.queries, 0..) |*cte, i| {
+            for (with.queries[0..i]) |other| if (std.mem.eql(u8, cte.name, other.name)) {
+                const text = "WITH query name \"{s}\" specified more than once";
+                self.addErrorAt(cte.name, .duplicate_alias, text, .{cte.name});
+            };
+            self.analyzeCte(cte, with.is_recursive);
+        }
+    }
+
     fn analyzeCte(self: *Analyzer, cte: *const ast.CteDefinition, is_recursive: bool) void {
         const columns = columns: {
             if (!self.openScope()) return;
@@ -1465,9 +1481,25 @@ pub const Analyzer = struct {
             if (cte.cycle != null and !reads_itself) {
                 self.addError(.invalid_expression, "CYCLE needs a query that reads itself", .{});
             }
-            break :columns self.analyzeQuery(cte.select, if (reads_itself) cte else null);
+            break :columns switch (cte.body) {
+                .select => |select| self.analyzeQuery(select, if (reads_itself) cte else null),
+                .change => |change| self.analyzeChange(change),
+            };
         };
         self.addCte(cte, columns);
+    }
+
+    /// An INSERT, an UPDATE or a DELETE inside WITH. Returns what its RETURNING gives.
+    fn analyzeChange(self: *Analyzer, change: *const ast.Stmt) []const ColumnInfo {
+        const ctes_len = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(ctes_len);
+        switch (change.*) {
+            .insert => |*insert| self.analyzeInsert(insert),
+            .update => |*update| self.analyzeUpdate(update),
+            .delete => |*delete| self.analyzeDelete(delete),
+            else => unreachable, // SAFETY: the parser lets no other statement in.
+        }
+        return self.outputColumns(change.returning() orelse return &.{});
     }
 
     /// Let the queries that follow read a WITH query. `columns` are those of its SELECT.
@@ -1483,6 +1515,7 @@ pub const Analyzer = struct {
             self.addErrorAt(cte.name, .column_count_mismatch, text, args);
         }
         const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
+        const has_rows = cte.body != .change or cte.body.change.returning() != null;
         const result = arena.alloc(ColumnInfo, columns.len + cycle_count) catch return;
         for (result[0..columns.len], columns, 0..) |*to, column, i| to.* = .{
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
@@ -1500,8 +1533,8 @@ pub const Analyzer = struct {
                 result[columns.len + 1] = .{ .name = path, .column_type = .array, .flags = .{} };
             }
         }
-        self.ctes.append(self.allocator, .{ .name = cte.name, .columns = result }) catch
-            self.noteOutOfMemory();
+        const added: Cte = .{ .name = cte.name, .columns = result, .has_rows = has_rows };
+        self.ctes.append(self.allocator, added) catch self.noteOutOfMemory();
     }
 
     fn checkCycle(
@@ -4452,7 +4485,6 @@ test "MERGE with subquery source does not crash" {
         .where = null,
         .group_by = &.{},
         .having = null,
-        .ctes = &.{},
         .window_defs = &.{},
         .order_by = &.{},
         .limit = null,

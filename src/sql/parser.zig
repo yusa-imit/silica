@@ -399,9 +399,10 @@ pub const Parser = struct {
 
         const t = self.peek();
         const stmt: ast.Stmt = switch (t.type) {
-            .kw_select, .kw_with, .kw_values, .kw_table, .left_paren => .{
+            .kw_select, .kw_values, .kw_table, .left_paren => .{
                 .select = try self.parseSelect(),
             },
+            .kw_with => try self.parseAfterWith(),
             .kw_insert => .{ .insert = try self.parseInsert() },
             .kw_update => .{ .update = try self.parseUpdate() },
             .kw_delete => .{ .delete = try self.parseDelete() },
@@ -433,6 +434,43 @@ pub const Parser = struct {
         if (self.match(.semicolon) or self.check(.eof)) return stmt;
         try self.addError(self.peek(), "expected ';' or the end of the statement");
         return error.ParseFailed;
+    }
+
+    /// `WITH ...` and the statement behind it. This is the only place where the queries of WITH can
+    /// change tables.
+    fn parseAfterWith(self: *Parser) Error!ast.Stmt {
+        const start = self.advance();
+        const with = try self.parseWith(true);
+        if (self.check(.kw_merge)) {
+            var merge = try self.parseMerge();
+            merge.with = with;
+            return .{ .merge = merge };
+        }
+        if (try self.parseChange(with)) |change| return change;
+        return .{ .select = try self.parseSelectAfter(start, with) };
+    }
+
+    /// An INSERT, an UPDATE or a DELETE that can read the queries of `with`, or null if another
+    /// statement comes.
+    fn parseChange(self: *Parser, with: ast.With) Error!?ast.Stmt {
+        switch (self.peek().type) {
+            .kw_insert => {
+                var insert = try self.parseInsert();
+                insert.with = with;
+                return .{ .insert = insert };
+            },
+            .kw_update => {
+                var update = try self.parseUpdate();
+                update.with = with;
+                return .{ .update = update };
+            },
+            .kw_delete => {
+                var delete = try self.parseDelete();
+                delete.with = with;
+                return .{ .delete = delete };
+            },
+            else => return null,
+        }
     }
 
     /// The statements that begin with a word that is a name everywhere else.
@@ -535,20 +573,22 @@ pub const Parser = struct {
         try self.enter();
         defer self.depth -= 1;
         const start = self.peek();
-        var with: ast.SelectStmt = .{};
-        if (self.match(.kw_with)) try self.parseWith(&with);
+        const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
+        return self.parseSelectAfter(start, with);
+    }
 
+    /// The rest of a query that begins at `start` with `with`.
+    fn parseSelectAfter(self: *Parser, start: Token, with: ast.With) Error!ast.SelectStmt {
         const is_in_parentheses = self.check(.left_paren);
         var stmt = try self.parseQueryPart();
         if (self.peekIsSetOpKeyword()) {
             stmt = try self.asPart(stmt);
             stmt.set_operation = try self.parseSetOperations();
         }
-        if (with.ctes.len > 0) {
+        if (with.queries.len > 0) {
             // Two WITH of one query: `WITH a AS (...) (WITH b AS (...) SELECT ...)`.
-            if (stmt.ctes.len > 0) stmt = try self.asRows(stmt);
-            stmt.ctes = with.ctes;
-            stmt.recursive = with.recursive;
+            if (stmt.with.queries.len > 0) stmt = try self.asRows(stmt);
+            stmt.with = with;
         }
 
         // ORDER BY and LIMIT belong to the whole query. After a query in parentheses, they are its
@@ -565,16 +605,16 @@ pub const Parser = struct {
         return stmt;
     }
 
-    /// The queries of WITH.
-    fn parseWith(self: *Parser, stmt: *ast.SelectStmt) Error!void {
-        stmt.recursive = self.match(.kw_recursive);
+    /// The queries after WITH.
+    fn parseWith(self: *Parser, takes_changes: bool) Error!ast.With {
+        const is_recursive = self.match(.kw_recursive);
         var ctes: std.ArrayList(ast.CteDefinition) = .empty;
         while (true) {
             try self.checkParts(ctes.items.len, "a WITH can have {d} queries at most");
-            try ctes.append(self.alloc(), try self.parseCteDefinition());
+            try ctes.append(self.alloc(), try self.parseCteDefinition(takes_changes));
             if (!self.match(.comma)) break;
         }
-        stmt.ctes = ctes.items;
+        return .{ .queries = ctes.items, .is_recursive = is_recursive };
     }
 
     /// One query of a set operation, or a whole one: `SELECT ...` up to its ORDER BY, `VALUES ...`,
@@ -615,7 +655,7 @@ pub const Parser = struct {
 
     /// `stmt` as one of the queries that UNION, INTERSECT or EXCEPT puts together.
     fn asPart(self: *Parser, stmt: ast.SelectStmt) Error!ast.SelectStmt {
-        const is_plain = stmt.ctes.len == 0 and stmt.set_operation == null and
+        const is_plain = stmt.with.queries.len == 0 and stmt.set_operation == null and
             stmt.order_by.len == 0 and stmt.limit == null and stmt.offset == null and
             stmt.locking_clauses.len == 0;
         return if (is_plain) stmt else self.asRows(stmt);
@@ -971,7 +1011,7 @@ pub const Parser = struct {
     }
 
     /// Parse a single CTE definition: name [(col1, col2, ...)] AS (SELECT ...)
-    fn parseCteDefinition(self: *Parser) Error!ast.CteDefinition {
+    fn parseCteDefinition(self: *Parser, takes_changes: bool) Error!ast.CteDefinition {
         const a = self.alloc();
         const name = try self.expectIdentifier();
 
@@ -994,22 +1034,38 @@ pub const Parser = struct {
             try self.expectWord("MATERIALIZED");
         } else _ = self.matchWord("MATERIALIZED");
         _ = try self.expect(.left_paren);
-        const select = try self.parseSelect();
+        const body = try self.parseCteBody(takes_changes);
         _ = try self.expect(.right_paren);
-
-        const select_ptr = self.arena.create(ast.SelectStmt, select) catch return error.OutOfMemory;
 
         const cycle = if (self.match(.kw_cycle)) try self.parseCycleClause() else null;
 
         return .{
             .name = name,
-            .select = select_ptr,
+            .body = body,
             .column_names = if (col_names.items.len > 0)
                 col_names.toOwnedSlice(a) catch return error.OutOfMemory
             else
                 &.{},
             .cycle = cycle,
         };
+    }
+
+    fn parseCteBody(self: *Parser, takes_changes: bool) Error!ast.CteDefinition.Body {
+        try self.enter();
+        defer self.depth -= 1;
+        const start = self.peek();
+        const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
+        const word = self.peek();
+        if (word.type == .kw_merge) {
+            return self.refuse(word, "0A000", "MERGE not supported in WITH query", .{});
+        }
+        if (try self.parseChange(with)) |change| {
+            if (takes_changes) return .{ .change = try self.arena.create(ast.Stmt, change) };
+            const text = "WITH clause containing a data-modifying statement must be at the top level";
+            return self.refuse(word, "0A000", text, .{});
+        }
+        const select = try self.parseSelectAfter(start, with);
+        return .{ .select = try self.arena.create(ast.SelectStmt, select) };
     }
 
     /// column [, ...] SET mark [TO value DEFAULT value] [USING path], after CYCLE.
@@ -1133,7 +1189,7 @@ pub const Parser = struct {
         const has_more = stmt.columns.len > 1 or stmt.joins.len > 0 or stmt.where != null or
             stmt.distinct or stmt.group_by.len > 0 or stmt.group_by_spec != null or
             stmt.having != null or stmt.order_by.len > 0 or stmt.limit != null or
-            stmt.offset != null or stmt.ctes.len > 0 or stmt.set_operation != null or
+            stmt.offset != null or stmt.with.queries.len > 0 or stmt.set_operation != null or
             stmt.window_defs.len > 0;
         return if (has_more or stmt.locking_clauses.len > 0) null else from.values_table.rows;
     }
@@ -6405,10 +6461,10 @@ test "parse simple CTE" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    try std.testing.expectEqualStrings("cte", sel.ctes[0].name);
-    try std.testing.expect(!sel.recursive);
-    try std.testing.expectEqual(@as(usize, 0), sel.ctes[0].column_names.len);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    try std.testing.expectEqualStrings("cte", sel.with.queries[0].name);
+    try std.testing.expect(!sel.with.is_recursive);
+    try std.testing.expectEqual(@as(usize, 0), sel.with.queries[0].column_names.len);
     // Main query references CTE
     try std.testing.expectEqualStrings("cte", sel.from.?.table_name.name);
 }
@@ -6419,11 +6475,11 @@ test "parse CTE with column aliases" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    try std.testing.expectEqualStrings("cte", sel.ctes[0].name);
-    try std.testing.expectEqual(@as(usize, 2), sel.ctes[0].column_names.len);
-    try std.testing.expectEqualStrings("x", sel.ctes[0].column_names[0]);
-    try std.testing.expectEqualStrings("y", sel.ctes[0].column_names[1]);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    try std.testing.expectEqualStrings("cte", sel.with.queries[0].name);
+    try std.testing.expectEqual(@as(usize, 2), sel.with.queries[0].column_names.len);
+    try std.testing.expectEqualStrings("x", sel.with.queries[0].column_names[0]);
+    try std.testing.expectEqualStrings("y", sel.with.queries[0].column_names[1]);
 }
 
 test "parse multiple CTEs" {
@@ -6432,10 +6488,10 @@ test "parse multiple CTEs" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 2), sel.ctes.len);
-    try std.testing.expectEqualStrings("a", sel.ctes[0].name);
-    try std.testing.expectEqualStrings("b", sel.ctes[1].name);
-    try std.testing.expect(!sel.recursive);
+    try std.testing.expectEqual(@as(usize, 2), sel.with.queries.len);
+    try std.testing.expectEqualStrings("a", sel.with.queries[0].name);
+    try std.testing.expectEqualStrings("b", sel.with.queries[1].name);
+    try std.testing.expect(!sel.with.is_recursive);
 }
 
 test "parse WITH RECURSIVE flag" {
@@ -6445,11 +6501,11 @@ test "parse WITH RECURSIVE flag" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expect(sel.recursive);
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    try std.testing.expectEqualStrings("cnt", sel.ctes[0].name);
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes[0].column_names.len);
-    try std.testing.expectEqualStrings("x", sel.ctes[0].column_names[0]);
+    try std.testing.expect(sel.with.is_recursive);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    try std.testing.expectEqualStrings("cnt", sel.with.queries[0].name);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries[0].column_names.len);
+    try std.testing.expectEqualStrings("x", sel.with.queries[0].column_names[0]);
 }
 
 test "parse CTE without FROM" {
@@ -6458,9 +6514,9 @@ test "parse CTE without FROM" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
     // CTE inner select has no FROM
-    try std.testing.expect(sel.ctes[0].select.from == null);
+    try std.testing.expect(sel.with.queries[0].body.select.from == null);
 }
 
 // ── Set operation tests ───────────────────────
@@ -6571,7 +6627,7 @@ test "parse set operation with CTE" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
     try std.testing.expect(sel.set_operation != null);
 }
 
@@ -9103,8 +9159,8 @@ test "parse CYCLE clause on recursive CTE" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    const cte = sel.ctes[0];
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    const cte = sel.with.queries[0];
     try std.testing.expect(cte.cycle != null);
     const cy = cte.cycle.?;
     try std.testing.expectEqual(@as(usize, 1), cy.columns.len);
@@ -9123,8 +9179,8 @@ test "parse CYCLE clause with text TO/DEFAULT values" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    const cy = sel.ctes[0].cycle.?;
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    const cy = sel.with.queries[0].cycle.?;
     try std.testing.expectEqualStrings("status", cy.cycle_column);
     // Values are string literals parsed as text
     try std.testing.expect(cy.cycle_value.* == .string_literal);
@@ -9138,8 +9194,8 @@ test "parse CYCLE clause without CYCLE (no cycle field)" {
     );
     defer r.deinit();
     const sel = r.stmt.select;
-    try std.testing.expectEqual(@as(usize, 1), sel.ctes.len);
-    try std.testing.expect(sel.ctes[0].cycle == null);
+    try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
+    try std.testing.expect(sel.with.queries[0].cycle == null);
 }
 
 // ── MATCH_RECOGNIZE tests (SQL:2016 row pattern matching) ────────────

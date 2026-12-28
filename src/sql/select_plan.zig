@@ -237,6 +237,11 @@ pub fn planJoins(planner: *Planner, tables: ast.JoinedTables) PlanError!*const P
     return node;
 }
 
+/// The table that a statement changes, for a query. It is no WITH query.
+pub fn targetRef(table: []const u8, alias: ?[]const u8) ast.TableRef {
+    return .{ .table_name = .{ .name = table, .is_in_schema = true, .alias = alias } };
+}
+
 /// The rows of a table that a statement changes, together with those of the tables beside it.
 pub fn planBeside(
     planner: *Planner,
@@ -244,13 +249,7 @@ pub fn planBeside(
     command: ast.PolicyCommand,
     beside: ast.JoinedTables,
 ) PlanError!*const PlanNode {
-    const table: ast.TableRef = .{
-        .table_name = .{
-            .name = target.table,
-            .is_in_schema = true, // It is no WITH query.
-            .alias = target.alias,
-        },
-    };
+    const table = targetRef(target.table, target.alias);
     var scan = (try planner.planTableRef(&table)).scan;
     const key = [_]ColumnRef{.{ .table = target.table, .column = row_key, .col_type = .blob }};
     const gpa = planner.arena.allocator();

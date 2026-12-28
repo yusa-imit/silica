@@ -336,6 +336,15 @@ const Typing = struct {
     const Cte = struct { name: []const u8, columns: []const Column };
 
     fn statement(self: *Typing, stmt: ast.Stmt) Error!?[]const Column {
+        const cte_count = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(cte_count);
+        switch (stmt) {
+            .select => {}, // `query` does it.
+            inline .insert, .update, .delete, .merge => |*change| {
+                try self.addWith(&change.with, &self.outer);
+            },
+            else => {},
+        }
         switch (stmt) {
             .select => |select| return try self.query(&select, &self.outer),
             .insert => |insert| return self.insertRows(&insert),
@@ -466,7 +475,7 @@ const Typing = struct {
         const arena = self.arena.allocator();
         const cte_count = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(cte_count);
-        for (stmt.ctes) |*cte| try self.addCte(cte, stmt.recursive, outer);
+        try self.addWith(&stmt.with, outer);
 
         const scope: Scope = .{
             .columns = if (stmt.from) |from|
@@ -507,6 +516,10 @@ const Typing = struct {
         return both;
     }
 
+    fn addWith(self: *Typing, with: *const ast.With, outer: *const Scope) Error!void {
+        for (with.queries) |*cte| try self.addCte(cte, with.is_recursive, outer);
+    }
+
     fn addCte(
         self: *Typing,
         cte: *const ast.CteDefinition,
@@ -517,7 +530,11 @@ const Typing = struct {
         if (is_recursive and with_query.mistake(cte) == null and with_query.readsItself(cte)) {
             return self.addRecursion(cte, outer);
         }
-        const columns = try self.cteColumns(cte, try self.query(cte.select, outer));
+        const own = switch (cte.body) {
+            .select => |select| try self.query(select, outer),
+            .change => |change| try self.statement(change.*) orelse &.{},
+        };
+        const columns = try self.cteColumns(cte, own);
         try self.ctes.append(arena, .{ .name = cte.name, .columns = columns });
     }
 
@@ -528,13 +545,14 @@ const Typing = struct {
         outer: *const Scope,
     ) Error!void {
         const arena = self.arena.allocator();
-        const first = try with_query.withoutStep(arena, cte.select);
+        const select = cte.body.select; // `with_query.mistake` refuses a change here.
+        const first = try with_query.withoutStep(arena, select);
         const columns = try self.query(&first, outer);
         var inner = cte.*;
         inner.cycle = null;
         const own = try self.cteColumns(&inner, columns);
         try self.ctes.append(arena, .{ .name = cte.name, .columns = own });
-        const both = try self.query(cte.select, outer);
+        const both = try self.query(select, outer);
         for (columns, 0..) |column, i| {
             if (i == both.len) break;
             // The next run would read another type than this one.
