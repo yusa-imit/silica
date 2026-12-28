@@ -358,10 +358,9 @@ pub fn plain(sequence_type: ast.SequenceType, increment: i64) Sequence {
 pub fn typeFor(column: cast.Target) ast.SequenceType {
     assert(column.column_type == .integer);
     return switch (column.modifier.precision) {
-        0 => .bigint,
         2 => .smallint,
         4 => .integer,
-        else => unreachable,
+        else => .bigint,
     };
 }
 

@@ -1687,7 +1687,7 @@ the session that is changing something, and fails in a transaction that is READ 
 | `gen_random_uuid()` | Generate UUID | `gen_random_uuid()` → 'a0eebc99-...' |
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
-| `pg_table_size(table)` | Table size (bytes) | `pg_table_size('users')` → 8192 |
+| `pg_table_size(table)` | The bytes of a table, without its indexes | `pg_table_size('users')` → 4096 |
 
 ---
 
@@ -1893,8 +1893,50 @@ DROP POLICY [IF EXISTS] policy_name ON table_name;
 
 ## System Catalog
 
-There is no `information_schema`, and none of the tables of `pg_catalog`. The shell has `.tables`,
-`.schema` and `.indexes`.
+The tables of `pg_catalog` say which tables, columns, indexes, constraints, types and functions a
+database has. psql, drivers, ORMs and tools for migrations read them. They have the columns and the
+answers of PostgreSQL:
+
+```sql
+-- The columns of a table
+SELECT attname, format_type(atttypid, atttypmod), attnotnull
+FROM pg_attribute
+WHERE attrelid = 'users'::regclass AND attnum > 0
+ORDER BY attnum;
+
+-- The tables without an index
+SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND NOT hasindexes;
+```
+
+Nothing of it is stored, and nobody can change it other than with CREATE, ALTER and DROP. A transaction
+sees its own changes there.
+
+| Tables and views | |
+|---|---|
+| `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_description` | Tables, views, indexes, sequences, their columns, and what COMMENT says about them |
+| `pg_index`, `pg_indexes`, `pg_am`, `pg_opclass`, `pg_opfamily` | Indexes |
+| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy` | Constraints, what belongs to what, triggers and policies |
+| `pg_sequence`, `pg_sequences` | Sequences |
+| `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
+| `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
+
+Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. `information_schema` is not
+there, nor are the hidden columns `tableoid`, `ctid` and `xmin`. The number of a table comes from its name,
+so it is another one after a RENAME.
+
+`'users'::regclass` is the number of a table, and shows its name. `regtype`, `regproc`, `regprocedure`,
+`regnamespace` and `regrole` do the same for other things. `to_regclass('users')` and its like give NULL
+and no error if there is no such thing.
+
+| Function | What it gives |
+|---|---|
+| `format_type(type, limits)`, `pg_typeof(value)` | The name of a type |
+| `pg_get_constraintdef(oid)`, `pg_get_indexdef(oid)`, `pg_get_viewdef(oid)`, `pg_get_functiondef(oid)`, `pg_get_triggerdef(oid)`, `pg_get_expr(text, oid)` | The SQL of something |
+| `obj_description(oid, 'pg_class')`, `col_description(oid, number)` | What COMMENT has said |
+| `current_schemas(all)`, `pg_table_is_visible(oid)` | `{public}`, and TRUE |
+| `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
+
+The shell has `.tables`, `.schema` and `.indexes` too.
 
 ### Settings
 

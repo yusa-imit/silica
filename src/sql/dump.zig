@@ -742,10 +742,16 @@ pub const Dump = struct {
     }
 
     fn writeFunction(self: *Dump, name: []const u8) !void {
+        try self.out.writeAll("\n");
+        try self.writeFunctionStatement(name);
+        try self.out.writeAll(";\n");
+    }
+
+    pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
         const info = try self.db.catalog.getFunction(name);
         defer info.deinit();
-        try self.out.writeAll("\nCREATE FUNCTION ");
+        try self.out.writeAll("CREATE FUNCTION ");
         try self.writeName(name);
         try self.out.writeAll("(");
         for (info.parameters, 0..) |parameter, i| {
@@ -781,7 +787,6 @@ pub const Dump = struct {
         });
         try self.out.writeAll(" AS ");
         try self.writeText(try self.withQuotes(info.body));
-        try self.out.writeAll(";\n");
     }
 
     /// The catalog has the statement that made the view.
@@ -860,6 +865,17 @@ pub const Dump = struct {
             // DROP TABLE of an earlier version kept them.
             return self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
         }
+        try self.writeTriggerStatement(name);
+        try self.out.writeAll(";\n");
+        if (info.enabled) return;
+        try self.out.writeAll("ALTER TRIGGER ");
+        try self.writeName(name);
+        try self.out.writeAll(" DISABLE;\n");
+    }
+
+    pub fn writeTriggerStatement(self: *Dump, name: []const u8) !void {
+        const info = try self.db.catalog.getTrigger(name);
+        defer info.deinit();
         try self.out.writeAll("CREATE TRIGGER ");
         try self.writeName(name);
         try self.out.writeAll(switch (info.timing) {
@@ -879,11 +895,6 @@ pub const Dump = struct {
         try self.writeExpression(" WHEN (", info.when_condition orelse "", ")");
         try self.out.writeAll(" AS ");
         try self.writeText(try self.withQuotes(info.body));
-        try self.out.writeAll(";\n");
-        if (info.enabled) return;
-        try self.out.writeAll("ALTER TRIGGER ");
-        try self.writeName(name);
-        try self.out.writeAll(" DISABLE;\n");
     }
 
     // ── Parts of statements ──
@@ -985,6 +996,8 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
                 TypeModifier.varchar => "VARCHAR",
                 // CHAR without a length is CHAR(1).
                 TypeModifier.character => if (modifier.length > 0) "CHAR" else "BPCHAR",
+                TypeModifier.name => "NAME",
+                TypeModifier.code => "\"char\"",
                 else => unreachable,
             });
             if (modifier.length > 0) try out.print("({d})", .{modifier.length});
@@ -1007,7 +1020,11 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             const quote = if (tokenizer.isPlainName(name)) "" else "\"";
             try out.print("{s}{s}{s}", .{ quote, name, quote });
         },
-        .integer => try out.writeAll(integerName(modifier.precision)),
+        .integer => if (target.objectType()) |object| {
+            try writeUpper(out, @tagName(object));
+        } else {
+            try out.writeAll(integerName(modifier.precision));
+        },
         .untyped => unreachable,
         else => |found| try writeUpper(out, @tagName(found)),
     }

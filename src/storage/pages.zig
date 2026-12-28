@@ -103,6 +103,8 @@ pub const Pages = struct {
     is_writing: bool = false,
     /// How many transactions there have been, to tell one from the next.
     transaction_count: u64 = 0,
+    /// Grows whenever the catalog changes within a transaction, also when a change is taken back.
+    schema_change_count: u64 = 0,
     /// Pages that were not there or could not be read or changed. Whoever runs a statement finds
     /// out here that somebody has ignored such an error.
     failure_count: u64 = 0,
@@ -139,6 +141,14 @@ pub const Pages = struct {
             .io = pool.pager.io,
             .page_size = pool.pager.page_size,
             .backing = .{ .old_file = pool },
+        };
+    }
+
+    /// How many bytes a page takes in the file.
+    pub fn filePageSize(self: *const Pages) u32 {
+        return switch (self.backing) {
+            .store => self.page_size + own_offset,
+            .old_file => self.page_size,
         };
     }
 
@@ -394,6 +404,7 @@ pub const Pages = struct {
     /// error only `rollback` is left.
     pub fn rollbackTo(self: *Pages, number: u32) !void {
         assert(self.is_writing);
+        self.schema_change_count += 1;
         try self.transaction.savepoint_rollback(self.io, number);
     }
 

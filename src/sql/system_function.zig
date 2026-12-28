@@ -1,0 +1,684 @@
+//! The functions that tell about the objects of a database, such as `pg_get_constraintdef` and
+//! `obj_description`. Most take the number of an object, as the tables of the system have it.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const Writer = std.Io.Writer;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const ColumnType = cast.ColumnType;
+const catalog = @import("catalog.zig");
+const ObjectType = catalog.ObjectType;
+const TypeModifier = catalog.TypeModifier;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const executor = @import("executor.zig");
+const EvalError = executor.EvalError;
+const Value = executor.Value;
+const system_catalog = @import("system_catalog.zig");
+const Parser = @import("parser.zig").Parser;
+const Schema = system_catalog.Schema;
+const Snapshot = system_catalog.Snapshot;
+const system_rows = @import("system_rows.zig");
+const system_text = @import("system_text.zig");
+const system_types = @import("system_types.zig");
+const Target = cast.Target;
+
+const number_oid: Target = objectTarget(.oid);
+const relation: Target = objectTarget(.regclass);
+const plain_text: Target = .{ .column_type = .text };
+const own_name: Target = .{
+    .column_type = .text,
+    .modifier = .{ .precision = TypeModifier.name },
+};
+const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
+const bigint: Target = .{ .column_type = .integer };
+const boolean: Target = .{ .column_type = .boolean };
+/// Whatever comes.
+const anything: Target = .{ .column_type = .untyped };
+
+pub fn objectTarget(object: ObjectType) Target {
+    return .{ .column_type = .integer, .modifier = .{ .precision = @backingInt(object) } };
+}
+
+pub const Function = struct {
+    kind: Kind,
+    /// The types of the arguments. A text for the number of an object is its name.
+    arguments: []const Target,
+    /// How many of them a call needs.
+    required: u8,
+    result: Target,
+    /// Which arguments make the result NULL if they are.
+    is_strict: bool = true,
+};
+
+pub const Kind = union(enum) {
+    /// The name of an object, which a client gets for a `regclass` and its like.
+    name_of: ObjectType,
+    /// The number of the object with a name. Without one, an error or a NULL.
+    number_of: struct { object: ObjectType, is_needed: bool },
+    /// The text of an `int2vector` or an `oidvector`.
+    vector_text,
+    format_type,
+    stored_text,
+    constraint,
+    index,
+    view,
+    trigger,
+    function,
+    function_arguments,
+    function_result,
+    is_visible,
+    description,
+    column_description,
+    /// Whether the user may do something. There is only one, who may do everything.
+    allowed,
+    schemas,
+    size: enum { table, indexes, all, one },
+    size_text,
+    encoding_name,
+    encoding_number,
+    own_encoding,
+    is_table,
+    updatable,
+    /// The last number that a sequence has given.
+    last_value,
+    /// For what no database here has.
+    nothing,
+};
+
+fn call(
+    kind: Kind,
+    arguments: []const Target,
+    required: u8,
+    result: Target,
+) Function {
+    return .{ .kind = kind, .arguments = arguments, .required = required, .result = result };
+}
+
+fn definition(comptime kind: Kind) Function {
+    return call(kind, &.{ number_oid, boolean }, 1, plain_text);
+}
+
+fn visible() Function {
+    return call(.is_visible, &.{number_oid}, 1, boolean);
+}
+
+/// `count` is the number of arguments without the name of a role, which can come first.
+fn privilege(comptime count: u8) Function {
+    const arguments: [count + 1]Target = @splat(anything);
+    return call(.allowed, &arguments, count, boolean);
+}
+
+const absent = Function{
+    .kind = .nothing,
+    .arguments = &.{ anything, anything, anything },
+    .required = 1,
+    .result = plain_text,
+};
+
+fn named(comptime object: ObjectType, comptime is_needed: bool) Function {
+    const kind: Kind = .{ .number_of = .{ .object = object, .is_needed = is_needed } };
+    return call(kind, &.{plain_text}, 1, objectTarget(object));
+}
+
+fn nameOf(comptime object: ObjectType) Function {
+    return call(.{ .name_of = object }, &.{objectTarget(object)}, 1, plain_text);
+}
+
+fn sizeOf(comptime kind: Kind) Function {
+    return call(kind, &.{ relation, plain_text }, 1, bigint);
+}
+
+const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
+    .{ "col_description", call(.column_description, &.{ number_oid, integer }, 2, plain_text) },
+    .{ "current_schemas", call(.schemas, &.{boolean}, 1, .{
+        .column_type = .array,
+        .modifier = .{ .element = .text, .precision = TypeModifier.name },
+    }) },
+    .{ "format_type", Function{
+        .kind = .format_type,
+        .arguments = &.{ number_oid, integer },
+        .required = 2,
+        .result = plain_text,
+        .is_strict = false,
+    } },
+    .{ "getdatabaseencoding", call(.own_encoding, &.{}, 0, own_name) },
+    .{ "has_any_column_privilege", privilege(2) },
+    .{ "has_column_privilege", privilege(3) },
+    .{ "has_database_privilege", privilege(2) },
+    .{ "has_function_privilege", privilege(2) },
+    .{ "has_language_privilege", privilege(2) },
+    .{ "has_schema_privilege", privilege(2) },
+    .{ "has_sequence_privilege", privilege(2) },
+    .{ "has_table_privilege", privilege(2) },
+    .{ "has_tablespace_privilege", privilege(2) },
+    .{ "has_type_privilege", privilege(2) },
+    .{ "int2vectorout", call(.vector_text, &.{anything}, 1, plain_text) },
+    .{ "obj_description", call(.description, &.{ number_oid, own_name }, 1, plain_text) },
+    .{ "oidvectorout", call(.vector_text, &.{anything}, 1, plain_text) },
+    .{ "pg_char_to_encoding", call(.encoding_number, &.{own_name}, 1, integer) },
+    .{ "pg_client_encoding", call(.own_encoding, &.{}, 0, own_name) },
+    .{ "pg_collation_is_visible", visible() },
+    .{ "pg_conversion_is_visible", visible() },
+    .{ "pg_encoding_to_char", call(.encoding_name, &.{integer}, 1, own_name) },
+    .{ "pg_function_is_visible", visible() },
+    .{ "pg_get_constraintdef", definition(.constraint) },
+    .{ "pg_get_expr", call(.stored_text, &.{ plain_text, number_oid, boolean }, 2, plain_text) },
+    .{ "pg_get_function_arg_default", absent },
+    .{ "pg_get_function_arguments", definition(.function_arguments) },
+    .{ "pg_get_function_identity_arguments", definition(.function_arguments) },
+    .{ "pg_get_function_result", definition(.function_result) },
+    .{ "pg_get_function_sqlbody", absent },
+    .{ "pg_get_functiondef", definition(.function) },
+    .{ "pg_get_indexdef", call(.index, &.{ number_oid, integer, boolean }, 1, plain_text) },
+    .{ "pg_get_partition_constraintdef", absent },
+    .{ "pg_get_partkeydef", absent },
+    .{ "pg_get_ruledef", absent },
+    .{ "pg_get_statisticsobjdef", absent },
+    .{ "pg_get_statisticsobjdef_columns", absent },
+    .{ "pg_get_triggerdef", definition(.trigger) },
+    .{ "pg_get_userbyid", call(.{ .name_of = .regrole }, &.{number_oid}, 1, own_name) },
+    .{ "pg_get_viewdef", call(.view, &.{ relation, anything }, 1, plain_text) },
+    .{ "pg_has_role", privilege(2) },
+    .{ "pg_indexes_size", sizeOf(.{ .size = .indexes }) },
+    .{ "pg_opclass_is_visible", visible() },
+    .{ "pg_operator_is_visible", visible() },
+    .{ "pg_opfamily_is_visible", visible() },
+    .{ "pg_relation_is_publishable", call(.is_table, &.{relation}, 1, boolean) },
+    .{ "pg_relation_is_updatable", call(.updatable, &.{ relation, boolean }, 2, integer) },
+    .{ "pg_relation_size", sizeOf(.{ .size = .one }) },
+    .{ "pg_sequence_last_value", call(.last_value, &.{relation}, 1, bigint) },
+    .{ "pg_size_pretty", call(.size_text, &.{anything}, 1, plain_text) },
+    .{ "pg_statistics_obj_is_visible", visible() },
+    .{ "pg_table_is_visible", visible() },
+    .{ "pg_ts_config_is_visible", visible() },
+    .{ "pg_ts_dict_is_visible", visible() },
+    .{ "pg_ts_parser_is_visible", visible() },
+    .{ "pg_ts_template_is_visible", visible() },
+    .{ "pg_table_size", sizeOf(.{ .size = .table }) },
+    .{ "pg_tablespace_location", absent },
+    .{ "pg_total_relation_size", sizeOf(.{ .size = .all }) },
+    .{ "pg_type_is_visible", visible() },
+    // `Typing` puts the name of the type before the value.
+    .{ "pg_typeof", Function{
+        .kind = .{ .number_of = .{ .object = .regtype, .is_needed = true } },
+        .arguments = &.{ plain_text, anything },
+        .required = 1,
+        .result = objectTarget(.regtype),
+        .is_strict = false,
+    } },
+    .{ "regclassin", named(.regclass, true) },
+    .{ "regclassout", nameOf(.regclass) },
+    .{ "regnamespacein", named(.regnamespace, true) },
+    .{ "regnamespaceout", nameOf(.regnamespace) },
+    .{ "regprocedurein", named(.regprocedure, true) },
+    .{ "regprocedureout", nameOf(.regprocedure) },
+    .{ "regprocin", named(.regproc, true) },
+    .{ "regprocout", nameOf(.regproc) },
+    .{ "regrolein", named(.regrole, true) },
+    .{ "regroleout", nameOf(.regrole) },
+    .{ "regtypein", named(.regtype, true) },
+    .{ "regtypeout", nameOf(.regtype) },
+    .{ "shobj_description", call(.description, &.{ number_oid, own_name }, 2, plain_text) },
+    .{ "to_regclass", named(.regclass, false) },
+    .{ "to_regnamespace", named(.regnamespace, false) },
+    .{ "to_regproc", named(.regproc, false) },
+    .{ "to_regprocedure", named(.regprocedure, false) },
+    .{ "to_regrole", named(.regrole, false) },
+    .{ "to_regtype", named(.regtype, false) },
+});
+
+pub fn find(name: []const u8) ?*const Function {
+    const place = functions.getIndex(name) orelse return null;
+    return &functions.kvs.values[place];
+}
+
+/// The function that gives the text of a value whose type has another one than its number, or null.
+/// For an array it gives the texts of the elements.
+pub fn textFunction(target: Target) ?[]const u8 {
+    if (target.isVector()) return "int2vectorout";
+    if (target.column_type == .array) return textFunction(target.element());
+    if (target.column_type != .integer) return null;
+    return switch (target.objectType() orelse return null) {
+        .oid => null,
+        .regclass => "regclassout",
+        .regnamespace => "regnamespaceout",
+        .regproc => "regprocout",
+        .regprocedure => "regprocedureout",
+        .regrole => "regroleout",
+        .regtype => "regtypeout",
+    };
+}
+
+/// Runs a function. `values` has the arguments as they came. The caller owns the result.
+pub fn run(
+    db: *Database,
+    gpa: Allocator,
+    function: *const Function,
+    values: []const Value,
+) EvalError!Value {
+    if (values.len < function.required or values.len > function.arguments.len) {
+        return error.TypeError;
+    }
+    if (function.is_strict) for (values) |value| if (value == .null_value) return .null_value;
+    const snapshot = Snapshot.open(db) catch |err| return evalError(db, err);
+    defer snapshot.release();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var one: Call = .{
+        .db = db,
+        .arena = arena_state.allocator(),
+        .snapshot = snapshot,
+        .arguments = undefined,
+        .out = .init(arena_state.allocator()),
+    };
+    var arguments: [arguments_max]Value = @splat(.null_value);
+    for (arguments[0..values.len], values, function.arguments[0..values.len]) |*to, value, wanted| {
+        to.* = try one.argument(value, wanted);
+    }
+    one.arguments = arguments[0..function.arguments.len];
+    const result = one.answer(function.kind) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |other| return other,
+    };
+    return result.dupe(gpa);
+}
+
+pub const arguments_max = 4;
+
+fn evalError(db: *Database, err: EngineError) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    // An expression has no error of its own for most of them.
+    db.detail.rename(err, error.InvalidArgument);
+    return if (err == error.StorageError) error.StorageError else error.InvalidArgument;
+}
+
+const Call = struct {
+    db: *Database,
+    arena: Allocator,
+    snapshot: *Snapshot,
+    /// The ones that are not there are NULL.
+    arguments: []const Value,
+    out: Writer.Allocating,
+
+    fn argument(self: *Call, value: Value, wanted: Target) EvalError!Value {
+        if (value == .null_value or wanted.column_type == .untyped) return value;
+        if (value == .array and wanted.objectType() != null) return value;
+        if (value == .text) {
+            if (wanted.objectType()) |object| if (object != .oid) {
+                const number = try self.numberNamed(object, value.text, true);
+                return .{ .integer = number.? };
+            };
+        }
+        return cast.cast(self.arena, value, wanted, .assignment);
+    }
+
+    fn numberAt(self: *const Call, place: usize) u32 {
+        return switch (self.arguments[place]) {
+            .integer => |found| std.math.cast(u32, found) orelse 0,
+            else => 0,
+        };
+    }
+
+    fn flag(self: *const Call, place: usize) bool {
+        return self.arguments.len > place and self.arguments[place] == .boolean and
+            self.arguments[place].boolean;
+    }
+
+    fn nameOfObject(
+        self: *Call,
+        object: ObjectType,
+        value: Value,
+    ) (EvalError || Writer.Error)!Value {
+        switch (value) {
+            .integer => |number| {
+                var text: Writer.Allocating = .init(self.arena);
+                const own = std.math.cast(u32, number) orelse 0;
+                try system_text.writeObject(&text.writer, self.snapshot, object, own);
+                return .{ .text = text.written() };
+            },
+            .array => |elements| {
+                const names = try self.arena.alloc(Value, elements.len);
+                for (names, elements) |*name, element| {
+                    name.* = try self.nameOfObject(object, element);
+                }
+                return .{ .array = names };
+            },
+            else => return .null_value,
+        }
+    }
+
+    fn written(self: *Call) Value {
+        return .{ .text = self.out.written() };
+    }
+
+    fn answer(self: *Call, kind: Kind) (EvalError || Writer.Error)!Value {
+        const snapshot = self.snapshot;
+        const out = &self.out.writer;
+        switch (kind) {
+            .name_of => |object| return self.nameOfObject(object, self.arguments[0]),
+            .number_of => |wanted| {
+                const text = self.arguments[0].text;
+                const found = try self.numberNamed(wanted.object, text, wanted.is_needed);
+                return if (found) |own| .{ .integer = own } else .null_value;
+            },
+            .vector_text => {
+                if (self.arguments[0] != .array) return error.TypeError;
+                for (self.arguments[0].array, 0..) |element, i| {
+                    if (i > 0) try out.writeAll(" ");
+                    try out.writeAll(try cast.format(self.arena, element));
+                }
+                return self.written();
+            },
+            .format_type => {
+                if (self.arguments[0] == .null_value) return .null_value;
+                const own = self.numberAt(0);
+                if (own == 0) return .{ .text = "-" };
+                const limits: ?i32 = switch (self.arguments[1]) {
+                    .integer => |found| @intCast(found), // An INTEGER by `argument`.
+                    else => null,
+                };
+                const is_known = try system_text.writeType(out, snapshot, own, limits);
+                return if (is_known) self.written() else .{ .text = "???" };
+            },
+            // The tables of the system have expressions as they are written.
+            .stored_text => return self.arguments[0],
+            .constraint, .trigger, .function, .function_arguments, .function_result => {
+                return self.definitionOf(kind);
+            },
+            .index => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                if (found.kind != .index) return .null_value;
+                try system_text.writeIndex(out, found.kind.index, self.numberAt(1), self.flag(2));
+                return self.written();
+            },
+            .view => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                switch (found.kind) {
+                    .view => |view| try system_text.writeView(out, &view.info),
+                    .system_view => |view| try out.print(" {s};", .{view.query}),
+                    else => return .null_value,
+                }
+                return self.written();
+            },
+            .is_visible => return self.isVisible(),
+            .description => return self.comment(self.numberAt(0), ""),
+            .column_description => return self.columnComment(),
+            .allowed => return .{ .boolean = true },
+            .schemas => {
+                const all = [_]Value{ .{ .text = "pg_catalog" }, .{ .text = "public" } };
+                const first: usize = if (self.flag(0)) 0 else 1;
+                return .{ .array = try self.arena.dupe(Value, all[first..]) };
+            },
+            .size => |part| return self.size(part),
+            .size_text => {
+                try writeSize(out, try cast.toReal(self.arguments[0]));
+                return self.written();
+            },
+            .encoding_name => return .{ .text = if (self.numberAt(0) == utf8) "UTF8" else "" },
+            .encoding_number => {
+                const text = self.arguments[0].text;
+                const is_utf8 = std.ascii.eqlIgnoreCase(text, "UTF8") or
+                    std.ascii.eqlIgnoreCase(text, "UTF-8");
+                return .{ .integer = if (is_utf8) utf8 else -1 };
+            },
+            .own_encoding => return .{ .text = "UTF8" },
+            .is_table => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                return .{ .boolean = found.kind == .table };
+            },
+            .updatable => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                // The bits for UPDATE, INSERT and DELETE.
+                return .{ .integer = if (found.kind == .table) 4 + 8 + 16 else 0 };
+            },
+            .last_value => {
+                const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+                if (found.kind != .sequence) return .null_value;
+                const own = &found.kind.sequence.sequence;
+                return if (own.is_called) .{ .integer = own.last } else .null_value;
+            },
+            .nothing => return .null_value,
+        }
+    }
+
+    const utf8 = 6;
+
+    // ── Objects by their names ──
+
+    /// Null if there is no such object and `is_needed` is false.
+    fn numberNamed(
+        self: *Call,
+        object: ObjectType,
+        text: []const u8,
+        is_needed: bool,
+    ) EvalError!?u32 {
+        const trimmed = std.mem.trim(u8, text, " ");
+        if (is_needed) {
+            if (std.fmt.parseInt(u32, trimmed, 10)) |own| return own else |_| {}
+            if (std.mem.eql(u8, trimmed, "-")) return 0;
+        }
+        if (try self.lookUp(object, trimmed)) |found| return found;
+        if (!is_needed) return null;
+        const code, const kind = switch (object) {
+            .oid => return error.InvalidValue,
+            .regclass => .{ "42P01", "relation" },
+            .regnamespace => .{ "3F000", "schema" },
+            .regproc, .regprocedure => .{ "42883", "function" },
+            .regrole => .{ "42704", "role" },
+            .regtype => .{ "42704", "type" },
+        };
+        const message = "{s} \"{s}\" does not exist";
+        return evalError(self.db, self.db.refuse(code, trimmed, message, .{ kind, trimmed }));
+    }
+
+    fn lookUp(self: *Call, object: ObjectType, text: []const u8) EvalError!?u32 {
+        if (object == .regtype) return self.typeNamed(text);
+        const without_arguments = if (object == .regprocedure)
+            (std.mem.cutScalar(u8, text, '(') orelse return null)[0]
+        else
+            text;
+        const schema, const name = try self.splitName(without_arguments) orelse return null;
+        switch (object) {
+            .oid, .regtype => return null,
+            .regclass => {
+                if (schema == .information_schema) {
+                    const full = try std.mem.concat(self.arena, u8, &.{
+                        system_catalog.standard_schema,
+                        ".",
+                        name,
+                    });
+                    const found = self.snapshot.findRelation(full) orelse return null;
+                    return found.number;
+                }
+                const found = self.snapshot.findRelation(name) orelse return null;
+                if (schema) |wanted| if (wanted != found.schema) return null;
+                return found.number;
+            },
+            .regnamespace => {
+                const found = std.meta.stringToEnum(Schema, name) orelse return null;
+                return @backingInt(found);
+            },
+            .regproc, .regprocedure => {
+                for (self.snapshot.functions.values()) |*function| {
+                    if (std.mem.eql(u8, function.info.name, name)) return function.number;
+                }
+                return system_text.findOwnFunction(name);
+            },
+            .regrole => return system_text.roleNamed(self.snapshot, name),
+        }
+    }
+
+    const SplitName = struct { ?Schema, []const u8 };
+
+    /// `schema.name`, where both can be in quotes. Other letters are small ones. Null if the text
+    /// is no name, or if there is no such schema.
+    fn splitName(self: *Call, text: []const u8) Allocator.Error!?SplitName {
+        var parts: [2][]const u8 = undefined;
+        var count: usize = 0;
+        var rest = text;
+        while (true) {
+            if (count == parts.len) return null;
+            if (std.mem.startsWith(u8, rest, "\"")) {
+                const end = std.mem.findScalarPos(u8, rest, 1, '"') orelse return null;
+                parts[count] = rest[1..end];
+                rest = rest[end + 1 ..];
+            } else {
+                const end = std.mem.findScalar(u8, rest, '.') orelse rest.len;
+                parts[count] = try std.ascii.allocLowerString(self.arena, rest[0..end]);
+                // A table of an early version can have capital letters without quotes.
+                if (self.snapshot.findRelation(rest[0..end]) != null) parts[count] = rest[0..end];
+                rest = rest[end..];
+            }
+            if (parts[count].len == 0) return null;
+            count += 1;
+            if (rest.len == 0) break;
+            if (rest[0] != '.') return null;
+            rest = rest[1..];
+        }
+        if (count == 1) return .{ null, parts[0] };
+        const schema = std.meta.stringToEnum(Schema, parts[0]) orelse return null;
+        return .{ schema, parts[1] };
+    }
+
+    /// The type that a text names, as in `'character varying(20)'::regtype`.
+    fn typeNamed(self: *Call, text: []const u8) EvalError!?u32 {
+        var tree: ast.AstArena = .init(self.arena);
+        defer tree.deinit();
+        var parser = Parser.init(self.arena, text, &tree) catch return error.OutOfMemory;
+        parser.catalog = &self.snapshot.catalog;
+        const found = parser.parseOnlyType() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // A type of the catalog that no column can have, such as `unknown`.
+            return if (system_types.findNamed(text)) |other| other.number else null;
+        };
+        const own = self.snapshot.typeNumber(.fromAst(found.data_type, found.modifier));
+        return if (own == 0) null else own;
+    }
+
+    // ── What an object is ──
+
+    fn definitionOf(self: *Call, kind: Kind) (EvalError || Writer.Error)!Value {
+        const wanted = self.numberAt(0);
+        const snapshot = self.snapshot;
+        const out = &self.out.writer;
+        switch (kind) {
+            .constraint => {
+                for (snapshot.relations.values()) |*found| {
+                    if (found.kind != .table) continue;
+                    const table = found.kind.table;
+                    for (table.constraints) |*constraint| {
+                        const own = try system_rows.constraintNumber(
+                            snapshot,
+                            table.name,
+                            constraint.name,
+                        );
+                        if (own != wanted) continue;
+                        try system_text.writeConstraint(out, constraint, self.flag(1));
+                        return self.written();
+                    }
+                }
+                return .null_value;
+            },
+            .trigger => {
+                const own_catalog = &self.snapshot.catalog;
+                const entries = own_catalog.listEntries(self.arena, .trigger) catch |err|
+                    return evalError(self.db, Database.catalogError(err));
+                for (entries) |entry| {
+                    if (try snapshot.numberFor("trigger", entry.name, "") != wanted) continue;
+                    try self.writeTrigger(entry.name);
+                    return self.written();
+                }
+                return .null_value;
+            },
+            else => {},
+        }
+        const function = snapshot.functions.getPtr(wanted) orelse return .null_value;
+        switch (kind) {
+            .function => try system_text.writeFunction(out, &function.info),
+            .function_arguments => try system_text.writeParameters(out, &function.info),
+            .function_result => try system_text.writeResult(out, &function.info),
+            else => unreachable, // `answer` calls it for these.
+        }
+        return self.written();
+    }
+
+    fn writeTrigger(self: *Call, name: []const u8) (EvalError || Writer.Error)!void {
+        system_text.writeTrigger(self.snapshot, &self.out.writer, name) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.WriteFailed => error.WriteFailed,
+                else => evalError(self.db, Database.catalogError(err)),
+            };
+    }
+
+    fn isVisible(self: *Call) Value {
+        const wanted = self.numberAt(0);
+        const snapshot = self.snapshot;
+        if (snapshot.relations.getPtr(wanted)) |found| {
+            return .{ .boolean = found.schema != .information_schema };
+        }
+        const is_known = snapshot.functions.contains(wanted) or snapshot.types.contains(wanted) or
+            system_types.find(wanted) != null;
+        if (is_known) return .{ .boolean = true };
+        for (snapshot.types.values()) |*own| {
+            if (own.array == wanted) return .{ .boolean = true };
+        }
+        return .null_value;
+    }
+
+    fn comment(self: *Call, wanted: u32, column: []const u8) EvalError!Value {
+        const found = self.snapshot.relations.getPtr(wanted) orelse return .null_value;
+        if (found.kind == .system or found.kind == .system_view) return .null_value;
+        const text = self.snapshot.catalog.getComment(self.arena, found.name, column) catch |err|
+            return evalError(self.db, Database.catalogError(err));
+        return if (text) |own| .{ .text = own } else .null_value;
+    }
+
+    fn columnComment(self: *Call) EvalError!Value {
+        const found = self.snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+        const place = self.numberAt(1);
+        if (found.kind != .table) return .null_value;
+        const columns = found.kind.table.columns;
+        if (place == 0 or place > columns.len) return .null_value;
+        return self.comment(self.numberAt(0), columns[place - 1].name);
+    }
+
+    fn size(self: *Call, part: @FieldType(Kind, "size")) EvalError!Value {
+        const found = self.snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
+        const pages = self.db.pages;
+        var count: i64 = 0;
+        switch (found.kind) {
+            .table => |table| {
+                if (part != .indexes) {
+                    const root = table.data_root_page_id;
+                    count += try executor.countLeafPages(self.arena, pages, root);
+                }
+                if (part == .indexes or part == .all) for (table.indexes) |*index| {
+                    count += try executor.countLeafPages(self.arena, pages, index.root_page_id);
+                };
+            },
+            .index => |index| if (part != .indexes) {
+                count = try executor.countLeafPages(self.arena, pages, index.info.root_page_id);
+            },
+            .view, .sequence, .system, .system_view => {},
+        }
+        return .{ .integer = count * pages.filePageSize() };
+    }
+
+    /// Each unit up to 10 times the next one, as in PostgreSQL.
+    fn writeSize(out: *Writer, bytes: f64) Writer.Error!void {
+        const units = [_][]const u8{ "bytes", "kB", "MB", "GB", "TB", "PB" };
+        var rest = bytes;
+        for (units, 0..) |unit, i| {
+            if (@abs(rest) < 10 * 1024 - 0.5 or i + 1 == units.len) {
+                return out.print("{d} {s}", .{ @round(rest), unit });
+            }
+            rest /= 1024;
+        }
+    }
+};

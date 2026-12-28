@@ -38,6 +38,7 @@ const json_function = @import("json_function.zig");
 const numeric_math = @import("numeric.zig");
 const select_plan = @import("select_plan.zig");
 const sequence_mod = @import("sequence.zig");
+const system_function = @import("system_function.zig");
 const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
@@ -1334,6 +1335,13 @@ pub const SubqueryEvaluator = struct {
         function: sequence_mod.Function,
         arguments: []const Value,
     ) EvalError!Value,
+    /// For pg_get_constraintdef() and the others that know the objects of the catalog.
+    catalog_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        function: *const system_function.Function,
+        arguments: []const Value,
+    ) EvalError!Value,
 
     /// How many rows a query that stands for one value can have.
     pub const Rows = enum {
@@ -2204,11 +2212,9 @@ fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
 }
 
 /// Count the number of leaf pages allocated for a B+Tree rooted at root_page_id.
-fn countBTreeLeafPages(
-    allocator: Allocator,
-    pages: *Pages,
-    root_page_id: u32,
-) EvalError!i64 {
+/// How many pages the entries of a tree take. 0 is the root of none.
+pub fn countLeafPages(allocator: Allocator, pages: *Pages, root_page_id: u32) EvalError!i64 {
+    if (root_page_id == 0) return 0;
     var tree = btree_mod.BTree.init(pages, root_page_id);
     var cursor = btree_mod.Cursor.init(allocator, &tree);
     defer cursor.deinit();
@@ -2482,16 +2488,36 @@ fn sequenceFunction(
     return evaluator.sequence_fn(evaluator.ptr, allocator, function, values[0..count]);
 }
 
+/// A function about the objects of the catalog.
+noinline fn catalogFunction(
+    io: Io,
+    allocator: Allocator,
+    function: *const system_function.Function,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    if (args.len > system_function.arguments_max) return error.TypeError;
+    var values: [system_function.arguments_max]Value = undefined;
+    var count: usize = 0;
+    defer for (values[0..count]) |value| value.free(allocator);
+    for (args) |arg| {
+        values[count] = try evalExpr(io, allocator, arg, row, catalog);
+        count += 1;
+    }
+    const evaluator = try SubqueryEvaluator.of(catalog);
+    return evaluator.catalog_fn(evaluator.ptr, allocator, function, values[0..count]);
+}
+
 /// The functions that `evalBuiltin` calls itself, beside those of `function.zig`.
 const special_functions = names: {
     const names = [_][]const u8{
-        "coalesce",          "nullif",                 "greatest",         "least",
-        "typeof",            "current_date",           "current_time",     "now",
-        "current_timestamp", "num_nulls",              "num_nonnulls",     "setseed",
-        "pg_table_size",     "pg_total_relation_size", "pg_database_size", "to_tsvector",
-        "gen_random_uuid",   "to_tsquery",             "ts_rank",          "ts_rank_cd",
-        "ts_headline",       "row_to_json",            "row_to_jsonb",     "random",
-        "localtimestamp",
+        "coalesce",          "nullif",       "greatest",        "least",
+        "typeof",            "current_date", "current_time",    "now",
+        "current_timestamp", "num_nulls",    "num_nonnulls",    "setseed",
+        "pg_database_size",  "to_tsvector",  "gen_random_uuid", "to_tsquery",
+        "ts_rank",           "ts_rank_cd",   "ts_headline",     "row_to_json",
+        "row_to_jsonb",      "random",       "localtimestamp",
     };
     var pairs: [names.len]struct { []const u8 } = undefined;
     for (&pairs, names) |*pair, name| pair.* = .{name};
@@ -2501,7 +2527,8 @@ const special_functions = names: {
 /// Whether the name is one of a function for the values of one row that every database has.
 pub fn isBuiltin(name: []const u8) bool {
     return function_mod.find(name) != null or system_functions.has(name) or
-        sequence_functions.has(name) or special_functions.has(name);
+        sequence_functions.has(name) or special_functions.has(name) or
+        system_function.find(name) != null;
 }
 
 fn evalBuiltin(
@@ -2520,6 +2547,9 @@ fn evalBuiltin(
     }
     if (system_functions.get(fc.name)) |function| {
         return systemFunction(io, allocator, function, fc.args, row, catalog);
+    }
+    if (system_function.find(fc.name)) |function| {
+        return catalogFunction(io, allocator, function, fc.args, row, catalog);
     }
     if (sequence_functions.get(fc.name)) |function| {
         return sequenceFunction(io, allocator, function, fc.args, row, catalog);
@@ -2687,69 +2717,13 @@ noinline fn evalSpecial(
         return Value.null_value;
     }
 
-    if (std.ascii.eqlIgnoreCase(fc.name, "pg_table_size")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer name_val.free(allocator);
-        if (name_val == .null_value) return Value.null_value;
-        const table_name = switch (name_val) {
-            .text => |s| s,
-            else => return Value.null_value,
-        };
-        if (catalog) |cat| {
-            const table_info = cat.getTable(table_name) catch return Value.null_value;
-            defer table_info.deinit(allocator);
-            if (table_info.data_root_page_id == 0) return Value{ .integer = 0 };
-            const leaf_pages =
-                try countBTreeLeafPages(allocator, cat.pages, table_info.data_root_page_id);
-            const page_size: i64 = @intCast(cat.pages.page_size);
-            return Value{ .integer = leaf_pages * page_size };
-        }
-        return Value.null_value;
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "pg_total_relation_size")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer name_val.free(allocator);
-        if (name_val == .null_value) return Value.null_value;
-        const table_name = switch (name_val) {
-            .text => |s| s,
-            else => return Value.null_value,
-        };
-        if (catalog) |cat| {
-            const table_info = cat.getTable(table_name) catch return Value.null_value;
-            defer table_info.deinit(allocator);
-            const page_size: i64 = @intCast(cat.pages.page_size);
-            var total_pages: i64 = 0;
-            if (table_info.data_root_page_id != 0) {
-                total_pages += try countBTreeLeafPages(
-                    allocator,
-                    cat.pages,
-                    table_info.data_root_page_id,
-                );
-            }
-            for (table_info.indexes) |idx| {
-                if (idx.root_page_id != 0) {
-                    total_pages += countBTreeLeafPages(
-                        allocator,
-                        cat.pages,
-                        idx.root_page_id,
-                    ) catch 0;
-                }
-            }
-            return Value{ .integer = total_pages * page_size };
-        }
-        return Value.null_value;
-    }
-
     if (std.ascii.eqlIgnoreCase(fc.name, "pg_database_size")) {
         if (fc.args.len != 1) return EvalError.TypeError;
         const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer name_val.free(allocator);
         // argument is ignored; always returns current database size
         if (catalog) |cat| {
-            const page_size: i64 = @intCast(cat.pages.page_size);
+            const page_size: i64 = cat.pages.filePageSize();
             const page_count: i64 = @intCast(cat.pages.pageCount());
             return Value{ .integer = page_count * page_size };
         }

@@ -299,8 +299,8 @@ undoes all of them. After an error between BEGIN and COMMIT, the other statement
 client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 
 **Not there yet:**
-- The tables of `pg_catalog` and `information_schema`. `\d` in psql and tools that look up tables do
-  not work, and asyncpg cannot send arrays.
+- The views of `information_schema`. `\d` in psql works, and tools that read `pg_catalog` find the tables
+  there. See [System Catalog](SQL_REFERENCE.md#system-catalog).
 - `DECLARE CURSOR`, LISTEN and NOTIFY, and canceling a statement.
 - COPY from and to the client. `COPY t FROM 'file'` reads a file of the server.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.

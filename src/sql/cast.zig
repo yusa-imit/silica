@@ -15,6 +15,7 @@ const json = @import("json.zig");
 const Value = @import("executor.zig").Value;
 
 pub const ColumnType = catalog.ColumnType;
+const ObjectType = catalog.ObjectType;
 const TypeModifier = catalog.TypeModifier;
 
 pub const Error = error{
@@ -53,7 +54,10 @@ pub const Target = struct {
             .modifier = .{
                 .element = dataType(target.modifier.element, target.modifier),
                 .length = target.modifier.length,
-                .precision = if (target.hasNamedPrecision()) 0 else target.modifier.precision,
+                .precision = if (target.hasNamedPrecision() and target.objectType() == null)
+                    0
+                else
+                    target.modifier.precision,
                 .scale = target.modifier.scale,
                 .enumeration = target.modifier.enumeration,
             },
@@ -95,6 +99,18 @@ pub const Target = struct {
             target.modifier.precision == TypeModifier.character;
     }
 
+    /// If it is one of these, or an array of them.
+    pub fn objectType(target: Target) ?ObjectType {
+        const inner = if (target.column_type == .array) target.element() else target;
+        return .of(inner.column_type, inner.modifier);
+    }
+
+    /// Whether it is an `int2vector` or an `oidvector`.
+    pub fn isVector(target: Target) bool {
+        return target.column_type == .array and target.modifier.element == .integer and
+            target.modifier.scale == TypeModifier.vector;
+    }
+
     fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
             .untyped => null,
@@ -102,12 +118,14 @@ pub const Target = struct {
                 0 => .type_bigint,
                 2 => .type_smallint,
                 4 => .type_integer,
-                else => unreachable,
+                else => .type_object,
             },
             .text => switch (modifier.precision) {
                 0 => .type_text,
                 TypeModifier.varchar => .type_varchar,
                 TypeModifier.character => .type_char,
+                TypeModifier.name => .type_name,
+                TypeModifier.code => .type_code,
                 else => unreachable,
             },
             .real => if (modifier.precision == TypeModifier.real) .type_real else .type_double,
@@ -318,7 +336,7 @@ fn inBytes(number: i64, modifier: TypeModifier) Error!i64 {
         0 => true,
         2 => std.math.cast(i16, number) != null,
         4 => std.math.cast(i32, number) != null,
-        else => unreachable,
+        else => std.math.cast(u32, number) != null, // An `ObjectType`.
     };
     return if (is_in_range) number else Error.ValueOutOfRange;
 }
@@ -525,6 +543,7 @@ fn parseDecimal(text: []const u8) Error!Decimal {
 // ── Text and bytes ─────────────────────
 
 fn toText(gpa: Allocator, value: Value, modifier: TypeModifier, context: Context) Error![]u8 {
+    if (modifier.precision == TypeModifier.code) return toShortText(gpa, value, 1, .explicit);
     const text = try toShortText(gpa, value, modifier.length, context);
     if (modifier.precision != TypeModifier.character) return text;
     const kept = std.mem.trimEnd(u8, text, " ");

@@ -11,10 +11,12 @@ const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
+const ObjectType = @import("catalog.zig").ObjectType;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const cast = @import("cast.zig");
+const system_catalog = @import("system_catalog.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
 
@@ -110,6 +112,7 @@ pub const Parser = struct {
         while (true) {
             const t = tok.next();
             token_list.append(infra_alloc, t) catch return error.OutOfMemory;
+            if (t.type == .right_paren) unwrapOperator(&token_list, source);
             if (t.type == .eof) break;
             if (t.type != .identifier and !t.type.isKeyword()) continue;
             const text = t.lexeme(source);
@@ -131,6 +134,21 @@ pub const Parser = struct {
             .bind_param_index = 0,
             .uses_numbered_params = false,
         };
+    }
+
+    /// `OPERATOR(pg_catalog.~)` is `~`. The last token closes the parentheses, if it is one.
+    fn unwrapOperator(tokens: *std.ArrayList(Token), source: []const u8) void {
+        const count = tokens.items.len;
+        for ([_]usize{ 4, 6 }) |length| {
+            if (count < length) return;
+            const call = tokens.items[count - length ..];
+            if (call[0].type != .identifier or call[1].type != .left_paren) continue;
+            if (!std.ascii.eqlIgnoreCase(call[0].lexeme(source), "operator")) continue;
+            if (length == 6 and call[3].type != .dot) continue;
+            call[0] = call[length - 2];
+            tokens.shrinkRetainingCapacity(count - length + 1);
+            return;
+        }
     }
 
     /// Take back that names were read in small letters, for those that `names.hasName` knows as
@@ -372,6 +390,29 @@ pub const Parser = struct {
         if (std.mem.eql(u8, schema, public_schema)) return name;
         const text = "relation \"{s}.{s}\" does not exist";
         return self.refuse(token, "42P01", text, .{ schema, name });
+    }
+
+    const Readable = struct { name: []const u8, alias: ?[]const u8 = null };
+
+    /// A table that a query reads. It can be one of the system.
+    fn expectReadable(self: *Parser) Error!Readable {
+        const start = self.peek();
+        const has_schema = isName(start) and self.checkAhead(.dot, 1);
+        const is_standard = has_schema and
+            std.mem.eql(u8, self.nameOf(start), system_catalog.standard_schema);
+        const is_own = has_schema and std.mem.eql(u8, self.nameOf(start), own_schema);
+        if (!is_standard and !is_own) return .{ .name = try self.expectOnly() };
+        self.pos += 2;
+        const name = try self.expectIdentifier();
+        const full = if (is_own)
+            name
+        else
+            try std.fmt.allocPrint(self.alloc(), system_catalog.standard_schema ++ ".{s}", .{name});
+        if (!system_catalog.has(full)) {
+            const text = "relation \"{s}.{s}\" does not exist";
+            return self.refuse(start, "42P01", text, .{ self.nameOf(start), name });
+        }
+        return .{ .name = full, .alias = if (is_own) null else name };
     }
 
     /// The name of something that the statement makes or drops, or that is no table. Its schema can
@@ -1306,7 +1347,10 @@ pub const Parser = struct {
         const is_only = self.checkWord("only") and !is_in_schema;
         const is_function = !is_only and
             self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
-        const name = if (is_function) try self.expectName() else try self.expectOnly();
+        const table: Readable = if (is_function)
+            .{ .name = try self.expectName() }
+        else
+            try self.expectReadable();
 
         // Check for function call: name(...)
         if (self.match(.left_paren)) {
@@ -1340,7 +1384,7 @@ pub const Parser = struct {
             }
 
             const func_ref = try self.functionTable(
-                .{ .name = name, .args = args.items },
+                .{ .name = table.name, .args = args.items },
                 try self.parseTableAlias(),
                 with_ordinality,
             );
@@ -1363,9 +1407,9 @@ pub const Parser = struct {
 
         const table_ref = self.arena.create(ast.TableRef, .{
             .table_name = .{
-                .name = name,
+                .name = table.name,
                 .is_in_schema = is_in_schema,
-                .alias = alias.name,
+                .alias = alias.name orelse table.alias,
                 .tablesample = tablesample,
             },
         }) catch return error.OutOfMemory;
@@ -2480,7 +2524,7 @@ pub const Parser = struct {
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
         var modifier: ast.TypeModifier = .{};
-        var data_type = self.matchDataType() orelse own: {
+        var data_type = self.matchDataType() orelse self.matchSystemType(&modifier) orelse own: {
             if (!try self.matchOwnType(&modifier)) return null;
             break :own .type_enum;
         };
@@ -2520,6 +2564,13 @@ pub const Parser = struct {
         return self.refuse(start, not_supported, "TIME WITH TIME ZONE is not supported", .{});
     }
 
+    /// A text that is the name of a type, and nothing else.
+    pub fn parseOnlyType(self: *Parser) Error!ast.TypeName {
+        const found = try self.parseTypeName();
+        if (found == null or !self.check(.eof)) return error.ParseFailed;
+        return found.?;
+    }
+
     /// The names that PostgreSQL has for the same types.
     const other_type_names = std.StaticStringMapWithEql(
         ast.DataType,
@@ -2546,6 +2597,24 @@ pub const Parser = struct {
         .{ "bytea", .type_blob },
         .{ "timestamptz", .type_timestamptz },
     });
+
+    /// The types of the columns of the system tables.
+    fn matchSystemType(self: *Parser, modifier: *ast.TypeModifier) ?ast.DataType {
+        const token = self.peek();
+        const name = self.nameOf(token);
+        const data_type: ast.DataType = switch (token.type) {
+            .quoted_identifier => if (std.mem.eql(u8, name, "char")) .type_code else return null,
+            .identifier => found: {
+                if (std.ascii.eqlIgnoreCase(name, "name")) break :found .type_name;
+                const object = std.meta.stringToEnum(ObjectType, name) orelse return null;
+                modifier.precision = @backingInt(object);
+                break :found .type_object;
+            },
+            else => return null,
+        };
+        _ = self.advance();
+        return data_type;
+    }
 
     /// The types that can also be written as a function, such as `date(at)`.
     const cast_functions = std.StaticStringMapWithEql(
@@ -2575,8 +2644,8 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz name money bit varbit xml inet cidr " ++
-            "macaddr macaddr8 oid regclass jsonpath point line lseg box path polygon circle " ++
+        const names = "timetz money bit varbit xml inet cidr xid pg_lsn regoperator " ++
+            "macaddr macaddr8 jsonpath point line lseg box path polygon circle " ++
             "int4range int8range numrange daterange tsrange tstzrange void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
@@ -5059,7 +5128,9 @@ pub const Parser = struct {
 
     /// The name after COLLATE. All texts have the order of their bytes, and no other.
     fn parseCollation(self: *Parser) Error!void {
+        try self.skipSchema();
         const token = self.peek();
+        if (self.match(.kw_default)) return;
         const name = try self.expectIdentifier();
         for ([_][]const u8{ "C", "POSIX", "ucs_basic", "default" }) |known| {
             if (std.mem.eql(u8, name, known)) return;
@@ -5483,8 +5554,14 @@ pub const Parser = struct {
         if (self.match(.dot)) {
             column = .{ .prefix = column.name, .name = try self.expectMember() };
             // The table can have its schema before it.
-            const is_public = std.mem.eql(u8, column.prefix.?, public_schema);
-            if (is_public and self.match(.dot)) {
+            const has_schema = for ([_][]const u8{
+                public_schema,
+                own_schema,
+                system_catalog.standard_schema,
+            }) |schema| {
+                if (std.mem.eql(u8, column.prefix.?, schema)) break true;
+            } else false;
+            if (has_schema and self.match(.dot)) {
                 column = .{ .prefix = column.name, .name = try self.expectMember() };
             }
         } else if (token.type == .identifier) {

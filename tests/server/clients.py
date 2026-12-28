@@ -365,10 +365,9 @@ def check_pipeline(server):
         expect(client.query("SELECT n FROM p ORDER BY n"), [("1",), ("2",)])
 
 
-def check_psql(server):
-    script = "CREATE TABLE q (n INTEGER);\nINSERT INTO q VALUES (1), (2);\nSELECT sum(n) FROM q;\n"
+def run_psql(server, script, options=("-A", "-t")):
     answer = subprocess.run(
-        ["psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]
+        ["psql", "-X", *options, "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]
         + ["-p", str(server.port), "-U", "tester", "test"],
         input=script,
         capture_output=True,
@@ -376,7 +375,42 @@ def check_psql(server):
         timeout=60,
     )
     expect((answer.returncode, answer.stderr), (0, ""))
-    expect(answer.stdout, "CREATE TABLE\nINSERT 0 2\n3\n")
+    return answer.stdout
+
+
+def check_psql(server):
+    script = "CREATE TABLE q (n INTEGER);\nINSERT INTO q VALUES (1), (2);\nSELECT sum(n) FROM q;\n"
+    expect(run_psql(server, script), "CREATE TABLE\nINSERT 0 2\n3\n")
+
+
+def check_describe(server):
+    """psql asks the system tables what a table is."""
+    run_psql(
+        server,
+        """
+        CREATE TYPE size AS ENUM ('s', 'l');
+        CREATE TABLE shop (id SERIAL PRIMARY KEY, name VARCHAR(20) NOT NULL UNIQUE);
+        CREATE TABLE item (shop_id INTEGER REFERENCES shop (id), size size, price NUMERIC(8, 2));
+        CREATE INDEX item_price ON item (price);
+        """,
+    )
+    shop = run_psql(server, "\\d shop\n", ["-A"]).splitlines()
+    expect([line.strip() for line in shop if line], [
+        'Table "public.shop"',
+        "Column|Type|Collation|Nullable|Default",
+        "id|integer||not null|nextval('shop_id_seq'::regclass)",
+        "name|character varying(20)||not null|",
+        "Indexes:",
+        '"shop_pkey" PRIMARY KEY, btree (id)',
+        '"shop_name_key" UNIQUE CONSTRAINT, btree (name)',
+        "Referenced by:",
+        'TABLE "item" CONSTRAINT "item_shop_id_fkey" FOREIGN KEY (shop_id) REFERENCES shop(id)',
+    ])
+    expect(run_psql(server, "\\dt shop\n").split("|")[:3], ["public", "shop", "table"])
+    expect(run_psql(server, "\\d item_price\n").splitlines()[0], "price|numeric(8,2)|yes|price")
+    listed = run_psql(server, "\\d\n\\di\n\\dT\n\\df\n\\du\n\\l\n\\dn\n")
+    for name in ("shop_id_seq", "item_price", "size", "silica"):
+        expect(name in listed, True)
 
 
 # ── Many clients ───────────────
@@ -516,6 +550,7 @@ CHECKS = [
     check_lost_client,
     check_pipeline,
     check_psql,
+    check_describe,
 ]
 
 

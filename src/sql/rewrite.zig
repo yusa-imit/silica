@@ -50,7 +50,10 @@ pub fn map(
         .@"union" => switch (value) {
             inline else => |payload, tag| {
                 const copy = try map(arena, mapper, @TypeOf(payload), payload);
-                return @unionInit(T, @tagName(tag), copy);
+                const both = @unionInit(T, @tagName(tag), copy);
+                const has_own = T == ast.ResultColumn and
+                    @hasDecl(@TypeOf(mapper.*), "resultColumn");
+                return if (has_own) mapper.resultColumn(value, both) else both;
             },
         },
         .void, .bool, .int, .float, .@"enum" => return value,

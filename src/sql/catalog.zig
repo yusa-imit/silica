@@ -14,6 +14,7 @@ const constraint_mod = @import("constraint.zig");
 const enumeration_mod = @import("enumeration.zig");
 const stats_mod = @import("stats.zig");
 const sequence_text = @import("sequence_text.zig");
+const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
 
 const BTree = btree_mod.BTree;
@@ -137,7 +138,8 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_interval => .interval,
         .type_numeric, .type_decimal => .numeric,
         .type_uuid => .uuid,
-        .type_smallserial, .type_serial, .type_bigserial => .integer,
+        .type_smallserial, .type_serial, .type_bigserial, .type_object => .integer,
+        .type_name, .type_code => .text,
         .type_array => .array,
         .type_json => .json,
         .type_jsonb => .jsonb,
@@ -163,14 +165,35 @@ pub const ConstraintFlags = packed struct(u8) {
     has_modifier: bool = false,
 };
 
+/// The types of PostgreSQL whose values are the numbers of tables, functions and other objects, see
+/// `system_catalog.zig`. The value of a `regclass` shows as the name of its table. A column of such
+/// a type is an INTEGER with this as the precision.
+pub const ObjectType = enum(u8) {
+    oid = 16,
+    regclass,
+    regnamespace,
+    regproc,
+    regprocedure,
+    regrole,
+    regtype,
+
+    /// Null for a type of plain numbers, and for all others.
+    pub fn of(column_type: ColumnType, modifier: TypeModifier) ?ObjectType {
+        if (column_type != .integer) return null;
+        return std.enums.fromInt(ObjectType, modifier.precision);
+    }
+};
+
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, and the type
 /// of the elements of an array. Zero stands for no limit. See `ast.TypeModifier`.
 pub const TypeModifier = struct {
     element: ColumnType = .untyped,
     length: u32 = 0,
-    /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT. For a text, 0 is a
-    /// TEXT, and the others are below. A `real` is a DOUBLE PRECISION under another name.
+    /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT, or an `ObjectType`.
+    /// For a text, 0 is a TEXT, and the others are below. A `real` is a DOUBLE PRECISION under
+    /// another name.
     precision: u8 = 0,
+    /// For an array of INTEGERs, `vector` or 0.
     scale: u8 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
@@ -178,7 +201,13 @@ pub const TypeModifier = struct {
 
     pub const varchar = 1;
     pub const character = 2;
+    pub const name = 3;
+    /// `"char"`, a text of one byte.
+    pub const code = 4;
     pub const real = 4;
+    /// `int2vector` and `oidvector`, whose first element has the number 0, and whose text has only
+    /// spaces between the elements.
+    pub const vector = 1;
 
     /// The name of the enumeration stands behind them.
     const size = 7;
@@ -192,6 +221,8 @@ pub const TypeModifier = struct {
                 .type_smallint, .type_smallserial => 2,
                 .type_varchar => varchar,
                 .type_char => character,
+                .type_name => name,
+                .type_code => code,
                 .type_real => real,
                 else => modifier.precision,
             },
@@ -203,6 +234,7 @@ pub const TypeModifier = struct {
     /// Whether the catalog has to keep the modifier of a column. The record of the table has the
     /// bytes of an INTEGER.
     pub fn needsEntry(modifier: TypeModifier, column_type: ColumnType) bool {
+        if (ObjectType.of(column_type, modifier) != null) return true;
         return column_type != .integer and !std.meta.eql(modifier, .{});
     }
 
@@ -1289,7 +1321,7 @@ pub const Catalog = struct {
         defer self.allocator.free(key);
 
         const value = try self.tree.get(self.allocator, key) orelse
-            return CatalogError.ViewNotFound;
+            return self.getSystemView(name);
         defer self.allocator.free(value);
 
         // Deserialize: [col_count: u16][col_names...][check_option: u8][sql_text]
@@ -1329,6 +1361,31 @@ pub const Catalog = struct {
             .column_names = col_names,
             .check_option = check_opt,
             .allocator = self.allocator,
+        };
+    }
+
+    fn getSystemView(self: *Catalog, name: []const u8) !ViewInfo {
+        const view = system_views.find(name) orelse return CatalogError.ViewNotFound;
+        const gpa = self.allocator;
+        const names = try gpa.alloc([]const u8, view.columns.len);
+        var count: usize = 0;
+        errdefer {
+            for (names[0..count]) |column| gpa.free(column);
+            gpa.free(names);
+        }
+        for (names, view.columns) |*to, column| {
+            to.* = try gpa.dupe(u8, column);
+            count += 1;
+        }
+        const own_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(own_name);
+        const sql = try gpa.dupe(u8, view.query);
+        return .{
+            .name = own_name,
+            .sql = sql,
+            .column_names = names,
+            .check_option = 0,
+            .allocator = gpa,
         };
     }
 

@@ -93,10 +93,10 @@ const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14, character = 0x15 };
 
 fn typeByte(column: *const ColumnInfo) u8 {
     if (column.column_type == .integer) switch (column.modifier.precision) {
-        0 => {}, // As all of them were until Silica 2.0.
         2 => return @backingInt(TypeByte.smallint),
         4 => return @backingInt(TypeByte.integer),
-        else => unreachable,
+        // As all of them were until Silica 2.0. The catalog has another entry for the others.
+        else => {},
     };
     const is_text = column.column_type == .text;
     if (is_text and column.modifier.precision == TypeModifier.character) {

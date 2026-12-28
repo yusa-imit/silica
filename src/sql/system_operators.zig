@@ -1,0 +1,146 @@
+//! The operator classes of indexes, with the numbers that PostgreSQL gives to them in its
+//! `pg_opclass.dat`. A class says which operators an index of a type works for.
+//!
+//! An index has the usual class of its columns, because CREATE INDEX does not take another one.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const IndexType = @import("catalog.zig").IndexType;
+const system_types = @import("system_types.zig");
+
+pub const Class = struct {
+    method: IndexType,
+    name: []const u8,
+    number: u32,
+    /// Classes whose operators work with the values of each other.
+    family: []const u8,
+    family_number: u32,
+    /// The number of the type. A pseudo-type stands for all arrays, or for all enums.
+    of_type: u32,
+    /// The type of the keys, if it is another one.
+    key_type: u32,
+
+    fn of(
+        method: IndexType,
+        name: []const u8,
+        number: u32,
+        family: []const u8,
+        family_number: u32,
+        of_type: u32,
+        key_type: u32,
+    ) Class {
+        return .{
+            .method = method,
+            .name = name,
+            .number = number,
+            .family = family,
+            .family_number = family_number,
+            .of_type = of_type,
+            .key_type = key_type,
+        };
+    }
+
+    /// Whether an index has it if nobody names one.
+    pub fn isDefault(self: *const Class) bool {
+        return !std.mem.eql(u8, self.name, "varchar_ops");
+    }
+
+    /// Whether no class before this one in the list has its family.
+    pub fn isFirstOfFamily(self: *const Class) bool {
+        return for (&classes) |*class| {
+            if (class.family_number == self.family_number) break class == self;
+        } else unreachable; // It is in the list itself.
+    }
+};
+
+pub const classes = [_]Class{
+    .of(.btree, "bool_ops", 10003, "bool_ops", 424, 16, 0),
+    .of(.btree, "bytea_ops", 10006, "bytea_ops", 428, 17, 0),
+    .of(.btree, "char_ops", 10007, "char_ops", 429, 18, 0),
+    .of(.btree, "name_ops", 10028, "text_ops", 1994, 19, 2275),
+    .of(.btree, "int8_ops", 3124, "integer_ops", 1976, 20, 0),
+    .of(.btree, "int2_ops", 1979, "integer_ops", 1976, 21, 0),
+    .of(.btree, "int4_ops", 1978, "integer_ops", 1976, 23, 0),
+    .of(.btree, "text_ops", 3126, "text_ops", 1994, 25, 0),
+    .of(.btree, "varchar_ops", 10044, "text_ops", 1994, 25, 0),
+    .of(.btree, "oid_ops", 1981, "oid_ops", 1989, 26, 0),
+    .of(.btree, "oidvector_ops", 10032, "oidvector_ops", 1991, 30, 0),
+    .of(.btree, "float4_ops", 10012, "float_ops", 1970, 700, 0),
+    .of(.btree, "float8_ops", 3123, "float_ops", 1970, 701, 0),
+    .of(.btree, "bpchar_ops", 10004, "bpchar_ops", 426, 1042, 0),
+    .of(.btree, "date_ops", 3122, "datetime_ops", 434, 1082, 0),
+    .of(.btree, "time_ops", 10038, "time_ops", 1996, 1083, 0),
+    .of(.btree, "timestamp_ops", 3128, "datetime_ops", 434, 1114, 0),
+    .of(.btree, "timestamptz_ops", 3127, "datetime_ops", 434, 1184, 0),
+    .of(.btree, "interval_ops", 10022, "interval_ops", 1982, 1186, 0),
+    .of(.btree, "numeric_ops", 3125, "numeric_ops", 1988, 1700, 0),
+    .of(.btree, "array_ops", 10000, "array_ops", 397, 2277, 0),
+    .of(.btree, "uuid_ops", 10065, "uuid_ops", 2968, 2950, 0),
+    .of(.btree, "enum_ops", 10069, "enum_ops", 3522, 3500, 0),
+    .of(.btree, "tsvector_ops", 10071, "tsvector_ops", 3626, 3614, 0),
+    .of(.btree, "tsquery_ops", 10074, "tsquery_ops", 3683, 3615, 0),
+    .of(.btree, "jsonb_ops", 10088, "jsonb_ops", 4033, 3802, 0),
+    .of(.hash, "bool_ops", 10048, "bool_ops", 2222, 16, 0),
+    .of(.hash, "bytea_ops", 10049, "bytea_ops", 2223, 17, 0),
+    .of(.hash, "char_ops", 10008, "char_ops", 431, 18, 0),
+    .of(.hash, "name_ops", 10029, "text_ops", 1995, 19, 0),
+    .of(.hash, "int8_ops", 10021, "integer_ops", 1977, 20, 0),
+    .of(.hash, "int2_ops", 10019, "integer_ops", 1977, 21, 0),
+    .of(.hash, "int4_ops", 10020, "integer_ops", 1977, 23, 0),
+    .of(.hash, "text_ops", 10037, "text_ops", 1995, 25, 0),
+    .of(.hash, "varchar_ops", 10045, "text_ops", 1995, 25, 0),
+    .of(.hash, "oid_ops", 10031, "oid_ops", 1990, 26, 0),
+    .of(.hash, "oidvector_ops", 10033, "oidvector_ops", 1992, 30, 0),
+    .of(.hash, "float4_ops", 10013, "float_ops", 1971, 700, 0),
+    .of(.hash, "float8_ops", 10014, "float_ops", 1971, 701, 0),
+    .of(.hash, "bpchar_ops", 10005, "bpchar_ops", 427, 1042, 0),
+    .of(.hash, "date_ops", 10011, "date_ops", 435, 1082, 0),
+    .of(.hash, "time_ops", 10039, "time_ops", 1997, 1083, 0),
+    .of(.hash, "timestamp_ops", 10046, "timestamp_ops", 2040, 1114, 0),
+    .of(.hash, "timestamptz_ops", 10040, "timestamptz_ops", 1999, 1184, 0),
+    .of(.hash, "interval_ops", 10023, "interval_ops", 1983, 1186, 0),
+    .of(.hash, "numeric_ops", 10030, "numeric_ops", 1998, 1700, 0),
+    .of(.hash, "array_ops", 10001, "array_ops", 627, 2277, 0),
+    .of(.hash, "uuid_ops", 10066, "uuid_ops", 2969, 2950, 0),
+    .of(.hash, "enum_ops", 10070, "enum_ops", 3523, 3500, 0),
+    .of(.hash, "jsonb_ops", 10089, "jsonb_ops", 4034, 3802, 0),
+    .of(.gist, "tsvector_ops", 10072, "tsvector_ops", 3655, 3614, 3642),
+    .of(.gist, "tsquery_ops", 10075, "tsquery_ops", 3702, 3615, 20),
+    .of(.gin, "array_ops", 10064, "array_ops", 2745, 2277, 2283),
+    .of(.gin, "tsvector_ops", 10073, "tsvector_ops", 3659, 3614, 25),
+    .of(.gin, "jsonb_ops", 10090, "jsonb_ops", 4036, 3802, 25),
+};
+
+const any_array = 2277;
+const any_enum = 3500;
+
+/// The number of the class of an index of a type. 0 if there is none.
+pub fn numberFor(method: IndexType, type_number: u32) u32 {
+    const wanted = standardType(type_number);
+    return for (&classes) |*class| {
+        if (class.method == method and class.of_type == wanted) break class.number;
+    } else 0;
+}
+
+/// The type that has the classes for the values of another one.
+fn standardType(number: u32) u32 {
+    const found = system_types.find(number) orelse return any_enum;
+    if (found.is_array) return any_array;
+    return switch (found.type.number) {
+        system_types.varchar => system_types.text,
+        else => if (found.type.isObject()) system_types.oid else number,
+    };
+}
+
+test numberFor {
+    const expect = std.testing.expectEqual;
+    try expect(1978, numberFor(.btree, system_types.int4));
+    try expect(3126, numberFor(.btree, system_types.varchar));
+    try expect(1981, numberFor(.btree, 2205)); // regclass
+    try expect(10000, numberFor(.btree, 1007)); // integer[]
+    try expect(10069, numberFor(.btree, 40_000)); // The number of an enum.
+    try expect(10037, numberFor(.hash, system_types.text));
+    try expect(10090, numberFor(.gin, system_types.jsonb));
+    try expect(0, numberFor(.gin, system_types.int4));
+}

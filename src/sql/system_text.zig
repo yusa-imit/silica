@@ -1,0 +1,436 @@
+//! The definitions of the objects of a database as SQL text, as the functions `pg_get_...` of
+//! PostgreSQL give them, and the names behind the numbers of the objects.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const ColumnInfo = catalog.ColumnInfo;
+const column_names = @import("column_names.zig");
+const Constraint = catalog.Constraint;
+const Dump = @import("dump.zig").Dump;
+const ObjectType = catalog.ObjectType;
+const quotedText = @import("dump.zig").quotedText;
+const sequence = @import("sequence.zig");
+const system_catalog = @import("system_catalog.zig");
+const Relation = system_catalog.Relation;
+const Snapshot = system_catalog.Snapshot;
+const system_types = @import("system_types.zig");
+const TableInfo = catalog.TableInfo;
+const tokenizer = @import("tokenizer.zig");
+
+// ── Names ──
+
+/// With quotes where PostgreSQL needs them.
+pub fn writeName(out: *Writer, name: []const u8) Writer.Error!void {
+    const is_plain = for (name, 0..) |byte, i| switch (byte) {
+        'a'...'z', '_' => {},
+        '0'...'9' => if (i == 0) break false,
+        else => break false,
+    } else !quoted_words.has(name);
+    const quote = if (is_plain) "" else "\"";
+    try out.print("{s}{s}{s}", .{ quote, name, quote });
+}
+
+/// The keywords that cannot be a name everywhere.
+const quoted_words = words: {
+    @setEvalBranchQuota(20_000);
+    const text = "all analyse analyze and any array as asc asymmetric authorization between " ++
+        "bigint binary bit boolean both case cast char character check coalesce collate " ++
+        "collation column concurrently constraint create cross current_catalog current_date " ++
+        "current_role current_schema current_time current_timestamp current_user dec " ++
+        "decimal default deferrable desc distinct do else end except exists extract false " ++
+        "fetch float for foreign freeze from full grant greatest group grouping having " ++
+        "ilike in initially inner inout int integer intersect interval into is isnull join " ++
+        "json_array json_arrayagg json_object json_objectagg lateral leading least left " ++
+        "like limit localtime localtimestamp national natural nchar none normalize not " ++
+        "notnull null nullif numeric offset on only or order out outer overlaps overlay " ++
+        "placing position precision primary real references returning right row select " ++
+        "session_user setof similar smallint some substring symmetric system_user table " ++
+        "tablesample then time timestamp to trailing treat trim true union unique user " ++
+        "using values varchar variadic verbose when where window with xmlattributes " ++
+        "xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot " ++
+        "xmlserialize xmltable";
+    var pairs: []const struct { []const u8 } = &.{};
+    var words = std.mem.tokenizeScalar(u8, text, ' ');
+    while (words.next()) |word| pairs = pairs ++ .{.{word}};
+    break :words std.StaticStringMap(void).initComptime(pairs);
+};
+
+fn writeNames(out: *Writer, names: []const []const u8) Writer.Error!void {
+    for (names, 0..) |name, i| {
+        if (i > 0) try out.writeAll(", ");
+        try writeName(out, name);
+    }
+}
+
+/// The name of an object. The number itself if there is none, as in PostgreSQL.
+pub fn writeObject(
+    out: *Writer,
+    snapshot: *Snapshot,
+    object_type: ObjectType,
+    number: u32,
+) Writer.Error!void {
+    if (number == 0) return out.writeAll("-");
+    switch (object_type) {
+        .oid => {},
+        .regclass => if (snapshot.relations.getPtr(number)) |relation| {
+            return writeName(out, relation.name);
+        },
+        .regnamespace => if (std.enums.fromInt(system_catalog.Schema, number)) |schema| {
+            return out.writeAll(@tagName(schema));
+        },
+        .regproc, .regprocedure => {
+            if (snapshot.functions.getPtr(number)) |function| {
+                try writeName(out, function.info.name);
+                if (object_type == .regproc) return;
+                try out.writeAll("(");
+                for (function.info.parameters, 0..) |*parameter, i| {
+                    if (i > 0) try out.writeAll(",");
+                    try writeDataType(out, parameter.data_type);
+                }
+                return out.writeAll(")");
+            }
+            if (ownFunctionName(number)) |own| return own.write(out);
+        },
+        .regrole => if (roleName(snapshot, number)) |name| return writeName(out, name),
+        .regtype => if (try writeType(out, snapshot, number, null)) return,
+    }
+    try out.print("{d}", .{number});
+}
+
+pub fn roleName(snapshot: *const Snapshot, number: u32) ?[]const u8 {
+    if (number == system_catalog.owner) return system_catalog.own_name;
+    const role = snapshot.roles.getPtr(number) orelse return null;
+    return role.name;
+}
+
+pub fn roleNamed(snapshot: *const Snapshot, name: []const u8) ?u32 {
+    if (std.mem.eql(u8, name, system_catalog.own_name)) return system_catalog.owner;
+    for (snapshot.roles.keys(), snapshot.roles.values()) |number, *role| {
+        if (std.mem.eql(u8, role.name, name)) return number;
+    }
+    return null;
+}
+
+/// The functions that read and write the values of the types. They have names, but nobody can call
+/// them.
+const OwnFunction = struct {
+    /// The type, or the kind of types.
+    prefix: []const u8,
+    separator: []const u8,
+    last: []const u8,
+
+    fn write(self: OwnFunction, out: *Writer) Writer.Error!void {
+        try out.print("{s}{s}{s}", .{ self.prefix, self.separator, self.last });
+    }
+};
+
+const function_ends = [_][]const u8{ "in", "out", "recv", "send" };
+const own_function_min = 14_000;
+/// The last two are for all types of a kind.
+pub const own_function_kinds = [_][]const u8{ "enum", "array" };
+pub const own_function_count =
+    (system_types.types.len + own_function_kinds.len) * function_ends.len;
+
+fn ownFunction(place: usize) OwnFunction {
+    const last = function_ends[place % function_ends.len];
+    const owner = place / function_ends.len;
+    if (owner >= system_types.types.len) {
+        const kind = own_function_kinds[owner - system_types.types.len];
+        return .{ .prefix = kind, .separator = "_", .last = last };
+    }
+    const own_type = &system_types.types[owner];
+    const separator = if (own_type.hasLongFunctionNames()) "_" else "";
+    return .{ .prefix = own_type.name, .separator = separator, .last = last };
+}
+
+fn ownFunctionName(number: u32) ?OwnFunction {
+    if (number < own_function_min or number >= own_function_min + own_function_count) return null;
+    return ownFunction(number - own_function_min);
+}
+
+/// The number of the first of the four functions of a type or a kind of types.
+pub fn ownFunctionNumber(prefix: []const u8) u32 {
+    const place = for (&system_types.types, 0..) |*own_type, i| {
+        if (std.mem.eql(u8, own_type.name, prefix)) break i;
+    } else for (own_function_kinds, system_types.types.len..) |kind, i| {
+        if (std.mem.eql(u8, kind, prefix)) break i;
+    } else unreachable; // SAFETY: the callers go through the same lists.
+    return @intCast(own_function_min + place * function_ends.len);
+}
+
+/// The name of the function in a place of the list. `gpa` owns it.
+pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!struct { u32, []const u8 } {
+    const function = ownFunction(place);
+    const parts = [_][]const u8{ function.prefix, function.separator, function.last };
+    return .{ @intCast(own_function_min + place), try std.mem.concat(gpa, u8, &parts) };
+}
+
+pub fn findOwnFunction(name: []const u8) ?u32 {
+    for (0..own_function_count) |place| {
+        const function = ownFunction(place);
+        const rest = std.mem.cutPrefix(u8, name, function.prefix) orelse continue;
+        const last = std.mem.cutPrefix(u8, rest, function.separator) orelse continue;
+        if (std.mem.eql(u8, last, function.last)) return @intCast(own_function_min + place);
+    }
+    return null;
+}
+
+// ── Types ──
+
+/// Writes a type as `format_type` does. `limits` is null if nobody asked for them. False if there
+/// is no such type, and then nothing is written.
+pub fn writeType(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    number: u32,
+    limits: ?i32,
+) Writer.Error!bool {
+    if (try system_types.write(out, number, limits)) return true;
+    for (snapshot.types.values()) |*own| {
+        if (own.number != number and own.array != number) continue;
+        try writeName(out, own.enumeration.name);
+        if (own.array == number) try out.writeAll("[]");
+        return true;
+    }
+    return false;
+}
+
+fn writeDataType(out: *Writer, data_type: ast.DataType) Writer.Error!void {
+    const number = system_types.numberOf(.fromAst(data_type, .{})) orelse 0;
+    if (!try system_types.write(out, number, null)) try out.writeAll("anyarray");
+}
+
+// ── Columns ──
+
+/// Whether the column has a row in `pg_attrdef`.
+pub fn hasDefault(column: *const ColumnInfo) bool {
+    if (column.flags.is_generated or column.isSerial()) return true;
+    return column.default_expr.len > 0 and
+        !std.ascii.eqlIgnoreCase(std.mem.trim(u8, column.default_expr, " "), "null");
+}
+
+/// What a column has if nobody gives it a value, or how it is computed. The snapshot owns it.
+pub fn defaultOf(
+    snapshot: *Snapshot,
+    table: *const TableInfo,
+    column: *const ColumnInfo,
+) !?[]const u8 {
+    if (!hasDefault(column)) return null;
+    const arena = snapshot.arena.allocator();
+    if (column.flags.is_generated) return column.generated_expr;
+    if (column.isSerial()) {
+        const found = try sequence.peek(snapshot.db, arena, table, column);
+        var name: Writer.Allocating = .init(arena);
+        writeName(&name.writer, found.name) catch return error.OutOfMemory;
+        return try std.fmt.allocPrint(arena, "nextval({s}::regclass)", .{
+            try quotedText(arena, name.written()),
+        });
+    }
+    const sql = column.default_expr;
+    var tokens: tokenizer.Tokenizer = .init(sql);
+    const first = tokens.next();
+    if (tokens.next().type != .eof) return sql;
+    if (first.type == .string_literal) {
+        // Programs that read the schema tell a text from an expression by the type behind it.
+        var target: cast.Target = .ofColumn(column);
+        target.modifier.length = 0;
+        const number = snapshot.typeNumber(target);
+        var text: Writer.Allocating = .init(arena);
+        text.writer.print("{s}::", .{first.lexeme(sql)}) catch return error.OutOfMemory;
+        const is_known = writeType(&text.writer, snapshot, number, null) catch
+            return error.OutOfMemory;
+        return if (is_known) text.written() else sql;
+    }
+    for ([_][]const u8{ "current_date", "current_time", "current_timestamp" }) |clock| {
+        if (!std.ascii.eqlIgnoreCase(clock, first.lexeme(sql))) continue;
+        return try std.ascii.allocUpperString(arena, clock);
+    }
+    return sql;
+}
+
+/// The numbers of the columns that a condition reads.
+pub fn columnsIn(arena: Allocator, table: *const TableInfo, sql: []const u8) ![]const u16 {
+    var places: std.ArrayList(u16) = .empty;
+    for (table.columns, 1..) |*column, number| {
+        if (column_names.isIn(sql, column.name)) try places.append(arena, @intCast(number));
+    }
+    return places.items;
+}
+
+// ── Constraints and indexes ──
+
+/// `is_pretty` leaves out parentheses and names of schemas that say nothing.
+pub fn writeConstraint(
+    out: *Writer,
+    constraint: *const Constraint,
+    is_pretty: bool,
+) Writer.Error!void {
+    switch (constraint.rule) {
+        .primary_key, .unique => |names| {
+            const is_primary = constraint.rule == .primary_key;
+            try out.writeAll(if (is_primary) "PRIMARY KEY (" else "UNIQUE (");
+            try writeNames(out, names);
+            try out.writeAll(")");
+        },
+        .check => |sql| {
+            const before, const after = if (is_pretty) .{ "(", ")" } else .{ "((", "))" };
+            try out.print("CHECK {s}{s}{s}", .{ before, sql, after });
+        },
+        .foreign_key => |*key| {
+            try out.writeAll("FOREIGN KEY (");
+            try writeNames(out, key.columns);
+            try out.writeAll(") REFERENCES ");
+            try writeName(out, key.parent);
+            try out.writeAll("(");
+            try writeNames(out, key.parent_columns);
+            try out.writeAll(")");
+            try writeAction(out, " ON UPDATE ", key.on_update);
+            try writeAction(out, " ON DELETE ", key.on_delete);
+        },
+    }
+    const flags = constraint.flags;
+    if (flags.is_deferrable) try out.writeAll(" DEFERRABLE");
+    if (flags.is_deferred) try out.writeAll(" INITIALLY DEFERRED");
+    if (flags.is_not_valid) try out.writeAll(" NOT VALID");
+}
+
+fn writeAction(
+    out: *Writer,
+    before: []const u8,
+    action: ast.ForeignKeyAction,
+) Writer.Error!void {
+    const text = switch (action) {
+        .no_action => return,
+        .restrict => "RESTRICT",
+        .cascade => "CASCADE",
+        .set_null => "SET NULL",
+        .set_default => "SET DEFAULT",
+    };
+    try out.print("{s}{s}", .{ before, text });
+}
+
+/// The statement for an index, or only the name of its column `number` if that is not 0.
+pub fn writeIndex(
+    out: *Writer,
+    index: Relation.Index,
+    number: u32,
+    is_pretty: bool,
+) Writer.Error!void {
+    const info = index.info;
+    const columns = index.table.columns;
+    const key_count = info.columnCount();
+    if (number > 0) {
+        if (number <= key_count) return writeName(out, columns[info.columnAt(number - 1)].name);
+        const place = number - key_count - 1;
+        if (place < info.included_columns.len) try writeName(out, info.included_columns[place]);
+        return;
+    }
+    try out.writeAll(if (info.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
+    try writeName(out, info.index_name);
+    try out.writeAll(if (is_pretty) " ON " else " ON public.");
+    try writeName(out, index.table.name);
+    try out.print(" USING {s} (", .{@tagName(info.index_type)});
+    for (0..key_count) |i| {
+        if (i > 0) try out.writeAll(", ");
+        try writeName(out, columns[info.columnAt(i)].name);
+    }
+    try out.writeAll(")");
+    if (info.included_columns.len == 0) return;
+    try out.writeAll(" INCLUDE (");
+    try writeNames(out, info.included_columns);
+    try out.writeAll(")");
+}
+
+// ── Views and functions ──
+
+/// The query of a view, out of the statement that has made it.
+pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Error!void {
+    var tokens: tokenizer.Tokenizer = .init(info.sql);
+    var depth: u32 = 0;
+    const start = while (true) {
+        const token = tokens.next();
+        switch (token.type) {
+            .eof => break 0, // An early version kept only the query.
+            .left_paren => depth += 1,
+            .right_paren => depth -|= 1,
+            .kw_as => if (depth == 0) break token.start + token.len,
+            .kw_select => if (depth == 0) break token.start,
+            else => {},
+        }
+    };
+    // `WITH CHECK OPTION` is not a part of the query.
+    var end = info.sql.len;
+    while (true) {
+        const token = tokens.next();
+        if (token.type == .eof) break;
+        if (token.type == .semicolon) end = @min(end, token.start);
+        if (token.type != .kw_with or info.check_option == 0) continue;
+        var ahead = tokens;
+        const next = ahead.next().lexeme(info.sql);
+        for ([_][]const u8{ "local", "cascaded", "check" }) |word| {
+            if (std.ascii.eqlIgnoreCase(next, word)) end = @min(end, token.start);
+        }
+    }
+    try out.print(" {s};", .{std.mem.trim(u8, info.sql[start..end], " \t\r\n")});
+}
+
+pub fn writeParameters(
+    out: *Writer,
+    info: *const catalog.Catalog.FunctionInfo,
+) Writer.Error!void {
+    for (info.parameters, 0..) |*parameter, i| {
+        if (i > 0) try out.writeAll(", ");
+        try writeName(out, parameter.name);
+        try out.writeAll(" ");
+        try writeDataType(out, parameter.data_type);
+    }
+}
+
+pub fn writeResult(out: *Writer, info: *const catalog.Catalog.FunctionInfo) Writer.Error!void {
+    switch (info.return_type) {
+        .scalar => |data_type| try writeDataType(out, data_type),
+        .setof => |data_type| {
+            try out.writeAll("SETOF ");
+            try writeDataType(out, data_type);
+        },
+        .table => |columns| {
+            try out.writeAll("TABLE(");
+            for (columns, 0..) |*column, i| {
+                if (i > 0) try out.writeAll(", ");
+                try writeName(out, column.name);
+                try out.writeAll(" ");
+                try writeDataType(out, column.data_type);
+            }
+            try out.writeAll(")");
+        },
+    }
+}
+
+/// The statement that makes a function, with the lines of PostgreSQL.
+pub fn writeFunction(out: *Writer, info: *const catalog.Catalog.FunctionInfo) Writer.Error!void {
+    try out.writeAll("CREATE OR REPLACE FUNCTION public.");
+    try writeName(out, info.name);
+    try out.writeAll("(");
+    try writeParameters(out, info);
+    try out.writeAll(")\n RETURNS ");
+    try writeResult(out, info);
+    try out.print("\n LANGUAGE {s}\n", .{info.language});
+    switch (info.volatility) {
+        .vol => {},
+        .stable => try out.writeAll(" STABLE\n"),
+        .immutable => try out.writeAll(" IMMUTABLE\n"),
+    }
+    try out.print("AS $function${s}$function$\n", .{info.body});
+}
+
+/// The statement that makes a trigger, as a dump has it.
+pub fn writeTrigger(snapshot: *Snapshot, out: *Writer, name: []const u8) !void {
+    var dump: Dump = .init(snapshot.db, out);
+    defer dump.deinit();
+    try dump.writeTriggerStatement(name);
+}

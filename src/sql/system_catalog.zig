@@ -1,0 +1,330 @@
+//! What a database knows about its own tables, views, types and functions, in the form that
+//! PostgreSQL has for it. psql, drivers, ORMs and tools for migrations read it from the tables of
+//! the schemas `pg_catalog` and `information_schema`.
+//!
+//! None of it is stored. `Snapshot` has all objects of the catalog with a number for each, and
+//! makes the rows of a system table when a statement reads it.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const Catalog = catalog.Catalog;
+const IndexInfo = catalog.IndexInfo;
+const TableInfo = catalog.TableInfo;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const enumeration = @import("enumeration.zig");
+const Enumeration = enumeration.Enumeration;
+const Pages = @import("../storage/pages.zig").Pages;
+const sequence = @import("sequence.zig");
+const Sequence = sequence.Sequence;
+const system_rows = @import("system_rows.zig");
+const system_tables = @import("system_tables.zig");
+const system_types = @import("system_types.zig");
+const system_views = @import("system_views.zig");
+const typing = @import("typing.zig");
+const Value = @import("executor.zig").Value;
+
+/// The schema whose tables have their schema in the name, because it is not searched.
+pub const standard_schema = "information_schema";
+
+/// Whether a query can read a table of the system with this name.
+pub fn has(name: []const u8) bool {
+    return system_tables.find(name) != null or system_views.find(name) != null;
+}
+
+/// The table for a query that reads it, or null. The columns are not to be freed.
+pub fn tableInfo(name: []const u8) ?TableInfo {
+    const table = system_tables.find(name) orelse return null;
+    return .{ .name = table.name(), .columns = table.columns, .constraints = &.{} };
+}
+
+/// The numbers of the schemas.
+pub const Schema = enum(u32) {
+    pg_catalog = 11,
+    public = 2200,
+    information_schema = 13_000,
+};
+
+/// The number of the role that every database has.
+pub const owner = 10;
+/// The name of that role, and of the database.
+pub const own_name = "silica";
+
+pub const Relation = struct {
+    number: u32,
+    name: []const u8,
+    schema: Schema = .public,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        table: *const TableInfo,
+        index: Index,
+        view: *const View,
+        sequence: *const Counter,
+        /// One of the tables of the system.
+        system: *const system_tables.Table,
+        system_view: *const system_views.View,
+    };
+
+    pub const Index = struct { table: *const TableInfo, table_number: u32, info: *const IndexInfo };
+};
+
+pub const View = struct {
+    info: Catalog.ViewInfo,
+    columns: []const typing.Column,
+};
+
+pub const Counter = struct { name: []const u8, sequence: Sequence };
+
+/// A type that CREATE TYPE has made.
+pub const EnumType = struct { number: u32, array: u32, enumeration: *const Enumeration };
+
+pub const Function = struct { number: u32, info: Catalog.FunctionInfo };
+
+/// The objects of a database as one statement sees them. A session keeps it for the next statement,
+/// and whoever reads rows of it holds it.
+pub const Snapshot = struct {
+    db: *Database,
+    arena: std.heap.ArenaAllocator,
+    /// Reads the same as the one of `db`, but gives what it reads to the arena.
+    catalog: Catalog,
+    version: Version,
+    user_count: u32 = 1,
+    relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
+    relation_numbers: std.StringHashMapUnmanaged(u32) = .empty,
+    types: std.AutoArrayHashMapUnmanaged(u32, EnumType) = .empty,
+    type_numbers: std.StringHashMapUnmanaged(u32) = .empty,
+    functions: std.AutoArrayHashMapUnmanaged(u32, Function) = .empty,
+    roles: std.AutoArrayHashMapUnmanaged(u32, Catalog.RoleInfo) = .empty,
+    /// The numbers of the objects by their kinds and names.
+    numbers: std.StringHashMapUnmanaged(u32) = .empty,
+    /// No two objects have the same number.
+    taken: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    rows: std.EnumArray(system_tables.Id, ?[]const []const Value) = .initFill(null),
+
+    /// Says whether the catalog is as it was.
+    const Version = union(enum) {
+        commit: u64,
+        change: struct { transaction: u64, count: u64 },
+        /// Nobody can tell.
+        unknown,
+
+        fn now(pages: *const Pages) Version {
+            return switch (pages.source) {
+                .lease => |lease| .{ .commit = lease.snapshot.lsn },
+                .idle, .transaction => if (!pages.is_writing) .unknown else .{ .change = .{
+                    .transaction = pages.transaction_count,
+                    .count = pages.schema_change_count,
+                } },
+            };
+        }
+
+        fn isSame(a: Version, b: Version) bool {
+            return a != .unknown and std.meta.eql(a, b);
+        }
+    };
+
+    /// The one for the pages that `db` reads now. The caller has to `release` it.
+    pub fn open(db: *Database) EngineError!*Snapshot {
+        const version: Version = .now(db.pages);
+        if (db.system_snapshot) |known| {
+            // The settings can change without the catalog.
+            const has_settings = known.rows.get(.pg_settings) != null;
+            if (known.version.isSame(version) and !has_settings) return known.share();
+            db.system_snapshot = null;
+            known.release();
+        }
+        const self = try db.allocator.create(Snapshot);
+        self.* = .{
+            .db = db,
+            .arena = .init(db.allocator),
+            .catalog = undefined,
+            .version = version,
+        };
+        errdefer self.release();
+        self.catalog = .open(self.arena.allocator(), db.pages);
+        try self.read();
+        db.system_snapshot = self.share();
+        return self;
+    }
+
+    fn share(self: *Snapshot) *Snapshot {
+        self.user_count += 1;
+        return self;
+    }
+
+    pub fn release(self: *Snapshot) void {
+        self.user_count -= 1;
+        if (self.user_count > 0) return;
+        const gpa = self.arena.child_allocator;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    /// The rows of a table of the system.
+    pub fn rowsOf(self: *Snapshot, id: system_tables.Id) EngineError![]const []const Value {
+        if (self.rows.get(id)) |known| return known;
+        const rows = try system_rows.make(self, id);
+        self.rows.set(id, rows);
+        return rows;
+    }
+
+    // ── Numbers ──
+
+    /// The number of an object that a statement has made. It follows from the name, so that it is
+    /// the same in the next statement, in another session and after a restart.
+    pub fn numberFor(
+        self: *Snapshot,
+        kind: []const u8,
+        first: []const u8,
+        second: []const u8,
+    ) Allocator.Error!u32 {
+        const arena = self.arena.allocator();
+        const key = try std.mem.join(arena, "\x00", &.{ kind, first, second });
+        const known = try self.numbers.getOrPut(arena, key);
+        if (known.found_existing) return known.value_ptr.*;
+        // Some programs read the numbers as an INTEGER.
+        const count = std.math.maxInt(i32) - number_min;
+        var place = std.hash.Fnv1a_32.hash(key) % count;
+        while (true) : (place = (place + 1) % count) {
+            const entry = try self.taken.getOrPut(arena, number_min + place);
+            if (!entry.found_existing) break;
+        }
+        known.value_ptr.* = number_min + place;
+        return known.value_ptr.*;
+    }
+
+    /// PostgreSQL has its own objects below.
+    const number_min = 16_384;
+
+    // ── Reading the catalog ──
+
+    fn read(self: *Snapshot) EngineError!void {
+        for (&system_tables.tables) |*table| {
+            try self.addRelation(.{
+                .number = table.number,
+                .name = table.name(),
+                .schema = .pg_catalog,
+                .kind = .{ .system = table },
+            });
+        }
+        for (system_views.views.values()) |*view| {
+            try self.addRelation(.{
+                .number = try self.numberFor("system view", view.name, ""),
+                .name = view.name,
+                .schema = .pg_catalog,
+                .kind = .{ .system_view = view },
+            });
+        }
+        self.readAll() catch |err| return Database.catalogError(err);
+    }
+
+    fn readAll(self: *Snapshot) !void {
+        const own_catalog = &self.catalog;
+        const arena = self.arena.allocator();
+        for (try own_catalog.listEntries(arena, .type)) |entry| try self.addType(entry.name);
+        for (try own_catalog.listEntries(arena, .table)) |entry| try self.addTable(entry.name);
+        for (try own_catalog.listEntries(arena, .sequence)) |entry| {
+            const counter = try arena.create(Counter);
+            counter.* = .{ .name = entry.name, .sequence = try .read(entry.value) };
+            try self.addSequence(counter);
+        }
+        for (try own_catalog.listEntries(arena, .function)) |entry| {
+            const number = try self.numberFor("function", entry.name, "");
+            const info = try own_catalog.getFunction(entry.name);
+            try self.functions.put(arena, number, .{ .number = number, .info = info });
+        }
+        for (try own_catalog.listEntries(arena, .role)) |entry| {
+            const number = try self.numberFor("role", entry.name, "");
+            try self.roles.put(arena, number, try own_catalog.getRole(entry.name));
+        }
+        for (try own_catalog.listEntries(arena, .view)) |entry| try self.addView(entry.name);
+    }
+
+    fn addRelation(self: *Snapshot, relation: Relation) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        try self.relations.putNoClobber(arena, relation.number, relation);
+        // Of a table of the system and one of a user, a query finds the latter.
+        try self.relation_numbers.put(arena, relation.name, relation.number);
+    }
+
+    fn addNamed(self: *Snapshot, name: []const u8, kind: Relation.Kind) Allocator.Error!u32 {
+        const number = try self.numberFor("relation", name, "");
+        try self.addRelation(.{ .number = number, .name = name, .kind = kind });
+        return number;
+    }
+
+    fn addType(self: *Snapshot, name: []const u8) !void {
+        const arena = self.arena.allocator();
+        const number = try self.numberFor("type", name, "");
+        const array = try self.numberFor("type", name, "[]");
+        const found = try self.catalog.getEnumType(name);
+        try self.types.put(arena, number, .{
+            .number = number,
+            .array = array,
+            .enumeration = found,
+        });
+        try self.type_numbers.put(arena, name, number);
+    }
+
+    fn addTable(self: *Snapshot, name: []const u8) !void {
+        const arena = self.arena.allocator();
+        const table = try arena.create(TableInfo);
+        table.* = try self.catalog.getTable(name);
+        const number = try self.addNamed(name, .{ .table = table });
+        for (table.indexes) |*index| {
+            _ = try self.addNamed(index.index_name, .{ .index = .{
+                .table = table,
+                .table_number = number,
+                .info = index,
+            } });
+        }
+        for (table.columns) |*column| {
+            if (!column.flags.autoincrement or column.numbering.sequence.len > 0) continue;
+            // It has no entry of its own yet.
+            const found = try sequence.peek(self.db, arena, table, column);
+            const counter = try arena.create(Counter);
+            counter.* = .{ .name = found.name, .sequence = found.sequence };
+            counter.sequence.owner = .{ .table = table.name, .column = column.name };
+            try self.addSequence(counter);
+        }
+    }
+
+    fn addSequence(self: *Snapshot, counter: *const Counter) !void {
+        _ = try self.addNamed(counter.name, .{ .sequence = counter });
+    }
+
+    fn addView(self: *Snapshot, name: []const u8) !void {
+        const arena = self.arena.allocator();
+        const view = try arena.create(View);
+        var tree: ast.AstArena = .init(arena); // Goes with the arena.
+        view.* = .{
+            .info = try self.catalog.getView(name),
+            // Nobody can read a view whose table is gone.
+            .columns = typing.columnsOfView(&tree, self.db.typeSource(), name) catch |err|
+                if (err == error.OutOfMemory) return err else &.{},
+        };
+        _ = try self.addNamed(name, .{ .view = view });
+    }
+
+    // ── Finding objects ──
+
+    pub fn findRelation(self: *const Snapshot, name: []const u8) ?*const Relation {
+        const number = self.relation_numbers.get(name) orelse return null;
+        return self.relations.getPtr(number).?;
+    }
+
+    /// The number of a type, or 0 for none.
+    pub fn typeNumber(self: *const Snapshot, target: cast.Target) u32 {
+        if (system_types.numberOf(target)) |number| return number;
+        const found = target.modifier.enumeration orelse return 0;
+        const number = self.type_numbers.get(found.name) orelse return 0;
+        return if (target.column_type == .array) self.types.get(number).?.array else number;
+    }
+};

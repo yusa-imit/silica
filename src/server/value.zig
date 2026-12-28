@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const silica = @import("silica");
 const cast = silica.cast;
+const ObjectType = silica.catalog.ObjectType;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Value = silica.executor.Value;
@@ -29,10 +30,12 @@ pub const Error = cast.Error || error{
 pub const oid = struct {
     pub const boolean = 16;
     pub const bytea = 17;
+    pub const code = 18;
     pub const name = 19;
     pub const int8 = 20;
     pub const int2 = 21;
     pub const int4 = 23;
+    pub const regproc = 24;
     pub const text = 25;
     pub const object_id = 26;
     pub const json = 114;
@@ -60,7 +63,10 @@ const arrays = [_]struct { array: i32, element: i32 }{
     .{ .array = 1016, .element = oid.int8 },
     .{ .array = 1005, .element = oid.int2 },
     .{ .array = 1007, .element = oid.int4 },
+    .{ .array = 1002, .element = oid.code },
+    .{ .array = 1003, .element = oid.name },
     .{ .array = 1009, .element = oid.text },
+    .{ .array = 1028, .element = oid.object_id },
     .{ .array = 199, .element = oid.json },
     .{ .array = 1021, .element = oid.float4 },
     .{ .array = 1022, .element = oid.float8 },
@@ -83,13 +89,15 @@ pub fn oidOf(target: Target) i32 {
             0 => oid.int8,
             2 => oid.int2,
             4 => oid.int4,
-            else => unreachable,
+            else => oid.object_id,
         },
         .real => oid.float8,
         .text => switch (target.modifier.precision) {
             0 => oid.text,
             TypeModifier.varchar => oid.varchar,
             TypeModifier.character => oid.bpchar,
+            TypeModifier.name => oid.name,
+            TypeModifier.code => oid.code,
             else => unreachable,
         },
         // The number of an enum is one that no client knows, and most read it as a text.
@@ -126,14 +134,26 @@ pub fn typeOf(type_oid: i32) Target {
     switch (type_oid) {
         oid.int2 => return .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
         oid.int4 => return .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
+        oid.object_id => return .{
+            .column_type = .integer,
+            .modifier = .{ .precision = @backingInt(ObjectType.oid) },
+        },
+        oid.name => return .{
+            .column_type = .text,
+            .modifier = .{ .precision = TypeModifier.name },
+        },
+        oid.code => return .{
+            .column_type = .text,
+            .modifier = .{ .precision = TypeModifier.code },
+        },
         else => {},
     }
     return .{ .column_type = switch (type_oid) {
         oid.boolean => .boolean,
         oid.bytea => .blob,
-        oid.int8, oid.object_id => .integer,
+        oid.int8 => .integer,
         oid.float4, oid.float8 => .real,
-        oid.text, oid.varchar, oid.bpchar, oid.name => .text,
+        oid.text, oid.varchar, oid.bpchar => .text,
         oid.date => .date,
         oid.time => .time,
         oid.timestamp => .timestamp,
@@ -151,26 +171,13 @@ pub fn typeOf(type_oid: i32) Target {
 
 /// The number that PostgreSQL has for the limits of a type, `pg_attribute.atttypmod`. -1 for none.
 pub fn modifierOf(target: Target) i32 {
-    const modifier = target.modifier;
-    const kind = if (target.column_type == .array) modifier.element else target.column_type;
-    const header = 4; // PostgreSQL counts the bytes of the length of a value.
-    return switch (kind) {
-        .text => if (modifier.length > 0) @intCast(header + modifier.length) else -1,
-        .numeric => if (modifier.precision > 0)
-            header + (@as(i32, modifier.precision) << 16 | modifier.scale)
-        else
-            -1,
-        .time, .timestamp, .timestamptz => if (modifier.precision > 0) modifier.scale else -1,
-        // The upper half says that it can have all units.
-        .interval => if (modifier.precision > 0) 0x7fff << 16 | @as(i32, modifier.scale) else -1,
-        else => -1,
-    };
+    return silica.system_types.limitsOf(target);
 }
 
 /// How many bytes a value has in memory in PostgreSQL, or -1 if that differs.
 pub fn sizeOf(type_oid: i32) i16 {
     return switch (type_oid) {
-        oid.boolean => 1,
+        oid.boolean, oid.code => 1,
         oid.int2 => 2,
         oid.int4, oid.float4, oid.date, oid.object_id => 4,
         oid.int8, oid.float8, oid.time, oid.timestamp, oid.timestamptz => 8,
@@ -250,7 +257,7 @@ fn writeBinary(
             0 => try writer.writeInt(i64, integer, .big),
             2 => try writer.writeInt(i16, @intCast(integer), .big), // `fit` has looked.
             4 => try writer.writeInt(i32, @intCast(integer), .big),
-            else => unreachable,
+            else => try writer.writeInt(u32, @intCast(integer), .big),
         },
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),

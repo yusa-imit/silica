@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const catalog = @import("catalog.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
 const tokenizer = @import("tokenizer.zig");
 const TokenType = tokenizer.TokenType;
@@ -51,6 +52,12 @@ pub const DataType = enum {
     type_smallserial,
     type_real,
     type_char,
+    /// One whose values number the objects of the catalog, such as `oid` and `regclass`. The
+    /// precision is a `catalog.ObjectType`.
+    type_object,
+    /// `name` and `"char"`, the types of the names and the codes in the catalog.
+    type_name,
+    type_code,
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
@@ -358,6 +365,12 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_smallint, .type_smallserial => "int2",
         .type_double => "float8",
         .type_real => "float4",
+        .type_name => "name",
+        .type_code => "char",
+        .type_object => object: {
+            const object: catalog.ObjectType = @fromBackingInt(conversion.modifier.precision);
+            break :object @tagName(object);
+        },
         .type_blob => "bytea",
         .type_boolean => "bool",
         .type_decimal => "numeric",
