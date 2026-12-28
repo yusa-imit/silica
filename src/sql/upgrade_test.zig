@@ -49,11 +49,13 @@ const Fixture = struct {
         errdefer arena.deinit();
         const directory = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
         const path = try std.fs.path.join(arena.allocator(), &.{ directory, "old.db" });
+        // An arena that was copied does not free what the first one takes after that.
+        const kept_path = try std.mem.concat(arena.allocator(), u8, &.{ path, "-v1" });
         const self: Fixture = .{
             .tmp = tmp,
             .arena = arena,
             .path = path,
-            .kept_path = try std.mem.concat(arena.allocator(), u8, &.{ path, "-v1" }),
+            .kept_path = kept_path,
         };
         try self.writeOldFiles(files);
         return self;
