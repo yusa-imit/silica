@@ -634,9 +634,13 @@ fn setType(
         column.default_expr = try castFrom(db, arena, old, column.default_expr);
         column.generated_expr = try castFrom(db, arena, old, column.generated_expr);
     }
+    if (column.numbering.identity != null) {
+        const sequence_type = sequence.typeFor(to);
+        _ = try sequence.alterColumn(db, gpa, table, column, null, &.{ .type = sequence_type });
+    }
     column.column_type = to.column_type;
     column.modifier = to.modifier;
-    column.flags.has_modifier = !std.meta.eql(to.modifier, .{});
+    column.flags.has_modifier = to.modifier.needsEntry(to.column_type);
     return using;
 }
 

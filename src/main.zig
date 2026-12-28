@@ -105,6 +105,7 @@ pub const enumeration = @import("sql/enumeration.zig");
 pub const enum_type = @import("sql/enum_type.zig");
 pub const stored_text = @import("sql/stored_text.zig");
 pub const enum_type_test = @import("sql/enum_type_test.zig");
+pub const integer_test = @import("sql/integer_test.zig");
 pub const column_names = @import("sql/column_names.zig");
 pub const constraint_test = @import("sql/constraint_test.zig");
 pub const alter_table_test = @import("sql/alter_table_test.zig");

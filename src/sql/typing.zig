@@ -43,8 +43,21 @@ pub const Description = struct {
 
 const untyped: Target = .{ .column_type = .untyped };
 
+/// The type without limits. The INTEGER of that is a BIGINT.
 fn plain(column_type: ColumnType) Target {
     return .{ .column_type = column_type };
+}
+
+const bigint = plain(.integer);
+const integer = integerOf(4);
+
+/// The type of the numbers with so many bytes, see `TypeModifier.precision`.
+fn integerOf(bytes: u8) Target {
+    return .{ .column_type = .integer, .modifier = .{ .precision = bytes } };
+}
+
+fn typeOfNumber(number: i64) Target {
+    return if (std.math.cast(i32, number) != null) integer else bigint;
 }
 
 pub const Error = Allocator.Error || error{
@@ -75,6 +88,14 @@ pub const Source = struct {
 
 pub const WrongLabel = struct { text: []const u8, type_name: []const u8 };
 
+/// The types that a statement has from outside.
+pub const Known = struct {
+    /// The columns that a query can read beside those of its tables.
+    outer: []const Column = &.{},
+    /// Those of the parameters, as far as they are known. The others get theirs here.
+    parameters: []Target = &.{},
+};
+
 /// `arena` owns the result. `parameters` has the types that the client gives, and gets the ones
 /// that the statement gives.
 pub fn describe(
@@ -100,13 +121,12 @@ pub fn describe(
 /// statement runs, because the value does not know its type. So `has_enums` has to tell whether a
 /// table of the statement can have such a column.
 ///
-/// `outer` has the columns that a query can read beside those of its tables. `arena` owns what is
-/// new.
+/// `arena` owns what is new.
 pub fn shareTypes(
     arena: *ast.AstArena,
     source: Source,
     stmt: ast.Stmt,
-    outer: []const Column,
+    known: Known,
     has_enums: bool,
 ) Error!ast.Stmt {
     if (!has_enums and !rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
@@ -114,9 +134,9 @@ pub fn shareTypes(
     var typing: Typing = .{
         .arena = arena,
         .source = source,
-        .parameters = &.{},
+        .parameters = known.parameters,
         .shared = &shared,
-        .outer = .{ .columns = outer },
+        .outer = .{ .columns = known.outer },
     };
     _ = try typing.statement(stmt);
     return rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
@@ -171,12 +191,17 @@ const SharedPlaces = struct {
         switch (expr.*) {
             .case_expr, .array_constructor => return true,
             .cast => |conversion| if (conversion.modifier.enumeration != null) return true,
-            .binary_op => |binary| if (binary.op == .concat) return true,
+            .binary_op => |binary| switch (binary.op) {
+                .concat, .left_shift, .right_shift => return true,
+                else => {},
+            },
             .function_call => |call| {
                 if (isShared(call.name) or isNullIf(call.name)) return true;
-                if (enum_functions.has(call.name)) return true;
+                if (enum_functions.has(call.name) or isSum(call.name)) return true;
             },
-            .window_function => |call| if (takesDefault(call.name)) return true,
+            .window_function => |call| {
+                if (takesDefault(call.name) or isSum(call.name)) return true;
+            },
             else => {},
         }
         return null;
@@ -193,6 +218,11 @@ const SharedPlaces = struct {
         return false;
     }
 
+    /// The sum of a BIGINT is a NUMERIC, which divides in another way.
+    fn isSum(name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(name, "sum");
+    }
+
     fn isNullIf(name: []const u8) bool {
         return std.ascii.eqlIgnoreCase(name, "nullif");
     }
@@ -207,8 +237,9 @@ const SharedPlaces = struct {
 const Shared = struct {
     arena: Allocator,
     exprs: std.AutoHashMapUnmanaged(*const Expr, ast.TypeName) = .empty,
-    /// The function for each `||` with an array. A NULL is an element or an array, by its type.
-    joins: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The function for an operator that depends on the types beside it: a `||` with an array,
+    /// where a NULL is an element or an array, and a `<<` or `>>` of less than eight bytes.
+    operators: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
     /// The calls of `enum_range` and its like. Their arguments can be NULL and only have a type.
     ranges: std.AutoHashMapUnmanaged(*const Expr, *const Enumeration) = .empty,
@@ -293,7 +324,7 @@ const Shared = struct {
             "array_append"
         else
             "array_cat";
-        try self.joins.put(self.arena, join, name);
+        try self.operators.put(self.arena, join, name);
     }
 
     fn addSet(
@@ -313,10 +344,10 @@ const Shared = struct {
         try self.sets.put(self.arena, operation, types);
     }
 
-    /// Puts a CAST around the values that change, and a function in the place of a `||`.
+    /// Puts a CAST around the values that change, and a function in the place of some operators.
     pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
         const copy = try rewrite.children(self.arena, self, from);
-        if (self.joins.get(from)) |name| {
+        if (self.operators.get(from)) |name| {
             const sides = [_]*const Expr{ copy.binary_op.left, copy.binary_op.right };
             const call = try self.arena.create(Expr);
             const arguments = try self.arena.dupe(*const Expr, &sides);
@@ -435,14 +466,14 @@ const Typing = struct {
                     .columns = try self.changedColumns(update.table, update.alias, update.from),
                 };
                 try self.assign(update.assignments, &scope);
-                if (update.where) |where| try self.want(where, &scope, .boolean);
+                if (update.where) |where| try self.want(where, &scope, plain(.boolean));
                 return self.returning(update.returning, &scope);
             },
             .delete => |delete| {
                 const scope: Scope = .{
                     .columns = try self.changedColumns(delete.table, delete.alias, delete.using),
                 };
-                if (delete.where) |where| try self.want(where, &scope, .boolean);
+                if (delete.where) |where| try self.want(where, &scope, plain(.boolean));
                 return self.returning(delete.returning, &scope);
             },
             .merge => |merge| {
@@ -494,7 +525,7 @@ const Typing = struct {
                 .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
             };
             try self.assign(clause.assignments, &both);
-            if (clause.where) |where| try self.want(where, &both, .boolean);
+            if (clause.where) |where| try self.want(where, &both, plain(.boolean));
         }
         return self.returning(insert.returning, &scope);
     }
@@ -526,9 +557,9 @@ const Typing = struct {
         const both: Scope = .{
             .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
         };
-        try self.want(merge.on, &both, .boolean);
+        try self.want(merge.on, &both, plain(.boolean));
         for (merge.when_clauses) |clause| {
-            if (clause.extra_cond) |condition| try self.want(condition, &both, .boolean);
+            if (clause.extra_cond) |condition| try self.want(condition, &both, plain(.boolean));
             switch (clause.action) {
                 .delete, .nothing => {},
                 .update => |update| try self.assign(update.assignments, &both),
@@ -573,7 +604,7 @@ const Typing = struct {
 
         const columns = try self.outputs(stmt.columns, &scope);
         for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
-            try self.want(condition orelse continue, &scope, .boolean);
+            try self.want(condition orelse continue, &scope, plain(.boolean));
         }
         for (stmt.distinct_on) |key| _ = try self.typeOf(key, &scope);
         _ = try self.typesOf(stmt.group_by, &scope);
@@ -589,7 +620,7 @@ const Typing = struct {
         }
         for (stmt.order_by) |item| _ = try self.typeOf(item.expr, &scope);
         for ([_]?*const Expr{ stmt.limit, stmt.offset }) |count| {
-            try self.want(count orelse continue, &scope, .integer);
+            try self.want(count orelse continue, &scope, bigint);
         }
 
         const operation = stmt.set_operation orelse return columns;
@@ -721,7 +752,7 @@ const Typing = struct {
                 try self.shareColumns(using, scope.columns, columns)
             else
                 try std.mem.concat(arena, Column, &.{ scope.columns, columns });
-            if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
+            if (join.on_condition) |condition| try self.want(condition, &scope, plain(.boolean));
         }
         return scope.columns;
     }
@@ -982,9 +1013,9 @@ const Typing = struct {
     // ── Expressions ──
 
     /// Look through a value that has to be of a type. If it is a parameter, it gets this type.
-    fn want(self: *Typing, expr: *const Expr, scope: *const Scope, wanted: ColumnType) Error!void {
+    fn want(self: *Typing, expr: *const Expr, scope: *const Scope, wanted: Target) Error!void {
         _ = try self.typeOf(expr, scope);
-        self.giveParameter(expr, plain(wanted));
+        self.giveParameter(expr, wanted);
     }
 
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
@@ -1105,7 +1136,7 @@ const Typing = struct {
 
     fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
         switch (expr.*) {
-            .integer_literal => return plain(.integer),
+            .integer_literal => |number| return typeOfNumber(number),
             .float_literal => return plain(.real),
             .numeric_literal => return plain(.numeric),
             .blob_literal => return plain(.blob),
@@ -1117,19 +1148,27 @@ const Typing = struct {
             },
             .paren => |inner| return self.typeOf(inner, scope),
             .unary_op => |unary| switch (unary.op) {
-                .negate => return self.typeOf(unary.operand, scope),
+                .negate => {
+                    const operand = try self.typeOf(unary.operand, scope);
+                    // The lowest INTEGER is a number that has no positive one beside it.
+                    if (unary.operand.* != .integer_literal) return operand;
+                    return typeOfNumber(-unary.operand.integer_literal);
+                },
                 .not => {
-                    try self.want(unary.operand, scope, .boolean);
+                    try self.want(unary.operand, scope, plain(.boolean));
                     return plain(.boolean);
                 },
                 .bitwise_not => {
-                    try self.want(unary.operand, scope, .integer);
-                    return plain(.integer);
+                    try self.want(unary.operand, scope, integer);
+                    return self.typeOf(unary.operand, scope);
                 },
             },
             .binary_op => |binary| {
-                if (binary.op == .concat) return self.joinType(expr, scope);
-                return self.operatorType(binary.op, binary.left, binary.right, scope);
+                return switch (binary.op) {
+                    .concat => self.joinType(expr, scope),
+                    .left_shift, .right_shift => self.shiftType(expr, scope),
+                    else => self.operatorType(binary.op, binary.left, binary.right, scope),
+                };
             },
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
@@ -1149,19 +1188,19 @@ const Typing = struct {
                 return arrayOf(if (columns.len > 0) columns[0].type else untyped);
             },
             .function_call => |call| {
-                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
+                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
-                return self.functionType(call.name, call.args, scope);
+                return self.callType(expr, call.name, call.args, scope);
             },
             .window_function => |call| {
-                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
+                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 _ = try self.typesOf(call.partition_by, scope);
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
-                return self.functionType(call.name, call.args, scope);
+                return self.callType(expr, call.name, call.args, scope);
             },
             .ordered_set_agg => |call| {
-                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
+                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 _ = try self.typesOf(call.args, scope);
                 const key = if (call.order_by.len > 0)
                     try self.typeOf(call.order_by[0].expr, scope)
@@ -1173,7 +1212,7 @@ const Typing = struct {
             .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
-                try self.want(subscript.index, scope, .integer);
+                try self.want(subscript.index, scope, integer);
                 return elementOf(array);
             },
             .row_constructor => |values| {
@@ -1211,10 +1250,10 @@ const Typing = struct {
             },
             .is_null => |is_null| _ = try self.typeOf(is_null.expr, scope),
             .is_distinct_from => |two| _ = try self.oneType(&.{ two.left, two.right }, scope),
-            .is_json => |is_json| try self.want(is_json.expr, scope, .text),
+            .is_json => |is_json| try self.want(is_json.expr, scope, plain(.text)),
             .like => |like| {
-                try self.want(like.expr, scope, .text);
-                try self.want(like.pattern, scope, .text);
+                try self.want(like.expr, scope, plain(.text));
+                try self.want(like.pattern, scope, plain(.text));
             },
             .exists => |exists| _ = try self.query(exists.subquery, scope),
             inline .any, .all => |each| {
@@ -1273,6 +1312,26 @@ const Typing = struct {
         return plain(joined);
     }
 
+    /// The type of `left << right` or `left >> right`, which is the one of the left side. It says
+    /// which bits there are.
+    fn shiftType(self: *Typing, shift: *const Expr, scope: *const Scope) Error!Target {
+        const left = shift.binary_op.left;
+        try self.want(shift.binary_op.right, scope, integer);
+        try self.want(left, scope, integer);
+        const target = withoutLimits(try self.typeOf(left, scope));
+        const is_left = shift.binary_op.op == .left_shift;
+        const shared = self.shared orelse return target;
+        if (target.column_type != .integer) return target;
+        const name = switch (target.modifier.precision) {
+            0 => return target,
+            2 => if (is_left) "int2shl" else "int2shr",
+            4 => if (is_left) "int4shl" else "int4shr",
+            else => unreachable,
+        };
+        try shared.operators.put(shared.arena, shift, name);
+        return target;
+    }
+
     fn operatorType(
         self: *Typing,
         op: ast.BinaryOp,
@@ -1285,8 +1344,8 @@ const Typing = struct {
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
-                if (besideParameter(op, b.column_type)) |target| self.giveParameter(left, target);
-                if (besideParameter(op, a.column_type)) |target| self.giveParameter(right, target);
+                if (besideParameter(op, b)) |target| self.giveParameter(left, target);
+                if (besideParameter(op, a)) |target| self.giveParameter(right, target);
                 return arithmeticType(op, a, b);
             },
             .equal,
@@ -1308,11 +1367,12 @@ const Typing = struct {
                 return plain(.boolean);
             },
             .concat => unreachable, // `joinType` has it.
-            .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
-                self.giveParameter(left, plain(.integer));
-                self.giveParameter(right, plain(.integer));
-                return plain(.integer);
+            .bitwise_and, .bitwise_or => {
+                self.giveParameter(left, if (isTyped(b)) b else integer);
+                self.giveParameter(right, if (isTyped(a)) a else integer);
+                return withoutLimits(common(a, b));
             },
+            .left_shift, .right_shift => unreachable, // `shiftType` has them.
             .json_extract, .json_path_extract => {
                 return plain(if (a.column_type == .jsonb) .jsonb else .json);
             },
@@ -1366,16 +1426,21 @@ const Typing = struct {
                 continue;
             }
             const target = argument.typeOfText(.untyped) orelse continue;
-            if (target.column_type != .array) self.giveParameter(arg, target);
+            switch (target.column_type) {
+                .array => {},
+                .integer => self.giveParameter(arg, integer),
+                else => self.giveParameter(arg, target),
+            }
         }
     }
 
     /// NULLIF compares its arguments with `=` and gives the left side of that: NULLIF(1, 2.5) is a
-    /// NUMERIC, and NULLIF('1', 2) an INTEGER.
+    /// NUMERIC, and NULLIF('1', 2) an INTEGER. A SMALLINT can be compared with a BIGINT as it is.
     fn nullIfType(self: *Typing, args: []const *const Expr, scope: *const Scope) Error!Target {
         const own = try self.typesOf(args, scope);
         const left, const right = .{ own[0], own[1] };
-        const has_numbers = isNumber(left.column_type) and isNumber(right.column_type);
+        const has_numbers = isNumber(left.column_type) and isNumber(right.column_type) and
+            left.column_type != right.column_type;
         const target = if (has_numbers or !isTyped(left)) common(left, right) else left;
         try checkComparable(left, right);
         if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
@@ -1387,6 +1452,23 @@ const Typing = struct {
         .{ "current_setting", &.{ .text, .boolean } },
         .{ "set_config", &.{ .text, .text, .boolean } },
     });
+
+    /// The type of a call of a function, an aggregate or a window function.
+    fn callType(
+        self: *Typing,
+        call: *const Expr,
+        name: []const u8,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        const target = try self.functionType(name, args, scope);
+        const shared = self.shared orelse return target;
+        if (target.column_type == .numeric and SharedPlaces.isSum(name)) {
+            // The sum of whole numbers is one, until the statement needs the NUMERIC.
+            try shared.exprs.put(shared.arena, call, target.toAst().?);
+        }
+        return target;
+    }
 
     fn functionType(
         self: *Typing,
@@ -1405,7 +1487,7 @@ const Typing = struct {
         if (args.len == 2 and SharedPlaces.isNullIf(name)) return self.nullIfType(args, scope);
         if (result == .common) return self.oneType(args, scope);
         if (args.len == 3 and SharedPlaces.takesDefault(name)) {
-            try self.want(args[1], scope, .integer);
+            try self.want(args[1], scope, integer);
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
         const types = try self.typesOf(args, scope);
@@ -1426,6 +1508,10 @@ const Typing = struct {
             },
             .second => if (types.len > 1) types[1] else untyped,
             .element_of_first => elementOf(first),
+            .sum => switch (first.column_type) {
+                .integer => if (first.modifier.precision == 0) plain(.numeric) else bigint,
+                else => first,
+            },
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
             .truncated => {
                 const time = if (types.len > 1) types[1].column_type else .untyped;
@@ -1433,8 +1519,8 @@ const Typing = struct {
             },
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
-            .integer_array => arrayOf(plain(.integer)),
-            .plain => |column_type| plain(column_type),
+            .integer_array => arrayOf(integer),
+            .plain => |target| target,
         };
     }
 };
@@ -1462,17 +1548,21 @@ fn isNumber(column_type: ColumnType) bool {
 }
 
 fn arrayOf(element: Target) Target {
+    const is_integer = element.column_type == .integer;
     return .{ .column_type = .array, .modifier = .{
         .element = element.column_type,
+        .precision = if (is_integer) element.modifier.precision else 0,
         .enumeration = element.modifier.enumeration,
     } };
 }
 
+/// How many bytes an INTEGER has says which type it is, and is no limit here.
 fn withoutLimits(target: Target) Target {
     return .{
         .column_type = target.column_type,
         .modifier = .{
             .element = target.modifier.element,
+            .precision = if (target.hasIntegers()) target.modifier.precision else 0,
             .enumeration = target.modifier.enumeration,
         },
     };
@@ -1493,6 +1583,11 @@ fn joinedArray(a: Target, b: Target) Target {
 fn common(a: Target, b: Target) Target {
     if (!isTyped(a)) return b;
     if (!isTyped(b) or std.meta.eql(a, b)) return a;
+    if (a.hasIntegers() and b.hasIntegers() and a.column_type == b.column_type) {
+        const is_wider = a.modifier.precision == 0 or
+            (b.modifier.precision != 0 and a.modifier.precision > b.modifier.precision);
+        return if (is_wider) a else b;
+    }
     if (a.column_type == b.column_type) return withoutLimits(a);
     if (isNumber(a.column_type) and isNumber(b.column_type)) {
         for ([_]ColumnType{ .real, .numeric }) |wider| {
@@ -1541,8 +1636,9 @@ fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
 
 /// The type of a parameter beside a value of a type, as in PostgreSQL. Null for a date plus
 /// something, which can be a number or an interval.
-fn besideParameter(op: ast.BinaryOp, column_type: ColumnType) ?Target {
-    if (isNumber(column_type)) return plain(column_type);
+fn besideParameter(op: ast.BinaryOp, beside: Target) ?Target {
+    const column_type = beside.column_type;
+    if (isNumber(column_type)) return withoutLimits(beside);
     if (op != .add and op != .subtract) {
         return if (column_type == .interval and op != .modulo) plain(.real) else null;
     }
@@ -1573,7 +1669,7 @@ fn sumType(left: ColumnType, right: ColumnType) ?Target {
 fn differenceType(left: ColumnType, right: ColumnType) Target {
     return switch (left) {
         .date => switch (right) {
-            .date, .untyped => plain(.integer),
+            .date, .untyped => integer,
             .integer => plain(.date),
             .timestamp, .timestamptz => plain(.interval),
             .time, .interval => plain(.timestamp),
@@ -1587,7 +1683,7 @@ fn differenceType(left: ColumnType, right: ColumnType) Target {
         .time => if (right == .interval) plain(.time) else plain(.interval),
         .interval => plain(.interval),
         else => switch (right) {
-            .date => plain(.integer),
+            .date => integer,
             .timestamp, .timestamptz, .time, .interval => plain(.interval),
             else => untyped,
         },
@@ -1617,7 +1713,7 @@ fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) T
 }
 
 const Result = union(enum) {
-    plain: ColumnType,
+    plain: Target,
     /// The type of the first argument, or of the second one.
     first,
     second,
@@ -1626,6 +1722,8 @@ const Result = union(enum) {
     rounded,
     /// REAL and INTERVAL have an average of their own type. The one of other numbers is NUMERIC.
     average,
+    /// The sum of a BIGINT is a NUMERIC, and that of the smaller ones a BIGINT.
+    sum,
     /// The type that all arguments get.
     common,
     /// A part of a text or of bytes.
@@ -1638,27 +1736,30 @@ const Result = union(enum) {
 };
 
 fn gives(column_type: ColumnType) Result {
-    return .{ .plain = column_type };
+    return .{ .plain = plain(column_type) };
 }
+
+const gives_integer: Result = .{ .plain = integer };
+const gives_bigint: Result = .{ .plain = bigint };
 
 /// What a function gives. The ones that give what they find in a text are not here.
 const function_results = std.StaticStringMap(Result).initComptime(.{
     // Aggregates and window functions
     .{ "array_agg", .array_of_first },
     .{ "avg", .average },
-    .{ "bit_and", gives(.integer) },
-    .{ "bit_or", gives(.integer) },
+    .{ "bit_and", .first },
+    .{ "bit_or", .first },
     .{ "bool_and", gives(.boolean) },
     .{ "bool_or", gives(.boolean) },
     .{ "corr", gives(.real) },
-    .{ "count", gives(.integer) },
+    .{ "count", gives_bigint },
     .{ "covar_pop", gives(.real) },
     .{ "covar_samp", gives(.real) },
     .{ "cume_dist", gives(.real) },
-    .{ "dense_rank", gives(.integer) },
+    .{ "dense_rank", gives_bigint },
     .{ "every", gives(.boolean) },
     .{ "first_value", .first },
-    .{ "grouping", gives(.integer) },
+    .{ "grouping", gives_integer },
     .{ "json_agg", gives(.json) },
     .{ "jsonb_agg", gives(.jsonb) },
     .{ "jsonb_object_agg", gives(.jsonb) },
@@ -1669,24 +1770,24 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "max", .first },
     .{ "min", .first },
     .{ "nth_value", .first },
-    .{ "ntile", gives(.integer) },
+    .{ "ntile", gives_integer },
     .{ "percent_rank", gives(.real) },
-    .{ "rank", gives(.integer) },
+    .{ "rank", gives_bigint },
     .{ "regr_avgx", gives(.real) },
     .{ "regr_avgy", gives(.real) },
-    .{ "regr_count", gives(.integer) },
+    .{ "regr_count", gives_bigint },
     .{ "regr_intercept", gives(.real) },
     .{ "regr_r2", gives(.real) },
     .{ "regr_slope", gives(.real) },
     .{ "regr_sxx", gives(.real) },
     .{ "regr_sxy", gives(.real) },
     .{ "regr_syy", gives(.real) },
-    .{ "row_number", gives(.integer) },
+    .{ "row_number", gives_bigint },
     .{ "stddev", gives(.real) },
     .{ "stddev_pop", gives(.real) },
     .{ "stddev_samp", gives(.real) },
     .{ "string_agg", gives(.text) },
-    .{ "sum", .first },
+    .{ "sum", .sum },
     .{ "var_pop", gives(.real) },
     .{ "var_samp", gives(.real) },
     .{ "variance", gives(.real) },
@@ -1697,6 +1798,10 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "nullif", .first },
     // Numbers
     .{ "abs", .first },
+    .{ "int2shl", .first },
+    .{ "int2shr", .first },
+    .{ "int4shl", .first },
+    .{ "int4shr", .first },
     .{ "acos", gives(.real) },
     .{ "asin", gives(.real) },
     .{ "atan", gives(.real) },
@@ -1723,12 +1828,12 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "tan", gives(.real) },
     .{ "to_number", gives(.numeric) },
     .{ "trunc", .rounded },
-    .{ "width_bucket", gives(.integer) },
+    .{ "width_bucket", gives_integer },
     // Text
-    .{ "ascii", gives(.integer) },
+    .{ "ascii", gives_integer },
     .{ "btrim", gives(.text) },
-    .{ "char_length", gives(.integer) },
-    .{ "character_length", gives(.integer) },
+    .{ "char_length", gives_integer },
+    .{ "character_length", gives_integer },
     .{ "chr", gives(.text) },
     .{ "concat", gives(.text) },
     .{ "concat_ws", gives(.text) },
@@ -1737,18 +1842,18 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "format", gives(.text) },
     .{ "initcap", gives(.text) },
     .{ "left", gives(.text) },
-    .{ "length", gives(.integer) },
+    .{ "length", gives_integer },
     .{ "lower", gives(.text) },
     .{ "lpad", gives(.text) },
     .{ "ltrim", gives(.text) },
     .{ "md5", gives(.text) },
-    .{ "octet_length", gives(.integer) },
+    .{ "octet_length", gives_integer },
     .{ "overlay", gives(.text) },
     .{ "quote_ident", gives(.text) },
     .{ "quote_literal", gives(.text) },
     .{ "quote_nullable", gives(.text) },
-    .{ "regexp_count", gives(.integer) },
-    .{ "regexp_instr", gives(.integer) },
+    .{ "regexp_count", gives_integer },
+    .{ "regexp_instr", gives_integer },
     .{ "regexp_like", gives(.boolean) },
     .{ "regexp_match", .text_array },
     .{ "regexp_replace", gives(.text) },
@@ -1762,8 +1867,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "split_part", gives(.text) },
     .{ "starts_with", gives(.boolean) },
     .{ "string_to_array", .text_array },
-    .{ "strpos", gives(.integer) },
-    .{ "position", gives(.integer) },
+    .{ "strpos", gives_integer },
+    .{ "position", gives_integer },
     .{ "like_escape", gives(.text) },
     .{ "substr", .text_or_bytes },
     .{ "substring", .text_or_bytes },
@@ -1797,19 +1902,19 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "array_cat", .first },
     .{ "array_dims", gives(.text) },
     .{ "array_fill", .array_of_first },
-    .{ "array_length", gives(.integer) },
-    .{ "array_lower", gives(.integer) },
-    .{ "array_ndims", gives(.integer) },
-    .{ "array_position", gives(.integer) },
+    .{ "array_length", gives_integer },
+    .{ "array_lower", gives_integer },
+    .{ "array_ndims", gives_integer },
+    .{ "array_position", gives_integer },
     .{ "array_positions", .integer_array },
     .{ "array_prepend", .second },
     .{ "array_remove", .first },
     .{ "array_replace", .first },
     .{ "array_to_string", gives(.text) },
-    .{ "array_upper", gives(.integer) },
-    .{ "cardinality", gives(.integer) },
+    .{ "array_upper", gives_integer },
+    .{ "cardinality", gives_integer },
     // JSON
-    .{ "json_array_length", gives(.integer) },
+    .{ "json_array_length", gives_integer },
     .{ "json_build_array", gives(.json) },
     .{ "json_build_object", gives(.json) },
     .{ "json_extract_path", gives(.json) },
@@ -1825,7 +1930,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "json_strip_nulls", gives(.json) },
     .{ "json_typeof", gives(.text) },
     .{ "json_value", gives(.text) },
-    .{ "jsonb_array_length", gives(.integer) },
+    .{ "jsonb_array_length", gives_integer },
     .{ "jsonb_build_array", gives(.jsonb) },
     .{ "jsonb_build_object", gives(.jsonb) },
     .{ "jsonb_exists", gives(.boolean) },
@@ -1851,20 +1956,20 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "current_schema", gives(.text) },
     .{ "current_user", gives(.text) },
     .{ "gen_random_uuid", gives(.uuid) },
-    .{ "num_nonnulls", gives(.integer) },
-    .{ "num_nulls", gives(.integer) },
-    .{ "pg_database_size", gives(.integer) },
-    .{ "pg_table_size", gives(.integer) },
-    .{ "pg_total_relation_size", gives(.integer) },
+    .{ "num_nonnulls", gives_integer },
+    .{ "num_nulls", gives_integer },
+    .{ "pg_database_size", gives_bigint },
+    .{ "pg_table_size", gives_bigint },
+    .{ "pg_total_relation_size", gives_bigint },
     .{ "current_setting", gives(.text) },
     .{ "set_config", gives(.text) },
     .{ "pg_is_in_recovery", gives(.boolean) },
-    .{ "currval", gives(.integer) },
-    .{ "lastval", gives(.integer) },
-    .{ "nextval", gives(.integer) },
+    .{ "currval", gives_bigint },
+    .{ "lastval", gives_bigint },
+    .{ "nextval", gives_bigint },
     .{ "pg_get_serial_sequence", gives(.text) },
-    .{ "setval", gives(.integer) },
-    .{ "txid_current", gives(.integer) },
+    .{ "setval", gives_bigint },
+    .{ "txid_current", gives_bigint },
     .{ "typeof", gives(.text) },
     .{ "version", gives(.text) },
 });

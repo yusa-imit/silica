@@ -2188,12 +2188,13 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
 }
 
 fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
-    const is_shift_in_range = right >= 0 and right < 64;
+    // As PostgreSQL does it for a BIGINT on most machines. The smaller types have functions.
+    const distance: u6 = @truncate(@as(u64, @bitCast(right)));
     return switch (op) {
         .bitwise_and => left & right,
         .bitwise_or => left | right,
-        .left_shift => if (is_shift_in_range) left << @intCast(right) else 0,
-        .right_shift => if (is_shift_in_range) left >> @intCast(right) else 0,
+        .left_shift => left << distance,
+        .right_shift => left >> distance,
         else => unreachable, // The caller has only these four.
     };
 }

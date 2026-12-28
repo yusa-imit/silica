@@ -1,15 +1,15 @@
 """Random SQL in the dialect of Silica, and the same for PostgreSQL.
 
 A statement is a tree of nodes. Each node has the text for both databases, because the names of some
-types differ: an INTEGER of Silica is a BIGINT, a REAL a DOUBLE PRECISION, a BLOB a BYTEA. The tree
-also lets `smaller` find a short statement that still shows a difference.
+types differ: a REAL of Silica is a DOUBLE PRECISION, a BLOB a BYTEA. The tree also lets `smaller`
+find a short statement that still shows a difference.
 """
 
 import random
 import re
 
 TYPES = {
-    "integer": ("INTEGER", "BIGINT"),
+    "integer": ("BIGINT", "BIGINT"),
     "real": ("REAL", "DOUBLE PRECISION"),
     "numeric": ("NUMERIC", "NUMERIC"),
     "text": ("TEXT", "TEXT"),
@@ -19,7 +19,7 @@ TYPES = {
     "timestamptz": ("TIMESTAMPTZ", "TIMESTAMPTZ"),
     "time": ("TIME", "TIME"),
     "interval": ("INTERVAL", "INTERVAL"),
-    "integer[]": ("INTEGER[]", "BIGINT[]"),
+    "integer[]": ("BIGINT[]", "BIGINT[]"),
     "text[]": ("TEXT[]", "TEXT[]"),
     "jsonb": ("JSONB", "JSONB"),
     "mood": ("mood", "mood"),
@@ -181,9 +181,11 @@ RULES = {
         ("array_position({0}, {1})", ["text[]", "text"]),
         ("array_position({0}, {1})", ["mood[]", "label"]),
         ("({0} - {1})", ["date", "date"]),
-        ("CAST({0} AS INTEGER)", ["small_numeric"], "CAST({0} AS BIGINT)"),
-        ("CAST({0} AS INTEGER)", ["boolean"], "CAST(CAST({0} AS INT) AS BIGINT)"),
-        ("CAST({0} AS INTEGER)", ["small_real"], "CAST({0} AS BIGINT)"),
+        ("CAST({0} AS BIGINT)", ["small_numeric"]),
+        ("CAST({0} AS INTEGER)", ["boolean"]),
+        ("CAST({0} AS BIGINT)", ["small_real"]),
+        ("CAST({0} AS INTEGER)", ["small"]),
+        ("CAST({0} AS SMALLINT)", ["small"]),
         ("regexp_count({0}, {1})", ["text", "pattern"]),
         ("mod({0}, {1})", ["integer", "nonzero"]),
         ("(({0})[{1}])", ["integer[]", "int4"]),
@@ -507,9 +509,14 @@ AGGREGATES = {
 
 
 class Table:
-    def __init__(self, name, columns):
+    def __init__(self, name, columns, sizes=None):
         self.name = name
         self.columns = columns  # Pairs of a name and a type.
+        self.sizes = sizes or {}  # The types of the columns that have smaller integers.
+
+    def declared(self, name, kind, side):
+        """The type of a column, as CREATE TABLE has it."""
+        return self.sizes.get(name, TYPES[kind][side])
 
 
 class Generator:
@@ -834,11 +841,16 @@ class Generator:
             columns = [("id", "integer")]
             for i in range(self.random.randint(3, 6)):
                 columns.append((f"c{i}", self.random.choice(COLUMN_TYPES)))
-            table = Table(name, columns)
+            sizes = {
+                column: self.random.choice(["SMALLINT", "INTEGER"]) + kind.removeprefix("integer")
+                for column, kind in columns
+                if kind in ("integer", "integer[]") and self.random.random() < 0.5
+            }
+            table = Table(name, columns, sizes)
             extra = self.constraints(columns)
             texts = []
             for side in (0, 1):
-                parts = [f"{column} {TYPES[kind][side]}" for column, kind in columns]
+                parts = [f"{column} {table.declared(column, kind, side)}" for column, kind in columns]
                 parts[0] += " PRIMARY KEY"
                 texts.append(f"CREATE TABLE {name} ({', '.join(parts + extra)})")
             statements.append(Node("run", texts[0], (), texts[1]))
@@ -910,7 +922,10 @@ class Generator:
         table = self.random.choice(self.tables)
         columns = self.random.sample(table.columns[1:], self.random.randint(1, 3))
         scope = [Node(kind, name) for name, kind in table.columns]
-        values = [self.typed_expression(kind, 2, scope) for _, kind in columns]
+        values = [
+            self.fitting(table, name, self.typed_expression(kind, 2, scope))
+            for name, kind in columns
+        ]
         self.names += 1
         rule = self.random.choice(
             [
@@ -923,12 +938,21 @@ class Generator:
         texts = []
         for side in (0, 1):
             actions = [
-                f"ALTER {name} TYPE {TYPES[kind][side]} USING {{{i}}}"
+                f"ALTER {name} TYPE {table.declared(name, kind, side)} USING {{{i}}}"
                 for i, (name, kind) in enumerate(columns)
             ]
             actions.insert(0, rule)
             texts.append(f"ALTER TABLE {table.name} {', '.join(actions)}")
         return Node("run", texts[0], values, texts[1])
+
+    def fitting(self, table, name, value):
+        """The value for a column. Few of them are too large for it."""
+        size = table.sizes.get(name)
+        if size is None or self.random.random() < 0.02:
+            return value
+        if size.endswith("[]"):
+            return Node("fixed", "(CASE WHEN 1000 > ALL({0}) THEN {0} END)", [value])
+        return Node("fixed", "({0} % 1000)", [value])
 
     def row(self, table, number):
         values = []
@@ -936,7 +960,8 @@ class Generator:
             if name == "id":
                 values.append(Node("fixed", str(number)))
             else:
-                values.append(self.null(kind) if self.random.random() < 0.2 else self.literal(kind))
+                value = self.null(kind) if self.random.random() < 0.2 else self.literal(kind)
+                values.append(self.fitting(table, name, value))
         return Node("fixed", "(" + ", ".join("{%d}" % i for i in range(len(values))) + ")", values)
 
     def from_clause(self, depth):
@@ -1315,7 +1340,7 @@ class Generator:
         if style < 0.8:
             name, kind = self.random.choice(table.columns[1:])
             scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
-            parts.append(self.expression(kind, 1, scope))
+            parts.append(self.fitting(table, name, self.expression(kind, 1, scope)))
             text = (
                 f"UPDATE {table.name} SET {name} = {{{place}}} FROM {first}"
                 f" WHERE {first}.id = {table.name}.id RETURNING {table.name}.*"
@@ -1356,11 +1381,11 @@ class Generator:
         if self.random.random() < 0.3:
             return Node("run", f"DELETE FROM {target} USING {tables} WHERE {where}", conditions)
         columns = self.random.sample(table.columns[1:], self.random.randint(1, 2))
-        sets, values = self.assignments(columns, scope, len(conditions))
+        sets, values = self.assignments(table, columns, scope, len(conditions))
         text = f"UPDATE {target} SET {sets} FROM {tables} WHERE {where}"
         return Node("run", text, conditions + values)
 
-    def assignments(self, columns, scope, first):
+    def assignments(self, table, columns, scope, first):
         """The text behind SET, and its values. They begin at the place `first`."""
         names = [name for name, _ in columns]
         style = self.random.random()
@@ -1368,12 +1393,17 @@ class Generator:
             source, alias, inner = self.source()
             # Without a table, a name would mean a column of `source`.
             inner += [column for column in scope if "." in column.text]
-            values = [self.typed_expression(kind, 1, inner) for _, kind in columns]
+            values = [
+                self.fitting(table, name, self.typed_expression(kind, 1, inner))
+                for name, kind in columns
+            ]
             places = ", ".join("{%d}" % i for i in range(first, first + len(values)))
             query = f"SELECT {places} FROM {source.name} {alias} WHERE {alias}.id = "
             query += str(self.random.randint(1, 9))
             return f"({', '.join(names)}) = ({query})", values
-        values = [self.expression(kind, 2, scope) for _, kind in columns]
+        values = [
+            self.fitting(table, name, self.expression(kind, 2, scope)) for name, kind in columns
+        ]
         places = ["{%d}" % i for i in range(first, first + len(values))]
         if style < 0.3:
             return f"({', '.join(names)}) = ROW({', '.join(places)})", values
@@ -1389,7 +1419,7 @@ class Generator:
         )
         if choice < 0.35:
             columns = self.random.sample(table.columns[1:], self.random.randint(1, 2))
-            sets, values = self.assignments(columns, scope, 1)
+            sets, values = self.assignments(table, columns, scope, 1)
             text = f"UPDATE {table.name} SET {sets} WHERE {{0}}"
             return Node("run", text, [condition] + values)
         if choice < 0.5:
@@ -1399,7 +1429,9 @@ class Generator:
             names = ", ".join(name for name, _ in columns)
             source, alias, scope = self.source()
             place = self.random.choice([0, 3, 20])
-            values = [self.expression(kind, 2, scope) for _, kind in columns]
+            values = [
+                self.fitting(table, name, self.expression(kind, 2, scope)) for name, kind in columns
+            ]
             places = ", ".join("{%d}" % i for i in range(1, len(values) + 1))
             text = (
                 f"INSERT INTO {table.name} (id, {names}) SELECT {alias}.id + {place}, {places}"
@@ -1417,7 +1449,7 @@ class Generator:
             for table_name in (table.name, "excluded")
             for n, k in table.columns
         ]
-        children = [row, self.expression(kind, 1, scope)]
+        children = [row, self.fitting(table, name, self.expression(kind, 1, scope))]
         text += f" ON CONFLICT {key} DO UPDATE SET {name} = {{1}}"
         if self.random.random() < 0.3:
             text += " WHERE {2}"

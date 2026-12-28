@@ -190,7 +190,7 @@ def check_values(server):
             [("1", "it's 하나", "1.50", "2026-12-26 10:00:00"), ("2", '둘 \\ "', "-0.05", None)],
         )
         rows = client.query("SELECT id, name FROM v WHERE id = $1", 1, result_format=BINARY)
-        expect(rows, [((1).to_bytes(8, "big"), "it's 하나".encode())])
+        expect(rows, [((1).to_bytes(4, "big"), "it's 하나".encode())])
 
         client.prepare("by_id", "SELECT name FROM v WHERE id = $1")
         expect(client.execute("by_id", 1), [("it's 하나",)])

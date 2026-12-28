@@ -1929,7 +1929,7 @@ const Keys = struct {
 /// Example: "  id INTEGER PK" or "  name TEXT NOT NULL"
 fn formatColumnLabel(allocator: std.mem.Allocator, col: ColumnInfo, keys: Keys) ![]const u8 {
     const type_str = switch (col.column_type) {
-        .integer => "INTEGER",
+        .integer => silica.dump.integerName(col.modifier.precision),
         .real => "REAL",
         .text => "TEXT",
         .blob => "BLOB",
@@ -4705,6 +4705,7 @@ test "formatColumnLabel basic types and constraints" {
             .name = "id",
             .column_type = .integer,
             .flags = .{},
+            .modifier = .{ .precision = 4 },
         };
         const label = try formatColumnLabel(allocator, col, .{ .primary_key = true });
         defer allocator.free(label);

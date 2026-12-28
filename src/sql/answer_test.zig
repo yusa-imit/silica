@@ -62,7 +62,7 @@ pub const Session = struct {
         const types = try arena.allocator().alloc(cast.Target, parameters.len);
         for (types, parameters) |*to, parameter| to.* = .ofValue(parameter);
         const forecast = try self.db.describe(&arena, sql, types);
-        var statement = try self.db.prepare(allocator, sql);
+        var statement = try self.db.prepareFor(allocator, sql, types);
         defer statement.close();
         if (std.mem.startsWith(u8, sql, "SELECT")) {
             for (0..parameters.len) |i| try statement.bind(i, .null_value);
@@ -94,16 +94,21 @@ pub const Session = struct {
                 if (i > 0) try output.writer.writeByte('|');
                 try print(value, &output.writer);
                 try std.testing.expectEqualStrings(column.name, name);
-                try expectType(value, column.type.column_type);
+                try expectType(value, column.type);
             }
         }
         try std.testing.expectEqualStrings(answer, output.written());
     }
 
-    fn expectType(value: Value, expected: @FieldType(cast.Target, "column_type")) !void {
-        errdefer std.log.err("a value of the wrong type: {t} and not {t}", .{ value, expected });
-        if (value == .null_value or cast.isOfType(value, expected)) return;
-        if (expected == .untyped and value == .text) return;
+    fn expectType(value: Value, expected: cast.Target) !void {
+        const column_type = expected.column_type;
+        errdefer std.log.err("a value of the wrong type: {t} and not {t}", .{ value, column_type });
+        if (value == .integer and column_type == .integer) {
+            const kept = try cast.cast(allocator, value, expected, .assignment);
+            return kept.free(allocator);
+        }
+        if (value == .null_value or cast.isOfType(value, column_type)) return;
+        if (column_type == .untyped and value == .text) return;
         return error.UnexpectedType;
     }
 
@@ -988,12 +993,12 @@ test "values are stored with the type of their column" {
     try session.expectError(error.ValueOutOfRange, "INSERT INTO t (id, v) VALUES (2, 1234)");
     try session.expectError(
         error.ValueOutOfRange,
-        "INSERT INTO t (id, i) VALUES (2, 9223372036854775808)",
+        "INSERT INTO t (id, i) VALUES (2, 2147483648)",
     );
     try session.expect(
         "INSERT INTO t (id, i, v) VALUES (2, 2.5, 'ab   '), (3, -2.5, '한국어'), (4, " ++
-            "-9223372036854775808, 12) RETURNING id, i, v || '.'",
-        "2|3|ab .;3|-3|한국어.;4|-9223372036854775808|12.",
+            "-2147483648, 12) RETURNING id, i, v || '.'",
+        "2|3|ab .;3|-3|한국어.;4|-2147483648|12.",
     );
     try session.expectError(error.ValueOutOfRange, "UPDATE t SET v = 'abcd' WHERE id = 1");
     try session.expectError(error.InvalidValue, "UPDATE t SET i = 'x' WHERE id = 1");
@@ -1320,10 +1325,10 @@ test "RESTART sets the next number of a SERIAL column, and the last number is an
         "INSERT INTO t (a) VALUES (1), (2)",
         "ALTER TABLE t ALTER COLUMN id RESTART",
         "INSERT INTO t (a) VALUES (3)",
-        "INSERT INTO t VALUES (9223372036854775807, 4)",
+        "INSERT INTO t VALUES (2147483647, 4)",
     });
     defer session.deinit();
-    try session.expect("SELECT id FROM t ORDER BY a", "100;101;1;9223372036854775807");
+    try session.expect("SELECT id FROM t ORDER BY a", "100;101;1;2147483647");
     try session.expectError(error.ValueOutOfRange, "INSERT INTO t (a) VALUES (5)");
     try session.expectError(error.AnalysisError, "ALTER TABLE t ALTER COLUMN a RESTART WITH 5");
     try session.expectError(error.AnalysisError, "ALTER TABLE t ALTER COLUMN id RESTART WITH -5");

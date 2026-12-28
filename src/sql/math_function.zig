@@ -34,6 +34,10 @@ pub const functions = [_]Entry{
     .{ "degrees", ofReal(degrees) },
     .{ "exp", ofReal(exp) },
     .{ "floor", numeral(&.{.number}, 1, floor) },
+    .{ "int2shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i16)) },
+    .{ "int2shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
+    .{ "int4shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i32)) },
+    .{ "int4shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
     .{ "ln", ofReal(ln) },
     .{ "log", numeral(&.{ .number, .number }, 1, log) },
     .{ "mod", numeral(&.{ .decimal, .decimal }, 2, mod) },
@@ -82,6 +86,24 @@ fn ofReals(comptime function: fn (f64, f64) Error!f64) Function {
         }
     };
     return numeral(&.{ .number, .number }, 2, Wrapper.call);
+}
+
+// ── Bits ──
+
+/// `a << b` for a number of the type. Its bits go out at the left, and the lowest five bits of `b`
+/// say how far, as in PostgreSQL on most machines.
+fn shiftedLeft(comptime Int: type) fn ([]const Value) Error!Value {
+    return struct {
+        fn call(arguments: []const Value) Error!Value {
+            const distance: u5 = @truncate(@as(u64, @bitCast(arguments[1].integer)));
+            return .{ .integer = @as(Int, @truncate(arguments[0].integer << distance)) };
+        }
+    }.call;
+}
+
+fn shiftedRight(arguments: []const Value) Error!Value {
+    const distance: u5 = @truncate(@as(u64, @bitCast(arguments[1].integer)));
+    return .{ .integer = arguments[0].integer >> distance };
 }
 
 // ── Rounding ──

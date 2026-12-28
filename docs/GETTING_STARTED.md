@@ -271,7 +271,7 @@ too.
 
 | silica | PostgreSQL | | silica | PostgreSQL |
 |---|---|---|---|---|
-| INTEGER | bigint | | INTERVAL | interval |
+| SMALLINT, INTEGER, BIGINT | smallint, integer, bigint | | INTERVAL | interval |
 | REAL | double precision | | NUMERIC | numeric |
 | TEXT, VARCHAR | text | | UUID | uuid |
 | BLOB | bytea | | JSON, JSONB | json, jsonb |

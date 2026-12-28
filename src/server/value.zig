@@ -77,7 +77,12 @@ const arrays = [_]struct { array: i32, element: i32 }{
 /// What a client is told about a type of silica.
 pub fn oidOf(target: Target) i32 {
     return switch (target.column_type) {
-        .integer => oid.int8,
+        .integer => switch (target.modifier.precision) {
+            0 => oid.int8,
+            2 => oid.int2,
+            4 => oid.int4,
+            else => unreachable,
+        },
         .real => oid.float8,
         // The number of an enum is one that no client knows, and most read it as a text.
         .text, .untyped, .@"enum" => oid.text,
@@ -95,7 +100,7 @@ pub fn oidOf(target: Target) i32 {
         .tsvector => oid.tsvector,
         .tsquery => oid.tsquery,
         .array => {
-            const element = oidOf(.{ .column_type = target.modifier.element });
+            const element = oidOf(target.element());
             for (arrays) |pair| if (pair.element == element) return pair.array;
             return oid.text;
         },
@@ -104,14 +109,21 @@ pub fn oidOf(target: Target) i32 {
 
 /// The type of silica for a type that a client names. `untyped` if it says nothing about the value.
 pub fn typeOf(type_oid: i32) Target {
-    for (arrays) |pair| if (pair.array == type_oid) return .{
-        .column_type = .array,
-        .modifier = .{ .element = typeOf(pair.element).column_type },
+    for (arrays) |pair| if (pair.array == type_oid) {
+        const element = typeOf(pair.element);
+        var array: Target = .{ .column_type = .array, .modifier = element.modifier };
+        array.modifier.element = element.column_type;
+        return array;
     };
+    switch (type_oid) {
+        oid.int2 => return .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
+        oid.int4 => return .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
+        else => {},
+    }
     return .{ .column_type = switch (type_oid) {
         oid.boolean => .boolean,
         oid.bytea => .blob,
-        oid.int2, oid.int4, oid.int8, oid.object_id => .integer,
+        oid.int8, oid.object_id => .integer,
         oid.float4, oid.float8 => .real,
         oid.text, oid.varchar, oid.bpchar, oid.name => .text,
         oid.date => .date,
@@ -165,11 +177,11 @@ fn fit(arena: Allocator, value: Value, target: Target) Error!Value {
     if (!cast.isOfType(value, target.column_type)) {
         return try cast.withoutLoss(arena, value, target) orelse error.TypeError;
     }
+    // Silica computes with eight bytes, also where the client was told that there are less.
+    if (value == .integer) return cast.cast(arena, value, target, .assignment);
     if (value != .array) return value;
     const elements = try arena.alloc(Value, value.array.len);
-    for (elements, value.array) |*to, element| {
-        to.* = try fit(arena, element, .{ .column_type = target.modifier.element });
-    }
+    for (elements, value.array) |*to, element| to.* = try fit(arena, element, target.element());
     return .{ .array = elements };
 }
 
@@ -192,7 +204,12 @@ fn writeBinary(
 ) WriteError!void {
     switch (value) {
         .null_value => unreachable, // The length says that it is NULL.
-        .integer => |integer| try writer.writeInt(i64, integer, .big),
+        .integer => |integer| switch (target.modifier.precision) {
+            0 => try writer.writeInt(i64, integer, .big),
+            2 => try writer.writeInt(i16, @intCast(integer), .big), // `fit` has looked.
+            4 => try writer.writeInt(i32, @intCast(integer), .big),
+            else => unreachable,
+        },
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
         .text, .json => |text| try writer.writeAll(text),
@@ -274,7 +291,7 @@ fn writeArray(
     elements: []const Value,
     target: Target,
 ) WriteError!void {
-    const element: Target = .{ .column_type = target.modifier.element };
+    const element = target.element();
     const has_null = for (elements) |value| {
         if (value == .null_value) break true;
     } else false;

@@ -18,8 +18,10 @@ pub const Name = struct {
 
 /// SQL data type as declared in DDL.
 pub const DataType = enum {
-    type_integer,
-    type_int,
+    /// Until Silica 2.0, INTEGER had eight bytes too, and this number.
+    type_bigint,
+    /// INT, until Silica 2.0.
+    type_old_int,
     type_real,
     type_text,
     type_blob,
@@ -43,6 +45,9 @@ pub const DataType = enum {
     /// One that CREATE TYPE has made, see `TypeModifier.enumeration`. The numbers of all of these
     /// are in the database file.
     type_enum,
+    type_integer,
+    type_smallint,
+    type_smallserial,
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
@@ -340,12 +345,14 @@ fn ownName(expr: *const Expr) ?[]const u8 {
     };
 }
 
-/// The name of PostgreSQL for the type of a CAST. An INTEGER has 64 bits here.
+/// The name of PostgreSQL for the type of a CAST.
 fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
     var element = conversion.target_type;
     if (element == .type_array) element = conversion.modifier.element orelse .type_text;
     return switch (element) {
-        .type_integer, .type_int, .type_serial, .type_bigserial => "int8",
+        .type_bigint, .type_old_int, .type_bigserial => "int8",
+        .type_integer, .type_serial => "int4",
+        .type_smallint, .type_smallserial => "int2",
         .type_real => "float8",
         .type_blob => "bytea",
         .type_boolean => "bool",
