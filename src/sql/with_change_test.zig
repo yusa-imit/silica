@@ -493,3 +493,143 @@ test "the names in WITH do not hide tables from policies, defaults and checks" {
         "1|7",
     );
 }
+
+test "changes in WITH go through views and give defaults" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, n INTEGER DEFAULT 7, twice INTEGER " ++
+            "GENERATED ALWAYS AS (n * 2) STORED)",
+        "CREATE TABLE log (id INTEGER, note TEXT DEFAULT 'none')",
+        "CREATE VIEW v AS SELECT id, n FROM t WHERE n > 5",
+        "INSERT INTO t (n) VALUES (1), (10)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "WITH a AS (INSERT INTO v (n) VALUES (20), (3) RETURNING *) SELECT * FROM a ORDER BY id",
+        "3|20;4|3",
+    );
+    try session.expect(
+        "WITH a AS (INSERT INTO t DEFAULT VALUES RETURNING *) INSERT INTO log (id) " ++
+            "SELECT twice FROM a RETURNING *",
+        "14|none",
+    );
+    try session.expect(
+        "WITH a AS (UPDATE v SET n = n + 1 RETURNING *) SELECT * FROM a ORDER BY id",
+        "2|11;3|21;5|8",
+    );
+    try session.expect(
+        "WITH a AS (UPDATE v SET n = 7 WHERE id = 2 RETURNING *), b AS (DELETE FROM v " ++
+            "WHERE id = 3 RETURNING *) SELECT * FROM a UNION ALL SELECT * FROM b",
+        "2|7;3|21",
+    );
+    try session.expect(
+        "WITH a AS (SELECT 100 AS x) UPDATE v SET n = (SELECT x FROM a) WHERE v.id = 5 " ++
+            "RETURNING *, (SELECT x FROM a)",
+        "5|100|100",
+    );
+    try session.expect(
+        "WITH a AS (INSERT INTO log VALUES (1, DEFAULT), (2, NULL) RETURNING *) SELECT * " ++
+            "FROM a ORDER BY id",
+        "1|none;2|NULL",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "1|1|2;2|7|14;4|3|6;5|100|200");
+}
+
+test "a change in WITH can move a key" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "WITH a AS (UPDATE t SET id = id + 10 WHERE id < 3 RETURNING *) SELECT a.id, " ++
+            "t.id FROM a JOIN t ON t.id = a.id - 10 ORDER BY 1",
+        "11|1;12|2",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "3|30;11|10;12|20");
+    try session.expect(
+        "WITH a AS (UPDATE t SET id = 50 WHERE id = 3 RETURNING *) INSERT INTO t SELECT " ++
+            "51, n FROM a RETURNING *",
+        "51|30",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "WITH a AS (UPDATE t SET id = 60 WHERE id = 50) INSERT INTO t VALUES (60, 0)",
+    );
+    try session.expect(
+        "WITH a AS (INSERT INTO t VALUES (11, 0), (70, 70) ON CONFLICT (id) DO UPDATE " ++
+            "SET n = t.n + 1 WHERE t.n < 5 RETURNING *), b AS (INSERT INTO t VALUES (12, 0) " ++
+            "ON CONFLICT (id) DO UPDATE SET n = -t.n RETURNING *) SELECT * FROM a UNION ALL " ++
+            "SELECT * FROM b",
+        "70|70;12|-20",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "11|10;12|-20;50|30;51|30;70|70");
+}
+
+test "RETURNING reads the other queries of WITH" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+        "INSERT INTO u VALUES (1, 100), (2, 200)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "WITH a AS (UPDATE u SET n = n + 1 RETURNING *) UPDATE t SET n = 0 WHERE id = 1 " ++
+            "RETURNING *, (SELECT n FROM a WHERE a.id = t.id), (SELECT n FROM u WHERE u.id = " ++
+            "t.id)",
+        "1|0|101|100",
+    );
+    try session.expect(
+        "WITH a AS (DELETE FROM u WHERE id = 1 RETURNING *), b AS (INSERT INTO t VALUES " ++
+            "(3, 30) RETURNING *, (SELECT n FROM a) AS old) SELECT *, (SELECT count(*) FROM " ++
+            "t) FROM b",
+        "3|30|101|2",
+    );
+    try session.expect(
+        "WITH a AS (SELECT sum(n) AS s FROM t), b AS (UPDATE t SET n = (SELECT s FROM a) " ++
+            "RETURNING *, (SELECT max(n) FROM t) AS m) SELECT * FROM b ORDER BY id",
+        "1|50|30;2|50|30;3|50|30",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "1|50;2|50;3|50");
+    try session.expect("SELECT * FROM u ORDER BY id", "2|201");
+}
+
+test "sorting, grouping and windows over the rows of a change" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, n INTEGER)",
+        "INSERT INTO t SELECT i, CASE WHEN i % 3 = 0 THEN 'x' ELSE 'y' END, i * 2 FROM " ++
+            "generate_series(1, 50) AS i",
+    });
+    defer session.deinit();
+    try session.expect(
+        "WITH a AS (UPDATE t SET n = n + 1 WHERE id <= 20 RETURNING *) SELECT g, " ++
+            "count(*), sum(n) FROM a GROUP BY g ORDER BY g",
+        "x|6|132;y|14|308",
+    );
+    try session.expect(
+        "WITH a AS (DELETE FROM t WHERE id > 45 RETURNING *) SELECT id, sum(n) OVER " ++
+            "(ORDER BY id) FROM a ORDER BY id",
+        "46|92;47|186;48|282;49|380;50|480",
+    );
+    try session.expect(
+        "WITH a AS (DELETE FROM t WHERE id > 40 RETURNING *) SELECT DISTINCT g FROM a ORDER BY g",
+        "x;y",
+    );
+    try session.expect(
+        "WITH a AS (DELETE FROM t WHERE id > 35 RETURNING *) SELECT id FROM a EXCEPT " ++
+            "SELECT id FROM t WHERE id > 37 ORDER BY id",
+        "36;37",
+    );
+    try session.expect(
+        "WITH a AS (DELETE FROM t WHERE id > 30 RETURNING *) SELECT count(*) FROM a " ++
+            "WHERE EXISTS (SELECT 1 FROM t WHERE t.id = a.id)",
+        "5",
+    );
+    try session.expect("SELECT count(*), sum(n) FROM t", "30|950");
+    try session.expect(
+        "WITH a AS (DELETE FROM t RETURNING *) SELECT array_agg(id ORDER BY id) FROM a " ++
+            "WHERE id < 5",
+        "{1,2,3,4}",
+    );
+    try session.expect("SELECT count(*) FROM t", "0");
+}

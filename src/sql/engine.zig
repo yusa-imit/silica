@@ -4007,8 +4007,8 @@ pub const Database = struct {
         generated: []const GeneratedColumn,
         /// What the policies of the table ask of a new row.
         row_policies: []const *const ast_mod.Expr,
-        /// Lets the expressions of the statement read the queries of its WITH. What the table keeps,
-        /// such as a policy or a default, does not see them.
+        /// Lets the expressions of the statement read the queries of its WITH. What the table
+        /// keeps, such as a policy or a default, does not see them.
         scope: ?*const Row = null,
 
         /// `condition`, if its names are those of the table's columns.

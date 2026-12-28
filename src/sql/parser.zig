@@ -1061,7 +1061,8 @@ pub const Parser = struct {
         }
         if (try self.parseChange(with)) |change| {
             if (takes_changes) return .{ .change = try self.arena.create(ast.Stmt, change) };
-            const text = "WITH clause containing a data-modifying statement must be at the top level";
+            const text = "WITH clause containing a data-modifying statement " ++
+                "must be at the top level";
             return self.refuse(word, "0A000", text, .{});
         }
         const select = try self.parseSelectAfter(start, with);

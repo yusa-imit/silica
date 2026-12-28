@@ -1001,13 +1001,14 @@ pub const Planner = struct {
         const ctes_len = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
         const arena = self.arena.allocator();
+        const queries = stmt.with.queries;
         var rest = stmt.*;
         rest.with = .{};
         return .{
             .ctes = try self.planWith(&stmt.with),
             .root = try select_plan.planQuery(self, stmt, recursive),
             .plan_type = .select_query,
-            .changes_read = try with_query.changesRead(arena, stmt.with.queries, ast.SelectStmt, rest),
+            .changes_read = try with_query.changesRead(arena, queries, ast.SelectStmt, rest),
             .locking_clauses = stmt.locking_clauses,
         };
     }
@@ -1305,18 +1306,24 @@ pub const Planner = struct {
     /// `SELECT <what RETURNING says> FROM <the tables of the statement>`.
     fn planReturned(self: *Planner, stmt: *const ast.Stmt) PlanError!*const PlanNode {
         const items = stmt.returning() orelse return self.createNode(.{ .empty = .{} });
-        const table: ast.TableRef, const beside: ?ast.JoinedTables = switch (stmt.*) {
+        const alloc = self.arena.allocator();
+        const table = try alloc.create(ast.TableRef);
+        table.*, const beside: ?ast.JoinedTables = switch (stmt.*) {
             .insert => |*s| .{ select_plan.targetRef(s.table, s.alias), null },
             .update => |*s| .{ select_plan.targetRef(s.table, s.alias), s.from },
             .delete => |*s| .{ select_plan.targetRef(s.table, s.alias), s.using },
             else => unreachable, // SAFETY: no other statement has a RETURNING.
         };
-        const joins: []const ast.JoinClause = if (beside) |tables|
-            &.{.{ .join_type = .cross, .table = &.{ .joined = tables } }}
-        else
-            &.{};
-        const select: ast.SelectStmt = .{ .columns = items, .from = &table, .joins = joins };
-        return select_plan.planQuery(self, &select, null);
+        const select = try alloc.create(ast.SelectStmt);
+        select.* = .{ .columns = items, .from = table };
+        if (beside) |tables| {
+            const joined = try alloc.create(ast.TableRef);
+            joined.* = .{ .joined = tables };
+            const joins = try alloc.alloc(ast.JoinClause, 1);
+            joins[0] = .{ .join_type = .cross, .table = joined };
+            select.joins = joins;
+        }
+        return select_plan.planQuery(self, select, null);
     }
 
     // ── INSERT planning ───────────────────────

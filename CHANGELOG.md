@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An alias for the table that a statement changes: `UPDATE t AS k`, `DELETE FROM t k`, `INSERT INTO t AS k`.
 - `SET (a, b) = (1, 2)`, `= ROW(1, 2)` and `= (SELECT x, y ...)`, also in MERGE and ON CONFLICT DO UPDATE.
 - `ON CONFLICT (id) DO UPDATE SET ... WHERE condition`, which leaves rows as they are.
+- **WITH before INSERT, UPDATE, DELETE and MERGE**, and INSERT, UPDATE and DELETE as queries of WITH:
+  `WITH old AS (DELETE FROM posts WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. All parts read
+  the tables as they were before the statement.
 
 ### Fixed
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT

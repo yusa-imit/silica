@@ -558,9 +558,9 @@ A subquery that stands for a value has one column and at most one row. More rows
 
 ```text
 WITH [RECURSIVE] cte_name [(column, ...)] AS [[NOT] MATERIALIZED] (
-    SELECT ...
-)
-SELECT * FROM cte_name;
+    { SELECT ... | INSERT ... | UPDATE ... | DELETE ... }
+) [, ...]
+{ SELECT ... | INSERT ... | UPDATE ... | DELETE ... | MERGE ... };
 ```
 
 All queries that come after it can read it, also those in an expression. Its rows are made once, as far
@@ -618,6 +618,36 @@ with more than a million rows fails with `RecursionTooLong`; see `Database.recur
 
 `CYCLE columns SET mark [TO value DEFAULT value] [USING path]` marks a row whose columns were there
 already on the way to it, and does not go on from there.
+
+#### Changes in and behind WITH
+
+INSERT, UPDATE, DELETE and MERGE can follow WITH and read its queries. A query of WITH can be an INSERT,
+an UPDATE or a DELETE too. The rest of the statement reads what its RETURNING gives.
+
+**Examples:**
+```sql
+-- A change behind WITH
+WITH quiet AS (SELECT id FROM users WHERE last_login < current_timestamp - INTERVAL '1 year')
+UPDATE users SET status = 'inactive' WHERE id IN (SELECT id FROM quiet);
+
+-- Move rows to another table
+WITH old AS (DELETE FROM posts WHERE created_at < DATE '2020-01-01' RETURNING id, title)
+INSERT INTO archived_posts (id, title) SELECT id, title FROM old;
+
+-- Two tables at once
+WITH new_user AS (INSERT INTO users (username) VALUES ('erin') RETURNING id)
+INSERT INTO posts (user_id, title) SELECT id, 'Hello' FROM new_user RETURNING id, user_id;
+```
+
+- Each change runs once and to its end, also if nothing reads it or a LIMIT needs only some of its rows.
+  An error in one part undoes all.
+- All parts read the tables as they were before the statement. Only RETURNING tells one part what
+  another has done.
+- Do not change a row in two parts. One of them gets it, and the others leave it out.
+- The number of rows that the statement reports is the one of the part behind WITH.
+- Without RETURNING, a query of WITH has no rows, and reading it is an error.
+- Such a WITH stands at the start of a statement: not in a subquery, a view, the query of INSERT, CREATE
+  TABLE AS or COPY. MERGE cannot stand in WITH, and a change cannot read itself.
 
 ### Set Operations
 
