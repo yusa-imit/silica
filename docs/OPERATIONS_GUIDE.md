@@ -410,40 +410,31 @@ SELECT pg_terminate_backend(12345);  -- Replace with actual PID
 **View current locks:**
 
 ```sql
-SELECT locktype, mode, pid, relation, tuple, granted
+SELECT locktype, mode, pid, classid, objid, relation::regclass, granted
 FROM pg_locks;
 ```
 
-**Output columns:**
+It has the [advisory locks](SQL_REFERENCE.md#advisory-locks) of all sessions, and the rows that the session itself has
+read with `FOR UPDATE` or `FOR SHARE`. What a transaction changes is not there: one session at a time can change the
+database.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `locktype` | TEXT | Type of lock (relation, tuple) |
-| `mode` | TEXT | Lock mode (ShareLock, ExclusiveLock, etc.) |
-| `pid` | INTEGER | Process holding lock |
-| `relation` | INTEGER | Table OID (for table locks) |
-| `tuple` | INTEGER | Row ID (for row locks) |
-| `granted` | BOOLEAN | Whether lock is granted (true) or waiting (false) |
+| `locktype` | TEXT | `advisory` or `tuple` |
+| `mode` | TEXT | `ExclusiveLock` or `ShareLock` for an advisory lock |
+| `pid` | INTEGER | The session, as `pg_backend_pid()` gives it there |
+| `classid`, `objid` | OID | The upper and the lower half of the number of an advisory lock, or its two numbers |
+| `objsubid` | SMALLINT | 1 if the lock is on one number, 2 if it is on two |
+| `relation` | OID | The table of a row |
+| `granted` | BOOLEAN | FALSE while the session waits for the lock |
 
-**Common queries:**
+**Who waits for whom:**
 
 ```sql
--- Find blocking locks
-SELECT
-    blocking.pid AS blocking_pid,
-    blocking.mode AS blocking_mode,
-    blocked.pid AS blocked_pid,
-    blocked.mode AS blocked_mode
-FROM pg_locks blocking
-JOIN pg_locks blocked
-  ON blocking.relation = blocked.relation
-WHERE blocking.granted = true
-  AND blocked.granted = false;
-
--- Count locks by type
-SELECT locktype, mode, COUNT(*)
-FROM pg_locks
-GROUP BY locktype, mode;
+SELECT waiting.pid AS waits, holder.pid AS has_it
+FROM pg_locks waiting
+JOIN pg_locks holder USING (locktype, classid, objid, objsubid)
+WHERE holder.granted AND NOT waiting.granted;
 ```
 
 #### 3. Replication Monitoring

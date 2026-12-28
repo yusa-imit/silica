@@ -13,6 +13,7 @@ const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
+const text_hash = @import("text_hash.zig");
 const tokenizer = @import("tokenizer.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -46,6 +47,8 @@ pub const functions = [_]Entry{
         .takes_null = true,
         .call = format,
     } },
+    .{ "hashtext", fixed(&.{.text}, hashText) },
+    .{ "hashtextextended", fixed(&.{ .text, .integer }, hashTextExtended) },
     .{ "initcap", fixed(&.{.text}, initcap) },
     .{ "left", fixed(&.{ .text, .integer }, left) },
     .{ "length", .{
@@ -440,6 +443,17 @@ fn chr(gpa: Allocator, arguments: []const Value) Error!Value {
 fn toHex(gpa: Allocator, arguments: []const Value) Error!Value {
     const bits: u64 = @bitCast(arguments[0].integer);
     return .{ .text = try std.fmt.allocPrint(gpa, "{x}", .{bits}) };
+}
+
+/// Not in the manual of PostgreSQL, but often what an advisory lock gets for a name.
+fn hashText(_: Allocator, arguments: []const Value) Error!Value {
+    const hash: u32 = @truncate(text_hash.hash(arguments[0].text, 0));
+    return .{ .integer = @as(i32, @bitCast(hash)) };
+}
+
+fn hashTextExtended(_: Allocator, arguments: []const Value) Error!Value {
+    const seed: u64 = @bitCast(arguments[1].integer);
+    return .{ .integer = @bitCast(text_hash.hash(arguments[0].text, seed)) };
 }
 
 fn md5(gpa: Allocator, arguments: []const Value) Error!Value {

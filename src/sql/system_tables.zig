@@ -25,7 +25,10 @@ pub const Table = struct {
 
     /// Whether PostgreSQL has a view with this name.
     pub fn isView(self: *const Table) bool {
-        return self.id == .pg_roles or self.id == .pg_settings;
+        return switch (self.id) {
+            .pg_locks, .pg_roles, .pg_settings => true,
+            else => false,
+        };
     }
 
     /// `text` has the name of each column, and its type with a `?` behind it if it can be NULL.
@@ -138,6 +141,7 @@ pub const Id = enum {
     pg_ts_parser,
     pg_ts_template,
     pg_type,
+    pg_locks,
     pg_roles,
     pg_settings,
 };
@@ -335,6 +339,11 @@ pub const tables = [_]Table{
         \\typmodout regproc, typanalyze regproc, typalign char, typstorage char,
         \\typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, typcollation oid,
         \\typdefaultbin text?, typdefault text?, typacl text[]?
+    ),
+    .of(.pg_locks, 12073,
+        \\locktype text?, database oid?, relation oid?, page int4?, tuple int8?, virtualxid text?,
+        \\transactionid oid?, classid oid?, objid oid?, objsubid int2?, virtualtransaction text?,
+        \\pid int4?, mode text?, granted bool?, fastpath bool?, waitstart timestamptz?
     ),
     .of(.pg_roles, 12000,
         \\rolname name?, rolsuper bool?, rolinherit bool?, rolcreaterole bool?,

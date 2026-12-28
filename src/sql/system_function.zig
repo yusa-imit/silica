@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 
+const advisory_lock = @import("../tx/advisory_lock.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const ColumnType = cast.ColumnType;
@@ -90,9 +91,29 @@ pub const Kind = union(enum) {
     column_updatable,
     /// The last number that a sequence has given.
     last_value,
+    advisory: Advisory,
+    /// The number of the session.
+    session_number,
     /// For what no database here has.
     nothing,
 };
+
+/// What to do with an advisory lock.
+const Advisory = union(enum) {
+    /// Waits for it.
+    take: struct { advisory_lock.Mode, advisory_lock.Keeping },
+    /// Tells whether nobody else had it.
+    try_take: struct { advisory_lock.Mode, advisory_lock.Keeping },
+    give_back: advisory_lock.Mode,
+    give_back_all,
+};
+
+/// The lock is one BIGINT or two INTEGERs.
+fn advisory(comptime kind: Advisory) Function {
+    // There is no type for nothing: what PostgreSQL gives as a `void` is an empty text.
+    const result = if (kind == .take) plain_text else boolean;
+    return call(.{ .advisory = kind }, &.{ bigint, integer }, 1, result);
+}
 
 fn call(
     kind: Kind,
@@ -164,6 +185,14 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "int2vectorout", call(.vector_text, &.{anything}, 1, plain_text) },
     .{ "obj_description", call(.description, &.{ number_oid, own_name }, 1, plain_text) },
     .{ "oidvectorout", call(.vector_text, &.{anything}, 1, plain_text) },
+    .{ "pg_advisory_lock", advisory(.{ .take = .{ .exclusive, .session } }) },
+    .{ "pg_advisory_lock_shared", advisory(.{ .take = .{ .shared, .session } }) },
+    .{ "pg_advisory_unlock", advisory(.{ .give_back = .exclusive }) },
+    .{ "pg_advisory_unlock_all", call(.{ .advisory = .give_back_all }, &.{}, 0, plain_text) },
+    .{ "pg_advisory_unlock_shared", advisory(.{ .give_back = .shared }) },
+    .{ "pg_advisory_xact_lock", advisory(.{ .take = .{ .exclusive, .transaction } }) },
+    .{ "pg_advisory_xact_lock_shared", advisory(.{ .take = .{ .shared, .transaction } }) },
+    .{ "pg_backend_pid", call(.session_number, &.{}, 0, integer) },
     .{ "pg_char_to_encoding", call(.encoding_number, &.{own_name}, 1, integer) },
     .{ "pg_client_encoding", call(.own_encoding, &.{}, 0, own_name) },
     .{ "pg_collation_is_visible", visible() },
@@ -205,6 +234,12 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_size_pretty", call(.size_text, &.{anything}, 1, plain_text) },
     .{ "pg_statistics_obj_is_visible", visible() },
     .{ "pg_table_is_visible", visible() },
+    .{ "pg_try_advisory_lock", advisory(.{ .try_take = .{ .exclusive, .session } }) },
+    .{ "pg_try_advisory_lock_shared", advisory(.{ .try_take = .{ .shared, .session } }) },
+    .{ "pg_try_advisory_xact_lock", advisory(.{ .try_take = .{ .exclusive, .transaction } }) },
+    .{ "pg_try_advisory_xact_lock_shared", advisory(.{
+        .try_take = .{ .shared, .transaction },
+    }) },
     .{ "pg_ts_config_is_visible", visible() },
     .{ "pg_ts_dict_is_visible", visible() },
     .{ "pg_ts_parser_is_visible", visible() },
@@ -275,6 +310,11 @@ pub fn run(
         return error.TypeError;
     }
     if (function.is_strict) for (values) |value| if (value == .null_value) return .null_value;
+    switch (function.kind) {
+        .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),
+        .session_number => return .{ .integer = db.advisory_locks.number },
+        else => {},
+    }
     const snapshot = Snapshot.open(db) catch |err| return evalError(db, err);
     defer snapshot.release();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -299,6 +339,71 @@ pub fn run(
 }
 
 pub const arguments_max = 4;
+
+fn useAdvisoryLock(
+    db: *Database,
+    gpa: Allocator,
+    kind: Advisory,
+    values: []const Value,
+) EvalError!Value {
+    // Sessions of two servers would both have it.
+    if (!db.takesChanges()) return evalError(db, db.refuse(
+        "25006",
+        "",
+        "advisory locks are on the server that leads the group",
+        .{},
+    ));
+    if (kind == .give_back_all) {
+        db.advisory_locks.giveBackAll(db.io);
+        return .{ .text = try gpa.dupe(u8, "") };
+    }
+    var numbers: [2]i64 = undefined;
+    for (numbers[0..values.len], values) |*number, value| {
+        if (value != .integer and value != .text) return error.TypeError;
+        const wanted = if (values.len == 1) bigint else integer;
+        number.* = (try cast.cast(gpa, value, wanted, .assignment)).integer;
+    }
+    const key: advisory_lock.Key = if (values.len == 1)
+        .ofNumber(numbers[0])
+    else
+        .ofPair(@intCast(numbers[0]), @intCast(numbers[1]));
+    switch (kind) {
+        .take => |how| {
+            const timeout = db.advisoryTimeout();
+            _ = db.advisory_locks.take(db.io, key, how[0], how[1], timeout) catch |err| {
+                return advisoryError(db, err);
+            };
+            return .{ .text = try gpa.dupe(u8, "") };
+        },
+        .try_take => |how| {
+            const has_it = db.advisory_locks.take(db.io, key, how[0], how[1], null);
+            return .{ .boolean = has_it catch |err| return advisoryError(db, err) };
+        },
+        .give_back => |mode| {
+            return .{ .boolean = db.advisory_locks.giveBack(db.io, key, mode) };
+        },
+        .give_back_all => unreachable, // SAFETY: It has returned.
+    }
+}
+
+fn advisoryError(db: *Database, err: advisory_lock.Error) EvalError {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DeadlockDetected => return error.DeadlockDetected,
+        error.Timeout => {
+            const message = "another session has the advisory lock";
+            const failed = db.fail(EngineError.LockConflict, "", message, .{});
+            assert(failed == error.LockConflict);
+        },
+        error.Canceled => {
+            db.io.recancel();
+            const message = "the wait for the advisory lock was canceled";
+            const failed = db.failAs("57014", EngineError.LockConflict, "", message, .{});
+            assert(failed == error.LockConflict);
+        },
+    }
+    return error.LockConflict;
+}
 
 fn evalError(db: *Database, err: EngineError) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -395,6 +500,7 @@ const Call = struct {
                 const is_known = try system_text.writeType(out, snapshot, own, limits);
                 return if (is_known) self.written() else .{ .text = "???" };
             },
+            .advisory, .session_number => unreachable, // SAFETY: `run` has done these.
             // The tables of the system have expressions as they are written.
             .stored_text => return self.arguments[0],
             .constraint, .trigger, .function, .function_arguments, .function_result => {

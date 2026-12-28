@@ -824,7 +824,12 @@ pub const EvalError = cast.Error || function_mod.Error || error{
     /// A subquery that stands for one value has more than one row.
     CardinalityViolation,
     StorageError,
+    /// Another session has an advisory lock for too long.
+    LockConflict,
+    /// Another session waits for an advisory lock of this one.
+    DeadlockDetected,
     UnknownParameter,
+    InvalidParameterName,
     InvalidParameterValue,
     FixedParameter,
     /// A domain has no such value, or no NULL.
@@ -870,7 +875,8 @@ pub const SubqueryEvaluator = struct {
         value: Value,
     ) EvalError!void,
     /// For current_setting()
-    setting_fn: *const fn (ptr: *const anyopaque, name: []const u8) ?[]const u8,
+    setting_fn: *const fn (ptr: *anyopaque, name: []const u8) EvalError![]const u8,
+    has_setting_fn: *const fn (ptr: *const anyopaque, name: []const u8) bool,
     /// For set_config()
     set_setting_fn: *const fn (
         ptr: *anyopaque,
@@ -1936,7 +1942,7 @@ fn systemFunction(
         // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
         .pg_is_in_recovery => {
             const evaluator = SubqueryEvaluator.of(catalog) catch return .{ .boolean = false };
-            const is_standby = evaluator.setting_fn(evaluator.ptr, "in_hot_standby").?;
+            const is_standby = try evaluator.setting_fn(evaluator.ptr, "in_hot_standby");
             return .{ .boolean = std.mem.eql(u8, is_standby, "on") };
         },
         .txid_current => {
@@ -1979,8 +1985,10 @@ fn currentSetting(
     if (name == .null_value or missing_ok == .null_value) return .null_value;
     if (name != .text) return error.TypeError;
     const evaluator = try SubqueryEvaluator.of(catalog);
-    const value = evaluator.setting_fn(evaluator.ptr, name.text) orelse
-        return if (missing_ok.boolean) .null_value else error.UnknownParameter;
+    if (missing_ok.boolean and !evaluator.has_setting_fn(evaluator.ptr, name.text)) {
+        return .null_value;
+    }
+    const value = try evaluator.setting_fn(evaluator.ptr, name.text);
     return .{ .text = try allocator.dupe(u8, value) };
 }
 
@@ -1998,6 +2006,7 @@ fn setConfig(
     const value = try evalExpr(io, allocator, args[1], row, catalog);
     defer value.free(allocator);
     const is_local = try evalFlag(io, allocator, args[2], row, catalog);
+    if (is_local == .null_value or name == .null_value) return error.InvalidParameterValue;
     if (name != .text or is_local != .boolean) return error.TypeError;
     const text: ?[]const u8 = switch (value) {
         .text => |text| text,
@@ -2006,7 +2015,7 @@ fn setConfig(
     };
     const evaluator = try SubqueryEvaluator.of(catalog);
     try evaluator.set_setting_fn(evaluator.ptr, name.text, text, is_local.boolean);
-    const new = evaluator.setting_fn(evaluator.ptr, name.text) orelse return error.UnknownParameter;
+    const new = try evaluator.setting_fn(evaluator.ptr, name.text);
     return .{ .text = try allocator.dupe(u8, new) };
 }
 
@@ -9699,158 +9708,6 @@ pub const StatActivityScanOp = struct {
     }
 };
 
-// ── pg_locks Monitoring View ─────────────────────
-
-/// Lock information for pg_locks system view.
-pub const LockInfo = struct {
-    locktype: []const u8, // 'relation' or 'tuple'
-    mode: []const u8, // Lock mode text (e.g., 'AccessShareLock')
-    pid: u32, // Transaction ID holding the lock
-    relation: u32, // Table page ID (root_page_id)
-    tuple: ?u64, // Row key (NULL for table locks)
-    granted: bool, // Always true (we don't track waiting locks yet)
-};
-
-/// Operator for scanning pg_locks system view.
-pub const LocksScanOp = struct {
-    allocator: Allocator,
-    /// Reference to the lock manager
-    lock_manager: ?*const LockManager = null,
-    /// Collected lock information
-    locks: std.ArrayListUnmanaged(LockInfo),
-    /// Current position in locks list
-    current_index: usize = 0,
-    /// Whether the operator has been opened
-    opened: bool = false,
-
-    pub fn init(allocator: Allocator) LocksScanOp {
-        return .{
-            .allocator = allocator,
-            .locks = .empty,
-        };
-    }
-
-    pub fn setLockManager(self: *LocksScanOp, mgr: *const LockManager) void {
-        self.lock_manager = mgr;
-    }
-
-    pub fn open(self: *LocksScanOp) ExecError!void {
-        self.current_index = 0;
-        self.opened = true;
-
-        // Collect lock information from lock manager
-        if (self.lock_manager) |mgr| {
-            try self.collectLocks(mgr);
-        }
-    }
-
-    fn collectLocks(self: *LocksScanOp, mgr: *const LockManager) !void {
-        // Collect row-level locks
-        var row_it = mgr.row_locks.iterator();
-        while (row_it.next()) |entry| {
-            const target = entry.key_ptr.*;
-            const info = entry.value_ptr.*;
-
-            // Row locks can have multiple holders
-            for (info.holders.items) |xid| {
-                const mode_text = switch (info.mode) {
-                    .shared => "RowShareLock",
-                    .exclusive => "RowExclusiveLock",
-                };
-
-                try self.locks.append(self.allocator, .{
-                    .locktype = "tuple",
-                    .mode = mode_text,
-                    .pid = xid,
-                    .relation = target.table_page_id,
-                    .tuple = target.row_key,
-                    .granted = true,
-                });
-            }
-        }
-
-        // Collect table-level locks
-        var table_it = mgr.table_locks.iterator();
-        while (table_it.next()) |entry| {
-            const table_page_id = entry.key_ptr.*;
-            const lock_list = entry.value_ptr.*;
-
-            for (lock_list.items) |lock| {
-                const mode_text = switch (lock.mode) {
-                    .access_share => "AccessShareLock",
-                    .row_share => "RowShareLock",
-                    .row_exclusive => "RowExclusiveLock",
-                    .share => "ShareLock",
-                    .share_row_exclusive => "ShareRowExclusiveLock",
-                    .exclusive => "ExclusiveLock",
-                    .access_exclusive => "AccessExclusiveLock",
-                };
-
-                try self.locks.append(self.allocator, .{
-                    .locktype = "relation",
-                    .mode = mode_text,
-                    .pid = lock.xid,
-                    .relation = table_page_id,
-                    .tuple = null,
-                    .granted = true,
-                });
-            }
-        }
-    }
-
-    pub fn next(self: *LocksScanOp) ExecError!?Row {
-        if (!self.opened) return error.ExecutionError;
-
-        if (self.current_index >= self.locks.items.len) return null;
-
-        const lock_info = self.locks.items[self.current_index];
-        self.current_index += 1;
-
-        // Build row with 6 columns: locktype, mode, pid, relation, tuple, granted
-        var row_values = try self.allocator.alloc(Value, 6);
-        errdefer self.allocator.free(row_values);
-
-        // Duplicate string literals so they can be freed by Row.deinit()
-        const locktype_dup = try self.allocator.dupe(u8, lock_info.locktype);
-        errdefer self.allocator.free(locktype_dup);
-        const mode_dup = try self.allocator.dupe(u8, lock_info.mode);
-        errdefer self.allocator.free(mode_dup);
-
-        row_values[0] = .{ .text = locktype_dup };
-        row_values[1] = .{ .text = mode_dup };
-        row_values[2] = .{ .integer = @intCast(lock_info.pid) };
-        row_values[3] = .{ .integer = @intCast(lock_info.relation) };
-
-        if (lock_info.tuple) |t| {
-            row_values[4] = .{ .integer = @intCast(t) };
-        } else {
-            row_values[4] = .null_value;
-        }
-
-        row_values[5] = .{ .boolean = lock_info.granted };
-
-        return Row{
-            .values = row_values,
-            .columns = &.{},
-            .allocator = self.allocator,
-        };
-    }
-
-    pub fn close(self: *LocksScanOp) void {
-        self.locks.deinit(self.allocator);
-        self.opened = false;
-    }
-
-    pub fn columns(_: *LocksScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
-        const names = [_][]const u8{ "locktype", "mode", "pid", "relation", "tuple", "granted" };
-        return gpa.dupe([]const u8, &names);
-    }
-
-    pub fn iterator(self: *LocksScanOp) RowIterator {
-        return RowIterator.from(self);
-    }
-};
-
 // Tests for pg_stat_activity
 
 test "ActivityTracker initialization" {
@@ -10147,425 +10004,6 @@ test "StatActivityScanOp next without open returns error" {
 
     var op = StatActivityScanOp.init(allocator);
     op.setTracker(&tracker);
-
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-// ── pg_locks tests ─────────────────────────
-
-test "LocksScanOp returns empty result when no locks held" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // With no locks, should return null
-    try std.testing.expect((try op.next()) == null);
-}
-
-test "LocksScanOp shows table lock from AccessShareLock" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    // Acquire a table-level AccessShareLock (like SELECT does)
-    const xid: u32 = 100;
-    const table_page_id: u32 = 1;
-    try lock_manager.acquireTableLock(xid, table_page_id, .access_share);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // Expected: 1 row with locktype='relation', mode='AccessShareLock', pid=100, relation=1,
-    // granted=true
-    var row = (try op.next()) orelse return error.TestExpectedRow;
-    defer row.deinit();
-
-    try std.testing.expectEqualStrings("relation", row.values[0].text);
-    try std.testing.expectEqualStrings("AccessShareLock", row.values[1].text);
-    try std.testing.expectEqual(@as(i64, 100), row.values[2].integer);
-    try std.testing.expectEqual(@as(i64, 1), row.values[3].integer);
-    try std.testing.expect(row.values[4] == .null_value); // tuple is NULL for table locks
-    try std.testing.expectEqual(true, row.values[5].boolean);
-
-    // No more rows
-    try std.testing.expect((try op.next()) == null);
-}
-
-test "LocksScanOp shows row lock from ExclusiveLock" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    // Acquire a row-level exclusive lock (like UPDATE does)
-    const xid: u32 = 100;
-    const table_page_id: u32 = 1;
-    const row_key: u64 = 42;
-    const target = lock_mod.LockTarget{ .table_page_id = table_page_id, .row_key = row_key };
-
-    try lock_manager.acquireRowLock(xid, target, .exclusive);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // Expected: 1 row with locktype='tuple', mode='RowExclusiveLock', pid=100, relation=1,
-    // tuple=42, granted=true
-    var row = (try op.next()) orelse return error.TestExpectedRow;
-    defer row.deinit();
-
-    try std.testing.expectEqualStrings("tuple", row.values[0].text);
-    try std.testing.expectEqualStrings("RowExclusiveLock", row.values[1].text);
-    try std.testing.expectEqual(@as(i64, 100), row.values[2].integer);
-    try std.testing.expectEqual(@as(i64, 1), row.values[3].integer);
-    try std.testing.expectEqual(@as(i64, 42), row.values[4].integer);
-    try std.testing.expectEqual(true, row.values[5].boolean);
-
-    // No more rows
-    try std.testing.expect((try op.next()) == null);
-}
-
-test "LocksScanOp shows multiple locks from same transaction" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 100;
-    const table_page_id: u32 = 1;
-
-    // Acquire table lock and row locks
-    try lock_manager.acquireTableLock(xid, table_page_id, .row_exclusive);
-    const target1 = lock_mod.LockTarget{ .table_page_id = table_page_id, .row_key = 10 };
-    const target2 = lock_mod.LockTarget{ .table_page_id = table_page_id, .row_key = 20 };
-    try lock_manager.acquireRowLock(xid, target1, .exclusive);
-    try lock_manager.acquireRowLock(xid, target2, .exclusive);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // Expected: 3 rows (1 table lock + 2 row locks)
-    var count: usize = 0;
-    while (try op.next()) |r| : (count += 1) {
-        var row = r;
-        defer row.deinit();
-        try std.testing.expectEqual(@as(i64, 100), row.values[2].integer); // All have same pid
-        try std.testing.expectEqual(@as(i64, 1), row.values[3].integer); // All have same relation
-    }
-    try std.testing.expectEqual(@as(usize, 3), count);
-}
-
-test "LocksScanOp column filtering works correctly" {
-    // This test verifies that all columns are correctly populated and typed
-    // Full integration with ProjectOp requires AST setup
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 123;
-    try lock_manager.acquireTableLock(xid, 1, .access_share);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var scan_op = LocksScanOp.init(allocator);
-    scan_op.setLockManager(&lock_manager);
-    try scan_op.open();
-    defer scan_op.close();
-
-    var row = (try scan_op.next()) orelse return error.TestExpectedRow;
-    defer row.deinit();
-
-    // Verify all 6 columns are present and correctly typed
-    try std.testing.expectEqual(@as(usize, 6), row.values.len);
-    try std.testing.expect(row.values[0] == .text); // locktype
-    try std.testing.expect(row.values[1] == .text); // mode
-    try std.testing.expect(row.values[2] == .integer); // pid
-    try std.testing.expect(row.values[3] == .integer); // relation
-    // row.values[4] can be integer or null_value (tuple)
-    try std.testing.expect(row.values[5] == .boolean); // granted
-}
-
-test "LocksScanOp WHERE clause filters lock types" {
-    // This test verifies that LocksScanOp returns different locktype values
-    // Full integration with FilterOp requires AST setup
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 100;
-
-    // Create both table and row locks
-    try lock_manager.acquireTableLock(xid, 1, .access_share);
-    const target = lock_mod.LockTarget{ .table_page_id = 1, .row_key = 42 };
-    try lock_manager.acquireRowLock(xid, target, .exclusive);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var scan_op = LocksScanOp.init(allocator);
-    scan_op.setLockManager(&lock_manager);
-    try scan_op.open();
-    defer scan_op.close();
-
-    // Manually verify we get both locktype values
-    var found_relation = false;
-    var found_tuple = false;
-
-    while (try scan_op.next()) |r| {
-        var row = r;
-        defer row.deinit();
-
-        const locktype = row.values[0].text;
-        if (std.mem.eql(u8, locktype, "relation")) {
-            found_relation = true;
-            // tuple should be NULL for table locks
-            try std.testing.expect(row.values[4] == .null_value);
-        } else if (std.mem.eql(u8, locktype, "tuple")) {
-            found_tuple = true;
-            // tuple should be non-NULL for row locks
-            try std.testing.expect(row.values[4] == .integer);
-        }
-    }
-
-    try std.testing.expect(found_relation);
-    try std.testing.expect(found_tuple);
-}
-
-test "LocksScanOp ORDER BY sorts by pid" {
-    // This test verifies that LocksScanOp returns different pid values
-    // Full integration with SortOp requires AST setup
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    // Create locks with different XIDs
-    try lock_manager.acquireTableLock(300, 1, .access_share);
-    try lock_manager.acquireTableLock(100, 2, .access_share);
-    try lock_manager.acquireTableLock(200, 3, .access_share);
-    defer {
-        lock_manager.releaseAllLocks(100);
-        lock_manager.releaseAllLocks(200);
-        lock_manager.releaseAllLocks(300);
-    }
-
-    var scan_op = LocksScanOp.init(allocator);
-    scan_op.setLockManager(&lock_manager);
-    try scan_op.open();
-    defer scan_op.close();
-
-    // Collect all pids to verify they match expected values
-    var pids: [3]i64 = undefined;
-    var count: usize = 0;
-
-    while (try scan_op.next()) |r| {
-        var row = r;
-        defer row.deinit();
-        pids[count] = row.values[2].integer;
-        count += 1;
-    }
-
-    // Verify we got all 3 pids (order may vary)
-    try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expect(std.mem.findScalar(i64, &pids, 100) != null);
-    try std.testing.expect(std.mem.findScalar(i64, &pids, 200) != null);
-    try std.testing.expect(std.mem.findScalar(i64, &pids, 300) != null);
-}
-
-test "LocksScanOp LIMIT restricts result count" {
-    // This test verifies that LocksScanOp returns the expected number of rows
-    // Full integration with LimitOp requires proper operator setup
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    // Create multiple locks
-    try lock_manager.acquireTableLock(100, 1, .access_share);
-    try lock_manager.acquireTableLock(101, 2, .access_share);
-    try lock_manager.acquireTableLock(102, 3, .access_share);
-    defer {
-        lock_manager.releaseAllLocks(100);
-        lock_manager.releaseAllLocks(101);
-        lock_manager.releaseAllLocks(102);
-    }
-
-    var scan_op = LocksScanOp.init(allocator);
-    scan_op.setLockManager(&lock_manager);
-    try scan_op.open();
-    defer scan_op.close();
-
-    // Verify we get exactly 3 rows from the scan
-    var count: usize = 0;
-    while (try scan_op.next()) |r| : (count += 1) {
-        var row = r;
-        defer row.deinit();
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), count);
-}
-
-test "LocksScanOp lock mode text formatting correct" {
-    // Verify that lock modes are formatted correctly:
-    // .access_share -> "AccessShareLock"
-    // .row_exclusive -> "RowExclusiveLock"
-    // .exclusive -> "ExclusiveLock"
-    // .shared (row lock) -> "RowShareLock"
-    // .exclusive (row lock) -> "RowExclusiveLock"
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 100;
-
-    // Test table lock modes
-    try lock_manager.acquireTableLock(xid, 1, .access_share);
-    try lock_manager.acquireTableLock(xid + 1, 2, .row_exclusive);
-    try lock_manager.acquireTableLock(xid + 2, 3, .exclusive);
-    defer {
-        lock_manager.releaseAllLocks(xid);
-        lock_manager.releaseAllLocks(xid + 1);
-        lock_manager.releaseAllLocks(xid + 2);
-    }
-
-    // Test row lock modes
-    const target1 = lock_mod.LockTarget{ .table_page_id = 4, .row_key = 10 };
-    const target2 = lock_mod.LockTarget{ .table_page_id = 5, .row_key = 20 };
-    try lock_manager.acquireRowLock(xid + 3, target1, .shared);
-    try lock_manager.acquireRowLock(xid + 4, target2, .exclusive);
-    defer {
-        lock_manager.releaseAllLocks(xid + 3);
-        lock_manager.releaseAllLocks(xid + 4);
-    }
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // Track which modes we've seen
-    var found_access_share = false;
-    var found_row_exclusive = false;
-    var found_exclusive = false;
-    var found_row_share = false;
-
-    while (try op.next()) |r| {
-        var row = r;
-        defer row.deinit();
-        const mode_text = row.values[1].text;
-
-        if (std.mem.eql(u8, mode_text, "AccessShareLock")) found_access_share = true;
-        if (std.mem.eql(u8, mode_text, "RowExclusiveLock")) found_row_exclusive = true;
-        if (std.mem.eql(u8, mode_text, "ExclusiveLock")) found_exclusive = true;
-        if (std.mem.eql(u8, mode_text, "RowShareLock")) found_row_share = true;
-    }
-
-    // Verify all expected mode texts are present
-    try std.testing.expect(found_access_share);
-    try std.testing.expect(found_row_exclusive);
-    try std.testing.expect(found_exclusive);
-    try std.testing.expect(found_row_share);
-}
-
-test "LocksScanOp row lock shows tuple field, table lock has NULL tuple" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 100;
-    const table_page_id: u32 = 1;
-
-    // Table lock: tuple should be NULL
-    try lock_manager.acquireTableLock(xid, table_page_id, .access_share);
-
-    // Row lock: tuple should be non-NULL
-    const target = lock_mod.LockTarget{ .table_page_id = table_page_id, .row_key = 99 };
-    try lock_manager.acquireRowLock(xid, target, .shared);
-
-    defer lock_manager.releaseAllLocks(xid);
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    // Expected:
-    // Row 1: locktype='relation', tuple=NULL
-    // Row 2: locktype='tuple', tuple=99
-    var found_table_lock = false;
-    var found_row_lock = false;
-
-    while (try op.next()) |r| {
-        var row = r;
-        defer row.deinit();
-
-        const locktype = row.values[0].text;
-        if (std.mem.eql(u8, locktype, "relation")) {
-            // Table lock should have NULL tuple
-            try std.testing.expect(row.values[4] == .null_value);
-            found_table_lock = true;
-        } else if (std.mem.eql(u8, locktype, "tuple")) {
-            // Row lock should have non-NULL tuple with value 99
-            try std.testing.expect(row.values[4] == .integer);
-            try std.testing.expectEqual(@as(i64, 99), row.values[4].integer);
-            found_row_lock = true;
-        }
-    }
-
-    try std.testing.expect(found_table_lock);
-    try std.testing.expect(found_row_lock);
-}
-
-test "LocksScanOp returns correct column count" {
-    // pg_locks has 6 columns: locktype, mode, pid, relation, tuple, granted
-    // Every row should have 6 values
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    const xid: u32 = 100;
-    try lock_manager.acquireTableLock(xid, 1, .access_share);
-    defer lock_manager.releaseAllLocks(xid);
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    try op.open();
-    defer op.close();
-
-    var row = (try op.next()) orelse return error.TestExpectedRow;
-    defer row.deinit();
-
-    // Verify exactly 6 columns
-    try std.testing.expectEqual(@as(usize, 6), row.values.len);
-}
-
-test "LocksScanOp next without open returns error" {
-    const allocator = std.testing.allocator;
-
-    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
-    defer lock_manager.deinit();
-
-    var op = LocksScanOp.init(allocator);
-    op.setLockManager(&lock_manager);
-    // Don't call open() — should return error
 
     const result = op.next();
     try std.testing.expectError(error.ExecutionError, result);

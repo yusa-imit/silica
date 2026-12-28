@@ -2,7 +2,8 @@
 //!
 //! A value is kept as SHOW prints it, as in PostgreSQL: `SET lock_timeout = 5000` makes it `5s`.
 //! SET in a transaction is taken back with it, and SET LOCAL ends with the transaction in any case.
-//! `parameters.zig` has the list of the settings.
+//! `parameters.zig` has the list of the settings. An application can have others, with a dot in
+//! their names, such as `app.user_id`. SET makes them, and row security often reads them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,8 @@ pub const Definition = struct {
 
 pub const ConfigError = error{
     UnknownParameter,
+    /// A name with a dot whose parts are no names.
+    InvalidParameterName,
     /// The setting has no such value, or silica does not support it.
     InvalidParameterValue,
     /// The setting cannot be changed.
@@ -54,6 +57,8 @@ pub const Setting = struct {
     local: ?[]const u8 = null,
     /// What clients know, if the setting is one that they hear about.
     reported: ?[]const u8,
+    /// Whether an application has made it. Then the definition belongs to the setting.
+    is_custom: bool = false,
 
     pub fn value(self: *const Setting) []const u8 {
         return self.local orelse self.session;
@@ -69,7 +74,7 @@ pub const ConfigManager = struct {
     revision: u64 = 0,
     /// Up to where clients have heard about the changes.
     reported_revision: u64 = 0,
-    /// What the transaction has changed, the newest one last.
+    /// What the transaction has changed, or the statement if there is none. The newest one is last.
     changes: std.ArrayList(Change) = .empty,
 
     /// What a setting was before a change.
@@ -87,6 +92,7 @@ pub const ConfigManager = struct {
             self.allocator.free(setting.session);
             if (setting.local) |local| self.allocator.free(local);
             if (setting.reported) |reported| self.allocator.free(reported);
+            if (setting.is_custom) self.freeDefinition(setting.definition);
         }
         self.settings.deinit(self.allocator);
     }
@@ -116,6 +122,40 @@ pub const ConfigManager = struct {
             if (std.ascii.eqlIgnoreCase(setting.definition.name, name)) return i;
         }
         return null;
+    }
+
+    /// The place of a setting that SET names. One with a dot in its name does not have to be there.
+    fn indexFor(self: *ConfigManager, name: []const u8) ConfigError!usize {
+        if (self.indexOf(name)) |index| return index;
+        if (std.mem.findScalar(u8, name, '.') == null) return error.UnknownParameter;
+        if (!isCustomName(name)) return error.InvalidParameterName;
+        const definition = try self.allocator.create(Definition);
+        definition.* = .{ .name = "", .kind = .text, .default = "", .description = "" };
+        errdefer self.freeDefinition(definition);
+        definition.name = try self.allocator.dupe(u8, name);
+        try self.register(definition);
+        const index = self.settings.items.len - 1;
+        self.settings.items[index].is_custom = true;
+        return index;
+    }
+
+    fn freeDefinition(self: *ConfigManager, definition: *const Definition) void {
+        self.allocator.free(definition.name);
+        self.allocator.destroy(definition);
+    }
+
+    /// Whether it has two parts or more, each of them a name that needs no quotes.
+    fn isCustomName(name: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, name, '.');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.ascii.isDigit(part[0]) or part[0] == '$') return false;
+            for (part) |byte| {
+                const is_part = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or
+                    !std.ascii.isAscii(byte);
+                if (!is_part) return false;
+            }
+        }
+        return true;
     }
 
     pub fn find(self: *const ConfigManager, name: []const u8) ?*const Setting {
@@ -165,7 +205,7 @@ pub const ConfigManager = struct {
 
     /// SET SESSION
     pub fn set(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
-        const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const index = try self.indexFor(name);
         const setting = &self.settings.items[index];
         if (setting.definition.is_fixed) return error.FixedParameter;
         const session = try canonical(self.allocator, setting.definition, text);
@@ -173,24 +213,28 @@ pub const ConfigManager = struct {
         try self.change(index, .{ .index = index, .session = session, .local = null });
     }
 
-    /// SET LOCAL. Has no effect outside of a transaction, as in PostgreSQL.
+    /// SET LOCAL. Outside of a transaction, it ends with the statement, as in PostgreSQL.
     pub fn setLocal(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
-        const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const index = try self.indexFor(name);
         const setting = &self.settings.items[index];
         if (setting.definition.is_fixed) return error.FixedParameter;
         const local = try canonical(self.allocator, setting.definition, text);
         errdefer self.allocator.free(local);
-        if (!self.in_transaction) return self.allocator.free(local);
         const session = try self.allocator.dupe(u8, setting.session);
         errdefer self.allocator.free(session);
         try self.change(index, .{ .index = index, .session = session, .local = local });
     }
 
+    /// Ends a statement. One that is no part of a transaction is one of its own.
+    pub fn endStatement(self: *ConfigManager, has_failed: bool) void {
+        if (self.in_transaction or self.changes.items.len == 0) return;
+        if (has_failed) self.rollback() else self.commit();
+    }
+
     /// Takes the values of `new`.
     fn change(self: *ConfigManager, index: usize, new: Change) error{OutOfMemory}!void {
         try self.changes.ensureUnusedCapacity(self.allocator, 1);
-        const old = self.swap(index, new);
-        if (self.in_transaction) self.changes.appendAssumeCapacity(old) else self.free(old);
+        self.changes.appendAssumeCapacity(self.swap(index, new));
     }
 
     fn swap(self: *ConfigManager, index: usize, new: Change) Change {
@@ -209,7 +253,7 @@ pub const ConfigManager = struct {
 
     /// RESET name
     pub fn reset(self: *ConfigManager, name: []const u8) ConfigError!void {
-        const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const index = try self.indexFor(name);
         if (self.settings.items[index].definition.is_fixed) return error.FixedParameter;
         const session = try self.allocator.dupe(u8, self.settings.items[index].initial);
         errdefer self.allocator.free(session);
@@ -225,7 +269,7 @@ pub const ConfigManager = struct {
     /// The changes from now on belong to a transaction.
     pub fn begin(self: *ConfigManager) void {
         assert(!self.in_transaction);
-        assert(self.changes.items.len == 0);
+        self.endStatement(false);
         self.in_transaction = true;
     }
 
@@ -233,6 +277,10 @@ pub const ConfigManager = struct {
     pub fn commit(self: *ConfigManager) void {
         self.in_transaction = false;
         self.forgetChanges();
+        self.dropLocals();
+    }
+
+    fn dropLocals(self: *ConfigManager) void {
         for (self.settings.items) |*setting| {
             self.allocator.free(setting.local orelse continue);
             setting.local = null;
@@ -474,7 +522,12 @@ test "a transaction takes its settings back, and SET LOCAL ends with it" {
     var config = try sampleSettings();
     defer config.deinit();
     try config.set("title", "before");
+    config.endStatement(false);
     try config.setLocal("title", "nobody"); // There is no transaction.
+    config.endStatement(false);
+    try testing.expectEqualStrings("before", config.get("title").?);
+    try config.set("title", "after");
+    config.endStatement(true);
     try testing.expectEqualStrings("before", config.get("title").?);
 
     config.begin();
@@ -495,6 +548,31 @@ test "a transaction takes its settings back, and SET LOCAL ends with it" {
     try config.resetAll();
     config.rollback();
     try testing.expectEqualStrings("one", config.get("title").?);
+}
+
+test "SET makes a setting with a dot in its name" {
+    var config = try sampleSettings();
+    defer config.deinit();
+    try testing.expectEqual(null, config.get("app.user"));
+    try config.set("app.user", "5");
+    config.endStatement(false);
+    try testing.expectEqualStrings("5", config.get("App.User").?);
+
+    config.begin();
+    try config.set("app.user", "6");
+    try config.setLocal("app.\xEB\x82\x98._role2", "admin");
+    config.rollback();
+    try testing.expectEqualStrings("5", config.get("app.user").?);
+    try testing.expectEqualStrings("", config.get("app.\xEB\x82\x98._role2").?);
+    try config.reset("app.user");
+    try testing.expectEqualStrings("", config.get("app.user").?);
+
+    const wrong = [_][]const u8{ ".", "app.", ".user", "app..x", "app.1", "a.x y", "$a.b", "a.b-" };
+    for (wrong) |name| {
+        try testing.expectError(error.InvalidParameterName, config.set(name, "x"));
+        try testing.expectEqual(null, config.get(name));
+    }
+    try testing.expectError(error.UnknownParameter, config.set("user", "x"));
 }
 
 test "a client hears about a new value once" {
@@ -529,6 +607,7 @@ test "no change is lost or freed twice when memory runs out" {
             try config.set("title", "one");
             try config.setLocal("title", "two");
             try config.reset("title");
+            try config.set("app.user", "me");
             while (try config.takeReport()) |_| {}
         }
     }.run;

@@ -406,6 +406,10 @@ fn describeTransaction(err: anyerror) ?Failure {
 fn describeSetting(err: anyerror) ?Failure {
     return switch (err) {
         error.UnknownParameter => .{ .sqlstate = "42704", .message = "setting does not exist" },
+        error.InvalidParameterName => .{
+            .sqlstate = "42602",
+            .message = "invalid configuration parameter name",
+        },
         error.InvalidParameterValue => .{
             .sqlstate = "22023",
             .message = "the setting cannot have this value",

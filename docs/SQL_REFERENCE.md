@@ -1032,6 +1032,36 @@ If another transaction has the lock, the statement waits for it. After five seco
 `NOWAIT` it fails at once, and with `SKIP LOCKED` it gives no rows. A query inside of a query can have
 these words too. `SKIP LOCKED` waits there, and fails after five seconds.
 
+### Advisory Locks
+
+```sql
+SELECT pg_advisory_lock(72707369);
+CREATE TABLE teams (id INTEGER PRIMARY KEY);
+SELECT pg_advisory_unlock(72707369);
+```
+
+An advisory lock is on a number that means something only to the applications that use it. Migration tools take one,
+so that two of them do not run at the same time. It keeps nobody from reading or changing anything.
+
+| Function | |
+|---|---|
+| `pg_advisory_lock(key)` | Waits until no other session has the lock, and takes it |
+| `pg_try_advisory_lock(key)` | Takes it if nobody else has it, and says whether it did |
+| `pg_advisory_unlock(key)` | Gives it back. FALSE if the session did not have it |
+| `pg_advisory_unlock_all()` | Gives back all of them |
+| `pg_advisory_xact_lock(key)`, `pg_try_advisory_xact_lock(key)` | The same for a lock that ends with the transaction |
+
+- `key` is a BIGINT, or two INTEGERs: `pg_advisory_lock(1, 2)`. `hashtext('name')` makes a number of a name, the same one
+  as in PostgreSQL.
+- Behind each `lock` and `unlock` but the last one can be `_shared`. Several sessions can have a shared lock.
+- A session keeps a lock until it gives it back or ends, also after a ROLLBACK. If it has taken a lock twice, it has to
+  give it back twice.
+- Sessions that wait for each other in a circle would wait forever, so the last one gets an error (40P01).
+  [`lock_timeout`](CONFIGURATION.md#settings-with-an-effect) limits the time.
+- The locks are on the server that the client is connected to. Of [three servers](THREE_SERVERS.md), only the one that
+  leads has them. When another one leads, they are gone, together with the connections.
+- `pg_locks` shows the locks of all sessions, and who waits.
+
 ### COMMIT
 
 ```text
@@ -1586,6 +1616,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `quote_literal(value)` | A literal with quotes | `quote_literal(5)` → '5' with the quotes |
 | `ascii(str)`, `chr(n)` | Code of a character and back | `chr(44032)` → '가' |
 | `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
+| `hashtext(str)`, `hashtextextended(str, seed)` | A number for a text, an INTEGER or a BIGINT, as in PostgreSQL | `hashtext('abc')` → -785388649 |
 | `encode(blob, format)` | As `hex`, `base64` or `escape` | `encode(x'01ff', 'hex')` → '01ff' |
 | `decode(str, format)` | A BLOB from such a text | `decode('01ff', 'hex')` → x'01ff' |
 
@@ -1847,6 +1878,7 @@ the session that is changing something, and fails in a transaction that is READ 
 | `current_database()` | Current database | `current_database()` → 'mydb' |
 | `gen_random_uuid()` | Generate UUID | `gen_random_uuid()` → 'a0eebc99-...' |
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
+| `pg_backend_pid()` | The number of the session, as in `pg_locks` | `pg_backend_pid()` → 3 |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
 | `pg_table_size(table)` | The bytes of a table, without its indexes | `pg_table_size('users')` → 4096 |
 
@@ -2067,6 +2099,19 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - The policies hold for everybody, also for whoever made the table. So `FORCE ROW LEVEL SECURITY` and
   `NO FORCE` change nothing.
 
+A policy often asks for whom the connection works, which the application says in a
+[setting](CONFIGURATION.md#the-statements) with a dot in its name:
+
+```sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, owner INTEGER, body TEXT);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON notes USING (owner = nullif(current_setting('app.user_id', true), '')::INTEGER);
+BEGIN;
+SELECT set_config('app.user_id', '5', true);
+SELECT * FROM notes;
+COMMIT;
+```
+
 ```text
 ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
 DROP POLICY [IF EXISTS] policy_name ON table_name;
@@ -2100,6 +2145,7 @@ sees its own changes there.
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
+| `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
 Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. The hidden columns `tableoid`,
 `ctid` and `xmin` are not there. The number of a table comes from its name, so it is another one after a

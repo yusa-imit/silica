@@ -12,6 +12,7 @@ const std = @import("std");
 const strata = @import("strata");
 const btree = @import("btree.zig");
 const file_info = @import("file_info.zig");
+const AdvisoryLocks = @import("../tx/advisory_lock.zig").Locks;
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
 const quorum_mod = @import("quorum.zig");
@@ -62,6 +63,8 @@ pub const Storage = struct {
     next_transaction: u64,
     /// `Pages.quorum_token` of the transaction before.
     quorum_token: u64 = 0,
+    /// The locks that applications make up.
+    advisory_locks: AdvisoryLocks = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
     quorum: ?Quorum = null,
 
