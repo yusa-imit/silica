@@ -33,6 +33,7 @@ const function_mod = @import("function.zig");
 const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
+const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
 const Record = @import("record.zig").Record;
@@ -49,6 +50,7 @@ const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const sort_key = @import("sort_key.zig");
+const stable_sort = @import("stable_sort.zig");
 const btree_mod = @import("../storage/btree.zig");
 const pages_mod = @import("../storage/pages.zig");
 const Pages = pages_mod.Pages;
@@ -963,7 +965,7 @@ fn readLength(data: []const u8, start: usize) !u32 {
 
 // ── Expression Evaluator ───────────────────────
 
-pub const EvalError = cast.Error || function_mod.Error || error{
+pub const EvalError = cast.Error || function_mod.Error || interrupt.Error || error{
     ColumnNotFound,
     UnsupportedExpression,
     /// A subquery that stands for one value has more than one row.
@@ -2033,6 +2035,7 @@ pub fn countLeafPages(allocator: Allocator, pages: *Pages, root_page_id: u32) Ev
     while (cursor.next() catch null) |entry| {
         allocator.free(entry.key);
         allocator.free(entry.value);
+        try interrupt.goOn();
         if (cursor.page_id != last_page_id and cursor.page_id != 0) {
             leaf_count += 1;
             last_page_id = cursor.page_id;
@@ -2609,6 +2612,7 @@ pub const RowIterator = struct {
     };
 
     pub fn next(self: RowIterator) ExecError!?Row {
+        try interrupt.goOn();
         return self.vtable.next(self.ptr);
     }
 
@@ -2829,6 +2833,7 @@ pub const ScanOp = struct {
         if (!self.opened) try self.open();
 
         while (true) {
+            try interrupt.goOn();
             const found = self.cursor.?.next() catch return ExecError.StorageError;
             const entry = found orelse return null;
             defer self.allocator.free(entry.key);
@@ -2906,7 +2911,10 @@ pub const IndexScanOp = struct {
 
     pub fn next(self: *IndexScanOp) ExecError!?Row {
         // There can be more rows behind one that is not visible.
-        while (try self.nextKey()) |key| if (try self.rowOf(&key)) |row| return row;
+        while (try self.nextKey()) |key| {
+            try interrupt.goOn();
+            if (try self.rowOf(&key)) |row| return row;
+        }
         return null;
     }
 
@@ -3163,6 +3171,7 @@ pub const BitmapHeapScanOp = struct {
         while (self.row_key_set_cursor < set.items.len) {
             const row_key = set.items[self.row_key_set_cursor];
             self.row_key_set_cursor += 1;
+            try interrupt.goOn();
             // An invisible or orphaned candidate just means "skip it," not "stop
             // the scan" — there may be more matching rows still queued.
             if (try self.fetchRowFromDataTree(row_key)) |row| {
@@ -3260,6 +3269,7 @@ pub const IndexOnlyScanOp = struct {
         if (!self.opened) try self.open();
 
         while (true) {
+            try interrupt.goOn();
             const entry = self.cursor.?.next() catch return ExecError.StorageError;
             if (entry == null) return null;
             defer self.allocator.free(entry.?.key);
@@ -3869,17 +3879,18 @@ pub const SortOp = struct {
             }
             try self.entries.append(gpa, entry);
             const goal = self.row_goal orelse continue;
-            if (self.entries.items.len / 2 > goal +| 50) self.keepFirst(goal);
+            if (self.entries.items.len / 2 > goal +| 50) try self.keepFirst(goal);
         }
-        self.sortEntries();
+        try self.sortEntries();
     }
 
-    fn sortEntries(self: *SortOp) void {
-        std.sort.block(Entry, self.entries.items, self.order_by, Entry.lessThan);
+    fn sortEntries(self: *SortOp) stable_sort.Error!void {
+        const entries = self.entries.items;
+        try stable_sort.sort(Entry, self.allocator, entries, self.order_by, Entry.lessThan);
     }
 
-    fn keepFirst(self: *SortOp, count: u64) void {
-        self.sortEntries();
+    fn keepFirst(self: *SortOp, count: u64) stable_sort.Error!void {
+        try self.sortEntries();
         const kept: usize = @intCast(count);
         for (self.entries.items[kept..]) |*entry| entry.deinit(self.allocator);
         self.entries.shrinkRetainingCapacity(kept);
@@ -4765,6 +4776,7 @@ pub const JoinOp = struct {
         if (!self.is_started) try self.start();
         while (self.left_row != null or try self.readLeft()) {
             while (self.nextRight()) |index| {
+                try interrupt.goOn();
                 if (!try self.isMatch(index)) continue;
                 self.is_left_matched = true;
                 if (self.keepsRight()) self.right_matched.set(index);
@@ -5186,6 +5198,7 @@ pub const MergeJoinOp = struct {
         if (!self.materialized) try self.materializeRight();
 
         while (true) {
+            try interrupt.goOn();
             // Emit duplicates for current left row
             if (self.right_duplicates.items.len > 0 and
                 self.duplicate_index < self.right_duplicates.items.len)

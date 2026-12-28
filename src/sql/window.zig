@@ -14,10 +14,12 @@ const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
+const interrupt = @import("interrupt.zig");
 const planner = @import("planner.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
 const WindowFunc = planner.WindowFunc;
 const sort_key = @import("sort_key.zig");
+const stable_sort = @import("stable_sort.zig");
 const Evaluator = sort_key.Evaluator;
 
 const Error = executor.EvalError;
@@ -166,7 +168,7 @@ fn computeFunction(
         .partition = try evaluator.evalAll(call.partition_by, row),
         .keys = try evaluator.evalKeys(call.order_by, row),
     };
-    std.sort.block(Member, members, call.order_by, Member.lessThan);
+    try stable_sort.sort(Member, evaluator.gpa, members, call.order_by, Member.lessThan);
 
     var start: usize = 0;
     for (members, 0..) |member, i| {
@@ -191,7 +193,10 @@ fn computePartition(
     };
     try partition.findPeers();
     if (WindowFunc.fromName(call.name)) |func| {
-        for (members, 0..) |member, i| results[member.place] = try partition.valueOf(func, i);
+        for (members, 0..) |member, i| {
+            try interrupt.goOn();
+            results[member.place] = try partition.valueOf(func, i);
+        }
     } else {
         try partition.aggregates(results);
     }
@@ -309,6 +314,7 @@ const Partition = struct {
         const frame = try self.frameOf(i);
         var count: i64 = 0;
         for (frame.start..frame.end) |offset| {
+            try interrupt.goOn();
             const k = if (which == .last) frame.end - 1 - (offset - frame.start) else offset;
             if (self.isExcluded(i, k)) continue;
             count += 1;
@@ -330,6 +336,7 @@ const Partition = struct {
         var accumulator: Accumulator = .{ .gpa = self.evaluator.gpa, .func = func };
         var taken: Range = .{ .start = 0, .end = 0 };
         for (self.members, 0..) |member, i| {
+            try interrupt.goOn();
             const frame = try self.frameOf(i);
             // A frame that only grows at its end keeps what the function has taken.
             if (has_exclusion or frame.start != taken.start or frame.end < taken.end) {
@@ -337,6 +344,7 @@ const Partition = struct {
                 taken = .{ .start = frame.start, .end = frame.start };
             }
             for (taken.end..frame.end) |k| {
+                try interrupt.goOn();
                 if (self.isExcluded(i, k)) continue;
                 const row = self.members[k].row;
                 try aggregate.addRow(&accumulator, self.evaluator, call.filter_clause, args, row);

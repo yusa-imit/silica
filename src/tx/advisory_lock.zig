@@ -1,3 +1,5 @@
+//! What the sessions of a database have to do with each other.
+//!
 //! Advisory locks: locks on numbers that mean something only to the applications that use them, as
 //! PostgreSQL has them. Migration tools take one, so that two of them do not run at the same time.
 //!
@@ -6,8 +8,11 @@
 //! a lock gets it before those who came later, and a circle of sessions that wait for each other is
 //! an error for the one that closes it.
 //!
-//! Thread-safety: `Locks` and what the sessions have are behind one mutex. The functions of a
-//! `Session` are for the thread that runs its statements.
+//! A session can also want another one to stop its statement or to leave. That one does so when it
+//! looks at `wish`.
+//!
+//! Thread-safety: `Locks` and what the sessions have are behind one mutex, but for `wish`. The
+//! functions of a `Session` are for the thread that runs its statements.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,11 +54,24 @@ pub const Mode = enum {
 /// How long a session keeps a lock.
 pub const Keeping = enum { session, transaction };
 
-pub const Error = Allocator.Error || Io.Cancelable || Io.Timeout.Error || error{DeadlockDetected};
+pub const Error = Allocator.Error || Io.Cancelable || Io.Timeout.Error || error{
+    DeadlockDetected,
+    /// See `Session.wish`.
+    Stopped,
+};
+
+/// What others want of a session.
+pub const Wish = enum(u8) {
+    none,
+    /// To stop its statement.
+    stop,
+    /// To end.
+    leave,
+};
 
 pub const Locks = struct {
     mutex: Io.Mutex = .init,
-    /// Somebody has given a lock back, or waits no longer.
+    /// Somebody has given a lock back, or waits no longer, or has a wish.
     changed: Io.Condition = .init,
     sessions: std.DoublyLinkedList = .{},
     /// The number of the newest session.
@@ -70,6 +88,18 @@ pub const Locks = struct {
         session.* = .{ .locks = self, .gpa = gpa, .number = self.session_number };
         self.sessions.append(&session.node);
         return session;
+    }
+
+    /// Tells a session what somebody wants of it. Returns whether it is there.
+    pub fn ask(self: *Locks, io: Io, number: u32, wish: Wish) bool {
+        assert(wish != .none);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const session = self.find(number) orelse return false;
+        if (session.wish.load(.monotonic) != .leave) session.wish.store(wish, .monotonic);
+        if (wish == .leave) if (session.host) |host| host.wake(host.context);
+        self.changed.broadcast(io);
+        return true;
     }
 
     /// Who has which lock, and who waits for one. The caller owns the result.
@@ -100,6 +130,27 @@ pub const Locks = struct {
         return infos.toOwnedSlice(gpa);
     }
 
+    /// Whether a session has ended before `timeout`.
+    pub fn awaitEnd(self: *Locks, io: Io, number: u32, timeout: Io.Timeout) Io.Cancelable!bool {
+        const deadline = timeout.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.find(number) != null) {
+            self.changed.waitTimeout(io, &self.mutex, deadline) catch |err| switch (err) {
+                error.Timeout => return self.find(number) == null,
+                error.Canceled => return error.Canceled,
+            };
+        }
+        return true;
+    }
+
+    fn find(self: *Locks, number: u32) ?*Session {
+        var sessions = self.iterate();
+        return while (sessions.next()) |session| {
+            if (session.number == number) break session;
+        } else null;
+    }
+
     fn iterate(self: *Locks) Iterator {
         return .{ .node = self.sessions.first };
     }
@@ -128,9 +179,20 @@ pub const Session = struct {
     /// The locks of the transaction, the newest one last.
     of_transaction: std.ArrayList(Taken) = .empty,
     wait: ?Wait = null,
+    /// What others want of the session. They set it.
+    wish: std.atomic.Value(Wish) = .init(.none),
+    host: ?Host = null,
     /// For `closesCircle`.
     is_reached: bool = false,
     is_looked_at: bool = false,
+
+    /// Whoever gives the session its statements.
+    pub const Host = struct {
+        context: *anyopaque,
+        /// The session has to leave, also if it has no statement. Comes from another thread, which
+        /// has the mutex of the `Locks`.
+        wake: *const fn (context: *anyopaque) void,
+    };
 
     const Taken = struct { key: Key, mode: Mode };
     const Wait = struct { key: Key, mode: Mode, turn: u64 };
@@ -166,6 +228,35 @@ pub const Session = struct {
         self.held.deinit(self.gpa);
         self.of_transaction.deinit(self.gpa);
         self.gpa.destroy(self);
+    }
+
+    pub fn setHost(self: *Session, io: Io, host: Host) void {
+        self.locks.mutex.lockUncancelable(io);
+        defer self.locks.mutex.unlock(io);
+        self.host = host;
+    }
+
+    /// The session has something else to do than what somebody wanted it to stop.
+    pub fn goOn(self: *Session) void {
+        _ = self.wish.cmpxchgStrong(.stop, .none, .monotonic, .monotonic);
+    }
+
+    pub fn hasToLeave(self: *const Session) bool {
+        return self.wish.load(.monotonic) == .leave;
+    }
+
+    /// Does nothing until `timeout`, or until somebody has a wish.
+    pub fn sleep(self: *Session, io: Io, timeout: Io.Timeout) Io.Cancelable!void {
+        const locks = self.locks;
+        const deadline = timeout.toDeadline(io);
+        locks.mutex.lockUncancelable(io);
+        defer locks.mutex.unlock(io);
+        while (self.wish.load(.monotonic) == .none) {
+            locks.changed.waitTimeout(io, &locks.mutex, deadline) catch |err| switch (err) {
+                error.Timeout => return,
+                error.Canceled => return error.Canceled,
+            };
+        }
     }
 
     /// Takes a lock, and waits for it until `timeout`. Without one, returns whether it has the lock
@@ -211,6 +302,7 @@ pub const Session = struct {
         if (self.closesCircle()) return error.DeadlockDetected;
         const deadline = timeout.toDeadline(io);
         while (!self.canHave(key, mode, turn)) {
+            if (self.wish.load(.monotonic) != .none) return error.Stopped;
             locks.changed.waitTimeout(io, &locks.mutex, deadline) catch |err| {
                 if (err == error.Timeout and self.canHave(key, mode, turn)) return;
                 return err;

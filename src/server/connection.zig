@@ -243,6 +243,8 @@ pub const Connection = struct {
     portals: std.StringHashMapUnmanaged(Portal) = .empty,
     /// Set from the answer to a COPY ... FROM STDIN up to the end of its data.
     copying: ?*Copying = null,
+    /// Whether the client knows that it is its turn.
+    is_idle: bool = true,
     session: SessionState,
 
     pub fn init(
@@ -300,11 +302,23 @@ pub const Connection = struct {
             return error.InvalidMessage;
         };
         if (kind == .terminate) return false;
-        if (self.awaits_sync and kind != .sync) return true;
-        if (self.copying != null) {
-            try self.handleCopyMessage(kind, payload, writer);
-            return true;
-        }
+        self.is_idle = false;
+        self.answer(kind, payload, writer) catch |err|
+            if (err != error.SessionEnded) return err;
+        if (!self.db.advisory_locks.hasToLeave()) return true;
+        try self.writeEnded(writer);
+        return false;
+    }
+
+    /// `SessionEnded`: the statement had to stop because the session has to end.
+    fn answer(
+        self: *Connection,
+        kind: wire.FrontendMessageType,
+        payload: []const u8,
+        writer: *Writer,
+    ) !void {
+        if (self.awaits_sync and kind != .sync) return;
+        if (self.copying != null) return self.handleCopyMessage(kind, payload, writer);
         switch (kind) {
             .query => try self.handleSimpleQuery(try .parse(payload), writer),
             .parse => {
@@ -337,7 +351,29 @@ pub const Connection = struct {
             .terminate => unreachable,
             .password, .function_call => try self.fail(writer, error.UnsupportedMessage),
         }
-        return true;
+    }
+
+    /// How long the client may wait until it sends the next message.
+    pub fn idleTimeout(self: *const Connection) Io.Timeout {
+        if (!self.is_idle or self.db.current_txn == null) return .none;
+        const limit_ms = self.db.config.milliseconds("idle_in_transaction_session_timeout");
+        if (limit_ms == 0) return .none;
+        const limit: Io.Duration = .fromMilliseconds(@intCast(limit_ms));
+        return .{ .duration = .{ .raw = limit, .clock = .awake } };
+    }
+
+    pub fn writeIdleTooLong(_: *const Connection, writer: *Writer) !void {
+        const text = "terminating connection due to idle-in-transaction timeout";
+        try writeFatal(writer, "25P03", text);
+    }
+
+    pub fn writeEnded(_: *const Connection, writer: *Writer) !void {
+        const text = "terminating connection due to administrator command";
+        try writeFatal(writer, "57P01", text);
+    }
+
+    fn checkEnded(self: *const Connection, err: anyerror) error{SessionEnded}!void {
+        if (err == error.Stopped and self.db.advisory_locks.hasToLeave()) return error.SessionEnded;
     }
 
     /// Runs the statements of a Query message.
@@ -371,6 +407,7 @@ pub const Connection = struct {
         err: anyerror,
         writer: *Writer,
     ) !void {
+        try self.checkEnded(err);
         try self.writeNotices(writer);
         const why = self.takeDetail(); // The next statement forgets it.
         if (query.is_block) self.rollBackOpenTransaction() else self.abortTransaction();
@@ -380,6 +417,7 @@ pub const Connection = struct {
 
     pub fn handleParse(self: *Connection, message: wire.Parse, writer: *Writer) !void {
         self.parse(&message) catch |err| {
+            try self.checkEnded(err);
             const why = self.takeDetail();
             self.abortTransaction();
             self.awaits_sync = true;
@@ -440,6 +478,7 @@ pub const Connection = struct {
         const status = self.transactionStatus();
         if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
         try (wire.ReadyForQuery{ .status = status }).write(writer);
+        self.is_idle = true;
     }
 
     /// What functions and triggers have told since the last time.
@@ -450,6 +489,7 @@ pub const Connection = struct {
 
     /// Tells the client about an error in the extended protocol.
     fn fail(self: *Connection, writer: *Writer, err: anyerror) !void {
+        try self.checkEnded(err);
         try self.writeNotices(writer);
         const why = self.takeDetail();
         self.abortTransaction();
@@ -1206,6 +1246,16 @@ fn writeFailure(
         field_count += 1;
     }
     try (wire.ErrorResponse{ .fields = fields[0..field_count] }).write(writer);
+}
+
+/// Tells the client why the connection ends.
+pub fn writeFatal(writer: *Writer, sqlstate: *const [5:0]u8, message: []const u8) !void {
+    try (wire.ErrorResponse{ .fields = &.{
+        .{ .code = 'S', .value = "FATAL" },
+        .{ .code = 'V', .value = "FATAL" },
+        .{ .code = 'C', .value = sqlstate },
+        .{ .code = 'M', .value = message },
+    } }).write(writer);
 }
 
 /// Writes a message that has nothing but its type.

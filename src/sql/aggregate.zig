@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor = @import("executor.zig");
+const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
 const ExecError = executor.ExecError;
@@ -23,6 +24,7 @@ const SharedNames = @import("row_names.zig").SharedNames;
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
 const sort_key = @import("sort_key.zig");
+const stable_sort = @import("stable_sort.zig");
 const Evaluator = sort_key.Evaluator;
 
 pub const Error = executor.EvalError;
@@ -414,21 +416,22 @@ const Call = struct {
     fn result(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
         switch (kindOf(expr)) {
             .any_order => {},
-            .sorted => try self.addSorted(expr),
+            .sorted => try self.addSorted(gpa, expr),
             .ordered_set => return self.valueOfSet(gpa, expr),
         }
         return self.accumulator.result();
     }
 
     /// Give the values to the function in the order of ORDER BY, and each only once for DISTINCT.
-    fn addSorted(self: *Call, expr: *const AggregateExpr) Error!void {
+    fn addSorted(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!void {
         const entries = self.entries.items;
         if (expr.distinct) {
-            std.sort.block(Entry, entries, expr.order_by, Entry.lessThanOfAll);
+            try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThanOfAll);
         } else {
-            std.sort.block(Entry, entries, expr.order_by, Entry.lessThan);
+            try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThan);
         }
         for (entries, 0..) |entry, i| {
+            try interrupt.goOn();
             const is_repeated = expr.distinct and i > 0 and
                 sort_key.equalAll(entries[i - 1].args, entry.args);
             if (!is_repeated) try self.accumulator.add(entry.args);
@@ -439,7 +442,7 @@ const Call = struct {
     fn valueOfSet(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
         const entries = self.entries.items;
         if (entries.len == 0) return .null_value;
-        std.sort.block(Entry, entries, expr.order_by, Entry.lessThan);
+        try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThan);
         if (expr.func == .mode) return modeOf(entries).dupe(gpa);
 
         if (self.fraction == .null_value) return .null_value;
@@ -586,8 +589,12 @@ pub const AggregateOp = struct {
             }
         }
         for (groupings) |*grouping| {
-            std.sort.block(*Group, grouping.groups.items, grouping.set, Group.lessThan);
-            for (grouping.groups.items) |group| try self.addResult(grouping.set, group);
+            const groups = grouping.groups.items;
+            try stable_sort.sort(*Group, gpa, groups, grouping.set, Group.lessThan);
+            for (groups) |group| {
+                try interrupt.goOn();
+                try self.addResult(grouping.set, group);
+            }
         }
         self.is_materialized = true;
     }

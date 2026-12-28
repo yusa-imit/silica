@@ -546,3 +546,24 @@ fn makeOld(session: *Session, root_page_id: u32) !void {
     }
     try session.db.commitTransaction();
 }
+
+test "a function of the user that an index calls can fail" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (n INTEGER)",
+        "CREATE FUNCTION small (n INTEGER) RETURNS INTEGER IMMUTABLE LANGUAGE plpgsql AS $$ " ++
+            "BEGIN IF n > 9 THEN RAISE EXCEPTION '% is large', n USING ERRCODE = '22003'; " ++
+            "END IF; RETURN n; END $$",
+        "CREATE INDEX ON t (small(n))",
+        "INSERT INTO t VALUES (1), (2)",
+    });
+    defer session.deinit();
+    for ([_][]const u8{
+        "INSERT INTO t VALUES (3), (10)",
+        "UPDATE t SET n = n * 10",
+    }) |sql| {
+        const why = try session.failureOf(sql);
+        try std.testing.expectEqualStrings("22003", why.sqlstate);
+        try std.testing.expectEqualStrings("10 is large", why.message);
+    }
+    try session.expect("SELECT n FROM t WHERE small(n) = 2", "2");
+}

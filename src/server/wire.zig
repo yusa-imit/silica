@@ -625,6 +625,29 @@ pub const ParameterStatus = struct {
     }
 };
 
+/// What a client needs to stop its statement: it sends it back on another connection.
+pub const BackendKeyData = struct {
+    /// The one that `pg_backend_pid()` gives.
+    number: u32,
+    secret: u32,
+
+    pub fn write(self: BackendKeyData, writer: *std.Io.Writer) !void {
+        try writer.writeByte(@backingInt(BackendMessageType.backend_key_data));
+        try writer.writeInt(i32, 12, .big);
+        try writer.writeInt(u32, self.number, .big);
+        try writer.writeInt(u32, self.secret, .big);
+    }
+
+    /// Of a message that asks for it, without its length and its code.
+    pub fn parse(payload: []const u8) !BackendKeyData {
+        if (payload.len != 8) return error.InvalidMessage;
+        return .{
+            .number = std.mem.readInt(u32, payload[0..4], .big),
+            .secret = std.mem.readInt(u32, payload[4..8], .big),
+        };
+    }
+};
+
 // ── Message Reader ─────────────────────────
 
 /// Read a message from a reader. The reader needs a buffer of at least 4 bytes.

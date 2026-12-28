@@ -12,6 +12,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const btree = @import("../storage/btree.zig");
 const Pages = @import("../storage/pages.zig").Pages;
 const value_key = @import("value_key.zig");
+const interrupt = @import("interrupt.zig");
 const Value = @import("executor.zig").Value;
 
 /// Tables number their rows with a u64.
@@ -375,6 +376,7 @@ pub fn readRowKeys(
     var entries: SpanReader = .init(gpa, pages, root_page_id, spans);
     defer entries.deinit();
     while (try entries.next()) |key| {
+        try interrupt.goOn();
         const row_key = try gpa.dupe(u8, &key);
         errdefer gpa.free(row_key);
         try row_keys.append(gpa, row_key);

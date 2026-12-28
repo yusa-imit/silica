@@ -3,11 +3,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 
 const advisory_lock = @import("../tx/advisory_lock.zig");
 const ast = @import("ast.zig");
+const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const ColumnType = cast.ColumnType;
 const catalog = @import("catalog.zig");
@@ -22,6 +24,7 @@ const Value = executor.Value;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
+const interrupt = @import("interrupt.zig");
 const Parser = @import("parser.zig").Parser;
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
@@ -42,6 +45,9 @@ const smallint: Target = .{ .column_type = .integer, .modifier = .{ .precision =
 const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
 const bigint: Target = .{ .column_type = .integer };
 const boolean: Target = .{ .column_type = .boolean };
+const double: Target = .{ .column_type = .real };
+const interval: Target = .{ .column_type = .interval };
+const moment: Target = .{ .column_type = .timestamptz };
 /// Whatever comes.
 const anything: Target = .{ .column_type = .untyped };
 
@@ -96,6 +102,10 @@ pub const Kind = union(enum) {
     advisory: Advisory,
     /// The number of the session.
     session_number,
+    /// Tells another session to stop its statement or to leave.
+    ask: advisory_lock.Wish,
+    /// For a number of seconds, for a time, or until a moment.
+    sleep,
     /// How many triggers run inside each other.
     trigger_depth,
     /// For what no database here has.
@@ -197,6 +207,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_advisory_xact_lock", advisory(.{ .take = .{ .exclusive, .transaction } }) },
     .{ "pg_advisory_xact_lock_shared", advisory(.{ .take = .{ .shared, .transaction } }) },
     .{ "pg_backend_pid", call(.session_number, &.{}, 0, integer) },
+    .{ "pg_cancel_backend", call(.{ .ask = .stop }, &.{integer}, 1, boolean) },
     .{ "pg_char_to_encoding", call(.encoding_number, &.{own_name}, 1, integer) },
     .{ "pg_client_encoding", call(.own_encoding, &.{}, 0, own_name) },
     .{ "pg_collation_is_visible", visible() },
@@ -236,6 +247,9 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_relation_size", sizeOf(.{ .size = .one }) },
     .{ "pg_sequence_last_value", call(.last_value, &.{relation}, 1, bigint) },
     .{ "pg_size_pretty", call(.size_text, &.{anything}, 1, plain_text) },
+    .{ "pg_sleep", call(.sleep, &.{double}, 1, plain_text) },
+    .{ "pg_sleep_for", call(.sleep, &.{interval}, 1, plain_text) },
+    .{ "pg_sleep_until", call(.sleep, &.{moment}, 1, plain_text) },
     .{ "pg_statistics_obj_is_visible", visible() },
     .{ "pg_table_is_visible", visible() },
     .{ "pg_try_advisory_lock", advisory(.{ .try_take = .{ .exclusive, .session } }) },
@@ -250,6 +264,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_ts_template_is_visible", visible() },
     .{ "pg_table_size", sizeOf(.{ .size = .table }) },
     .{ "pg_tablespace_location", absent },
+    .{ "pg_terminate_backend", call(.{ .ask = .leave }, &.{ integer, bigint }, 1, boolean) },
     .{ "pg_total_relation_size", sizeOf(.{ .size = .all }) },
     .{ "pg_trigger_depth", call(.trigger_depth, &.{}, 0, integer) },
     .{ "pg_type_is_visible", visible() },
@@ -319,6 +334,11 @@ pub fn run(
         .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),
         .session_number => return .{ .integer = db.advisory_locks.number },
         .trigger_depth => return .{ .integer = db.trigger_depth },
+        .ask => |wish| return ask(db, gpa, wish, values),
+        .sleep => {
+            try sleep(db, gpa, values[0], function.arguments[0]);
+            return .{ .text = try gpa.dupe(u8, "") };
+        },
         else => {},
     }
     const snapshot = Snapshot.open(db) catch |err| return evalError(db, err);
@@ -345,6 +365,79 @@ pub fn run(
 }
 
 pub const arguments_max = 4;
+
+// ── Other sessions ───────────────────
+
+/// pg_cancel_backend and pg_terminate_backend.
+fn ask(
+    db: *Database,
+    gpa: Allocator,
+    wish: advisory_lock.Wish,
+    values: []const Value,
+) EvalError!Value {
+    const number = (try cast.cast(gpa, values[0], integer, .assignment)).integer;
+    const wait_ms = if (values.len > 1)
+        (try cast.cast(gpa, values[1], bigint, .assignment)).integer
+    else
+        0;
+    if (wait_ms < 0) {
+        return evalError(db, db.refuse("22003", "", "\"timeout\" must not be negative", .{}));
+    }
+    const locks = db.advisory_locks.locks;
+    const session = std.math.cast(u32, number) orelse 0;
+    if (!locks.ask(db.io, session, wish)) {
+        try warn(db, "PID {d} is not a PostgreSQL backend process", .{number});
+        return .{ .boolean = false };
+    }
+    try interrupt.look(); // It can be this one.
+    if (wait_ms == 0) return .{ .boolean = true };
+    const time: Io.Duration = .fromMilliseconds(wait_ms);
+    const wait: Io.Timeout = .{ .duration = .{ .raw = time, .clock = .awake } };
+    const has_ended = locks.awaitEnd(db.io, session, wait) catch |err| return waitError(db, err);
+    if (!has_ended) {
+        const text = "backend with PID {d} did not terminate within {d} milliseconds";
+        try warn(db, text, .{ number, wait_ms });
+    }
+    return .{ .boolean = has_ended };
+}
+
+fn warn(db: *Database, comptime format: []const u8, args: anytype) Allocator.Error!void {
+    var buffer: [128]u8 = undefined;
+    // SAFETY: the numbers have at most 20 digits each.
+    const message = std.fmt.bufPrint(&buffer, format, args) catch unreachable;
+    try db.addNotice(&.{ .level = .warning, .sqlstate = "01000".*, .message = message });
+}
+
+fn sleep(db: *Database, gpa: Allocator, value: Value, wanted: Target) EvalError!void {
+    try interrupt.look();
+    const longest = 100 * 366 * calendar.micros_per_day;
+    const micros: i128 = switch (try cast.cast(gpa, value, wanted, .assignment)) {
+        .real => |seconds| micros: {
+            if (!(seconds > 0)) return; // Also for what is no number.
+            const wanted_micros = seconds * calendar.micros_per_second;
+            break :micros @intFromFloat(@min(wanted_micros, longest));
+        },
+        .interval => |time| executor.intervalMicros(time),
+        .timestamptz => |end| @as(i128, end) - Io.Clock.real.now(db.io).toMicroseconds(),
+        else => unreachable, // SAFETY: no other type is wanted.
+    };
+    if (micros <= 0) return;
+    const time: Io.Duration = .fromMicroseconds(@intCast(@min(micros, longest)));
+    const wait: Io.Timeout = .{ .duration = .{ .raw = time, .clock = .awake } };
+    db.advisory_locks.sleep(db.io, interrupt.timeoutFor(db, wait)) catch |err|
+        return waitError(db, err);
+    try interrupt.look();
+}
+
+fn waitError(db: *Database, err: Io.Cancelable) EvalError {
+    switch (err) {
+        error.Canceled => {
+            db.io.recancel();
+            db.detail.set(error.Stopped, "57014", null, "the wait was canceled", .{});
+            return error.Stopped;
+        },
+    }
+}
 
 fn useAdvisoryLock(
     db: *Database,
@@ -375,7 +468,7 @@ fn useAdvisoryLock(
         .ofPair(@intCast(numbers[0]), @intCast(numbers[1]));
     switch (kind) {
         .take => |how| {
-            const timeout = db.advisoryTimeout();
+            const timeout = interrupt.timeoutFor(db, db.advisoryTimeout());
             _ = db.advisory_locks.take(db.io, key, how[0], how[1], timeout) catch |err| {
                 return advisoryError(db, err);
             };
@@ -397,16 +490,13 @@ fn advisoryError(db: *Database, err: advisory_lock.Error) EvalError {
         error.OutOfMemory => return error.OutOfMemory,
         error.DeadlockDetected => return error.DeadlockDetected,
         error.Timeout => {
+            try interrupt.look(); // It can be the time of the statement.
             const message = "another session has the advisory lock";
             const failed = db.fail(EngineError.LockConflict, "", message, .{});
             assert(failed == error.LockConflict);
         },
-        error.Canceled => {
-            db.io.recancel();
-            const message = "the wait for the advisory lock was canceled";
-            const failed = db.failAs("57014", EngineError.LockConflict, "", message, .{});
-            assert(failed == error.LockConflict);
-        },
+        error.Stopped => try interrupt.look(),
+        error.Canceled => |canceled| return waitError(db, canceled),
     }
     return error.LockConflict;
 }
@@ -507,7 +597,7 @@ const Call = struct {
                 return if (is_known) self.written() else .{ .text = "???" };
             },
             // SAFETY: `run` has done these.
-            .advisory, .session_number, .trigger_depth => unreachable,
+            .advisory, .session_number, .ask, .sleep, .trigger_depth => unreachable,
             // The tables of the system have expressions as they are written.
             .stored_text => return self.arguments[0],
             .constraint, .trigger, .function, .function_arguments, .function_result => {

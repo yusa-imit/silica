@@ -252,6 +252,7 @@ pub const TargetScanOp = struct {
         const gpa = self.db.allocator;
         const found = self.scan.next() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
+            error.Stopped => error.Stopped,
             else => error.StorageError,
         };
         const stored = found orelse return null;

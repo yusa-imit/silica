@@ -31,7 +31,39 @@ const Clients = struct {
     list: std.DoublyLinkedList = .{},
 
     /// Of the thread that serves it.
-    const Client = struct { node: std.DoublyLinkedList.Node = .{}, stream: net.Stream };
+    const Client = struct {
+        node: std.DoublyLinkedList.Node = .{},
+        io: Io,
+        stream: net.Stream,
+        /// What another connection has to tell to stop a statement of this one. The number is 0
+        /// before there is a session.
+        key: wire.BackendKeyData = .{ .number = 0, .secret = 0 },
+
+        /// `advisory_lock.Session.Host`. What it reads next is the end of the connection.
+        fn wake(context: *anyopaque) void {
+            const self: *Client = @ptrCast(@alignCast(context));
+            self.stream.shutdown(self.io, .recv) catch {}; // Then it is gone already.
+        }
+    };
+
+    /// Gives a client the number of its session, and a secret that nobody can guess.
+    fn giveKey(self: *Clients, client: *Client, number: u32) void {
+        var secret: [4]u8 = undefined;
+        self.io.random(&secret);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        client.key = .{ .number = number, .secret = std.mem.readInt(u32, &secret, .big) };
+    }
+
+    fn has(self: *Clients, key: wire.BackendKeyData) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var next = self.list.first;
+        return while (next) |node| : (next = node.next) {
+            const client: *Client = @alignCast(@fieldParentPtr("node", node));
+            if (client.key.number == key.number) break client.key.secret == key.secret;
+        } else false;
+    }
 
     fn enter(self: *Clients, client: *Client) void {
         self.mutex.lockUncancelable(self.io);
@@ -53,7 +85,7 @@ const Clients = struct {
         defer self.mutex.unlock(self.io);
         var next = self.list.first;
         while (next) |node| : (next = node.next) {
-            const client: *Client = @fieldParentPtr("node", node);
+            const client: *Client = @alignCast(@fieldParentPtr("node", node));
             client.stream.shutdown(self.io, switch (how) {
                 .after_answer => .recv,
                 .now => .both,
@@ -273,7 +305,7 @@ pub const Server = struct {
             client.close(self.io);
             _ = self.active_connections.fetchSub(1, .release);
         }
-        var entry: Clients.Client = .{ .stream = client };
+        var entry: Clients.Client = .{ .io = self.io, .stream = client };
         self.clients.enter(&entry);
         defer self.clients.leave(&entry);
 
@@ -286,7 +318,7 @@ pub const Server = struct {
         const payload = self.readStartup(client, &stream_reader.interface) catch |err| {
             log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
             return;
-        };
+        } orelse return;
         defer self.allocator.free(payload);
         var startup = wire.Startup.parse(payload, self.allocator) catch |err| {
             log.warn("Startup handshake failed: {any}", .{err});
@@ -305,7 +337,12 @@ pub const Server = struct {
             return;
         };
         defer session.close();
-        self.greet(client, &startup, &session) catch |err| {
+        self.clients.giveKey(&entry, session.advisory_locks.number);
+        session.advisory_locks.setHost(self.io, .{
+            .context = &entry,
+            .wake = Clients.Client.wake,
+        });
+        self.greet(client, &startup, &session, entry.key) catch |err| {
             log.warn("Startup handshake failed: {any}", .{err});
             return;
         };
@@ -324,7 +361,7 @@ pub const Server = struct {
         conn.group = self.group;
 
         // Process messages from the client
-        self.processMessages(&conn, client, &stream_reader.interface) catch |err| {
+        self.processMessages(&conn, client, &stream_reader) catch |err| {
             log.warn("Connection error: {any}", .{readCause(&stream_reader, err)});
         };
     }
@@ -355,6 +392,7 @@ pub const Server = struct {
         stream: net.Stream,
         startup: *const wire.Startup,
         session: *Database,
+        key: wire.BackendKeyData,
     ) !void {
         var wanted = startup.params.iterator();
         while (wanted.next()) |entry| {
@@ -375,6 +413,7 @@ pub const Server = struct {
             if (!setting.definition.is_reported) continue;
             try connection_mod.writeSetting(&write_buf.writer, setting);
         }
+        try key.write(&write_buf.writer);
         try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
         try self.flushResponse(stream, &write_buf);
     }
@@ -385,18 +424,14 @@ pub const Server = struct {
         defer self.allocator.free(message);
         var write_buf: Io.Writer.Allocating = .init(self.allocator);
         defer write_buf.deinit();
-        try (wire.ErrorResponse{ .fields = &.{
-            .{ .code = 'S', .value = "FATAL" },
-            .{ .code = 'V', .value = "FATAL" },
-            .{ .code = 'C', .value = "22023" },
-            .{ .code = 'M', .value = message },
-        } }).write(&write_buf.writer);
+        try connection_mod.writeFatal(&write_buf.writer, "22023", message);
         try self.flushResponse(stream, &write_buf);
     }
 
     /// The startup message. Before it, most clients ask for an encrypted connection, and go on
-    /// without one if the answer is N. Caller owns the result.
-    fn readStartup(self: *Self, stream: net.Stream, reader: *Io.Reader) ![]u8 {
+    /// without one if the answer is N. Caller owns the result. Null if the connection was only for
+    /// stopping the statement of another one.
+    fn readStartup(self: *Self, stream: net.Stream, reader: *Io.Reader) !?[]u8 {
         const attempts_max = 3; // SSL, GSSAPI, and then the startup message
         for (0..attempts_max) |_| {
             const payload = try wire.readStartupMessage(reader, self.allocator);
@@ -404,7 +439,11 @@ pub const Server = struct {
             if (payload.len < 4) return error.InvalidMessage;
             switch (std.mem.readInt(i32, payload[0..4], .big)) {
                 wire.ssl_request, wire.gssenc_request => {},
-                wire.cancel_request => return error.CancelNotSupported,
+                wire.cancel_request => {
+                    defer self.allocator.free(payload);
+                    self.cancel(try .parse(payload[4..]));
+                    return null;
+                },
                 else => return payload,
             }
             self.allocator.free(payload);
@@ -414,6 +453,14 @@ pub const Server = struct {
             try self.flushResponse(stream, &write_buf);
         }
         return error.InvalidMessage;
+    }
+
+    /// There is no answer, whether there was something to stop or not.
+    fn cancel(self: *Self, key: wire.BackendKeyData) void {
+        if (key.number == 0 or !self.clients.has(key)) {
+            return log.warn("a client wants to stop a statement, but does not know the key", .{});
+        }
+        _ = self.database.advisory_locks.locks.ask(self.io, key.number, .stop);
     }
 
     /// Asks the client for its password, if the server wants one.
@@ -525,26 +572,28 @@ pub const Server = struct {
         self: *Self,
         conn: *Connection,
         stream: net.Stream,
-        reader: *Io.Reader,
+        stream_reader: *net.Stream.Reader,
     ) !void {
         var write_buf: Io.Writer.Allocating = .init(self.allocator);
         defer write_buf.deinit();
+        const reader = &stream_reader.interface;
 
         // Main message loop (startup handshake already completed)
         while (true) {
+            const is_there = awaitMessage(stream_reader, conn.idleTimeout()) catch |err|
+                return if (err == error.EndOfStream) self.sayGoodbye(conn, stream) else err;
+            if (!is_there) {
+                try conn.writeIdleTooLong(&write_buf.writer);
+                return self.flushResponse(stream, &write_buf);
+            }
             // Read next message from client
-            const msg = wire.readMessage(reader, self.allocator) catch |err| {
-                if (err == error.EndOfStream) {
-                    // Client disconnected gracefully
-                    return;
-                }
-                return err;
-            };
+            const msg = wire.readMessage(reader, self.allocator) catch |err|
+                return if (err == error.EndOfStream) self.sayGoodbye(conn, stream) else err;
             defer self.allocator.free(msg.payload);
 
             const goes_on =
                 try conn.handleMessage(msg.msg_type, msg.payload, &write_buf.writer);
-            if (!goes_on) return;
+            if (!goes_on) return self.flushResponse(stream, &write_buf);
             // The client waits for an answer only after these. Many small packets would make it
             // wait for the network after each one. The data of a COPY has an answer if it is wrong.
             const is_waited_for = switch (msg.msg_type) {
@@ -553,6 +602,32 @@ pub const Server = struct {
             };
             if (is_waited_for) try self.flushResponse(stream, &write_buf);
         }
+    }
+
+    /// The client has gone, or its session has to end: then it hears why.
+    fn sayGoodbye(self: *Self, conn: *Connection, stream: net.Stream) !void {
+        if (!conn.db.advisory_locks.hasToLeave()) return;
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        try conn.writeEnded(&write_buf.writer);
+        try self.flushResponse(stream, &write_buf);
+    }
+
+    /// Whether the client sends something within `timeout`.
+    fn awaitMessage(stream_reader: *net.Stream.Reader, timeout: Io.Timeout) !bool {
+        const reader = &stream_reader.interface;
+        if (timeout == .none or reader.bufferedLen() > 0) return true;
+        const io = stream_reader.io;
+        var data: [1][]u8 = .{reader.buffer};
+        const result = io.operateTimeout(.{ .net_read = .{
+            .socket_handle = stream_reader.stream.socket.handle,
+            .data = &data,
+        } }, timeout) catch |err| return if (err == error.Timeout) false else err;
+        const len = (try result.net_read).data_len;
+        if (len == 0) return error.EndOfStream;
+        reader.seek = 0;
+        reader.end = len;
+        return true;
     }
 
     /// How much of an answer waits for the end of it.
