@@ -141,11 +141,19 @@ pub const PolicyOp = struct {
     names: []const []const u8 = &.{},
 
     /// The caller calls `destroy` on the result, after the last row.
-    pub fn create(db: *Database, input: RowIterator, table: []const u8) EngineError!*PolicyOp {
+    pub fn create(
+        db: *Database,
+        input: RowIterator,
+        scan: PlanNode.Scan,
+    ) EngineError!*PolicyOp {
         const op = try db.allocator.create(PolicyOp);
         op.* = .{ .db = db, .input = input, .arena = .init(db.allocator) };
         errdefer op.destroy();
-        op.predicate = (try condition(db, &op.arena, table, .select, .existing)).?;
+        op.predicate = (try condition(db, &op.arena, scan.table, .select, .existing)).?;
+        if (scan.command) |command| {
+            const own = (try condition(db, &op.arena, scan.table, command, .existing)).?;
+            op.predicate = try join(&op.arena, own, .@"and", op.predicate);
+        }
 
         const input_names = try input.columns(db.allocator);
         defer db.allocator.free(input_names);

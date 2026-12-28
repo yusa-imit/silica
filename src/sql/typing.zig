@@ -340,13 +340,17 @@ const Typing = struct {
             .select => |select| return try self.query(&select, &self.outer),
             .insert => |insert| return self.insertRows(&insert),
             .update => |update| {
-                const scope: Scope = .{ .columns = try self.tableColumns(update.table, null) };
+                const scope: Scope = .{
+                    .columns = try self.changedColumns(update.table, update.alias, update.from),
+                };
                 try self.assign(update.assignments, &scope);
                 if (update.where) |where| try self.want(where, &scope, .boolean);
                 return self.returning(update.returning, &scope);
             },
             .delete => |delete| {
-                const scope: Scope = .{ .columns = try self.tableColumns(delete.table, null) };
+                const scope: Scope = .{
+                    .columns = try self.changedColumns(delete.table, delete.alias, delete.using),
+                };
                 if (delete.where) |where| try self.want(where, &scope, .boolean);
                 return self.returning(delete.returning, &scope);
             },
@@ -375,7 +379,7 @@ const Typing = struct {
     }
 
     fn insertRows(self: *Typing, insert: *const ast.InsertStmt) Error!?[]const Column {
-        const columns = try self.tableColumns(insert.table, null);
+        const columns = try self.tableColumns(insert.table, insert.alias);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
             _ = try self.typeOf(value, &.{});
@@ -395,8 +399,22 @@ const Typing = struct {
                 .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
             };
             try self.assign(clause.assignments, &both);
+            if (clause.where) |where| try self.want(where, &both, .boolean);
         }
         return self.returning(insert.returning, &scope);
+    }
+
+    /// What an UPDATE or a DELETE can read: its table, and then the ones beside it, which do not
+    /// see that table.
+    fn changedColumns(
+        self: *Typing,
+        table: []const u8,
+        alias: ?[]const u8,
+        beside: ?ast.JoinedTables,
+    ) Error![]const Column {
+        const own = try self.tableColumns(table, alias);
+        const others = try self.joinedColumns(beside orelse return own, &.{}, &.{});
+        return std.mem.concat(self.arena.allocator(), Column, &.{ own, others });
     }
 
     /// The type of the column that gets the value in place `i` of a new row.
@@ -409,7 +427,7 @@ const Typing = struct {
 
     fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
         const target = try self.tableColumns(merge.target, merge.target_alias);
-        const source = try self.fromColumns(merge.source, &.{});
+        const source = try self.fromColumns(merge.source, &.{}, &.{});
         const both: Scope = .{
             .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
         };
@@ -452,7 +470,7 @@ const Typing = struct {
 
         const scope: Scope = .{
             .columns = if (stmt.from) |from|
-                try self.joinedColumns(.{ .first = from, .joins = stmt.joins }, outer)
+                try self.joinedColumns(.{ .first = from, .joins = stmt.joins }, outer, outer)
             else
                 &.{},
             .outer = outer,
@@ -579,30 +597,34 @@ const Typing = struct {
 
     // ── Tables ──
 
-    /// The columns of tables that are joined. `outer` has the tables before them.
+    /// The columns of tables that are joined. `outer` has the tables before them. `query_outer` is
+    /// what the whole query can read beside its tables.
     fn joinedColumns(
         self: *Typing,
         joined: ast.JoinedTables,
         outer: *const Scope,
+        query_outer: *const Scope,
     ) Error![]const Column {
         const arena = self.arena.allocator();
         var scope: Scope = .{
-            .columns = try self.fromColumns(joined.first, outer),
+            .columns = try self.fromColumns(joined.first, outer, query_outer),
             .outer = outer,
         };
         for (joined.joins) |join| {
-            const columns = try self.fromColumns(join.table, &scope);
+            const columns = try self.fromColumns(join.table, &scope, query_outer);
             scope.columns = try std.mem.concat(arena, Column, &.{ scope.columns, columns });
             if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
         }
         return scope.columns;
     }
 
-    /// `scope` has the tables before this one, which a LATERAL query and a function can read.
+    /// `scope` has the tables before this one, which a LATERAL query and a function can read. Other
+    /// queries can read `query_outer`.
     fn fromColumns(
         self: *Typing,
         ref: *const ast.TableRef,
         scope: *const Scope,
+        query_outer: *const Scope,
     ) Error![]const Column {
         switch (ref.*) {
             .table_name => |table| {
@@ -616,7 +638,7 @@ const Typing = struct {
                 return self.tableColumns(table.name, table.alias);
             },
             .subquery => |subquery| {
-                const outer: *const Scope = if (subquery.is_lateral) scope else &.{};
+                const outer = if (subquery.is_lateral) scope else query_outer;
                 const columns = try self.query(subquery.select, outer);
                 return self.withTable(columns, subquery.alias, subquery.column_names);
             },
@@ -637,10 +659,12 @@ const Typing = struct {
                 scope,
             ),
             .match_recognize => |match| {
-                const source: Scope = .{ .columns = try self.fromColumns(match.source, scope) };
+                const source: Scope = .{
+                    .columns = try self.fromColumns(match.source, scope, query_outer),
+                };
                 return self.plannedColumns(ref, &source);
             },
-            .joined => |joined| return self.joinedColumns(joined, scope),
+            .joined => |joined| return self.joinedColumns(joined, scope, query_outer),
         }
     }
 

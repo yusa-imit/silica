@@ -35,6 +35,9 @@ const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
 const cast = @import("cast.zig");
 const cascade = @import("cascade.zig");
+const changed_rows = @import("changed_rows.zig");
+const ChangedRows = changed_rows.ChangedRows;
+const TargetScanOp = changed_rows.TargetScanOp;
 const csv = @import("csv.zig");
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
@@ -518,7 +521,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
 }
 
 /// The error of a statement for an error of the rows that it reads.
-fn rowError(err: executor_mod.ExecError) EngineError {
+pub fn rowError(err: executor_mod.ExecError) EngineError {
     return switch (err) {
         error.StorageError => EngineError.StorageError,
         error.TableNotFound => EngineError.TableNotFound,
@@ -784,6 +787,7 @@ pub const OperatorChain = struct {
     outer_row: ?*const executor_mod.Row = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
+    target_scan: ?*TargetScanOp = null,
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
@@ -820,7 +824,7 @@ pub const OperatorChain = struct {
         }
     }
 
-    fn deinit(self: *OperatorChain, allocator: Allocator) void {
+    pub fn deinit(self: *OperatorChain, allocator: Allocator) void {
         // Operators are closed via RowIterator.close() already.
         // We just free the heap-allocated structs.
         if (self.scan) |s| {
@@ -886,6 +890,7 @@ pub const OperatorChain = struct {
             allocator.destroy(bhs);
         }
         self.bitmap_heap_scans.deinit(allocator);
+        if (self.target_scan) |op| op.destroy();
         if (self.filter) |f| allocator.destroy(f);
         if (self.project) |p| allocator.destroy(p);
         if (self.subquery) |s| allocator.destroy(s);
@@ -2475,7 +2480,7 @@ pub const Database = struct {
     }
 
     /// Starts to read the rows of a query. `ops` owns what reads them.
-    fn openQuery(
+    pub fn openQuery(
         self: *Database,
         plan: LogicalPlan,
         ops: *OperatorChain,
@@ -2603,11 +2608,26 @@ pub const Database = struct {
         scan: PlanNode.Scan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
+        if (scan.command != null) return self.buildTargetScan(scan, null, ops);
         if (!try self.hasPolicies(scan)) return self.buildScan(scan, ops);
         var whole = scan;
         // The policies can read columns that the statement does not.
         whole.index_only = false;
         return self.readableRows(scan, try self.buildScan(whole, ops), ops);
+    }
+
+    /// The rows that a statement can change. Those that `condition` does not take can be missing.
+    fn buildTargetScan(
+        self: *Database,
+        scan: PlanNode.Scan,
+        condition: ?*const ast_mod.Expr,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        assert(ops.target_scan == null);
+        const op: *TargetScanOp = try .create(self, scan, condition);
+        ops.target_scan = op;
+        if (!try self.hasPolicies(scan)) return op.iterator();
+        return self.readableRows(scan, op.iterator(), ops);
     }
 
     fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
@@ -2621,7 +2641,7 @@ pub const Database = struct {
         input: RowIterator,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const op = try policy_mod.PolicyOp.create(self, input, scan.table);
+        const op = try policy_mod.PolicyOp.create(self, input, scan);
         errdefer op.destroy();
         try ops.policy_ops.append(self.allocator, op);
         return op.iterator();
@@ -3295,7 +3315,8 @@ pub const Database = struct {
         // input is a table scan on a table with an index that begins with that column,
         // use IndexScanOp for a direct B+Tree lookup instead of full scan.
         // A WITH query can have the name of a table, but it has none of its indexes.
-        const is_table = filter.input.* == .scan and !filter.input.scan.is_cte;
+        const is_table = filter.input.* == .scan and !filter.input.scan.is_cte and
+            filter.input.scan.command == null;
         const has_policies = is_table and try self.hasPolicies(filter.input.scan);
         if (is_table and extractEqualityPredicate(filter.predicate) != null) {
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
@@ -3339,7 +3360,11 @@ pub const Database = struct {
             }
         }
 
-        const input = try self.buildIterator(filter.input, ops);
+        const is_target = filter.input.* == .scan and filter.input.scan.command != null;
+        const input = if (is_target)
+            try self.buildTargetScan(filter.input.scan, filter.predicate, ops)
+        else
+            try self.buildIterator(filter.input, ops);
         const filter_op = self.allocator.create(FilterOp) catch return EngineError.OutOfMemory;
         filter_op.* = FilterOp.init(self.io, self.allocator, input, filter.predicate);
         filter_op.catalog = &self.catalog;
@@ -3955,7 +3980,10 @@ pub const Database = struct {
         row_policies: []const *const ast_mod.Expr,
 
         /// `condition`, if its names are those of the table's columns.
-        fn onTable(self: *const WriteTarget, condition: ?*const ast_mod.Expr) ?*const ast_mod.Expr {
+        pub fn onTable(
+            self: *const WriteTarget,
+            condition: ?*const ast_mod.Expr,
+        ) ?*const ast_mod.Expr {
             return if (self.view == null) condition else null;
         }
     };
@@ -3972,6 +4000,21 @@ pub const Database = struct {
         index: ?u16,
         expr: ?*const ast_mod.Expr = null,
     };
+
+    /// `writeTarget` for an UPDATE or a DELETE.
+    fn changeTarget(
+        self: *Database,
+        arena: *AstArena,
+        plan: LogicalPlan,
+        command: policy_mod.Write,
+    ) EngineError!WriteTarget {
+        const target = try self.writeTarget(arena, plan.target.?.table, command);
+        if (target.view == null or !plan.target.?.is_joined) return target;
+        defer target.table.deinit(self.allocator);
+        const text = "a statement with other tables beside it cannot change the view \"{s}\"";
+        const name = plan.target.?.table;
+        return self.failAs("0A000", EngineError.ViewNotUpdatable, name, text, .{name});
+    }
 
     /// The caller calls `deinit` on the `table` of the result. `arena` owns the rest.
     pub fn writeTarget(
@@ -4244,7 +4287,7 @@ pub const Database = struct {
     }
 
     /// Whether an UPDATE or a DELETE takes a row of the table.
-    fn takesRow(
+    pub fn takesRow(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
@@ -4267,7 +4310,7 @@ pub const Database = struct {
 
     /// A row of the table with the names that the statement uses for its columns. It borrows the
     /// values. `arena` owns the rest.
-    fn namedRow(
+    pub fn namedRow(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
@@ -4538,10 +4581,9 @@ pub const Database = struct {
     /// What RETURNING gives for the rows that a statement writes. `rows` are rows of the table.
     fn returningRows(
         self: *Database,
-        arena: Allocator,
         target: *const WriteTarget,
         returning: []const ast_mod.ResultColumn,
-        rows: []const []const Value,
+        rows: []const Row,
     ) EngineError!*MaterializedOp {
         const gpa = self.allocator;
         var names = std.ArrayListUnmanaged([]const u8).empty;
@@ -4565,8 +4607,7 @@ pub const Database = struct {
             for (results[0..results_count]) |result| freeValues(gpa, result);
             gpa.free(results);
         }
-        for (rows) |values| {
-            const row = try self.namedRow(arena, target, values);
+        for (rows) |row| {
             results[results_count] = try self.returningRow(returning, &row, names.items.len);
             results_count += 1;
         }
@@ -4692,10 +4733,11 @@ pub const Database = struct {
             values.* = change.new.?;
             if (change.old == null) inserted_count += 1;
         }
-        const returned = if (insert.returning) |returning|
-            try self.returningRows(arena.allocator(), &target, returning, written)
-        else
-            null;
+        const returned = if (insert.returning) |returning| returned: {
+            const shown = try gpa.alloc(Row, written.len);
+            for (shown, written) |*row, values| row.* = try self.namedRow(gpa, &target, values);
+            break :returned try self.returningRows(&target, returning, shown);
+        } else null;
         errdefer self.discardReturned(returned);
 
         try cascade.finish(table, &triggers, changes);
@@ -4764,8 +4806,8 @@ pub const Database = struct {
                 continue;
             }
             const clause = on_conflict.?;
-            const change = try self.updateConflictingRow(arena, target, clause, values, triggers);
-            try changes.append(gpa, change);
+            const changed = try self.updateConflictingRow(arena, target, clause, values, triggers);
+            try changes.append(gpa, changed orelse continue);
             // A trigger of the row can have written rows to the table.
             next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
         }
@@ -5185,7 +5227,7 @@ pub const Database = struct {
         on_conflict: *const ast_mod.OnConflictClause,
         excluded: []const Value,
         triggers: *const Triggers,
-    ) EngineError!ChangedRow {
+    ) EngineError!?ChangedRow {
         const gpa = arena.allocator();
         const table = &target.table;
         const conflict_target = on_conflict.conflict_target;
@@ -5197,7 +5239,16 @@ pub const Database = struct {
         var tree = BTree.init(self.pages, table.data_root_page_id);
         const old_data = (tree.get(gpa, row_key) catch return EngineError.StorageError) orelse
             return EngineError.StorageError;
+        // The result would depend on the order of the new rows.
+        if (!self.rowReader().sees(stored_row.split(old_data).header)) {
+            const text = "ON CONFLICT DO UPDATE command cannot affect row a second time";
+            return self.fail(EngineError.CardinalityViolation, "", text, .{});
+        }
         const old_row = readRow(gpa, table, old_data) catch return EngineError.StorageError;
+        const both = try self.conflictRow(gpa, target, old_row.values, excluded);
+        if (on_conflict.where) |condition| {
+            if (!try self.isTrue(gpa, condition, &both)) return null;
+        }
 
         // The row is there, so the policies cannot hide it from the statement: refuse it.
         const policies = try policy_mod.forWrite(self, arena, table.name, .{
@@ -5208,7 +5259,7 @@ pub const Database = struct {
 
         const assignments = on_conflict.assignments;
         const new_values =
-            try self.assignOnConflict(gpa, target, assignments, old_row.values, excluded);
+            try self.assignOnConflict(gpa, target, assignments, old_row.values, &both);
         try self.checkNewRow(gpa, target, new_values);
         try self.checkPolicies(gpa, target, policies.new, new_values);
         const header = try self.newRowHeader();
@@ -5231,41 +5282,46 @@ pub const Database = struct {
         return change;
     }
 
-    /// The values of a row after ON CONFLICT DO UPDATE. In the assignments, a column name stands
-    /// for the value of the existing row, and `excluded.<column>` for the one of the new row.
-    /// `arena` owns the returned slice. It shares the values that stay.
+    /// What the expressions of DO UPDATE can read: the row that is there, and the new one, which is
+    /// called `excluded`.
+    fn conflictRow(
+        self: *Database,
+        arena: Allocator,
+        target: *const WriteTarget,
+        existing: []const Value,
+        excluded: []const Value,
+    ) EngineError!Row {
+        const old_row = try self.namedRow(arena, target, existing);
+        const new_row = try self.namedRow(arena, target, excluded);
+        const names = try arena.alloc([]const u8, old_row.columns.len * 2);
+        @memcpy(names[0..old_row.columns.len], old_row.columns);
+        for (names[old_row.columns.len..], new_row.columns) |*name, column| {
+            name.* = try executor_mod.qualifiedName(arena, "excluded", column);
+        }
+        return .{
+            .columns = names,
+            .values = try std.mem.concat(arena, Value, &.{ old_row.values, new_row.values }),
+            .allocator = arena,
+        };
+    }
+
+    /// The values of a row after `DO UPDATE SET`. `both` is from `conflictRow`.
     fn assignOnConflict(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         assignments: []const ast_mod.Assignment,
         existing: []const Value,
-        excluded: []const Value,
+        both: *const Row,
     ) EngineError![]Value {
         const names = try arena.alloc([]const u8, assignments.len);
-        for (names, assignments) |*name, assignment| name.* = assignment.column;
+        const values = try arena.alloc(PlanNode.ProjectColumn, assignments.len);
+        for (names, values, assignments) |*name, *value, assignment| {
+            name.* = assignment.column;
+            value.* = .{ .expr = assignment.value, .alias = assignment.column };
+        }
         const columns = try self.assignedColumns(arena, target, names);
-
-        const old_row = try self.namedRow(arena, target, existing);
-        const new_row = try self.namedRow(arena, target, excluded);
-        const row_names = try arena.alloc([]const u8, old_row.columns.len * 2);
-        @memcpy(row_names[0..old_row.columns.len], old_row.columns);
-        for (row_names[old_row.columns.len..], new_row.columns) |*name, column| {
-            name.* = try executor_mod.qualifiedName(arena, "excluded", column);
-        }
-        const row: Row = .{
-            .columns = row_names,
-            .values = try std.mem.concat(arena, Value, &.{ old_row.values, new_row.values }),
-            .allocator = arena,
-        };
-
-        const values = try arena.dupe(Value, existing);
-        for (assignments, columns) |assignment, index| {
-            const column = &target.table.columns[index];
-            values[index] = try self.columnValueOf(arena, column, assignment.value, &row);
-        }
-        try self.generateColumns(arena, target, values);
-        return values;
+        return self.assignValues(arena, target, values, columns, existing, both);
     }
 
     /// The error of a statement for an error of a row write.
@@ -5289,11 +5345,10 @@ pub const Database = struct {
         // Project(Filter(Scan)) or Project(Scan). The columns of Project are the assignments.
         if (plan.root.* != .project) return EngineError.ExecutionError;
         const assignments = plan.root.project.columns;
-        const source = try writeSource(plan.root.project.input);
 
-        const target = try self.writeTarget(arena, source.table, .{
+        const target = try self.changeTarget(arena, plan, .{
             .kind = .update,
-            .reads_rows = source.predicate != null or plan.returning != null or
+            .reads_rows = plan.root.project.input.* != .scan or plan.returning != null or
                 policy_mod.readsColumn(assignments),
         });
         defer target.table.deinit(self.allocator);
@@ -5310,16 +5365,14 @@ pub const Database = struct {
         const triggers: Triggers = try .load(self, arena, &target, .{ .update = names });
         try triggers.beforeStatement();
 
-        const updates =
-            try self.collectUpdates(arena, &target, source.predicate, assignments, columns);
+        const changed = try self.collectUpdates(arena, &target, plan, columns);
+        const updates = changed.rows;
         const changes = try updatedRows(arena.allocator(), updates);
         if (try triggers.beforeRows(changes)) for (updates) |update| {
             try self.checkUnchanged(table, update.key, update.old_data);
         };
-        const new_rows = try arena.allocator().alloc([]const Value, updates.len);
-        for (updates, new_rows) |update, *new_row| new_row.* = update.new_values;
         const returned = if (plan.returning) |returning|
-            try self.returningRows(arena.allocator(), &target, returning, new_rows)
+            try self.returningRows(&target, returning, changed.returned)
         else
             null;
         errdefer self.discardReturned(returned);
@@ -5369,18 +5422,9 @@ pub const Database = struct {
         return rows;
     }
 
-    const WriteSource = struct { table: []const u8, predicate: ?*const ast_mod.Expr };
-
-    /// The table and the WHERE of the plan of an UPDATE or a DELETE: Filter(Scan) or Scan.
-    fn writeSource(plan: *const PlanNode) EngineError!WriteSource {
-        return switch (plan.*) {
-            .scan => |scan| .{ .table = scan.table, .predicate = null },
-            .filter => |filter| switch (filter.input.*) {
-                .scan => |scan| .{ .table = scan.table, .predicate = filter.predicate },
-                else => EngineError.ExecutionError,
-            },
-            else => EngineError.ExecutionError,
-        };
+    /// What an UPDATE or a DELETE does to a row, and what RETURNING reads for it.
+    fn Changed(comptime T: type) type {
+        return struct { rows: []const T, returned: []const Row };
     }
 
     /// The rows that an UPDATE changes, before and after. Nothing is written yet, so that every
@@ -5389,25 +5433,24 @@ pub const Database = struct {
         self: *Database,
         arena: *AstArena,
         target: *const WriteTarget,
-        predicate: ?*const ast_mod.Expr,
-        assignments: []const PlanNode.ProjectColumn,
+        plan: LogicalPlan,
         columns: []const u16,
-    ) EngineError![]const RowUpdate {
+    ) EngineError!Changed(RowUpdate) {
         const gpa = arena.allocator();
+        const assignments = plan.root.project.columns;
         var updates: std.ArrayList(RowUpdate) = .empty;
-        var scan: RowScan = undefined;
-        try scan.initFor(self, &target.table, target.onTable(predicate));
-        defer scan.deinit();
-        while (try scan.next()) |stored| {
-            const scratch = scan.scratch.allocator();
-            if (!try self.takesRow(scratch, target, predicate, stored.values)) continue;
-            try self.lockRow(&target.table, stored.key);
-
-            const row = try self.namedRow(scratch, target, stored.values);
-            const update = try self.updateOf(gpa, target, stored, assignments, columns, &row);
+        var returned: std.ArrayList(Row) = .empty;
+        var rows: ChangedRows = undefined;
+        try rows.init(self, target, plan.target.?.is_joined, plan.root.project.input);
+        defer rows.deinit();
+        while (try rows.next()) |found| {
+            const update =
+                try self.updateOf(gpa, target, found.stored, assignments, columns, &found.row);
             try updates.append(gpa, update);
+            if (plan.returning == null) continue;
+            try returned.append(gpa, try rows.after(gpa, update.new_values));
         }
-        return updates.items;
+        return .{ .rows = updates.items, .returned = returned.items };
     }
 
     /// The change of one row. Each expression of SET reads `row`.
@@ -5593,10 +5636,9 @@ pub const Database = struct {
             self.allocator.destroy(arena);
         }
         try self.checkWriteAllowed();
-        const source = try writeSource(plan.root);
-        const target = try self.writeTarget(arena, source.table, .{
+        const target = try self.changeTarget(arena, plan, .{
             .kind = .delete,
-            .reads_rows = source.predicate != null or plan.returning != null,
+            .reads_rows = plan.root.* != .scan or plan.returning != null,
         });
         defer target.table.deinit(self.allocator);
         const table = &target.table;
@@ -5606,15 +5648,14 @@ pub const Database = struct {
         const triggers: Triggers = try .load(self, arena, &target, .{ .delete = true });
         try triggers.beforeStatement();
 
-        const deletes = try self.collectDeletes(arena.allocator(), &target, source.predicate);
+        const changed = try self.collectDeletes(arena.allocator(), &target, plan);
+        const deletes = changed.rows;
         const changes = try deletedRows(arena.allocator(), deletes);
         if (try triggers.beforeRows(changes)) for (deletes) |stored| {
             try self.checkUnchanged(table, stored.key, stored.data);
         };
-        const old_rows = try arena.allocator().alloc([]const Value, deletes.len);
-        for (deletes, old_rows) |stored, *old_row| old_row.* = stored.values;
         const returned = if (plan.returning) |returning|
-            try self.returningRows(arena.allocator(), &target, returning, old_rows)
+            try self.returningRows(&target, returning, changed.returned)
         else
             null;
         errdefer self.discardReturned(returned);
@@ -5654,19 +5695,20 @@ pub const Database = struct {
         self: *Database,
         gpa: Allocator,
         target: *const WriteTarget,
-        predicate: ?*const ast_mod.Expr,
-    ) EngineError![]const RowScan.StoredEntry {
+        plan: LogicalPlan,
+    ) EngineError!Changed(RowScan.StoredEntry) {
         var deletes: std.ArrayList(RowScan.StoredEntry) = .empty;
-        var scan: RowScan = undefined;
-        try scan.initFor(self, &target.table, target.onTable(predicate));
-        defer scan.deinit();
-        while (try scan.next()) |stored| {
-            const scratch = scan.scratch.allocator();
-            if (!try self.takesRow(scratch, target, predicate, stored.values)) continue;
-            try self.lockRow(&target.table, stored.key);
-            try deletes.append(gpa, try stored.dupe(gpa));
+        var returned: std.ArrayList(Row) = .empty;
+        var rows: ChangedRows = undefined;
+        try rows.init(self, target, plan.target.?.is_joined, plan.root);
+        defer rows.deinit();
+        while (try rows.next()) |found| {
+            const stored = try found.stored.dupe(gpa);
+            try deletes.append(gpa, stored);
+            if (plan.returning == null) continue;
+            try returned.append(gpa, try rows.after(gpa, stored.values));
         }
-        return deletes.items;
+        return .{ .rows = deletes.items, .returned = returned.items };
     }
 
     // ── COPY statement execution ────────────────────

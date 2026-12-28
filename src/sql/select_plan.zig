@@ -20,6 +20,8 @@ const rewrite = @import("rewrite.zig");
 /// The first byte of the names of slots. `SELECT *` leaves these columns out.
 pub const slot_mark = 0;
 const place_mark = "\x00#";
+/// The column with the key of a row that UPDATE or DELETE changes.
+pub const row_key = "\x00row";
 
 /// 2 to the power of this many grouping sets are the most that CUBE can have, as in PostgreSQL.
 const cube_keys_max = 12;
@@ -235,6 +237,56 @@ pub fn planJoins(planner: *Planner, tables: ast.JoinedTables) PlanError!*const P
     return node;
 }
 
+/// The rows of a table that a statement changes, together with those of the tables beside it.
+pub fn planBeside(
+    planner: *Planner,
+    target: planner_mod.LogicalPlan.Target,
+    command: ast.PolicyCommand,
+    beside: ast.JoinedTables,
+) PlanError!*const PlanNode {
+    const table: ast.TableRef = .{
+        .table_name = .{
+            .name = target.table,
+            .is_in_schema = true, // It is no WITH query.
+            .alias = target.alias,
+        },
+    };
+    var scan = (try planner.planTableRef(&table)).scan;
+    const key = [_]ColumnRef{.{ .table = target.table, .column = row_key, .col_type = .blob }};
+    const gpa = planner.arena.allocator();
+    scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ scan.columns, &key });
+    scan.command = command;
+    return planJoin(planner, try planner.createNode(.{ .scan = scan }), .{
+        .join_type = .cross,
+        .table = if (beside.joins.len == 0)
+            beside.first
+        else
+            try planner.arena.create(ast.TableRef, .{ .joined = beside }),
+    });
+}
+
+/// `items` with columns in the place of each `*`. `rows` is what the statement reads.
+pub fn expandStars(
+    planner: *Planner,
+    rows: *const PlanNode,
+    items: []const ast.ResultColumn,
+) PlanError![]const ast.ResultColumn {
+    const arena = planner.arena.allocator();
+    const self: SelectPlan = .{
+        .planner = planner,
+        .arena = arena,
+        .stmt = &.{ .columns = items },
+        .is_whole = true,
+        .input = try planner_mod.planColumns(arena, rows),
+    };
+    const outputs = try self.expandOutputs();
+    const result = try arena.alloc(ast.ResultColumn, outputs.len);
+    for (result, outputs) |*to, output| {
+        to.* = .{ .expr = .{ .value = output.expr, .alias = output.alias } };
+    }
+    return result;
+}
+
 fn planJoin(
     planner: *Planner,
     left: *const PlanNode,
@@ -348,10 +400,11 @@ const SelectPlan = struct {
     }
 
     fn starTakes(star: ast.Name, column: ColumnRef) bool {
+        if (isSlot(column.column)) return false;
         return std.mem.eql(u8, star.prefix orelse return true, column.table);
     }
 
-    fn expandOutputs(self: *SelectPlan) PlanError![]const Output {
+    fn expandOutputs(self: *const SelectPlan) PlanError![]const Output {
         var outputs = std.ArrayListUnmanaged(Output).empty;
         for (self.stmt.columns) |item| {
             const star = starTable(item) orelse {
@@ -372,7 +425,7 @@ const SelectPlan = struct {
         return outputs.items;
     }
 
-    fn columnAt(self: *SelectPlan, place: usize) PlanError!*const Expr {
+    fn columnAt(self: *const SelectPlan, place: usize) PlanError!*const Expr {
         const column = self.input[place];
         const table: ?[]const u8 = if (column.table.len > 0) column.table else null;
         const by_name: ast.Name = .{ .name = column.column, .prefix = table };
@@ -1082,7 +1135,7 @@ const SelectPlan = struct {
 
     // ── Helpers ──────────────────────────
 
-    fn newExpr(self: *SelectPlan, value: Expr) PlanError!*const Expr {
+    fn newExpr(self: *const SelectPlan, value: Expr) PlanError!*const Expr {
         return self.planner.arena.create(Expr, value);
     }
 

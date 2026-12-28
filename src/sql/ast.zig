@@ -191,6 +191,8 @@ pub const TableRef = union(enum) {
         is_lateral: bool = false,
         /// New names for the first columns, as in `(SELECT ...) AS q (a, b)`.
         column_names: []const []const u8 = &.{},
+        /// Whether there has to be a name for each column: `SET (a, b) = (SELECT ...)`.
+        names_all: bool = false,
     },
     /// Table function call: func(args...) with optional alias. As in PostgreSQL, the arguments can
     /// read the tables before it, with and without the word LATERAL.
@@ -775,6 +777,8 @@ pub const OnConflictClause = struct {
     action: OnConflictAction,
     /// SET assignments for DO UPDATE action (empty for DO NOTHING)
     assignments: []const Assignment = &.{},
+    /// Which of the rows that are there DO UPDATE changes. Null for all.
+    where: ?*const Expr = null,
 };
 
 /// MERGE match condition type
@@ -817,6 +821,8 @@ pub const MergeStmt = struct {
 /// INSERT statement.
 pub const InsertStmt = struct {
     table: []const u8,
+    /// What ON CONFLICT and RETURNING call the table. Null for its name.
+    alias: ?[]const u8 = null,
     columns: ?[]const []const u8 = null,
     values: []const []const *const Expr = &.{},
     /// Gives the rows in the place of `values`.
@@ -828,7 +834,12 @@ pub const InsertStmt = struct {
 /// UPDATE statement.
 pub const UpdateStmt = struct {
     table: []const u8,
+    /// What the statement calls the table. Null for its name.
+    alias: ?[]const u8 = null,
     assignments: []const Assignment = &.{},
+    /// Other tables, as in `UPDATE t SET ... FROM a, b`. A row that has several partners in them
+    /// changes once.
+    from: ?JoinedTables = null,
     where: ?*const Expr = null,
     returning: ?[]const ResultColumn = null,
 };
@@ -841,6 +852,9 @@ pub const Assignment = struct {
 /// DELETE statement.
 pub const DeleteStmt = struct {
     table: []const u8,
+    /// As in `UpdateStmt`.
+    alias: ?[]const u8 = null,
+    using: ?JoinedTables = null,
     where: ?*const Expr = null,
     returning: ?[]const ResultColumn = null,
 };

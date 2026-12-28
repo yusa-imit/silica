@@ -267,6 +267,9 @@ pub const PlanNode = union(enum) {
         index_only: bool = false,
         /// TABLESAMPLE clause (null = no sampling).
         tablesample: ?ast.TableSample = null,
+        /// The statement that changes the rows of the table, if the scan is there to find them.
+        /// Then the last of `columns` is `select_plan.row_key`.
+        command: ?ast.PolicyCommand = null,
     };
 
     pub const TableFunctionScan = struct {
@@ -437,6 +440,16 @@ pub const LogicalPlan = struct {
     locking_clauses: []const ast.LockingClause = &.{},
     /// The statement of a MERGE. `root` gives the rows of its source.
     merge: ?*const ast.MergeStmt = null,
+    /// What an UPDATE or a DELETE changes.
+    target: ?Target = null,
+
+    pub const Target = struct {
+        table: []const u8,
+        alias: ?[]const u8,
+        /// Whether there are other tables. If so, `root` has a scan with a `command`, and it gives
+        /// rows of the target together with rows of those.
+        is_joined: bool,
+    };
 };
 
 // ── Output Schema (for wire protocol Describe) ───────────────
@@ -1223,16 +1236,12 @@ pub const Planner = struct {
 
     fn planUpdate(self: *Planner, stmt: ast.UpdateStmt) PlanError!LogicalPlan {
         // UPDATE → Scan → Filter(WHERE) → Project(assignments)
-        var node: *const PlanNode = try self.createNode(.{ .scan = .{
+        const target: LogicalPlan.Target = .{
             .table = stmt.table,
-        } });
-
-        if (stmt.where) |where_expr| {
-            node = try self.createNode(.{ .filter = .{
-                .input = node,
-                .predicate = where_expr,
-            } });
-        }
+            .alias = stmt.alias,
+            .is_joined = stmt.from != null,
+        };
+        var node = try self.planTarget(target, .update, stmt.from, stmt.where);
 
         // Wrap assignments as project columns
         const alloc = self.arena.allocator();
@@ -1249,7 +1258,40 @@ pub const Planner = struct {
             .columns = proj_cols.toOwnedSlice(alloc) catch return error.OutOfMemory,
         } });
 
-        return .{ .root = node, .plan_type = .update, .returning = stmt.returning };
+        return .{
+            .root = node,
+            .plan_type = .update,
+            .returning = try self.planReturning(target, node.project.input, stmt.returning),
+            .target = target,
+        };
+    }
+
+    /// The rows that an UPDATE or a DELETE changes. `beside` are the other tables that it names.
+    fn planTarget(
+        self: *Planner,
+        target: LogicalPlan.Target,
+        command: ast.PolicyCommand,
+        beside: ?ast.JoinedTables,
+        where: ?*const ast.Expr,
+    ) PlanError!*const PlanNode {
+        var node: *const PlanNode = if (beside) |tables|
+            try select_plan.planBeside(self, target, command, tables)
+        else
+            try self.createNode(.{ .scan = .{ .table = target.table, .alias = target.alias } });
+        const condition = where orelse return node;
+        node = try self.createNode(.{ .filter = .{ .input = node, .predicate = condition } });
+        return node;
+    }
+
+    /// `*` in RETURNING has the columns of all tables. Without others, the writer knows them.
+    fn planReturning(
+        self: *Planner,
+        target: LogicalPlan.Target,
+        rows: *const PlanNode,
+        returning: ?[]const ast.ResultColumn,
+    ) PlanError!?[]const ast.ResultColumn {
+        const items = returning orelse return null;
+        return if (target.is_joined) try select_plan.expandStars(self, rows, items) else items;
     }
 
     fn planMerge(self: *Planner, stmt: ast.MergeStmt) PlanError!LogicalPlan {
@@ -1264,18 +1306,18 @@ pub const Planner = struct {
 
     fn planDelete(self: *Planner, stmt: ast.DeleteStmt) PlanError!LogicalPlan {
         // DELETE → Scan → Filter(WHERE)
-        var node: *const PlanNode = try self.createNode(.{ .scan = .{
+        const target: LogicalPlan.Target = .{
             .table = stmt.table,
-        } });
-
-        if (stmt.where) |where_expr| {
-            node = try self.createNode(.{ .filter = .{
-                .input = node,
-                .predicate = where_expr,
-            } });
-        }
-
-        return .{ .root = node, .plan_type = .delete, .returning = stmt.returning };
+            .alias = stmt.alias,
+            .is_joined = stmt.using != null,
+        };
+        const node = try self.planTarget(target, .delete, stmt.using, stmt.where);
+        return .{
+            .root = node,
+            .plan_type = .delete,
+            .returning = try self.planReturning(target, node, stmt.returning),
+            .target = target,
+        };
     }
 
     // ── DDL planning (pass-through) ───────────────────

@@ -1136,8 +1136,65 @@ class Generator:
             )
         return node
 
+    def beside(self, table):
+        """The start of an UPDATE or a DELETE with other tables: the name of the table that changes,
+        the other tables, their conditions and all columns. A row has one partner at most, because
+        PostgreSQL does not say which of several it takes."""
+        self.names += 1
+        alias = f"s{self.names}"
+        scope = [Node(kind, f"{alias}.{name}") for name, kind in table.columns]
+        tables, conditions = "", []
+        for i in range(self.random.choice([1, 1, 2])):
+            other, name, columns = self.source()
+            keys = [column for column in scope if column.type == "integer"]
+            partner = Node("on", f"({name}.id = {{0}})", [self.random.choice(keys)])
+            if i > 0 and self.random.random() < 0.5:
+                tables += " " + self.random.choice(["JOIN", "LEFT JOIN"])
+                # The table that changes is not in reach here.
+                first = scope[len(table.columns)]
+                partner = Node("on", f"({name}.id = {{0}})", [first])
+                tables += f" {other.name} {name} ON {partner.sql(0)}"
+            else:
+                tables += (", " if i > 0 else "") + f"{other.name} {name}"
+                conditions.append(partner)
+            scope += columns
+        return f"{table.name} {self.random.choice(['', 'AS '])}{alias}", tables, conditions, scope
+
+    def joined_change(self, table):
+        target, tables, conditions, scope = self.beside(table)
+        if self.random.random() < 0.7:
+            conditions.append(self.expression("boolean", 2, scope))
+        where = " AND ".join("({%d})" % i for i in range(len(conditions)))
+        if self.random.random() < 0.3:
+            return Node("run", f"DELETE FROM {target} USING {tables} WHERE {where}", conditions)
+        columns = self.random.sample(table.columns[1:], self.random.randint(1, 2))
+        sets, values = self.assignments(columns, scope, len(conditions))
+        text = f"UPDATE {target} SET {sets} FROM {tables} WHERE {where}"
+        return Node("run", text, conditions + values)
+
+    def assignments(self, columns, scope, first):
+        """The text behind SET, and its values. They begin at the place `first`."""
+        names = [name for name, _ in columns]
+        style = self.random.random()
+        if style < 0.15:
+            source, alias, inner = self.source()
+            # Without a table, a name would mean a column of `source`.
+            inner += [column for column in scope if "." in column.text]
+            values = [self.typed_expression(kind, 1, inner) for _, kind in columns]
+            places = ", ".join("{%d}" % i for i in range(first, first + len(values)))
+            query = f"SELECT {places} FROM {source.name} {alias} WHERE {alias}.id = "
+            query += str(self.random.randint(1, 9))
+            return f"({', '.join(names)}) = ({query})", values
+        values = [self.expression(kind, 2, scope) for _, kind in columns]
+        places = ["{%d}" % i for i in range(first, first + len(values))]
+        if style < 0.3:
+            return f"({', '.join(names)}) = ROW({', '.join(places)})", values
+        return ", ".join(f"{name} = {place}" for name, place in zip(names, places)), values
+
     def plain_change(self):
         table = self.random.choice(self.tables)
+        if self.random.random() < 0.15:
+            return self.joined_change(table)
         scope = [Node(kind, name) for name, kind in table.columns]
         choice = self.random.random()
         condition = (
@@ -1147,9 +1204,9 @@ class Generator:
         )
         if choice < 0.35:
             columns = self.random.sample(table.columns[1:], self.random.randint(1, 2))
-            children = [condition] + [self.expression(kind, 2, scope) for _, kind in columns]
-            sets = ", ".join(f"{name} = {{{i}}}" for i, (name, _) in enumerate(columns, 1))
-            return Node("run", f"UPDATE {table.name} SET {sets} WHERE {{0}}", children)
+            sets, values = self.assignments(columns, scope, 1)
+            text = f"UPDATE {table.name} SET {sets} WHERE {{0}}"
+            return Node("run", text, [condition] + values)
         if choice < 0.5:
             return Node("run", f"DELETE FROM {table.name} WHERE {{0}}", [condition])
         if choice < 0.6:
@@ -1169,13 +1226,17 @@ class Generator:
         if choice < 0.8:
             return Node("run", text + " ON CONFLICT (id) DO NOTHING", [row])
         name, kind = self.random.choice(table.columns[1:])
-        value = self.expression(
-            kind,
-            1,
-            [Node(k, f"{table.name}.{n}") for n, k in table.columns]
-            + [Node(k, f"excluded.{n}") for n, k in table.columns],
-        )
-        return Node("run", text + f" ON CONFLICT (id) DO UPDATE SET {name} = {{1}}", [row, value])
+        scope = [
+            Node(k, f"{table_name}.{n}")
+            for table_name in (table.name, "excluded")
+            for n, k in table.columns
+        ]
+        children = [row, self.expression(kind, 1, scope)]
+        text += f" ON CONFLICT (id) DO UPDATE SET {name} = {{1}}"
+        if self.random.random() < 0.3:
+            text += " WHERE {2}"
+            children.append(self.expression("boolean", 1, scope))
+        return Node("run", text, children)
 
     def session(self, count):
         statements = self.create_tables()
