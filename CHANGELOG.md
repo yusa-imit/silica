@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FROM t FETCH FIRST 2 ROWS ONLY` took FETCH for the alias of the table, and was an error.
 - An error in the query of a view, such as a division by zero, was "the statement failed".
 - `SELECT * FROM (SELECT ... FOR UPDATE) q` had no lock.
+- **`WHERE u.id = 7` read the whole table**, and `WHERE id = 7` only its row. The name of the table, which an ORM
+  writes before each column, kept a condition from the index, also in UPDATE, DELETE and joins. So did a cast, as in
+  `day = '2024-01-02'::date`, and a parameter that is a date, a time or a UUID.
+- `SELECT * FROM t TABLESAMPLE BERNOULLI (10) WHERE id = 7` always found the row if `id` has an index.
 - **A WITH query with the name of a table gave the rows of the table** if WHERE compared a column that has an index:
   `WITH t AS (SELECT 9 AS id) SELECT * FROM t WHERE id = 1` found the 1 of the table.
 - `NULLIF(3, 2.5)` gave an INTEGER, so `NULLIF(3, 2.5) / 2` was 1 and is 1.5 now. PostgreSQL compares both as NUMERIC

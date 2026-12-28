@@ -171,8 +171,8 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
 const EqualityPredicate = struct { column_name: []const u8, constant: Value };
 
 /// The column and the constant of `column = constant` or `constant = column`. Null for any other
-/// condition.
-fn extractEqualityPredicate(expr: *const ast_mod.Expr) ?EqualityPredicate {
+/// condition, also for one about another table than `table`.
+fn extractEqualityPredicate(expr: *const ast_mod.Expr, table: []const u8) ?EqualityPredicate {
     if (expr.* != .binary_op or expr.binary_op.op != .equal) return null;
     const op = expr.binary_op;
     const column, const constant = if (op.left.* == .column_ref)
@@ -181,16 +181,32 @@ fn extractEqualityPredicate(expr: *const ast_mod.Expr) ?EqualityPredicate {
         .{ op.right.column_ref, op.left }
     else
         return null;
-    // Only handle unqualified column refs (no table prefix) for now
-    if (column.prefix != null) return null;
+    if (!isOfTable(column, table)) return null;
     return .{
         .column_name = column.name,
-        .constant = switch (constant.*) {
-            .integer_literal => |number| .{ .integer = number },
-            .string_literal => |text| .{ .text = text },
-            else => return null,
-        },
+        .constant = literalValue(constant) orelse return null,
     };
+}
+
+/// Whether a column can be one of the table that a statement calls `table`.
+fn isOfTable(column: ast_mod.Name, table: []const u8) bool {
+    return std.mem.eql(u8, column.prefix orelse return true, table);
+}
+
+/// The value of a number or a text of the statement, also under a CAST if the value needs no memory
+/// of its own: `'2024-01-31'::date`, or a parameter that is a date.
+fn literalValue(expr: *const ast_mod.Expr) ?Value {
+    const conversion = switch (expr.*) {
+        .integer_literal => |number| return .{ .integer = number },
+        .string_literal => |text| return .{ .text = text },
+        .cast => |conversion| conversion,
+        else => return null,
+    };
+    const value = literalValue(conversion.expr) orelse return null;
+    const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
+    var no_memory: [0]u8 = .{};
+    var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
+    return cast.cast(no_allocator.allocator(), value, target, .explicit) catch null;
 }
 
 /// The value to look for in an index of the column to find the rows that are equal to the
@@ -226,29 +242,31 @@ const GinPredicate = struct {
 /// (`@>` containment, `@@` full-text match) from a predicate. The RHS is
 /// returned unevaluated — the caller must confirm it's a constant expression
 /// (no column references) before using it as a GIN search key.
-fn extractGinPredicate(expr: *const ast_mod.Expr) ?GinPredicate {
+fn extractGinPredicate(expr: *const ast_mod.Expr, table: []const u8) ?GinPredicate {
     if (expr.* != .binary_op) return null;
     const op = expr.binary_op;
     if (op.op != .json_contains and op.op != .ts_match) return null;
     if (op.left.* != .column_ref) return null;
     const col = op.left.column_ref;
-    if (col.prefix != null) return null;
+    if (!isOfTable(col, table)) return null;
     return .{ .column_name = col.name, .op = op.op, .rhs = op.right };
 }
 
 /// What each column of a table has to be equal to for a condition, in the form that an index of the
-/// column has. Null for a column that the condition says nothing about.
+/// column has. Null for a column that the condition says nothing about. The statement calls the
+/// table `name`.
 fn collectEqualities(
     table: *const TableInfo,
+    name: []const u8,
     condition: *const ast_mod.Expr,
     values: []?Value,
 ) void {
     assert(values.len == table.columns.len);
     if (condition.* == .binary_op and condition.binary_op.op == .@"and") {
-        collectEqualities(table, condition.binary_op.left, values);
-        return collectEqualities(table, condition.binary_op.right, values);
+        collectEqualities(table, name, condition.binary_op.left, values);
+        return collectEqualities(table, name, condition.binary_op.right, values);
     }
-    const equality = extractEqualityPredicate(condition) orelse return;
+    const equality = extractEqualityPredicate(condition, name) orelse return;
     const place = table.columnIndex(equality.column_name) orelse return;
     values[place] = indexLookupValue(&table.columns[place], equality.constant) orelse return;
 }
@@ -309,7 +327,7 @@ fn indexedEquality(
     expr: *const ast_mod.Expr,
     scan: PlanNode.Scan,
 ) ?BitmapEqualityPredicate {
-    const equality = extractEqualityPredicate(expr) orelse return null;
+    const equality = extractEqualityPredicate(expr, scan.name()) orelse return null;
     var table = db.catalog.getTable(scan.table) catch return null;
     defer table.deinit(db.allocator);
     const place = table.columnIndex(equality.column_name) orelse return null;
@@ -1017,7 +1035,7 @@ const OpenRows = struct {
 
 /// The name of a column of a scan in its rows: `table.column`, with the alias if there is one.
 fn scanColumn(gpa: Allocator, scan: PlanNode.Scan, column: []const u8) Allocator.Error![]const u8 {
-    return executor_mod.qualifiedName(gpa, scan.alias orelse scan.table, column);
+    return executor_mod.qualifiedName(gpa, scan.name(), column);
 }
 
 /// The names of all columns of a table function. Caller owns the slice and its elements.
@@ -2771,7 +2789,7 @@ pub const Database = struct {
         if (scan.is_cte) {
             const table = CommonTable.find(ops.common, scan.table) orelse
                 return EngineError.ExecutionError;
-            const op: *CommonScanOp = try .create(table, scan.alias orelse scan.table);
+            const op: *CommonScanOp = try .create(table, scan.name());
             errdefer op.destroy(self.allocator);
             try ops.common_scans.append(self.allocator, op);
             return op.iterator();
@@ -3032,7 +3050,7 @@ pub const Database = struct {
         view_ops.* = .{};
         defer view_ops.deinit(self.allocator);
         if (optimized.ctes.len > 0) try self.openCommonTables(optimized.ctes, view_ops);
-        const table = scan.alias orelse scan.table;
+        const table = scan.name();
         const names = view_info.column_names;
         ops.materialized = try self.materializePlan(optimized.root, view_ops, table, names);
         return ops.materialized.?.iterator();
@@ -3405,10 +3423,13 @@ pub const Database = struct {
         // input is a table scan on a table with an index that begins with that column,
         // use IndexScanOp for a direct B+Tree lookup instead of full scan.
         // A WITH query can have the name of a table, but it has none of its indexes.
+        // A sample is a part of the rows, and an index would find the others too.
         const is_table = filter.input.* == .scan and !filter.input.scan.is_cte and
-            filter.input.scan.command == null;
+            filter.input.scan.command == null and filter.input.scan.tablesample == null;
         const has_policies = is_table and try self.hasPolicies(filter.input.scan);
-        if (is_table and extractEqualityPredicate(filter.predicate) != null) {
+        const is_equality = is_table and
+            extractEqualityPredicate(filter.predicate, filter.input.scan.name()) != null;
+        if (is_equality) {
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
                 return if (has_policies) self.readableRows(filter.input.scan, iter, ops) else iter;
             }
@@ -3483,7 +3504,7 @@ pub const Database = struct {
         const equalities = self.allocator.alloc(?Value, table_info.columns.len) catch return null;
         defer self.allocator.free(equalities);
         @memset(equalities, null);
-        collectEqualities(&table_info, predicate, equalities);
+        collectEqualities(&table_info, scan.name(), predicate, equalities);
         const best = bestIndex(&table_info, equalities);
         const idx_info = best.index orelse return null;
         if (best.column_count < column_count_min) return null;
@@ -3541,7 +3562,7 @@ pub const Database = struct {
         predicate: *const ast_mod.Expr,
         ops: *OperatorChain,
     ) ?RowIterator {
-        const pred = extractGinPredicate(predicate) orelse return null;
+        const pred = extractGinPredicate(predicate, scan.name()) orelse return null;
 
         var table_info = self.catalog.getTable(scan.table) catch return null;
         defer table_info.deinit(self.allocator);
@@ -5394,16 +5415,17 @@ pub const Database = struct {
         }
 
         /// Like `init`, but rows that do not fulfil `condition` can be left out. It has the names
-        /// of the columns of the table.
+        /// of the columns of the table, which it calls `name`.
         pub fn initFor(
             self: *RowScan,
             db: *Database,
             table: *const catalog_mod.TableInfo,
+            name: []const u8,
             condition: ?*const ast_mod.Expr,
         ) EngineError!void {
             try self.init(db, table);
             errdefer self.deinit();
-            self.row_keys = try db.indexedRowKeys(table, condition orelse return);
+            self.row_keys = try db.indexedRowKeys(table, name, condition orelse return);
         }
 
         pub fn deinit(self: *RowScan) void {
@@ -5464,13 +5486,14 @@ pub const Database = struct {
     fn indexedRowKeys(
         self: *Database,
         table: *const catalog_mod.TableInfo,
+        name: []const u8,
         condition: *const ast_mod.Expr,
     ) EngineError!?[][]u8 {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const equalities = try arena.allocator().alloc(?Value, table.columns.len);
         @memset(equalities, null);
-        collectEqualities(table, condition, equalities);
+        collectEqualities(table, name, condition, equalities);
         const best = bestIndex(table, equalities);
         const index = best.index orelse return null;
         const values = try arena.allocator().alloc(Value, best.column_count);
@@ -10025,7 +10048,7 @@ test "extractEqualityPredicate: column = integer" {
     const left = ast_mod.Expr{ .column_ref = .{ .name = "id" } };
     const right = ast_mod.Expr{ .integer_literal = 42 };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr);
+    const result = extractEqualityPredicate(&expr, "t");
     try testing.expect(result != null);
     try testing.expectEqualStrings("id", result.?.column_name);
     try testing.expectEqual(@as(i64, 42), result.?.constant.integer);
@@ -10036,7 +10059,7 @@ test "extractEqualityPredicate: integer = column (reversed)" {
     const left = ast_mod.Expr{ .integer_literal = 7 };
     const right = ast_mod.Expr{ .column_ref = .{ .name = "age" } };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr);
+    const result = extractEqualityPredicate(&expr, "t");
     try testing.expect(result != null);
     try testing.expectEqualStrings("age", result.?.column_name);
     try testing.expectEqual(@as(i64, 7), result.?.constant.integer);
@@ -10047,7 +10070,7 @@ test "extractEqualityPredicate: column = string" {
     const left = ast_mod.Expr{ .column_ref = .{ .name = "name" } };
     const right = ast_mod.Expr{ .string_literal = "Alice" };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr);
+    const result = extractEqualityPredicate(&expr, "t");
     try testing.expect(result != null);
     try testing.expectEqualStrings("name", result.?.column_name);
     try testing.expectEqualStrings("Alice", result.?.constant.text);
@@ -10060,17 +10083,16 @@ test "extractEqualityPredicate: returns null for non-equality" {
     const expr = ast_mod.Expr{
         .binary_op = .{ .op = .greater_than, .left = &left, .right = &right },
     };
-    const result = extractEqualityPredicate(&expr);
+    const result = extractEqualityPredicate(&expr, "t");
     try testing.expect(result == null);
 }
 
-test "extractEqualityPredicate: returns null for qualified column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
+test "extractEqualityPredicate: a column with the name of its table" {
     const left = ast_mod.Expr{ .column_ref = .{ .name = "id", .prefix = "t" } };
     const right = ast_mod.Expr{ .integer_literal = 5 };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr);
-    try testing.expect(result == null);
+    try testing.expectEqual(5, extractEqualityPredicate(&expr, "t").?.constant.integer);
+    try testing.expectEqual(null, extractEqualityPredicate(&expr, "u"));
 }
 
 test "catalog index serialization roundtrip" {
@@ -42233,7 +42255,7 @@ test "extractGinPredicate: recognizes json_contains on unqualified column" {
     const expr = ast_mod.Expr{
         .binary_op = .{ .op = .json_contains, .left = &col_ref, .right = &lit },
     };
-    const result = extractGinPredicate(&expr);
+    const result = extractGinPredicate(&expr, "t");
     try testing.expect(result != null);
     try testing.expectEqualStrings("data", result.?.column_name);
     try testing.expectEqual(ast_mod.BinaryOp.json_contains, result.?.op);
@@ -42243,7 +42265,7 @@ test "extractGinPredicate: recognizes ts_match on unqualified column" {
     var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "body", .prefix = null } };
     var lit = ast_mod.Expr{ .string_literal = "term" };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .ts_match, .left = &col_ref, .right = &lit } };
-    const result = extractGinPredicate(&expr);
+    const result = extractGinPredicate(&expr, "t");
     try testing.expect(result != null);
     try testing.expectEqualStrings("body", result.?.column_name);
     try testing.expectEqual(ast_mod.BinaryOp.ts_match, result.?.op);
@@ -42253,18 +42275,18 @@ test "extractGinPredicate: returns null for unsupported operator" {
     var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = null } };
     var lit = ast_mod.Expr{ .string_literal = "{}" };
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &col_ref, .right = &lit } };
-    const result = extractGinPredicate(&expr);
+    const result = extractGinPredicate(&expr, "t");
     try testing.expect(result == null);
 }
 
-test "extractGinPredicate: returns null for qualified column" {
+test "extractGinPredicate: a column with the name of its table" {
     var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = "t" } };
     var lit = ast_mod.Expr{ .string_literal = "{}" };
     const expr = ast_mod.Expr{
         .binary_op = .{ .op = .json_contains, .left = &col_ref, .right = &lit },
     };
-    const result = extractGinPredicate(&expr);
-    try testing.expect(result == null);
+    try testing.expect(extractGinPredicate(&expr, "t") != null);
+    try testing.expect(extractGinPredicate(&expr, "u") == null);
 }
 
 test "extractGinPredicate: returns null when column is on the right" {
@@ -42273,7 +42295,7 @@ test "extractGinPredicate: returns null when column is on the right" {
     const expr = ast_mod.Expr{
         .binary_op = .{ .op = .json_contains, .left = &lit, .right = &col_ref },
     };
-    const result = extractGinPredicate(&expr);
+    const result = extractGinPredicate(&expr, "t");
     try testing.expect(result == null);
 }
 
