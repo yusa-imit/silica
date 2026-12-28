@@ -7,6 +7,7 @@ const engine = @import("engine.zig");
 const quorum_mod = @import("../storage/quorum.zig");
 const storage_mod = @import("../storage/storage.zig");
 
+const AstArena = @import("ast.zig").AstArena;
 const Database = engine.Database;
 const Io = std.Io;
 const Quorum = quorum_mod.Quorum;
@@ -21,6 +22,8 @@ const Pair = struct {
     term: u64 = 1,
     /// What the next commit comes to instead.
     failure: ?Quorum.Error = null,
+    /// How often the leader has asked whether it still leads.
+    questions_count: usize = 0,
 
     const Member = struct {
         pair: *Pair,
@@ -83,7 +86,9 @@ const Pair = struct {
     }
 
     fn awaitNewest(context: *anyopaque) Quorum.Error!void {
+        const member: *Member = @ptrCast(@alignCast(context));
         if (!leads(context)) return error.NotLeader;
+        member.pair.questions_count += 1;
     }
 
     fn begin(context: *anyopaque) Quorum.Error!u64 {
@@ -202,6 +207,59 @@ test "old rows do not claim to be the newest ones" {
         try std.testing.expectEqual(@as(i64, @intCast(expected)), row.values[0].integer);
         try std.testing.expectEqual(result == &answer, row.values[1].boolean);
     }
+}
+
+test "a SELECT asks the other servers once" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (n BIGINT)");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    const session = &pair.members[0].session;
+    pair.questions_count = 0;
+    {
+        // As in the simple protocol
+        const sql = "SELECT n FROM t";
+        var result = try session.execSQL(sql);
+        defer result.close(gpa);
+        var arena: AstArena = .init(gpa);
+        defer arena.deinit();
+        const description = try session.describeResult(&arena, sql, &result);
+        try std.testing.expectEqualStrings("n", description.columns.?[0].name);
+        try expectNumber(&result, 1);
+        try std.testing.expectEqual(1, pair.questions_count);
+    }
+    for ([_]bool{ false, true }) |is_in_transaction| {
+        // As in the extended one, whose statements are always in a transaction
+        if (is_in_transaction) try pair.run(0, "BEGIN");
+        const held = try session.hold();
+        var statement = try session.prepare(gpa, "SELECT n + $1 FROM t");
+        defer statement.close();
+        try statement.bind(0, .{ .integer = 5 });
+        var result = try statement.execute();
+        defer result.close(gpa);
+        held.letGo();
+        try expectNumber(&result, 6);
+        if (is_in_transaction) try pair.run(0, "COMMIT");
+    }
+    try std.testing.expectEqual(3, pair.questions_count);
+
+    // A statement that changes something can be held too, and what comes after it reads that.
+    const held = try session.hold();
+    var statement = try session.prepare(gpa, "UPDATE t SET n = $1");
+    defer statement.close();
+    try statement.bind(0, .{ .integer = 7 });
+    var result = try statement.execute();
+    result.close(gpa);
+    held.letGo();
+    try std.testing.expectEqual(7, try pair.number(0, "SELECT n FROM t"));
+    try std.testing.expectEqual(7, try pair.number(1, "SELECT n FROM t"));
+}
+
+fn expectNumber(result: *engine.QueryResult, expected: i64) !void {
+    var row = (try result.rows.?.next()).?;
+    defer row.deinit();
+    try std.testing.expectEqual(expected, row.values[0].integer);
 }
 
 test "only a server of the group opens its database" {

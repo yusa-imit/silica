@@ -149,6 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each id came to an application as `'1'`, and comes as the number 1 now. `count(*)` is still a BIGINT.
 - `sum` of a BIGINT is a NUMERIC, which cannot overflow: `sum(b) / 2` can be 1.5 now. `sum` of an INTEGER is a BIGINT.
   `SMALLSERIAL` has 2 bytes.
+- In a group of servers, a SELECT asks the others once whether there is something newer. It asked two or three
+  times, so one client gets 1.6 times as many answers now, and more where the servers are further apart.
 - **`DROP TABLE` of a table that a view reads is an error**, as in PostgreSQL, and so is DROP VIEW of a view that
   another one reads. The view was left behind, and failed when somebody read it. CASCADE drops it too.
 - **The number that an INSERT takes for a SERIAL column stays taken** if the statement fails or its transaction is

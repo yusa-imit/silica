@@ -531,7 +531,7 @@ pub const Connection = struct {
         if (command == .explain) {
             row_count = try writeExplanation(arena.allocator(), result.message, writer);
         } else if (result.rows != null) {
-            const description = try self.db.describe(&arena, sql, &.{});
+            const description = try self.db.describeResult(&arena, sql, &result);
             row_count = try self.writeTextRows(
                 arena.allocator(),
                 description.columns orelse return error.UnexpectedRows,
@@ -857,6 +857,8 @@ pub const Connection = struct {
     ) !QueryResult {
         if (portal.parameters.len == 0) return self.db.execSQL(portal.query);
         const query = portal.query;
+        const held = try self.db.hold();
+        defer held.letGo();
         prepared.* = try self.db.prepareFor(self.allocator, query, portal.parameter_types);
         const statement = &prepared.*.?;
         for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
