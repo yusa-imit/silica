@@ -2879,24 +2879,11 @@ test "plan SELECT DISTINCT with ORDER BY" {
         &schema,
     );
 
-    // Should be: Distinct → Project → Sort → Scan
-    switch (plan.root.*) {
-        .distinct => |d| {
-            try testing.expectEqual(@as(usize, 0), d.on_exprs.len);
-            switch (d.input.*) {
-                .project => |p| {
-                    switch (p.input.*) {
-                        .sort => |s| {
-                            try testing.expectEqual(@as(usize, 1), s.order_by.len);
-                        },
-                        else => return error.InvalidPlan,
-                    }
-                },
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
+    // Only the rows that DISTINCT leaves are sorted.
+    try testing.expectEqual(1, plan.root.sort.order_by.len);
+    const distinct = plan.root.sort.input.distinct;
+    try testing.expectEqual(0, distinct.on_exprs.len);
+    try testing.expectEqual(.scan, std.meta.activeTag(distinct.input.project.input.*));
 }
 
 test "plan SELECT DISTINCT ON" {

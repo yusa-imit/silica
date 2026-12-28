@@ -530,3 +530,74 @@ test "ANY and ALL compare with one column" {
         "SELECT id FROM t WHERE a > ALL (SELECT id FROM t)",
     );
 }
+
+test "DISTINCT with ORDER BY" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (a INTEGER, b TEXT, n NUMERIC)",
+        "INSERT INTO t VALUES (1, 'x', 1.0), (2, 'y', 1.00), (1, 'x', 2), (NULL, 'x', " ++
+            "1), (NULL, 'x', 3), (2, 'z', 5)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT DISTINCT a FROM t ORDER BY a", "1;2;NULL");
+    try session.expect("SELECT DISTINCT a FROM t ORDER BY 1 DESC", "NULL;2;1");
+    try session.expect(
+        "SELECT DISTINCT a, b FROM t ORDER BY b, a NULLS FIRST",
+        "NULL|x;1|x;2|y;2|z",
+    );
+    try session.expect(
+        "SELECT DISTINCT a + 1 AS c, b FROM t ORDER BY a + 1 DESC NULLS LAST, b",
+        "3|y;3|z;2|x;NULL|x",
+    );
+    try session.expect(
+        "SELECT DISTINCT a + 1, b FROM t ORDER BY b DESC, 1 LIMIT 2 OFFSET 1",
+        "3|y;2|x",
+    );
+    try session.expect(
+        "SELECT DISTINCT b, a + 1 AS a FROM t ORDER BY a, b FETCH FIRST 1 ROW WITH TIES",
+        "x|2",
+    );
+    try session.expect(
+        "SELECT DISTINCT a, a, b AS a2 FROM t ORDER BY 2, b",
+        "1|1|x;2|2|y;2|2|z;NULL|NULL|x",
+    );
+    try session.expect(
+        "SELECT DISTINCT * FROM t ORDER BY 3, 1, 2",
+        "1|x|1.0;2|y|1.00;NULL|x|1;1|x|2;NULL|x|3;2|z|5",
+    );
+    try session.expect(
+        "SELECT DISTINCT t.*, a * 2 FROM t WHERE n > 1 ORDER BY t.n, a * 2",
+        "1|x|2|2;NULL|x|3|NULL;2|z|5|4",
+    );
+    try session.expect("SELECT DISTINCT n FROM t ORDER BY n", "1.0;2;3;5");
+    try session.expect(
+        "SELECT DISTINCT b, count(*) FROM t GROUP BY a, b ORDER BY count(*) DESC, b",
+        "x|2;y|1;z|1",
+    );
+    try session.expect(
+        "SELECT DISTINCT b, count(*) OVER (PARTITION BY b) FROM t ORDER BY 2, b",
+        "y|1;z|1;x|4",
+    );
+    try session.expect(
+        "SELECT DISTINCT ON (b) b, a FROM t ORDER BY b, a DESC NULLS LAST",
+        "x|1;y|2;z|2",
+    );
+    try session.expectError(error.PlanError, "SELECT DISTINCT b FROM t ORDER BY upper(b)");
+    try session.expect("SELECT DISTINCT upper(b) FROM t ORDER BY upper(b)", "X;Y;Z");
+    try session.expect(
+        "SELECT x FROM (SELECT DISTINCT b AS x FROM t ORDER BY b DESC LIMIT 2) q",
+        "z;y",
+    );
+    try session.expect(
+        "(SELECT DISTINCT a FROM t ORDER BY a LIMIT 1) UNION ALL (SELECT DISTINCT a FROM " ++
+            "t ORDER BY a DESC LIMIT 1)",
+        "1;NULL",
+    );
+    try session.expect(
+        "SELECT array_agg(b) FROM (SELECT DISTINCT b FROM t ORDER BY b DESC) q",
+        "{z,y,x}",
+    );
+    try session.expect(
+        "SELECT DISTINCT (SELECT max(u.b) FROM t u WHERE u.a = t.a) AS m FROM t ORDER BY m",
+        "x;z;NULL",
+    );
+}
