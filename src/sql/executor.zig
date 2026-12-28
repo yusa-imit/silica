@@ -4719,6 +4719,8 @@ pub const JoinOp = struct {
     /// Without one, every pair is compared, as if this were false.
     is_hashed: bool = false,
     finder: ?SideFinder = null,
+    /// The left side of the plan, if the finder has given other rows for it. It has `names`.
+    named_left: ?RowIterator = null,
     /// Has what the finder looks for.
     arena: std.heap.ArenaAllocator,
 
@@ -4842,7 +4844,7 @@ pub const JoinOp = struct {
             }
             const is_short = self.right_rows.items.len <= batch_max;
             if (self.finder != null and is_short) if (try self.find(self.right_rows.items)) |rows| {
-                self.left.close();
+                self.named_left = self.left;
                 self.left = rows;
             };
             self.finder = null;
@@ -5042,6 +5044,7 @@ pub const JoinOp = struct {
         self.shared_names.close();
         gpa.free(self.names);
         gpa.free(self.pair);
+        if (self.named_left) |left| left.close();
         self.left.close();
         self.right.close();
         self.arena.deinit();
