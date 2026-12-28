@@ -161,9 +161,6 @@ pub const Analyzer = struct {
     arena: std.heap.ArenaAllocator,
     /// The WITH queries that can be read here, the innermost last.
     ctes: std.ArrayListUnmanaged(Cte) = .empty,
-    /// The WITH queries before this one belong to a query around the expression that is analyzed.
-    /// The engine cannot read them there.
-    ctes_start: usize = 0,
     /// Set while analyzing a MATCH_RECOGNIZE DEFINE/MEASURES expression: the
     /// declared pattern variable names, so `var.column` qualifiers can be
     /// resolved against the underlying source table instead of a table alias.
@@ -217,7 +214,6 @@ pub const Analyzer = struct {
         self.scopes[0] = .{};
         self.scopes_len = 1;
         self.ctes.clearRetainingCapacity();
-        self.ctes_start = 0;
     }
 
     /// Begin a query inside the current one. False, with an error, if they are too many.
@@ -275,10 +271,7 @@ pub const Analyzer = struct {
             i -= 1;
             const cte = self.ctes.items[i];
             if (!std.mem.eql(u8, cte.name, table_name)) continue;
-            if (i >= self.ctes_start) return self.addToScope(visible_name, cte.name, cte.columns);
-            const text = "WITH query \"{s}\" cannot be read inside a subquery yet";
-            self.addErrorAt(table_name, .not_supported, text, .{table_name});
-            return false;
+            return self.addToScope(visible_name, cte.name, cte.columns);
         }
         const table_info = self.schema.getTable(self.allocator, table_name) orelse {
             self.noteMissingTable(table_name);
@@ -583,9 +576,6 @@ pub const Analyzer = struct {
         stmt: *const ast.SelectStmt,
         is_lateral: bool,
     ) []const ColumnInfo {
-        if (stmt.ctes.len > 0) {
-            self.addError(.not_supported, "WITH cannot be used inside FROM yet", .{});
-        }
         const outer = &self.scopes[self.scopes_len - 1];
         assert(!outer.is_hidden);
         outer.is_hidden = !is_lateral;
@@ -614,10 +604,26 @@ pub const Analyzer = struct {
         }
     }
 
+    /// `ARRAY(SELECT ...)`. Returns the type of its elements.
+    fn analyzeArrayQuery(self: *Analyzer, stmt: *const ast.SelectStmt) ColumnType {
+        const columns = self.analyzeSubquery(stmt);
+        if (columns.len == 1) return columns[0].column_type;
+        if (columns.len > 1) {
+            const text = "a subquery that gives an array needs 1 column, not {d}";
+            self.addError(.column_count_mismatch, text, .{columns.len});
+        }
+        return .untyped;
+    }
+
+    /// `value op ANY (array)` and `value op ALL (SELECT ...)`.
+    fn analyzeQuantified(self: *Analyzer, value: *const ast.Expr, array: *const ast.Expr) void {
+        self.analyzeExpr(value);
+        if (array.* != .array_subquery) return self.analyzeExpr(array);
+        const element = self.analyzeArrayQuery(array.array_subquery);
+        self.checkComparableTypes(rewrite.nameIn(value) orelse "", self.typeOf(value), element);
+    }
+
     fn analyzeSubquery(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
-        const ctes_start = self.ctes_start;
-        self.ctes_start = self.ctes.items.len;
-        defer self.ctes_start = ctes_start;
         if (!self.openScope()) return &.{};
         defer self.closeScope();
         return self.analyzeSelect(stmt);
@@ -1425,9 +1431,6 @@ pub const Analyzer = struct {
             if (cte.cycle != null and !reads_itself) {
                 self.addError(.invalid_expression, "CYCLE needs a query that reads itself", .{});
             }
-            if (cte.select.ctes.len > 0) {
-                self.addError(.not_supported, "WITH cannot be used inside WITH yet", .{});
-            }
             break :columns self.analyzeQuery(cte.select, if (reads_itself) cte else null);
         };
         self.addCte(cte, columns);
@@ -1491,6 +1494,29 @@ pub const Analyzer = struct {
         return false;
     }
 
+    /// The columns of a query in FROM with the names of `(SELECT ...) AS q (a, b)`.
+    fn renamed(
+        self: *Analyzer,
+        columns: []const ColumnInfo,
+        table: []const u8,
+        names: []const []const u8,
+    ) []const ColumnInfo {
+        if (names.len == 0 or columns.len == 0) return columns;
+        if (names.len > columns.len) {
+            const text = "table \"{s}\" has {d} columns, not {d}";
+            const args = .{ table, columns.len, names.len };
+            self.addErrorAt(table, .column_count_mismatch, text, args);
+        }
+        const result = self.arena.allocator().dupe(ColumnInfo, columns) catch {
+            self.noteOutOfMemory();
+            return columns;
+        };
+        for (result, 0..) |*column, i| if (i < names.len) {
+            column.name = names[i];
+        };
+        return result;
+    }
+
     // ── Table Reference Resolution ───────────────────
 
     fn resolveTableRef(self: *Analyzer, ref: *const ast.TableRef) void {
@@ -1499,7 +1525,8 @@ pub const Analyzer = struct {
                 _ = self.addTableToScope(tn.name, tn.alias);
             },
             .subquery => |query| {
-                const columns = self.analyzeFromQuery(query.select, query.is_lateral);
+                const own = self.analyzeFromQuery(query.select, query.is_lateral);
+                const columns = self.renamed(own, query.alias, query.column_names);
                 _ = self.addToScope(query.alias, query.alias, columns);
             },
             .table_function => |tf| {
@@ -1511,13 +1538,17 @@ pub const Analyzer = struct {
                 self.addTableFunctionToScope(ref);
             },
             .values_table => |vt| {
-                // VALUES table expression — analyze all expressions in rows
-                for (vt.rows) |row| {
-                    for (row) |expr| {
-                        self.analyzeExpr(expr);
+                {
+                    const scope = &self.scopes[self.scopes_len - 1];
+                    scope.is_hidden = !vt.is_lateral;
+                    defer scope.is_hidden = false;
+                    for (vt.rows) |row| {
+                        for (row) |expr| self.analyzeExpr(expr);
+                        if (row.len == vt.rows[0].len) continue;
+                        const text = "VALUES lists must all be the same length";
+                        self.addError(.column_count_mismatch, text, .{});
                     }
                 }
-                // Register values table columns in scope
                 self.addValuesTableToScope(ref);
             },
             .match_recognize => |mr| {
@@ -1831,14 +1862,8 @@ pub const Analyzer = struct {
                 self.analyzeExpr(sub.array);
                 self.analyzeExpr(sub.index);
             },
-            .any => |any_expr| {
-                self.analyzeExpr(any_expr.expr);
-                self.analyzeExpr(any_expr.array);
-            },
-            .all => |all_expr| {
-                self.analyzeExpr(all_expr.expr);
-                self.analyzeExpr(all_expr.array);
-            },
+            .any => |quantified| self.analyzeQuantified(quantified.expr, quantified.array),
+            .all => |quantified| self.analyzeQuantified(quantified.expr, quantified.array),
             .subquery => |query| {
                 const columns = self.analyzeSubquery(query);
                 if (columns.len > 1) {
@@ -1846,13 +1871,7 @@ pub const Analyzer = struct {
                     self.addError(.column_count_mismatch, text, .{columns.len});
                 }
             },
-            .array_subquery => |query| {
-                const columns = self.analyzeSubquery(query);
-                if (columns.len > 1) {
-                    const text = "a subquery that gives an array needs 1 column, not {d}";
-                    self.addError(.column_count_mismatch, text, .{columns.len});
-                }
-            },
+            .array_subquery => |query| _ = self.analyzeArrayQuery(query),
             .exists => |exists| _ = self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
                 // Analyze arguments and ORDER BY expressions

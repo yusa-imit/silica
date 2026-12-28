@@ -187,6 +187,8 @@ pub const TableRef = union(enum) {
         select: *const SelectStmt,
         alias: []const u8,
         is_lateral: bool = false,
+        /// New names for the first columns, as in `(SELECT ...) AS q (a, b)`.
+        column_names: []const []const u8 = &.{},
     },
     /// Table function call: func(args...) with optional alias. As in PostgreSQL, the arguments can
     /// read the tables before it, with and without the word LATERAL.
@@ -206,6 +208,7 @@ pub const TableRef = union(enum) {
         rows: []const []const *const Expr,
         alias: []const u8,
         column_names: []const []const u8 = &.{},
+        is_lateral: bool = false,
     },
     /// MATCH_RECOGNIZE (SQL:2016) row pattern matching: wraps a table reference with pattern
     /// matching logic
@@ -671,7 +674,19 @@ pub const SetOpType = enum {
     @"union",
     union_all,
     intersect,
+    /// Keeps as many of the same row as the side with fewer of them has.
+    intersect_all,
     except,
+    /// Takes away one row for each of the right side.
+    except_all,
+
+    pub fn isIntersect(self: SetOpType) bool {
+        return self == .intersect or self == .intersect_all;
+    }
+
+    pub fn isUnion(self: SetOpType) bool {
+        return self == .@"union" or self == .union_all;
+    }
 };
 
 /// A chained set operation: current SELECT <op> next SELECT.

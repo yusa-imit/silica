@@ -132,7 +132,7 @@ fn combineSides(
     assert(sides.items.len == operations.items.len + 1);
     var i: usize = 0;
     while (i < operations.items.len) {
-        if (only_intersect and operations.items[i] != .intersect) {
+        if (only_intersect and !operations.items[i].isIntersect()) {
             i += 1;
             continue;
         }
@@ -266,6 +266,7 @@ fn planJoin(
 fn isLateral(table: *const ast.TableRef) bool {
     return switch (table.*) {
         .subquery => |query| query.is_lateral,
+        .values_table => |values| values.is_lateral,
         .table_function => |call| rewrite.any(HasColumn{}, []const *const ast.Expr, call.args),
         else => false,
     };

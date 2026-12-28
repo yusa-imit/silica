@@ -613,7 +613,8 @@ const Typing = struct {
             },
             .subquery => |subquery| {
                 const outer: *const Scope = if (subquery.is_lateral) scope else &.{};
-                return self.withTable(try self.query(subquery.select, outer), subquery.alias, &.{});
+                const columns = try self.query(subquery.select, outer);
+                return self.withTable(columns, subquery.alias, subquery.column_names);
             },
             .table_function => |function| {
                 const arguments = try self.typesOf(function.args, scope);

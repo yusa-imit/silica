@@ -427,6 +427,28 @@ SELECT name, nr FROM unnest(ARRAY['zig', 'c']) WITH ORDINALITY AS t (name, nr);
 INSERT INTO tags SELECT * FROM unnest(ARRAY[1, 2], ARRAY['zig', 'c']);
 ```
 
+A query in FROM can have a name, and names for its columns. A table can have them too:
+
+```sql
+SELECT author, n FROM (SELECT user_id, count(*) FROM posts GROUP BY user_id) AS p (author, n);
+```
+
+### VALUES
+
+`VALUES` gives the rows that it has, and can stand where a SELECT can. Its columns are `column1`,
+`column2` and so on. `TABLE users` is `SELECT * FROM users`.
+
+```sql
+VALUES (1, 'one'), (2, 'two') ORDER BY column1 DESC;
+
+SELECT u.username, r.points
+FROM users u JOIN (VALUES (1, 10), (2, 20)) AS r (user_id, points) ON r.user_id = u.id;
+
+-- A row for each of two columns
+SELECT u.id, c.name, c.value
+FROM users u CROSS JOIN LATERAL (VALUES ('name', u.username), ('email', u.email)) AS c (name, value);
+```
+
 ### GROUP BY and Aggregates
 
 ```text
@@ -511,11 +533,15 @@ A subquery that stands for a value has one column and at most one row. More rows
 ### Common Table Expressions (CTEs)
 
 ```text
-WITH cte_name AS (
+WITH [RECURSIVE] cte_name [(column, ...)] AS [[NOT] MATERIALIZED] (
     SELECT ...
 )
 SELECT * FROM cte_name;
 ```
+
+All queries that come after it can read it, also those in an expression. Its rows are made once, as far
+as something reads them, and kept until the statement ends. MATERIALIZED and NOT MATERIALIZED change
+nothing about that. A query in parentheses can have a WITH of its own, which only that query can read.
 
 **Examples:**
 ```sql
@@ -536,6 +562,10 @@ WITH
 SELECT a.user_id, u.username, a.count
 FROM top_authors a
 JOIN users u ON a.user_id = u.id;
+
+-- In a subquery
+WITH banned AS (SELECT user_id FROM reports GROUP BY user_id HAVING count(*) > 3)
+SELECT * FROM posts WHERE user_id NOT IN (SELECT user_id FROM banned);
 
 -- Recursive CTE
 WITH RECURSIVE subordinates AS (
@@ -569,9 +599,12 @@ already on the way to it, and does not go on from there.
 
 ```text
 SELECT ... UNION [ALL] SELECT ...;
-SELECT ... INTERSECT SELECT ...;
-SELECT ... EXCEPT SELECT ...;
+SELECT ... INTERSECT [ALL] SELECT ...;
+SELECT ... EXCEPT [ALL] SELECT ...;
 ```
+
+Without ALL, no row comes twice. `UNION ALL` gives all rows of both. With `EXCEPT ALL`, each row of the
+right side takes away one of the left side, and `INTERSECT ALL` gives a row as often as both sides have it.
 
 **Examples:**
 ```sql
@@ -594,6 +627,11 @@ SELECT username FROM active_users;
 SELECT username FROM all_users
 EXCEPT
 SELECT username FROM banned_users;
+
+-- With an ORDER BY and a LIMIT for each part
+(SELECT id, title FROM posts ORDER BY views DESC LIMIT 3)
+UNION ALL
+(SELECT id, title FROM posts ORDER BY created_at DESC LIMIT 3);
 ```
 
 Both sides need as many columns, and a column gets one type from both: an INTEGER beside a NUMERIC
@@ -603,7 +641,7 @@ common are an error. The same holds for the results of a CASE, the rows of VALUE
 
 Several set operations go from left to right, and INTERSECT comes before the others. ORDER BY and
 LIMIT behind the last query are for the whole result. ORDER BY takes names and numbers of columns
-there, and no expressions.
+there, and no expressions. Parentheses change both: `a EXCEPT (b UNION c)`.
 
 ### Window Functions
 
@@ -702,7 +740,8 @@ transaction ends, so that what the SELECT has read still holds at the UPDATE. Th
 database and not on the rows. The others can read, and can also SELECT without these words.
 
 If another transaction has the lock, the statement waits for it. After five seconds it fails, with
-`NOWAIT` it fails at once, and with `SKIP LOCKED` it gives no rows.
+`NOWAIT` it fails at once, and with `SKIP LOCKED` it gives no rows. A query inside of a query can have
+these words too. `SKIP LOCKED` waits there, and fails after five seconds.
 
 ### COMMIT
 

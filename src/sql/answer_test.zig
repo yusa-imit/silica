@@ -1668,7 +1668,7 @@ test "ORDER BY takes positions, aliases and expressions" {
         error.AnalysisError,
         "SELECT id FROM a UNION SELECT x FROM a ORDER BY id + 1",
     );
-    try session.expectError(error.ParseError, "SELECT id FROM a FETCH FIRST 2 ROWS WITH TIES");
+    try session.expectError(error.PlanError, "SELECT id FROM a FETCH FIRST 2 ROWS WITH TIES");
     try session.expectError(error.DivisionByZero, "SELECT x FROM a ORDER BY 1 / (id - 1)");
 }
 

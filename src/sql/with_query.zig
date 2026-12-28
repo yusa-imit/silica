@@ -166,18 +166,23 @@ pub const CommonTable = struct {
     name: []const u8,
     /// Without the name of the table.
     columns: []const []const u8,
+    types: []const planner.ValueType,
     rows: std.ArrayList([]Value) = .empty,
     /// Gives the rows that are not there yet. Null once it has no more.
     source: ?RowIterator,
     /// The queries that the same places can name if this one has another name.
     outer: ?*const CommonTable,
+    /// Is around the rows of the queries that can read this table. It has no columns. That way, the
+    /// queries inside their expressions find it too.
+    scope: Row,
 
-    /// A table without rows. `rows` tells the names of the columns.
+    /// A table without rows. `rows` tells the names of the columns. `ops` is the chain of the query
+    /// that has the WITH.
     pub fn create(
         gpa: Allocator,
         cte: planner.CtePlan,
         rows: RowIterator,
-        outer: ?*const CommonTable,
+        ops: *const OperatorChain,
     ) EngineError!*CommonTable {
         const given = try rows.columns(gpa);
         defer gpa.free(given);
@@ -188,14 +193,31 @@ pub const CommonTable = struct {
             const is_named = i < cte.column_names.len;
             name.* = if (is_named) cte.column_names[i] else executor.bareName(column);
         }
+        const types = try gpa.alloc(planner.ValueType, given.len);
+        errdefer gpa.free(types);
+        @memset(types, .null_type);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const planned = try planner.planColumns(arena_state.allocator(), cte.plan);
+        for (types, 0..) |*to, i| if (i < planned.len) {
+            to.* = planned[i].col_type;
+        };
         const self = try gpa.create(CommonTable);
         errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
             .name = cte.name,
             .columns = try dupeNames(gpa, names),
+            .types = types,
             .source = null,
-            .outer = outer,
+            .outer = ops.common,
+            .scope = .{
+                .columns = &.{},
+                .values = &.{},
+                .allocator = gpa,
+                .outer = ops.outer_row,
+                .common = self,
+            },
         };
         return self;
     }
@@ -206,6 +228,7 @@ pub const CommonTable = struct {
         self.rows.deinit(self.gpa);
         for (self.columns) |name| self.gpa.free(name);
         self.gpa.free(self.columns);
+        self.gpa.free(self.types);
         self.gpa.destroy(self);
     }
 
@@ -312,9 +335,9 @@ pub fn openRecursion(
 
     const op = try db.allocator.create(RecursionOp);
     errdefer db.allocator.destroy(op);
-    const part = try db.openPart(operation.left, chain, chain.common);
+    const part = try db.openPart(operation.left, chain, null);
     errdefer part.close(db.allocator);
-    const working: *CommonTable = try .create(db.allocator, cte, part.rows, chain.common);
+    const working: *CommonTable = try .create(db.allocator, cte, part.rows, chain);
     errdefer working.destroy();
     op.* = .{
         .db = db,

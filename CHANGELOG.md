@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LIKE ... ESCAPE '!'`, also for ILIKE and SIMILAR TO, `BETWEEN SYMMETRIC`, `LIMIT ALL` and `COLLATE "C"`.
 - `2 ^ 3`, and `&&` for arrays with an element in common.
 - FILTER behind WITHIN GROUP: `mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE b)`.
+- **Subqueries can read the WITH queries of the statement**: `WITH w AS (...) SELECT ... WHERE id IN (SELECT id FROM w)`.
+  That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
+- `WITH w AS MATERIALIZED (...)` and `NOT MATERIALIZED`. Both keep the rows of `w`, as WITH does without a word.
+- **`VALUES (1, 'a'), (2, 'b')` is a query**: a statement, a subquery, a part of UNION or a query of WITH.
+  `LATERAL (VALUES (t.a), (t.b))` reads the tables before it. `TABLE t` is `SELECT * FROM t`.
+- Parentheses around the parts of UNION, INTERSECT and EXCEPT, with a WITH, an ORDER BY and a LIMIT for each:
+  `(SELECT ... LIMIT 1) UNION ALL (SELECT ... LIMIT 1)`.
+- `EXCEPT ALL` and `INTERSECT ALL`, which count how often a row is there.
+- `(SELECT ...) AS q (a, b)` and `users AS u (a, b)` give the columns new names. A query in FROM needs no alias.
+- An alias in double quotes without AS: `SELECT id "userId" FROM users "User"`.
 
 ### Fixed
 - **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
@@ -40,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the shell or the server ended. ORDER BY of such a column could fail in the same way.
 - A function in the FROM of a subquery can read the tables around it: `(SELECT count(*) FROM unnest(t.tags))` was
   an error.
+- `FROM t FETCH FIRST 2 ROWS ONLY` took FETCH for the alias of the table, and was an error.
+- An error in the query of a view, such as a division by zero, was "the statement failed".
+- `SELECT * FROM (SELECT ... FOR UPDATE) q` had no lock.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 

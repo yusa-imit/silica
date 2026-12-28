@@ -19,6 +19,7 @@ const rewrite = @import("rewrite.zig");
 
 const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
+const CtePlan = planner_mod.CtePlan;
 const CostEstimator = cost_mod.CostEstimator;
 
 // ── Required Columns Tracking ─────────────────────
@@ -60,7 +61,18 @@ pub const Optimizer = struct {
 
         var optimized = plan;
         optimized.root = try self.optimizeNode(plan.root);
+        optimized.ctes = try self.optimizeCtes(plan.ctes);
         return optimized;
+    }
+
+    fn optimizeCtes(self: *Optimizer, ctes: []const CtePlan) error{OutOfMemory}![]const CtePlan {
+        if (ctes.len == 0) return ctes;
+        const result = try self.arena.allocator().dupe(CtePlan, ctes);
+        for (result) |*cte| {
+            cte.plan = try self.optimizeNode(cte.plan);
+            cte.ctes = try self.optimizeCtes(cte.ctes);
+        }
+        return result;
     }
 
     /// Collect required columns referenced by the plan tree, grouped by scan table/alias.
@@ -329,10 +341,12 @@ pub const Optimizer = struct {
                     .alias = mr.alias,
                 } });
             },
-            .subquery_scan => |s| self.createNode(.{ .subquery_scan = .{
-                .input = try self.optimizeNode(s.input),
-                .alias = s.alias,
-            } }),
+            .subquery_scan => |s| {
+                var optimized = s;
+                optimized.input = try self.optimizeNode(s.input);
+                optimized.ctes = try self.optimizeCtes(s.ctes);
+                return self.createNode(.{ .subquery_scan = optimized });
+            },
             .scan => |s| self.optimizeScan(s),
             // Leaf nodes — no optimization
             .table_function_scan, .values_table_scan, .values, .empty => node,

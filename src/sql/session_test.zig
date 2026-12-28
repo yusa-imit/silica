@@ -396,6 +396,32 @@ test "FOR UPDATE keeps everybody else from changing anything until COMMIT" {
     }
 }
 
+test "FOR UPDATE in a query inside of the statement locks as well" {
+    var pair = try Pair.init(&.{ "CREATE TABLE t (n INTEGER)", "INSERT INTO t VALUES (1)" });
+    defer pair.deinit();
+    const statements = [_][]const u8{
+        "SELECT * FROM (SELECT n FROM t FOR UPDATE) q",
+        "WITH w AS (SELECT n FROM t FOR SHARE) SELECT * FROM w",
+        "SELECT (SELECT n FROM t FOR UPDATE NOWAIT)",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM t FOR UPDATE SKIP LOCKED)",
+    };
+    for (statements, 0..) |locking, i| {
+        errdefer std.log.err("{s}", .{locking});
+        try pair.a.run("BEGIN");
+        try pair.a.expect(locking, "1");
+        try pair.b.expectError(error.LockConflict, "UPDATE t SET n = 2");
+        try pair.a.run("COMMIT");
+
+        try pair.b.run("BEGIN");
+        try pair.b.run("UPDATE t SET n = 2");
+        pair.a.db.lock_timeout_ms = if (i == 2) 60_000 else 20;
+        try pair.a.run("BEGIN");
+        try pair.a.expectError(error.LockConflict, locking);
+        try pair.a.run("ROLLBACK");
+        try pair.b.run("ROLLBACK");
+    }
+}
+
 test "NOWAIT fails at once, and SKIP LOCKED finds nothing" {
     var pair = try Pair.init(&.{ "CREATE TABLE t (n INTEGER)", "INSERT INTO t VALUES (1), (2)" });
     defer pair.deinit();
