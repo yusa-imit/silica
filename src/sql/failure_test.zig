@@ -115,10 +115,10 @@ test "a type that is not there is named" {
             "TIME WITH TIME ZONE)",
         },
         .{
-            "SELECT CAST('a' AS d)",
+            "SELECT CAST('{a}' AS d[])",
             "0A000",
-            "\"d\" is a domain, and no column or value can have one yet",
-            "d)",
+            "arrays of the domain \"d\" are not supported yet",
+            "d[])",
         },
         .{
             "CREATE TABLE n (kind e(3))",
@@ -239,7 +239,7 @@ test "a name that does not exist has its place" {
 test "each kind of object has its own words" {
     try expectFailures(&.{
         .{ "DROP TYPE x", "42704", "type \"x\" does not exist", "x" },
-        .{ "DROP DOMAIN x", "42704", "domain \"x\" does not exist", "x" },
+        .{ "DROP DOMAIN x", "42704", "type \"x\" does not exist", "x" },
         .{ "DROP TRIGGER x", "42704", "trigger \"x\" does not exist", "x" },
         .{ "ALTER TRIGGER x DISABLE", "42704", "trigger \"x\" does not exist", "x DISABLE" },
         .{ "DROP ROLE x", "42704", "role \"x\" does not exist", "x" },
@@ -259,7 +259,7 @@ test "each kind of object has its own words" {
         },
         .{ "CREATE ROLE r", "42710", "role \"r\" already exists", "r" },
         .{ "CREATE TYPE e AS ENUM ('a')", "42710", "type \"e\" already exists", "e AS ENUM ('a')" },
-        .{ "CREATE DOMAIN d AS TEXT", "42710", "domain \"d\" already exists", "d AS TEXT" },
+        .{ "CREATE DOMAIN d AS TEXT", "42710", "type \"d\" already exists", "d AS TEXT" },
         .{ "CREATE VIEW t AS SELECT 1", "42P07", "relation \"t\" already exists", "t AS SELECT 1" },
         .{ "CREATE VIEW v AS SELECT 1", "42P07", "relation \"v\" already exists", "v AS SELECT 1" },
         .{

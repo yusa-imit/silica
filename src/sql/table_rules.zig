@@ -12,6 +12,7 @@ const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const TableInfo = catalog.TableInfo;
 const constraint_mod = @import("constraint.zig");
+const domain_type = @import("domain_type.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const planner = @import("planner.zig");
@@ -126,8 +127,8 @@ pub fn checkColumn(
     }
 }
 
-/// The DEFAULT of a column definition, or null if it has none. It has to give a value of the
-/// type of the column.
+/// The DEFAULT of a column definition or its domain, or null if there is none. It has to give a
+/// value of the type of the column.
 pub fn checkedDefault(
     db: *Database,
     arena: *ast.AstArena,
@@ -137,6 +138,10 @@ pub fn checkedDefault(
     for (definition.constraints) |constraint| {
         if (constraint.rule != .default) continue;
         return try typedDefault(db, arena, &column, constraint.rule.default.expr);
+    }
+    const domain_sql = domain_type.defaultOf(&column);
+    if (domain_sql.len > 0) {
+        return try typedDefault(db, arena, &column, try db.parseStoredExpr(arena, domain_sql));
     }
     return null;
 }

@@ -50,8 +50,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **No recovery to a point in time**, and no way to send the changes of one database to another one.
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
-  tables, schemas, materialized views, columns with the type of a domain, a `DEFERRABLE`
-  UNIQUE, PREPARE and LISTEN.
+  tables, schemas, materialized views, arrays of a domain, a `DEFERRABLE` UNIQUE, PREPARE and
+  LISTEN.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

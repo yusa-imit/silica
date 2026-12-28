@@ -134,7 +134,7 @@ const OwnFunction = struct {
 const function_ends = [_][]const u8{ "in", "out", "recv", "send" };
 const own_function_min = 14_000;
 /// The last two are for all types of a kind.
-pub const own_function_kinds = [_][]const u8{ "enum", "array" };
+pub const own_function_kinds = [_][]const u8{ "enum", "array", "domain" };
 pub const own_function_count =
     (system_types.types.len + own_function_kinds.len) * function_ends.len;
 
@@ -233,13 +233,18 @@ pub fn defaultOf(
             try quotedText(arena, name.written()),
         });
     }
-    const sql = column.default_expr;
+    return try defaultText(snapshot, column.default_expr, .ofColumn(column));
+}
+
+/// The text of a DEFAULT for a value of a type. The snapshot owns it.
+pub fn defaultText(snapshot: *Snapshot, sql: []const u8, wanted: cast.Target) ![]const u8 {
+    const arena = snapshot.arena.allocator();
     var tokens: tokenizer.Tokenizer = .init(sql);
     const first = tokens.next();
     if (tokens.next().type != .eof) return sql;
     if (first.type == .string_literal) {
         // Programs that read the schema tell a text from an expression by the type behind it.
-        var target: cast.Target = .ofColumn(column);
+        var target = wanted.withoutDomain();
         target.modifier.length = 0;
         const number = snapshot.typeNumber(target);
         var text: Writer.Allocating = .init(arena);

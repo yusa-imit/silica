@@ -13,6 +13,7 @@ const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
 const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
+const domain_type = @import("domain_type.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
@@ -207,7 +208,8 @@ fn addColumn(
     };
 
     // A row without a value for the last columns has NULL there.
-    const is_null_everywhere = !flags.has_default and !flags.is_generated and
+    const takes_null = if (column.modifier.domain) |domain| domain.takesAll() else true;
+    const is_null_everywhere = added.default == null and !flags.is_generated and takes_null and
         !flags.autoincrement and !flags.not_null and added_constraints.new.len == 0;
     if (is_null_everywhere) {
         db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
@@ -528,7 +530,22 @@ const TableRewrite = struct {
                 return constraint_mod.isBroken(self.db, self.new.name, check.name);
             }
         }
-        if (self.change.added) |added| try added.foreign_keys.check(self.db, gpa, values);
+        for (self.change.converted) |*converted| {
+            try self.checkDomain(gpa, converted.place, values);
+        }
+        const added = self.change.added orelse return;
+        try self.checkDomain(gpa, added.index, values);
+        try added.foreign_keys.check(self.db, gpa, values);
+    }
+
+    fn checkDomain(
+        self: *const TableRewrite,
+        gpa: Allocator,
+        place: usize,
+        values: []const Value,
+    ) EngineError!void {
+        const domain = self.new.columns[place].modifier.domain orelse return;
+        try domain_type.check(self.db, gpa, domain, values[place]);
     }
 };
 
@@ -612,7 +629,7 @@ fn setType(
     const name = column.name;
     const old: cast.Target = .ofColumn(column);
     const to: cast.Target = .fromAst(new.type_name.data_type, new.type_name.modifier);
-    if (column.numbering.identity != null and to.column_type != .integer) {
+    if (column.numbering.identity != null and !sequence.canCount(to)) {
         return sequence.wrongType(db, name);
     }
     if (column.flags.autoincrement and to.column_type != .integer) {

@@ -51,7 +51,14 @@ pub const Target = struct {
         };
     }
 
-    /// Null if there is no type.
+    /// The type of the values of a domain. Another type stays as it is.
+    pub fn withoutDomain(target: Target) Target {
+        var result = target;
+        result.modifier.domain = null;
+        return result;
+    }
+
+    /// The type for a CAST that only changes the type of a value. Null if there is none.
     pub fn toAst(target: Target) ?ast.TypeName {
         return .{
             .data_type = dataType(target.column_type, target.modifier) orelse return null,
@@ -72,6 +79,7 @@ pub const Target = struct {
     pub fn element(array: Target) Target {
         var modifier = array.modifier;
         modifier.element = .untyped;
+        modifier.domain = null;
         return .{ .column_type = array.modifier.element, .modifier = modifier };
     }
 
@@ -211,8 +219,13 @@ pub fn isAssignable(from: Target, to: Target) bool {
 }
 
 /// Whether each value of one type is as it is one of the other type too.
-pub fn keepsAll(from: Target, to: Target) bool {
-    if (from.column_type != to.column_type) return false;
+pub fn keepsAll(old: Target, new: Target) bool {
+    if (old.column_type != new.column_type) return false;
+    if (new.modifier.domain) |domain| {
+        if (old.modifier.domain != domain and !domain.takesAll()) return false;
+    }
+    const from = old.withoutDomain();
+    const to = new.withoutDomain();
     if (std.meta.eql(from.modifier, to.modifier)) return true;
     return switch (to.column_type) {
         .integer => to.modifier.precision == 0 or

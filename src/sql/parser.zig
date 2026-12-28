@@ -274,6 +274,12 @@ pub const Parser = struct {
         ) catch return error.OutOfMemory;
     }
 
+    /// Give up at the next token.
+    fn failWith(self: *Parser, message: []const u8) Error {
+        self.addError(self.peek(), message) catch |err| return err;
+        return error.ParseFailed;
+    }
+
     /// Give up at a token that is right in PostgreSQL, or at a name that nothing has.
     fn refuse(
         self: *Parser,
@@ -2533,10 +2539,9 @@ pub const Parser = struct {
     fn parseDataType(self: *Parser) Error!?ast.DataType {
         const start = self.peek();
         const found = try self.parseTypeName() orelse return null;
-        if (found.data_type != .type_enum and found.modifier.element != .type_enum) {
-            return found.data_type;
-        }
-        const text = "a function or a domain cannot have the type \"{s}\" yet";
+        const is_enum = found.data_type == .type_enum or found.modifier.element == .type_enum;
+        if (!is_enum and found.modifier.domain == null) return found.data_type;
+        const text = "a function cannot have the type \"{s}\" yet";
         return self.refuse(start, not_supported, text, .{self.nameOf(start)});
     }
 
@@ -2547,14 +2552,13 @@ pub const Parser = struct {
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
         var modifier: ast.TypeModifier = .{};
-        var data_type = self.matchDataType() orelse self.matchSystemType(&modifier) orelse own: {
-            if (!try self.matchOwnType(&modifier)) return null;
-            break :own .type_enum;
-        };
-        if (data_type == .type_array) return .{ .data_type = .type_array };
+        var data_type = self.matchDataType() orelse self.matchSystemType(&modifier) orelse
+            try self.matchOwnType(&modifier) orelse return null;
+        const is_domain = modifier.domain != null;
+        if (data_type == .type_array and !is_domain) return .{ .data_type = .type_array };
 
         if (self.check(.left_paren)) {
-            if (data_type == .type_enum) {
+            if (data_type == .type_enum or is_domain) {
                 const text = "type modifier is not allowed for type \"{s}\"";
                 return self.refuse(start, syntax_error, text, .{self.nameOf(start)});
             }
@@ -2563,7 +2567,7 @@ pub const Parser = struct {
             } else {
                 modifier = try self.parseTypeModifier(data_type);
             }
-        } else if (data_type == .type_char) {
+        } else if (data_type == .type_char and !is_domain) {
             const has_no_length = std.mem.eql(u8, self.nameOf(start), "bpchar");
             modifier.length = if (has_no_length) 0 else 1;
         }
@@ -2574,6 +2578,10 @@ pub const Parser = struct {
         if (is_array) _ = try self.expect(.right_bracket);
         if (!is_array and !self.match(.kw_array)) {
             return .{ .data_type = data_type, .modifier = modifier };
+        }
+        if (is_domain) {
+            const text = "arrays of the domain \"{s}\" are not supported yet";
+            return self.refuse(start, not_supported, text, .{self.nameOf(start)});
         }
         modifier.element = data_type;
         return .{ .data_type = .type_array, .modifier = modifier };
@@ -2746,53 +2754,59 @@ pub const Parser = struct {
         } else null;
     }
 
-    /// Takes the name of a type that CREATE TYPE has made. False if there is no name.
-    fn matchOwnType(self: *Parser, modifier: *ast.TypeModifier) Error!bool {
+    /// Takes the name of a type that CREATE TYPE or CREATE DOMAIN has made. For a domain, the
+    /// answer is the type of its values. Null if there is no name.
+    fn matchOwnType(self: *Parser, modifier: *ast.TypeModifier) Error!?ast.DataType {
         const token = self.peek();
-        if (!isName(token) or never_types.contains(token.type)) return false;
+        if (!isName(token) or never_types.contains(token.type)) return null;
         const name = self.nameOf(token);
         const is_quoted = token.type == .quoted_identifier;
         if (!is_quoted and (missing_types.has(name) or std.mem.eql(u8, name, "generated"))) {
-            return false;
+            return null;
         }
         self.names_own_type = true;
+        var data_type: ast.DataType = .type_enum;
         if (self.catalog) |catalog| {
-            modifier.enumeration = findEnumeration(catalog, name) catch |err| switch (err) {
+            const found = findOwnType(catalog, name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidSchemaData => {
                     return self.refuse(token, "XX001", "type \"{s}\" is damaged", .{name});
                 },
-                error.DomainFound => {
-                    const text = "\"{s}\" is a domain, and no column or value can have one yet";
-                    return self.refuse(token, not_supported, text, .{name});
-                },
                 error.StorageError => {
                     return self.refuse(token, "58030", "cannot read type \"{s}\"", .{name});
                 },
-            } orelse return false;
+            } orelse return null;
+            data_type = found.data_type;
+            modifier.* = found.modifier;
         }
         _ = self.advance();
         if (self.parts) |parts| {
             try parts.types.append(parts.gpa, .{ .text = name, .token = token });
         }
-        return true;
+        return data_type;
     }
 
-    fn findEnumeration(catalog: *Catalog, name: []const u8) error{
-        OutOfMemory,
-        InvalidSchemaData,
-        DomainFound,
-        StorageError,
-    }!?*const Enumeration {
-        const found = catalog.findEnumeration(name) catch |err| return switch (err) {
+    const OwnTypeError = error{ OutOfMemory, InvalidSchemaData, StorageError };
+
+    fn findOwnType(catalog: *Catalog, name: []const u8) OwnTypeError!?ast.TypeName {
+        const found = catalog.findEnumeration(name) catch |err| return ownTypeError(err);
+        if (found) |enumeration| {
+            return .{ .data_type = .type_enum, .modifier = .{ .enumeration = enumeration } };
+        }
+        const own = catalog.findDomain(name) catch |err| return ownTypeError(err);
+        const domain = own orelse return null;
+        // Of a type of the catalog, only one of a damaged record has no name in SQL.
+        var type_name = domain.base.toAst() orelse return error.InvalidSchemaData;
+        type_name.modifier.domain = domain;
+        return type_name;
+    }
+
+    fn ownTypeError(err: anyerror) OwnTypeError {
+        return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidSchemaData => error.InvalidSchemaData,
             else => error.StorageError,
         };
-        if (found != null) return found;
-        const is_domain = catalog.domainExists(name) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
-        return if (is_domain) error.DomainFound else null;
     }
 
     /// The words that PostgreSQL does not take as the name of a type without quotes.
@@ -3420,7 +3434,7 @@ pub const Parser = struct {
         if (self.match(.kw_view)) return self.parseNewOwner(.view);
         if (self.match(.kw_function)) return self.parseNewOwner(.function);
         if (self.match(.kw_type)) return self.parseAlterType();
-        if (self.match(.kw_domain)) return self.parseNewOwner(.domain);
+        if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseNewOwner(.schema);
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
             "SCHEMA or ROLE after ALTER";
@@ -4504,31 +4518,152 @@ pub const Parser = struct {
         return .{ .name = name, .values = values.toOwnedSlice(a) catch return error.OutOfMemory };
     }
 
+    // ── CREATE DOMAIN / ALTER DOMAIN ──
+
     fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
         _ = try self.expect(.kw_domain);
         const name = try self.expectName();
-        _ = try self.expect(.kw_as);
-        const base_type = try self.parseDataType() orelse
-            return self.noType("expected data type after AS");
-
-        var constraint: ?*const ast.Expr = null;
-        if (self.match(.kw_check)) {
-            _ = try self.expect(.left_paren);
-            constraint = try self.parseExpr(0);
-            _ = try self.expect(.right_paren);
+        _ = self.match(.kw_as);
+        const start = self.peek();
+        const base = try self.parseTypeName() orelse
+            return self.noType("expected the type of the domain");
+        switch (base.data_type) {
+            .type_serial, .type_bigserial, .type_smallserial => {
+                const text = "type \"{s}\" does not exist";
+                return self.refuse(start, "42704", text, .{self.nameOf(start)});
+            },
+            else => {},
         }
-
-        return .{ .name = name, .base_type = base_type, .constraint = constraint };
+        if (self.matchWord("collate")) try self.parseCollation();
+        return .{
+            .name = name,
+            .base = base,
+            .constraints = try self.parseDomainConstraints(),
+        };
     }
 
-    fn parseDropDomain(self: *Parser) Error!ast.DropDomainStmt {
-        _ = try self.expect(.kw_domain);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
+    fn parseDomainConstraints(self: *Parser) Error![]const ast.ColumnConstraint {
+        var constraints: std.ArrayList(ast.ColumnConstraint) = .empty;
+        var takes_null: ?bool = null;
+        var has_default = false;
+        while (self.peekIsColumnConstraint()) {
+            const start = self.peek();
+            const constraint = try self.parseColumnConstraint() orelse {
+                try self.checkNullOnce(start, takes_null, true);
+                takes_null = true;
+                continue;
+            };
+            try self.checkDomainRule(start, constraint.rule);
+            switch (constraint.rule) {
+                .not_null => {
+                    try self.checkNullOnce(start, takes_null, false);
+                    takes_null = false;
+                },
+                .default => {
+                    if (has_default) {
+                        const text = "multiple default expressions";
+                        return self.refuse(start, syntax_error, text, .{});
+                    }
+                    has_default = true;
+                },
+                else => {},
+            }
+            try constraints.append(self.alloc(), constraint);
         }
-        return .{ .if_exists = if_exists, .name = try self.expectName() };
+        return constraints.items;
+    }
+
+    fn checkNullOnce(self: *Parser, start: Token, before: ?bool, now: bool) Error!void {
+        if (before orelse now == now) return;
+        const text = "conflicting NULL/NOT NULL constraints";
+        return self.refuse(start, syntax_error, text, .{});
+    }
+
+    fn checkDomainRule(self: *Parser, start: Token, rule: ast.ColumnRule) Error!void {
+        const kind = switch (rule) {
+            .not_null, .default, .check => return,
+            .primary_key => "primary key",
+            .unique => "unique",
+            .foreign_key => "foreign key",
+        };
+        const text = "{s} constraints not possible for domains";
+        return self.refuse(start, syntax_error, text, .{kind});
+    }
+
+    fn parseAlterDomain(self: *Parser) Error!ast.Stmt {
+        const start = self.pos;
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectName();
+        if (if_exists or self.matchOwner()) {
+            self.pos = start;
+            return self.parseNewOwner(.domain);
+        }
+        return .{ .alter_domain = .{ .name = name, .action = try self.parseDomainAction() } };
+    }
+
+    fn parseDomainAction(self: *Parser) Error!ast.AlterDomainStmt.Action {
+        const start = self.peek();
+        if (self.match(.kw_set)) {
+            if (!self.check(.kw_default) and !self.check(.kw_not)) {
+                return self.failWith("expected DEFAULT or NOT NULL after SET");
+            }
+            const rule = try self.parseColumnRule();
+            if (rule == .default) return .{ .set_default = rule.default };
+            return .{ .set_not_null = true };
+        }
+        if (self.match(.kw_add)) {
+            const constraint = try self.parseNewDomainConstraint();
+            try self.checkDomainRule(start, constraint.rule);
+            return .{ .add_constraint = constraint };
+        }
+        if (self.match(.kw_drop)) {
+            if (self.match(.kw_default)) return .{ .set_default = null };
+            if (self.match(.kw_not)) {
+                _ = try self.expect(.kw_null);
+                return .{ .set_not_null = false };
+            }
+            _ = try self.expect(.kw_constraint);
+            const if_exists = try self.matchIfExists();
+            const name = try self.expectIdentifier();
+            const cascade = self.matchCascade();
+            const dropped: ast.DroppedPart = .{
+                .name = name,
+                .if_exists = if_exists,
+                .cascade = cascade,
+            };
+            return .{ .drop_constraint = dropped };
+        }
+        if (self.matchWord("validate")) {
+            _ = try self.expect(.kw_constraint);
+            return .{ .validate_constraint = try self.expectIdentifier() };
+        }
+        if (!self.match(.kw_rename)) {
+            return self.failWith("expected SET, DROP, ADD, VALIDATE, RENAME or OWNER");
+        }
+        if (self.match(.kw_to)) return .{ .rename = try self.expectIdentifier() };
+        _ = try self.expect(.kw_constraint);
+        const old_name = try self.expectIdentifier();
+        _ = try self.expect(.kw_to);
+        const names: ast.NewName = .{
+            .old_name = old_name,
+            .new_name = try self.expectIdentifier(),
+        };
+        return .{ .rename_constraint = names };
+    }
+
+    fn parseNewDomainConstraint(self: *Parser) Error!ast.ColumnConstraint {
+        const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
+        if (self.check(.kw_default)) return self.failWith("expected CHECK or NOT NULL");
+        const rule = try self.parseColumnRule();
+        const flags = if (rule == .check) try self.parseConstraintFlags(.check, true) else no: {
+            break :no ast.ConstraintFlags{};
+        };
+        return .{ .name = name, .rule = rule, .flags = flags };
+    }
+
+    fn parseDropDomain(self: *Parser) Error!ast.DropStmt {
+        _ = try self.expect(.kw_domain);
+        return self.parseDropped();
     }
 
     // ── CREATE FUNCTION / DROP FUNCTION ──────────────────

@@ -687,9 +687,15 @@ pub fn checkColumn(
         return db.refuse("42601", name, text, .{ name, table });
     }
     const column: ColumnInfo = .fromAst(definition);
-    if (column.column_type != .integer) return wrongType(db, name);
+    if (!canCount(.ofColumn(&column))) return wrongType(db, name);
     if (identity.options.owner == null) return;
     return db.refuse("42601", "", "the sequence of an identity column belongs to it", .{});
+}
+
+/// Whether an identity column can have the type.
+pub fn canCount(target: cast.Target) bool {
+    return target.column_type == .integer and target.objectType() == null and
+        target.modifier.domain == null;
 }
 
 pub fn wrongType(db: *Database, column: []const u8) EngineError {
@@ -816,7 +822,7 @@ pub fn addIdentity(
     column: *const ColumnInfo,
     identity: *const ast.IdentityColumn,
 ) EngineError!catalog_mod.Numbering {
-    if (column.column_type != .integer) return wrongType(db, column.name);
+    if (!canCount(.ofColumn(column))) return wrongType(db, column.name);
     const names = .{ column.name, table.name };
     if (!column.flags.not_null) {
         const text = "column \"{s}\" of relation \"{s}\" must be declared NOT NULL before " ++

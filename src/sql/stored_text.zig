@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const Catalog = catalog_mod.Catalog;
+const domain_mod = @import("domain.zig");
+const Domain = domain_mod.Domain;
 const Parser = @import("parser.zig").Parser;
 const sql_function = @import("sql_function.zig");
 const Token = @import("tokenizer.zig").Token;
@@ -29,6 +31,18 @@ pub const Owner = union(enum) {
     view: []const u8,
     trigger: []const u8,
     function: []const u8,
+    /// The DEFAULT of a domain.
+    domain_default: []const u8,
+    domain_check: struct { domain: []const u8, name: []const u8 },
+
+    /// The domain whose part it is.
+    pub fn domainName(owner: Owner) ?[]const u8 {
+        return switch (owner) {
+            .domain_default => |name| name,
+            .domain_check => |of| of.domain,
+            else => null,
+        };
+    }
 
     pub const OfTable = struct { table: []const u8, name: []const u8 };
     pub const OfIndex = struct {
@@ -49,6 +63,8 @@ pub const Owner = union(enum) {
             .check => |of| try writer.print("constraint {s} on table {s}", .{ of.name, of.table }),
             .index => |of| try writer.print("index {s}", .{of.name}),
             .policy => |of| try writer.print("policy {s} on table {s}", .{ of.name, of.table }),
+            .domain_default => |name| try writer.print("type {s}", .{name}),
+            .domain_check => |of| try writer.print("constraint {s}", .{of.name}),
             inline .view, .trigger, .function => |name, kind| {
                 try writer.print("{t} {s}", .{ kind, name });
             },
@@ -60,6 +76,20 @@ pub const Owner = union(enum) {
 pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
     var texts: std.ArrayList(StoredText) = .empty;
     for (try catalog.listTables(arena)) |name| try addOfTable(catalog, arena, &texts, name);
+    for (try catalog.listEntries(arena, .domain)) |entry| {
+        const found = catalog.findDomain(entry.name) catch |err|
+            if (isDamage(err)) continue else return err;
+        const domain = found orelse continue;
+        const own_default: Owner = .{ .domain_default = domain.name };
+        try add(arena, &texts, domain.default_sql, own_default);
+        for (domain.checks) |*check| {
+            const names: @FieldType(Owner, "domain_check") = .{
+                .domain = domain.name,
+                .name = check.name,
+            };
+            try add(arena, &texts, check.sql, .{ .domain_check = names });
+        }
+    }
     for (try catalog.listEntries(arena, .view)) |entry| {
         const view = catalog.getView(entry.name) catch |err|
             if (isDamage(err)) continue else return err;
@@ -153,8 +183,8 @@ fn add(
 }
 
 /// Gives a view another text, and a table other ones for its columns, constraints and indexes. A
-/// column without a text has no DEFAULT. The texts of a policy, a trigger and a function cannot
-/// change.
+/// column without a text has no DEFAULT, and a domain loses a condition without one. The texts of a
+/// policy, a trigger and a function cannot change.
 pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u8) !void {
     switch (owner) {
         .view => |name| {
@@ -201,8 +231,36 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             altered.indexes = indexes;
             try catalog.replaceTable(&altered);
         },
+        .domain_default, .domain_check => {
+            var domain = (try catalog.findDomain(owner.domainName().?)).?.*;
+            if (owner == .domain_default) {
+                domain.default_sql = sql;
+            } else {
+                domain.checks = try checksWith(arena, &domain, owner.domain_check.name, sql);
+            }
+            try catalog.storeDomain(&domain);
+        },
         .policy, .trigger, .function => unreachable,
     }
+}
+
+/// The conditions of a domain with another text for one of them, or without it.
+fn checksWith(
+    arena: Allocator,
+    domain: *const Domain,
+    name: []const u8,
+    sql: []const u8,
+) Allocator.Error![]const domain_mod.Check {
+    var checks: std.ArrayList(domain_mod.Check) = .empty;
+    for (domain.checks) |check| {
+        var own = check;
+        if (std.mem.eql(u8, check.name, name)) {
+            if (sql.len == 0) continue;
+            own.sql = sql;
+        }
+        try checks.append(arena, own);
+    }
+    return checks.items;
 }
 
 /// What the parser has read of a text.

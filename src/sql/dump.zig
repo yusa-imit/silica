@@ -16,7 +16,11 @@ const sequence = @import("sequence.zig");
 const Sequence = sequence.Sequence;
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const domain_mod = @import("domain.zig");
+const Domain = domain_mod.Domain;
 const engine = @import("engine.zig");
+const rewrite = @import("rewrite.zig");
+const stored_text = @import("stored_text.zig");
 const tokenizer = @import("tokenizer.zig");
 const Value = @import("executor.zig").Value;
 
@@ -57,14 +61,18 @@ pub const Dump = struct {
         try self.out.writeAll("BEGIN TRANSACTION;\n");
         for (std.enums.values(Catalog.EntryKind)) |kind| switch (kind) {
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
-            .domain => for (try self.entries(kind)) |entry| try self.writeDomain(entry.name),
+            .domain => for (try self.domains()) |domain| try self.writeDomain(domain),
             .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
             .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
             .sequence => for (sequences) |*lone| try self.writeSequence(lone),
-            .function => for (try self.entries(kind)) |entry| try self.writeFunction(entry.name),
+            .function => {
+                for (try self.entries(kind)) |entry| try self.writeFunction(entry.name);
+                for (try self.domains()) |domain| try self.writeLaterParts(domain);
+            },
             .table => {
                 for (tables) |entry| try self.writeTable(entry.name);
                 for (tables) |entry| try self.writeLateConstraints(entry.name);
+                for (try self.domains()) |domain| try self.writeNotValidChecks(domain);
                 for (sequences) |*lone| try self.writeOwner(lone);
             },
             .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
@@ -696,16 +704,116 @@ pub const Dump = struct {
         try self.out.writeAll(");\n");
     }
 
-    fn writeDomain(self: *Dump, name: []const u8) !void {
-        self.object = name;
-        const info = try self.db.catalog.getDomain(name);
-        defer info.deinit();
+    /// The domains, each after the one that it is made of.
+    fn domains(self: *Dump) ![]const *const Domain {
+        const gpa = self.arena.allocator();
+        var found: std.ArrayList(*const Domain) = .empty;
+        for (try self.entries(.domain)) |entry| {
+            self.object = entry.name;
+            const domain = try self.db.catalog.findDomain(entry.name) orelse continue;
+            try addDomain(gpa, &found, domain);
+        }
+        return found.items;
+    }
+
+    fn addDomain(
+        gpa: Allocator,
+        found: *std.ArrayList(*const Domain),
+        domain: *const Domain,
+    ) Allocator.Error!void {
+        for (found.items) |other| if (other == domain) return;
+        if (domain.parent()) |parent| try addDomain(gpa, found, parent);
+        try found.append(gpa, domain);
+    }
+
+    fn writeDomain(self: *Dump, domain: *const Domain) !void {
+        self.object = domain.name;
         try self.out.writeAll("\nCREATE DOMAIN ");
-        try self.writeName(name);
+        try self.writeName(domain.name);
         try self.out.writeAll(" AS ");
-        try self.writeDataType(info.base_type);
-        try self.writeExpression(" CHECK (", info.constraint orelse "", ")");
+        try writeType(self.out, domain.base);
+        if (!try self.comesLater(domain.default_sql, .default)) {
+            try self.writeExpression(" DEFAULT ", domain.default_sql, "");
+        }
+        if (domain.is_not_null) try self.out.writeAll(" NOT NULL");
+        for (domain.checks) |*check| {
+            if (check.is_not_valid or try self.comesLater(check.sql, .check)) continue;
+            try self.out.writeAll(" ");
+            try self.writeDomainCheck(check);
+        }
         try self.out.writeAll(";\n");
+    }
+
+    fn writeDomainCheck(self: *Dump, check: *const domain_mod.Check) !void {
+        try self.out.writeAll("CONSTRAINT ");
+        try self.writeName(check.name);
+        try self.writeExpression(" CHECK (", check.sql, ")");
+    }
+
+    /// Whether a part of a domain needs something that the dump has only after the domains.
+    fn comesLater(self: *Dump, sql: []const u8, part: enum { default, check }) !bool {
+        if (sql.len == 0) return false;
+        const gpa = self.arena.allocator();
+        var tree: ast.AstArena = .init(gpa); // Goes with the arena.
+        const parsed = try stored_text.parse(&self.db.catalog, &tree, &.{
+            .sql = sql,
+            .is_expression = true,
+            .owner = .{ .domain_default = "" },
+        }) orelse return error.InvalidSchemaData;
+        for (parsed.parts.types.items) |own| {
+            if (try self.db.catalog.domainExists(own.text)) return true;
+        }
+        const calls: Calls = .{ .catalog = &self.db.catalog, .counts_all = part == .default };
+        return rewrite.any(calls, *const ast.Expr, parsed.root.expr);
+    }
+
+    /// Whether an expression calls a function: any at all, because `nextval` needs a sequence, or
+    /// only one that CREATE FUNCTION has made.
+    const Calls = struct {
+        catalog: *Catalog,
+        counts_all: bool,
+
+        pub const enters_queries = false;
+
+        pub fn holds(self: Calls, expr: *const ast.Expr) ?bool {
+            if (expr.* != .function_call) return null;
+            if (self.counts_all) return true;
+            const is_own = self.catalog.callsFunction(expr.function_call.name) catch true;
+            return if (is_own) true else null;
+        }
+    };
+
+    fn writeLaterParts(self: *Dump, domain: *const Domain) !void {
+        self.object = domain.name;
+        if (try self.comesLater(domain.default_sql, .default)) {
+            try self.writeAlterDomain(domain);
+            try self.writeExpression("SET DEFAULT ", domain.default_sql, ";\n");
+        }
+        for (domain.checks) |*check| {
+            if (check.is_not_valid or !try self.comesLater(check.sql, .check)) continue;
+            try self.writeAlterDomain(domain);
+            try self.out.writeAll("ADD ");
+            try self.writeDomainCheck(check);
+            try self.out.writeAll(";\n");
+        }
+    }
+
+    /// Only after all rows, because these can break them.
+    fn writeNotValidChecks(self: *Dump, domain: *const Domain) !void {
+        self.object = domain.name;
+        for (domain.checks) |*check| {
+            if (!check.is_not_valid) continue;
+            try self.writeAlterDomain(domain);
+            try self.out.writeAll("ADD ");
+            try self.writeDomainCheck(check);
+            try self.out.writeAll(" NOT VALID;\n");
+        }
+    }
+
+    fn writeAlterDomain(self: *Dump, domain: *const Domain) !void {
+        try self.out.writeAll("\nALTER DOMAIN ");
+        try self.writeName(domain.name);
+        try self.out.writeAll(" ");
     }
 
     fn writeRole(self: *Dump, name: []const u8) !void {
@@ -990,8 +1098,14 @@ pub fn typeText(gpa: Allocator, column_type: cast.Target) Allocator.Error![]cons
     return out.toOwnedSlice();
 }
 
+fn writeTypeName(out: *Writer, name: []const u8) Writer.Error!void {
+    const quote = if (tokenizer.isPlainName(name)) "" else "\"";
+    try out.print("{s}{s}{s}", .{ quote, name, quote });
+}
+
 fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
     const modifier = target.modifier;
+    if (modifier.domain) |domain| return writeTypeName(out, domain.name);
     switch (target.column_type) {
         .array => {
             if (modifier.element == .untyped) return out.writeAll("ARRAY");
@@ -1024,11 +1138,7 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             try writeUpper(out, @tagName(found));
             if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
         },
-        .@"enum" => {
-            const name = modifier.enumeration.?.name;
-            const quote = if (tokenizer.isPlainName(name)) "" else "\"";
-            try out.print("{s}{s}{s}", .{ quote, name, quote });
-        },
+        .@"enum" => try writeTypeName(out, modifier.enumeration.?.name),
         .integer => if (target.objectType()) |object| {
             try writeUpper(out, @tagName(object));
         } else {
@@ -1333,6 +1443,28 @@ test "a dump makes values of all types again" {
         \\  (CAST('1.50' AS NUMERIC)), (CAST('1 day' AS INTERVAL)),
         \\  (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)),
         \\  (CAST(-9223372036854775808 AS BIGINT));
+    );
+}
+
+test "a dump makes domains again" {
+    try expectRoundTrip(
+        \\CREATE TYPE mood AS ENUM ('sad', 'ok');
+        \\CREATE SEQUENCE numbers;
+        \\CREATE FUNCTION is_even(n INTEGER) RETURNS BOOLEAN LANGUAGE sql
+        \\  AS 'SELECT n % 2 = 0';
+        \\CREATE DOMAIN "Part" AS INTEGER CHECK (VALUE > 0) NOT NULL;
+        \\CREATE DOMAIN a AS "Part" DEFAULT 7 CONSTRAINT "Small" CHECK (VALUE < 100);
+        \\CREATE DOMAIN good AS mood CHECK (VALUE <> 'sad'::mood);
+        \\CREATE DOMAIN price AS NUMERIC(8, 2) DEFAULT 1.5;
+        \\CREATE DOMAIN tags AS VARCHAR(5)[] CHECK (cardinality(VALUE) < 3 -- a comment
+        \\  );
+        \\CREATE DOMAIN even AS INTEGER CHECK (is_even(VALUE)) CHECK (VALUE::a < 50);
+        \\CREATE DOMAIN number AS BIGINT DEFAULT nextval('numbers');
+        \\CREATE TABLE t (id number, a a, "b b" "Part" DEFAULT 5, m good, p price, g tags,
+        \\  e even);
+        \\INSERT INTO t (m, g, e) VALUES ('ok', '{x}', 4), (NULL, NULL, 6);
+        \\ALTER DOMAIN price ADD CONSTRAINT high CHECK (VALUE > 100) NOT VALID;
+        \\CREATE VIEW v AS SELECT id, 5::a AS five FROM t;
     );
 }
 

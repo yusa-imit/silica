@@ -43,6 +43,8 @@ const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
 const csv = @import("csv.zig");
 const deferred_mod = @import("deferred.zig");
+const Domain = @import("domain.zig").Domain;
+const domain_type = @import("domain_type.zig");
 const enum_type = @import("enum_type.zig");
 const Deferred = deferred_mod.Deferred;
 const foreign_key = @import("foreign_key.zig");
@@ -431,6 +433,8 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.UnknownParameter => EngineError.UnknownParameter,
         error.InvalidParameterValue => EngineError.InvalidParameterValue,
         error.FixedParameter => EngineError.FixedParameter,
+        error.CheckConstraintViolation => EngineError.CheckConstraintViolation,
+        error.ConstraintViolation => EngineError.ConstraintViolation,
         else => EngineError.ExecutionError,
     };
 }
@@ -1190,6 +1194,7 @@ pub const Database = struct {
     /// What the last statement that asked for it has found in the catalog.
     system_snapshot: ?*Snapshot = null,
     index_rules: index_rule.Rules,
+    domain_checks: domain_type.Checks,
     /// See `typing.Source`. The statement owns the text.
     wrong_label: ?typing.WrongLabel = null,
     /// Currently active transaction (null = auto-commit mode).
@@ -1286,6 +1291,7 @@ pub const Database = struct {
             .pages = pages,
             .catalog = .open(allocator, pages),
             .index_rules = .init(allocator),
+            .domain_checks = .init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
@@ -1339,6 +1345,7 @@ pub const Database = struct {
         self.finishTransaction();
         if (self.system_snapshot) |snapshot| snapshot.release();
         self.index_rules.deinit();
+        self.domain_checks.deinit();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.sequences.deinit(self.allocator);
@@ -4198,8 +4205,9 @@ pub const Database = struct {
         var checks: std.ArrayList(Check) = .empty;
         var generated: std.ArrayList(GeneratedColumn) = .empty;
         if (command.kind != .delete) for (table.columns, 0..) |column, i| {
-            if (column.default_expr.len > 0) {
-                defaults[i] = try self.storedExpr(arena, &table, &.{}, column.default_expr);
+            const default_sql = domain_type.defaultOf(&column);
+            if (default_sql.len > 0) {
+                defaults[i] = try self.storedExpr(arena, &table, &.{}, default_sql);
             }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
                 const expr = try self.storedExpr(arena, &table, &.{}, column.generated_expr);
@@ -4618,6 +4626,9 @@ pub const Database = struct {
     ) EngineError!void {
         const table = &target.table;
         const row = borrowedRow(gpa, target.names, values);
+        for (table.columns, values) |column, value| {
+            if (column.modifier.domain) |domain| try domain_type.check(self, gpa, domain, value);
+        }
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
                 return self.isNull(table.name, column.name);
@@ -5823,12 +5834,14 @@ pub const Database = struct {
             .eval_exists_fn = &Database.sqEvalExists,
             .eval_contains_fn = &Database.sqEvalContains,
             .eval_array_fn = &Database.sqEvalArray,
+            .check_domain_fn = &Database.sqCheckDomain,
             .setting_fn = &Database.sqSetting,
             .set_setting_fn = &Database.sqSetSetting,
             .sequence_fn = &Database.sqSequence,
             .catalog_fn = &Database.sqCatalog,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
+        self.domain_checks.forget();
         self.has_too_many_views = false;
         // For txid_current(). A transaction that has changed nothing has no ID.
         self.catalog.transaction = if (self.current_txn) |txn| txn.xid else 0;
@@ -5897,6 +5910,9 @@ pub const Database = struct {
             error.UnsupportedPattern => error.UnsupportedPattern,
             error.InvalidSearchText => error.InvalidSearchText,
             error.UnknownSearchConfig => error.UnknownSearchConfig,
+            // Of a value that a domain does not have.
+            error.CheckConstraintViolation => error.CheckConstraintViolation,
+            error.ConstraintViolation => error.ConstraintViolation,
             else => error.UnsupportedExpression,
         };
     }
@@ -6008,6 +6024,16 @@ pub const Database = struct {
             if (found == true) break;
         }
         return found;
+    }
+
+    fn sqCheckDomain(
+        ptr: *anyopaque,
+        gpa: Allocator,
+        domain: *const Domain,
+        value: Value,
+    ) executor_mod.EvalError!void {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        domain_type.check(db, gpa, domain, value) catch |err| return subqueryError(err);
     }
 
     fn sqEvalArray(
@@ -6500,31 +6526,19 @@ pub const Database = struct {
                 return .{ .message = "ALTER TYPE" };
             },
             .drop_type => |*drop| {
-                try enum_type.drop(self, arena.?, drop);
+                try enum_type.drop(self, arena.?, drop, .type);
                 return .{ .message = "DROP TYPE" };
             },
-            .create_domain => |cd| {
-                // TODO: Serialize constraint expression to text for storage
-                // For now, constraints are stored but not enforced
-                _ = cd.constraint; // Constraint exists in AST but not yet serialized
-                self.catalog.createDomain(cd.name, cd.base_type, null) catch |err| {
-                    return switch (err) {
-                        error.TypeAlreadyExists, error.TableAlreadyExists => {
-                            return self.objectExists("42710", "domain", cd.name);
-                        },
-                        else => catalogError(err),
-                    };
-                };
+            .create_domain => |*create| {
+                try domain_type.create(self, arena.?, create);
                 return .{ .message = "CREATE DOMAIN" };
             },
-            .drop_domain => |dd| {
-                self.catalog.dropDomain(dd.name, dd.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "domain", dd.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+            .alter_domain => |*alter| {
+                try domain_type.alter(self, arena.?, alter);
+                return .{ .message = "ALTER DOMAIN" };
+            },
+            .drop_domain => |*drop| {
+                try domain_type.drop(self, arena.?, drop);
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {

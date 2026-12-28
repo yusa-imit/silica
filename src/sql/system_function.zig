@@ -588,9 +588,11 @@ const Call = struct {
             return self.snapshot.findType(schema, name);
         };
         // The parser takes both schemas before any type.
-        const own_schema: Schema = if (found.modifier.enumeration == null) .pg_catalog else .public;
+        const target: cast.Target = .fromAst(found.data_type, found.modifier);
+        const is_own = target.modifier.typeName().len > 0;
+        const own_schema: Schema = if (is_own) .public else .pg_catalog;
         if (schema) |wanted| if (wanted != own_schema) return null;
-        const own = self.snapshot.typeNumber(.fromAst(found.data_type, found.modifier));
+        const own = self.snapshot.typeNumber(target);
         return if (own == 0) null else own;
     }
 
@@ -602,6 +604,21 @@ const Call = struct {
         const out = &self.out.writer;
         switch (kind) {
             .constraint => {
+                for (snapshot.types.values()) |*own| {
+                    if (own.kind != .domain) continue;
+                    for (own.kind.domain.checks) |*check| {
+                        const number =
+                            try system_rows.domainCheckNumber(snapshot, own.name, check.name);
+                        if (number != wanted) continue;
+                        const constraint: catalog.Constraint = .{
+                            .name = check.name,
+                            .rule = .{ .check = check.sql },
+                            .flags = .{ .is_not_valid = check.is_not_valid },
+                        };
+                        try system_text.writeConstraint(out, &constraint, self.flag(1));
+                        return self.written();
+                    }
+                }
                 for (snapshot.relations.values()) |*found| {
                     if (found.kind != .table) continue;
                     const table = found.kind.table;

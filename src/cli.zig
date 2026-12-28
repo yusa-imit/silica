@@ -1195,10 +1195,13 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
             writer.print("Parsed: DROP TYPE {s}\n", .{t.names[0]}) catch {};
         },
         .create_domain => |d| {
-            writer.print("Parsed: CREATE DOMAIN {s} AS {any}\n", .{ d.name, d.base_type }) catch {};
+            writer.print("Parsed: CREATE DOMAIN {s}\n", .{d.name}) catch {};
+        },
+        .alter_domain => |d| {
+            writer.print("Parsed: ALTER DOMAIN {s}\n", .{d.name}) catch {};
         },
         .drop_domain => |d| {
-            writer.print("Parsed: DROP DOMAIN {s}\n", .{d.name}) catch {};
+            writer.print("Parsed: DROP DOMAIN {s}\n", .{d.names[0]}) catch {};
         },
         .create_function => |f| {
             writer.print(

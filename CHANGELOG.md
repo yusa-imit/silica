@@ -76,6 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER INDEX ... RENAME TO`**, which Rails writes, `DROP INDEX CONCURRENTLY`, and `CREATE INDEX ON t (a)`, which
   makes a name for the index.
 - **`CREATE TABLE b (LIKE a INCLUDING ALL)`**, with all choices of INCLUDING and EXCLUDING, also between other columns.
+- **Columns with the type of a domain**: `CREATE DOMAIN email AS TEXT NOT NULL CHECK (VALUE LIKE '%@%')`. INSERT,
+  UPDATE, MERGE, COPY and a CAST check the conditions, and `ALTER DOMAIN` changes them. A domain could be made
+  before, but nothing could have it, and its CHECK was forgotten. `DROP DOMAIN a, b CASCADE` drops the columns too.
+- `information_schema.domains`, `domain_constraints`, `domain_udt_usage` and `column_domain_usage`, and the domains
+  in `pg_type` and `pg_constraint`. `.dump` writes them.
 - **Columns with the type of `CREATE TYPE ... AS ENUM`**, and arrays of it. The type could be made before, but no
   column could have it. Its values have the order of the labels. `ALTER TYPE` adds a label at any place, and gives
   a label or the type another name. `DROP TYPE a, b CASCADE` drops the columns too. `enum_range`, `enum_first` and
