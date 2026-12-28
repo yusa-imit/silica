@@ -189,16 +189,68 @@ pub fn typedDefault(
     }
     const expr = typing.shareTypesIn(arena, db.typeSource(), default, &.{}) catch |err|
         return db.typingError(err);
+    // A user's function can do anything, such as add rows. It must not run before there is a row.
+    if (rewrite.any(OwnCall{ .db = db }, *const ast.Expr, expr)) {
+        try checkReadsNothing(db, expr);
+        const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
+        const own_type = typing.typeIn(arena, db.typeSource(), expr, &no_table) catch |err|
+            return db.typingError(err);
+        if (cast.isAssignable(own_type, .ofColumn(column))) return expr;
+        const text = "column \"{s}\" is of type {t} but default expression is of type {t}";
+        const args = .{ column.name, column.column_type, own_type.column_type };
+        return db.fail(error.TypeMismatch, "", text, args);
+    }
     db.sequences.is_trial = true;
     defer db.sequences.is_trial = false;
     const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
         if (err != error.ExecutionError) return err;
-        const text = "the DEFAULT of column \"{s}\" reads a column or rows";
+        try checkReadsNothing(db, expr);
+        const text = "the DEFAULT of column \"{s}\" has no value without a row";
         return db.refuse("0A000", column.name, text, .{column.name});
     };
     value.free(gpa);
     return expr;
 }
+
+/// There is no row yet that the expression of a DEFAULT could read.
+fn checkReadsNothing(db: *Database, expr: *const ast.Expr) EngineError!void {
+    const text = "cannot use {s} in DEFAULT expression";
+    if (rewrite.any(ReadsRow{ .of_query = true }, *const ast.Expr, expr)) {
+        return db.refuse("0A000", "", text, .{"subquery"});
+    }
+    if (rewrite.any(ReadsRow{ .of_query = false }, *const ast.Expr, expr)) {
+        return db.refuse("0A000", "", text, .{"column reference"});
+    }
+}
+
+const ReadsRow = struct {
+    /// Looks for a query, or for a column.
+    of_query: bool,
+
+    pub const enters_queries = true;
+
+    pub fn holds(self: ReadsRow, expr: *const ast.Expr) ?bool {
+        return if (expr.* == .column_ref and !self.of_query) true else null;
+    }
+
+    pub fn holdsForQuery(self: ReadsRow, _: *const ast.SelectStmt) bool {
+        return self.of_query;
+    }
+};
+
+/// A call of a function that a user has made.
+const OwnCall = struct {
+    db: *Database,
+
+    pub const enters_queries = true;
+
+    pub fn holds(self: OwnCall, expr: *const ast.Expr) ?bool {
+        if (expr.* != .function_call) return null;
+        // The expression has its types already, so the catalog can be read.
+        const is_own = self.db.catalog.functionExists(expr.function_call.name) catch true;
+        return if (is_own) true else null;
+    }
+};
 
 pub fn checksOf(
     db: *Database,

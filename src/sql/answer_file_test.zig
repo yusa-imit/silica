@@ -191,3 +191,7 @@ test "things that move into another schema" {
 test "functions and the search path" {
     try expectAnswers("schema_function");
 }
+
+test "functions in a DEFAULT" {
+    try expectAnswers("default_function");
+}
