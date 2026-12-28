@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is so anyway.
 
 ### Fixed
+- A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and
+  `pg_is_in_recovery()` beside them was false. It is true as long as the rows can be behind.
 - **`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` switched the policies of the table off**, so that everybody saw all
   rows. It and FORCE change nothing now: the policies hold for whoever made the table anyway. FORCE alone does
   not switch them on any more, as in PostgreSQL. That is `ENABLE ROW LEVEL SECURITY`.

@@ -177,6 +177,30 @@ test "only the server that leads takes changes" {
     }
 }
 
+test "old rows do not claim to be the newest ones" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (n BIGINT)");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    const standby = &pair.members[1].session;
+    const sql = "SELECT n, pg_is_in_recovery() FROM t";
+    var answer = try standby.execSQL(sql);
+    defer answer.close(gpa);
+    // The leader has one more commit, and then this server leads. The rows are still to be read.
+    try pair.run(0, "UPDATE t SET n = 2");
+    pair.leader = 1;
+    pair.term += 1;
+    var newer = try standby.execSQL(sql);
+    defer newer.close(gpa);
+    for ([_]*engine.QueryResult{ &answer, &newer }, 1..) |result, expected| {
+        var row = (try result.rows.?.next()).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(expected)), row.values[0].integer);
+        try std.testing.expectEqual(result == &answer, row.values[1].boolean);
+    }
+}
+
 test "only a server of the group opens its database" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();

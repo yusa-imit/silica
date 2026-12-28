@@ -1691,8 +1691,7 @@ pub const Database = struct {
 
     /// Whether what the session reads may be older than what another server has.
     pub fn isStandby(self: *const Database) bool {
-        return !self.takesChanges() or
-            (self.pages.quorum != null and !self.pages.expects_newest);
+        return !self.takesChanges() or !self.pages.readsNewest();
     }
 
     /// Lets the settings say what `isStandby` does, for clients that hear of each change.

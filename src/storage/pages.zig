@@ -79,6 +79,8 @@ pub const Lease = struct {
     snapshot: strata.store.Snapshot,
     page_count: u32,
     users: u32,
+    /// Whether no server had anything newer when it was taken.
+    is_newest: bool = false,
 };
 
 pub const Pages = struct {
@@ -230,7 +232,19 @@ pub const Pages = struct {
     pub fn newestLease(self: *Pages) !*Lease {
         assert(!self.is_writing);
         try self.awaitNewest();
-        return newLease(self, self.backing.store);
+        const lease = try newLease(self, self.backing.store);
+        lease.is_newest = self.quorum == null or self.expects_newest;
+        return lease;
+    }
+
+    /// Whether what is read now was the newest when the statement began. Its rows can come long
+    /// after that, when this server has begun to lead.
+    pub fn readsNewest(self: *const Pages) bool {
+        if (self.quorum == null) return true;
+        return switch (self.source) {
+            .lease => |lease| lease.is_newest,
+            .idle, .transaction => self.expects_newest,
+        };
     }
 
     /// A server that does not lead lets others read too, and is a little behind.
