@@ -88,7 +88,9 @@ RAFT ADD 4=10.0.0.4:5433;
 RAFT REMOVE 1;
 ```
 
-The new one gets all data, and is a `voter` as soon as it has caught up. `RAFT REMOVE` takes a server out,
+The new one gets all data, and is `joining` until it has caught up and has a vote. Wait until `RAFT STATUS`
+calls it a `voter` before you stop another one: up to then the group needs most of the old servers, and one
+of two that is stopped too early leaves two that cannot go on. `RAFT REMOVE` takes a server out,
 also one that is gone for good, or the leader itself. It is refused if too few of the others are there to
 go on.
 

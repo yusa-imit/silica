@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'1'::pg_catalog.int4`. There is no other schema. `CREATE SCHEMA IF NOT EXISTS public` does nothing.
 
 ### Fixed
+- `RAFT STATUS` says `voter` for a new server only when the group can go on with it in the place of an old one.
+  It said so a moment too early: whoever stopped one of two old servers then had two servers that could not elect
+  a leader until the other one came back.
 - **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
   the whole stack, and so did two views that read each other after CREATE OR REPLACE VIEW. A statement can have
   1000 levels now, a query 1000 tables and 1000 parts of UNION, INTERSECT and EXCEPT, and 100 views can read
