@@ -309,8 +309,11 @@ client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 **COPY** from and to the client has all three formats, so `\copy` in psql, `copy` in the drivers and
 `pg_restore` work. See [COPY](SQL_REFERENCE.md#copy).
 
+**A statement stops** when its client asks for that, as with Ctrl-C in psql, or when its time is over. See
+[Stopping a Statement](SQL_REFERENCE.md#stopping-a-statement).
+
 **Not there yet:**
-- `DECLARE CURSOR`, LISTEN and NOTIFY, and canceling a statement.
+- `DECLARE CURSOR`, LISTEN and NOTIFY.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.
 
 ## A Database of PostgreSQL

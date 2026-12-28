@@ -70,10 +70,22 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "idle_in_transaction_session_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "How long a client may leave a transaction idle, 0 for no limit",
+    },
+    .{
         .name = "lock_timeout",
         .kind = milliseconds,
         .default = "5s",
         .description = "How long to wait for the transaction of another session, 0 for no limit",
+    },
+    .{
+        .name = "statement_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "How long a statement may take, 0 for no limit",
     },
 
     // What silica does anyway.
@@ -211,12 +223,6 @@ pub const all = [_]Definition{
         .description = "No effect: a REAL always has the digits that give it back",
     },
     .{
-        .name = "idle_in_transaction_session_timeout",
-        .kind = milliseconds,
-        .default = "0",
-        .description = "No effect yet",
-    },
-    .{
         .name = "jit",
         .kind = .boolean,
         .default = "off",
@@ -239,12 +245,6 @@ pub const all = [_]Definition{
         .kind = .text,
         .default = "public",
         .description = "No effect: there are no schemas",
-    },
-    .{
-        .name = "statement_timeout",
-        .kind = milliseconds,
-        .default = "0",
-        .description = "Ends loops in functions. No effect on other statements yet",
     },
     .{
         .name = "synchronous_commit",

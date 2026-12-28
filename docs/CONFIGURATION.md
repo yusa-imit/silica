@@ -45,7 +45,9 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 | `client_min_messages` | `notice` | The lowest level of the messages that a client gets, such as those of RAISE |
 | `default_transaction_isolation` | `read committed` | The isolation level of a transaction that names none |
 | `default_transaction_read_only` | `off` | Whether a transaction that does not say so can only read |
+| `idle_in_transaction_session_timeout` | `0` | How long a client of the server may leave its transaction open without a statement, before the connection ends. `0` is no limit |
 | `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit. For an [advisory lock](SQL_REFERENCE.md#advisory-locks) a session waits as long as it takes, unless this is not the default or the transaction has changed something |
+| `statement_timeout` | `0` | How long a statement may take before it [has to stop](SQL_REFERENCE.md#stopping-a-statement). `0` is no limit |
 | `TimeZone` | `UTC` | The [time zone](SQL_REFERENCE.md#time-zones) in which a TIMESTAMPTZ is shown, and that a text without one has |
 | `transaction_isolation` | | The isolation level of the open transaction. Can be set before its first query |
 | `transaction_read_only` | | Whether the open transaction can only read |
@@ -71,12 +73,10 @@ how values are written.
 
 These are kept and shown, so that programs that set them can go on:
 
-`application_name`, `default_table_access_method`, `default_tablespace`, `extra_float_digits`,
-`idle_in_transaction_session_timeout`, `jit`, `max_connections`, `row_security`, `search_path`,
-`statement_timeout`, `synchronous_commit`, `work_mem`, `xmloption`
+`application_name`, `default_table_access_method`, `default_tablespace`, `extra_float_digits`, `jit`,
+`max_connections`, `row_security`, `search_path`, `synchronous_commit`, `work_mem`, `xmloption`
 
-A commit waits for the disk whatever `synchronous_commit` says, policies are always applied, and a statement
-that takes long is not ended.
+A commit waits for the disk whatever `synchronous_commit` says, and policies are always applied.
 
 ## The File `silica.conf`
 

@@ -24,6 +24,7 @@ const Value = executor.Value;
 const failure_mod = @import("failure.zig");
 const function_rows = @import("function_rows.zig");
 const inside = @import("inside.zig");
+const interrupt = @import("interrupt.zig");
 const Level = @import("notice.zig").Level;
 const names_mod = @import("plpgsql_names.zig");
 const Found = names_mod.Found;
@@ -221,7 +222,7 @@ fn asFailure(db: *Database, err: EngineError) EngineError {
         // These end more than the function.
         error.OutOfMemory, error.StorageError, error.NotLeader, error.CommitUnknown => return err,
         // One in a function that this one calls.
-        error.FunctionFailed => return err,
+        error.FunctionFailed, error.Stopped => return err,
         else => {},
     }
     const detail = &db.detail;
@@ -955,7 +956,7 @@ const Run = struct {
         if (self.is_placed) return err;
         self.is_placed = true;
         const failed = asFailure(self.db, err);
-        if (failed == error.FunctionFailed) self.sayWhere();
+        if (failed == error.FunctionFailed or failed == error.Stopped) self.sayWhere();
         return failed;
     }
 
@@ -1237,6 +1238,7 @@ const Run = struct {
                 return failed;
             };
             self.is_placed = false;
+            if (failed == error.Stopped) interrupt.forget(db);
             try point.takeBack(db);
             point.end(db);
             db.detail = .{};
@@ -1261,13 +1263,14 @@ const Run = struct {
             error.OutOfMemory, error.StorageError, error.NotLeader, error.CommitUnknown => {
                 return null;
             },
+            // Nothing goes on if the session has to end.
+            error.Stopped => if (std.mem.eql(u8, state, "57P01")) return null,
             else => {},
         }
+        // What ASSERT gives, and query_canceled.
+        const is_named = std.mem.eql(u8, state, "P0004") or std.mem.eql(u8, state, "57014");
         for (handlers.items) |*handler| for (handler.codes) |code| {
-            // OTHERS leaves out what ASSERT gives.
-            const own = code orelse if (std.mem.eql(u8, state, "P0004")) continue else {
-                return handler;
-            };
+            const own = code orelse if (is_named) continue else return handler;
             if (condition_names.covers(&own, state)) return handler;
         };
         return null;
@@ -1437,11 +1440,11 @@ const Run = struct {
     fn loop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
         switch (own.kind) {
             .endless => while (true) {
-                try self.db.checkDeadline();
+                try interrupt.goOn();
                 if (after(try self.statements(own.statements), label)) |next| return next;
             },
             .@"while" => |condition| while (true) {
-                try self.db.checkDeadline();
+                try interrupt.goOn();
                 _ = self.scratch.reset(.retain_capacity);
                 if (!try self.isTrue(condition)) return .on;
                 if (after(try self.statements(own.statements), label)) |next| return next;
@@ -1497,7 +1500,7 @@ const Run = struct {
         var number = from;
         var has_run = false;
         while (if (of.is_reverse) number >= to else number <= to) {
-            try self.db.checkDeadline();
+            try interrupt.goOn();
             has_run = true;
             // The statements can change the variable, but not the loop.
             self.slots[of.variable] = .{ .plain = .{ .integer = number } };

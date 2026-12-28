@@ -1097,6 +1097,31 @@ so that two of them do not run at the same time. It keeps nobody from reading or
   leads has them. When another one leads, they are gone, together with the connections.
 - `pg_locks` shows the locks of all sessions, and who waits.
 
+### Stopping a Statement
+
+```sql
+SET statement_timeout = '30s';
+SELECT pg_cancel_backend(3);
+```
+
+A statement stops within a moment when its client asks for that, as psql does it for Ctrl-C and as the drivers have a
+function for it, when another session calls `pg_cancel_backend`, or when it has run for longer than
+[`statement_timeout`](CONFIGURATION.md#settings-with-an-effect). It fails with SQLSTATE 57014, and nothing that it has
+changed stays. The session goes on.
+
+| Function | |
+|---|---|
+| `pg_cancel_backend(pid)` | Stops the statement of a session. FALSE and a warning if there is no such session |
+| `pg_terminate_backend(pid [, timeout])` | Ends a session. Its open transaction is taken back. With a number of milliseconds, waits so long for the end, and says whether it has come |
+| `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)` | Do nothing for a time |
+
+- `pid` is the number that `pg_backend_pid()` gives in that session.
+- Also a statement that waits stops: for its turn to change something, or for an advisory lock.
+- In PL/pgSQL, `EXCEPTION WHEN OTHERS` does not catch it, but `WHEN query_canceled` does.
+- A COMMIT does not stop while it writes. Neither does the removal of the rows by TRUNCATE and DROP TABLE.
+- [`idle_in_transaction_session_timeout`](CONFIGURATION.md#settings-with-an-effect) ends a session that leaves its
+  transaction open.
+
 ### COMMIT
 
 ```text
@@ -1975,7 +2000,7 @@ the session that is changing something, and fails in a transaction that is READ 
 | `current_database()` | Current database | `current_database()` → 'mydb' |
 | `gen_random_uuid()` | Generate UUID | `gen_random_uuid()` → 'a0eebc99-...' |
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
-| `pg_backend_pid()` | The number of the session, as in `pg_locks` | `pg_backend_pid()` → 3 |
+| `pg_backend_pid()` | The number of the session, as in `pg_locks`, for [stopping its statement](#stopping-a-statement) | `pg_backend_pid()` → 3 |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
 | `pg_table_size(table)` | The bytes of a table, without its indexes | `pg_table_size('users')` → 4096 |
 

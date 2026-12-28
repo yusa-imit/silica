@@ -308,6 +308,7 @@ fn describeStatement(err: anyerror) ?Failure {
         },
         error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
         error.FunctionFailed => .{ .sqlstate = "P0001", .message = "a function has failed" },
+        error.Stopped => .{ .sqlstate = "57014", .message = "the statement had to stop" },
         error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
         error.InvalidCsv => .{
             .sqlstate = "22P04",

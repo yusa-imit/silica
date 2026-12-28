@@ -3,7 +3,8 @@
 Usage: clients.py SILICA_EXE [--seconds N]
 
 Needs libpq, which comes with PostgreSQL. First each check runs alone, then many clients move money
-between accounts for some seconds, while others look: whoever looks always finds all of it.
+between accounts for some seconds, while others look: whoever looks always finds all of it. Some
+statements have to stop in the middle, because another client asks for that.
 """
 
 import argparse
@@ -14,6 +15,8 @@ import os
 import random
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,10 @@ def load_libpq():
         "PQfinish": (None, [pointer]),
         "PQsocket": (number, [pointer]),
         "PQtransactionStatus": (number, [pointer]),
+        "PQbackendPID": (number, [pointer]),
+        "PQgetCancel": (pointer, [pointer]),
+        "PQcancel": (number, [pointer, text, number]),
+        "PQfreeCancel": (None, [pointer]),
         "PQexec": (pointer, [pointer, text]),
         "PQexecParams": (pointer, [pointer, text, number] + [pointer] * 4 + [number]),
         "PQprepare": (pointer, [pointer, text, text, number, pointer]),
@@ -104,10 +111,18 @@ class Client:
         self.handle = libpq.PQconnectdb(settings.encode())
         if libpq.PQstatus(self.handle) != 0:
             raise ConnectionError(libpq.PQerrorMessage(self.handle).decode())
+        self.key = libpq.PQgetCancel(self.handle)
 
     def close(self):
+        libpq.PQfreeCancel(self.key)
         libpq.PQfinish(self.handle)
-        self.handle = None
+        self.handle = self.key = None
+
+    def stop(self):
+        """Ask the server to stop the statement that another thread runs with this client."""
+        why = ctypes.create_string_buffer(256)
+        if libpq.PQcancel(self.key, why, len(why)) != 1:
+            raise ConnectionError(why.value.decode())
 
     def __enter__(self):
         return self
@@ -118,6 +133,14 @@ class Client:
     @property
     def status(self):
         return libpq.PQtransactionStatus(self.handle)
+
+    @property
+    def number(self):
+        return libpq.PQbackendPID(self.handle)
+
+    @property
+    def message(self):
+        return libpq.PQerrorMessage(self.handle).decode()
 
     def query(self, sql, *parameters, result_format=TEXT):
         """The rows of a statement. With parameters, they go through the extended protocol."""
@@ -458,6 +481,138 @@ def expect_soon(server, sql, expected):
         expect(found, [(expected,)])
 
 
+def expect_stop(client, sql, stop, sqlstate="57014"):
+    """`stop` ends the statement. There is nothing to stop before the server has read it."""
+    with futures.ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(client.query, sql)
+        end = time.monotonic() + 10
+        while not waiting.done() and time.monotonic() < end:
+            stop()
+            time.sleep(0.01)
+        with expect_error(sqlstate):
+            waiting.result(1)
+
+
+def check_stopping(server):
+    """A statement stops when its client or another one asks for that, or when its time is over."""
+    endless = "SELECT count(*) FROM generate_series(1, 1000000000000)"
+    with server.connect() as client, server.connect() as other:
+        expect(client.query("SELECT pg_backend_pid()"), [(str(client.number),)])
+
+        def stop_from_other():
+            other.query("SELECT pg_cancel_backend($1)", client.number)
+
+        for stop in (client.stop, stop_from_other):
+            expect_stop(client, endless, stop)
+            expect_stop(client, "SELECT pg_sleep(1000)", stop)
+            expect(client.query("SELECT 1"), [("1",)])
+            client.query("BEGIN")
+            expect_stop(client, endless, stop)
+            expect(client.status, FAILED)
+            client.query("ROLLBACK")
+        # Whoever does not know the secret can stop nothing.
+        forged = struct.pack("!iiii", 16, 80877102, client.number, 12345)
+        with futures.ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(client.query, "SELECT pg_sleep(0.3)")
+            for _ in range(5):
+                with socket.create_connection(("127.0.0.1", server.port), 5) as connection:
+                    connection.sendall(forged)
+                    expect(connection.recv(1), b"")
+            expect(waiting.result(), [("",)])
+        client.query("SET statement_timeout = 50")
+        for sql in (endless, "SELECT pg_sleep(1000)"):
+            with expect_error("57014"):
+                client.query(sql)
+
+        # One that waits for another one.
+        client.query("SET statement_timeout = 0")
+        client.query("SET lock_timeout = 0")
+        client.query("CREATE TABLE turn (n INTEGER)")
+        other.query("BEGIN")
+        other.query("INSERT INTO turn VALUES (1)")
+        expect_stop(client, "INSERT INTO turn VALUES (2)", client.stop)
+        other.query("COMMIT")
+        other.query("SELECT pg_advisory_lock(99)")
+        expect_stop(client, "SELECT pg_advisory_lock(99)", client.stop)
+        other.query("SELECT pg_advisory_unlock(99)")
+        expect(client.query("SELECT n FROM turn"), [("1",)])
+        client.query("RESET lock_timeout")
+        check_stopping_anywhere(client)
+
+
+def check_stopping_anywhere(client):
+    """A statement that stops while it changes many rows has changed none of them."""
+    choose = random.Random(1)
+    client.query("CREATE TABLE stopped (id INTEGER PRIMARY KEY, n INTEGER, part INTEGER)")
+    client.query("CREATE INDEX ON stopped (part, n)")
+    client.query("INSERT INTO stopped SELECT g, 0, g % 7 FROM generate_series(1, 500) g")
+    statements = [
+        ("UPDATE stopped SET n = n + 1", 0, 500),
+        ("INSERT INTO stopped SELECT id + 1000, n, part FROM stopped", 500, 0),
+        ("DELETE FROM stopped WHERE id > 1000", -500, 0),
+    ]
+    count, total, longest, stops = 500, 0, 0.05, 0
+    for number in range(150):
+        sql, new, change = statements[0 if number % 2 == 0 else 1 if count == 500 else 2]
+        with futures.ThreadPoolExecutor(1) as pool:
+            begin = time.monotonic()
+            waiting = pool.submit(client.query, sql)
+            time.sleep(choose.random() * longest)
+            client.stop()
+            try:
+                waiting.result()
+                longest = 0.8 * longest + 0.2 * (time.monotonic() - begin)
+                count += new
+                total += change * (count // 500)
+                if new:
+                    total = int(client.query("SELECT sum(n) FROM stopped")[0][0])
+            except SqlError as error:
+                expect(error.sqlstate, "57014")
+                stops += 1
+        found = client.query("SELECT count(*), sum(n) FROM stopped")
+        expect(found, [(str(count), str(total))])
+    expect(client.query("SELECT count(*) FROM stopped WHERE part = 3"), [(str(count // 500 * 72),)])
+    if stops < 10:
+        raise AssertionError(f"only {stops} statements had to stop")
+
+
+def expect_end(client, ask, reason):
+    """libpq has no SQLSTATE for the last words of a server."""
+    with expect_error("?????"):
+        ask()
+    wanted = f"FATAL:  terminating connection due to {reason}\nserver closed the connection"
+    expect(client.message[: len(wanted)], wanted)
+
+
+def check_ended_sessions(server):
+    """A session ends when another one asks for that, or when it leaves a transaction open."""
+    with server.connect() as other:
+        for sql in (None, "SELECT pg_sleep(1000)"):
+            with server.connect() as client:
+                client.query("CREATE TABLE IF NOT EXISTS ended (n INTEGER)")
+                client.query("BEGIN")
+                client.query("INSERT INTO ended VALUES (1)")
+                with futures.ThreadPoolExecutor(1) as pool:
+                    waiting = pool.submit(client.query, sql) if sql else None
+                    end = "SELECT pg_terminate_backend($1, 10000)"
+                    expect(other.query(end, client.number), [("t",)])
+                    ask = waiting.result if sql else lambda: client.query("SELECT 1")
+                    expect_end(client, ask, "administrator command")
+                # Nobody has to wait for its transaction.
+                other.query("INSERT INTO ended VALUES (2)")
+        expect(other.query("SELECT DISTINCT n FROM ended"), [("2",)])
+        other.query("SET client_min_messages = error")
+        expect(other.query("SELECT pg_terminate_backend(123456789)"), [("f",)])
+    with server.connect() as client:
+        client.query("SET idle_in_transaction_session_timeout = 100")
+        time.sleep(0.2)
+        client.query("BEGIN")
+        client.query("SELECT pg_sleep(0.2)")
+        time.sleep(0.3)
+        reason = "idle-in-transaction timeout"
+        expect_end(client, lambda: client.query("SELECT 1"), reason)
+
+
 def check_lost_client(server):
     """The transaction of a client that is gone does not stop the others."""
     with server.connect() as a:
@@ -701,7 +856,7 @@ def check_dump(server):
 
 ACCOUNTS = 100
 MONEY = 1000
-WRITERS, READERS = 6, 6
+WRITERS, READERS, STOPPERS = 6, 6, 2
 
 
 class Traffic:
@@ -709,8 +864,10 @@ class Traffic:
         self.server = server
         self.end = time.monotonic() + seconds
         self.lock = threading.Lock()
-        self.counts = {"transfers": 0, "taken back": 0, "looks": 0, "tried again": 0}
+        names = ["transfers", "taken back", "looks", "tried again", "stopped", "stops"]
+        self.counts = dict.fromkeys(names, 0)
         self.errors = []
+        self.movers = []
 
     def run(self):
         with self.server.connect() as client:
@@ -718,15 +875,19 @@ class Traffic:
             for first in range(0, ACCOUNTS, 50):
                 rows = ", ".join(f"({i}, {MONEY})" for i in range(first, first + 50))
                 client.query(f"INSERT INTO account VALUES {rows}")
-        roles = [self.transfer] * WRITERS + [self.look] * READERS
+        roles = [self.transfer] * WRITERS + [self.look] * READERS + [self.stop] * STOPPERS
+        clients = [self.server.connect() for _ in roles]
+        self.movers = clients[: WRITERS + READERS]
         threads = [
-            threading.Thread(target=self.work, args=(role, number))
-            for number, role in enumerate(roles)
+            threading.Thread(target=self.work, args=(role, client, number))
+            for number, (role, client) in enumerate(zip(roles, clients))
         ]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
+        for client in clients:
+            client.close()
         with self.server.connect() as client:
             total = client.query("SELECT sum(money), count(*) FROM account")
             expect(total, [(str(ACCOUNTS * MONEY), str(ACCOUNTS))])
@@ -736,12 +897,11 @@ class Traffic:
             if count == 0 and name != "tried again":
                 raise AssertionError(f"no {name} at all")
 
-    def work(self, role, number):
+    def work(self, role, client, number):
         try:
-            with self.server.connect() as client:
-                choose = random.Random(number)
-                while time.monotonic() < self.end and not self.errors:
-                    self.count(role(client, choose))
+            choose = random.Random(number)
+            while time.monotonic() < self.end and not self.errors:
+                self.count(role(client, choose))
         except Exception as error:  # Any one fails the whole run.
             self.errors.append(error)
 
@@ -771,6 +931,8 @@ class Traffic:
             client.query("ROLLBACK")
             if error.sqlstate == "40001":
                 return "tried again"
+            if error.sqlstate == "57014":
+                return "stopped"
             raise
         if choose.random() < 0.2:
             client.query("ROLLBACK")
@@ -780,13 +942,27 @@ class Traffic:
 
     @staticmethod
     def look(client, choose):
-        if choose.random() < 0.5:
-            rows = client.query("SELECT sum(money) FROM account")
-            expect(rows, [(str(ACCOUNTS * MONEY),)])
-        else:
-            rows = client.query("SELECT money FROM account WHERE id >= $1", 0)
-            expect((len(rows), sum(int(row[0]) for row in rows)), (ACCOUNTS, ACCOUNTS * MONEY))
+        try:
+            if choose.random() < 0.5:
+                rows = client.query("SELECT sum(money) FROM account")
+                expect(rows, [(str(ACCOUNTS * MONEY),)])
+            else:
+                rows = client.query("SELECT money FROM account WHERE id >= $1", 0)
+                expect((len(rows), sum(int(row[0]) for row in rows)), (ACCOUNTS, ACCOUNTS * MONEY))
+        except SqlError as error:
+            expect(error.sqlstate, "57014")
+            return "stopped"
         return "looks"
+
+    def stop(self, client, choose):
+        """Mostly with an own connection for that, as Ctrl-C in psql does it."""
+        time.sleep(choose.random() * 0.01)
+        other = choose.choice(self.movers)
+        if choose.random() < 0.3:
+            client.query("SELECT pg_cancel_backend($1)", other.number)
+        else:
+            other.stop()
+        return "stops"
 
 
 # ── The server ───────────────
@@ -834,6 +1010,8 @@ CHECKS = [
     check_transactions,
     check_waiting,
     check_advisory_locks,
+    check_stopping,
+    check_ended_sessions,
     check_lost_client,
     check_pipeline,
     check_copy,

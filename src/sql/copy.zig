@@ -19,6 +19,7 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const failure = @import("failure.zig");
 const foreign_key = @import("foreign_key.zig");
+const interrupt = @import("interrupt.zig");
 const Parser = @import("parser.zig").Parser;
 const table_rules = @import("table_rules.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
@@ -564,7 +565,10 @@ pub const Upload = struct {
         try self.run(self.sql);
     }
 
+    /// All parts of the data are one statement, which has to stop as a whole.
     fn run(self: *Upload, sql: []const u8) EngineError!void {
+        const outer = interrupt.begin(self.db);
+        defer interrupt.end(outer);
         var result = try self.db.execSQL(sql);
         result.close(self.db.allocator);
     }

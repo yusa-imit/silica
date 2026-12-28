@@ -83,6 +83,7 @@ const query_once = @import("query_once.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
 const inside = @import("inside.zig");
+const interrupt = @import("interrupt.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
@@ -403,6 +404,8 @@ pub const EngineError = error{
     DefinitionTooLarge,
     /// A function in PL/pgSQL has raised an error, or did not handle one.
     FunctionFailed,
+    /// Somebody wants the statement to stop, or it has run for too long.
+    Stopped,
 };
 
 /// The values of a key for a message, as in `(id, name)=(1, Ann)`.
@@ -469,6 +472,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.CheckConstraintViolation => EngineError.CheckConstraintViolation,
         error.ConstraintViolation => EngineError.ConstraintViolation,
         error.FunctionFailed => EngineError.FunctionFailed,
+        error.Stopped => EngineError.Stopped,
         error.StackTooDeep => EngineError.StackTooDeep,
         else => EngineError.ExecutionError,
     };
@@ -931,11 +935,22 @@ const OpenRows = struct {
     /// Whether the end of the rows is the end of a statement that the user has written.
     is_statement: bool = false,
     has_failed: bool = false,
+    /// `Database.deadline` of the statement.
+    deadline: ?Io.Timestamp,
+
+    /// What the session was doing.
+    const Outer = struct { source: Pages.Source, watched: ?*Database, deadline: ?Io.Timestamp };
 
     fn init(db: *Database, rows: RowIterator) OpenRows {
         const source = db.pages.source;
         if (source == .lease) _ = db.pages.shareLease(source.lease);
-        return .{ .db = db, .pages = db.pages, .rows = rows, .source = source };
+        return .{
+            .db = db,
+            .pages = db.pages,
+            .rows = rows,
+            .source = source,
+            .deadline = db.deadline,
+        };
     }
 
     pub fn next(self: *OpenRows) ExecError!?Row {
@@ -948,7 +963,7 @@ const OpenRows = struct {
         }
         if (self.is_read) return self.failure orelse null;
         const outer = self.enter();
-        defer self.pages.source = outer;
+        defer self.leave(&outer);
         errdefer self.has_failed = true;
         return self.rows.next();
     }
@@ -958,7 +973,7 @@ const OpenRows = struct {
     fn keepRest(self: *OpenRows) Allocator.Error!void {
         if (self.is_read or self.skips_all or self.pages.hasEnded(self.source)) return;
         const outer = self.enter();
-        defer self.pages.source = outer;
+        defer self.leave(&outer);
         const gpa = self.db.allocator;
         while (true) {
             try self.kept.ensureUnusedCapacity(gpa, 1);
@@ -974,7 +989,7 @@ const OpenRows = struct {
 
     pub fn close(self: *OpenRows) void {
         const outer = self.enter();
-        defer self.pages.source = outer;
+        defer self.leave(&outer);
         for (self.kept.items[self.kept_count..]) |*row| row.deinit();
         self.kept.deinit(self.db.allocator);
         self.rows.close();
@@ -993,10 +1008,23 @@ const OpenRows = struct {
         return self.rows.columns(gpa);
     }
 
-    /// Returns what the session was reading.
-    fn enter(self: *OpenRows) Pages.Source {
-        defer self.pages.source = self.source;
-        return self.pages.source;
+    fn enter(self: *OpenRows) Outer {
+        const db = self.db;
+        const outer: Outer = .{
+            .source = self.pages.source,
+            .watched = interrupt.begin(db),
+            .deadline = db.deadline,
+        };
+        self.pages.source = self.source;
+        db.deadline = self.deadline;
+        return outer;
+    }
+
+    fn leave(self: *OpenRows, outer: *const Outer) void {
+        self.deadline = self.db.deadline;
+        self.db.deadline = outer.deadline;
+        self.pages.source = outer.source;
+        interrupt.end(outer.watched);
     }
 };
 
@@ -1641,7 +1669,7 @@ pub const Database = struct {
         const operators = result._ops orelse return self.describe(arena, sql, &.{});
         const open_rows = operators.open_rows orelse return self.describe(arena, sql, &.{});
         const outer = open_rows.enter();
-        defer self.pages.source = outer;
+        defer open_rows.leave(&outer);
         return self.describe(arena, sql, &.{});
     }
 
@@ -1906,9 +1934,7 @@ pub const Database = struct {
         const txn = &self.current_txn.?;
         assert(txn.xid == 0);
         self.pages.source = .idle; // That is the new transaction, once it has begun.
-        const timeout: Io.Duration = .fromMilliseconds(wait_ms);
-        self.pages.begin(.{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err|
-            return if (err == error.Timeout) EngineError.LockConflict else storageError(err);
+        try self.waitForTurn(wait_ms);
         errdefer self.pages.rollback();
         if (txn.lease) |lease| {
             // What the transaction has read may not hold any more.
@@ -1921,6 +1947,22 @@ pub const Database = struct {
         if (txn.lease) |lease| self.pages.releaseLease(lease);
         txn.lease = null;
         txn.xid = xid;
+    }
+
+    /// How long a session waits for its turn to write until it looks whether it still should.
+    const look_interval_ms = 50;
+
+    fn waitForTurn(self: *Database, wait_ms: u32) EngineError!void {
+        var left_ms = wait_ms;
+        while (true) {
+            const time_ms = @min(left_ms, look_interval_ms);
+            const timeout: Io.Duration = .fromMilliseconds(time_ms);
+            const outcome = self.pages.begin(.{ .duration = .{ .raw = timeout, .clock = .awake } });
+            if (outcome) |_| return else |err| if (err != error.Timeout) return storageError(err);
+            left_ms -= time_ms;
+            if (left_ms == 0) return EngineError.LockConflict;
+            try interrupt.look();
+        }
     }
 
     /// Commit the current transaction. Its changes are durable when this returns.
@@ -2369,6 +2411,8 @@ pub const Database = struct {
         outer_statement: ?[]const u8,
         /// What the statement around this one reads.
         outer_source: Pages.Source,
+        /// See `interrupt.begin`.
+        outer_watched: ?*Database,
         failure_count: u64,
         access: Access = .none,
         /// Only this statement reads it.
@@ -2388,6 +2432,7 @@ pub const Database = struct {
         const scope: Scope = .{
             .outer_statement = self.statement,
             .outer_source = self.pages.source,
+            .outer_watched = interrupt.begin(self),
             .failure_count = self.pages.failure_count,
         };
         if (self.statement == null) {
@@ -2395,26 +2440,19 @@ pub const Database = struct {
             self.index_rules.forget();
             self.functions.forget(self.allocator);
             self.notices.clear();
-            self.deadline = self.newDeadline();
         }
+        if (scope.outer_watched != self) self.beginWork();
         self.statement = statement;
         self.scope_count += 1;
         return scope;
     }
 
-    /// The end of the time that statement_timeout gives a statement which begins now.
-    fn newDeadline(self: *const Database) ?Io.Timestamp {
+    /// A statement begins. Whoever wanted another one to stop did not mean this one.
+    fn beginWork(self: *Database) void {
+        self.advisory_locks.goOn();
         const limit_ms = self.config.milliseconds("statement_timeout");
-        if (limit_ms == 0) return null;
-        return Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(@intCast(limit_ms)));
-    }
-
-    /// For a part of a statement that may go on without an end.
-    pub fn checkDeadline(self: *Database) EngineError!void {
-        const deadline = self.deadline orelse return;
-        if (Io.Clock.awake.now(self.io).nanoseconds < deadline.nanoseconds) return;
-        const text = "canceling statement due to statement timeout";
-        return self.failAs("57014", EngineError.ExecutionError, "", text, .{});
+        self.deadline = if (limit_ms == 0) null else Io.Clock.awake.now(self.io)
+            .addDuration(.fromMilliseconds(@intCast(limit_ms)));
     }
 
     /// Tells the user something, unless client_min_messages says that they do not want it.
@@ -2430,6 +2468,7 @@ pub const Database = struct {
         // The user has not written this text, so a place in it says nothing to them.
         if (scope.outer_statement != null) self.detail.position = null;
         self.pages.source = scope.outer_source;
+        interrupt.end(scope.outer_watched);
         if (scope.lease) |lease| self.pages.releaseLease(lease);
         scope.lease = null;
     }
@@ -2450,6 +2489,7 @@ pub const Database = struct {
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
         if (scope.outer_statement == null) self.scope = scope;
+        if (access != .none) try interrupt.look();
         self.applySettings();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
@@ -2557,7 +2597,7 @@ pub const Database = struct {
     fn keepOpenRows(self: *Database) EngineError!void {
         var next = self.changing_rows.first;
         while (next) |node| : (next = node.next) {
-            const open_rows: *OpenRows = @fieldParentPtr("node", node);
+            const open_rows: *OpenRows = @alignCast(@fieldParentPtr("node", node));
             try open_rows.keepRest();
         }
     }
@@ -5975,6 +6015,9 @@ pub const Database = struct {
             error.UnknownSearchConfig,
             error.UnknownTimeZone,
             error.CardinalityViolation,
+            error.FunctionFailed,
+            error.StackTooDeep,
+            error.Stopped,
             => |of_expression| of_expression,
             else => EngineError.StorageError,
         };
@@ -6091,6 +6134,7 @@ pub const Database = struct {
         pub fn next(self: *RowScan) EngineError!?StoredEntry {
             if (self.row_keys) |row_keys| {
                 while (self.seen_count < row_keys.len) {
+                    try interrupt.goOn();
                     self.seen_count += 1;
                     if (try self.find(row_keys[self.seen_count - 1])) |stored| return stored;
                 }
@@ -6104,6 +6148,7 @@ pub const Database = struct {
                     gpa.free(entry.key);
                     gpa.free(entry.value);
                 }
+                try interrupt.goOn();
                 if (try self.take(entry.key, entry.value)) |stored| return stored;
             }
             return null;
@@ -6433,6 +6478,7 @@ pub const Database = struct {
             error.CheckConstraintViolation => error.CheckConstraintViolation,
             error.ConstraintViolation => error.ConstraintViolation,
             error.FunctionFailed => error.FunctionFailed,
+            error.Stopped => error.Stopped,
             error.StackTooDeep => error.StackTooDeep,
             else => error.UnsupportedExpression,
         };
@@ -7700,7 +7746,8 @@ pub const Database = struct {
 
             for (tables) |tbl_name| {
                 // Skip errors, continue with other tables
-                self.analyzeTable(tbl_name) catch continue;
+                self.analyzeTable(tbl_name) catch |err|
+                    if (err == error.Stopped) return err else continue;
             }
         }
 
@@ -7742,6 +7789,7 @@ pub const Database = struct {
             defer self.allocator.free(entry.key);
             defer self.allocator.free(entry.value);
 
+            try interrupt.goOn();
             row_count += 1;
 
             // Deserialize row to collect column values
@@ -8098,6 +8146,7 @@ pub const Database = struct {
                 self.allocator.free(entry.value);
             }
             defer _ = arena.reset(.retain_capacity);
+            try interrupt.goOn();
 
             const row = readRow(gpa, table_info, entry.value) catch
                 return EngineError.StorageError;
