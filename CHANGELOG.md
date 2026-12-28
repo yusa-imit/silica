@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
   is the default of the column there now. A statement with the same key twice changed the row that it had just
   written, and is an error now, as in PostgreSQL.
+- A query in the FROM of a subquery did not know the types of the columns from the queries around it. There, `a || 1`
+  with an array that is NULL gave NULL, and not `{1}`.
 - **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
   table. A join of 50,000 rows with 1,000 took 21 seconds, and takes 0.02 now, as with JOIN ... ON. Each part of
   WHERE goes to the first table or join that has what it reads, and tables that equal columns tie together are

@@ -286,3 +286,13 @@ test "a parameter gets the type of the values beside it" {
         "0.5",
     );
 }
+
+test "a query in the FROM of a subquery knows the types of the columns around it" {
+    var session: Session = try .init(&setup);
+    defer session.deinit();
+    try session.expect(
+        "SELECT (SELECT q FROM (SELECT o.n || 3 AS q) x) " ++
+            "FROM (VALUES (1, NULL::integer[]), (2, ARRAY[1])) o (id, n) ORDER BY id",
+        "{3};{1,3}",
+    );
+}

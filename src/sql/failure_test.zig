@@ -61,8 +61,9 @@ test "a syntax error has its place" {
         .{
             "DELETE FROM t WEHRE id = 1",
             "42601",
-            "syntax error at or near \"WEHRE\": expected ';' or the end of the statement",
-            "WEHRE id = 1",
+            // The word before it is another name for the table.
+            "syntax error at or near \"id\": expected ';' or the end of the statement",
+            "id = 1",
         },
         .{ "SELECT * FROM", "42601", "syntax error at end of input: expected identifier", "" },
         .{
