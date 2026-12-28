@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A subquery finds its rows with the values of the row around it**: `WHERE p.user_id = u.id` uses the index of
   `user_id`. The number of posts of 49 users out of 100,000 posts took 3.3 seconds, and takes 0.003 now. LATERAL does
   the same.
+- **`ORDER BY ... LIMIT`, `min` and `max` read the first rows of an index**: `ORDER BY created_at DESC LIMIT 5` of
+  100,000 rows took 0.17 seconds, and takes 0.001 now. ORDER BY can have more columns than the index, and WHERE can
+  have conditions that no index knows. A LIMIT without an index keeps no more rows in memory than it needs.
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 
 ### Fixed

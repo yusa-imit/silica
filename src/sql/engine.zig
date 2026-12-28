@@ -134,6 +134,7 @@ const OuterRowOp = executor_mod.OuterRowOp;
 const SubqueryOp = executor_mod.SubqueryOp;
 const LimitOp = executor_mod.LimitOp;
 const SortOp = executor_mod.SortOp;
+const FirstRowsOp = executor_mod.FirstRowsOp;
 const AggregateOp = executor_mod.AggregateOp;
 const JoinOp = executor_mod.JoinOp;
 const MergeJoinOp = executor_mod.MergeJoinOp;
@@ -722,6 +723,9 @@ pub const OperatorChain = struct {
     unfold_ops: std.ArrayList(*UnfoldOp) = .empty,
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
+    /// How many rows of the next operator are wanted at most, if it is a sort.
+    row_goal: ?u64 = null,
+    first_rows: ?*FirstRowsOp = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     target_scan: ?*TargetScanOp = null,
@@ -837,6 +841,7 @@ pub const OperatorChain = struct {
         self.policy_ops.deinit(allocator);
         if (self.limit) |l| allocator.destroy(l);
         if (self.sort) |s| allocator.destroy(s);
+        if (self.first_rows) |op| op.destroy();
         if (self.aggregate) |a| allocator.destroy(a);
         if (self.join) |j| allocator.destroy(j);
         if (self.merge_join) |mj| allocator.destroy(mj);
@@ -2759,6 +2764,10 @@ pub const Database = struct {
         node: *const PlanNode,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
+        switch (node.*) {
+            .project, .arrange, .shared_columns, .sort => {},
+            else => ops.row_goal = null, // It can need more rows than it gives.
+        }
         return switch (node.*) {
             .scan => |s| self.buildReadableScan(s, ops),
             .table_function_scan => |tfs| self.buildTableFunctionScan(tfs, ops),
@@ -3532,12 +3541,7 @@ pub const Database = struct {
         filter: PlanNode.Filter,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        // A WITH query can have the name of a table, but it has none of its indexes.
-        // A sample is a part of the rows, and an index would find the others too.
-        const is_table = filter.input.* == .scan and !filter.input.scan.is_cte and
-            filter.input.scan.command == null and filter.input.scan.tablesample == null;
-        if (is_table) {
-            const scan = filter.input.scan;
+        if (indexableScan(filter.input)) |scan| {
             if (try self.buildIndexedRows(scan, filter.predicate, ops)) |rows| return rows;
         }
 
@@ -3547,6 +3551,15 @@ pub const Database = struct {
         else
             try self.buildIterator(filter.input, ops);
         return self.filterRows(input, filter.predicate, ops);
+    }
+
+    /// The scan of a table whose indexes can find its rows, or null.
+    fn indexableScan(node: *const PlanNode) ?PlanNode.Scan {
+        if (node.* != .scan) return null;
+        // A WITH query can have the name of a table, but it has none of its indexes.
+        if (node.scan.is_cte or node.scan.command != null) return null;
+        // A sample is a part of the rows, and an index would find the others too.
+        return if (node.scan.tablesample == null) node.scan else null;
     }
 
     fn filterRows(
@@ -3605,6 +3618,62 @@ pub const Database = struct {
         return try self.filterRows(try self.insideOuterRow(readable, ops), predicate, ops);
     }
 
+    const OrderedRows = struct { rows: RowIterator, sorted_by: SortOp.SortedBy };
+
+    /// The rows of a table in the order of an index, if this is a faster way to `row_goal` of them
+    /// than to sort them. `input` is the table, or a condition on it.
+    fn buildOrderedRows(
+        self: *Database,
+        input: *const PlanNode,
+        items: []const ast_mod.OrderByItem,
+        row_goal: u64,
+        wanted: index_search.Wanted,
+        ops: *OperatorChain,
+    ) EngineError!?OrderedRows {
+        const predicate = if (input.* == .filter) input.filter.predicate else null;
+        const source = if (input.* == .filter) input.filter.input else input;
+        const scan = indexableScan(source) orelse return null;
+        const table = self.catalog.getTable(scan.table) catch return null;
+        defer table.deinit(self.allocator);
+        if (table.indexes.len == 0) return null;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const condition: index_lookup.Condition = try .read(
+            self,
+            &arena,
+            &table,
+            scan.name(),
+            predicate,
+            ops.outer_row,
+        );
+        const best = try index_search.find(&condition);
+        const table_count = try self.guessRowCount(&table);
+        const has_policies = try self.hasPolicies(scan);
+        const ordered = try index_search.findOrdered(
+            &condition,
+            items,
+            // Nobody knows how many rows the policies hide.
+            if (has_policies) row_goal *| 10 else row_goal,
+            wanted,
+            if (best) |*search| search else null,
+            table_count,
+        ) orelse return null;
+        const best_cost = if (best) |search| search.row_count * index_cost else table_count;
+        if (ordered.search.row_count * index_cost >= @min(best_cost, table_count)) return null;
+
+        const own = try self.buildIndexScan(scan, &table, &ordered.search, ops);
+        ops.index_scan.?.entries.direction = ordered.direction;
+        const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
+        const rows = if (ordered.search.is_exact)
+            readable
+        else
+            try self.filterRows(try self.insideOuterRow(readable, ops), predicate.?, ops);
+        return .{
+            .rows = try self.insideOuterRow(rows, ops),
+            .sorted_by = .{ .item_count = ordered.item_count, .whole_max = ordered.whole_max },
+        };
+    }
+
     /// Whether no other index has to be asked.
     fn isBest(_: *const Database, search: *const index_search.Search) bool {
         return search.finds_one or search.listed_count > 1 or search.row_count < 100;
@@ -3617,9 +3686,12 @@ pub const Database = struct {
         search: *const index_search.Search,
     ) EngineError!bool {
         if (search.finds_one or search.row_count < 20) return true;
+        return search.row_count * index_cost < try self.guessRowCount(table);
+    }
+
+    fn guessRowCount(self: *Database, table: *const TableInfo) EngineError!f64 {
         var tree = BTree.init(self.pages, table.data_root_page_id);
-        const table_row_count = tree.guessEntryCount() catch return EngineError.StorageError;
-        return search.row_count * index_cost < table_row_count;
+        return tree.guessEntryCount() catch return EngineError.StorageError;
     }
 
     /// The rows that an index finds.
@@ -3971,10 +4043,12 @@ pub const Database = struct {
         limit: PlanNode.Limit,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(limit.input, ops);
-
         const limit_count = try self.evalRowCount(limit.limit_expr, ops);
         const offset_count = try self.evalRowCount(limit.offset_expr, ops) orelse 0;
+        if (limit_count) |count| if (!limit.with_ties) {
+            ops.row_goal = count +| offset_count;
+        };
+        const input = try self.buildIterator(limit.input, ops);
 
         const limit_op = self.allocator.create(LimitOp) catch return EngineError.OutOfMemory;
         limit_op.* = LimitOp.init(self.io, self.allocator, input, limit_count, offset_count);
@@ -4012,13 +4086,68 @@ pub const Database = struct {
         sort: PlanNode.Sort,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(sort.input, ops);
+        const row_goal = ops.row_goal;
+        ops.row_goal = null;
+        const ordered = if (row_goal) |goal|
+            try self.buildOrderedRows(sort.input, sort.order_by, goal, .all, ops)
+        else
+            null;
+        const input = if (ordered) |own| own.rows else try self.buildIterator(sort.input, ops);
         const sort_op = self.allocator.create(SortOp) catch return EngineError.OutOfMemory;
         sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
+        sort_op.row_goal = row_goal;
+        if (ordered) |own| sort_op.sorted_by = own.sorted_by;
         sort_op.catalog = &self.catalog;
         sort_op.kept_as = sort.kept_as;
         ops.sort = sort_op;
         return sort_op.iterator();
+    }
+
+    /// The rows with the values of `min(...)` and `max(...)`, if indexes have them first or last.
+    /// Null if the aggregation needs others too.
+    fn buildFirstRows(
+        self: *Database,
+        agg: PlanNode.Aggregate,
+        ops: *OperatorChain,
+    ) EngineError!?RowIterator {
+        if (agg.group_by.len > 0 or agg.grouping_sets != null) return null;
+        for (agg.aggregates) |*call| {
+            if (call.func != .min and call.func != .max or call.filter != null) return null;
+        }
+        const gpa = self.allocator;
+        const items = try gpa.alloc(ast_mod.OrderByItem, agg.aggregates.len);
+        for (items, agg.aggregates) |*item, *call| {
+            item.* = .{ .expr = call.args[0], .direction = if (call.func == .min) .asc else .desc };
+        }
+        const op = gpa.create(FirstRowsOp) catch |err| {
+            gpa.free(items);
+            return err;
+        };
+        op.* = .{ .allocator = gpa, .items = items };
+        ops.first_rows = op;
+        errdefer op.close();
+        for (items, 0..) |_, i| {
+            const chain = try self.childChain(ops);
+            const own = items[i..][0..1];
+            const rows = try self.buildOrderedRows(agg.input, own, 1, .values, chain) orelse {
+                op.close();
+                return null;
+            };
+            const sort = gpa.create(SortOp) catch |err| {
+                rows.rows.close();
+                return err;
+            };
+            sort.* = .init(self.io, gpa, rows.rows, own);
+            sort.catalog = &self.catalog;
+            sort.row_goal = 1;
+            sort.sorted_by = rows.sorted_by;
+            chain.sort = sort;
+            op.inputs.append(gpa, sort.iterator()) catch |err| {
+                sort.close();
+                return err;
+            };
+        }
+        return op.iterator();
     }
 
     fn buildAggregate(
@@ -4026,7 +4155,8 @@ pub const Database = struct {
         agg: PlanNode.Aggregate,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(agg.input, ops);
+        const input = try self.buildFirstRows(agg, ops) orelse
+            try self.buildIterator(agg.input, ops);
         const agg_op = self.allocator.create(AggregateOp) catch return EngineError.OutOfMemory;
         agg_op.* = AggregateOp.init(self.io, self.allocator, input, agg.group_by, agg.aggregates);
         agg_op.catalog = &self.catalog;

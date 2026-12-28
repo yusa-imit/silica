@@ -42,17 +42,18 @@ pub const Condition = struct {
     /// The row of the query around this one, whose values are constants here.
     outer: ?*const Row = null,
 
+    /// `condition` is null if all rows of the table are wanted.
     pub fn read(
         db: *Database,
         arena: *ast.AstArena,
         table: *const TableInfo,
         name: []const u8,
-        condition: *const Expr,
+        condition: ?*const Expr,
         outer: ?*const Row,
     ) EngineError!Condition {
         const gpa = arena.allocator();
         var parts: std.ArrayList(*const Expr) = .empty;
-        try addParts(gpa, &parts, condition);
+        if (condition) |expr| try addParts(gpa, &parts, expr);
         const known = try gpa.alloc(?Value, table.columns.len);
         @memset(known, null);
         var self: Condition = .{

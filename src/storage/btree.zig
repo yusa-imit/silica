@@ -1100,6 +1100,21 @@ pub const Cursor = struct {
         return BTreeError.PageCorrupt;
     }
 
+    /// Position the cursor at the last key < the given key.
+    /// If no such key exists, the cursor is invalidated.
+    pub fn seekBefore(self: *Cursor, key: []const u8) !void {
+        try self.seek(key);
+        if (!self.valid) return self.seekLast();
+        const page = try self.tree.pages.view(self.page_id);
+        defer self.tree.pages.release(page);
+        if (self.cell_index > 0) {
+            self.cell_index -= 1;
+            return;
+        }
+        try self.countLeaf(-1);
+        try self.moveBackward(getPrevLeaf(page.data));
+    }
+
     /// Return the current entry and advance the cursor forward.
     /// Returns null when the cursor is exhausted.
     /// Caller owns the returned key and value slices and must free them.
@@ -4387,5 +4402,38 @@ test "guesses of places and of the number of entries" {
         try std.testing.expect(place.fraction >= last and place.fraction <= 1);
         try std.testing.expectApproxEqAbs(truth, place.fraction, 0.1);
         last = place.fraction;
+    }
+}
+
+test "Cursor before a key" {
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 2000);
+    defer fixture.deinit();
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+    var cursor: Cursor = .init(std.testing.allocator, &tree);
+    defer cursor.deinit();
+    try cursor.seekBefore("a");
+    try std.testing.expectEqual(null, try cursor.prev());
+
+    var key: [8]u8 = undefined;
+    for (0..1000) |i| {
+        std.mem.writeInt(u64, &key, i * 2, .big);
+        try tree.insert(&key, "some value");
+    }
+    for (0..2003) |i| {
+        std.mem.writeInt(u64, &key, i, .big);
+        try cursor.seekBefore(&key);
+        // Those before it in the order from the last to the first.
+        var next = if (i == 0) null else @min((i - 1) / 2 * 2, 1998);
+        for (0..3) |_| {
+            const entry = try cursor.prev();
+            defer if (entry) |found| cursor.freeEntry(found);
+            const wanted = next orelse {
+                try std.testing.expectEqual(null, entry);
+                break;
+            };
+            try std.testing.expectEqual(wanted, std.mem.readInt(u64, entry.?.key[0..8], .big));
+            next = if (wanted == 0) null else wanted - 2;
+        }
     }
 }

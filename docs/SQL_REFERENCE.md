@@ -1941,6 +1941,11 @@ If the condition fits more than a quarter of the rows, the query reads the whole
 several indexes, it takes the one with the fewest rows. It looks into the indexes to guess how many these are, so
 ANALYZE is not needed for this.
 
+`ORDER BY created_at DESC LIMIT 20` reads the last entries of an index on `created_at`, and `min(created_at)` and
+`max(created_at)` read one. An index on `(user_id, created_at)` does so for `WHERE user_id = 5 ORDER BY created_at
+DESC LIMIT 20`. ORDER BY can have more columns behind those of the index. It has to ask for NULLs where they are
+without NULLS FIRST or LAST, unless the column has none.
+
 A query that needs only the indexed columns and the included ones reads the index and not the table. The name of
 an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
 as `users_email_idx`.
@@ -2272,7 +2277,7 @@ other in a circle after CREATE OR REPLACE VIEW.
 
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
    foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>` and `@@`.
-   ORDER BY and joins read the whole table.
+   ORDER BY with a LIMIT, `min` and `max` read the first rows of an index. Joins read the whole table.
 2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. It
    compares every pair of rows if the condition has no `column = column` for the two tables.
 3. A prepared statement is parsed and planned once.
