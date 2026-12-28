@@ -392,15 +392,15 @@ fn expectJoins(sql: []const u8, expected: []const u8) !void {
     var schema = @import("analyzer.zig").MemorySchema.init(testing.allocator);
     defer schema.deinit();
     schema.addTable("users", &.{
-        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "age", .column_type = .integer, .flags = .{} },
     });
     schema.addTable("items", &.{
-        .{ .name = "code", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "code", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "label", .column_type = .text, .flags = .{} },
     });
     schema.addTable("orders", &.{
-        .{ .name = "number", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "number", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "user_id", .column_type = .integer, .flags = .{} },
         .{ .name = "item_code", .column_type = .integer, .flags = .{} },
         .{ .name = "amount", .column_type = .integer, .flags = .{} },

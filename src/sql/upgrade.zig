@@ -12,6 +12,7 @@ const btree = @import("../storage/btree.zig");
 const buffer_pool = @import("../storage/buffer_pool.zig");
 const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
+const constraint_mod = @import("constraint.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const mvcc = @import("../tx/mvcc.zig");
@@ -292,21 +293,18 @@ fn commitAndBegin(db: *Database) !void {
 fn addMissingIndexes(db: *Database, table: *const TableInfo) !void {
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
-    const wanted = try catalog_mod.constraintIndexes(
-        arena.allocator(),
-        table.columns,
-        table.table_constraints,
-    );
     var indexes: std.ArrayList(catalog_mod.IndexInfo) = .empty;
-    for (wanted) |index| {
+    for (table.constraints) |*constraint| {
+        const wanted = try constraint_mod.indexOf(arena.allocator(), table.columns, constraint);
+        const index = wanted orelse continue;
         if (index.columnCount() > table_index.columnCountMax(db.pages)) {
             log.warn("table {s}: too many columns to keep ({f}) unique", .{
                 table.name, table.indexColumns(&index),
             });
             continue;
         }
-        const is_there = for (table.indexes) |old| {
-            if (haveSameColumns(&old, &index) and Database.isUniqueIndex(table, old)) break true;
+        const is_there = for (table.indexes) |*old| {
+            if (std.mem.eql(u8, old.index_name, constraint.name)) break true;
         } else false;
         if (is_there) continue;
         const missing = try db.emptyIndex(index);
@@ -326,29 +324,20 @@ fn refuseNullInPrimaryKey(db: *Database, table_name: []const u8) !void {
     defer table.deinit(db.allocator);
     const columns = try db.allocator.dupe(catalog_mod.ColumnInfo, table.columns);
     defer db.allocator.free(columns);
-    for (table.table_constraints) |constraint| {
-        if (constraint != .primary_key) continue;
-        for (constraint.primary_key) |name| {
-            const place = table.columnIndex(name) orelse return error.InvalidSchemaData;
-            columns[place].flags.not_null = true;
-            db.checkNoNull(&table, place) catch |err| switch (err) {
-                error.ConstraintViolation => log.warn(
-                    "table {s}: rows have NULL in {s}, which is in the PRIMARY KEY",
-                    .{ table.name, name },
-                ),
-                else => return err,
-            };
-        }
+    for (table.primaryKey() orelse &.{}) |name| {
+        const place = table.columnIndex(name) orelse return error.InvalidSchemaData;
+        columns[place].flags.not_null = true;
+        db.checkNoNull(&table, place) catch |err| switch (err) {
+            error.ConstraintViolation => log.warn(
+                "table {s}: rows have NULL in {s}, which is in the PRIMARY KEY",
+                .{ table.name, name },
+            ),
+            else => return err,
+        };
     }
     var altered = table;
     altered.columns = columns;
     try db.catalog.replaceTable(&altered);
-}
-
-fn haveSameColumns(a: *const catalog_mod.IndexInfo, b: *const catalog_mod.IndexInfo) bool {
-    if (a.columnCount() != b.columnCount()) return false;
-    for (0..a.columnCount()) |i| if (!b.hasColumn(a.columnAt(i))) return false;
-    return true;
 }
 
 /// Give the values of a table the types of its columns.
@@ -432,7 +421,7 @@ fn withoutUniqueColumns(
 ) !Database.RowUpdate {
     const new_values = try gpa.dupe(Value, update.new_values);
     for (table.indexes) |index| {
-        if (!Database.isUniqueIndex(table, index)) continue;
+        if (!index.allowsOne()) continue;
         for (0..index.columnCount()) |i| {
             new_values[index.columnAt(i)] = update.old_values[index.columnAt(i)];
         }

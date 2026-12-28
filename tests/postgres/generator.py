@@ -818,17 +818,30 @@ class Generator:
 
     def constraints(self, columns):
         """Constraints that some of the rows break."""
-        parts = []
+        makers = (self.unique, self.check)
+        return [make(columns) for make in makers if self.random.random() < 0.3]
+
+    def unique(self, columns):
+        simple = [name for name, kind in columns if "[]" not in kind]
+        names = self.random.sample(simple, min(len(simple), self.random.randint(1, 2)))
+        return f"UNIQUE ({', '.join(names)})"
+
+    def check(self, columns):
+        numbers = [name for name, kind in columns if kind in ("integer", "numeric", "real")]
+        operator = self.random.choice(COMPARISONS)
+        number = self.random.choice(["0", "1", "3"])
+        return f"CHECK ({self.random.choice(numbers)} {operator} {number})"
+
+    def other_constraint(self):
+        """A new constraint for rows that can break it, or one less."""
+        table = self.random.choice(self.tables)
         if self.random.random() < 0.3:
-            simple = [name for name, kind in columns if "[]" not in kind]
-            names = self.random.sample(simple, min(len(simple), self.random.randint(1, 2)))
-            parts.append(f"UNIQUE ({', '.join(names)})")
-        if self.random.random() < 0.3:
-            numbers = [name for name, kind in columns if kind in ("integer", "numeric", "real")]
-            name = self.random.choice(numbers)
-            operator = self.random.choice(COMPARISONS)
-            parts.append(f"CHECK ({name} {operator} {self.random.choice(['0', '1', '3'])})")
-        return parts
+            rule = f"DROP CONSTRAINT IF EXISTS c{self.random.randint(1, self.names + 1)}"
+        else:
+            self.names += 1
+            make = self.random.choice([self.unique, self.check])
+            rule = f"ADD CONSTRAINT c{self.names} {make(table.columns)}"
+        return Node("run", f"ALTER TABLE {table.name} {rule}")
 
     def row(self, table, number):
         values = []
@@ -1308,8 +1321,9 @@ class Generator:
             return Node("run", text, [self.expression("boolean", 2, scope)] + values)
         row = self.row(table, self.random.randint(1, 20))
         text = f"INSERT INTO {table.name} VALUES {{0}}"
+        key = self.random.choice(["(id)", f"ON CONSTRAINT {table.name}_pkey"])
         if choice < 0.8:
-            return Node("run", text + " ON CONFLICT (id) DO NOTHING", [row])
+            return Node("run", f"{text} ON CONFLICT {key} DO NOTHING", [row])
         name, kind = self.random.choice(table.columns[1:])
         scope = [
             Node(k, f"{table_name}.{n}")
@@ -1317,7 +1331,7 @@ class Generator:
             for n, k in table.columns
         ]
         children = [row, self.expression(kind, 1, scope)]
-        text += f" ON CONFLICT (id) DO UPDATE SET {name} = {{1}}"
+        text += f" ON CONFLICT {key} DO UPDATE SET {name} = {{1}}"
         if self.random.random() < 0.3:
             text += " WHERE {2}"
             children.append(self.expression("boolean", 1, scope))
@@ -1331,6 +1345,8 @@ class Generator:
                 statements.append(Node("run", "BEGIN"))
                 statements += [self.change() for _ in range(self.random.randint(1, 4))]
                 statements.append(Node("run", self.random.choice(["COMMIT", "ROLLBACK"])))
+            elif chance < 0.03:
+                statements.append(self.other_constraint())
             elif chance < 0.2:
                 statements.append(self.change())
                 table = self.random.choice(self.tables)

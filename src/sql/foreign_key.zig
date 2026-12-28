@@ -11,18 +11,19 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
+const Constraint = catalog.Constraint;
+const constraint_mod = @import("constraint.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const ForeignKey = catalog.ForeignKey;
 const IndexInfo = catalog.IndexInfo;
 const table_index = @import("table_index.zig");
-const TableConstraintInfo = catalog.TableConstraintInfo;
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
 
 pub fn hasAny(table: *const TableInfo) bool {
-    for (table.table_constraints) |constraint| if (constraint == .foreign_key) return true;
+    for (table.constraints) |constraint| if (constraint.rule == .foreign_key) return true;
     return false;
 }
 
@@ -33,15 +34,18 @@ pub fn ofTable(
     db: *Database,
     gpa: Allocator,
     stmt: *const ast.CreateTableStmt,
-) EngineError![]const ForeignKey {
-    const table = catalog.tableFromAst(gpa, stmt) catch |err| return Database.catalogError(err);
-    var keys: std.ArrayList(ForeignKey) = .empty;
+) EngineError![]Constraint {
+    const table = catalog.tableFromAst(gpa, null, stmt) catch |err|
+        return Database.catalogError(err);
+    var keys: std.ArrayList(Constraint) = .empty;
     for (stmt.columns) |*definition| {
         try keys.appendSlice(gpa, try ofColumn(db, gpa, &table, definition));
     }
     for (stmt.table_constraints) |constraint| {
-        if (constraint != .foreign_key) continue;
-        try keys.append(gpa, try resolve(db, gpa, &table, constraint.foreign_key));
+        if (constraint.rule != .foreign_key) continue;
+        const key = try resolve(db, gpa, &table, constraint.rule.foreign_key);
+        const rule: Constraint.Rule = .{ .foreign_key = key };
+        try keys.append(gpa, .{ .name = constraint.name orelse "", .rule = rule });
     }
     return keys.items;
 }
@@ -52,20 +56,22 @@ pub fn ofColumn(
     gpa: Allocator,
     table: *const TableInfo,
     definition: *const ast.ColumnDef,
-) EngineError![]const ForeignKey {
-    var keys: std.ArrayList(ForeignKey) = .empty;
+) EngineError![]Constraint {
+    var keys: std.ArrayList(Constraint) = .empty;
     for (definition.constraints) |constraint| {
-        if (constraint != .foreign_key) continue;
-        try keys.append(gpa, try resolve(db, gpa, table, .{
+        if (constraint.rule != .foreign_key) continue;
+        const key = try resolve(db, gpa, table, .{
             .columns = try gpa.dupe([]const u8, &.{definition.name}),
-            .references = constraint.foreign_key,
-        }));
+            .references = constraint.rule.foreign_key,
+        });
+        const rule: Constraint.Rule = .{ .foreign_key = key };
+        try keys.append(gpa, .{ .name = constraint.name orelse "", .rule = rule });
     }
     return keys.items;
 }
 
 /// Find what a foreign key names, or refuse one that could not be kept.
-pub fn resolve(
+fn resolve(
     db: *Database,
     gpa: Allocator,
     child: *const TableInfo,
@@ -92,7 +98,7 @@ fn resolveIn(
     const named = if (references.columns.len > 0)
         references.columns
     else
-        try primaryKey(gpa, parent) orelse {
+        parent.primaryKey() orelse {
             const text = "\"{s}\" has no PRIMARY KEY, so REFERENCES has to name columns";
             return db.failAs("42704", invalid, references.table, text, .{references.table});
         };
@@ -141,16 +147,6 @@ fn resolveIn(
     };
 }
 
-fn primaryKey(gpa: Allocator, table: *const TableInfo) Allocator.Error!?[]const []const u8 {
-    for (table.columns) |column| {
-        if (column.flags.primary_key) return try gpa.dupe([]const u8, &.{column.name});
-    }
-    for (table.table_constraints) |constraint| {
-        if (constraint == .primary_key) return constraint.primary_key;
-    }
-    return null;
-}
-
 fn checkNames(db: *Database, table: *const TableInfo, names: []const []const u8) EngineError!void {
     for (names, 0..) |name, i| {
         if (table.columnIndex(name) == null) return db.noColumn(table.name, name);
@@ -180,7 +176,7 @@ fn placesOf(
 /// The index that allows no two rows with the same values in these columns.
 fn uniqueIndex(table: *const TableInfo, places: []const u16) ?IndexInfo {
     for (table.indexes) |index| {
-        if (index.hasColumns(places) and Database.isUniqueIndex(table, index)) return index;
+        if (index.hasColumns(places) and index.allowsOne()) return index;
     }
     return null;
 }
@@ -209,6 +205,8 @@ fn isSameType(a: *const ColumnInfo, b: *const ColumnInfo) bool {
 
 /// A foreign key with the places of its columns.
 pub const Reference = struct {
+    /// The name of the constraint.
+    name: []const u8,
     key: ForeignKey,
     child: *const TableInfo,
     parent: *const TableInfo,
@@ -228,10 +226,11 @@ pub const Reference = struct {
     /// `gpa` is an arena. The tables have to live as long as the result.
     pub fn init(
         gpa: Allocator,
-        key: ForeignKey,
+        constraint: Constraint,
         child: *const TableInfo,
         parent: *const TableInfo,
     ) EngineError!Reference {
+        const key = constraint.rule.foreign_key;
         const child_places = try placesOf(gpa, child, key.columns);
         const parent_places = try placesOf(gpa, parent, key.parent_columns);
         const index = uniqueIndex(parent, parent_places) orelse return EngineError.StorageError;
@@ -242,6 +241,7 @@ pub const Reference = struct {
             place.* = child_places[at];
         }
         return .{
+            .name = constraint.name,
             .key = key,
             .child = child,
             .parent = parent,
@@ -340,11 +340,13 @@ pub const Reference = struct {
         gpa: Allocator,
         row: []const Value,
     ) EngineError {
-        const values = try gpa.alloc(Value, self.places.len);
-        for (values, self.places) |*value, place| value.* = row[place];
-        const text = "foreign key of \"{s}\": \"{s}\" has no row with {f}";
-        const args = .{ self.child.name, self.parent.name, try self.keyText(gpa, values) };
-        return db.fail(EngineError.ForeignKeyViolation, "", text, args);
+        const text = "insert or update on table \"{s}\" violates foreign key constraint \"{s}\"";
+        const args = .{ self.child.name, self.name };
+        const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
+        const key = try keyText(gpa, self.child, self.key.columns, row);
+        db.detail.about(.{ .table = self.child.name, .constraint = self.name });
+        db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, self.parent.name });
+        return err;
     }
 
     /// The error for a row of the parent that has to stay.
@@ -354,20 +356,27 @@ pub const Reference = struct {
         gpa: Allocator,
         row: []const Value,
     ) EngineError {
-        const values = try gpa.alloc(Value, self.places.len);
-        for (values, 0..) |*value, i| value.* = row[self.index.columnAt(i)];
-        const text = "foreign key of \"{s}\": it still names the row of \"{s}\" with {f}";
-        const args = .{ self.child.name, self.parent.name, try self.keyText(gpa, values) };
-        return db.fail(EngineError.ForeignKeyViolation, "", text, args);
+        const text = "update or delete on table \"{s}\" violates foreign key constraint \"{s}\" " ++
+            "on table \"{s}\"";
+        const args = .{ self.parent.name, self.name, self.child.name };
+        const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
+        const key = try keyText(gpa, self.parent, self.key.parent_columns, row);
+        const child = self.child.name;
+        db.detail.about(.{ .table = child, .constraint = self.name });
+        db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child });
+        return err;
     }
 
     fn keyText(
-        self: *const Reference,
         gpa: Allocator,
-        values: []const Value,
-    ) Allocator.Error!engine.KeyText {
-        const names = try gpa.alloc([]const u8, values.len);
-        for (names, 0..) |*name, i| name.* = self.parent.columns[self.index.columnAt(i)].name;
+        table: *const TableInfo,
+        names: []const []const u8,
+        row: []const Value,
+    ) EngineError!engine.KeyText {
+        const values = try gpa.alloc(Value, names.len);
+        for (values, names) |*value, name| {
+            value.* = row[table.columnIndex(name) orelse return EngineError.ColumnNotFound];
+        }
         return .init(gpa, names, values);
     }
 };
@@ -376,7 +385,6 @@ pub const Reference = struct {
 
 /// The foreign keys that ALTER TABLE gives to a table with rows.
 pub const Added = struct {
-    keys: []const ForeignKey,
     references: []const Reference,
     /// Those that are not the table itself.
     parents: []const TableInfo,
@@ -386,23 +394,24 @@ pub const Added = struct {
         db: *Database,
         gpa: Allocator,
         child: *const TableInfo,
-        keys: []const ForeignKey,
+        keys: []const Constraint,
     ) EngineError!Added {
         const references = try gpa.alloc(Reference, keys.len);
         const parents = try gpa.alloc(TableInfo, keys.len);
         var parent_count: usize = 0;
         errdefer for (parents[0..parent_count]) |*parent| parent.deinit(db.allocator);
         for (references, keys) |*reference, key| {
-            const parent = if (std.mem.eql(u8, key.parent, child.name)) child else other: {
+            const named = key.rule.foreign_key.parent;
+            const parent = if (std.mem.eql(u8, named, child.name)) child else other: {
                 const parent = &parents[parent_count];
-                parent.* = db.catalog.getTable(key.parent) catch |err|
+                parent.* = db.catalog.getTable(named) catch |err|
                     return Database.catalogError(err);
                 parent_count += 1;
                 break :other parent;
             };
             reference.* = try .init(gpa, key, child, parent);
         }
-        return .{ .keys = keys, .references = references, .parents = parents[0..parent_count] };
+        return .{ .references = references, .parents = parents[0..parent_count] };
     }
 
     pub fn deinit(self: *const Added, db: *Database) void {
@@ -423,18 +432,49 @@ pub const Added = struct {
     }
 };
 
-/// Store new foreign keys. The rows of the table have to follow them already.
+/// ALTER TABLE ... ADD FOREIGN KEY. The rows that are there have to follow it.
+pub fn addToTable(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    name: []const u8,
+    definition: ast.ForeignKey,
+) EngineError!void {
+    const key = try resolve(db, gpa, table, definition);
+    var keys = [_]Constraint{.{ .name = name, .rule = .{ .foreign_key = key } }};
+    try giveNames(db, gpa, table, &keys);
+    const added: Added = try .init(db, gpa, table, &keys);
+    defer added.deinit(db);
+    var scan: Database.RowScan = undefined;
+    try scan.init(db, table);
+    defer scan.deinit();
+    while (try scan.next()) |row| try added.check(db, scan.scratch.allocator(), row.values);
+    try add(db, gpa, table.name, &keys);
+}
+
+pub fn giveNames(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    keys: []Constraint,
+) EngineError!void {
+    constraint_mod.giveNames(gpa, &db.catalog, table, keys) catch |err|
+        return Database.catalogError(err);
+}
+
+/// Store new foreign keys, which have names. The rows of the table have to follow them already.
 pub fn add(
     db: *Database,
     gpa: Allocator,
     table_name: []const u8,
-    keys: []const ForeignKey,
+    keys: []const Constraint,
 ) EngineError!void {
     if (keys.len == 0) return;
-    const constraints = try gpa.alloc(TableConstraintInfo, keys.len);
-    for (constraints, keys) |*constraint, key| constraint.* = .{ .foreign_key = key };
-    try changeTable(db, gpa, table_name, AddConstraints{ .constraints = constraints });
-    for (keys) |key| try changeTable(db, gpa, key.parent, AddChild{ .name = table_name });
+    try changeTable(db, gpa, table_name, AddConstraints{ .constraints = keys });
+    for (keys) |*key| {
+        const parent = key.rule.foreign_key.parent;
+        try changeTable(db, gpa, parent, AddChild{ .name = table_name });
+    }
 }
 
 /// Store another version of a table. `change` has a function that makes it.
@@ -452,12 +492,11 @@ fn changeTable(
 }
 
 const AddConstraints = struct {
-    constraints: []const TableConstraintInfo,
+    constraints: []const Constraint,
 
     fn apply(self: AddConstraints, gpa: Allocator, table: *TableInfo) Allocator.Error!void {
-        const old = table.table_constraints;
-        table.table_constraints =
-            try std.mem.concat(gpa, TableConstraintInfo, &.{ old, self.constraints });
+        const old = table.constraints;
+        table.constraints = try std.mem.concat(gpa, Constraint, &.{ old, self.constraints });
     }
 };
 
@@ -492,14 +531,14 @@ const RenameTable = struct {
         for (children) |*name| {
             if (std.mem.eql(u8, name.*, self.old)) name.* = self.new;
         }
-        const constraints = try gpa.dupe(TableConstraintInfo, table.table_constraints);
+        const constraints = try gpa.dupe(Constraint, table.constraints);
         for (constraints) |*constraint| {
-            if (constraint.* != .foreign_key) continue;
-            const key = &constraint.foreign_key;
+            if (constraint.rule != .foreign_key) continue;
+            const key = &constraint.rule.foreign_key;
             if (std.mem.eql(u8, key.parent, self.old)) key.parent = self.new;
         }
         table.children = children;
-        table.table_constraints = constraints;
+        table.constraints = constraints;
     }
 };
 
@@ -510,15 +549,15 @@ const RenameColumn = struct {
     new: []const u8,
 
     fn apply(self: RenameColumn, gpa: Allocator, table: *TableInfo) Allocator.Error!void {
-        const constraints = try gpa.dupe(TableConstraintInfo, table.table_constraints);
+        const constraints = try gpa.dupe(Constraint, table.constraints);
         for (constraints) |*constraint| {
-            if (constraint.* != .foreign_key) continue;
-            const key = &constraint.foreign_key;
+            if (constraint.rule != .foreign_key) continue;
+            const key = &constraint.rule.foreign_key;
             if (!std.mem.eql(u8, key.parent, self.parent)) continue;
             key.parent_columns =
                 try Database.renameInNames(gpa, key.parent_columns, self.old, self.new);
         }
-        table.table_constraints = constraints;
+        table.constraints = constraints;
     }
 };
 
@@ -535,8 +574,9 @@ fn neighbors(
 ) EngineError![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(gpa, table.children);
-    for (table.table_constraints) |constraint| {
-        if (constraint == .foreign_key) try names.append(gpa, constraint.foreign_key.parent);
+    for (table.constraints) |constraint| {
+        if (constraint.rule != .foreign_key) continue;
+        try names.append(gpa, constraint.rule.foreign_key.parent);
     }
     var others: std.ArrayList([]const u8) = .empty;
     for (names.items) |name| {
@@ -582,15 +622,15 @@ const Naming = struct {
     child: ?TableInfo = null,
     constraint: usize = 0,
 
-    fn next(self: *Naming) EngineError!?*const ForeignKey {
+    fn next(self: *Naming) EngineError!?*const Constraint {
         while (true) {
             if (self.child) |*child| {
-                while (self.constraint < child.table_constraints.len) {
-                    const constraint = &child.table_constraints[self.constraint];
+                while (self.constraint < child.constraints.len) {
+                    const constraint = &child.constraints[self.constraint];
                     self.constraint += 1;
-                    if (constraint.* != .foreign_key) continue;
-                    const key = &constraint.foreign_key;
-                    if (std.mem.eql(u8, key.parent, self.parent.name)) return key;
+                    if (constraint.rule != .foreign_key) continue;
+                    const parent = constraint.rule.foreign_key.parent;
+                    if (std.mem.eql(u8, parent, self.parent.name)) return constraint;
                 }
             }
             if (self.opened == self.parent.children.len) return null;
@@ -621,22 +661,52 @@ pub fn openTable(db: *Database, name: []const u8) EngineError!?TableInfo {
 pub fn checkDrop(db: *Database, name: []const u8, table: *const TableInfo) EngineError!void {
     var naming: Naming = .{ .db = db, .parent = table };
     defer naming.close();
-    while (try naming.next()) |_| {
+    while (try naming.next()) |constraint| {
         const child = naming.child.?.name;
         if (std.mem.eql(u8, child, table.name)) continue;
-        return isNeeded(db, name, "table", name, child);
+        const needing_one: Needing = .{ .table = child, .constraint = constraint.name };
+        return isNeeded(db, "table", name, table.name, needing_one);
     }
 }
 
-fn isNeeded(
+/// A foreign key, with the table that has it.
+pub const Needing = struct { table: []const u8, constraint: []const u8 };
+
+/// Refuse to drop a part of the table `parent`. `name` is the one in the statement.
+pub fn isNeeded(
     db: *Database,
-    part: []const u8,
     comptime kind: []const u8,
     name: []const u8,
-    child: []const u8,
+    parent: []const u8,
+    needing_one: Needing,
 ) EngineError {
-    const text = "a foreign key of \"{s}\" needs the " ++ kind ++ " \"{s}\"";
-    return db.fail(EngineError.DependentObjects, part, text, .{ child, name });
+    const text = "cannot drop " ++ kind ++ " \"{s}\" because other objects depend on it";
+    const err = db.fail(EngineError.DependentObjects, name, text, .{name});
+    const explained = "constraint \"{s}\" on table \"{s}\" depends on table \"{s}\"";
+    db.detail.explain(explained, .{ needing_one.constraint, needing_one.table, parent });
+    return err;
+}
+
+/// The foreign keys that find no unique index in `parent` for the columns that they name. `gpa` is
+/// an arena.
+pub fn needing(
+    db: *Database,
+    gpa: Allocator,
+    parent: *const TableInfo,
+) EngineError![]const Needing {
+    var found: std.ArrayList(Needing) = .empty;
+    var naming: Naming = .{ .db = db, .parent = parent };
+    defer naming.close();
+    while (try naming.next()) |constraint| {
+        const names = constraint.rule.foreign_key.parent_columns;
+        const places = try placesOf(gpa, parent, names);
+        if (uniqueIndex(parent, places) != null) continue;
+        try found.append(gpa, .{
+            .table = try gpa.dupe(u8, naming.child.?.name),
+            .constraint = try gpa.dupe(u8, constraint.name),
+        });
+    }
+    return found.items;
 }
 
 /// Tell the parents of a table that only the foreign keys in `rest` are left.
@@ -644,15 +714,16 @@ pub fn forget(
     db: *Database,
     gpa: Allocator,
     table: *const TableInfo,
-    rest: []const TableConstraintInfo,
+    rest: []const Constraint,
 ) EngineError!void {
     var kept: std.ArrayList([]const u8) = .empty;
     for (rest) |constraint| {
-        if (constraint == .foreign_key) try kept.append(gpa, constraint.foreign_key.parent);
+        if (constraint.rule != .foreign_key) continue;
+        try kept.append(gpa, constraint.rule.foreign_key.parent);
     }
-    for (table.table_constraints) |constraint| {
-        if (constraint != .foreign_key) continue;
-        const parent = constraint.foreign_key.parent;
+    for (table.constraints) |constraint| {
+        if (constraint.rule != .foreign_key) continue;
+        const parent = constraint.rule.foreign_key.parent;
         if (hasTable(kept.items, parent)) continue;
         try kept.append(gpa, parent);
         const found = try openTable(db, parent) orelse continue;
@@ -683,24 +754,11 @@ pub fn checkDropColumn(
 ) EngineError!void {
     var naming: Naming = .{ .db = db, .parent = table };
     defer naming.close();
-    while (try naming.next()) |key| {
-        if (!Database.hasName(key.parent_columns, column)) continue;
-        return isNeeded(db, column, "column", column, naming.child.?.name);
-    }
-}
-
-/// Refuse to drop an index if a foreign key finds its rows by it. `rest` is the table without it.
-pub fn checkDropIndex(
-    db: *Database,
-    gpa: Allocator,
-    rest: *const TableInfo,
-    index_name: []const u8,
-) EngineError!void {
-    var naming: Naming = .{ .db = db, .parent = rest };
-    defer naming.close();
-    while (try naming.next()) |key| {
-        const places = try placesOf(gpa, rest, key.parent_columns);
-        if (uniqueIndex(rest, places) != null) continue;
-        return isNeeded(db, index_name, "index", index_name, naming.child.?.name);
+    while (try naming.next()) |constraint| {
+        const names = constraint.rule.foreign_key.parent_columns;
+        if (!Database.hasName(names, column)) continue;
+        const child = naming.child.?.name;
+        const needing_one: Needing = .{ .table = child, .constraint = constraint.name };
+        return isNeeded(db, "column", column, table.name, needing_one);
     }
 }

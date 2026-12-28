@@ -991,23 +991,36 @@ fn writeFailure(
     query: []const u8,
     start: usize,
 ) !void {
-    var fields = [_]wire.ErrorResponse.Field{
+    var buffer: [20]u8 = undefined;
+    var place: []const u8 = "";
+    if (failure.position != null and query.len > 0) {
+        // The protocol counts characters, and the first one is 1.
+        const before = query[0..@min(query.len, start + failure.position.?)];
+        const count = std.unicode.utf8CountCodepoints(before) catch before.len;
+        place = try std.fmt.bufPrint(&buffer, "{d}", .{count + 1});
+    }
+    const object = &failure.object;
+    const all = [_]wire.ErrorResponse.Field{
         .{ .code = 'S', .value = "ERROR" },
         .{ .code = 'V', .value = "ERROR" },
         .{ .code = 'C', .value = failure.sqlstate },
         .{ .code = 'M', .value = failure.message },
-        .{ .code = 'P', .value = "" },
+        .{ .code = 'D', .value = failure.detail },
+        .{ .code = 'P', .value = place },
+        .{ .code = 's', .value = if (object.table.len > 0) "public" else "" },
+        .{ .code = 't', .value = object.table },
+        .{ .code = 'c', .value = object.column },
+        .{ .code = 'n', .value = object.constraint },
     };
-    var buffer: [20]u8 = undefined;
-    const has_place = failure.position != null and query.len > 0;
-    if (has_place) {
-        // The protocol counts characters, and the first one is 1.
-        const before = query[0..@min(query.len, start + failure.position.?)];
-        const count = std.unicode.utf8CountCodepoints(before) catch before.len;
-        fields[4].value = try std.fmt.bufPrint(&buffer, "{d}", .{count + 1});
+    // Only those that say something.
+    var fields: [all.len]wire.ErrorResponse.Field = undefined;
+    var field_count: usize = 0;
+    for (all) |field| {
+        if (field.value.len == 0) continue;
+        fields[field_count] = field;
+        field_count += 1;
     }
-    const used = if (has_place) fields[0..] else fields[0..4];
-    try (wire.ErrorResponse{ .fields = used }).write(writer);
+    try (wire.ErrorResponse{ .fields = fields[0..field_count] }).write(writer);
 }
 
 /// Writes a message that has nothing but its type.

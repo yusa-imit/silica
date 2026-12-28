@@ -5,7 +5,8 @@
 //!
 //! `v1` is from the source at b4a7ae1, which writes the format of v1.0.1. The indexes for UNIQUE,
 //! which v1.0.1 did not make, were switched off. `v2` is from cab26cf, the last commit with that
-//! format; no release has it.
+//! format; no release has it. `v2_0_0` was closed, so it has no log. Its format is the present one,
+//! but its tables have no names for their constraints.
 
 const std = @import("std");
 const answer_test = @import("answer_test.zig");
@@ -19,7 +20,7 @@ const Session = answer_test.Session;
 const allocator = std.testing.allocator;
 const io = std.testing.io;
 
-const OldFiles = struct { database: []const u8, wal: []const u8 };
+const OldFiles = struct { database: []const u8, wal: ?[]const u8 = null };
 const v1: OldFiles = .{
     .database = @embedFile("testdata/v1.bin"),
     .wal = @embedFile("testdata/v1_wal.bin"),
@@ -28,6 +29,7 @@ const v2: OldFiles = .{
     .database = @embedFile("testdata/v2.bin"),
     .wal = @embedFile("testdata/v2_wal.bin"),
 };
+const v2_0_0: OldFiles = .{ .database = @embedFile("testdata/v2_0_0.bin") };
 
 /// A directory with an old database in it.
 const Fixture = struct {
@@ -61,7 +63,9 @@ const Fixture = struct {
 
     fn writeOldFiles(self: *const Fixture, files: OldFiles) !void {
         try self.tmp.dir.writeFile(io, .{ .sub_path = "old.db", .data = files.database });
-        try self.tmp.dir.writeFile(io, .{ .sub_path = "old.db-wal", .data = files.wal });
+        if (files.wal) |wal| {
+            try self.tmp.dir.writeFile(io, .{ .sub_path = "old.db-wal", .data = wal });
+        }
     }
 
     fn open(self: *const Fixture) !Session {
@@ -200,6 +204,69 @@ test "a file between v1.0.x and the present format opens with everything that is
             "INSERT INTO child VALUES (9)",
         );
     }
+}
+
+fn expectConstraintNames(session: *Session, table_name: []const u8, wanted: []const u8) !void {
+    const table = try session.db.catalog.getTable(table_name);
+    defer table.deinit(allocator);
+    var names: std.Io.Writer.Allocating = .init(allocator);
+    defer names.deinit();
+    for (table.constraints, 0..) |*constraint, i| {
+        if (i > 0) try names.writer.writeAll("|");
+        try names.writer.writeAll(constraint.name);
+    }
+    try std.testing.expectEqualStrings(wanted, names.written());
+}
+
+test "the constraints of a file of v2.0.0 have the names that they would get today" {
+    var fixture = try Fixture.init(v2_0_0);
+    defer fixture.deinit();
+    for (0..2) |round| {
+        var session = try fixture.open();
+        defer session.deinit();
+        try expectConstraintNames(&session, "shop", "shop_pkey|shop_code_key|shop_Up To_key|" ++
+            "shop_a_b_key|shop_check|shop_check1|shop_code_check");
+        try expectConstraintNames(&session, "sale", "sale_pkey|sale_shop_fkey|sale_code_fkey");
+        try expectConstraintNames(&session, "late", "late_pkey|late_n_check");
+        try expectIndexes(&session, "shop", 5);
+        try expectIndexes(&session, "sale", 2);
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "INSERT INTO shop VALUES (1, 'z', 3, 4, 8)", "shop_pkey" },
+            .{ "INSERT INTO shop VALUES (3, 'x', 3, 4, 8)", "shop_code_key" },
+            .{ "INSERT INTO shop VALUES (3, 'z', 1, 2, 8)", "shop_a_b_key" },
+            .{ "INSERT INTO shop VALUES (3, 'z', 3, 4, 7)", "shop_Up To_key" },
+            .{ "INSERT INTO shop VALUES (3, 'z', 3, 3, 8)", "shop_check" },
+            .{ "INSERT INTO sale VALUES (1, 2, 'x')", "sale_id" },
+            .{ "INSERT INTO sale VALUES (4, 9, 'x')", "sale_shop_fkey" },
+            .{ "DELETE FROM plan WHERE id = 1", "plan_follows_fkey" },
+            .{ "INSERT INTO late VALUES (2, 0)", "late_n_check" },
+        }) |case| {
+            const sql, const constraint = case;
+            const failure = try session.failureOf(sql);
+            try std.testing.expectEqualStrings(constraint, failure.object.constraint);
+        }
+        // Another record of the same table.
+        if (round == 0) try session.run("CREATE INDEX shop_a ON shop (a)");
+        if (round == 0) try session.run("DROP INDEX shop_b");
+    }
+    // It was not copied.
+    try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "old.db-v1", .{}));
+
+    var session = try fixture.open();
+    defer session.deinit();
+    try session.run("ALTER TABLE shop DROP CONSTRAINT shop_a_b_key");
+    try session.run("INSERT INTO shop VALUES (3, 'z', 1, 2, 8)");
+    // A name stays when the table gets another one.
+    try session.run("ALTER TABLE shop RENAME TO store");
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "INSERT INTO store VALUES (4, 'w', 1, 2, 8)",
+    );
+    try expectConstraintNames(&session, "store", "shop_pkey|shop_code_key|shop_Up To_key|" ++
+        "shop_check|shop_check1|shop_code_check");
+    try session.run("INSERT INTO store VALUES (3, 'v', 1, 2, 9) ON CONFLICT ON CONSTRAINT " ++
+        "shop_pkey DO UPDATE SET code = excluded.code");
+    try session.expect("SELECT code FROM store WHERE id = 3", "v");
 }
 
 test "when the disk fails during an upgrade, the old file stays and the next one succeeds" {

@@ -1166,7 +1166,7 @@ pub const Analyzer = struct {
 
         // Validate table constraint column references
         for (stmt.table_constraints) |tc| {
-            switch (tc) {
+            switch (tc.rule) {
                 .primary_key => |pk| {
                     for (pk.columns) |pk_col| {
                         if (!columnExistsInDef(stmt.columns, pk_col)) {
@@ -2138,7 +2138,7 @@ pub const MemorySchema = struct {
         self.tables.put(self.allocator, name, .{
             .name = name,
             .columns = columns,
-            .table_constraints = &.{},
+            .constraints = &.{},
         }) catch {};
     }
 

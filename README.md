@@ -26,7 +26,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
   generated columns.
 - **Schema**: views that can be written to, triggers and functions in SQL, row-level security policies,
-  CREATE TABLE AS, and ALTER TABLE for columns, defaults and NOT NULL.
+  CREATE TABLE AS, and ALTER TABLE for columns, defaults and constraints.
 - **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
   [What a Commit Promises](#what-a-commit-promises).
 - **Indexes** for `column = value`, and GIN indexes for `@>` and `@@`. PRIMARY KEY and UNIQUE have one.
@@ -49,8 +49,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
   tables, sequences, schemas, materialized views, columns of an enum type or a domain, `CHAR(n)`,
-  indexes on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, PREPARE,
-  COMMENT, LISTEN, `information_schema` and most of `pg_catalog`.
+  indexes on an expression or with a WHERE, `DEFERRABLE` constraints, changing the type of a column,
+  PREPARE, COMMENT, LISTEN, `information_schema` and most of `pg_catalog`.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

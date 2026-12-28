@@ -1231,14 +1231,14 @@ pub const Planner = struct {
                 // Resolve column metadata from schema
                 if (self.schema.getTable(alloc, tn.name)) |info| {
                     var cols = std.ArrayListUnmanaged(ColumnRef).empty;
-                    var key_columns: usize = 0;
-                    for (info.columns) |col| key_columns += @intFromBool(col.flags.primary_key);
+                    const key = info.primaryKey() orelse &.{};
                     for (info.columns) |col| {
                         cols.append(alloc, .{
                             .table = tn.name,
                             .column = col.name,
                             .col_type = ValueType.fromColumnType(col.column_type),
-                            .is_key = col.flags.primary_key and key_columns == 1,
+                            .is_key = key.len == 1 and
+                                std.ascii.eqlIgnoreCase(key[0], col.name),
                             .has_modifier = col.flags.has_modifier,
                         }) catch return error.OutOfMemory;
                     }
@@ -1840,7 +1840,7 @@ fn testSchema(alloc: Allocator) analyzer_mod.MemorySchema {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "name", .column_type = .text, .flags = .{ .not_null = true } },
         .{ .name = "email", .column_type = .text, .flags = .{} },
@@ -1850,7 +1850,7 @@ fn testSchema(alloc: Allocator) analyzer_mod.MemorySchema {
         .{
             .name = "id",
             .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
+            .flags = .{ .not_null = true },
         },
         .{ .name = "user_id", .column_type = .integer, .flags = .{ .not_null = true } },
         .{ .name = "amount", .column_type = .real, .flags = .{} },

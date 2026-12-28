@@ -184,12 +184,11 @@ const Cascade = struct {
         if (table.parents) |references| return references;
         const gpa = self.arena.allocator();
         var references: std.ArrayList(Reference) = .empty;
-        for (table.info.table_constraints) |constraint| {
-            if (constraint != .foreign_key) continue;
-            const key = constraint.foreign_key;
-            const parent = try self.openTable(key.parent) orelse
+        for (table.info.constraints) |constraint| {
+            if (constraint.rule != .foreign_key) continue;
+            const parent = try self.openTable(constraint.rule.foreign_key.parent) orelse
                 return EngineError.TableNotFound;
-            try references.append(gpa, try .init(gpa, key, &table.info, &parent.info));
+            try references.append(gpa, try .init(gpa, constraint, &table.info, &parent.info));
         }
         table.parents = references.items;
         return references.items;
@@ -201,12 +200,12 @@ const Cascade = struct {
         var children: std.ArrayList(Child) = .empty;
         for (table.info.children) |name| {
             const child = try self.openTable(name) orelse continue;
-            for (child.info.table_constraints) |constraint| {
-                if (constraint != .foreign_key) continue;
-                const key = constraint.foreign_key;
-                if (!std.mem.eql(u8, key.parent, table.info.name)) continue;
+            for (child.info.constraints) |constraint| {
+                if (constraint.rule != .foreign_key) continue;
+                const parent = constraint.rule.foreign_key.parent;
+                if (!std.mem.eql(u8, parent, table.info.name)) continue;
                 try children.append(gpa, .{
-                    .reference = try .init(gpa, key, &child.info, &table.info),
+                    .reference = try .init(gpa, constraint, &child.info, &table.info),
                     .table = child,
                 });
             }
@@ -223,7 +222,7 @@ const Cascade = struct {
         if (table.children.len == 0) return false;
         const new = change.new orelse return true;
         for (table.indexes) |index| {
-            if (!Database.isUniqueIndex(table, index)) continue;
+            if (!index.allowsOne()) continue;
             for (0..index.columnCount()) |i| {
                 const place = index.columnAt(i);
                 if (!try self.isSame(change.old.?[place], new[place])) return true;

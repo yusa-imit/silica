@@ -65,8 +65,20 @@ pub const JsonTypeCheck = enum {
     scalar,
 };
 
-/// Column constraint in a CREATE TABLE statement.
-pub const ColumnConstraint = union(enum) {
+/// A condition that every row has to fulfil, and its text.
+pub const Check = struct {
+    expr: *const Expr,
+    sql: []const u8 = "",
+};
+
+/// What stands behind the type of a column in CREATE TABLE and ALTER TABLE.
+pub const ColumnConstraint = struct {
+    /// Null if the statement gives none.
+    name: ?[]const u8 = null,
+    rule: ColumnRule,
+};
+
+pub const ColumnRule = union(enum) {
     primary_key: struct {
         autoincrement: bool = false,
     },
@@ -76,10 +88,7 @@ pub const ColumnConstraint = union(enum) {
         expr: *const Expr,
         sql: []const u8,
     },
-    check: struct {
-        expr: *const Expr,
-        sql: []const u8 = "",
-    },
+    check: Check,
     foreign_key: References,
 };
 
@@ -120,18 +129,21 @@ pub const ColumnDef = struct {
     generated_expr_sql: ?[]const u8 = null,
 };
 
-/// Table constraint in a CREATE TABLE statement.
-pub const TableConstraint = union(enum) {
+/// A constraint in CREATE TABLE and ALTER TABLE that does not belong to one column.
+pub const TableConstraint = struct {
+    /// Null if the statement gives none.
+    name: ?[]const u8 = null,
+    rule: TableRule,
+};
+
+pub const TableRule = union(enum) {
     primary_key: struct {
         columns: []const []const u8,
     },
     unique: struct {
         columns: []const []const u8,
     },
-    check: struct {
-        expr: *const Expr,
-        sql: []const u8 = "",
-    },
+    check: Check,
     foreign_key: ForeignKey,
 };
 
@@ -789,10 +801,17 @@ pub const LockingClause = struct {
 
 pub const OnConflictAction = enum { nothing, update };
 
+/// The unique index whose values cannot be there twice.
+pub const ConflictTarget = union(enum) {
+    /// ON CONFLICT (a, b)
+    columns: []const []const u8,
+    /// ON CONFLICT ON CONSTRAINT name
+    constraint: []const u8,
+};
+
 pub const OnConflictClause = struct {
-    /// Optional list of conflict target columns (e.g., ON CONFLICT (id) DO ...)
-    /// If null, matches any unique constraint violation.
-    conflict_target: ?[]const []const u8 = null,
+    /// Null stands for all of them.
+    conflict_target: ?ConflictTarget = null,
     action: OnConflictAction,
     /// SET assignments for DO UPDATE action (empty for DO NOTHING)
     assignments: []const Assignment = &.{},
@@ -1282,8 +1301,19 @@ pub const AlterTableAction = union(enum) {
         col_def: ColumnDef,
         if_not_exists: bool = false,
     },
-    /// ADD [CONSTRAINT name] FOREIGN KEY (columns) REFERENCES table
-    add_foreign_key: ForeignKey,
+    /// ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY
+    add_constraint: TableConstraint,
+    /// DROP CONSTRAINT [IF EXISTS] name [CASCADE|RESTRICT]
+    drop_constraint: struct {
+        name: []const u8,
+        if_exists: bool = false,
+        cascade: bool = false,
+    },
+    /// RENAME CONSTRAINT old_name TO new_name
+    rename_constraint: struct {
+        old_name: []const u8,
+        new_name: []const u8,
+    },
     /// DROP [COLUMN] [IF EXISTS] col_name [CASCADE|RESTRICT]
     drop_column: struct {
         name: []const u8,
@@ -1512,14 +1542,14 @@ test "CreateTableStmt with columns" {
                 .name = "id",
                 .data_type = .type_integer,
                 .constraints = &.{
-                    .{ .primary_key = .{} },
+                    .{ .rule = .{ .primary_key = .{} } },
                 },
             },
             .{
                 .name = "name",
                 .data_type = .type_text,
                 .constraints = &.{
-                    .not_null,
+                    .{ .rule = .not_null },
                 },
             },
         },
@@ -1652,10 +1682,10 @@ test "WindowDef named window" {
     try std.testing.expect(def.frame == null);
 }
 
-test "ColumnConstraint variants" {
-    const c1: ColumnConstraint = .{ .primary_key = .{ .autoincrement = true } };
-    const c2: ColumnConstraint = .not_null;
-    const c3: ColumnConstraint = .unique;
+test "ColumnRule variants" {
+    const c1: ColumnRule = .{ .primary_key = .{ .autoincrement = true } };
+    const c2: ColumnRule = .not_null;
+    const c3: ColumnRule = .unique;
 
     switch (c1) {
         .primary_key => |pk| try std.testing.expect(pk.autoincrement),

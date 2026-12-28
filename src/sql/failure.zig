@@ -11,6 +11,17 @@ pub const Failure = struct {
     message: []const u8,
     /// The byte of the statement where the mistake is, if one place has it.
     position: ?usize = null,
+    /// More about it, such as the values that are there twice. Empty if there is no more.
+    detail: []const u8 = "",
+    /// What of the database the statement would have broken, for programs.
+    object: Object = .{},
+};
+
+/// The names are empty where they say nothing.
+pub const Object = struct {
+    table: []const u8 = "",
+    column: []const u8 = "",
+    constraint: []const u8 = "",
 };
 
 /// What is known of the last statement that failed, such as the name that does not exist and where
@@ -22,6 +33,15 @@ pub const Detail = struct {
     position: ?usize = null,
     text: [512]u8 = undefined,
     text_len: usize = 0,
+    /// The other texts of the failure. They are in `room`, because a `Detail` can be copied.
+    explanation: Part = .{},
+    table: Part = .{},
+    column: Part = .{},
+    constraint: Part = .{},
+    room: [1024]u8 = undefined,
+    room_len: usize = 0,
+
+    const Part = struct { start: usize = 0, len: usize = 0 };
 
     /// A message that is longer than the room for it ends early.
     pub fn set(
@@ -40,6 +60,34 @@ pub const Detail = struct {
         self.err = err;
         self.sqlstate = sqlstate;
         self.position = position;
+        self.explanation = .{};
+        self.table = .{};
+        self.column = .{};
+        self.constraint = .{};
+        self.room_len = 0;
+    }
+
+    /// What the failure of the last `set` was about.
+    pub fn about(self: *Detail, object: Object) void {
+        self.table = self.keep("{s}", .{object.table});
+        self.column = self.keep("{s}", .{object.column});
+        self.constraint = self.keep("{s}", .{object.constraint});
+    }
+
+    pub fn explain(self: *Detail, comptime format: []const u8, args: anytype) void {
+        self.explanation = self.keep(format, args);
+    }
+
+    /// Empty if there is no room for all of it.
+    fn keep(self: *Detail, comptime format: []const u8, args: anytype) Part {
+        const start = self.room_len;
+        const text = std.fmt.bufPrint(self.room[start..], format, args) catch return .{};
+        self.room_len += text.len;
+        return .{ .start = start, .len = text.len };
+    }
+
+    fn textOf(self: *const Detail, part: Part) []const u8 {
+        return self.room[part.start..][0..part.len];
     }
 
     /// What to tell the user about `err`, which a statement has just returned.
@@ -49,6 +97,12 @@ pub const Detail = struct {
             .sqlstate = self.sqlstate,
             .message = self.text[0..self.text_len],
             .position = self.position,
+            .detail = self.textOf(self.explanation),
+            .object = .{
+                .table = self.textOf(self.table),
+                .column = self.textOf(self.column),
+                .constraint = self.textOf(self.constraint),
+            },
         };
     }
 };

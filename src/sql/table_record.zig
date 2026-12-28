@@ -7,8 +7,11 @@
 //!   count: u16, constraints: tag: u8, and what the tag asks for
 //!   0xffff: u16, version: u8, count: u16, indexes
 //!   count: u16, names of the tables with a foreign key to this one: from version 2 on
+//!   count: u16, names of the constraints: from version 3 on
 //!
-//! Older records have the count of the indexes at once, and indexes of one column.
+//! Older records have the count of the indexes at once, and indexes of one column. Before version
+//! 3, PRIMARY KEY and UNIQUE behind a column are flags of the column, and the indexes of all keys
+//! have no name.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -19,15 +22,16 @@ const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const ColumnType = catalog.ColumnType;
+const Constraint = catalog.Constraint;
+const constraint_mod = @import("constraint.zig");
 const GinOpClass = catalog.GinOpClass;
 const IndexInfo = catalog.IndexInfo;
 const IndexState = catalog.IndexState;
 const IndexType = catalog.IndexType;
-const TableConstraintInfo = catalog.TableConstraintInfo;
 const TableInfo = catalog.TableInfo;
 
 const versioned_mark = 0xffff;
-const version_now = 2;
+const version_now = 3;
 
 const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
 
@@ -52,8 +56,8 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
         try out.writeByte(@backingInt(column.column_type));
         try out.writeByte(@bitCast(column.flags));
     }
-    try writeCount(out, table.table_constraints.len);
-    for (table.table_constraints) |constraint| switch (constraint) {
+    try writeCount(out, table.constraints.len);
+    for (table.constraints) |constraint| switch (constraint.rule) {
         inline .primary_key, .unique => |names, tag| {
             try out.writeByte(@backingInt(@field(ConstraintTag, @tagName(tag))));
             try writeNames(out, names);
@@ -76,6 +80,8 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
     try writeCount(out, table.indexes.len);
     for (table.indexes) |*index| try writeIndex(out, index);
     try writeNames(out, table.children);
+    try writeCount(out, table.constraints.len);
+    for (table.constraints) |constraint| try writeText(out, constraint.name);
 }
 
 fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
@@ -112,9 +118,9 @@ fn writeNames(out: *Writer, names: []const []const u8) Writer.Error!void {
 pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableInfo {
     var record: Record = .{ .gpa = gpa, .in = .fixed(data) };
     errdefer record.free();
-    record.readParts() catch |err| return switch (err) {
+    readParts(&record, name) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.InvalidSchemaData, error.EndOfStream, error.ReadFailed => error.InvalidSchemaData,
+        else => error.InvalidSchemaData,
     };
     const root_page_id = record.root_page_id;
     const own_name = try gpa.dupe(u8, name);
@@ -135,19 +141,26 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
     return .{
         .name = own_name,
         .columns = columns,
-        .table_constraints = constraints,
+        .constraints = constraints,
         .data_root_page_id = root_page_id,
         .indexes = try record.indexes.toOwnedSlice(gpa),
         .children = children,
     };
 }
 
+fn readParts(record: *Record, table_name: []const u8) !void {
+    try record.readParts();
+    if (record.version < 3) try record.nameConstraints(table_name);
+}
+
 const Record = struct {
     gpa: Allocator,
     in: Reader,
+    /// Zero for a record without one.
+    version: u8 = 0,
     root_page_id: u32 = 0,
     columns: std.ArrayList(ColumnInfo) = .empty,
-    constraints: std.ArrayList(TableConstraintInfo) = .empty,
+    constraints: std.ArrayList(Constraint) = .empty,
     indexes: std.ArrayList(IndexInfo) = .empty,
     children: []const []const u8 = &.{},
 
@@ -184,11 +197,13 @@ const Record = struct {
         }
         for (0..try self.count()) |_| {
             try self.constraints.ensureUnusedCapacity(self.gpa, 1);
-            self.constraints.appendAssumeCapacity(switch (try self.takeEnum(ConstraintTag)) {
-                .primary_key => .{ .primary_key = try self.names() },
-                .unique => .{ .unique = try self.names() },
-                .check => .{ .check = try self.text() },
-                .foreign_key => .{ .foreign_key = try self.foreignKey() },
+            self.constraints.appendAssumeCapacity(.{
+                .rule = switch (try self.takeEnum(ConstraintTag)) {
+                    .primary_key => .{ .primary_key = try self.names() },
+                    .unique => .{ .unique = try self.names() },
+                    .check => .{ .check = try self.text() },
+                    .foreign_key => .{ .foreign_key = try self.foreignKey() },
+                },
             });
         }
         // The first records had no indexes.
@@ -205,10 +220,59 @@ const Record = struct {
             for (0..first) |_| try self.readIndex(format);
             return;
         }
-        const version = try self.in.takeByte();
-        if (version == 0 or version > version_now) return error.InvalidSchemaData;
+        self.version = try self.in.takeByte();
+        if (self.version == 0 or self.version > version_now) return error.InvalidSchemaData;
         for (0..try self.count()) |_| try self.readIndex(null);
-        if (version > 1) self.children = try self.names();
+        if (self.version > 1) self.children = try self.names();
+        if (self.version > 2) {
+            if (try self.count() != self.constraints.items.len) return error.InvalidSchemaData;
+            for (self.constraints.items) |*constraint| constraint.name = try self.text();
+        }
+    }
+
+    /// The constraints as they are since version 3: also those behind a column, all with a name,
+    /// and no two keys for the same columns. The index of a key gets its name.
+    fn nameConstraints(self: *Record, table_name: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const columns = self.columns.items;
+        var list: constraint_mod.List = .{ .arena = arena };
+        for (columns) |*column| {
+            const own = try arena.dupe([]const u8, &.{column.name});
+            if (column.flags.old_primary_key) try list.addOld(.{ .primary_key = own });
+            if (column.flags.old_unique) try list.addOld(.{ .unique = own });
+            column.flags.old_primary_key = false;
+            column.flags.old_unique = false;
+        }
+        for (self.constraints.items) |*old| try list.addOld(old.rule);
+
+        var named: TableInfo = .{ .name = table_name, .columns = columns, .constraints = &.{} };
+        named.indexes = self.indexes.items;
+        try constraint_mod.giveNames(arena, null, &named, list.items.items);
+        for (list.items.items) |*constraint| {
+            const key = try constraint_mod.indexOf(arena, columns, constraint) orelse continue;
+            for (self.indexes.items) |*index| {
+                if (index.index_name.len > 0 or !index.hasSameColumns(&key)) continue;
+                index.index_name = try self.gpa.dupe(u8, constraint.name);
+                index.is_unique = true; // v1.0.x did not say so for a PRIMARY KEY.
+                break;
+            }
+        }
+        try self.replaceConstraints(list.items.items);
+    }
+
+    fn replaceConstraints(self: *Record, new: []const Constraint) Allocator.Error!void {
+        var copies: std.ArrayList(Constraint) = .empty;
+        errdefer {
+            for (copies.items) |*constraint| constraint.deinit(self.gpa);
+            copies.deinit(self.gpa);
+        }
+        try copies.ensureTotalCapacity(self.gpa, new.len);
+        for (new) |*constraint| copies.appendAssumeCapacity(try constraint.dupe(self.gpa));
+        for (self.constraints.items) |*constraint| constraint.deinit(self.gpa);
+        self.constraints.deinit(self.gpa);
+        self.constraints = copies;
     }
 
     fn foreignKey(self: *Record) Error!catalog.ForeignKey {
