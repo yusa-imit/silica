@@ -53,7 +53,7 @@ pub const Target = struct {
             .modifier = .{
                 .element = dataType(target.modifier.element, target.modifier),
                 .length = target.modifier.length,
-                .precision = if (target.hasIntegers()) 0 else target.modifier.precision,
+                .precision = if (target.hasNamedPrecision()) 0 else target.modifier.precision,
                 .scale = target.modifier.scale,
                 .enumeration = target.modifier.enumeration,
             },
@@ -79,6 +79,22 @@ pub const Target = struct {
         return target.column_type == .integer or target.modifier.element == .integer;
     }
 
+    /// Whether the precision is no limit, but says which type it is, or its elements are.
+    pub fn hasNamedPrecision(target: Target) bool {
+        const inner = if (target.column_type == .array)
+            target.modifier.element
+        else
+            target.column_type;
+        return inner == .integer or inner == .text or inner == .real;
+    }
+
+    /// Whether it is a CHAR or an array of them. These have no spaces at the end here, and get
+    /// those that PostgreSQL has when a client reads them.
+    pub fn hasCharacters(target: Target) bool {
+        return (target.column_type == .text or target.modifier.element == .text) and
+            target.modifier.precision == TypeModifier.character;
+    }
+
     fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
             .untyped => null,
@@ -88,6 +104,13 @@ pub const Target = struct {
                 4 => .type_integer,
                 else => unreachable,
             },
+            .text => switch (modifier.precision) {
+                0 => .type_text,
+                TypeModifier.varchar => .type_varchar,
+                TypeModifier.character => .type_char,
+                else => unreachable,
+            },
+            .real => if (modifier.precision == TypeModifier.real) .type_real else .type_double,
             inline else => |tag| @field(ast.DataType, "type_" ++ @tagName(tag)),
         };
     }
@@ -117,7 +140,7 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         .untyped => try value.dupe(gpa),
         .integer => .{ .integer = try inBytes(try toInteger(value, context), target.modifier) },
         .real => .{ .real = try toReal(value) },
-        .text => .{ .text = try toText(gpa, value, target.modifier.length, context) },
+        .text => .{ .text = try toText(gpa, value, target.modifier, context) },
         .blob => .{ .blob = try toBlob(gpa, value) },
         .boolean => .{ .boolean = try toBoolean(value, context) },
         .date => .{ .date = try toDate(value) },
@@ -172,8 +195,9 @@ pub fn keepsAll(from: Target, to: Target) bool {
     return switch (to.column_type) {
         .integer => to.modifier.precision == 0 or
             (from.modifier.precision != 0 and from.modifier.precision < to.modifier.precision),
-        .text => to.modifier.length == 0 or
-            (from.modifier.length != 0 and from.modifier.length <= to.modifier.length),
+        .text => (from.hasCharacters() or !to.hasCharacters()) and (to.modifier.length == 0 or
+            (from.modifier.length != 0 and from.modifier.length <= to.modifier.length)),
+        .real => true,
         .numeric => to.modifier.precision == 0 or (from.modifier.precision != 0 and
             from.modifier.scale == to.modifier.scale and
             from.modifier.precision <= to.modifier.precision),
@@ -500,7 +524,17 @@ fn parseDecimal(text: []const u8) Error!Decimal {
 
 // ── Text and bytes ─────────────────────
 
-fn toText(gpa: Allocator, value: Value, length_max: u32, context: Context) Error![]u8 {
+fn toText(gpa: Allocator, value: Value, modifier: TypeModifier, context: Context) Error![]u8 {
+    const text = try toShortText(gpa, value, modifier.length, context);
+    if (modifier.precision != TypeModifier.character) return text;
+    const kept = std.mem.trimEnd(u8, text, " ");
+    if (kept.len == text.len) return text;
+    defer gpa.free(text);
+    return try gpa.dupe(u8, kept);
+}
+
+/// The text of a value with `length_max` characters, or without a limit if that is 0.
+fn toShortText(gpa: Allocator, value: Value, length_max: u32, context: Context) Error![]u8 {
     const text = try format(gpa, value);
     if (length_max == 0) return text;
     const bytes_count = characterStart(text, length_max) orelse return text;

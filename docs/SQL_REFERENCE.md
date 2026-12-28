@@ -1034,8 +1034,9 @@ is `?column?`.
 | `SMALLINT`, `INT2` | 2 bytes | -32768 to 32767 | A small whole number |
 | `INTEGER`, `INT`, `INT4` | 4 bytes | -2147483648 to 2147483647 | A whole number |
 | `BIGINT`, `INT8` | 8 bytes | -2^63 to 2^63-1 | A large whole number |
-| `REAL` | 8 bytes | IEEE 754 | 64-bit floating point |
-| `DOUBLE PRECISION`, `FLOAT8`, `FLOAT`, `FLOAT4` | 8 bytes | IEEE 754 | Other names of REAL |
+| `DOUBLE PRECISION`, `FLOAT`, `FLOAT8` | 8 bytes | IEEE 754 | 64-bit floating point, 17 digits |
+| `REAL`, `FLOAT4` | 8 bytes | IEEE 754 | The same, under another name |
+| `FLOAT(p)` | 8 bytes | IEEE 754 | A REAL for 1 to 24 bits, a DOUBLE PRECISION for 25 to 53 |
 | `NUMERIC(p, s)` | Variable | Exact decimal | Fixed-point (precision, scale) |
 | `DECIMAL(p, s)` | Variable | Exact decimal | Alias for NUMERIC |
 
@@ -1050,7 +1051,10 @@ CREATE TABLE products (
 
 A number with a point or an exponent, such as `1.50` or `1e3`, is a NUMERIC with all of its digits:
 `0.1 + 0.2` is `0.3`. A NUMERIC has 38 digits at most. A number that is too large or too small for
-that, such as `1e300`, is a REAL.
+that, such as `1e300`, is a DOUBLE PRECISION.
+
+A REAL of PostgreSQL has 4 bytes, and so 6 digits. Here it keeps all digits of a DOUBLE PRECISION: only the name of
+the column is another one.
 
 A whole number in a statement is an INTEGER if it fits, and else a BIGINT. A result has the larger type of what it
 is made of. `sum` of a SMALLINT or an INTEGER is a BIGINT, and `sum` of a BIGINT a NUMERIC. Silica computes with
@@ -1065,9 +1069,11 @@ what they were: these types had 8 bytes too. `ALTER TABLE t ALTER COLUMN a TYPE 
 | Type | Description |
 |------|-------------|
 | `TEXT` | Variable-length UTF-8 string |
-| `VARCHAR(n)`, `CHARACTER VARYING(n)` | Variable-length string (length limit n) |
-
-There is no `CHAR(n)`.
+| `VARCHAR(n)`, `CHARACTER VARYING(n)` | A TEXT with `n` characters at most |
+| `VARCHAR` | A TEXT |
+| `CHAR(n)`, `CHARACTER(n)`, `NCHAR(n)` | `n` characters, with spaces at the end |
+| `CHAR` | `CHAR(1)` |
+| `BPCHAR` | A CHAR of any length |
 
 **Examples:**
 ```sql
@@ -1079,6 +1085,11 @@ CREATE TABLE users (
 ```
 
 A text that is longer than `n` characters is an error. Blanks at its end are cut off to fit.
+
+The spaces at the end of a CHAR mean nothing: `'ab '::CHAR(5)` is equal to `'ab'` and has the length 2, also as a key.
+Silica does not keep them. A client of the server gets a CHAR(5) with 5 characters, as from PostgreSQL. In the library
+and in the shell it has only its own. `LIKE`, `concat` and the JSON functions do not see the spaces either, where
+PostgreSQL gives them the 5 characters: `code LIKE '%b'` finds `'ab'` here. A VARCHAR is nearly always the better type.
 
 ### How a Value Gets the Type of Its Column
 

@@ -1053,7 +1053,7 @@ fn writeRowDescription(
             .column_attr_number = 0,
             .type_oid = type_oid,
             .type_size = value_format.sizeOf(type_oid),
-            .type_modifier = -1,
+            .type_modifier = value_format.modifierOf(column.type),
             .format_code = @backingInt(format),
         };
     }

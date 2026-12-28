@@ -22,7 +22,8 @@ pub const DataType = enum {
     type_bigint,
     /// INT, until Silica 2.0.
     type_old_int,
-    type_real,
+    /// Until Silica 2.0, also REAL.
+    type_double,
     type_text,
     type_blob,
     type_boolean,
@@ -48,6 +49,8 @@ pub const DataType = enum {
     type_integer,
     type_smallint,
     type_smallserial,
+    type_real,
+    type_char,
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
@@ -353,11 +356,13 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_bigint, .type_old_int, .type_bigserial => "int8",
         .type_integer, .type_serial => "int4",
         .type_smallint, .type_smallserial => "int2",
-        .type_real => "float8",
+        .type_double => "float8",
+        .type_real => "float4",
         .type_blob => "bytea",
         .type_boolean => "bool",
         .type_decimal => "numeric",
         .type_varchar => "varchar",
+        .type_char => "bpchar",
         .type_enum => if (conversion.modifier.enumeration) |found| found.name else "enum",
         else => |other| @tagName(other)["type_".len..],
     };

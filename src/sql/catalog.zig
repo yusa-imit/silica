@@ -126,8 +126,8 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
     const t = dt orelse return .untyped;
     return switch (t) {
         .type_bigint, .type_old_int, .type_integer, .type_smallint => .integer,
-        .type_real => .real,
-        .type_text, .type_varchar => .text,
+        .type_real, .type_double => .real,
+        .type_text, .type_varchar, .type_char => .text,
         .type_blob => .blob,
         .type_boolean => .boolean,
         .type_date => .date,
@@ -168,12 +168,17 @@ pub const ConstraintFlags = packed struct(u8) {
 pub const TypeModifier = struct {
     element: ColumnType = .untyped,
     length: u32 = 0,
-    /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT.
+    /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT. For a text, 0 is a
+    /// TEXT, and the others are below. A `real` is a DOUBLE PRECISION under another name.
     precision: u8 = 0,
     scale: u8 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
     enumeration: ?*const Enumeration = null,
+
+    pub const varchar = 1;
+    pub const character = 2;
+    pub const real = 4;
 
     /// The name of the enumeration stands behind them.
     const size = 7;
@@ -185,6 +190,9 @@ pub const TypeModifier = struct {
             .precision = switch (modifier.element orelse data_type orelse .type_array) {
                 .type_integer, .type_serial => 4,
                 .type_smallint, .type_smallserial => 2,
+                .type_varchar => varchar,
+                .type_char => character,
+                .type_real => real,
                 else => modifier.precision,
             },
             .scale = modifier.scale,
@@ -210,9 +218,11 @@ pub const TypeModifier = struct {
     /// All but the enumeration.
     fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
         if (bytes.len < size) return error.InvalidSchemaData;
+        const length = std.mem.readInt(u32, bytes[0..4], .little);
         return .{
-            .length = std.mem.readInt(u32, bytes[0..4], .little),
-            .precision = bytes[4],
+            .length = length,
+            // Silica 2.0 had one text with a length, and no name for it.
+            .precision = if (length > 0 and bytes[4] == 0) varchar else bytes[4],
             .scale = bytes[5],
             .element = std.enums.fromInt(ColumnType, bytes[6]) orelse
                 return error.InvalidSchemaData,

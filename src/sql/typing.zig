@@ -117,9 +117,9 @@ pub fn describe(
 /// PostgreSQL gives them their type before the statement runs. Without it,
 /// `greatest(d, '2024-1-1')` takes a date or a text, and 1 is an integer beside 2.5.
 ///
-/// A text beside the value of an enum becomes a value of it. That does not wait until the
-/// statement runs, because the value does not know its type. So `has_enums` has to tell whether a
-/// table of the statement can have such a column.
+/// A text beside the value of an enum becomes a value of it, and one beside a CHAR loses the spaces
+/// at its end. That does not wait until the statement runs, because the value does not know its
+/// type. So `needs_types` has to tell whether a table of the statement can have such a column.
 ///
 /// `arena` owns what is new.
 pub fn shareTypes(
@@ -127,9 +127,9 @@ pub fn shareTypes(
     source: Source,
     stmt: ast.Stmt,
     known: Known,
-    has_enums: bool,
+    needs_types: bool,
 ) Error!ast.Stmt {
-    if (!has_enums and !rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
+    if (!needs_types and !rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -149,10 +149,11 @@ pub fn shareTypesIn(
     expr: *const Expr,
     columns: []const Column,
 ) Error!*const Expr {
-    const has_enums = for (columns) |*column| {
+    const needs_types = for (columns) |*column| {
         if (column.type.modifier.enumeration != null) break true;
+        if (column.type.hasCharacters()) break true;
     } else false;
-    if (!has_enums and !rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
+    if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -190,7 +191,11 @@ const SharedPlaces = struct {
     pub fn holds(_: SharedPlaces, expr: *const Expr) ?bool {
         switch (expr.*) {
             .case_expr, .array_constructor => return true,
-            .cast => |conversion| if (conversion.modifier.enumeration != null) return true,
+            .cast => |conversion| {
+                if (conversion.modifier.enumeration != null) return true;
+                if (conversion.target_type == .type_char) return true;
+                if (conversion.modifier.element == .type_char) return true;
+            },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift => return true,
                 else => {},
@@ -256,19 +261,19 @@ const Shared = struct {
     ) error{ OutOfMemory, TypesDiffer, EnumsDiffer }!void {
         for (exprs, own) |value, from| {
             if (!try changes(value, from, target)) continue;
-            const type_name = withoutLimits(target).toAst() orelse continue;
+            const type_name = withoutLength(target).toAst() orelse continue;
             try self.exprs.put(self.arena, value, type_name);
         }
     }
 
-    /// A text or a parameter beside the value of an enum.
+    /// A text or a parameter beside the value of an enum or of a CHAR.
     fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
-        if (target.modifier.enumeration == null) return;
+        if (target.modifier.enumeration == null and !target.hasCharacters()) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
             else => return,
         }
-        try self.exprs.put(self.arena, value, withoutLimits(target).toAst().?);
+        try self.exprs.put(self.arena, value, withoutLength(target).toAst().?);
     }
 
     fn changes(
@@ -277,7 +282,8 @@ const Shared = struct {
         target: Target,
     ) error{ TypesDiffer, EnumsDiffer }!bool {
         if (isTyped(from)) return differs(from, target);
-        if (target.column_type == .text or target.column_type == .untyped) return false;
+        if (target.column_type == .untyped) return false;
+        if (target.column_type == .text and !target.hasCharacters()) return false;
         return switch (rewrite.bare(value).*) {
             .string_literal => true,
             // A program can bind 2.5 where the others are integers, and means it.
@@ -298,7 +304,7 @@ const Shared = struct {
             return if (is_same) false else error.TypesDiffer;
         }
         // All of these are texts.
-        if (target.column_type == .text) return false;
+        if (target.column_type == .text) return target.hasCharacters() and !from.hasCharacters();
         return from.column_type != target.column_type;
     }
 
@@ -339,7 +345,7 @@ const Shared = struct {
         for (types, left, right, both) |*to, a, b, column| {
             _ = try differs(a.type, column.type);
             _ = try differs(b.type, column.type);
-            to.* = withoutLimits(column.type).toAst();
+            to.* = withoutLength(column.type).toAst();
         }
         try self.sets.put(self.arena, operation, types);
     }
@@ -1064,7 +1070,7 @@ const Typing = struct {
         if (inner.* != .bind_parameter) return;
         if (inner.bind_parameter >= self.parameters.len) return;
         const parameter = &self.parameters[inner.bind_parameter];
-        if (!isTyped(parameter.*)) parameter.* = withoutLimits(target);
+        if (!isTyped(parameter.*)) parameter.* = withoutLength(target);
     }
 
     fn typesOf(
@@ -1276,11 +1282,12 @@ const Typing = struct {
         var conditions: std.ArrayList(*const Expr) = .empty;
         var results: std.ArrayList(*const Expr) = .empty;
         if (case.operand) |operand| try conditions.append(arena, operand);
+        // PostgreSQL begins with this one too, which matters for a CHAR beside a TEXT.
+        if (case.else_expr) |result| try results.append(arena, result);
         for (case.when_clauses) |when| {
             try conditions.append(arena, when.condition);
             try results.append(arena, when.result);
         }
-        if (case.else_expr) |result| try results.append(arena, result);
         _ = try self.oneType(conditions.items, scope);
         return self.sharedType(results.items, scope);
     }
@@ -1445,7 +1452,7 @@ const Typing = struct {
         try checkComparable(left, right);
         if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
         for (args) |arg| try self.give(arg, target);
-        return withoutLimits(target);
+        return notVarchar(withoutLimits(target));
     }
 
     const setting_functions = std.StaticStringMap([]const ColumnType).initComptime(.{
@@ -1495,7 +1502,7 @@ const Typing = struct {
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {
             .common => unreachable,
-            .first => first,
+            .first => if (isExtreme(lower)) notVarchar(first) else first,
             .rounded => if (types.len > 1)
                 plain(.numeric)
             else if (first.column_type == .integer)
@@ -1503,7 +1510,7 @@ const Typing = struct {
             else
                 first,
             .average => switch (first.column_type) {
-                .real, .interval, .untyped => withoutLimits(first),
+                .real, .interval, .untyped => plain(first.column_type),
                 else => plain(.numeric),
             },
             .second => if (types.len > 1) types[1] else untyped,
@@ -1548,24 +1555,44 @@ fn isNumber(column_type: ColumnType) bool {
 }
 
 fn arrayOf(element: Target) Target {
-    const is_integer = element.column_type == .integer;
+    const inner = withoutLimits(element);
     return .{ .column_type = .array, .modifier = .{
-        .element = element.column_type,
-        .precision = if (is_integer) element.modifier.precision else 0,
-        .enumeration = element.modifier.enumeration,
+        .element = inner.column_type,
+        .length = inner.modifier.length,
+        .precision = inner.modifier.precision,
+        .enumeration = inner.modifier.enumeration,
     } };
 }
 
-/// How many bytes an INTEGER has says which type it is, and is no limit here.
+/// How many bytes an INTEGER has says which type it is, and is no limit here. The length of a CHAR
+/// is the least that a client gets.
 fn withoutLimits(target: Target) Target {
     return .{
         .column_type = target.column_type,
         .modifier = .{
             .element = target.modifier.element,
-            .precision = if (target.hasIntegers()) target.modifier.precision else 0,
+            .length = if (target.hasCharacters()) target.modifier.length else 0,
+            .precision = if (target.hasNamedPrecision()) target.modifier.precision else 0,
             .enumeration = target.modifier.enumeration,
         },
     };
+}
+
+/// The type for a text or a parameter that stands beside a value of the type.
+fn withoutLength(target: Target) Target {
+    var result = withoutLimits(target);
+    result.modifier.length = 0;
+    return result;
+}
+
+/// PostgreSQL compares a VARCHAR as a TEXT, and what the comparison gives is one.
+fn notVarchar(target: Target) Target {
+    const is_varchar = target.column_type == .text and !target.hasCharacters();
+    return if (is_varchar) plain(.text) else target;
+}
+
+fn isExtreme(name: []const u8) bool {
+    return std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max");
 }
 
 fn elementOf(array: Target) Target {
@@ -1581,14 +1608,18 @@ fn joinedArray(a: Target, b: Target) Target {
 
 /// The type of a place where values of both types can be.
 fn common(a: Target, b: Target) Target {
-    if (!isTyped(a)) return b;
-    if (!isTyped(b) or std.meta.eql(a, b)) return a;
+    if (std.meta.eql(a, b)) return a;
+    if (!isTyped(a)) return if (b.hasCharacters()) withoutLength(b) else b;
+    if (!isTyped(b)) return if (a.hasCharacters()) withoutLength(a) else a;
     if (a.hasIntegers() and b.hasIntegers() and a.column_type == b.column_type) {
         const is_wider = a.modifier.precision == 0 or
             (b.modifier.precision != 0 and a.modifier.precision > b.modifier.precision);
         return if (is_wider) a else b;
     }
-    if (a.column_type == b.column_type) return withoutLimits(a);
+    if (a.column_type == b.column_type) {
+        // A REAL is a DOUBLE PRECISION beside one. Of two texts, the first one says what both are.
+        return if (b.column_type == .real and b.modifier.precision == 0) b else withoutLength(a);
+    }
     if (isNumber(a.column_type) and isNumber(b.column_type)) {
         for ([_]ColumnType{ .real, .numeric }) |wider| {
             if (a.column_type == wider or b.column_type == wider) return plain(wider);

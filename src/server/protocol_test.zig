@@ -1061,6 +1061,28 @@ test "a parameter has the type of its argument" {
     );
 }
 
+test "a CHAR has spaces at its end for a client" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (c CHAR(4), v VARCHAR(4), x VARCHAR, a CHAR(2)[], r REAL)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES ('ab', 'ab', 'ab', '{a,bc}', 1.5), ('가', 'b ', 'b ', '{}', 2)
+        \\=> C INSERT 0 2 ; Z I
+        \\Q SELECT *, max(c) OVER () AS m, c::TEXT AS t, c || '.' AS j, '' AS e FROM t
+        \\=> T c:1042 v:1043 x:1043 a:1014 r:701 m:1042 t:25 j:25 e:25 ; D
+        \\.. ab  |ab|ab|{"a ",bc}|1.5|가   |ab|ab.| ; D 가   |b |b |{}|2|가   |가|가.| ; C
+        \\.. SELECT 2 ; Z I
+        \\P ~SELECT c, a FROM t WHERE c = $1 OR v = $2~
+        \\D S
+        \\B ~~~ab  ,ab  ~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t 1042 1043 ; T c:1042 a:1014 ; 2 ; T c:1042:b a:1014:b ; D
+        \\.. x61622020|x0000000100000000000004120000000200000001000000026120000000026263 ; C
+        \\.. SELECT 1 ; Z I
+    );
+}
+
 test "a client gets the values of an enum as texts, and sends them so" {
     try expectTranscript(
         \\Q CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (id INTEGER, m mood, a mood[])

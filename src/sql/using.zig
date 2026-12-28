@@ -197,7 +197,7 @@ fn withType(planner: *Planner, side: Side, shared: ValueType) PlanError!*const E
     if (side.column.col_type == shared) return side.value;
     const target: ast.DataType = switch (shared) {
         .numeric => .type_numeric,
-        .real => .type_real,
+        .real => .type_double,
         .timestamp => .type_timestamp,
         .timestamptz => .type_timestamptz,
         else => return side.value,

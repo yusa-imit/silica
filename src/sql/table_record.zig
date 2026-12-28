@@ -30,6 +30,7 @@ const IndexInfo = catalog.IndexInfo;
 const IndexState = catalog.IndexState;
 const IndexType = catalog.IndexType;
 const TableInfo = catalog.TableInfo;
+const TypeModifier = catalog.TypeModifier;
 
 const versioned_mark = 0xffff;
 const version_now = 4;
@@ -88,7 +89,7 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
 
 /// The bytes for the types that are a `ColumnType` and something more. The others are the number of
 /// their `ColumnType`.
-const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14 };
+const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14, character = 0x15 };
 
 fn typeByte(column: *const ColumnInfo) u8 {
     if (column.column_type == .integer) switch (column.modifier.precision) {
@@ -97,6 +98,10 @@ fn typeByte(column: *const ColumnInfo) u8 {
         4 => return @backingInt(TypeByte.integer),
         else => unreachable,
     };
+    const is_text = column.column_type == .text;
+    if (is_text and column.modifier.precision == TypeModifier.character) {
+        return @backingInt(TypeByte.character);
+    }
     return @backingInt(column.column_type);
 }
 
@@ -343,10 +348,11 @@ const Record = struct {
     fn takeType(self: *Record, column: *ColumnInfo) Error!void {
         const byte = try self.in.takeByte();
         if (std.enums.fromInt(TypeByte, byte)) |found| {
-            column.column_type = .integer;
+            column.column_type = if (found == .character) .text else .integer;
             column.modifier.precision = switch (found) {
                 .integer => 4,
                 .smallint => 2,
+                .character => TypeModifier.character,
             };
         } else {
             column.column_type = std.enums.fromInt(ColumnType, byte) orelse

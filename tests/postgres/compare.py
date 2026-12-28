@@ -142,15 +142,20 @@ def field(text):
     return format(number, "f") if abs(number.adjusted()) < 40 else str(number)
 
 
+def without_padding(value):
+    """A CHAR(4) of PostgreSQL has spaces at its end. Silica only gives them to a client."""
+    return value.rstrip(" ") if len(value) == 4 else value
+
+
 def is_close(a, b):
-    """Whether two rows are the same but for the last digits of a REAL."""
+    """Whether two rows are the same but for the last digits of a REAL, and the end of a CHAR."""
     if a == b:
         return True
     fields_a, fields_b = a.split("|"), b.split("|")
     if len(fields_a) != len(fields_b):
         return False
     for x, y in zip(fields_a, fields_b):
-        if field(x) == field(y):
+        if field(x) == field(y) or x == without_padding(y):
             continue
         if not (NUMBER.fullmatch(x) and NUMBER.fullmatch(y)):
             return False

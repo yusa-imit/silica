@@ -5,13 +5,14 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const dump = @import("dump.zig");
 const table_record = @import("table_record.zig");
+const TypeModifier = @import("catalog.zig").TypeModifier;
 
 const expectOutcomes = @import("constraint_name_test.zig").expectOutcomes;
 const Session = @import("answer_test.zig").Session;
 const Writer = std.Io.Writer;
 
 /// `answer` is what `pg_typeof` says.
-fn expectTypes(session: *Session, answer: []const u8, expressions: []const []const u8) !void {
+pub fn expectTypes(session: *Session, answer: []const u8, expressions: []const []const u8) !void {
     var failed: usize = 0;
     for (expressions) |expression| {
         var arena: ast.AstArena = .init(std.testing.allocator);
@@ -51,7 +52,15 @@ fn writeType(out: *Writer, target: cast.Target) !void {
         .integer => for (dump.integerName(target.modifier.precision)) |letter| {
             try out.writeByte(std.ascii.toLower(letter));
         },
-        .real => try out.writeAll("double precision"),
+        .text => try out.writeAll(switch (target.modifier.precision) {
+            TypeModifier.varchar => "character varying",
+            TypeModifier.character => "character",
+            else => "text",
+        }),
+        .real => {
+            const is_real = target.modifier.precision == TypeModifier.real;
+            try out.writeAll(if (is_real) "real" else "double precision");
+        },
         else => |other| try out.writeAll(@tagName(other)),
     }
 }
@@ -199,7 +208,6 @@ test "the types of expressions" {
     });
     try expectTypes(&session, "double precision", &.{
         "i + r",
-        "sum(r)",
         "avg(r)",
         "percentile_cont(0.5) WITHIN GROUP (ORDER BY i)",
         "cume_dist() OVER (ORDER BY i)",
