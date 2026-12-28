@@ -765,7 +765,7 @@ const Call = struct {
         switch (kind) {
             .function => try system_text.writeFunction(out, snapshot, function),
             .function_arguments => {
-                try system_text.writeParameters(out, snapshot, function.parameters);
+                try system_text.writeParameters(out, snapshot, function.declared, .others);
             },
             .function_result => try system_text.writeResult(out, snapshot, function),
             else => unreachable, // `answer` calls it for these.

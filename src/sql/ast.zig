@@ -16,6 +16,8 @@ pub const Name = struct {
     name: []const u8,
     /// Optional table/schema prefix (e.g., "t1" in "t1.id")
     prefix: ?[]const u8 = null,
+    /// Written as `(prefix).name`. The prefix can also be a column that has a row.
+    is_field: bool = false,
 };
 
 /// SQL data type as declared in DDL.
@@ -279,6 +281,8 @@ pub const TableRef = union(enum) {
         /// Column name aliases from AS t(col1, col2) syntax. When non-empty, overrides default
         /// names.
         column_names: []const []const u8 = &.{},
+        /// The columns of the rows of a function that a user has made. Empty for the others.
+        columns: []const FunctionParam = &.{},
     },
     /// VALUES table expression in FROM clause:
     /// (VALUES (r1c1, r1c2), (r2c1, r2c2)) AS alias(col1, col2)
@@ -342,6 +346,7 @@ const no_name = "?column?";
 fn ownName(expr: *const Expr) ?[]const u8 {
     return switch (expr.*) {
         .column_ref => |name| name.name,
+        .field => |field| field.name,
         .function_call => |call| if (call.is_operator) null else call.written orelse call.name,
         .window_function => |call| call.name,
         .ordered_set_agg => |call| call.name,
@@ -448,6 +453,8 @@ pub const Expr = union(enum) {
         order_by: []const OrderByItem = &.{},
         /// The statement has an operator here, such as `array || element`.
         is_operator: bool = false,
+        /// A function of the user that gives any number of rows.
+        is_set: bool = false,
         /// The name in the statement, if it is not `name` that does what it says.
         written: ?[]const u8 = null,
     },
@@ -545,6 +552,8 @@ pub const Expr = union(enum) {
     },
     /// ROW(expr, expr, ...) or (expr, expr, ...) — row value constructor (SQL:2003)
     row_constructor: []const *const Expr,
+    /// `(row).name`, for a row that is no table.
+    field: struct { row: *const Expr, name: []const u8 },
 
     /// A row whose fields have names. `names` is as in record.zig.
     record: struct { names: []const u8, values: []const *const Expr },
@@ -1264,25 +1273,55 @@ pub const AlterDomainStmt = struct {
     };
 };
 
+/// Whether a parameter of a function gets a value from the call, and gives one back. The numbers
+/// are in the catalog.
+pub const ParameterMode = enum(u8) {
+    in = 0,
+    out = 1,
+    inout = 2,
+    /// An array of all values that a call has from this place on.
+    variadic = 3,
+    /// A column of RETURNS TABLE.
+    table = 4,
+
+    /// Whether a call has a value for it.
+    pub fn isInput(self: ParameterMode) bool {
+        return self != .out and self != .table;
+    }
+
+    /// Whether the result has a column for it.
+    pub fn isOutput(self: ParameterMode) bool {
+        return self == .out or self == .inout or self == .table;
+    }
+};
+
 /// Function parameter definition.
 pub const FunctionParam = struct {
     /// Empty if it has none.
     name: []const u8,
     type: TypeName,
+    mode: ParameterMode = .in,
     /// Empty if a call has to give a value.
     default_sql: []const u8 = "",
 };
 
-/// What stands behind RETURNS.
-pub const FunctionReturn = union(enum) {
-    scalar: TypeName,
-    /// TABLE (name type, ...)
-    table: []const FunctionParam,
-    /// SETOF type
-    setof: TypeName,
-    /// void
-    nothing,
-    trigger,
+/// What a function gives, which RETURNS says, or the OUT parameters.
+pub const FunctionReturn = struct {
+    /// Any number of rows, and not one.
+    is_set: bool = false,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        value: TypeName,
+        /// A row of this table.
+        row: []const u8,
+        /// A row with the columns of the OUT parameters. If there are none, a call says which
+        /// columns it has.
+        record,
+        /// void
+        nothing,
+        trigger,
+    };
 };
 
 /// Function volatility category.
@@ -1295,6 +1334,7 @@ pub const FunctionVolatility = enum {
 /// CREATE FUNCTION statement.
 pub const CreateFunctionStmt = struct {
     name: []const u8,
+    /// All of them, and the columns of RETURNS TABLE behind them.
     parameters: []const FunctionParam = &.{},
     returns: FunctionReturn,
     language: []const u8,

@@ -131,3 +131,15 @@ test "the name of a table is a row of it" {
 test "rows of tables in all places" {
     try expectAnswers("whole_row_places");
 }
+
+test "functions in SQL that give rows" {
+    try expectAnswers("set_function");
+}
+
+test "functions in PL/pgSQL that give rows" {
+    try expectAnswers("plpgsql_set");
+}
+
+test "functions that give rows in all places" {
+    try expectAnswers("set_function_places");
+}

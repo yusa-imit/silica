@@ -1634,6 +1634,18 @@ pub fn evalExpr(
             return evalRecord(io, allocator, record.names, record.values, row, catalog);
         },
 
+        .field => |field| {
+            const value = try evalExpr(io, allocator, field.row, row, catalog);
+            defer value.free(allocator);
+            if (value == .null_value) return .null_value;
+            if (value != .record) return error.TypeError;
+            var names = value.record.fieldNames();
+            for (value.record.values) |own| {
+                if (std.mem.eql(u8, names.next(), field.name)) return own.dupe(allocator);
+            }
+            return error.ColumnNotFound;
+        },
+
         .array_subscript => |subscript| {
             const array = try evalExpr(io, allocator, subscript.array, row, catalog);
             defer array.free(allocator);

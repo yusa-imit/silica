@@ -207,7 +207,7 @@ test "an error in a function is an error of the statement" {
     try session.expectError(error.InvalidValue, "SELECT part('abc')");
     try session.expectError(error.TypeError, "SELECT part(t) FROM n");
     try session.expectError(error.TypeError, "SELECT number(x) FROM n");
-    try session.expectError(error.TypeError, "SELECT part(1, 2)");
+    try session.expectError(error.ParseError, "SELECT part(1, 2)");
     try session.expectError(error.DivisionByZero, "SELECT id FROM n WHERE part(id - 1) = 1");
     try session.expectError(error.DivisionByZero, "UPDATE n SET x = part(0)");
     try session.expectError(

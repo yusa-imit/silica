@@ -3,8 +3,8 @@
 //! Numbers are little-endian, and a text has its length (u32) before it.
 //!
 //!   0xffff: u16, version: u8, flags: u8, language, body
-//!   count: u16, parameters: name, type, DEFAULT
-//!   kind of the result: u8, and its type, or count: u16, columns: name, type
+//!   count: u16, parameters: mode: u8, name, type, DEFAULT
+//!   whether the result is a set: u8, its kind: u8, and its type, or the name of its table
 //!
 //! A type has the number of its `ColumnType`, the bytes of its modifier, and its name if the user
 //! has made it. Older records begin with the number of their parameters, and their types are only
@@ -23,7 +23,12 @@ const TypeModifier = catalog.TypeModifier;
 
 pub const StoredFunction = struct {
     name: []const u8,
+    /// Those that a call has a value for.
     parameters: []const Parameter,
+    /// The columns of the result that have a name: OUT and INOUT, or those of RETURNS TABLE.
+    outputs: []const Parameter = &.{},
+    /// All of them, in the order of the statement.
+    declared: []const Parameter,
     result: Result,
     language: Language,
     /// The name of the language in the statement.
@@ -36,9 +41,19 @@ pub const StoredFunction = struct {
     /// like a subquery.
     has_statements: bool = false,
 
-    /// Whether it can stand in an expression, where it gives one value.
-    pub fn givesValue(self: *const StoredFunction) bool {
-        return self.result == .value or self.result == .nothing;
+    /// Whether it gives rows with columns of their own, and not values of one type.
+    pub fn givesRows(self: *const StoredFunction) bool {
+        return self.result.kind == .row or self.result.kind == .record;
+    }
+
+    /// Whether the statement has RETURNS TABLE.
+    pub fn hasTable(self: *const StoredFunction) bool {
+        return self.outputs.len > 0 and self.outputs[0].mode == .table;
+    }
+
+    pub fn isVariadic(self: *const StoredFunction) bool {
+        const count = self.parameters.len;
+        return count > 0 and self.parameters[count - 1].mode == .variadic;
     }
 
     /// Whether a call can change rows, and sees what the statement around it has done so far.
@@ -70,21 +85,28 @@ pub const Parameter = struct {
     /// Empty if it has none.
     name: []const u8,
     type: cast.Target,
+    mode: ast.ParameterMode = .in,
     /// Empty if a call has to give a value.
     default_sql: []const u8 = "",
 };
 
 /// What a function gives.
-pub const Result = union(enum) {
-    value: cast.Target,
-    /// Any number of values.
-    values: cast.Target,
-    /// Any number of rows.
-    rows: []const Parameter,
-    /// RETURNS void. It is NULL in an expression.
-    nothing,
-    /// RETURNS trigger. Only a trigger can call it.
-    trigger,
+pub const Result = struct {
+    /// Any number of rows, and not one.
+    is_set: bool = false,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        value: cast.Target,
+        /// A row of the table with this name.
+        row: []const u8,
+        /// A row with the columns of `outputs`. If there are none, a call says which it has.
+        record,
+        /// RETURNS void. It is NULL in an expression.
+        nothing,
+        /// RETURNS trigger. Only a trigger can call it.
+        trigger,
+    };
 };
 
 const mark = 0xffff;
@@ -97,7 +119,7 @@ const Flags = packed struct(u8) {
 };
 
 /// The kinds of `Result`, as a record has them.
-const ResultByte = enum(u8) { value, rows, values, nothing, trigger };
+const ResultByte = enum(u8) { value, row, record, nothing, trigger };
 
 // ── Writing ──
 
@@ -134,28 +156,20 @@ fn writeRecord(
     try writeText(out, stmt.body);
     try out.writeInt(u16, try count16(stmt.parameters.len), .little);
     for (stmt.parameters) |*parameter| {
+        try out.writeByte(@backingInt(parameter.mode));
         try writeText(out, parameter.name);
         try writeType(out, .fromAst(parameter.type.data_type, parameter.type.modifier));
         try writeText(out, parameter.default_sql);
     }
-    const kind: ResultByte = switch (stmt.returns) {
-        .scalar => .value,
-        .setof => .values,
-        .table => .rows,
-        .nothing => .nothing,
-        .trigger => .trigger,
+    try out.writeByte(@intFromBool(stmt.returns.is_set));
+    const kind: ResultByte = switch (stmt.returns.kind) {
+        inline else => |_, tag| @field(ResultByte, @tagName(tag)),
     };
     try out.writeByte(@backingInt(kind));
-    switch (stmt.returns) {
-        .scalar, .setof => |own| try writeType(out, .fromAst(own.data_type, own.modifier)),
-        .table => |columns| {
-            try out.writeInt(u16, try count16(columns.len), .little);
-            for (columns) |*column| {
-                try writeText(out, column.name);
-                try writeType(out, .fromAst(column.type.data_type, column.type.modifier));
-            }
-        },
-        .nothing, .trigger => {},
+    switch (stmt.returns.kind) {
+        .value => |own| try writeType(out, .fromAst(own.data_type, own.modifier)),
+        .row => |table| try writeText(out, table),
+        .record, .nothing, .trigger => {},
     }
 }
 
@@ -190,12 +204,64 @@ pub fn read(
         function.* = try in.readNew(types);
     }
     function.name = name;
+    try finish(arena, function);
+    return function;
+}
+
+/// What `read` gives for the record of the statement. `arena` owns it.
+pub fn ofStatement(
+    arena: Allocator,
+    stmt: *const ast.CreateFunctionStmt,
+) Allocator.Error!*StoredFunction {
+    const declared = try arena.alloc(Parameter, stmt.parameters.len);
+    for (declared, stmt.parameters) |*to, *from| to.* = .{
+        .name = from.name,
+        .type = .fromAst(from.type.data_type, from.type.modifier),
+        .mode = from.mode,
+        .default_sql = from.default_sql,
+    };
+    const function = try arena.create(StoredFunction);
+    function.* = .{
+        .name = stmt.name,
+        .parameters = &.{},
+        .declared = declared,
+        .result = .{ .is_set = stmt.returns.is_set, .kind = switch (stmt.returns.kind) {
+            .value => |own| .{ .value = .fromAst(own.data_type, own.modifier) },
+            .row => |table| .{ .row = table },
+            .record => .record,
+            .nothing => .nothing,
+            .trigger => .trigger,
+        } },
+        .language = .of(stmt.language),
+        .language_name = stmt.language,
+        .body = stmt.body,
+        .volatility = stmt.volatility,
+        .is_strict = stmt.is_strict,
+    };
+    try finish(arena, function);
+    return function;
+}
+
+/// Sets what follows from the rest.
+fn finish(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
+    try setParameters(arena, function);
     function.has_statements = switch (function.language) {
-        .sql => sql_function.hasStatements(function.body, function.volatility),
+        .sql => function.result.is_set or function.givesRows() or
+            sql_function.hasStatements(function.body, function.volatility),
         .plpgsql => true,
         .unknown => false,
     };
-    return function;
+}
+
+fn setParameters(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
+    var inputs: std.ArrayList(Parameter) = .empty;
+    var outputs: std.ArrayList(Parameter) = .empty;
+    for (function.declared) |parameter| {
+        if (parameter.mode.isInput()) try inputs.append(arena, parameter);
+        if (parameter.mode.isOutput()) try outputs.append(arena, parameter);
+    }
+    function.parameters = inputs.items;
+    function.outputs = outputs.items;
 }
 
 const Reader = struct {
@@ -210,24 +276,25 @@ const Reader = struct {
         const flags: Flags = @bitCast(try self.number(u8));
         const language_name = try self.text(u32);
         const body = try self.text(u32);
-        const parameters = try self.arena.alloc(Parameter, try self.number(u16));
-        for (parameters) |*parameter| parameter.* = .{
+        const declared = try self.arena.alloc(Parameter, try self.number(u16));
+        for (declared) |*parameter| parameter.* = .{
+            .mode = try self.oneOf(ast.ParameterMode),
             .name = try self.text(u32),
             .type = try self.target(types),
             .default_sql = try self.text(u32),
         };
-        const kind = std.enums.fromInt(ResultByte, try self.number(u8)) orelse
-            return error.InvalidSchemaData;
+        const is_set = try self.number(u8) != 0;
         return .{
             .name = "",
-            .parameters = parameters,
-            .result = switch (kind) {
+            .parameters = &.{},
+            .declared = declared,
+            .result = .{ .is_set = is_set, .kind = switch (try self.oneOf(ResultByte)) {
                 .value => .{ .value = try self.target(types) },
-                .values => .{ .values = try self.target(types) },
-                .rows => .{ .rows = try self.columns(types) },
+                .row => .{ .row = try self.text(u32) },
+                .record => .record,
                 .nothing => .nothing,
                 .trigger => .trigger,
-            },
+            } },
             .language = .of(language_name),
             .language_name = language_name,
             .body = body,
@@ -240,18 +307,12 @@ const Reader = struct {
         };
     }
 
-    fn columns(self: *Reader, types: anytype) ![]const Parameter {
-        const result = try self.arena.alloc(Parameter, try self.number(u16));
-        for (result) |*column| column.* = .{
-            .name = try self.text(u32),
-            .type = try self.target(types),
-        };
-        return result;
+    fn oneOf(self: *Reader, comptime Kind: type) Error!Kind {
+        return std.enums.fromInt(Kind, try self.number(u8)) orelse error.InvalidSchemaData;
     }
 
     fn target(self: *Reader, types: anytype) !cast.Target {
-        const column_type = std.enums.fromInt(catalog.ColumnType, try self.number(u8)) orelse
-            return error.InvalidSchemaData;
+        const column_type = try self.oneOf(catalog.ColumnType);
         var modifier: TypeModifier = try .fromBytes(self.rest);
         self.rest = self.rest[TypeModifier.size..];
         try types.addOwnType(&modifier, try self.text(u32));
@@ -260,44 +321,49 @@ const Reader = struct {
 
     /// The record of Silica 2.0.
     fn readOld(self: *Reader) Error!StoredFunction {
-        const parameters = try self.arena.alloc(Parameter, try self.number(u16));
-        for (parameters) |*parameter| parameter.* = .{
+        var declared: std.ArrayList(Parameter) = .empty;
+        for (0..try self.number(u16)) |_| try declared.append(self.arena, .{
             .name = try self.text(u16),
             .type = try self.oldType(),
-        };
+        });
         const result: Result = switch (try self.number(u8)) {
-            0 => .{ .value = try self.oldType() },
+            0 => .{ .kind = .{ .value = try self.oldType() } },
             1 => rows: {
-                const own = try self.arena.alloc(Parameter, try self.number(u16));
-                for (own) |*column| {
+                const count = try self.number(u16);
+                for (0..count) |_| {
                     const name = try self.text(u16);
                     _ = try self.number(u8); // Whether it has a type.
-                    column.* = .{ .name = name, .type = try self.oldType() };
+                    try declared.append(self.arena, .{
+                        .name = name,
+                        .type = try self.oldType(),
+                        .mode = .table,
+                    });
                 }
-                break :rows .{ .rows = own };
+                if (count == 0) return error.InvalidSchemaData;
+                // SAFETY: the loop has added one.
+                const last = declared.last().?;
+                const kind: Result.Kind = if (count == 1) .{ .value = last.type } else .record;
+                break :rows .{ .is_set = true, .kind = kind };
             },
-            2 => .{ .values = try self.oldType() },
+            2 => .{ .is_set = true, .kind = .{ .value = try self.oldType() } },
             else => return error.InvalidSchemaData,
         };
         const language_name = try self.text(u16);
         const body = try self.text(u32);
-        const volatility = std.enums.fromInt(ast.FunctionVolatility, try self.number(u8)) orelse
-            return error.InvalidSchemaData;
         return .{
             .name = "",
-            .parameters = parameters,
+            .parameters = &.{},
+            .declared = declared.items,
             .result = result,
             .language = .of(language_name),
             .language_name = language_name,
             .body = body,
-            .volatility = volatility,
+            .volatility = try self.oneOf(ast.FunctionVolatility),
         };
     }
 
     fn oldType(self: *Reader) Error!cast.Target {
-        const data_type = std.enums.fromInt(ast.DataType, try self.number(u8)) orelse
-            return error.InvalidSchemaData;
-        return .fromAst(data_type, .{});
+        return .fromAst(try self.oneOf(ast.DataType), .{});
     }
 
     fn number(self: *Reader, comptime T: type) Error!T {
@@ -334,14 +400,13 @@ test "a record gives the function back" {
         .parameters = &.{
             .{ .name = "", .type = .{ .data_type = .type_text } },
             .{ .name = "n", .type = .{ .data_type = .type_integer }, .default_sql = "5" },
-        },
-        .returns = .{ .table = &.{
-            .{ .name = "id", .type = .{ .data_type = .type_integer } },
-            .{ .name = "tags", .type = .{
+            .{ .name = "id", .type = .{ .data_type = .type_integer }, .mode = .table },
+            .{ .name = "tags", .mode = .table, .type = .{
                 .data_type = .type_array,
                 .modifier = .{ .element = .type_text },
             } },
-        } },
+        },
+        .returns = .{ .is_set = true, .kind = .record },
         .language = "plpgsql",
         .body = "BEGIN END",
         .volatility = .stable,
@@ -356,8 +421,11 @@ test "a record gives the function back" {
     try testing.expect(found.is_strict);
     try testing.expectEqualStrings("5", found.parameters[1].default_sql);
     try testing.expectEqual(1, found.requiredCount());
-    try testing.expectEqual(.array, found.result.rows[1].type.column_type);
-    try testing.expectEqual(.text, found.result.rows[1].type.modifier.element);
+    try testing.expectEqual(2, found.parameters.len);
+    try testing.expectEqual(4, found.declared.len);
+    try testing.expectEqual(.array, found.outputs[1].type.column_type);
+    try testing.expectEqual(.text, found.outputs[1].type.modifier.element);
+    try testing.expect(found.result.is_set and found.result.kind == .record);
     for (0..record.len) |len| {
         const cut = read(arena, NoTypes{}, "pick", record[0..len]);
         try testing.expectError(error.InvalidSchemaData, cut);
@@ -372,7 +440,7 @@ test "a record of Silica 2.0 has only the numbers of the types" {
         [_]u8{ 5, 0, 0, 0 } ++ "x + 1".* ++ [_]u8{0};
     const found = try read(arena_state.allocator(), NoTypes{}, "next", &record);
     try testing.expectEqualStrings("x", found.parameters[0].name);
-    try testing.expectEqual(.integer, found.result.value.column_type);
+    try testing.expectEqual(.integer, found.result.kind.value.column_type);
     try testing.expectEqual(Language.sql, found.language);
     try testing.expectEqualStrings("x + 1", found.body);
     try testing.expectEqual(ast.FunctionVolatility.immutable, found.volatility);

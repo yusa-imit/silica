@@ -823,7 +823,7 @@ const SelectPlan = struct {
         pub fn expr(self: *SetReader, from: *const Expr) Error!*const Expr {
             const inner = try rewrite.children(self.select.arena, self, from);
             if (inner.* != .function_call) return inner;
-            if (set_function.find(inner.function_call.name) == null) return inner;
+            if (!set_function.isSet(&inner.function_call)) return inner;
             return self.select.addSet(self.calls, inner);
         }
     };
@@ -879,7 +879,10 @@ const SelectPlan = struct {
                 if (set.depth != depth) continue;
                 const call = set.source.function_call;
                 try calls.append(self.arena, .{
-                    .function_name = try std.ascii.allocLowerString(self.arena, call.name),
+                    .function_name = if (call.is_set)
+                        call.name
+                    else
+                        try std.ascii.allocLowerString(self.arena, call.name),
                     .args = call.args,
                 });
                 try names.append(self.arena, set.slot.column_ref.name);
@@ -1349,9 +1352,9 @@ pub fn contains(call: Call, expr: *const Expr) bool {
 
         pub fn holds(context: @This(), inner: *const Expr) ?bool {
             const is_call = switch (inner.*) {
-                .function_call => |function| switch (context.call) {
+                .function_call => |*function| switch (context.call) {
                     .aggregate => planner_mod.aggFuncFromName(function.name) != null,
-                    .set => set_function.find(function.name) != null,
+                    .set => set_function.isSet(function),
                     .window => false,
                 },
                 .ordered_set_agg => context.call == .aggregate,

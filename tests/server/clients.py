@@ -483,7 +483,7 @@ def check_copy(server):
             expect(client.query("SELECT count(*) FROM c"), [("2",)])
 
 
-def run_psql(server, script, options=("-A", "-t")):
+def run_psql(server, script, options=("-A", "-t"), messages=""):
     answer = subprocess.run(
         ["psql", "-X", *options, "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]
         + ["-p", str(server.port), "-U", "tester", "test"],
@@ -492,13 +492,35 @@ def run_psql(server, script, options=("-A", "-t")):
         text=True,
         timeout=60,
     )
-    expect((answer.returncode, answer.stderr), (0, ""))
+    expect((answer.returncode, answer.stderr), (0, messages))
     return answer.stdout
 
 
 def check_psql(server):
     script = "CREATE TABLE q (n INTEGER);\nINSERT INTO q VALUES (1), (2);\nSELECT sum(n) FROM q;\n"
     expect(run_psql(server, script), "CREATE TABLE\nINSERT 0 2\n3\n")
+
+
+def check_functions(server):
+    """A function that gives rows gives its messages too, and takes parameters."""
+    create = """
+        CREATE FUNCTION count_to(last INTEGER) RETURNS TABLE (n INTEGER, name TEXT)
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE NOTICE 'up to %', last;
+            RETURN QUERY SELECT i, 'number ' || i FROM generate_series(1, last) i;
+        END $$;
+    """
+    run_psql(server, create)
+    calls = "SELECT * FROM count_to(2);\nSELECT (count_to(1)).name;\n"
+    messages = "NOTICE:  up to 2\nNOTICE:  up to 1\n"
+    expect(run_psql(server, calls, messages=messages), "1|number 1\n2|number 2\nnumber 1\n")
+    with server.connect() as client:
+        client.query("SET client_min_messages = warning")
+        rows = client.query("SELECT * FROM count_to($1) WHERE n > $2", 3, 2)
+        expect(rows, [("3", "number 3")])
+        client.prepare("counted", "SELECT count(*) FROM count_to($1)")
+        expect(client.execute("counted", 5), [("5",)])
 
 
 def check_describe(server):
@@ -541,6 +563,9 @@ def check_dump(server):
         SELECT name, count(*) FROM authors_posts GROUP BY name ORDER BY name;
         SELECT id FROM posts WHERE search @@ to_tsquery('english', 'title & 7');
         INSERT INTO posts (person, title) VALUES (1, 'new') RETURNING id;
+        SELECT a.id, p.* FROM authors a, posts_of(a.id, 1) p ORDER BY a.id;
+        SELECT id, email FROM last_author();
+        SELECT * FROM count_authors('a@x', 'b@x', 'c@x');
     """
     answer = [
         "1|a@x|na\tme\\1|sad|1|2026-12-28 12:00:00+00|{a,\"b \\\"c\\\"\"}|{\"i\": 1}",
@@ -549,8 +574,13 @@ def check_dump(server):
         "|1",
         "7",
         "13",
+        "INSERT 0 1",
+        "1|1|title 1",
+        "2|3|title 3",
+        "2|b@x",
+        "2|2",
     ]
-    expect(run_psql(server, questions).splitlines()[:6], answer)
+    expect(run_psql(server, questions).splitlines(), answer)
     with tempfile.TemporaryDirectory() as directory:
         shell = subprocess.run(
             [server.silica_exe, "--mode", "plain", os.path.join(directory, "dump.db")],
@@ -714,6 +744,7 @@ CHECKS = [
     check_pipeline,
     check_copy,
     check_psql,
+    check_functions,
     check_describe,
     check_dump,
 ]

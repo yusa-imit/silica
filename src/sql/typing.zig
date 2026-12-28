@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const function_mod = @import("function.zig");
+const function_rows = @import("function_rows.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const analyzer = @import("analyzer.zig");
@@ -45,6 +46,8 @@ pub const Column = struct {
     /// Whether an outer join can have a row without one of that table.
     is_optional: bool = false,
     is_not_null: bool = false,
+    /// Those of the rows that a column has, if they are known.
+    fields: ?[]const Column = null,
 };
 
 pub const Description = struct {
@@ -96,6 +99,8 @@ pub const Error = Allocator.Error || error{
     InvalidLabel,
     /// A name is one of a column and of a variable, see `Variables.wrong_name`.
     AmbiguousVariable,
+    /// A row has no field with a name, see `WrongLabel`.
+    NoField,
 };
 
 /// Where the types come from.
@@ -760,13 +765,17 @@ const Scope = struct {
     }
 
     fn lookUp(self: *const Scope, name: ast.Name) ?Target {
+        return if (self.columnNamed(name)) |found| found.type else null;
+    }
+
+    fn columnNamed(self: *const Scope, name: ast.Name) ?*const Column {
         var scope: ?*const Scope = self;
         while (scope) |inner| : (scope = inner.outer) {
-            for (inner.columns) |column| {
-                if (name.prefix == null and column.is_shared) continue;
-                const table = name.prefix orelse column.table;
-                if (!std.mem.eql(u8, table, column.table)) continue;
-                if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
+            for (inner.columns) |*own| {
+                if (name.prefix == null and own.is_shared) continue;
+                const table = name.prefix orelse own.table;
+                if (!std.mem.eql(u8, table, own.table)) continue;
+                if (std.ascii.eqlIgnoreCase(name.name, own.name)) return own;
             }
         }
         return null;
@@ -1098,16 +1107,31 @@ const Typing = struct {
         for (items) |item| switch (item) {
             .all_columns => for (scope.columns) |column| {
                 if (column.is_shared) continue;
-                try columns.append(arena, .{ .name = column.name, .type = column.type });
+                try columns.append(arena, .{
+                    .name = column.name,
+                    .type = column.type,
+                    .fields = column.fields,
+                });
             },
             .table_all_columns => |table| for (scope.columns) |column| {
                 if (!std.mem.eql(u8, table, column.table)) continue;
-                try columns.append(arena, .{ .name = column.name, .type = column.type });
+                try columns.append(arena, .{
+                    .name = column.name,
+                    .type = column.type,
+                    .fields = column.fields,
+                });
             },
-            .expr => |output| try columns.append(arena, .{
-                .name = output.alias orelse ast.outputName(output.value),
-                .type = try self.typeOf(output.value, scope),
-            }),
+            .expr => |output| {
+                const target = try self.typeOf(output.value, scope);
+                try columns.append(arena, .{
+                    .name = output.alias orelse ast.outputName(output.value),
+                    .type = target,
+                    .fields = if (target.column_type == .record)
+                        try self.fieldsOf(output.value, scope)
+                    else
+                        null,
+                });
+            },
         };
         return columns.items;
     }
@@ -1237,6 +1261,9 @@ const Typing = struct {
                 return self.withTable(columns, subquery.alias, subquery.column_names);
             },
             .table_function => |function| {
+                if (function.columns.len > 0) {
+                    _ = try self.ownFunctionType(function.name, function.args, scope);
+                }
                 const arguments = try self.typesOf(function.args, scope);
                 return self.functionColumns(.{
                     .function_name = function.name,
@@ -1244,6 +1271,7 @@ const Typing = struct {
                     .alias = function.alias,
                     .with_ordinality = function.with_ordinality,
                     .column_names = function.column_names,
+                    .columns = function.columns,
                 }, arguments);
             },
             .values_table => |values| return self.valuesColumns(
@@ -1391,9 +1419,6 @@ const Typing = struct {
     ) Error![]const Column {
         const arena = self.arena.allocator();
         const table = scan.alias orelse scan.function_name;
-        if (try self.returnedColumns(scan.function_name)) |own| {
-            return self.withTable(own, table, scan.column_names);
-        }
         const names = try planner.tableFunctionColumns(arena, scan);
         const columns = try arena.alloc(Column, names.len);
         for (columns, names, 0..) |*column, name, i| {
@@ -1403,6 +1428,8 @@ const Typing = struct {
                 .name = name,
                 .type = if (is_ordinality)
                     plain(.integer)
+                else if (i < scan.columns.len)
+                    .fromAst(scan.columns[i].type.data_type, scan.columns[i].type.modifier)
                 else
                     rowFunctionType(scan.function_name, i, arguments),
             };
@@ -1410,25 +1437,26 @@ const Typing = struct {
         return columns;
     }
 
-    /// The columns of a function that a user has made, or null if it is not one.
-    fn returnedColumns(self: *Typing, name: []const u8) Error!?[]const Column {
-        const arena = self.arena.allocator();
-        const function = self.source.catalog.getFunction(name) catch return null;
-        switch (function.result) {
-            .value, .values => |target| {
-                const column = try arena.alloc(Column, 1);
-                column[0] = .{ .name = name, .type = target };
-                return column;
-            },
-            .rows => |own| {
-                const columns = try arena.alloc(Column, own.len);
-                for (columns, own) |*to, *column| {
-                    to.* = .{ .name = column.name, .type = column.type };
-                }
-                return columns;
-            },
-            .nothing, .trigger => return null,
+    /// The type of what a function of the user gives. The parameters of the statement among its
+    /// arguments get the types of its own.
+    fn ownFunctionType(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        _ = try self.typesOf(args, scope);
+        const function = self.source.catalog.getFunction(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else untyped;
+        const count = @min(args.len, function.parameters.len);
+        for (args[0..count], function.parameters[0..count]) |arg, *parameter| {
+            self.giveParameter(arg, parameter.type);
         }
+        return switch (function.result.kind) {
+            .value => |target| target,
+            .row, .record => plain(.record),
+            .nothing, .trigger => untyped,
+        };
     }
 
     // ── Expressions ──
@@ -1592,6 +1620,13 @@ const Typing = struct {
         name: ast.Name,
         scope: *const Scope,
     ) Error!Target {
+        if (name.is_field) {
+            const arena = self.arena;
+            const row = try arena.create(Expr, .{ .column_ref = .{ .name = name.prefix.? } });
+            const field = try arena.create(Expr, .{ .field = .{ .row = row, .name = name.name } });
+            if (self.shared) |shared| try shared.rows.put(shared.arena, expr, field);
+            return self.fieldType(row, name.name, scope);
+        }
         const is_star = std.mem.eql(u8, name.name, "*");
         const table = if (is_star) name.prefix else if (name.prefix == null) name.name else null;
         const columns = scope.columnsOf(table orelse return untyped);
@@ -1600,6 +1635,60 @@ const Typing = struct {
             try shared.rows.put(shared.arena, expr, try self.rowOf(table.?, columns));
         }
         return plain(.record);
+    }
+
+    /// The type of `(row).name`.
+    fn fieldType(
+        self: *Typing,
+        row: *const Expr,
+        name: []const u8,
+        scope: *const Scope,
+    ) Error!Target {
+        _ = try self.typeOf(row, scope);
+        for (try self.fieldsOf(row, scope) orelse return untyped) |*field| {
+            if (std.mem.eql(u8, field.name, name)) return field.type;
+        }
+        self.source.wrong_label.* = .{ .text = name, .type_name = "" };
+        return error.NoField;
+    }
+
+    /// The columns of a row, if the expression says which it has.
+    fn fieldsOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!?[]const Column {
+        const arena = self.arena.allocator();
+        switch (rewrite.bare(expr).*) {
+            .column_ref => |name| {
+                if (scope.columnNamed(name)) |found| return found.fields;
+                const is_star = std.mem.eql(u8, name.name, "*");
+                const table = (if (is_star) name.prefix else name.name) orelse return null;
+                var fields: std.ArrayList(Column) = .empty;
+                for (scope.columnsOf(table)) |*column| {
+                    if (std.mem.eql(u8, column.table, table)) try fields.append(arena, column.*);
+                }
+                return fields.items;
+            },
+            .function_call => |call| {
+                const functions = self.source.catalog;
+                const function = functions.getFunction(call.name) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else null;
+                if (!function.givesRows()) return null;
+                return function_rows.columnsOf(functions, arena, function) catch |err|
+                    if (err == error.OutOfMemory) error.OutOfMemory else null;
+            },
+            .row_constructor => |values| {
+                const fields = try arena.alloc(Column, values.len);
+                for (fields, values, 1..) |*field, value, number| field.* = .{
+                    .name = try std.fmt.allocPrint(arena, "f{d}", .{number}),
+                    .type = try self.typeOf(value, scope),
+                };
+                return fields;
+            },
+            .field => |field| {
+                const outer = try self.fieldsOf(field.row, scope) orelse return null;
+                for (outer) |*own| if (std.mem.eql(u8, own.name, field.name)) return own.fields;
+                return null;
+            },
+            else => return null,
+        }
     }
 
     /// The columns as a row, or NULL where an outer join has none.
@@ -1747,6 +1836,7 @@ const Typing = struct {
                 _ = try self.typesOf(record.values, scope);
                 return plain(.record);
             },
+            .field => |field| return self.fieldType(field.row, field.name, scope),
             else => {
                 try self.conditionTypes(expr, scope);
                 return plain(.boolean);
@@ -2137,9 +2227,7 @@ const Typing = struct {
         }
         if (system_function.find(lower)) |function| return self.catalogType(function, args, scope);
         const result = function_results.get(lower) orelse {
-            _ = try self.typesOf(args, scope);
-            const columns = try self.returnedColumns(name) orelse return untyped;
-            return if (columns.len > 0) columns[0].type else untyped;
+            return self.ownFunctionType(name, args, scope);
         };
         if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
         if (args.len == 2 and SharedPlaces.isNullIf(name)) return self.nullIfType(args, scope);

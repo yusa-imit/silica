@@ -41,6 +41,8 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 
 | Setting | Default | What it does |
 |---|---|---|
+| `check_function_bodies` | `on` | Whether CREATE FUNCTION reads the body and says what is wrong with it. The files of `pg_dump` and `.dump` switch it off, because a body can name tables that come later |
+| `client_min_messages` | `notice` | The lowest level of the messages that a client gets, such as those of RAISE |
 | `default_transaction_isolation` | `read committed` | The isolation level of a transaction that names none |
 | `default_transaction_read_only` | `off` | Whether a transaction that does not say so can only read |
 | `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit. For an [advisory lock](SQL_REFERENCE.md#advisory-locks) a session waits as long as it takes, unless this is not the default or the transaction has changed something |
@@ -69,9 +71,9 @@ how values are written.
 
 These are kept and shown, so that programs that set them can go on:
 
-`application_name`, `check_function_bodies`, `client_min_messages`, `default_table_access_method`,
-`default_tablespace`, `extra_float_digits`, `idle_in_transaction_session_timeout`, `jit`, `max_connections`,
-`row_security`, `search_path`, `statement_timeout`, `synchronous_commit`, `work_mem`, `xmloption`
+`application_name`, `default_table_access_method`, `default_tablespace`, `extra_float_digits`,
+`idle_in_transaction_session_timeout`, `jit`, `max_connections`, `row_security`, `search_path`,
+`statement_timeout`, `synchronous_commit`, `work_mem`, `xmloption`
 
 A commit waits for the disk whatever `synchronous_commit` says, policies are always applied, and a statement
 that takes long is not ended.

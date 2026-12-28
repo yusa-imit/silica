@@ -4,7 +4,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
-const cast = @import("cast.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -12,7 +11,6 @@ const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
-const Language = stored_function.Language;
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const trigger = @import("trigger.zig");
@@ -25,7 +23,7 @@ pub fn execute(
     try db.checkWriteAllowed();
     switch (stmt.*) {
         .create_function => |*create| {
-            try createFunction(db, create);
+            try createFunction(db, arena.allocator(), create);
             return .{ .message = "CREATE FUNCTION" };
         },
         .drop_function => |*drop| {
@@ -50,27 +48,41 @@ pub fn execute(
 
 // ── Functions ──
 
-fn createFunction(db: *Database, stmt: *const ast.CreateFunctionStmt) EngineError!void {
-    if (stmt.or_replace) try checkReplaced(db, stmt);
-    switch (Language.of(stmt.language)) {
+fn createFunction(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.CreateFunctionStmt,
+) EngineError!void {
+    const function: *const StoredFunction = try stored_function.ofStatement(arena, stmt);
+    try checkNames(db, function.declared);
+    if (stmt.or_replace) try checkReplaced(db, function);
+    // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
+    const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
+    switch (function.language) {
         .unknown => {
             const text = "language \"{s}\" does not exist";
             return db.refuse("42704", stmt.language, text, .{stmt.language});
         },
-        .plpgsql => try plpgsql.check(db, stmt),
+        .plpgsql => if (is_checked) try plpgsql.check(db, function),
         .sql => {
-            if (stmt.returns == .trigger) {
+            if (function.result.kind == .trigger) {
                 const text = "SQL functions cannot return type trigger";
                 return db.refuse("42P13", "", text, .{});
             }
-            if (sql_function.hasStatements(stmt.body, stmt.volatility)) {
-                try plpgsql.check(db, stmt);
-            } else sql_function.check(db.allocator, &db.catalog, stmt) catch |err| switch (err) {
-                error.OutOfMemory => return EngineError.OutOfMemory,
-                error.ParseFailed => return EngineError.ParseError,
-                error.UnknownParameter => return EngineError.UnboundParameter,
-                error.NotOneColumn => return EngineError.AnalysisError,
-            };
+            if (!is_checked) {
+                // A call says what is wrong with it.
+            } else if (function.has_statements) {
+                try plpgsql.check(db, function);
+            } else sql_function.check(db.allocator, &db.catalog, function) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return EngineError.OutOfMemory,
+                    error.ParseFailed => return EngineError.ParseError,
+                    error.UnknownParameter => return EngineError.UnboundParameter,
+                };
+            if (is_checked and !function.has_statements) {
+                const text = try sql_function.queryText(arena, function.body);
+                try plpgsql.checkCount(db, function, text);
+            }
         },
     }
     db.catalog.createFunction(stmt) catch |err| return switch (err) {
@@ -78,7 +90,7 @@ fn createFunction(db: *Database, stmt: *const ast.CreateFunctionStmt) EngineErro
             const old = db.catalog.getFunction(stmt.name) catch |failed| {
                 return Database.catalogError(failed);
             };
-            if (!hasTypes(old, stmt.parameters)) break :exists refuseSecond(db, stmt.name);
+            if (!hasTypes(old, function.parameters)) break :exists refuseSecond(db, stmt.name);
             const text = "function \"{s}\" already exists with same argument types";
             break :exists db.refuse("42723", stmt.name, text, .{stmt.name});
         },
@@ -86,30 +98,53 @@ fn createFunction(db: *Database, stmt: *const ast.CreateFunctionStmt) EngineErro
     };
 }
 
-/// A trigger needs a function that returns one, also after CREATE OR REPLACE.
-fn checkReplaced(db: *Database, stmt: *const ast.CreateFunctionStmt) EngineError!void {
-    const old = db.catalog.getFunction(stmt.name) catch |err| return switch (err) {
+/// Two parameters have the same name. An input and an output can, as in PostgreSQL.
+fn checkNames(db: *Database, parameters: []const stored_function.Parameter) EngineError!void {
+    for (parameters, 0..) |*own, i| {
+        if (own.name.len == 0) continue;
+        for (parameters[0..i]) |*before| {
+            const are_inputs = own.mode.isInput() and before.mode.isInput();
+            const are_outputs = own.mode.isOutput() and before.mode.isOutput();
+            if (!are_inputs and !are_outputs) continue;
+            if (!std.ascii.eqlIgnoreCase(own.name, before.name)) continue;
+            const text = "parameter name \"{s}\" used more than once";
+            return db.refuse("42P13", "", text, .{own.name});
+        }
+    }
+}
+
+/// A function that is replaced has to take and give the same as before.
+fn checkReplaced(db: *Database, new: *const StoredFunction) EngineError!void {
+    const old = db.catalog.getFunction(new.name) catch |err| return switch (err) {
         error.TypeNotFound => {},
         else => Database.catalogError(err),
     };
-    const has_same_result = switch (stmt.returns) {
-        .trigger => old.result == .trigger,
-        .nothing => old.result == .nothing,
-        .scalar => |to| old.result == .value and isSameType(old.result.value, to),
-        .setof => |to| old.result == .values and isSameType(old.result.values, to),
-        .table => old.result == .rows,
-    };
-    const failed = if (!hasTypes(old, stmt.parameters))
-        refuseSecond(db, stmt.name)
-    else if (!has_same_result)
+    const failed = if (!hasTypes(old, new.parameters))
+        refuseSecond(db, new.name)
+    else if (!hasSameResult(old, new))
         db.refuse("42P13", "", "cannot change return type of existing function", .{})
-    else for (old.parameters, stmt.parameters) |*from, *to| {
+    else for (old.parameters, new.parameters) |*from, *to| {
         if (from.name.len == 0 or std.mem.eql(u8, from.name, to.name)) continue;
         const text = "cannot change name of input parameter \"{s}\"";
         break db.refuse("42P13", "", text, .{from.name});
     } else return;
-    db.detail.suggest("Use DROP FUNCTION {s} first.", .{stmt.name});
+    db.detail.suggest("Use DROP FUNCTION {s} first.", .{new.name});
     return failed;
+}
+
+fn hasSameResult(old: *const StoredFunction, new: *const StoredFunction) bool {
+    if (old.result.is_set != new.result.is_set) return false;
+    if (old.outputs.len != new.outputs.len) return false;
+    for (old.outputs, new.outputs) |*from, *to| {
+        const is_same = std.mem.eql(u8, from.name, to.name) and std.meta.eql(from.type, to.type);
+        if (!is_same) return false;
+    }
+    return switch (new.result.kind) {
+        .value => |target| old.result.kind == .value and
+            std.meta.eql(old.result.kind.value, target),
+        .row => |table| old.result.kind == .row and std.mem.eql(u8, old.result.kind.row, table),
+        .record, .nothing, .trigger => |_, tag| old.result.kind == tag,
+    };
 }
 
 fn refuseSecond(db: *Database, name: []const u8) EngineError {
@@ -118,32 +153,34 @@ fn refuseSecond(db: *Database, name: []const u8) EngineError {
     return db.refuse("0A000", name, text, .{name});
 }
 
-/// Whether the parameters of a function have these types.
-fn hasTypes(function: *const StoredFunction, wanted: []const ast.FunctionParam) bool {
+/// Whether the parameters of a function have the types of these.
+fn hasTypes(function: *const StoredFunction, wanted: []const stored_function.Parameter) bool {
     if (function.parameters.len != wanted.len) return false;
     return for (function.parameters, wanted) |*own, *parameter| {
-        if (!isSameType(own.type, parameter.type)) break false;
+        if (!std.meta.eql(own.type, parameter.type)) break false;
     } else true;
 }
 
-fn isSameType(old: cast.Target, new: ast.TypeName) bool {
-    const own: cast.Target = .fromAst(new.data_type, new.modifier);
-    return std.meta.eql(old, own);
-}
-
-fn dropFunction(
+pub fn dropFunction(
     db: *Database,
     arena: Allocator,
     stmt: *const ast.DropFunctionStmt,
 ) EngineError!void {
+    var inputs: std.ArrayList(stored_function.Parameter) = .empty;
+    for (stmt.parameters orelse &.{}) |*parameter| {
+        if (parameter.mode.isInput()) try inputs.append(arena, .{
+            .name = "",
+            .type = .fromAst(parameter.type.data_type, parameter.type.modifier),
+        });
+    }
     const is_there = if (db.catalog.getFunction(stmt.name)) |function|
-        stmt.parameters == null or hasTypes(function, stmt.parameters.?)
+        stmt.parameters == null or hasTypes(function, inputs.items)
     else |err| switch (err) {
         error.TypeNotFound => false,
         else => return Database.catalogError(err),
     };
     if (!is_there) {
-        const sign = try signOf(arena, stmt.name, stmt.parameters orelse &.{});
+        const sign = try plpgsql.signOf(arena, stmt.name, inputs.items);
         const skipping = "function {s} does not exist, skipping";
         if (stmt.if_exists) return notice.tell(db, skipping, .{sign});
         if (stmt.parameters != null) {
@@ -170,19 +207,6 @@ fn dropFunction(
         try notice.tell(db, text, .{ own.name, own.table });
     }
     db.catalog.dropFunction(stmt.name, false) catch |err| return Database.catalogError(err);
-}
-
-fn signOf(
-    arena: Allocator,
-    name: []const u8,
-    parameters: []const ast.FunctionParam,
-) Allocator.Error![]const u8 {
-    const own = try arena.alloc(stored_function.Parameter, parameters.len);
-    for (own, parameters) |*to, *from| to.* = .{
-        .name = "",
-        .type = .fromAst(from.type.data_type, from.type.modifier),
-    };
-    return plpgsql.signOf(arena, name, own);
 }
 
 // ── Triggers ──

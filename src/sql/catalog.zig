@@ -1760,15 +1760,12 @@ pub const Catalog = struct {
 
     /// Whether the types of a function that a user has made are still the ones that it has.
     fn hasTypesOf(self: *Catalog, function: *const StoredFunction) !bool {
-        for (function.parameters) |*parameter| {
+        for (function.declared) |*parameter| {
             if (!try self.isCurrent(&parameter.type.modifier)) return false;
         }
-        return switch (function.result) {
-            .value, .values => |*own| self.isCurrent(&own.modifier),
-            .rows => |columns| for (columns) |*column| {
-                if (!try self.isCurrent(&column.type.modifier)) break false;
-            } else true,
-            .nothing, .trigger => true,
+        return switch (function.result.kind) {
+            .value => |*own| self.isCurrent(&own.modifier),
+            .row, .record, .nothing, .trigger => true,
         };
     }
 
@@ -4580,7 +4577,7 @@ test "the body of a function can be longer than a page" {
     @memset(body, 'x');
     try tc.catalog.createFunction(&.{
         .name = "long",
-        .returns = .nothing,
+        .returns = .{ .kind = .nothing },
         .language = "sql",
         .body = body,
     });

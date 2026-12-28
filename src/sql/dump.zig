@@ -72,7 +72,9 @@ pub const Dump = struct {
                 // PostgreSQL looks for the tables in the body of a function, and they come later.
                 const no_check = "SET LOCAL check_function_bodies = false;\n";
                 if (functions.len > 0) try self.out.writeAll(no_check);
-                for (functions) |entry| try self.writeFunction(entry.name);
+                for (functions) |entry| {
+                    if (!try self.needsTables(entry.name)) try self.writeFunction(entry.name);
+                }
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
             .table => {
@@ -80,6 +82,9 @@ pub const Dump = struct {
                 for (tables) |entry| try self.writeLateConstraints(entry.name);
                 for (try self.domains()) |domain| try self.writeNotValidChecks(domain);
                 for (sequences) |*lone| try self.writeOwner(lone);
+                for (try self.entries(.function)) |entry| {
+                    if (try self.needsTables(entry.name)) try self.writeFunction(entry.name);
+                }
             },
             .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
             .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
@@ -870,22 +875,31 @@ pub const Dump = struct {
         try self.out.writeAll(";\n");
     }
 
+    /// Whether a function gives rows of a table, which has to be there first.
+    fn needsTables(self: *Dump, name: []const u8) !bool {
+        self.object = name;
+        return (try self.db.catalog.getFunction(name)).result.kind == .row;
+    }
+
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
         const function = try self.db.catalog.getFunction(name);
         try self.out.writeAll("CREATE FUNCTION ");
         try self.writeName(name);
-        try self.writeParameters("(", function.parameters);
+        var count = function.declared.len;
+        while (count > 0 and function.declared[count - 1].mode == .table) count -= 1;
+        try self.writeParameters("(", function.declared[0..count]);
         try self.out.writeAll(" RETURNS ");
-        switch (function.result) {
-            .value => |target| try writeType(self.out, target),
-            .values => |target| {
-                try self.out.writeAll("SETOF ");
-                try writeType(self.out, target);
-            },
-            .rows => |columns| try self.writeParameters("TABLE (", columns),
-            .nothing => try self.out.writeAll("void"),
-            .trigger => try self.out.writeAll("trigger"),
+        if (count < function.declared.len) {
+            try self.writeParameters("TABLE (", function.declared[count..]);
+        } else {
+            if (function.result.is_set) try self.out.writeAll("SETOF ");
+            switch (function.result.kind) {
+                .value => |target| try writeType(self.out, target),
+                .row => |table| try self.writeName(table),
+                .record, .trigger => |_, tag| try self.out.writeAll(@tagName(tag)),
+                .nothing => try self.out.writeAll("void"),
+            }
         }
         try self.out.writeAll(" LANGUAGE ");
         try self.writeName(function.language_name);
@@ -909,6 +923,12 @@ pub const Dump = struct {
         try self.out.writeAll(start);
         for (parameters, 0..) |*parameter, i| {
             if (i > 0) try self.out.writeAll(", ");
+            try self.out.writeAll(switch (parameter.mode) {
+                .in, .table => "",
+                .out => "OUT ",
+                .inout => "INOUT ",
+                .variadic => "VARIADIC ",
+            });
             if (parameter.name.len > 0) {
                 try self.writeName(parameter.name);
                 try self.out.writeAll(" ");
@@ -1615,6 +1635,22 @@ test "a dump makes everything beside the tables again" {
         \\ALTER TRIGGER off DISABLE;
         \\GRANT SELECT, INSERT ON TABLE guarded TO reader;
         \\GRANT ALL ON TABLE seen TO boss WITH GRANT OPTION;
+    );
+}
+
+test "a dump makes functions that give rows, and those that name tables, again" {
+    try expectRoundTrip(
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT);
+        \\CREATE FUNCTION all_of(INOUT x INTEGER, OUT y TEXT, VARIADIC z INTEGER[] DEFAULT '{}')
+        \\  LANGUAGE sql AS $$SELECT x, 'y'$$;
+        \\CREATE FUNCTION names(first INTEGER) RETURNS TABLE (id INTEGER, "The Name" TEXT)
+        \\  LANGUAGE sql AS $$SELECT id, name FROM a WHERE id >= first$$;
+        \\CREATE FUNCTION last_a() RETURNS SETOF a LANGUAGE plpgsql AS $$DECLARE last a%ROWTYPE;
+        \\  BEGIN SELECT * INTO last FROM a ORDER BY id DESC LIMIT 1; RETURN NEXT last; END$$;
+        \\CREATE FUNCTION next_id() RETURNS INTEGER LANGUAGE plpgsql AS $$DECLARE last a.id%TYPE;
+        \\  BEGIN SELECT max(id) INTO last FROM a; RETURN last + 1; END$$;
+        \\CREATE FUNCTION any_rows() RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2';
+        \\CREATE VIEW v AS SELECT (last_a()).name;
     );
 }
 

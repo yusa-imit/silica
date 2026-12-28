@@ -322,8 +322,7 @@ silica mydb.db < mydb.sql
 ```
 
 Functions and triggers in PL/pgSQL come along. What Silica does not have is an error, and the rest goes on:
-schemas other than `public`, for example, and functions that return a set of rows. Look at the errors before
-you trust the copy.
+schemas other than `public`, for example, and procedures. Look at the errors before you trust the copy.
 
 ## Copies of a Database
 

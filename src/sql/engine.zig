@@ -47,6 +47,7 @@ const Domain = @import("domain.zig").Domain;
 const domain_type = @import("domain_type.zig");
 const enum_type = @import("enum_type.zig");
 const Deferred = deferred_mod.Deferred;
+const function_rows = @import("function_rows.zig");
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const search_entries = @import("search_entries.zig");
@@ -493,7 +494,7 @@ fn storageError(err: anyerror) EngineError {
 }
 
 /// Free the values of a row and the slice that holds them.
-fn freeValues(allocator: Allocator, values: []Value) void {
+pub fn freeValues(allocator: Allocator, values: []Value) void {
     for (values) |value| value.free(allocator);
     allocator.free(values);
 }
@@ -3094,7 +3095,14 @@ pub const Database = struct {
         if (json_function.TableFunction.find(tfs.function_name)) |function| {
             return self.buildJsonRows(function, tfs, row, ops);
         }
-        return EngineError.ExecutionError;
+        const gpa = self.allocator;
+        const columns = try tfsColumns(gpa, tfs);
+        errdefer freeNames(gpa, columns);
+        const materialized = try gpa.create(MaterializedOp);
+        errdefer gpa.destroy(materialized);
+        materialized.* = .init(gpa, columns, try function_rows.rowsOf(self, gpa, &tfs, row));
+        ops.materialized = materialized;
+        return materialized.iterator();
     }
 
     /// The elements of arrays, with a column for each array. The shorter ones end in NULLs.
@@ -6385,7 +6393,7 @@ pub const Database = struct {
         arguments: []const Value,
     ) executor_mod.EvalError!Value {
         const db: *Database = @ptrCast(@alignCast(ptr));
-        return plpgsql.call(db, gpa, function, arguments) catch |err| subqueryError(err);
+        return plpgsql.call(db, gpa, function, null, arguments) catch |err| subqueryError(err);
     }
 
     fn sqParameterDefault(
@@ -7538,6 +7546,11 @@ pub const Database = struct {
                 const text = "enum_first, enum_last and enum_range need a value of an enum, " ++
                     "such as NULL::mood";
                 return self.refuse("42883", "", text, .{});
+            },
+            error.NoField => {
+                const name = self.wrong_label.?.text;
+                const text = "could not identify column \"{s}\" in record data type";
+                return self.refuse("42703", name, text, .{name});
             },
             error.InvalidLabel => {
                 const wrong = self.wrong_label.?;

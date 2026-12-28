@@ -300,6 +300,8 @@ pub const PlanNode = union(enum) {
         alias: ?[]const u8 = null,
         with_ordinality: bool = false,
         column_names: []const []const u8 = &.{},
+        /// See `ast.TableRef`.
+        columns: []const ast.FunctionParam = &.{},
     };
 
     pub const ValuesTableScan = struct {
@@ -1275,6 +1277,7 @@ pub const Planner = struct {
                     .alias = tf.alias,
                     .with_ordinality = tf.with_ordinality,
                     .column_names = tf.column_names,
+                    .columns = tf.columns,
                 } });
             },
             .values_table => |vt| {
@@ -1658,8 +1661,13 @@ pub fn tableFunctionColumns(
         @memcpy(names[0..given], function.column_names[0..given]);
         return names;
     }
+    const own_names = try gpa.alloc([]const u8, function.columns.len);
+    defer gpa.free(own_names);
+    for (own_names, function.columns) |*name, *column| name.* = column.name;
     const defaults: []const []const u8 =
-        if (std.mem.find(u8, function.function_name, "_each") != null)
+        if (own_names.len > 0)
+            own_names
+        else if (std.mem.find(u8, function.function_name, "_each") != null)
             &.{ "key", "value" }
         else if (std.mem.find(u8, function.function_name, "array_elements") != null)
             &.{"value"}

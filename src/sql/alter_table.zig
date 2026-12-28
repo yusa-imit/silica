@@ -956,6 +956,11 @@ fn renameTable(
         const text = "\"{s}\" has a trigger or a policy, drop them first";
         return db.refuse("2BP01", "", text, .{table.name});
     }
+    const functions = try relation.functionsOf(db, gpa, table.name);
+    if (functions.len > 0) {
+        const text = "the function \"{s}\" gives rows of \"{s}\", drop it first";
+        return db.refuse("2BP01", "", text, .{ functions[0], table.name });
+    }
 
     db.catalog.renameTable(table.name, new_name) catch |err| return Database.catalogError(err);
     try sequence.renameOwner(
