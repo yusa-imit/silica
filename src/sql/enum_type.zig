@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -26,7 +27,6 @@ const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
 const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
-const tokenizer = @import("tokenizer.zig");
 
 pub fn create(db: *Database, stmt: *const ast.CreateTypeStmt) EngineError!void {
     for (stmt.values, 0..) |label, i| {
@@ -217,7 +217,7 @@ fn rename(
 ) EngineError!void {
     const gpa = arena.allocator();
     const old_name = enumeration.name;
-    const quoted = try quotedName(gpa, new_name);
+    const quoted = try column_names.quoted(gpa, new_name);
     for (try allTexts(db, gpa)) |*text| {
         const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
         var changes: std.ArrayList(Change) = .empty;
@@ -264,12 +264,6 @@ fn replaceParts(
     const sql = try stored_text.changed(arena, text.sql, changes);
     stored_text.replace(&db.catalog, arena, text.owner, sql) catch |err|
         return Database.catalogError(err);
-}
-
-/// The catalog keeps a quote in a name doubled, as the statement had it.
-fn quotedName(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
-    if (tokenizer.isPlainName(name)) return name;
-    return std.mem.concat(arena, u8, &.{ "\"", name, "\"" });
 }
 
 /// Writes the new name of a label into the texts that have the old one as a value of the enum.
@@ -332,11 +326,11 @@ fn findValues(
             };
             _ = rewrite.any(finder, ast.Stmt, typed);
         },
-        .default, .generated, .check => |of| {
+        inline .default, .generated, .check, .index => |of| {
             const table = try db.openTable(of.table);
             defer table.deinit(db.allocator);
             var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
-            if (text.owner != .check) {
+            if (text.owner == .default or text.owner == .generated) {
                 const column = &table.columns[table.columnIndex(of.name).?];
                 const target = cast.Target.ofColumn(column).toAst();
                 if (column.modifier.enumeration != null) typed = try arena.create(Expr, .{
@@ -512,6 +506,10 @@ const Uses = struct {
                 const table = try db.openTable(of.table);
                 defer table.deinit(db.allocator);
                 try constraint_mod.drop(db, gpa, &table, &.{ .name = of.name, .if_exists = true });
+            },
+            .index => |of| {
+                const names = &[_][]const u8{of.name};
+                try relation.dropIndexes(db, gpa, &.{ .names = names, .if_exists = true });
             },
             .default => stored_text.replace(&db.catalog, gpa, owner, "") catch |err|
                 return Database.catalogError(err),

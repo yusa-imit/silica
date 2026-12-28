@@ -327,11 +327,13 @@ pub fn outputName(expr: *const Expr) []const u8 {
         .paren => |inner| outputName(inner),
         .subquery => |query| switch (query.columns[0]) {
             .expr => |column| outputName(column.value),
-            else => "?column?",
+            else => no_name,
         },
-        else => "?column?",
+        else => no_name,
     };
 }
+
+const no_name = "?column?";
 
 /// The name that also a CAST around the expression has, as in PostgreSQL.
 fn ownName(expr: *const Expr) ?[]const u8 {
@@ -863,10 +865,13 @@ pub const LockingClause = struct {
 
 pub const OnConflictAction = enum { nothing, update };
 
+/// The columns of a unique index, and the rows that it has to have at least.
+pub const ConflictIndex = struct { items: []const IndexItem, condition: ?*const Expr = null };
+
 /// The unique index whose values cannot be there twice.
 pub const ConflictTarget = union(enum) {
-    /// ON CONFLICT (a, b)
-    columns: []const []const u8,
+    /// ON CONFLICT (a, lower(b)) WHERE c
+    index: ConflictIndex,
     /// ON CONFLICT ON CONSTRAINT name
     constraint: []const u8,
 };
@@ -1025,6 +1030,40 @@ pub const TruncateStmt = struct {
 };
 
 /// CREATE INDEX statement.
+/// One of the columns of an index.
+pub const IndexItem = struct {
+    expr: *const Expr,
+    /// The text of `expr`, for the catalog.
+    sql: []const u8,
+    direction: OrderDirection = .asc,
+    nulls: ?NullsOrder = null,
+    /// The name of its operator class, or null for the usual one.
+    class: ?[]const u8 = null,
+
+    pub fn ofColumn(arena: *AstArena, name: []const u8) std.mem.Allocator.Error!IndexItem {
+        const expr = try arena.create(Expr, .{ .column_ref = .{ .name = name } });
+        return .{ .expr = expr, .sql = name };
+    }
+
+    /// Whether nothing but a call of a function is in the parentheses. It needs none then.
+    pub fn isCall(expr: *const Expr) bool {
+        return expr.* == .function_call and !expr.function_call.is_operator;
+    }
+
+    /// The column that it is, or null for an expression.
+    pub fn column(self: *const IndexItem) ?[]const u8 {
+        var inner = self.expr;
+        while (inner.* == .paren) inner = inner.paren;
+        return if (inner.* == .column_ref) inner.column_ref.name else null;
+    }
+};
+
+/// The name that PostgreSQL gives to the column of an index with this expression.
+pub fn indexedName(expr: *const Expr) []const u8 {
+    const name = outputName(expr);
+    return if (std.mem.eql(u8, name, no_name)) "expr" else name;
+}
+
 pub const CreateIndexStmt = struct {
     if_not_exists: bool = false,
     unique: bool = false,
@@ -1033,9 +1072,11 @@ pub const CreateIndexStmt = struct {
     /// Empty if the statement has none.
     name: []const u8,
     table: []const u8,
-    columns: []const OrderByItem = &.{},
+    columns: []const IndexItem = &.{},
     /// Non-indexed columns included in the index for covering (index-only) scans
     included_columns: []const []const u8 = &.{},
+    /// WHERE: only the rows that meet it are in the index.
+    condition: ?Check = null,
     /// Index type: "btree" or "hash" (null means default to btree)
     index_type: ?[]const u8 = null,
 };

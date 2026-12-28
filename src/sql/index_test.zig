@@ -341,7 +341,10 @@ test "a condition finds the index of its column, however it names the table" {
         .{ "SELECT * FROM t WHERE day = DATE '2024-01-02'", true },
         .{ "SELECT * FROM t WHERE day = '2024-01-02'::timestamp", true },
         .{ "SELECT * FROM t WHERE id = '2'::integer", true },
-        .{ "SELECT * FROM t WHERE id = 2.0::numeric", false },
+        .{ "SELECT * FROM t WHERE id = 2.0::numeric", true },
+        .{ "SELECT * FROM t WHERE id = 1 + 1", true },
+        .{ "SELECT * FROM t WHERE id = length('ab') AND b = 2", true },
+        .{ "SELECT * FROM t WHERE id = b AND a < id", false },
         .{ "SELECT * FROM t TABLESAMPLE BERNOULLI (100) WHERE id = 2", false },
     }) |case| {
         const sql, const is_used = case;

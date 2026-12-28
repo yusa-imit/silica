@@ -523,11 +523,23 @@ AGGREGATES = {
 }
 
 
+# Expressions of a column that an index can have, and their types.
+INDEXED = {
+    "text": [("lower({0})", "text"), ("({0} || 'b')", "text"), ("length({0})", "integer")],
+    "integer": [("({0} + 1)", "integer"), ("abs({0})", "integer"), ("({0} % 3)", "integer")],
+    "numeric": [("round({0})", "numeric"), ("({0} * 2)", "numeric")],
+    "boolean": [("(NOT {0})", "boolean"), ("coalesce({0}, false)", "boolean")],
+    "date": [("({0} + 1)", "date")],
+}
+
+
 class Table:
     def __init__(self, name, columns, sizes=None):
         self.name = name
         self.columns = columns  # Pairs of a name and a type.
         self.sizes = sizes or {}  # The types of the columns that have smaller integers.
+        self.conditions = []  # Those of its indexes.
+        self.unique = []  # What ON CONFLICT can name beside the key.
 
     def declared(self, name, kind, side):
         """The type of a column, as CREATE TABLE has it."""
@@ -717,6 +729,9 @@ class Generator:
         """A column and a value, as an index serves it, or two of them."""
         column = self.random.choice(scope)
         parts = [self.about(column)]
+        known = self.known_condition(column, scope) if self.random.random() < 0.3 else None
+        if known:
+            return Node("boolean", "({0} AND {1})", [parts[0], known])
         if self.random.random() < 0.4:
             parts.append(self.about(self.random.choice([column, self.random.choice(scope)])))
         joined = self.random.choice([" AND ", " AND ", " OR "]).join(
@@ -724,7 +739,28 @@ class Generator:
         )
         return Node("boolean", f"({joined})", parts)
 
+    def known_condition(self, column, scope):
+        """The condition of an index of the table that a column is from."""
+        prefix = column.text.rpartition(".")[0]
+        own = {
+            other.text.rpartition(".")[2]: other
+            for other in scope
+            if other.text.rpartition(".")[0] == prefix
+        }
+        tables = [
+            table
+            for table in self.tables
+            if table.conditions
+            and all(name in own and own[name].type == kind for name, kind in table.columns)
+        ]
+        if not tables:
+            return None
+        return moved(self.random.choice(self.random.choice(tables).conditions), own)
+
     def about(self, column):
+        if column.type in INDEXED and self.random.random() < 0.25:
+            text, kind = self.random.choice(INDEXED[column.type])
+            column = Node(kind, text, [column])
         kind = column.type
         value = lambda: self.literal(kind)
         choice = self.random.randrange(8)
@@ -869,13 +905,8 @@ class Generator:
                 parts[0] += " PRIMARY KEY"
                 texts.append(f"CREATE TABLE {name} ({', '.join(parts + extra)})")
             statements.append(Node("run", texts[0], (), texts[1]))
-            for _ in range(self.random.randint(0, 2)):
-                column, kind = self.random.choice(columns[1:])
-                self.names += 1
-                if "[]" not in kind and kind != "jsonb":
-                    statements.append(
-                        Node("run", f"CREATE INDEX i{self.names} ON {name} ({column})")
-                    )
+            for _ in range(self.random.randint(0, 3)):
+                statements += self.index(table)
             if self.random.random() < 0.5:
                 rows = [self.row(table, i) for i in range(1, self.random.randint(2, 14))]
                 statements.append(
@@ -893,6 +924,34 @@ class Generator:
                     )
             self.tables.append(table)
         return statements
+
+    def index(self, table):
+        """An index of a column or of expressions, for all rows or for some."""
+        simple = [pair for pair in table.columns[1:] if "[]" not in pair[1] and pair[1] != "jsonb"]
+        if not simple:
+            return []
+        self.names += 1
+        parts = []
+        for name, kind in self.random.sample(simple, min(len(simple), self.random.choice([1, 1, 2]))):
+            if kind in INDEXED and self.random.random() < 0.4:
+                name = self.random.choice(INDEXED[kind])[0].format(name)
+            parts.append(name)
+        # A part of the primary key makes a unique index that has some rows left.
+        if self.random.random() < 0.3:
+            parts.append("(id % 4)")
+        columns = f"({', '.join(parts)})"
+        condition = None
+        if self.random.random() < 0.5:
+            name, kind = self.random.choice(table.columns)
+            condition = self.about(Node(kind, name))
+            table.conditions.append(condition)
+        where = " WHERE ({0})" if condition else ""
+        children = [condition] if condition else []
+        unique = "UNIQUE " if self.random.random() < 0.3 else ""
+        if unique:
+            table.unique.append((columns + where, children))
+        text = f"CREATE {unique}INDEX i{self.names} ON {table.name} {columns}{where}"
+        return [Node("run", text, children)]
 
     def constraints(self, columns):
         """Constraints that some of the rows break."""
@@ -1471,19 +1530,28 @@ class Generator:
             return Node("run", text, [self.expression("boolean", 2, scope)] + values)
         row = self.row(table, self.random.randint(1, 20))
         text = f"INSERT INTO {table.name} VALUES {{0}}"
-        key = self.random.choice(["(id)", f"ON CONSTRAINT {table.name}_pkey"])
+        if table.unique and self.random.random() < 0.4:
+            key, conditions = self.random.choice(table.unique)
+            key = key.replace("{0}", "{1}")
+        else:
+            key = self.random.choice(["(id)", f"ON CONSTRAINT {table.name}_pkey"])
+            conditions = []
         if choice < 0.8:
-            return Node("run", f"{text} ON CONFLICT {key} DO NOTHING", [row])
+            if self.random.random() < 0.2:
+                key, conditions = "", []
+            return Node("run", f"{text} ON CONFLICT {key} DO NOTHING", [row] + conditions)
         name, kind = self.random.choice(table.columns[1:])
         scope = [
             Node(k, f"{table_name}.{n}")
             for table_name in (table.name, "excluded")
             for n, k in table.columns
         ]
-        children = [row, self.fitting(table, name, self.expression(kind, 1, scope))]
-        text += f" ON CONFLICT {key} DO UPDATE SET {name} = {{1}}"
+        children = [row] + conditions
+        place = len(children)
+        children.append(self.fitting(table, name, self.expression(kind, 1, scope)))
+        text += f" ON CONFLICT {key} DO UPDATE SET {name} = {{{place}}}"
         if self.random.random() < 0.3:
-            text += " WHERE {2}"
+            text += f" WHERE {{{place + 1}}}"
             children.append(self.expression("boolean", 1, scope))
         return Node("run", text, children)
 
@@ -1567,6 +1635,14 @@ class Generator:
             else:
                 statements.append(self.query())
         return statements
+
+
+def moved(node, columns):
+    """The same expression about the columns of another scope."""
+    if not node.children:
+        return columns.get(node.text, node)
+    children = [moved(child, columns) for child in node.children]
+    return Node(node.type, node.text, children, node.pg, node.is_value)
 
 
 def mentions_column(node):

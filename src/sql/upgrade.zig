@@ -421,7 +421,8 @@ fn withoutUniqueColumns(
 ) !Database.RowUpdate {
     const new_values = try gpa.dupe(Value, update.new_values);
     for (table.indexes) |index| {
-        if (!index.allowsOne()) continue;
+        // No version with other ones let any duplicates in.
+        if (!index.allowsOne() or !index.isPlain()) continue;
         for (0..index.columnCount()) |i| {
             new_values[index.columnAt(i)] = update.old_values[index.columnAt(i)];
         }

@@ -299,8 +299,8 @@ See [Indexes](#indexes) section.
 INSERT INTO table_name [AS alias] [(column1, column2, ...)]
 [OVERRIDING {SYSTEM | USER} VALUE]
 { VALUES (value1, value2, ...) [, ...] | SELECT ... }
-[ON CONFLICT [(column, ...) | ON CONSTRAINT name] DO NOTHING]
-[ON CONFLICT {(column, ...) | ON CONSTRAINT name} DO UPDATE SET column = value, ... [WHERE condition]]
+[ON CONFLICT [index | ON CONSTRAINT name] DO NOTHING]
+[ON CONFLICT {index | ON CONSTRAINT name} DO UPDATE SET column = value, ... [WHERE condition]]
 [RETURNING columns];
 ```
 
@@ -318,8 +318,10 @@ same table. If one of the rows cannot be written, none is.
 
 `ON CONFLICT` is for a row whose key is there already. `DO NOTHING` leaves it out. `DO UPDATE` changes the
 row that is there, if the condition is true for it: a column alone, or with the name of the table, is the one
-of that row, and `excluded.column` is the value that was to be inserted. The columns in parentheses need a
-unique index, and the constraint has to be a PRIMARY KEY or UNIQUE. One statement can change a row only once.
+of that row, and `excluded.column` is the value that was to be inserted. `index` is
+`({column | function(...) | (expression)}, ...) [WHERE condition]`, and there has to be a unique index of these
+columns and expressions. The condition is for one that has a WHERE itself, and is written as there. The constraint
+has to be a PRIMARY KEY or UNIQUE. One statement can change a row only once.
 
 **Examples:**
 ```sql
@@ -1697,14 +1699,28 @@ the session that is changing something, and fails in a transaction that is READ 
 
 ```text
 CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] index_name]
-ON table_name [USING method] (column1 [ASC|DESC], ...) [INCLUDE (column, ...)];
+ON table_name [USING method] (
+    {column | function(...) | (expression)} [ASC | DESC] [NULLS {FIRST | LAST}], ...
+) [INCLUDE (column, ...)] [WHERE condition];
 ```
 
 An index finds the rows for `column = value`. One of several columns finds them for its first column,
 or for its first columns with `AND` between them. A query that needs only the indexed columns and the
 included ones reads the index and not the table. The name of an index belongs to the whole database.
 Without one, the index gets the name that PostgreSQL would give it, such as `users_email_idx`.
-There are no partial indexes (`WHERE`) and no indexes of expressions.
+
+**An index of an expression** finds the rows for `lower(email) = 'a@b.c'` if it has `lower(email)`, written in
+the same way. The expression reads one row and gives the same value each time: a subquery, an aggregate
+function, `now()`, `random()` and a function of your own that is not IMMUTABLE are errors.
+
+**An index with a WHERE** has the rows for which the condition is true, and a UNIQUE one keeps only those apart.
+A query uses it if its own condition says that no other row fits: `WHERE email = 'a@b.c' AND deleted_at IS NULL`
+for an index with `WHERE deleted_at IS NULL`. The condition can be there in the same words, or follow from the
+value of a column: `n = 5` is enough for an index with `WHERE n > 3`, and `n > 5` is not. Any comparison of `n`
+is enough for `WHERE n IS NOT NULL`.
+
+ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing: indexes are for
+`=` alone.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
@@ -1725,6 +1741,12 @@ CREATE INDEX idx_posts_user_status ON posts(user_id, status);
 
 -- With the values of another column
 CREATE INDEX idx_posts_slug ON posts(slug) INCLUDE (title);
+
+-- One account for each address, in whatever letters
+CREATE UNIQUE INDEX idx_users_address ON users (lower(email));
+
+-- One open order for each user
+CREATE UNIQUE INDEX idx_orders_open ON orders (user_id) WHERE status = 'open';
 
 -- GIN index (JSONB)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);

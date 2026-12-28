@@ -3,9 +3,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const isPlainName = @import("tokenizer.zig").isPlainName;
 const Token = @import("tokenizer.zig").Token;
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const TokenType = @import("tokenizer.zig").TokenType;
+
+/// A name for a text of the catalog, which keeps a quote in a name doubled.
+pub fn quoted(gpa: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    if (isPlainName(name)) return name;
+    return std.mem.concat(gpa, u8, &.{ "\"", name, "\"" });
+}
 
 pub fn has(names: []const []const u8, wanted: []const u8) bool {
     for (names) |name| {
@@ -69,6 +76,53 @@ pub fn isIn(sql: []const u8, column: []const u8) bool {
     return names.next(column) != null;
 }
 
+/// The text of an expression without the name of its table before the columns: `a` for `t.a` and
+/// for `public.t.a`.
+pub fn withoutTable(gpa: Allocator, sql: []const u8, table: []const u8) Allocator.Error![]const u8 {
+    if (std.ascii.findIgnoreCase(sql, table) == null) return sql;
+    var text: std.ArrayList(u8) = .empty;
+    var written: usize = 0;
+    var tokenizer: Tokenizer = .init(sql);
+    // Where the names before the next dot begin.
+    var start: ?usize = null;
+    var token = tokenizer.next();
+    while (token.type != .eof) {
+        const next = tokenizer.next();
+        defer token = next;
+        const lexeme = token.lexeme(sql);
+        if (next.type != .dot) {
+            if (token.type != .dot) start = null;
+            continue;
+        }
+        const is_table = if (token.type == .quoted_identifier)
+            std.mem.eql(u8, lexeme[1 .. lexeme.len - 1], table)
+        else
+            std.ascii.eqlIgnoreCase(lexeme, table);
+        if (start == null) start = token.start;
+        if (!is_table) continue;
+        try text.appendSlice(gpa, sql[written..start.?]);
+        written = next.start + next.len;
+    }
+    try text.appendSlice(gpa, sql[written..]);
+    return text.items;
+}
+
+test withoutTable {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "t.a > 0", "a > 0" },
+        .{ "f(public.t.a, T.b)::text || 't.c'", "f(a, b)::text || 't.c'" },
+        .{ "\"t\".\"A\" + t", "\"A\" + t" },
+        .{ "\"T\".a = u.t", "\"T\".a = u.t" },
+        .{ "a + tt.b", "a + tt.b" },
+        .{ "1.5 > t.a", "1.5 > a" },
+    }) |case| {
+        const sql, const expected = case;
+        try std.testing.expectEqualStrings(expected, try withoutTable(arena.allocator(), sql, "t"));
+    }
+}
+
 pub fn renamedInSql(
     gpa: Allocator,
     sql: []const u8,
@@ -78,8 +132,9 @@ pub fn renamedInSql(
     var text: std.ArrayList(u8) = .empty;
     var names: Places = .init(sql);
     var end: usize = 0;
+    const name = try quoted(gpa, new_name);
     while (names.next(old_name)) |token| {
-        try text.print(gpa, "{s}\"{s}\"", .{ sql[end..token.start], new_name });
+        try text.print(gpa, "{s}{s}", .{ sql[end..token.start], name });
         end = token.start + token.len;
     }
     try text.appendSlice(gpa, sql[end..]);

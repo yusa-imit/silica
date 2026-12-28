@@ -105,6 +105,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `constraint_column_usage`, `referential_constraints`, `views`, `sequences`, `triggers` and 12 more, with the
   answers of PostgreSQL. They work in other databases too, and TypeORM, Sequelize, Prisma and Django read them.
 - `"int4"`, `"timestamptz"` and `"regtype"` in quotes as names of types, and `'_text'::regtype` for an array.
+- **Indexes with expressions**: `CREATE UNIQUE INDEX ON users (lower(email))` keeps two rows from having the same
+  address in other letters, and `WHERE lower(email) = 'a@b.c'` finds the row at once. Django's `iexact` and Rails'
+  `case_sensitive: false` need such an index.
+- **Indexes with a condition**: `CREATE UNIQUE INDEX ON users (email) WHERE deleted_at IS NULL` has only the rows
+  that meet it. A query uses the index if its own condition is true only for such rows.
+- `ON CONFLICT (lower(email))` and `ON CONFLICT (email) WHERE deleted_at IS NULL` for them.
+- `NULLS FIRST`, `NULLS LAST`, `COLLATE "C"`, the operator classes of PostgreSQL such as `text_pattern_ops`,
+  `NULLS DISTINCT` and `WITH (fillfactor = 70)` in CREATE INDEX. They change nothing but the text of the index.
 
 ### Fixed
 - DELETE from a view with a window function, a function that gives rows, or an aggregate function such as
@@ -161,6 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and gives the left one of these. `NULLIF('5', 4)` is an INTEGER for the same reason.
 - Two tables whose names differ only in their letters, `"Order"` and `"order"`, could not be in one FROM, and a
   subquery that has one took columns of the other for its own.
+- **`WHERE tags @> ARRAY['a'] AND id > 5` read the whole table**, though `tags` has a GIN index. It was used only for
+  a condition that is nothing else. A value that has to be computed, as in `name = lower('ABC')` or
+  `day = current_date`, kept any index from its use, and does not now.
+- A CHECK or a generated column that names its table, as in `CHECK (t.a > 0)`, broke the table once it had another
+  name: ALTER COLUMN TYPE, `CREATE TABLE ... (LIKE t)` and a dump failed.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >

@@ -1,7 +1,9 @@
 //! The operator classes of indexes, with the numbers that PostgreSQL gives to them in its
 //! `pg_opclass.dat`. A class says which operators an index of a type works for.
 //!
-//! An index has the usual class of its columns, because CREATE INDEX does not take another one.
+//! All indexes here compare the bytes of keys, so another class than the usual one changes nothing.
+//! CREATE INDEX takes them, because Django makes an index with `varchar_pattern_ops` for each
+//! unique text.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -43,7 +45,14 @@ pub const Class = struct {
 
     /// Whether an index has it if nobody names one.
     pub fn isDefault(self: *const Class) bool {
-        return !std.mem.eql(u8, self.name, "varchar_ops");
+        return !std.mem.eql(u8, self.name, "varchar_ops") and
+            !std.mem.endsWith(u8, self.name, "_pattern_ops") and
+            !std.mem.endsWith(u8, self.name, "_path_ops");
+    }
+
+    /// Whether an index of values of this type can have it.
+    pub fn takes(self: *const Class, type_number: u32) bool {
+        return self.of_type == standardType(type_number);
     }
 
     /// Whether no class before this one in the list has its family.
@@ -81,6 +90,9 @@ pub const classes = [_]Class{
     .of(.btree, "tsvector_ops", 10071, "tsvector_ops", 3626, 3614, 0),
     .of(.btree, "tsquery_ops", 10074, "tsquery_ops", 3683, 3615, 0),
     .of(.btree, "jsonb_ops", 10088, "jsonb_ops", 4033, 3802, 0),
+    .of(.btree, "text_pattern_ops", 4217, "text_pattern_ops", 2095, 25, 0),
+    .of(.btree, "varchar_pattern_ops", 4218, "text_pattern_ops", 2095, 25, 0),
+    .of(.btree, "bpchar_pattern_ops", 4219, "bpchar_pattern_ops", 2097, 1042, 0),
     .of(.hash, "bool_ops", 10048, "bool_ops", 2222, 16, 0),
     .of(.hash, "bytea_ops", 10049, "bytea_ops", 2223, 17, 0),
     .of(.hash, "char_ops", 10008, "char_ops", 431, 18, 0),
@@ -105,11 +117,15 @@ pub const classes = [_]Class{
     .of(.hash, "uuid_ops", 10066, "uuid_ops", 2969, 2950, 0),
     .of(.hash, "enum_ops", 10070, "enum_ops", 3523, 3500, 0),
     .of(.hash, "jsonb_ops", 10089, "jsonb_ops", 4034, 3802, 0),
+    .of(.hash, "text_pattern_ops", 10056, "text_pattern_ops", 2229, 25, 0),
+    .of(.hash, "varchar_pattern_ops", 10057, "text_pattern_ops", 2229, 25, 0),
+    .of(.hash, "bpchar_pattern_ops", 10058, "bpchar_pattern_ops", 2231, 1042, 0),
     .of(.gist, "tsvector_ops", 10072, "tsvector_ops", 3655, 3614, 3642),
     .of(.gist, "tsquery_ops", 10075, "tsquery_ops", 3702, 3615, 20),
     .of(.gin, "array_ops", 10064, "array_ops", 2745, 2277, 2283),
     .of(.gin, "tsvector_ops", 10073, "tsvector_ops", 3659, 3614, 25),
     .of(.gin, "jsonb_ops", 10090, "jsonb_ops", 4036, 3802, 25),
+    .of(.gin, "jsonb_path_ops", 10091, "jsonb_path_ops", 4037, 3802, 23),
 };
 
 const any_array = 2277;
@@ -121,6 +137,12 @@ pub fn numberFor(method: IndexType, type_number: u32) u32 {
     return for (&classes) |*class| {
         if (class.method == method and class.of_type == wanted) break class.number;
     } else 0;
+}
+
+pub fn find(method: IndexType, name: []const u8) ?*const Class {
+    return for (&classes) |*class| {
+        if (class.method == method and std.mem.eql(u8, class.name, name)) break class;
+    } else null;
 }
 
 /// The type that has the classes for the values of another one.

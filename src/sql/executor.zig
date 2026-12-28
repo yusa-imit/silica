@@ -2524,6 +2524,11 @@ const special_functions = names: {
     break :names std.StaticStringMapWithEql(void, std.ascii.eqlIgnoreCase).initComptime(pairs);
 };
 
+/// Whether the name is one of a function that tells about the server, the session or a sequence.
+pub fn isAboutSystem(name: []const u8) bool {
+    return system_functions.has(name) or sequence_functions.has(name);
+}
+
 /// Whether the name is one of a function for the values of one row that every database has.
 pub fn isBuiltin(name: []const u8) bool {
     return function_mod.find(name) != null or system_functions.has(name) or

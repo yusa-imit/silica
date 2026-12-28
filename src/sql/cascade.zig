@@ -222,7 +222,8 @@ const Cascade = struct {
         if (table.children.len == 0) return false;
         const new = change.new orelse return true;
         for (table.indexes) |index| {
-            if (!index.allowsOne()) continue;
+            // A foreign key names the columns of a plain one.
+            if (!index.allowsOne() or !index.isPlain()) continue;
             for (0..index.columnCount()) |i| {
                 const place = index.columnAt(i);
                 if (!try self.isSame(change.old.?[place], new[place])) return true;

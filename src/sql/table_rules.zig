@@ -222,7 +222,8 @@ fn rowExpr(
     const expr = try db.storedExpr(arena, table, &.{}, sql);
     for (std.enums.values(OtherRows.Reader)) |reader| {
         if (!rewrite.any(OtherRows{ .reader = reader }, *const Expr, expr)) continue;
-        const text = "a CHECK, a generated column and USING read one row, so they have no {s}";
+        const text = "a CHECK, a generated column, an index and USING read one row, so they " ++
+            "have no {s}";
         return db.refuse(reader.sqlstate(), "", text, .{reader.name()});
     }
     var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());

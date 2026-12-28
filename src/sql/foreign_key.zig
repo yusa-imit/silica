@@ -281,7 +281,7 @@ pub const Reference = struct {
         const count = child_places.len;
         const order = try gpa.alloc(u16, count);
         for (child.indexes) |index| {
-            if (index.state != .valid or !index.hasRowEntries()) continue;
+            if (index.state != .valid or !index.hasRowEntries() or !index.isPlain()) continue;
             if (index.columnCount() < count) continue;
             // An index has no column twice, so these are all of the key.
             for (order, 0..) |*place, i| {

@@ -12,6 +12,7 @@ const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const ObjectType = @import("catalog.zig").ObjectType;
+const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
@@ -79,6 +80,8 @@ pub const Parser = struct {
     takes_regclass: bool = false,
     /// Has the types that CREATE TYPE has made. Without it, each name could be one.
     catalog: ?*Catalog = null,
+    /// The table of a statement that has expressions about its rows, for the catalog.
+    row_table: []const u8 = "",
     /// Whether the statement names a type that only a catalog knows.
     names_own_type: bool = false,
     /// Gets the places of what ALTER TYPE renames.
@@ -171,6 +174,13 @@ pub const Parser = struct {
     /// Arena allocator for AST nodes.
     fn alloc(self: *Parser) Allocator {
         return self.arena.allocator();
+    }
+
+    /// As `sourceSince`, for an expression about a row that the catalog keeps. It has the columns
+    /// without the table, which can get another name.
+    fn rowExpressionSince(self: *Parser, start: usize) Error![]const u8 {
+        const sql = self.sourceSince(start);
+        return withoutTable(self.alloc(), sql, self.row_table);
     }
 
     /// The text of the statement from `start` up to the next token.
@@ -858,19 +868,18 @@ pub const Parser = struct {
             } else {
                 _ = self.match(.kw_asc);
             }
-            if (self.matchWord("nulls")) {
-                if (self.matchWord("first")) {
-                    item.nulls = .first;
-                } else if (self.matchWord("last")) {
-                    item.nulls = .last;
-                } else {
-                    try self.addError(self.peek(), "expected FIRST or LAST");
-                    return error.ParseFailed;
-                }
-            }
+            item.nulls = try self.parseNullsOrder();
             try items.append(a, item);
             if (!self.match(.comma)) return items.toOwnedSlice(a);
         }
+    }
+
+    fn parseNullsOrder(self: *Parser) Error!?ast.NullsOrder {
+        if (!self.matchWord("nulls")) return null;
+        if (self.matchWord("first")) return .first;
+        if (self.matchWord("last")) return .last;
+        try self.addError(self.peek(), "expected FIRST or LAST");
+        return error.ParseFailed;
     }
 
     /// Parse LIMIT n, OFFSET n and FETCH FIRST n ROWS, each at most once, in any order.
@@ -1903,8 +1912,13 @@ pub const Parser = struct {
             _ = try self.expect(.kw_conflict);
 
             var conflict_target: ?ast.ConflictTarget = null;
-            if (try self.parseColumnNames()) |names| {
-                conflict_target = .{ .columns = names };
+            if (self.match(.left_paren)) {
+                const items = try self.parseIndexItems();
+                const has_condition = self.match(.kw_where);
+                conflict_target = .{ .index = .{
+                    .items = items,
+                    .condition = if (has_condition) try self.parseExpr(0) else null,
+                } };
             } else if (self.match(.kw_on)) {
                 _ = try self.expect(.kw_constraint);
                 conflict_target = .{ .constraint = try self.expectIdentifier() };
@@ -2326,6 +2340,7 @@ pub const Parser = struct {
         const if_not_exists = try self.matchIfNotExists();
 
         const name = try self.expectName();
+        self.row_table = name;
 
         // Check for CREATE TABLE AS SELECT
         if (self.match(.kw_as)) {
@@ -2486,7 +2501,7 @@ pub const Parser = struct {
             _ = try self.expect(.left_paren);
             const start = self.peek().start;
             _ = try self.parseExpr(0);
-            generated.expr_sql = self.sourceSince(start);
+            generated.expr_sql = try self.rowExpressionSince(start);
             _ = try self.expect(.right_paren);
             _ = self.matchWord("stored");
         }
@@ -3029,7 +3044,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
         const start = self.peek().start;
         const expr = try self.parseExpr(0);
-        const sql = self.sourceSince(start);
+        const sql = try self.rowExpressionSince(start);
         _ = try self.expect(.right_paren);
         return .{ .expr = expr, .sql = sql };
     }
@@ -3174,7 +3189,6 @@ pub const Parser = struct {
     }
 
     fn parseCreateIndex(self: *Parser, unique: bool) Error!ast.CreateIndexStmt {
-        const a = self.alloc();
         _ = try self.expect(.kw_index);
 
         // Check for CONCURRENTLY keyword (parsed as identifier)
@@ -3193,99 +3207,125 @@ pub const Parser = struct {
         const name = if (has_name) try self.expectIdentifier() else "";
         _ = try self.expect(.kw_on);
         const table = try self.expectOnly();
+        self.row_table = table;
         // PostgreSQL has it here. Behind the columns, it is Silica's own.
         const index_type = try self.parseIndexMethod();
         _ = try self.expect(.left_paren);
-
-        var cols = std.ArrayListUnmanaged(ast.OrderByItem).empty;
-        while (true) {
-            const expr = try self.parseExpr(0);
-            var dir: ast.OrderDirection = .asc;
-            if (self.match(.kw_desc)) {
-                dir = .desc;
-            } else {
-                _ = self.match(.kw_asc);
-            }
-            cols.append(a, .{ .expr = expr, .direction = dir }) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
-        }
-        _ = try self.expect(.right_paren);
-
-        // Parse optional INCLUDE clause
-        var included_cols = std.ArrayListUnmanaged([]const u8).empty;
-        if (self.match(.kw_include)) {
-            _ = try self.expect(.left_paren);
-
-            // Parse comma-separated column identifiers
-            while (true) {
-                const col_name = try self.expectIdentifier();
-                included_cols.append(a, col_name) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-
-            // Validate INCLUDE list is not empty
-            if (included_cols.items.len == 0) {
-                try self.addError(self.peek(), "INCLUDE clause cannot be empty");
-                return error.ParseFailed;
-            }
-
-            // Validate no duplicates within INCLUDE list
-            for (included_cols.items, 0..) |col1, i| {
-                for (included_cols.items[i + 1 ..]) |col2| {
-                    if (std.mem.eql(u8, col1, col2)) {
-                        const msg = try std.fmt.allocPrint(
-                            a,
-                            "duplicate column in INCLUDE: {s}",
-                            .{col1},
-                        );
-                        try self.addError(self.peek(), msg);
-                        return error.ParseFailed;
-                    }
-                }
-            }
-
-            // Validate no overlap between indexed columns and INCLUDE columns
-            // Extract column names from indexed expressions
-            const indexed_cols = cols.toOwnedSlice(a) catch return error.OutOfMemory;
-            for (indexed_cols) |idx_item| {
-                if (idx_item.expr.* == .column_ref) {
-                    const idx_col_name = idx_item.expr.column_ref.name;
-                    for (included_cols.items) |inc_col| {
-                        if (std.mem.eql(u8, idx_col_name, inc_col)) {
-                            const msg = try std.fmt.allocPrint(
-                                a,
-                                "column {s} appears in both index and INCLUDE",
-                                .{inc_col},
-                            );
-                            try self.addError(self.peek(), msg);
-                            return error.ParseFailed;
-                        }
-                    }
-                }
-            }
-
-            return .{
-                .if_not_exists = if_not_exists,
-                .unique = unique,
-                .concurrently = concurrently,
-                .name = name,
-                .table = table,
-                .columns = indexed_cols,
-                .included_columns = included_cols.toOwnedSlice(a) catch return error.OutOfMemory,
-                .index_type = index_type orelse try self.parseIndexMethod(),
-            };
-        }
-
+        const items = try self.parseIndexItems();
+        const included = if (self.match(.kw_include)) try self.parseIncluded(items) else &.{};
+        const method = index_type orelse try self.parseIndexMethod();
+        try self.parseNullsDistinct();
+        if (self.match(.kw_with)) try self.parseIndexSettings();
         return .{
             .if_not_exists = if_not_exists,
             .unique = unique,
             .concurrently = concurrently,
             .name = name,
             .table = table,
-            .columns = cols.toOwnedSlice(a) catch return error.OutOfMemory,
-            .index_type = index_type orelse try self.parseIndexMethod(),
+            .columns = items,
+            .included_columns = included,
+            .index_type = method,
+            .condition = if (self.match(.kw_where)) try self.parseIndexCondition() else null,
         };
+    }
+
+    /// The columns of an index, up to the parenthesis that ends them.
+    fn parseIndexItems(self: *Parser) Error![]const ast.IndexItem {
+        var items: std.ArrayList(ast.IndexItem) = .empty;
+        while (true) {
+            try items.append(self.alloc(), try self.parseIndexItem());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return items.items;
+    }
+
+    /// A column, a call of a function, or any expression in parentheses.
+    fn parseIndexItem(self: *Parser) Error!ast.IndexItem {
+        const first = self.peek();
+        var item = if (self.match(.left_paren)) item: {
+            const start = self.peek().start;
+            const expr = try self.parseExpr(0);
+            const inner = try self.rowExpressionSince(start);
+            _ = try self.expect(.right_paren);
+            const is_call = ast.IndexItem.isCall(expr);
+            break :item ast.IndexItem{
+                .expr = expr,
+                .sql = if (is_call) inner else try self.rowExpressionSince(first.start),
+            };
+        } else item: {
+            const expr = try self.parsePrimary();
+            const last = self.tokens[self.pos - 1];
+            if (expr.* != .column_ref and last.type != .right_paren) {
+                try self.addError(first, "an index has columns, functions and (expressions)");
+                return error.ParseFailed;
+            }
+            const sql = try self.rowExpressionSince(first.start);
+            break :item ast.IndexItem{ .expr = expr, .sql = sql };
+        };
+        if (self.matchWord("collate")) try self.parseCollation();
+        const next = self.peek();
+        if (next.type == .identifier and !std.mem.eql(u8, self.lexeme(next), "nulls")) {
+            try self.skipSchema();
+            item.class = try self.expectIdentifier();
+        }
+        if (self.match(.kw_desc)) item.direction = .desc else _ = self.match(.kw_asc);
+        item.nulls = try self.parseNullsOrder();
+        return item;
+    }
+
+    /// The columns of INCLUDE. None of them can be one of the index itself.
+    fn parseIncluded(self: *Parser, items: []const ast.IndexItem) Error![]const []const u8 {
+        _ = try self.expect(.left_paren);
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            const token = self.peek();
+            const name = try self.expectIdentifier();
+            for (names.items) |other| if (std.mem.eql(u8, name, other)) {
+                const text = "column \"{s}\" appears twice in INCLUDE";
+                return self.refuse(token, "42701", text, .{name});
+            };
+            for (items) |*item| if (std.mem.eql(u8, name, item.column() orelse continue)) {
+                const text = "column \"{s}\" is in the index and in INCLUDE";
+                return self.refuse(token, "42701", text, .{name});
+            };
+            try names.append(self.alloc(), name);
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return names.items;
+    }
+
+    fn parseNullsDistinct(self: *Parser) Error!void {
+        const start = self.peek();
+        if (self.matchWords(&.{ "nulls", "distinct" })) return;
+        if (!self.matchWords(&.{ "nulls", "not", "distinct" })) return;
+        return self.refuse(start, not_supported, "NULLS NOT DISTINCT is not supported", .{});
+    }
+
+    /// `WITH (fillfactor = 70)` says how to fill the pages of PostgreSQL. It changes nothing here.
+    fn parseIndexSettings(self: *Parser) Error!void {
+        const known = std.StaticStringMap(void).initComptime(.{
+            .{"fillfactor"}, .{"deduplicate_items"}, .{"fastupdate"}, .{"gin_pending_list_limit"},
+            .{"buffering"},
+        });
+        _ = try self.expect(.left_paren);
+        while (true) {
+            const token = self.peek();
+            const name = try self.expectIdentifier();
+            if (!known.has(name)) {
+                return self.refuse(token, "22023", "unrecognized parameter \"{s}\"", .{name});
+            }
+            if (self.match(.equals)) _ = self.advance();
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+    }
+
+    fn parseIndexCondition(self: *Parser) Error!ast.Check {
+        const start = self.peek().start;
+        const expr = try self.parseExpr(0);
+        return .{ .expr = expr, .sql = try self.rowExpressionSince(start) };
     }
 
     fn parseIndexMethod(self: *Parser) Error!?[]const u8 {
@@ -4171,6 +4211,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_table);
         const if_exists = try self.matchIfExists();
         const table_name = try self.expectOnly();
+        self.row_table = table_name;
         var actions: std.ArrayList(ast.AlterTableAction) = .empty;
         if (self.match(.kw_rename)) {
             try actions.append(self.alloc(), try self.parseRename());

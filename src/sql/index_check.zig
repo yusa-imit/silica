@@ -6,6 +6,7 @@ const catalog = @import("catalog.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const gin_index = @import("../storage/gin_index.zig");
+const index_rule = @import("index_rule.zig");
 const stored_row = @import("stored_row.zig");
 const table_index = @import("table_index.zig");
 
@@ -17,14 +18,14 @@ const allocator = std.testing.allocator;
 /// Checks that every index of the table has an entry for each stored row and, where the format can
 /// be scanned, no other entries. Returns the number of rows.
 pub fn expectIndexesMatchTable(db: *Database, table_name: []const u8) !u32 {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
     const table = try db.catalog.getTable(table_name);
     defer table.deinit(allocator);
 
     const row_count = try countEntries(db, table.data_root_page_id);
-    for (table.indexes) |index| {
-        if (index.hasRowEntries()) {
-            try std.testing.expectEqual(row_count, try countEntries(db, index.root_page_id));
-        }
+    for (table.indexes) |*index| {
+        var entry_count: u32 = 0;
         var tree: BTree = .init(db.pages, table.data_root_page_id);
         var cursor: Cursor = .init(allocator, &tree);
         defer cursor.deinit();
@@ -40,7 +41,13 @@ pub fn expectIndexesMatchTable(db: *Database, table_name: []const u8) !u32 {
                 for (values) |value| value.free(allocator);
                 allocator.free(values);
             }
-            try expectIndexPointsAt(db, index, values, entry.key);
+            const gpa = arena.allocator();
+            const indexed = try index_rule.valuesOf(db, gpa, &table, index, values) orelse continue;
+            entry_count += 1;
+            try expectIndexPointsAt(db, index, indexed, entry.key);
+        }
+        if (index.hasRowEntries()) {
+            try std.testing.expectEqual(entry_count, try countEntries(db, index.root_page_id));
         }
     }
     return row_count;
@@ -59,16 +66,17 @@ pub fn countEntries(db: *Database, root_page_id: u32) !u32 {
     return count;
 }
 
-/// Looks `values` up in the index and checks that an entry leads to `row_key`.
+/// Looks the values of all columns of an index up in it and checks that an entry leads to
+/// `row_key`.
 pub fn expectIndexPointsAt(
     db: *Database,
-    index: catalog.IndexInfo,
+    index: *const catalog.IndexInfo,
     values: []const executor.Value,
     row_key: []const u8,
 ) !void {
     if (index.gin_opclass != .none) {
-        if (values[index.column_index] == .null_value) return; // It has no elements.
-        const query = try executor.serializeValueBytes(allocator, values[index.column_index]);
+        if (values[0] == .null_value) return; // It has no elements.
+        const query = try executor.serializeValueBytes(allocator, values[0]);
         defer allocator.free(query);
         var gin = try gin_index.GIN.init(
             allocator,
@@ -83,7 +91,7 @@ pub fn expectIndexPointsAt(
         return error.TestIndexEntryMissing;
     }
 
-    const key = try db.indexKey(index, values);
+    const key = try db.indexKey(values);
     defer allocator.free(key);
     const rows = try table_index.findRows(
         allocator,
