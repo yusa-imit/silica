@@ -8,6 +8,7 @@ const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
 const Accumulator = aggregate.Accumulator;
 const ast = @import("ast.zig");
+const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor = @import("executor.zig");
 const ExecError = executor.ExecError;
@@ -16,6 +17,7 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const interrupt = @import("interrupt.zig");
 const planner = @import("planner.zig");
+const reason = @import("reason.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
 const WindowFunc = planner.WindowFunc;
 const sort_key = @import("sort_key.zig");
@@ -409,12 +411,13 @@ const Partition = struct {
         edge: Edge,
     ) Error!usize {
         const offset = try self.evaluator.eval(expr, self.members[i].row);
-        if (offset == .null_value) return error.InvalidValue;
+        if (offset == .null_value) return refuse("22004", edge, "null");
         if (mode == .range) return self.rangeEdge(offset, is_preceding, i, edge);
-        if (offset != .integer) return error.TypeError;
-        if (offset.integer < 0) return error.ValueOutOfRange;
+        const bigint: cast.Target = .{ .column_type = .integer };
+        const count = try cast.cast(self.evaluator.gpa, offset, bigint, .assignment);
+        if (count.integer < 0) return refuse("22013", edge, "negative");
 
-        const distance: i128 = if (is_preceding) -@as(i128, offset.integer) else offset.integer;
+        const distance: i128 = if (is_preceding) -@as(i128, count.integer) else count.integer;
         const own = if (mode == .rows) i else self.groupOf(i);
         const len = if (mode == .rows) self.members.len else self.groups.items.len;
         const place = @as(i128, own) + distance;
@@ -427,6 +430,15 @@ const Partition = struct {
         return if (edge == .start) range.start else range.end;
     }
 
+    fn refuse(sqlstate: *const [5:0]u8, edge: Edge, fault: []const u8) Error {
+        const name = switch (edge) {
+            .start => "starting",
+            .end => "ending",
+        };
+        const format = "frame {s} offset must not be {s}";
+        return reason.give(error.ValueOutOfRange, sqlstate, format, .{ name, fault });
+    }
+
     /// The edge of a frame that takes the rows with keys near that of row `i`.
     fn rangeEdge(
         self: *Partition,
@@ -437,8 +449,11 @@ const Partition = struct {
     ) Error!usize {
         const items = self.call.order_by;
         if (items.len != 1) return error.TypeError;
-        if (isNegative(offset)) return error.ValueOutOfRange;
         const key = self.members[i].keys[0];
+        if (isNegative(offset, key)) {
+            const text = "invalid preceding or following size in window function";
+            return reason.give(error.ValueOutOfRange, "22013", text, .{});
+        }
         // The rows with NULL are near each other, and near no other row.
         if (key == .null_value) {
             return if (edge == .start) self.peers[i].start else self.peers[i].end;
@@ -457,7 +472,9 @@ const Partition = struct {
         return low;
     }
 
-    fn isNegative(offset: Value) bool {
+    fn isNegative(offset: Value, key: Value) bool {
+        // A TIME has no days, so those of the distance do not count.
+        if (key == .time and offset == .interval) return offset.interval.micros < 0;
         return switch (offset) {
             .integer => |integer| integer < 0,
             .real => |real| real < 0 or std.math.isNan(real),
@@ -474,9 +491,18 @@ const Partition = struct {
             const b = offset.integer;
             return .{ .integer = if (is_down) a -| b else a +| b };
         }
+        if (key == .time) {
+            // Behind midnight there is no row either, and not one of the morning.
+            const micros = switch (offset) {
+                .interval => |interval| interval.micros,
+                .time => |micros| micros,
+                else => return error.TypeError,
+            };
+            return .{ .time = if (is_down) key.time -| micros else key.time +| micros };
+        }
         switch (key) {
             .integer, .real, .numeric => {},
-            .date, .time, .timestamp, .timestamptz, .interval => {},
+            .date, .timestamp, .timestamptz, .interval => {},
             else => return error.TypeError,
         }
         return arithmetic.apply(if (is_down) .subtract else .add, key, offset);

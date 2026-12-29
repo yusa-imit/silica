@@ -363,3 +363,7 @@ test "times without an end, in tables and views" {
 test "the units of extract, date_part and date_trunc" {
     try expectAnswers("time_unit");
 }
+
+test "the edges of a window and the windows that begin with another one" {
+    try expectAnswers("window_frame");
+}

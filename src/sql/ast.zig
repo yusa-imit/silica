@@ -437,6 +437,8 @@ pub const WindowFunctionExpr = struct {
     frame: ?*const WindowFrameSpec = null,
     /// Named window reference (e.g., OVER w) — resolved by planner
     window_name: ?[]const u8 = null,
+    /// The window that it begins with, as in `OVER (w ROWS 1 PRECEDING)`.
+    base: ?[]const u8 = null,
 };
 
 /// SQL expression node (recursive).
@@ -701,6 +703,14 @@ pub const WindowFrameBound = union(enum) {
     expr_preceding: *const Expr,
     /// <expr> FOLLOWING
     expr_following: *const Expr,
+
+    /// How far it is from the row, if it says that.
+    pub fn offset(self: WindowFrameBound) ?*const Expr {
+        return switch (self) {
+            .expr_preceding, .expr_following => |expr| expr,
+            else => null,
+        };
+    }
 };
 
 /// Window frame exclusion (SQL:2011 EXCLUDE clause).
@@ -726,6 +736,8 @@ pub const WindowFrameSpec = struct {
 /// Named window definition in WINDOW clause.
 pub const WindowDef = struct {
     name: []const u8,
+    /// The window that it begins with, as in `WINDOW v AS (w ORDER BY id)`.
+    base: ?[]const u8 = null,
     partition_by: []const *const Expr = &.{},
     order_by: []const OrderByItem = &.{},
     frame: ?*const WindowFrameSpec = null,

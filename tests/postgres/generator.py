@@ -182,6 +182,18 @@ QUERY_TEXTS = [
     "foo-bar",
 ]
 
+# How far away the edges of a RANGE frame can be, by the type of the key.
+DISTANCES = {
+    "integer": ["1", "'2'", "0"],
+    "numeric": ["0.5", "1", "'1.5'"],
+    "real": ["1", "'0.5'"],
+    "date": ["'1 day'", "INTERVAL '1 month'", "'12:00'"],
+    "timestamp": ["'1 day'", "INTERVAL '1 year'", "'12:00'"],
+    "timestamptz": ["'1 day'", "INTERVAL '1 year'", "'12:00'"],
+    "time": ["'2 hours'", "INTERVAL '90 minutes'", "'1 day'"],
+    "interval": ["'1 day'", "INTERVAL '1 month'"],
+}
+
 # PostgreSQL itself can miss rows with a TIMESTAMP that the clocks of a zone never show, so no value
 # is one of those.
 ZONES = [
@@ -1436,7 +1448,26 @@ class Generator:
             return Node("fixed", rule[0] + " FILTER (WHERE {%d})" % (len(children) - 1), children)
         return Node("fixed", rule[0], children)
 
+    def distance_window(self, depth, scope):
+        """An aggregate of the rows whose key is not far away. Rows with the same key have the same
+        ones, so that the order needs nothing else."""
+        key = self.random.choice(list(DISTANCES))
+        edges = [f"{distance} {{side}}" for distance in DISTANCES[key]]
+        start = self.random.choice(edges + ["UNBOUNDED {side}", "CURRENT ROW"])
+        end = self.random.choice(edges + ["UNBOUNDED {side}", "CURRENT ROW"])
+        frame = start.format(side="PRECEDING") + " AND " + end.format(side="FOLLOWING")
+        direction = self.random.choice(["", " DESC", " NULLS FIRST", " DESC NULLS LAST"])
+        call = self.random.choice(["count({0})", "max({0})", "min({0})", "count(*)"])
+        children = [
+            self.expression("integer", depth - 1, scope),
+            self.expression(key, self.random.choice([0, 1]), scope),
+        ]
+        over = f" OVER (ORDER BY {{1}}{direction} RANGE BETWEEN {frame})"
+        return Node("integer", call + over, children)
+
     def window(self, kind, depth, scope):
+        if kind == "integer" and self.random.random() < 0.2:
+            return self.distance_window(depth, scope)
         ids = [column for column in scope if column.text.endswith(".id")]
         order = ", ".join("{%d}" for _ in ids)
         children = [

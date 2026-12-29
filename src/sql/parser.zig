@@ -1400,45 +1400,11 @@ pub const Parser = struct {
         if (self.match(.kw_window)) {
             var defs = std.ArrayListUnmanaged(ast.WindowDef).empty;
             while (true) {
-                const win_name = try self.expectIdentifier();
+                const name = try self.expectIdentifier();
                 _ = try self.expect(.kw_as);
-                _ = try self.expect(.left_paren);
-
-                // Parse PARTITION BY
-                var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                if (self.match(.kw_partition)) {
-                    _ = try self.expect(.kw_by);
-                    while (true) {
-                        partition_by.append(
-                            a,
-                            try self.parseExpr(0),
-                        ) catch return error.OutOfMemory;
-                        if (!self.match(.comma)) break;
-                    }
-                }
-
-                // Parse ORDER BY
-                var order_by: []const ast.OrderByItem = &.{};
-                if (self.match(.kw_order)) {
-                    _ = try self.expect(.kw_by);
-                    order_by = try self.parseOrderByItems();
-                }
-
-                // Parse frame specification
-                var frame: ?*const ast.WindowFrameSpec = null;
-                if (self.check(.kw_rows) or self.check(.kw_range) or self.check(.kw_groups)) {
-                    frame = try self.parseFrameSpec();
-                }
-
-                _ = try self.expect(.right_paren);
-
-                defs.append(a, .{
-                    .name = win_name,
-                    .partition_by = partition_by.toOwnedSlice(a) catch return error.OutOfMemory,
-                    .order_by = order_by,
-                    .frame = frame,
-                }) catch return error.OutOfMemory;
-
+                var definition = try self.parseWindow();
+                definition.name = name;
+                try defs.append(a, definition);
                 if (!self.match(.comma)) break;
             }
             stmt.window_defs = defs.toOwnedSlice(a) catch return error.OutOfMemory;
@@ -7315,7 +7281,6 @@ pub const Parser = struct {
         self: *Parser,
         base: ast.WindowFunctionExpr,
     ) Error!ast.WindowFunctionExpr {
-        const a = self.alloc();
         var call = base;
         _ = try self.expect(.kw_over);
 
@@ -7325,25 +7290,37 @@ pub const Parser = struct {
             return call;
         }
 
+        const window = try self.parseWindow();
+        call.base = window.base;
+        call.partition_by = window.partition_by;
+        call.order_by = window.order_by;
+        call.frame = window.frame;
+        return call;
+    }
+
+    /// `([window] [PARTITION BY ...] [ORDER BY ...] [frame])`. It has no name yet.
+    fn parseWindow(self: *Parser) Error!ast.WindowDef {
+        var window: ast.WindowDef = .{ .name = "" };
         _ = try self.expect(.left_paren);
+        if (self.check(.identifier)) window.base = try self.expectIdentifier();
         if (self.match(.kw_partition)) {
             _ = try self.expect(.kw_by);
-            var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
+            var keys: std.ArrayList(*const ast.Expr) = .empty;
             while (true) {
-                partition_by.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
+                try keys.append(self.alloc(), try self.parseExpr(0));
                 if (!self.match(.comma)) break;
             }
-            call.partition_by = partition_by.toOwnedSlice(a) catch return error.OutOfMemory;
+            window.partition_by = try keys.toOwnedSlice(self.alloc());
         }
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
-            call.order_by = try self.parseOrderByItems();
+            window.order_by = try self.parseOrderByItems();
         }
         if (self.check(.kw_rows) or self.check(.kw_range) or self.check(.kw_groups)) {
-            call.frame = try self.parseFrameSpec();
+            window.frame = try self.parseFrameSpec();
         }
         _ = try self.expect(.right_paren);
-        return call;
+        return window;
     }
 
     /// Parse ROWS/RANGE/GROUPS BETWEEN ... AND ... frame specification.
@@ -7363,12 +7340,18 @@ pub const Parser = struct {
         var start: ast.WindowFrameBound = undefined;
         var end: ast.WindowFrameBound = .current_row;
 
+        const token = self.peek();
         if (self.match(.kw_between)) {
             start = try self.parseFrameBound();
             _ = try self.expect(.kw_and);
             end = try self.parseFrameBound();
         } else {
             start = try self.parseFrameBound();
+        }
+        if (backwards(start, end)) |text| {
+            const alone = "frame starting from following row cannot end with current row";
+            const is_alone = start == .expr_following and token.type != .kw_between;
+            return self.refuse(token, "42P20", "{s}", .{if (is_alone) alone else text});
         }
 
         // Optional EXCLUDE clause (SQL:2011)
@@ -7401,6 +7384,24 @@ pub const Parser = struct {
             .end = end,
             .exclusion = exclusion,
         }) catch return error.OutOfMemory;
+    }
+
+    /// Why there is no frame with these two edges, if its end is always before its start.
+    fn backwards(start: ast.WindowFrameBound, end: ast.WindowFrameBound) ?[]const u8 {
+        if (start == .unbounded_following) return "frame start cannot be UNBOUNDED FOLLOWING";
+        if (end == .unbounded_preceding) return "frame end cannot be UNBOUNDED PRECEDING";
+        const has_preceding = end == .expr_preceding;
+        return switch (start) {
+            .current_row => if (has_preceding)
+                "frame starting from current row cannot have preceding rows"
+            else
+                null,
+            .expr_following => if (has_preceding or end == .current_row)
+                "frame starting from following row cannot have preceding rows"
+            else
+                null,
+            else => null,
+        };
     }
 
     /// Parse a single frame bound: UNBOUNDED PRECEDING/FOLLOWING, CURRENT ROW, or <expr>
