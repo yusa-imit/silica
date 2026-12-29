@@ -14,6 +14,7 @@ const failure = @import("failure.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Parser = @import("parser.zig").Parser;
+const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
 const rewrite = @import("rewrite.zig");
 const sequence_text = @import("sequence_text.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -456,7 +457,8 @@ pub const Execution = struct {
             return err;
         };
         if (target.modifier.domain) |domain| try domain_type.check(db, gpa, domain, value);
-        return self.as(try arena.create(ast.Expr, try cast.toExpr(gpa, value)), wanted);
+        const bound = try placesAsTexts(gpa, value, target);
+        return self.as(try arena.create(ast.Expr, try cast.toExpr(gpa, bound)), wanted);
     }
 
     const no_type_text = "parameter ${d} has a type that EXECUTE cannot give";

@@ -1328,6 +1328,7 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
                 TypeModifier.character => if (modifier.length > 0) "CHAR" else "BPCHAR",
                 TypeModifier.name => "NAME",
                 TypeModifier.code => "\"char\"",
+                TypeModifier.place => "TID",
                 else => unreachable,
             });
             if (modifier.length > 0) try out.print("({d})", .{modifier.length});

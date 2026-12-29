@@ -6,7 +6,8 @@
 //!
 //!     Q text                    Query
 //!     P name~text~types         Parse
-//!     B portal~name~formats~values~formats of the result    Bind, #00ff stands for bytes
+//!     B portal~name~formats~values~formats of the result    Bind, #00ff stands for bytes, and
+//!                               § is behind each value if one of them has a comma
 //!     D S name, D P portal      Describe
 //!     E portal~rows             Execute
 //!     C S name, C P portal      Close
@@ -132,10 +133,13 @@ const Client = struct {
     }
 
     fn writeValues(writer: *Writer, text: []const u8) !void {
-        const count = if (text.len == 0) 0 else std.mem.countScalar(u8, text, ',') + 1;
+        const has_commas = std.mem.find(u8, text, "§") != null;
+        const mark = if (has_commas) "§" else ",";
+        const list = if (has_commas) std.mem.cutSuffix(u8, text, mark) orelse text else text;
+        const count = if (list.len == 0) 0 else std.mem.count(u8, list, mark) + 1;
         try writer.writeInt(u16, @intCast(count), .big);
         if (count == 0) return;
-        var values = std.mem.splitScalar(u8, text, ',');
+        var values = std.mem.splitSequence(u8, list, mark);
         while (values.next()) |value| {
             if (std.mem.eql(u8, value, "NULL")) {
                 try writer.writeInt(i32, -1, .big);
@@ -1640,5 +1644,41 @@ test "a prepared statement whose columns have changed is an error that drivers k
         \\E
         \\S
         \\=> 2 ; D 2|y ; C SELECT 1 ; Z I
+    );
+}
+
+test "the places of rows in the extended protocol" {
+    try expectTranscript(
+        \\Q CREATE TABLE ht (id INTEGER); INSERT INTO ht VALUES (1), (2), (3)
+        \\=> C CREATE TABLE ; C INSERT 0 3 ; Z I
+        \\P s~SELECT id, ctid FROM ht WHERE ctid = $1~
+        \\D S s
+        \\B ~s~1~#000000000002~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t 27 ; T id:23 ctid:27 ; 2 ; T id:23:b ctid:27:b ; D x00000002|x000000000002
+        \\.. ; C SELECT 1 ; Z I
+        \\B ~s~~x~
+        \\S
+        \\=> E 22P02 in unnamed portal parameter $1 = '...' ; Z I
+        \\P l~SELECT ctid FROM ht WHERE ctid = ANY($1) ORDER BY id~
+        \\D S l
+        \\B ~l~~{"(0,1)","(0,3)"}§~
+        \\E
+        \\S
+        \\=> 1 ; t 1010 ; T ctid:27 ; 2 ; D (0,1) ; D (0,3) ; C SELECT 2 ; Z I
+        \\P d~DELETE FROM ht WHERE id = $1 AND xmin <> $2 RETURNING ctid, xmax~
+        \\D S d
+        \\B ~d~~1,0~
+        \\E
+        \\S
+        \\=> 1 ; t 23 28 ; T ctid:27 xmax:28 ; 2 ; D (0,1)|0 ; C DELETE 1 ; Z I
+        \\P u~UPDATE ht SET id = id + 1 WHERE ctid IN ($1, $2) RETURNING id~
+        \\D S u
+        \\B ~u~~(0,2)§(9,9)~
+        \\E
+        \\S
+        \\=> 1 ; t 27 27 ; T id:23 ; 2 ; D 3 ; C UPDATE 1 ; Z I
     );
 }

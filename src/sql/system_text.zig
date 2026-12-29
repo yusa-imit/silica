@@ -82,7 +82,7 @@ pub fn writeObject(
 ) Writer.Error!void {
     if (number == 0) return out.writeAll("-");
     switch (object_type) {
-        .oid => {},
+        .oid, .tid, .xid, .cid => {},
         .regclass => if (snapshot.relations.getPtr(number)) |relation| {
             return writePlaced(out, snapshot, .relation, relation);
         },

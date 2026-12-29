@@ -174,11 +174,11 @@ pub const Merge = struct {
         @memset(self.is_matched, false);
 
         const table = self.stmt.target_alias orelse self.stmt.target;
-        const names = try gpa.alloc([]const u8, self.target.names.len + source.columns.len);
-        for (names[0..self.target.names.len], self.target.names) |*name, column| {
+        const names = try gpa.alloc([]const u8, self.target.shown_names.len + source.columns.len);
+        for (names[0..self.target.shown_names.len], self.target.shown_names) |*name, column| {
             name.* = try executor.qualifiedName(gpa, table, column);
         }
-        @memcpy(names[self.target.names.len..], source.columns);
+        @memcpy(names[self.target.shown_names.len..], source.columns);
         self.pair = .{
             .columns = names,
             .values = try gpa.alloc(Value, names.len),
@@ -189,7 +189,7 @@ pub const Merge = struct {
 
     /// The part of the pair that belongs to the target.
     fn targetRow(self: *const Merge) Row {
-        const count = self.target.names.len;
+        const count = self.target.shown_names.len;
         return .{
             .columns = self.pair.columns[0..count],
             .values = self.pair.values[0..count],
@@ -199,7 +199,7 @@ pub const Merge = struct {
     }
 
     fn sourceRow(self: *const Merge) Row {
-        const count = self.target.names.len;
+        const count = self.target.shown_names.len;
         return .{
             .columns = self.pair.columns[count..],
             .values = self.pair.values[count..],
@@ -216,6 +216,10 @@ pub const Merge = struct {
         while (try scan.next()) |stored| {
             const scratch = scan.scratch.allocator();
             @memcpy(self.pair.values[0..stored.values.len], stored.values);
+            if (self.target.hidden_table) |number| {
+                const hidden = stored.origin().values(number);
+                @memcpy(self.pair.values[stored.values.len..][0..hidden.len], &hidden);
+            }
             var row = self.targetRow();
             row.outer = null; // A policy does not read the queries of WITH.
             if (self.readable) |condition| {
@@ -230,7 +234,7 @@ pub const Merge = struct {
         scratch: Allocator,
         stored: RowScan.StoredEntry,
     ) EngineError!void {
-        const first = self.target.names.len;
+        const first = self.target.shown_names.len;
         var is_matched = false;
         var is_changed = false;
         for (self.source, self.is_matched) |source, *is_source_matched| {
@@ -262,7 +266,7 @@ pub const Merge = struct {
         const gpa = self.arena.allocator();
         for (self.source, self.is_matched) |source, is_matched| {
             if (is_matched) continue;
-            @memcpy(self.pair.values[self.target.names.len..], source);
+            @memcpy(self.pair.values[self.target.shown_names.len..], source);
             const row = self.sourceRow();
             switch (try self.actionFor(gpa, .not_matched, &row)) {
                 .nothing => {},

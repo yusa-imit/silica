@@ -20,6 +20,7 @@ const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const hidden_column = @import("hidden_column.zig");
 const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
@@ -50,6 +51,8 @@ pub const Column = struct {
     type: Target = untyped,
     /// Whether USING has made it a part of another column. Then only its table finds it.
     is_shared: bool = false,
+    /// Whether its table has the columns of `hidden_column.zig` too.
+    has_hidden: bool = false,
     /// What has the column in FROM.
     source: ?*const ast.TableRef = null,
     /// Whether an outer join can have a row without one of that table.
@@ -198,6 +201,9 @@ pub const Known = struct {
     outer: []const Column = &.{},
     /// Those of the parameters, as far as they are known. The others get theirs here.
     parameters: []Target = &.{},
+    /// Whether a client gets the rows, and with them the name of a `regclass` and not its number.
+    /// A view and a new table keep the number.
+    shows_names: bool = true,
 };
 
 /// `arena` owns the result. `parameters` has the types that the client gives, and gets the ones
@@ -225,8 +231,23 @@ pub fn describe(
 /// The type that a client gets for a value.
 fn shownType(target: Target) Target {
     if (system_function.textFunction(target) == null) return target;
+    if (target.objectType() == .tid) {
+        const text: Target =
+            .{ .column_type = .text, .modifier = .{ .precision = catalog.TypeModifier.place } };
+        return if (target.column_type == .array) arrayOf(text) else text;
+    }
     const is_list = target.column_type == .array and !target.isVector();
     return if (is_list) arrayOf(plain(.text)) else plain(.text);
+}
+
+/// The type of a variable that gets what `shownType` shows: the text of a `tid` can stand for one.
+pub fn keptType(target: Target) Target {
+    const is_list = target.column_type == .array;
+    const element = if (is_list) target.element() else target;
+    if (element.column_type != .text) return target;
+    if (element.modifier.precision != catalog.TypeModifier.place) return target;
+    const place = hidden_column.Column.ctid.target();
+    return if (is_list) arrayOf(place) else place;
 }
 
 /// Whether a column has a type such as `regclass`, of which a client gets a text.
@@ -264,7 +285,7 @@ pub fn shareTypes(
     };
     const columns = try typing.statement(stmt);
     const typed = try rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
-    if (typed != .select or !hasNamedNumbers(columns)) return typed;
+    if (!known.shows_names or typed != .select or !hasNamedNumbers(columns)) return typed;
     return .{ .select = try shared.withNames(&typed.select, columns.?) };
 }
 
@@ -353,6 +374,16 @@ pub fn columnsOfView(
 ) Error![]const Column {
     var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
     return try typing.viewColumns(name) orelse &.{};
+}
+
+/// The columns that a query gives to a view or to a new table.
+pub fn columnsOfQuery(
+    arena: *ast.AstArena,
+    source: Source,
+    query: *const ast.SelectStmt,
+) Error![]const Column {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    return (try typing.statement(.{ .select = query.* })).?;
 }
 
 /// The type of an expression that reads a row of a table.
@@ -623,17 +654,18 @@ const Shared = struct {
         return result;
     }
 
-    /// A text or a parameter beside the value of an enum, of a CHAR or of a CITEXT.
+    /// A text or a parameter beside the value of an enum, a CHAR, a CITEXT or a `tid`.
     fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
-        if (inputFunction(target)) |name| {
+        const is_place = target.objectType() == .tid;
+        if (!is_place) if (inputFunction(target)) |name| {
             if (rewrite.bare(value).* == .string_literal) {
                 try self.names.put(self.arena, value, name);
             }
             return;
-        }
-        const is_text = target.modifier.enumeration == null and !target.hasCharacters() and
-            !target.isCaseless();
-        if (is_text) return;
+        };
+        const has_rules = target.modifier.enumeration != null or target.hasCharacters() or
+            target.isCaseless() or is_place;
+        if (!has_rules) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
             else => return,
@@ -1000,9 +1032,28 @@ const Scope = struct {
                 if (!std.mem.eql(u8, table, own.table)) continue;
                 if (std.ascii.eqlIgnoreCase(name.name, own.name)) return own;
             }
+            if (inner.hiddenNamed(name)) |found| return found;
         }
         return null;
     }
+
+    fn hiddenNamed(self: *const Scope, name: ast.Name) ?*const Column {
+        const hidden = hidden_column.Column.named(name.name) orelse return null;
+        for (self.columns) |*own| {
+            const table = name.prefix orelse own.table;
+            if (!own.has_hidden or !std.mem.eql(u8, table, own.table)) continue;
+            return &hidden_columns[@backingInt(hidden)];
+        }
+        return null;
+    }
+
+    const hidden_columns: [hidden_column.count]Column = columns: {
+        var columns: [hidden_column.count]Column = undefined;
+        for (&columns, std.enums.values(hidden_column.Column)) |*to, column| {
+            to.* = .{ .name = @tagName(column), .type = column.target() };
+        }
+        break :columns columns;
+    };
 };
 
 const Typing = struct {
@@ -1655,6 +1706,7 @@ const Typing = struct {
         const arena = self.arena.allocator();
         const result = try arena.dupe(Column, try self.withTable(columns, alias, names));
         for (result, columns, 0..) |*column, *own, i| {
+            column.has_hidden = own.has_hidden;
             var origin = own.origin orelse continue;
             origin.has_other_name = i < names.len;
             column.origin = origin;
@@ -1672,6 +1724,7 @@ const Typing = struct {
         const result = try self.arena.allocator().dupe(Column, columns);
         for (result, 0..) |*column, i| {
             column.table = table;
+            column.has_hidden = false;
             column.origin = null;
             column.is_not_null = false;
             if (i < names.len) column.name = names[i];
@@ -1690,9 +1743,14 @@ const Typing = struct {
             const table = system_tables.find(name) orelse return &.{};
             const columns = try arena.alloc(Column, table.columns.len);
             for (columns, table.columns) |*to, *column| {
-                to.* = .{ .name = column.name, .type = .ofColumn(column) };
+                to.* = .{
+                    .table = alias orelse name,
+                    .name = column.name,
+                    .type = .ofColumn(column),
+                    .has_hidden = true,
+                };
             }
-            return self.withTable(columns, alias orelse name, &.{});
+            return columns;
         };
         defer info.deinit(self.source.catalog.allocator);
         const columns = try arena.alloc(Column, info.columns.len);
@@ -1700,6 +1758,7 @@ const Typing = struct {
             .table = alias orelse name,
             .name = try arena.dupe(u8, column.name),
             .type = .ofColumn(column),
+            .has_hidden = true,
             .is_not_null = column.flags.not_null,
         };
         return self.withOrigin(columns, name);
@@ -1965,6 +2024,8 @@ const Typing = struct {
         try self.checkLabel(expr, column);
         try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
+        const shared = self.shared orelse return;
+        if (column.objectType() != null) try shared.addText(expr, column);
     }
 
     /// `expr` stands beside something of a type. If it has none of its own, it gets this one.
@@ -2029,7 +2090,7 @@ const Typing = struct {
         if (target.modifier.enumeration != null) return self.checkLabel(expr, target);
         if (!isTyped(target) or target.column_type == .text) return;
         // The name of an object is looked up later, and an array of texts can be anything.
-        if (target.objectType() != null) return;
+        if (target.objectType()) |object| if (object != .tid) return;
         const literal = rewrite.bare(expr);
         if (literal.* != .string_literal) return;
         const value: Value = .{ .text = literal.string_literal };
@@ -2193,7 +2254,7 @@ const Typing = struct {
         var use: Uses.Name = .{ .name = expr, .origin = null, .prefix = null };
         if (scope.columnNamed(name)) |column| {
             const is_clear = name.prefix != null or !isTableName(column.table) or
-                !scope.hasMoreThan(column.table);
+                column.table.len == 0 or !scope.hasMoreThan(column.table);
             use.origin = column.origin;
             if (!is_clear) use.prefix = column.table;
         }
@@ -2305,6 +2366,7 @@ const Typing = struct {
             if (std.mem.eql(u8, column.table, table)) break column;
         } else unreachable; // SAFETY: `columnsOf` has found one.
         if (!first.is_optional) return row;
+        if (key == null and first.has_hidden) key = hiddenKeyOf(names.items);
         if (key == null) if (first.source) |source| {
             try self.shared.?.marked.put(self.shared.?.arena, source, {});
             key = row_mark;
@@ -2320,6 +2382,15 @@ const Typing = struct {
             }}),
             .else_expr = row,
         } });
+    }
+
+    /// A hidden column of a table with these columns, which every row has.
+    fn hiddenKeyOf(names: []const []const u8) ?[]const u8 {
+        const key = @tagName(hidden_column.Column.ctid);
+        return for (names) |name| {
+            // A file of an earlier version can have such a table.
+            if (std.ascii.eqlIgnoreCase(name, key)) break null;
+        } else key;
     }
 
     fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
@@ -2367,7 +2438,8 @@ const Typing = struct {
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
                 if (inputFunction(target)) |name| {
-                    self.giveParameter(conversion.expr, plain(.text));
+                    const is_place = target.objectType() == .tid;
+                    self.giveParameter(conversion.expr, if (is_place) target else plain(.text));
                     const is_text = !isTyped(own) or own.column_type == .text;
                     if (self.shared) |shared| if (is_text) {
                         try shared.names.put(shared.arena, conversion.expr, name);
@@ -3140,7 +3212,8 @@ fn keepsMoments(name: []const u8, types: []const Target) bool {
 fn inputFunction(target: Target) ?[]const u8 {
     if (target.column_type != .integer) return null;
     return switch (target.objectType() orelse return null) {
-        .oid => null,
+        .oid, .xid, .cid => null,
+        .tid => "tidin",
         .regclass => "regclassin",
         .regnamespace => "regnamespacein",
         .regproc => "regprocin",

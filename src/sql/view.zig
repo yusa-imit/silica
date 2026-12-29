@@ -72,8 +72,9 @@ fn columnsOf(
     query: ast.Stmt,
     names: []const []const u8,
 ) EngineError![]const typing.Column {
-    const description = try db.describeStatement(arena, query, &.{});
-    const columns = try arena.allocator().dupe(typing.Column, description.columns.?);
+    const own = typing.columnsOfQuery(arena, db.typeSource(), &query.select) catch |err|
+        return db.typingError(err);
+    const columns = try arena.allocator().dupe(typing.Column, own);
     if (names.len > columns.len) {
         const text = "CREATE VIEW specifies more column names than columns";
         return db.refuse("42601", "", text, .{});

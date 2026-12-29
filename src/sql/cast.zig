@@ -18,6 +18,7 @@ const cast_failure = @import("cast_failure.zig");
 const json_path = @import("json_path.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
+const Place = @import("hidden_column.zig").Place;
 const reason = @import("reason.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
@@ -153,6 +154,7 @@ pub const Target = struct {
                 TypeModifier.character => .type_char,
                 TypeModifier.name => .type_name,
                 TypeModifier.code => .type_code,
+                TypeModifier.place => .type_text,
                 else => unreachable,
             },
             .real => if (modifier.precision == TypeModifier.real) .type_real else .type_double,
@@ -196,7 +198,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
     if (target.column_type == .time and infinity.isValue(value)) return .null_value;
     return switch (target.column_type) {
         .untyped => try value.dupe(gpa),
-        .integer => .{ .integer = try inBytes(try toInteger(value, context), target.modifier) },
+        .integer => .{ .integer = try toNumber(value, target, context) },
         .real => .{ .real = try toReal(value) },
         .text => .{ .text = try toText(gpa, value, target.modifier, context) },
         .citext => .{ .citext = try toText(gpa, value, .{}, context) },
@@ -417,13 +419,22 @@ fn trimmed(text: []const u8) []const u8 {
 
 // ── Numbers ────────────────────────
 
+fn toNumber(value: Value, target: Target, context: Context) Error!i64 {
+    if (target.objectType() == .tid and value == .text) {
+        const place = Place.parse(trimmed(value.text)) orelse return error.InvalidValue;
+        return place.number();
+    }
+    return inBytes(try toInteger(value, context), target.modifier);
+}
+
 /// The number, if it fits into an INTEGER with so many bytes.
 fn inBytes(number: i64, modifier: TypeModifier) Error!i64 {
     const is_in_range = switch (modifier.precision) {
         0 => true,
         2 => std.math.cast(i16, number) != null,
         4 => std.math.cast(i32, number) != null,
-        else => std.math.cast(u32, number) != null, // An `ObjectType`.
+        @backingInt(ObjectType.tid) => Place.ofNumber(number) != null,
+        else => std.math.cast(u32, number) != null, // Another `ObjectType`.
     };
     return if (is_in_range) number else Error.ValueOutOfRange;
 }

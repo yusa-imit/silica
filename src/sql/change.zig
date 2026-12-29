@@ -23,6 +23,7 @@ const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const Origin = @import("hidden_column.zig").Origin;
 const inside = @import("inside.zig");
 const materialized_view = @import("materialized_view.zig");
 const merge_mod = @import("merge.zig");
@@ -337,6 +338,8 @@ const Change = struct {
         };
         const statement = self.statement;
         const db = statement.db;
+        const arena = statement.arena.allocator();
+        if (self.plan.shows_hidden) try self.target.showHidden(db, arena);
         self.triggers = try .load(db, statement.arena, &self.target, events);
         const calls_company = statement.callsCompany();
         self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
@@ -400,8 +403,8 @@ const Change = struct {
         }
         if (self.writer.is_prompt) return;
         try self.writer.finishInserts(target, insert.on_conflict);
-        const written = self.writer.done.items;
-        if (insert.on_conflict != null) for (written) |row| try self.takeInserted(row);
+        if (!self.returnsWritten()) return;
+        for (self.writer.done.items) |row| try self.takeInserted(row);
     }
 
     /// Inserts the rows of a query.
@@ -436,9 +439,15 @@ const Change = struct {
     fn insertRow(self: *Change, values: []Value) EngineError!void {
         const clause = self.plan.root.values.on_conflict;
         const row = try self.writer.insert(&self.target, values, clause) orelse return;
-        // What ON CONFLICT makes of the row shows when it is written.
-        if (clause == null) return self.returnInserted(row);
+        if (!self.returnsWritten()) return self.returnInserted(row);
         if (self.writer.is_prompt) try self.takeInserted(row);
+    }
+
+    /// Whether RETURNING has to wait until a row of INSERT is written: what ON CONFLICT makes of it
+    /// shows then, and where it is.
+    fn returnsWritten(self: *const Change) bool {
+        const has_origin = self.target.hidden_table != null;
+        return has_origin or self.plan.root.values.on_conflict != null;
     }
 
     /// Takes down what became of a row with ON CONFLICT.
@@ -455,7 +464,13 @@ const Change = struct {
     fn returnInserted(self: *Change, row: ChangedRow) EngineError!void {
         if (self.plan.returning == null) return;
         const gpa = self.statement.arena.allocator();
-        const shown = try self.statement.db.namedRow(gpa, &self.target, row.new.?);
+        const db = self.statement.db;
+        const origin: Origin = .{
+            .key = row.key,
+            .header = try db.newRowHeader(),
+            .is_conflict = row.old != null,
+        };
+        const shown = try db.namedRow(gpa, &self.target, row.new.?, &origin);
         try self.returnRow(&shown);
     }
 
@@ -511,7 +526,9 @@ const Change = struct {
         defer rows.deinit();
         while (try rows.next()) |found| {
             const values = try self.writer.update(found.stored, set.columns, columns, &found.row);
-            try self.returnChanged(&rows, values orelse continue);
+            const header = try self.statement.db.newRowHeader();
+            const origin: Origin = .{ .key = found.stored.key, .header = header };
+            try self.returnChanged(&rows, values orelse continue, &origin);
         }
         try self.writer.finish();
     }
@@ -520,9 +537,10 @@ const Change = struct {
         self: *Change,
         rows: *ChangedRows,
         values: []const Value,
+        origin: *const Origin,
     ) EngineError!void {
         if (self.plan.returning == null) return;
-        const shown = try rows.after(self.statement.arena.allocator(), values);
+        const shown = try rows.after(self.statement.arena.allocator(), values, origin);
         try self.returnRow(&shown);
     }
 
@@ -541,7 +559,7 @@ const Change = struct {
         defer rows.deinit();
         while (try rows.next()) |found| {
             const values = try self.writer.delete(found.stored);
-            try self.returnChanged(&rows, values orelse continue);
+            try self.returnChanged(&rows, values orelse continue, &found.stored.origin());
         }
         try self.writer.finish();
     }
@@ -610,9 +628,11 @@ const Change = struct {
         const values = try gpa.alloc(Value, width);
         @memset(values, .null_value);
         errdefer freeValues(gpa, values);
+        const own_count = self.target.columns.len;
         var count: usize = 0;
         for (returning) |item| switch (item) {
-            .all_columns, .table_all_columns => for (row.values) |value| {
+            // The hidden columns are the last ones.
+            .all_columns, .table_all_columns => for (row.values[0..own_count]) |value| {
                 values[count] = try value.dupe(gpa);
                 count += 1;
             },

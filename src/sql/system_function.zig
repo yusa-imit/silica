@@ -33,6 +33,7 @@ const Parser = @import("parser.zig").Parser;
 const privilege_function = @import("privilege_function.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
+const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
 const Snapshot = system_catalog.Snapshot;
 const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
@@ -354,6 +355,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "regtypein", named(.regtype, true) },
     .{ "regtypeout", nameOf(.regtype) },
     .{ "shobj_description", call(.description, &.{ number_oid, own_name }, 2, plain_text) },
+    .{ "tidin", fixed(readPlace, &.{anything}, objectTarget(.tid)) },
+    .{ "tidout", fixed(placeText, &.{anything}, plain_text) },
     .{ "to_regclass", named(.regclass, false) },
     .{ "to_regnamespace", named(.regnamespace, false) },
     .{ "to_regproc", named(.regproc, false) },
@@ -374,7 +377,8 @@ pub fn textFunction(target: Target) ?[]const u8 {
     if (target.column_type == .array) return textFunction(target.element());
     if (target.column_type != .integer) return null;
     return switch (target.objectType() orelse return null) {
-        .oid => null,
+        .oid, .xid, .cid => null,
+        .tid => "tidout",
         .regclass => "regclassout",
         .regnamespace => "regnamespaceout",
         .regproc => "regprocout",
@@ -456,6 +460,16 @@ fn runPlain(
     }
     const result = try own(db, arena, arguments[0..values.len]);
     return result.dupe(gpa);
+}
+
+/// The place that a text means. One that is a `tid` already stays as it is.
+fn readPlace(_: *Database, arena: Allocator, values: []const Value) EvalError!Value {
+    return cast.cast(arena, values[0], objectTarget(.tid), .explicit);
+}
+
+/// The text of a `tid`, or those of an array of them.
+fn placeText(_: *Database, arena: Allocator, values: []const Value) EvalError!Value {
+    return placesAsTexts(arena, values[0], objectTarget(.tid));
 }
 
 /// For a function that cannot take its arguments.
@@ -835,7 +849,7 @@ pub const Call = struct {
         if (!is_needed) return null;
         if (object == .regtype) try self.checkSchema(trimmed);
         const code, const kind = switch (object) {
-            .oid => return error.InvalidValue,
+            .oid, .tid, .xid, .cid => return error.InvalidValue,
             .regclass => .{ "42P01", "relation" },
             .regnamespace => .{ "3F000", "schema" },
             .regproc, .regprocedure => .{ "42883", "function" },
@@ -858,7 +872,7 @@ pub const Call = struct {
         var number: ?u32 = null;
         if (schema) |own| number = snapshot.findSchema(own) orelse return null;
         switch (object) {
-            .oid, .regtype => return null,
+            .oid, .regtype, .tid, .xid, .cid => return null,
             .regclass => {
                 for (snapshot.relations.values()) |*found| {
                     if (!std.mem.eql(u8, found.own, name)) continue;

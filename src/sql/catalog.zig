@@ -214,6 +214,12 @@ pub const ObjectType = enum(u8) {
     regprocedure,
     regrole,
     regtype,
+    /// The place of a row, see `hidden_column.zig`.
+    tid,
+    /// The number of a transaction.
+    xid,
+    /// The number of a statement in its transaction.
+    cid,
 
     /// Null for a type of plain numbers, and for all others.
     pub fn of(column_type: ColumnType, modifier: TypeModifier) ?ObjectType {
@@ -245,6 +251,8 @@ pub const TypeModifier = struct {
     pub const name = 3;
     /// `"char"`, a text of one byte.
     pub const code = 4;
+    /// Only in the description of a result: the text of a `tid`.
+    pub const place = 5;
     pub const real = 4;
     /// `int2vector` and `oidvector`, whose first element has the number 0, and whose text has only
     /// spaces between the elements.

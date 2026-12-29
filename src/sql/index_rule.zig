@@ -15,6 +15,7 @@ const IndexInfo = catalog.IndexInfo;
 const IndexType = catalog.IndexType;
 const TableInfo = catalog.TableInfo;
 const engine = @import("engine.zig");
+const hidden_column = @import("hidden_column.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Value = @import("executor.zig").Value;
@@ -213,7 +214,12 @@ pub fn define(
     for (stmt.columns, places, orders, classes, 0..) |*item, *place, *order, *class, i| {
         order.* = .of(item);
         const target: cast.Target = if (item.column()) |name| column: {
-            place.* = table.columnIndex(name) orelse return db.noColumn(table.name, name);
+            place.* = table.columnIndex(name) orelse {
+                if (hidden_column.Column.named(name) == null) return db.noColumn(table.name, name);
+                // It can change without the index.
+                const text = "index creation on system columns is not supported";
+                return db.refuse("0A000", name, text, .{});
+            };
             if (std.mem.findScalar(u16, places[0..i], place.*) != null) {
                 const text = "column \"{s}\" specified more than once";
                 return db.refuse("42701", name, text, .{name});

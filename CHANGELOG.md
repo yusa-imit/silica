@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`'infinity'` and `'-infinity'`** as a DATE, a TIMESTAMP or a TIMESTAMPTZ, for what never ends: `until DATE DEFAULT
   'infinity'`. They were an error, also in what a driver sent. The words `'now'`, `'today'`, `'tomorrow'`, `'yesterday'`
   and `'epoch'` are times too.
+- **The hidden columns of a table**: `ctid`, `tableoid`, `xmin`, `xmax`, `cmin` and `cmax`. So `DELETE FROM t WHERE ctid
+  IN (SELECT ctid FROM t WHERE ... LIMIT 1000)` works, which finds the rows by their places, and `RETURNING xmax = 0`
+  behind ON CONFLICT tells the new rows. Their names cannot be the name of a column any more.
 - **`JSONPATH`**: `data @? '$.tags[*] ? (@ == "new")'`, `data @@ '$.price > 10'`, `jsonb_path_query` and the others,
   with everything that the language has in PostgreSQL 16. GIN indexes on JSONB find the rows for `@?` and `@@`.
   `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read the same language, and `JSON_QUERY` gives a JSONB.

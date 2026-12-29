@@ -116,6 +116,9 @@ pub const text = 25;
 pub const text_array = 1009;
 pub const integer_array = 1007;
 pub const oid = 26;
+pub const tid = 27;
+pub const xid = 28;
+pub const cid = 29;
 pub const oidvector = 30;
 pub const json = 114;
 pub const cidr = 650;
@@ -150,6 +153,9 @@ pub const types = [_]Type{
     .of(24, "regproc", "regproc", 4, 'N', 1008, 'i'),
     .of(text, "text", "text", -1, 'S', 1009, 'i'),
     .of(oid, "oid", "oid", 4, 'N', 1028, 'i'),
+    .of(tid, "tid", "tid", 6, 'U', 1010, 's'),
+    .of(xid, "xid", "xid", 4, 'U', 1011, 'i'),
+    .of(cid, "cid", "cid", 4, 'U', 1012, 'i'),
     .of(oidvector, "oidvector", "oidvector", -1, 'A', 1013, 'i'),
     .of(json, "json", "json", -1, 'U', 199, 'i'),
     .of(cidr, "cidr", "cidr", -1, 'I', 651, 'i'),
@@ -217,6 +223,9 @@ pub fn numberOf(target: Target) ?u32 {
             .regprocedure => 2202,
             .regrole => 4096,
             .regtype => 2206,
+            .tid => tid,
+            .xid => xid,
+            .cid => cid,
         } else switch (modifier.precision) {
             2 => int2,
             4 => int4,
@@ -228,6 +237,7 @@ pub fn numberOf(target: Target) ?u32 {
             TypeModifier.character => bpchar,
             TypeModifier.name => name,
             TypeModifier.code => code,
+            TypeModifier.place => tid,
             else => text,
         },
         .blob => bytea,

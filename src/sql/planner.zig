@@ -16,6 +16,7 @@ const arrange_mod = @import("arrange.zig");
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
+const hidden_column = @import("hidden_column.zig");
 const select_plan = @import("select_plan.zig");
 const set_function = @import("set_function.zig");
 const using_mod = @import("using.zig");
@@ -129,6 +130,8 @@ pub const ColumnRef = struct {
     is_key: bool = false,
     /// Whether the type of a column of a table has a size, as NUMERIC(6, 2) has.
     has_modifier: bool = false,
+    /// Whether `*` leaves it out: it is one of `hidden_column.zig`, or `select_plan.row_key`.
+    is_hidden: bool = false,
 };
 
 // ── Aggregate Function ───────────────────────
@@ -300,6 +303,8 @@ pub const PlanNode = union(enum) {
         /// The statement that changes the rows of the table, if the scan is there to find them.
         /// Then the last of `columns` is `select_plan.row_key`.
         command: ?ast.PolicyCommand = null,
+        /// Whether the columns of `hidden_column.zig` stand behind those of the table.
+        shows_hidden: bool = false,
 
         /// The name that stands before the columns of the table, as in `u.id`.
         pub fn name(scan: *const Scan) []const u8 {
@@ -518,6 +523,8 @@ pub const LogicalPlan = struct {
     call: ?*const ast.CallStmt = null,
     /// What an UPDATE or a DELETE changes.
     target: ?Target = null,
+    /// Whether a statement that changes a table can name one of its hidden columns.
+    shows_hidden: bool = false,
     /// Whether a query takes numbers from a sequence or sets one, itself or in a view or a function
     /// that it names. Then it runs to its end before it gives its first row. Set by `Database`.
     changes_sequences: bool = false,
@@ -989,6 +996,8 @@ pub const Planner = struct {
     mistake: ?Mistake = null,
     /// How many joins have shared columns of their own in the row, see `using.zig`.
     using_count: usize = 0,
+    /// Whether the statement can name a column of `hidden_column.zig`.
+    shows_hidden: bool = false,
 
     const Cte = struct { name: []const u8, columns: []const ColumnRef };
 
@@ -1026,6 +1035,7 @@ pub const Planner = struct {
 
     /// Plan a top-level SQL statement.
     pub fn plan(self: *Planner, stmt: ast.Stmt) PlanError!LogicalPlan {
+        self.shows_hidden = hidden_column.isIn(ast.Stmt, stmt);
         return switch (stmt) {
             .select => |s| self.planSelect(s),
             .insert, .update, .delete, .merge => (try self.planChange(&stmt)).plan,
@@ -1180,6 +1190,7 @@ pub const Planner = struct {
         return switch (ref.*) {
             .table_name => |tn| {
                 var columns: []const ColumnRef = &.{};
+                var shows_hidden = false;
                 const alloc = self.arena.allocator();
 
                 // A WITH query comes before a table with the same name.
@@ -1207,6 +1218,15 @@ pub const Planner = struct {
                             .has_modifier = col.flags.has_modifier,
                         }) catch return error.OutOfMemory;
                     }
+                    shows_hidden = self.shows_hidden and hidden_column.areIn(&info);
+                    if (shows_hidden) for (hidden_column.names) |name| {
+                        try cols.append(alloc, .{
+                            .table = tn.name,
+                            .column = name,
+                            .col_type = .integer,
+                            .is_hidden = true,
+                        });
+                    };
                     columns = cols.toOwnedSlice(alloc) catch return error.OutOfMemory;
                 }
 
@@ -1215,6 +1235,7 @@ pub const Planner = struct {
                     .alias = tn.alias,
                     .columns = columns,
                     .tablesample = tn.tablesample,
+                    .shows_hidden = shows_hidden,
                 } });
             },
             .subquery => |sq| {
@@ -1280,6 +1301,7 @@ pub const Planner = struct {
             else => unreachable, // SAFETY: as above.
         };
         planned.ctes = ctes;
+        planned.shows_hidden = self.shows_hidden;
         var rest = stmt.*;
         switch (rest) {
             inline .insert, .update, .delete, .merge => |*change| change.with = .{},
