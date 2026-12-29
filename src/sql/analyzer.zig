@@ -2195,6 +2195,7 @@ pub const Analyzer = struct {
                 self.analyzePlaces(sub.places);
             },
             .array_change => |change| {
+                self.needs_types = true; // A JSONB changes in another way.
                 self.analyzeExpr(change.array);
                 self.analyzePlaces(change.places);
                 self.analyzeExpr(change.value);

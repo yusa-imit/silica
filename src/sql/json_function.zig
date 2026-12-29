@@ -416,7 +416,7 @@ fn field(document: Value, key: Value) Error!?[]const u8 {
 }
 
 /// What a path of keys and indexes leads to.
-fn follow(document: []const u8, path: []const Value) Error!?[]const u8 {
+pub fn follow(document: []const u8, path: []const Value) Error!?[]const u8 {
     var text = document;
     for (path) |step| {
         if (step == .null_value) return null;
@@ -431,7 +431,7 @@ fn follow(document: []const u8, path: []const Value) Error!?[]const u8 {
 }
 
 /// The number that a step of a path stands for, or null if it is something else.
-fn indexOf(text: []const u8) ?i32 {
+pub fn indexOf(text: []const u8) ?i32 {
     if (std.mem.findScalar(u8, text, '_') != null) return null;
     return std.fmt.parseInt(i32, std.mem.trimStart(u8, text, " \t\n\r"), 10) catch null;
 }

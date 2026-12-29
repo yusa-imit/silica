@@ -26,6 +26,7 @@ const failure_mod = @import("failure.zig");
 const function_rows = @import("function_rows.zig");
 const inside = @import("inside.zig");
 const interrupt = @import("interrupt.zig");
+const json_part = @import("json_part.zig");
 const Level = @import("notice.zig").Level;
 const names_mod = @import("plpgsql_names.zig");
 const Found = names_mod.Found;
@@ -1574,7 +1575,9 @@ const Run = struct {
         if (place.field) |name| return self.assignField(place, name, value);
         if (place.subscripts.len > 0) {
             const known = self.compiled.known[place.variable];
-            if (known != .plain or known.plain.column_type != .array) {
+            const has_parts = known == .plain and
+                (known.plain.column_type == .array or known.plain.column_type == .jsonb);
+            if (!has_parts) {
                 const text = "cannot subscript \"{s}\", which is no array";
                 return self.db.refuse("42804", "", text, .{variable.name});
             }
@@ -1712,6 +1715,18 @@ const Run = struct {
         value: Slot,
     ) EngineError!Value {
         const scratch = self.scratch.allocator();
+        if (target.column_type == .jsonb) {
+            const steps = try scratch.alloc(Value, subscripts.len);
+            for (steps, subscripts) |*step, subscript| {
+                if (subscript.is_slice) {
+                    const text = "jsonb subscript does not support slices";
+                    return self.db.refuse("42804", "", text, .{});
+                }
+                step.* = try (try self.plainValue(subscript.last.?)).dupe(scratch);
+            }
+            const new = try convert(self.db, scratch, try self.plainOf(value), target);
+            return json_part.set(self.gpa, array, steps, new) catch |err| engine.evalError(err);
+        }
         const places = try scratch.alloc(array_part.Place, subscripts.len);
         for (places, subscripts) |*place, subscript| place.* = .{
             .first = if (subscript.first) |first| try self.limitOf(first) else null,

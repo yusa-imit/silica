@@ -581,6 +581,8 @@ const Shared = struct {
     type_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The elements of an `int2vector` and an `oidvector`, which begin at 0.
     subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The changes in a part of a JSONB.
+    json_changes: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The calls that give the places of such elements.
     places: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The names of tables that stand for a row, and the row.
@@ -797,6 +799,12 @@ const Shared = struct {
             return call;
         }
         if (self.subscripts.contains(from)) return self.fromOne(copy);
+        if (self.json_changes.contains(from)) {
+            const change = try self.arena.create(Expr);
+            change.* = copy.*;
+            change.array_change.is_json = true;
+            return change;
+        }
         if (self.places.contains(from)) return self.moved(.subtract, copy);
         if (self.ranges.get(from)) |enumeration| return self.withLabels(copy, enumeration);
         if (self.caseless.contains(from)) return caseless.standFor(self.arena, copy);
@@ -1965,6 +1973,28 @@ const Typing = struct {
         return has_slice;
     }
 
+    /// The keys and places in a JSONB.
+    fn typeSteps(self: *Typing, places: []const ast.ArrayPlace, scope: *const Scope) Error!void {
+        for (places) |place| {
+            if (place.is_slice) {
+                const text = "jsonb subscript does not support slices";
+                return reason.give(error.InvalidValue, "42804", text, .{});
+            }
+            const step = place.last.?;
+            const own = try self.typeOf(step, scope);
+            const is_step = own.column_type == .integer or own.column_type == .text or
+                own.column_type == .citext or !isTyped(own);
+            if (!is_step) {
+                const text = "subscript type {f} is not supported";
+                const name: TypeName = .{ .target = own };
+                const refused = reason.give(error.InvalidValue, "42804", text, .{name});
+                reason.suggest("jsonb subscript must be coercible to either integer or text.", .{});
+                return refused;
+            }
+            self.giveParameter(step, plain(.text));
+        }
+    }
+
     /// The distances of a frame from the row. For ROWS and GROUPS they are numbers. For RANGE they
     /// are what can be added to a value of the only key.
     fn frameTypes(
@@ -2516,6 +2546,10 @@ const Typing = struct {
             .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
+                if (array.column_type == .jsonb) {
+                    try self.typeSteps(subscript.places, scope);
+                    return plain(.jsonb);
+                }
                 try checkArray(array);
                 const has_slice = try self.typePlaces(subscript.places, scope);
                 if (self.shared) |shared| if (array.isVector()) {
@@ -2525,9 +2559,16 @@ const Typing = struct {
             },
             .array_change => |change| {
                 const array = try self.typeOf(change.array, scope);
-                try checkArray(array);
-                const has_slice = try self.typePlaces(change.places, scope);
-                const wanted = if (!isTyped(array) or has_slice) array else array.element();
+                const is_json = array.column_type == .jsonb;
+                if (is_json) {
+                    try self.typeSteps(change.places, scope);
+                    if (self.shared) |shared| {
+                        try shared.json_changes.put(shared.arena, expr, {});
+                    }
+                } else try checkArray(array);
+                const has_slice = !is_json and try self.typePlaces(change.places, scope);
+                const is_whole = is_json or !isTyped(array) or has_slice;
+                const wanted = if (is_whole) array else array.element();
                 const own = try self.typeOf(change.value, scope);
                 try checkPart(change.array, own, wanted);
                 try self.checkText(change.value, wanted);
@@ -3286,7 +3327,8 @@ fn checkArray(array: Target) Error!void {
 /// Refuse a value of the type `own` that cannot go into a part of the array.
 fn checkPart(array: *const Expr, own: Target, wanted: Target) Error!void {
     // The text of another column can be the text of a number.
-    if (own.column_type == .text or own.column_type == .citext) return;
+    const is_text = own.column_type == .text or own.column_type == .citext;
+    if (is_text and wanted.column_type != .jsonb) return;
     if (cast.isAssignable(own, wanted)) return;
     var column = array;
     while (column.* == .array_change) column = column.array_change.array;
