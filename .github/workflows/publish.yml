@@ -1,0 +1,123 @@
+# Publishes the newest version of CHANGELOG.md: its tag, and the page of its release,
+# with the programs for six platforms.
+#
+# It starts only by hand: Actions, Publish, "Run workflow". There is nothing to fill in. The tag goes
+# to the commit that gave build.zig.zon the version, and not to the newest one of main. A tag and a
+# page that are there stay as they are.
+#
+# GitHub lets a workflow tag an older commit only if main has the same workflows still. So publish a
+# version before the next change to one of them.
+name: Publish
+
+on:
+  # Only for the pull request that adds this file: it never publishes there.
+  pull_request:
+    paths:
+      - '.github/publish.sh'
+      - '.github/workflows/publish.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only show the commit, the tag and the text
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
+  NOTES: summary
+  CLOSING: 'All changes are in the [changelog].'
+  MORE: .github/downloads.md
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+      has_page: ${{ steps.plan.outputs.has_page }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Find the version and its commit
+        id: plan
+        run: bash .github/publish.sh plan
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.has_page == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        target:
+          - x86_64-linux-gnu
+          - aarch64-linux-gnu
+          - x86_64-macos-none
+          - aarch64-macos-none
+          - x86_64-windows-msvc
+          - aarch64-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Install Zig (version from build.zig.zon)
+        uses: mlugg/setup-zig@v2
+        with:
+          cache-key: ${{ matrix.target }}
+
+      - name: Build
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+
+      - name: Package
+        env:
+          NAME: silica-${{ needs.plan.outputs.tag }}-${{ matrix.target }}
+        run: |
+          mkdir dist
+          cp README.md LICENSE CHANGELOG.md silica.conf.example dist/
+          for file in zig-out/bin/silica zig-out/bin/silica.exe; do
+            if [ -f "$file" ]; then cp "$file" dist/; fi
+          done
+          ls dist/silica dist/silica.exe 2>/dev/null | grep -q .
+          tar czf "$NAME.tar.gz" -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: silica-${{ matrix.target }}
+          path: silica-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          pattern: silica-*
+          merge-multiple: true
+
+      - name: Make the tag and the page
+        run: |
+          (cd files && sha256sum silica-*.tar.gz > checksums.txt && cat checksums.txt)
+          [ "$(ls files/silica-*.tar.gz | wc -l)" -eq 6 ]
+          bash .github/publish.sh publish files/*
