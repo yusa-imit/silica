@@ -308,6 +308,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **A long statement could take more memory with every row**, although it had given all of it back: a join of
+  2,000,000 rows that needs 15 MB got to 620 MB. The program has its own allocator now. The one of the standard
+  library put the memory where it did not look for it.
 - **To read a page that is not in memory took longer the larger `cache_size` was**: 4 us more with 2000 pages and 45 us
   with 16,000. The cache left a mark for each page that it let go, and went past all of them to look for another one.
 - **After a statement that had written many rows, each later one of the session was slower**, until the session ended:
