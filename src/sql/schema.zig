@@ -24,6 +24,7 @@ const routine = @import("routine.zig");
 const sequence = @import("sequence.zig");
 const sequence_text = @import("sequence_text.zig");
 const system_catalog = @import("system_catalog.zig");
+const temporary = @import("temporary.zig");
 const Token = @import("tokenizer.zig").Token;
 const tokenizer = @import("tokenizer.zig");
 
@@ -69,7 +70,8 @@ pub const Shown = struct {
     name: Name,
 
     pub fn format(self: Shown, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (!self.name.isIn(public)) return self.name.format(writer);
+        const has_schema = !self.name.isIn(public) and !temporary.isSchema(self.name.schema);
+        if (has_schema) return self.name.format(writer);
         try tokenizer.writeName(writer, self.name.own);
     }
 };
@@ -144,8 +146,8 @@ pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const 
         .index, .type, .routine => false,
     };
     if (is_of_system) return name;
-    for (parser.path.names) |schema| {
-        if (!canBeName(schema)) continue;
+    var schemas = parser.path.reader(catalog, kind);
+    while (schemas.next()) |schema| {
         const full = try joined(parser, schema, name);
         if (try isUsed(catalog, kind, full)) return full;
     }
@@ -154,8 +156,9 @@ pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const 
     return join(parser.arena.allocator(), nowhere, name);
 }
 
-/// The schema in the names of what a statement has asked for in vain without a schema.
-const nowhere = "pg_temp";
+/// The schema in the names of what a statement has asked for in vain without a schema. There can be
+/// none with this name.
+const nowhere = "";
 
 /// A name that is not in the catalog, as the statement has it.
 pub fn asked(full: []const u8) []const u8 {
@@ -170,8 +173,8 @@ pub fn findPlace(parser: *Parser, name: []const u8) Parser.Error!?[]const u8 {
         parser.names_own_type = true;
         return null;
     };
-    for (parser.path.names) |schema| {
-        if (!canBeName(schema)) continue;
+    var schemas = parser.path.reader(catalog, .relation);
+    while (schemas.next()) |schema| {
         const full = try joined(parser, schema, name);
         if (try isUsed(catalog, .relation, full)) return full;
     }
@@ -194,6 +197,7 @@ pub fn joined(parser: *Parser, schema: []const u8, name: []const u8) Parser.Erro
 /// The schema for something new that the statement gives none. Null if there is none.
 pub fn first(parser: *Parser) Parser.Error!?[]const u8 {
     for (parser.path.names) |schema| {
+        if (std.mem.eql(u8, schema, temporary.alias)) return try temporary.schemaFor(parser);
         if (canBeName(schema) and try isThere(parser, schema)) return schema;
     }
     return null;
@@ -258,9 +262,14 @@ pub const Path = struct {
     names: []const []const u8 = &.{public},
     /// Another one for each text.
     key: u64 = 0,
+    /// Whether it is the one of a session and not of a text that the catalog keeps.
+    is_of_session: bool = false,
+    /// Whether the session has something temporary, which comes first.
+    has_temporary: bool = false,
 
     /// Whether a name without a schema can only be in `public`.
     pub fn isPlain(self: *const Path) bool {
+        if (self.has_temporary) return false;
         var has_public = false;
         for (self.names) |name| {
             if (std.mem.eql(u8, name, own)) continue;
@@ -274,6 +283,40 @@ pub const Path = struct {
         for (self.names) |name| if (std.mem.eql(u8, name, schema)) return true;
         return false;
     }
+
+    /// The schemas that can have something of a user, in the order in which a name is looked for.
+    fn reader(self: *const Path, catalog: *Catalog, kind: Kind) Reader {
+        const own_temporary = switch (kind) {
+            // Nobody should get another function than they mean because of these.
+            .function, .routine => null,
+            .relation, .index, .type => temporary.schemaOf(catalog, self),
+        };
+        return .{
+            .names = self.names,
+            .temporary = own_temporary,
+            .is_temporary_next = own_temporary != null and !self.has(temporary.alias),
+        };
+    }
+
+    const Reader = struct {
+        names: []const []const u8,
+        temporary: ?[]const u8,
+        is_temporary_next: bool,
+
+        fn next(self: *Reader) ?[]const u8 {
+            if (self.is_temporary_next) {
+                self.is_temporary_next = false;
+                return self.temporary;
+            }
+            while (self.names.len > 0) {
+                const name = self.names[0];
+                self.names = self.names[1..];
+                if (std.mem.eql(u8, name, temporary.alias)) return self.temporary orelse continue;
+                if (canBeName(name)) return name;
+            }
+            return null;
+        }
+    };
 
     /// Reads the value of the setting. Null if it is no list of names.
     pub fn parse(arena: Allocator, text: []const u8, user: []const u8) Allocator.Error!?Path {
@@ -346,10 +389,13 @@ pub fn findRelation(
     arena: Allocator,
     name: *const sequence_text.Name,
 ) EngineError!?[]const u8 {
-    const given: []const []const u8 = if (name.schema) |only| &.{only} else &.{};
-    const schemas = if (name.schema == null) db.catalog.path.names else given;
-    for (schemas) |schema| {
-        if (!canBeName(schema)) continue;
+    const given: Path = .{
+        .names = &.{name.schema orelse ""},
+        .has_temporary = db.catalog.path.has_temporary,
+    };
+    const path = if (name.schema == null) &db.catalog.path else &given;
+    var schemas = path.reader(&db.catalog, .relation);
+    while (schemas.next()) |schema| {
         const full = try join(arena, schema, name.own);
         if (try relation.kindOf(db, full) != null) return full;
     }
@@ -364,13 +410,19 @@ pub fn firstOf(db: *Database) EngineError!?[]const u8 {
     return null;
 }
 
-/// The schemas of the path that are there. `arena` owns the list.
+/// The schemas of the path that are there, without one that no setting names. `arena` owns the
+/// list.
 pub fn reached(
     db: *Database,
     arena: Allocator,
 ) error{ OutOfMemory, StorageError }![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (db.catalog.path.names) |name| {
+        if (std.mem.eql(u8, name, temporary.alias)) {
+            const own_name = temporary.schemaOf(&db.catalog, &db.catalog.path) orelse continue;
+            try names.append(arena, own_name);
+            continue;
+        }
         const is_there = exists(db, name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
         if (is_there) try names.append(arena, name);
@@ -435,7 +487,9 @@ pub fn checkThere(db: *Database, name: []const u8) EngineError!void {
 /// Tells that DROP ... IF EXISTS has nothing to drop.
 pub fn tellMissing(db: *Database, kind: []const u8, full: []const u8) EngineError!void {
     const name = split(asked(full));
-    if (!try exists(db, name.schema)) {
+    // The one of the session gets made when something comes into it.
+    const is_own = name.isIn(temporary.alias) or name.isIn(db.catalog.temporary.name);
+    if (!is_own and !try exists(db, name.schema)) {
         return notice.tell(db, "schema \"{s}\" does not exist, skipping", .{name.schema});
     }
     return notice.tell(db, "{s} \"{s}\" does not exist, skipping", .{ kind, name.own });
@@ -622,7 +676,7 @@ fn refuseToDrop(
 }
 
 /// Each of these can take others with it, so they are looked up again.
-fn dropMembers(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!void {
+pub fn dropMembers(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!void {
     const gpa = arena.allocator();
     const extensions = (try Members.of(db, gpa, name)).extensions;
     for (extensions) |own_name| {

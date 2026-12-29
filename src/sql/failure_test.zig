@@ -77,10 +77,10 @@ test "a syntax error has its place" {
         .{ "SELECT 1 /* abc", "42601", "comment without an end at or near \"/* abc\"", "/* abc" },
         .{ "", "42601", "there is no statement", null },
         .{
-            "CREATE TEMP TABLE x (id INTEGER)",
-            "0A000",
-            "temporary tables, views and sequences are not supported",
-            "TEMP TABLE x (id INTEGER)",
+            "CREATE TEMP TYPE x AS ENUM ('a')",
+            "42601",
+            "syntax error at or near \"TYPE\": expected TABLE, VIEW or SEQUENCE after TEMPORARY",
+            "TYPE x AS ENUM ('a')",
         },
     });
 }

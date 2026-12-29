@@ -2290,6 +2290,35 @@ test "a prepared statement does what its text says" {
     );
 }
 
+test "CREATE TABLE AS and EXPLAIN take the parameters of their query" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1), (5)",
+    });
+    defer session.deinit();
+    var fill = try session.db.prepare(
+        allocator,
+        "CREATE TEMP TABLE some ON COMMIT DROP AS SELECT id, $2 AS name FROM t WHERE id > $1",
+    );
+    defer fill.close();
+    try std.testing.expectError(error.UnboundParameter, fill.execute());
+    for ([_]i64{ 0, 3 }, [_][]const u8{ "1|it's;5|it's", "5|it's" }) |least, expected| {
+        try fill.bind(0, .{ .integer = least });
+        try fill.bind(1, .{ .text = "it's" });
+        try session.run("BEGIN");
+        var result = try fill.execute();
+        result.close(allocator);
+        try session.expect("SELECT * FROM some ORDER BY id", expected);
+        try session.run("COMMIT");
+    }
+    var explain = try session.db.prepare(allocator, "EXPLAIN SELECT * FROM t WHERE id = $1");
+    defer explain.close();
+    try explain.bind(0, .{ .integer = 1 });
+    var plan = try explain.execute();
+    defer plan.close(allocator);
+    try std.testing.expect(std.mem.find(u8, plan.message, "Scan") != null);
+}
+
 // PostgreSQL has WHEN NOT MATCHED BY SOURCE since version 17. The answers follow its manual.
 test "MERGE reaches the rows without a partner in the source" {
     var session = try Session.init(&.{

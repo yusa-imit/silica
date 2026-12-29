@@ -17,7 +17,7 @@ SHOW ALL;
   it is taken back too.
 - `SET LOCAL` lasts until the end of the transaction.
 - `SET name TO DEFAULT` is the same as `RESET name`, and `RESET ALL` takes back all of them. `DISCARD ALL`
-  also forgets the prepared statements of a client of the server.
+  also drops the temporary tables and forgets the prepared statements of a client of the server.
 - `current_setting('name')` gives a value in an expression, and `set_config('name', 'value', is_local)` is
   SET as a function.
 - A name that does not exist is an error (42704), and so is a value that the setting cannot have (22023).

@@ -26,6 +26,7 @@ const set_function = @import("set_function.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
+const temporary = @import("temporary.zig");
 const time_zone = @import("time_zone.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
@@ -103,6 +104,14 @@ pub const Parser = struct {
     /// The names that `path` has found somewhere else than in `public`, by the start of their
     /// token.
     found_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// Whether a new name is the one of something temporary.
+    makes_temporary: bool = false,
+    /// Whether the next SELECT can have an INTO.
+    takes_into: bool = false,
+    /// The table that it names.
+    into: ?[]const u8 = null,
+    /// Whether the statement has named a temporary table, view or sequence.
+    names_temporary: bool = false,
     /// The name of a sequence with its schema, in place of the text at `start`.
     placed_text: ?struct { start: u32, text: []const u8 } = null,
 
@@ -269,7 +278,7 @@ pub const Parser = struct {
     }
 
     /// Look ahead by `offset` tokens from current position.
-    fn checkAhead(self: *const Parser, tt: TokenType, offset: u32) bool {
+    pub fn checkAhead(self: *const Parser, tt: TokenType, offset: u32) bool {
         const idx = self.pos + offset;
         if (idx < self.tokens.len) return self.tokens[idx].type == tt;
         return tt == .eof;
@@ -448,10 +457,17 @@ pub const Parser = struct {
     }
 
     fn expectRelationOf(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
+        const full = try self.readRelationOf(kind);
+        if (temporary.isName(full)) self.names_temporary = true;
+        return full;
+    }
+
+    fn readRelationOf(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
         const token = self.peek();
-        const schema = self.takeSchema() orelse return self.expectFound(kind);
+        const schema = try self.takeSchema() orelse return self.expectFound(kind);
         const name = try self.expectIdentifier();
         try self.refuseStandard(token, schema);
+        try temporary.checkOwner(self, token, schema);
         if (!std.mem.eql(u8, schema, own_schema)) return self.join(schema, name);
         const text = "relation \"{s}.{s}\" does not exist";
         return self.refuse(token, "42P01", text, .{ schema, name });
@@ -494,13 +510,19 @@ pub const Parser = struct {
     /// The name of something new.
     pub fn expectNewName(self: *Parser) Error![]const u8 {
         const token = self.peek();
-        const given = self.takeSchema();
+        const given = try self.takeSchema();
         const name = try self.expectIdentifier();
-        const schema = given orelse try schema_mod.first(self) orelse {
+        const is_temporary = self.makes_temporary and self.path.is_of_session;
+        const own = if (is_temporary) try temporary.schemaFor(self) else null;
+        const schema = given orelse own orelse try schema_mod.first(self) orelse {
             const text = "no schema has been selected to create in";
             return self.refuse(token, no_such_schema, text, .{});
         };
         const full = try self.nameIn(token, schema, name);
+        if (self.catalog != null and own != null and !temporary.isName(full)) {
+            const text = "cannot create temporary relation in non-temporary schema";
+            return self.refuse(token, "42P16", text, .{});
+        }
         if (given == null) try self.noteFound(token, full);
         return full;
     }
@@ -528,15 +550,20 @@ pub const Parser = struct {
     fn nameIn(
         self: *Parser,
         token: Token,
-        schema: []const u8,
+        given: []const u8,
         name: []const u8,
     ) Error![]const u8 {
+        const is_temporary = std.mem.eql(u8, given, temporary.alias);
+        const schema = if (is_temporary) try temporary.schemaFor(self) else given;
         if (std.mem.eql(u8, schema, own_schema)) {
             const text = "permission denied: \"{s}\" is a schema of the system";
             return self.refuse(token, "42501", text, .{schema});
         }
         try self.refuseStandard(token, schema);
-        if (!try schema_mod.isThere(self, schema)) {
+        // The one of the session gets made when something comes into it.
+        const is_own = is_temporary or std.mem.eql(u8, schema, try temporary.schemaFor(self));
+        if (!is_own) try temporary.checkOwner(self, token, schema);
+        if (!is_own and !try schema_mod.isThere(self, schema)) {
             return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
         }
         return self.join(schema, name);
@@ -585,7 +612,7 @@ pub const Parser = struct {
     /// has only their own names.
     pub fn expectName(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
         const token = self.peek();
-        const schema = self.takeSchema() orelse return self.expectFound(kind);
+        const schema = try self.takeSchema() orelse return self.expectFound(kind);
         const name = try self.expectIdentifier();
         if (std.mem.eql(u8, schema, own_schema)) return name;
         try self.refuseStandard(token, schema);
@@ -599,11 +626,16 @@ pub const Parser = struct {
     }
 
     /// Takes a name and the point behind it, if both come.
-    fn takeSchema(self: *Parser) ?[]const u8 {
+    fn takeSchema(self: *Parser) Error!?[]const u8 {
         const token = self.peek();
         if (!isName(token) or !self.checkAhead(.dot, 1)) return null;
         self.pos += 2;
-        return self.nameOf(token);
+        const name = self.nameOf(token);
+        if (!std.mem.eql(u8, name, temporary.alias)) return name;
+        const own = try temporary.madeSchema(self) orelse return name;
+        // Another session must not take it for its own one.
+        try self.found_names.put(self.infra_alloc, token.start, own);
+        return own;
     }
 
     // ── Public API ─────────────────────────
@@ -641,9 +673,7 @@ pub const Parser = struct {
 
         const t = self.peek();
         const stmt: ast.Stmt = switch (t.type) {
-            .kw_select, .kw_values, .kw_table, .left_paren => .{
-                .select = try self.parseSelect(),
-            },
+            .kw_select, .kw_values, .kw_table, .left_paren => try self.parseQuery(),
             .kw_with => try self.parseAfterWith(),
             .kw_insert => .{ .insert = try self.parseInsert() },
             .kw_update => .{ .update = try self.parseUpdate() },
@@ -692,7 +722,10 @@ pub const Parser = struct {
             return .{ .merge = merge };
         }
         if (try self.parseChange(with)) |change| return change;
-        return .{ .select = try self.parseSelectAfter(start, with) };
+        self.takes_into = true;
+        defer self.takes_into = false;
+        self.into = null;
+        return self.withInto(try self.parseSelectAfter(start, with));
     }
 
     /// An INSERT, an UPDATE or a DELETE that can read the queries of `with`, or null if another
@@ -758,8 +791,14 @@ pub const Parser = struct {
         if (self.checkWord("END")) return .{ .transaction = self.parseCommit() };
         if (self.checkWord("ABORT")) return .{ .transaction = try self.parseRollback() };
         if (self.matchWord("DISCARD")) {
-            _ = try self.expect(.kw_all);
-            return .{ .reset = .{ .parameter = null, .is_discard = true } };
+            if (self.match(.kw_all)) return .{ .discard = .all };
+            if (self.match(.kw_temp) or self.match(.kw_temporary)) {
+                return .{ .discard = .temporary };
+            }
+            if (self.matchWord("plans")) return .{ .discard = .plans };
+            if (self.matchWord("sequences")) return .{ .discard = .sequences };
+            try self.addError(self.peek(), "expected ALL, PLANS, SEQUENCES or TEMP");
+            return error.ParseFailed;
         }
         if (self.matchWord("COMMENT")) return self.parseComment();
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
@@ -853,6 +892,30 @@ pub const Parser = struct {
         defer self.with_names.shrinkRetainingCapacity(with_count);
         const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
         return self.parseSelectAfter(start, with);
+    }
+
+    /// A query that is a statement.
+    fn parseQuery(self: *Parser) Error!ast.Stmt {
+        self.takes_into = true;
+        defer self.takes_into = false;
+        self.into = null;
+        return self.withInto(try self.parseSelect());
+    }
+
+    /// `SELECT ... INTO name` is another CREATE TABLE name AS SELECT.
+    fn withInto(self: *Parser, select: ast.SelectStmt) Error!ast.Stmt {
+        const name = self.into orelse return .{ .select = select };
+        const query = try self.arena.create(ast.SelectStmt, select);
+        return .{ .create_table = .{ .name = name, .as_select = query } };
+    }
+
+    /// Behind INTO.
+    fn parseInto(self: *Parser) Error![]const u8 {
+        self.makes_temporary = self.matchTemporary();
+        defer self.makes_temporary = false;
+        if (!self.makes_temporary) _ = self.matchWord("unlogged");
+        _ = self.match(.kw_table);
+        return self.expectNewName();
     }
 
     /// The rest of a query that begins at `start` with `with`.
@@ -1107,6 +1170,8 @@ pub const Parser = struct {
     fn parseSelectBody(self: *Parser, base: ast.SelectStmt) Error!ast.SelectStmt {
         var stmt = base;
         const a = self.alloc();
+        const takes_into = self.takes_into;
+        self.takes_into = false;
 
         _ = try self.expect(.kw_select);
 
@@ -1130,6 +1195,14 @@ pub const Parser = struct {
         }
 
         stmt.columns = try self.parseResultColumns();
+        if (self.check(.kw_into)) {
+            if (!takes_into) {
+                const text = "SELECT ... INTO is not allowed here";
+                return self.refuse(self.peek(), syntax_error, text, .{});
+            }
+            _ = self.advance();
+            self.into = try self.parseInto();
+        }
 
         if (self.match(.kw_from)) {
             const from = try self.parseTables();
@@ -1411,7 +1484,7 @@ pub const Parser = struct {
         const is_name = self.check(.identifier) or self.check(.quoted_identifier);
         if (is_name and self.checkAhead(.dot, star_at - 1) and self.checkAhead(.star, star_at)) {
             const start = self.pos;
-            if (has_schema) _ = self.takeSchema();
+            if (has_schema) _ = try self.takeSchema();
             const name = try self.expectIdentifier();
             self.pos += 2;
             // In `u.* IS NULL`, it is the row.
@@ -2500,6 +2573,18 @@ pub const Parser = struct {
             if (self.checkAhead(.kw_view, 2)) {
                 return .{ .create_view = try self.parseCreateView(true) };
             }
+            if (self.checkAhead(.kw_replace, 1)) {
+                const start = self.pos;
+                self.pos += 2;
+                if (self.matchTemporary()) {
+                    self.makes_temporary = true;
+                    defer self.makes_temporary = false;
+                    var view = try self.parseCreateView(false);
+                    view.or_replace = true;
+                    return .{ .create_view = view };
+                }
+                self.pos = start;
+            }
             if (self.checkAhead(.kw_function, 2) or self.wordsAhead(&.{"procedure"}, 2)) {
                 return .{ .create_function = try self.parseCreateFunction(true) };
             }
@@ -2530,10 +2615,13 @@ pub const Parser = struct {
         if (self.check(.kw_table)) {
             return .{ .create_table = try self.parseCreateTable() };
         }
-        if (self.check(.kw_temp) or self.check(.kw_temporary)) {
-            // A table that stays would be a surprise
-            const text = "temporary tables, views and sequences are not supported";
-            return self.refuse(self.peek(), not_supported, text, .{});
+        if (self.matchTemporary()) return self.parseTemporary();
+        if (self.matchWord("unlogged")) {
+            // Its rows are as safe as those of any other table.
+            if (self.check(.kw_table)) return .{ .create_table = try self.parseCreateTable() };
+            if (self.matchWord("sequence")) return self.parseCreateSequence();
+            try self.addError(self.peek(), "expected TABLE or SEQUENCE after UNLOGGED");
+            return error.ParseFailed;
         }
         if (self.check(.kw_type)) {
             return .{ .create_type = try self.parseCreateType() };
@@ -2562,6 +2650,63 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
+    fn matchTemporary(self: *Parser) bool {
+        const start = self.pos;
+        if (!self.matchWord("global")) _ = self.match(.kw_local);
+        if (self.match(.kw_temp) or self.match(.kw_temporary)) return true;
+        self.pos = start;
+        return false;
+    }
+
+    /// Behind CREATE TEMP.
+    fn parseTemporary(self: *Parser) Error!ast.Stmt {
+        self.makes_temporary = true;
+        defer self.makes_temporary = false;
+        if (self.check(.kw_table)) return .{ .create_table = try self.parseCreateTable() };
+        if (self.check(.kw_view)) return .{ .create_view = try self.parseCreateView(false) };
+        if (self.matchWord("sequence")) return self.parseCreateSequence();
+        try self.addError(self.peek(), "expected TABLE, VIEW or SEQUENCE after TEMPORARY");
+        return error.ParseFailed;
+    }
+
+    /// What comes behind the name in CREATE TABLE AS, or null if there is no query. Then the parser
+    /// is still behind the name.
+    fn parseTableAs(self: *Parser) Error!?ast.CreateTableStmt {
+        const start = self.pos;
+        const names = if (self.isNameListAhead()) try self.parseNameList() else &.{};
+        const on_commit = try temporary.parseOnCommit(self);
+        if (!self.match(.kw_as)) {
+            self.pos = start;
+            return null;
+        }
+        const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+        return .{
+            .name = "",
+            .as_select = query,
+            .column_names = names,
+            .has_data = try self.parseWithData(),
+            .on_commit = on_commit,
+        };
+    }
+
+    /// Whether names in parentheses come, and not the columns of CREATE TABLE.
+    fn isNameListAhead(self: *const Parser) bool {
+        if (!self.check(.left_paren)) return false;
+        var end: u32 = 2;
+        while (self.checkAhead(.comma, end)) end += 2;
+        if (!self.checkAhead(.right_paren, end)) return false;
+        return self.checkAhead(.kw_as, end + 1) or self.checkAhead(.kw_on, end + 1);
+    }
+
+    /// `WITH DATA` or `WITH NO DATA` behind a query.
+    fn parseWithData(self: *Parser) Error!bool {
+        if (!self.match(.kw_with)) return true;
+        const has_data = !self.match(.kw_no);
+        if (self.matchWord("data")) return has_data;
+        try self.addError(self.peek(), "expected DATA");
+        return error.ParseFailed;
+    }
+
     fn parseCreateTable(self: *Parser) Error!ast.CreateTableStmt {
         const a = self.alloc();
         _ = try self.expect(.kw_table);
@@ -2571,21 +2716,11 @@ pub const Parser = struct {
         const name = try self.expectNewName();
         self.row_table = name;
 
-        // Check for CREATE TABLE AS SELECT
-        if (self.match(.kw_as)) {
-            // This is CREATE TABLE ... AS SELECT
-            const select_stmt = try self.parseSelect();
-            const select_ptr = try a.create(ast.SelectStmt);
-            select_ptr.* = select_stmt;
-            return .{
-                .if_not_exists = if_not_exists,
-                .name = name,
-                .columns = &.{},
-                .table_constraints = &.{},
-                .without_rowid = false,
-                .strict = false,
-                .as_select = select_ptr,
-            };
+        if (try self.parseTableAs()) |found| {
+            var create = found;
+            create.if_not_exists = if_not_exists;
+            create.name = name;
+            return create;
         }
 
         // Regular CREATE TABLE with column definitions
@@ -2631,6 +2766,7 @@ pub const Parser = struct {
             .strict = strict,
             .likes = likes.items,
             .as_select = null,
+            .on_commit = try temporary.parseOnCommit(self),
         };
     }
 
@@ -2763,7 +2899,7 @@ pub const Parser = struct {
     /// Null if there is no such type, and then the parser is still before it.
     pub fn parseTypeName(self: *Parser) Error!?ast.TypeName {
         const before = self.pos;
-        const schema = self.takeSchema();
+        const schema = try self.takeSchema();
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
         var modifier: ast.TypeModifier = .{};
@@ -2930,7 +3066,7 @@ pub const Parser = struct {
             try self.addError(token, expected);
             return error.ParseFailed;
         }
-        const schema = self.takeSchema();
+        const schema = try self.takeSchema();
         const name = self.nameOf(self.peek());
         if (missing_types.has(name)) {
             return self.refuse(token, not_supported, "type {s} is not supported", .{name});
@@ -3522,7 +3658,7 @@ pub const Parser = struct {
         if (self.matchWord("collate")) try self.parseCollation();
         const next = self.peek();
         if (next.type == .identifier and !std.mem.eql(u8, self.lexeme(next), "nulls")) {
-            _ = self.takeSchema();
+            _ = try self.takeSchema();
             item.class = try self.expectIdentifier();
         }
         if (self.match(.kw_desc)) item.direction = .desc else _ = self.match(.kw_asc);
@@ -3981,7 +4117,7 @@ pub const Parser = struct {
     }
 
     fn parseSequenceType(self: *Parser) Error!ast.SequenceType {
-        _ = self.takeSchema();
+        _ = try self.takeSchema();
         const names = std.StaticStringMapWithEql(
             ast.SequenceType,
             std.static_string_map.eqlAsciiIgnoreCase,
@@ -4570,6 +4706,12 @@ pub const Parser = struct {
             return .owner;
         }
         if (try self.matchNewSchema(table)) |name| return .{ .set_schema = name };
+        const says_logged = self.wordsAhead(&.{ "set", "logged" }, 0) or
+            self.wordsAhead(&.{ "set", "unlogged" }, 0);
+        if (says_logged) {
+            self.pos += 2;
+            return .no_change; // The rows of every table are safe.
+        }
         if (self.check(.kw_enable) or self.check(.kw_disable)) {
             if (try self.parseTriggerSwitch()) |change| return .{ .trigger = change };
         }
@@ -4743,7 +4885,9 @@ pub const Parser = struct {
 
         const if_not_exists = try self.matchIfNotExists();
 
-        const name = try self.expectNewName();
+        const start = self.peek();
+        const has_schema = self.checkAhead(.dot, 1);
+        var name = try self.expectNewName();
 
         // Optional column list: CREATE VIEW v (col1, col2) AS ...
         var column_names = std.ArrayListUnmanaged([]const u8).empty;
@@ -4758,7 +4902,18 @@ pub const Parser = struct {
 
         _ = try self.expect(.kw_as);
 
+        self.names_temporary = false;
         const select = try self.parseSelect();
+        const becomes_temporary = self.path.is_of_session and self.names_temporary and
+            !temporary.isName(name);
+        if (becomes_temporary and has_schema) {
+            const text = "cannot create temporary relation in non-temporary schema";
+            return self.refuse(start, "42P16", text, .{});
+        }
+        if (becomes_temporary) {
+            const own_name = schema_mod.ownName(name);
+            name = try self.join(try temporary.schemaFor(self), own_name);
+        }
 
         // Optional: WITH [LOCAL | CASCADED] CHECK OPTION
         var check_option: ast.CheckOption = .none;
@@ -4789,6 +4944,7 @@ pub const Parser = struct {
             .if_not_exists = if_not_exists,
             .column_names = column_names.toOwnedSlice(a) catch return error.OutOfMemory,
             .check_option = check_option,
+            .becomes_temporary = becomes_temporary,
         };
     }
 
@@ -5765,7 +5921,7 @@ pub const Parser = struct {
         var names: std.ArrayList([]const u8) = .empty;
         const is_all = self.match(.kw_all);
         while (!is_all) {
-            _ = self.takeSchema();
+            _ = try self.takeSchema();
             try names.append(self.alloc(), try self.expectIdentifier());
             if (!self.match(.comma)) break;
         }
@@ -6271,7 +6427,7 @@ pub const Parser = struct {
 
     /// The name after COLLATE. All texts have the order of their bytes, and no other.
     fn parseCollation(self: *Parser) Error!void {
-        _ = self.takeSchema();
+        _ = try self.takeSchema();
         const token = self.peek();
         if (self.match(.kw_default)) return;
         const name = try self.expectIdentifier();
@@ -6487,8 +6643,15 @@ pub const Parser = struct {
         if (self.path.isPlain() and !has_other_path) return;
         const text = try self.stringText(token);
         const name = try sequence_text.parseName(self.alloc(), text) orelse return;
-        if (name.schema != null) return;
-        const full = try schema_mod.findPlace(self, name.own) orelse return;
+        const is_temporary = if (name.schema) |given|
+            std.mem.eql(u8, given, temporary.alias)
+        else
+            false;
+        if (name.schema != null and !is_temporary) return;
+        const full = if (is_temporary)
+            try self.join(try temporary.madeSchema(self) orelse return, name.own)
+        else
+            try schema_mod.findPlace(self, name.own) orelse return;
         const placed = try std.fmt.allocPrint(self.alloc(), "{f}", .{schema_mod.split(full)});
         self.placed_text = .{ .start = token.start, .text = placed };
         // A definition of the catalog finds this one without the schema.

@@ -22,6 +22,7 @@ const IndexInfo = catalog.IndexInfo;
 const StoredEntry = Database.RowScan.StoredEntry;
 const schema = @import("schema.zig");
 const table_index = @import("table_index.zig");
+const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
 
@@ -597,6 +598,13 @@ pub fn add(
     keys: []const Constraint,
 ) EngineError!void {
     if (keys.len == 0) return;
+    const is_temporary = temporary.isName(table_name);
+    for (keys) |*key| {
+        if (temporary.isName(key.rule.foreign_key.parent) == is_temporary) continue;
+        const kind = if (is_temporary) "temporary" else "permanent";
+        const text = "constraints on {s} tables may reference only {s} tables";
+        return db.refuse("42P16", "", text, .{ kind, kind });
+    }
     try changeTable(db, gpa, table_name, AddConstraints{ .constraints = keys });
     for (keys) |*key| {
         const parent = key.rule.foreign_key.parent;

@@ -38,6 +38,12 @@ pub const Session = struct {
         self.moved.deinit(gpa);
     }
 
+    /// `currval` and `lastval` have no number any more.
+    pub fn forgetNumbers(self: *Session) void {
+        self.numbers.clearRetainingCapacity();
+        self.newest_id = null;
+    }
+
     /// The sequence has given a number, or been set to one.
     pub fn noteMoved(self: *Session, gpa: Allocator, now: Moved) Allocator.Error!void {
         assert(now.since == null);

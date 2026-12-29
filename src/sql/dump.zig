@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const temporary = @import("temporary.zig");
 const domain_mod = @import("domain.zig");
 const Domain = domain_mod.Domain;
 const engine = @import("engine.zig");
@@ -115,8 +116,8 @@ pub const Dump = struct {
             .column_sequence,
             .column_numbers,
             => {},
-            // ANALYZE makes them again.
-            .statistics => {},
+            // ANALYZE makes the first again, and nothing temporary is in a dump.
+            .statistics, .on_commit => {},
         };
         try self.out.writeAll("\nCOMMIT;\n");
     }
@@ -132,8 +133,18 @@ pub const Dump = struct {
         try self.writeCommentsOf(&table);
     }
 
+    /// Without what is temporary, which goes with its session.
     fn entries(self: *Dump, kind: Catalog.EntryKind) ![]const Catalog.Entry {
-        return self.db.catalog.listEntries(self.arena.allocator(), kind);
+        const arena = self.arena.allocator();
+        var lasting: std.ArrayList(Catalog.Entry) = .empty;
+        for (try self.db.catalog.listEntries(arena, kind)) |entry| {
+            const is_temporary = if (kind == .schema)
+                temporary.isSchema(entry.name)
+            else
+                temporary.isName(entry.name);
+            if (!is_temporary) try lasting.append(arena, entry);
+        }
+        return lasting.items;
     }
 
     // ── Tables ──
@@ -235,7 +246,8 @@ pub const Dump = struct {
         table: *const TableInfo,
         constraints: []const Constraint,
     ) !void {
-        try self.out.writeAll("CREATE TABLE ");
+        const is_temporary = temporary.isName(table.name);
+        try self.out.writeAll(if (is_temporary) "CREATE TEMP TABLE " else "CREATE TABLE ");
         try self.writeFullName(table.name);
         try self.out.writeAll(" (\n");
         var rest: []const Constraint = constraints;
@@ -415,6 +427,7 @@ pub const Dump = struct {
         }
         for (try self.entries(.comment)) |entry| {
             const described = Catalog.Described.ofPlace(entry.name) orelse continue;
+            if (temporary.isName(described.name) or temporary.isName(described.owner)) continue;
             self.object = described.name;
             try self.writeDescription(&described);
         }
@@ -493,6 +506,7 @@ pub const Dump = struct {
         var lone: std.ArrayList(LoneSequence) = .empty;
         for (try sequence.list(self.db, arena)) |found| {
             if (self.column_sequences.contains(found.name)) continue;
+            if (temporary.isName(found.name)) continue;
             try lone.append(arena, .{ .name = found.name, .sequence = found.sequence });
         }
         return lone.items;
@@ -1021,6 +1035,7 @@ pub const Dump = struct {
         if (!std.mem.eql(u8, kind, "t")) return error.InvalidSchemaData;
         if (entry.value.len != 2) return error.InvalidSchemaData;
         const table, const grantee = try splitName(names);
+        if (temporary.isName(table)) return;
         const privileges = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "ALL" };
         const bits: std.bit_set.IntegerBitSet(8) = .{ .mask = entry.value[0] };
         try self.out.writeAll("GRANT ");
@@ -1068,6 +1083,7 @@ pub const Dump = struct {
     /// Triggers come last, so that they do not run for the rows of the dump.
     fn writeTriggers(self: *Dump) !void {
         for (try self.db.catalog.listTriggers(self.arena.allocator())) |trigger| {
+            if (temporary.isName(trigger.table)) continue;
             self.object = trigger.name;
             try self.out.writeAll("\n");
             const has_target = try self.db.catalog.tableExists(trigger.table) or
@@ -1741,6 +1757,30 @@ test "a dump makes everything beside the tables again" {
         \\GRANT SELECT, INSERT ON TABLE guarded TO reader;
         \\GRANT ALL ON TABLE seen TO boss WITH GRANT OPTION;
     );
+}
+
+test "what GRANT has given goes with the table" {
+    var db = try openTest();
+    defer db.close();
+    try load(&db,
+        \\CREATE ROLE reader;
+        \\CREATE TABLE a (id INTEGER);
+        \\CREATE TABLE b (id INTEGER);
+        \\CREATE VIEW v AS SELECT 1 AS one;
+        \\GRANT SELECT ON a TO reader;
+        \\GRANT INSERT ON b TO reader;
+        \\GRANT SELECT ON v TO reader;
+        \\DROP TABLE a;
+        \\DROP VIEW v;
+        \\ALTER TABLE b RENAME TO c;
+        \\CREATE TABLE a (id INTEGER);
+        \\CREATE TABLE b (id INTEGER);
+        \\CREATE TABLE v (id INTEGER);
+    );
+    const text = try dumpText(&db);
+    defer testing.allocator.free(text);
+    try testing.expectEqual(1, std.mem.count(u8, text, "GRANT"));
+    try testing.expect(std.mem.find(u8, text, "GRANT INSERT ON TABLE c TO reader;") != null);
 }
 
 test "a dump makes functions that give rows, and those that name tables, again" {

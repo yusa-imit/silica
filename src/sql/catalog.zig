@@ -18,6 +18,7 @@ const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
+const temporary_mod = @import("temporary.zig");
 const count16 = table_record.count16;
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
@@ -676,6 +677,8 @@ pub const Catalog = struct {
     subquery_evaluator: ?*anyopaque = null,
     /// Where names without a schema are. Set by `Database`.
     path: schema_mod.Path = .{},
+    /// The schema of what is temporary in the session.
+    temporary: temporary_mod.Own = .{},
     /// What the functions and triggers that are running have taken of the stack.
     stack_depth: StackDepth = .{},
     /// The ID of the current transaction, or 0 if there is none or it has changed nothing. Set by
@@ -784,6 +787,8 @@ pub const Catalog = struct {
         try self.disableRLS(name);
         try self.dropPoliciesOf(name);
         try self.dropTriggersOf(name);
+        try self.movePermissions(name, null);
+        if (temporary_mod.isName(name)) try self.removeEntry(.on_commit, name);
         self.table_version += 1;
         try self.tree.delete(name);
         if (table) |*info| try self.freeUnused(info, null);
@@ -940,12 +945,21 @@ pub const Catalog = struct {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
         try self.moveComment(old_name, new_name);
+        try self.movePermissions(old_name, new_name);
+        if (temporary_mod.isName(old_name)) try self.moveOnCommit(old_name, new_name);
         for (table.constraints) |*constraint| {
             const name = constraint.name;
             const from: Described = .{ .kind = .constraint, .owner = old_name, .name = name };
             const to: Described = .{ .kind = .constraint, .owner = new_name, .name = name };
             try self.moveDescription(&from, &to);
         }
+    }
+
+    fn moveOnCommit(self: *Catalog, old_name: []const u8, new_name: []const u8) !void {
+        const entry = try self.getEntry(self.allocator, .on_commit, old_name) orelse return;
+        defer self.allocator.free(entry);
+        try self.removeEntry(.on_commit, old_name);
+        try self.setEntry(.on_commit, new_name, entry);
     }
 
     /// What a column has beside its entry in the table, each under a key of its own. Before there
@@ -1336,6 +1350,8 @@ pub const Catalog = struct {
         trigger,
         comment,
         statistics,
+        /// What the end of a transaction does with a temporary table.
+        on_commit,
 
         /// What the key has before the name. The names of tables stand alone.
         fn prefix(kind: EntryKind) []const u8 {
@@ -1362,6 +1378,7 @@ pub const Catalog = struct {
                 .trigger => "trig:",
                 .comment => "comment:",
                 .statistics => STATS_KEY_PREFIX,
+                .on_commit => "oncommit:",
             };
         }
 
@@ -1527,6 +1544,7 @@ pub const Catalog = struct {
         // Another view with this name must not take over anything.
         try self.dropTriggersOf(name);
         try self.setComment(name, "", "");
+        try self.movePermissions(name, null);
         try self.removeEntry(.view, name);
     }
 
@@ -3145,6 +3163,32 @@ pub const Catalog = struct {
         @memcpy(key[offset..][0..grantee.len], grantee);
 
         return key;
+    }
+
+    /// What GRANT has given for a table or a view goes with it. Without a new name, it is gone.
+    fn movePermissions(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const start = try std.mem.concat(gpa, u8, &.{ "perm:t:", old_name, ":" });
+        var entries: std.ArrayList(Entry) = .empty;
+        {
+            var cursor: Cursor = .init(gpa, &self.tree);
+            defer cursor.deinit();
+            try cursor.seek(start);
+            while (try cursor.next()) |entry| {
+                const grantee = std.mem.cutPrefix(u8, entry.key, start) orelse break;
+                // Otherwise, it can be one of a table whose name has a colon.
+                if (std.mem.findScalar(u8, grantee, ':') != null) continue;
+                try entries.append(gpa, .{ .name = grantee, .value = entry.value });
+            }
+        }
+        for (entries.items) |entry| {
+            try self.tree.delete(try std.mem.concat(gpa, u8, &.{ start, entry.name }));
+            const name = new_name orelse continue;
+            const key = try std.mem.concat(gpa, u8, &.{ "perm:t:", name, ":", entry.name });
+            try self.tree.insert(key, entry.value);
+        }
     }
 
     /// Grant permission to a role on an object.

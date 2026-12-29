@@ -363,6 +363,60 @@ def check_schemas(server):
             other.query(rows)
 
 
+def check_temporary_tables(server):
+    """Each connection has its own, and a pooler that sends DISCARD ALL gets a clean one back."""
+    rows = "SELECT id, name FROM wanted ORDER BY id"
+    with server.connect() as one, server.connect() as other:
+        one.query("CREATE TABLE wanted (id INTEGER, name TEXT)")
+        one.query("INSERT INTO wanted VALUES (0, 'for all')")
+        for client, name in ((one, "one"), (other, "other")):
+            client.query("CREATE TEMP TABLE wanted (id SERIAL PRIMARY KEY, name TEXT NOT NULL)")
+            client.query("INSERT INTO wanted (name) VALUES ($1)", name)
+            client.copy_in("COPY wanted (name) FROM STDIN", [f"more of {name}\n".encode()])
+        expect(one.query(rows), [("1", "one"), ("2", "more of one")])
+        expect(other.query(rows), [("1", "other"), ("2", "more of other")])
+        schema = one.query("SELECT pg_my_temp_schema()::regnamespace::text")[0][0]
+        with expect_error("23502", schema=schema, table="wanted", column="name"):
+            one.query("INSERT INTO wanted (name) VALUES (NULL)")
+        for sql in (f"SELECT * FROM {schema}.wanted", f"DROP TABLE {schema}.wanted"):
+            with expect_error("0A000"):
+                other.query(sql)
+        filled = "SELECT id, $2 AS note {} FROM wanted WHERE id > $1"
+        one.query("CREATE TEMP TABLE some AS " + filled.format(""), "1", "found")
+        one.query(filled.format("INTO TEMP more"), "0", "found")
+        counts = "SELECT (SELECT count(note) FROM some), (SELECT count(note) FROM more)"
+        expect(one.query(counts), [("1", "2")])
+        # The same statement finds the other table once the temporary one is gone.
+        one.prepare("wanted", rows)
+        expect(one.execute("wanted"), [("1", "one"), ("2", "more of one")])
+        one.query("DISCARD TEMP")
+        expect(one.execute("wanted"), [("0", "for all")])
+        one.query("BEGIN")
+        one.query("CREATE TEMP TABLE batch (id INTEGER) ON COMMIT DROP")
+        one.query("INSERT INTO batch SELECT generate_series(1, 100)")
+        expect(one.query("SELECT count(*) FROM batch"), [("100",)])
+        one.query("COMMIT")
+        with expect_error("42P01"):
+            one.query("SELECT count(*) FROM batch")
+        other.query("DISCARD ALL")
+        expect(other.query(rows), [("0", "for all")])
+        other.query("CREATE TEMP TABLE rest (id INTEGER)")
+        schema = other.query("SELECT pg_my_temp_schema()::regnamespace::text")[0][0]
+        with expect_error("0A000"):
+            one.query(f"TABLE {schema}.rest")
+    # The one of a connection that has ended is there no more.
+    with server.connect() as client:
+        client.query("DROP TABLE wanted")
+        end = time.monotonic() + 10
+        found = "0A000"
+        while found == "0A000" and time.monotonic() < end:
+            try:
+                client.query(f"TABLE {schema}.rest")
+            except SqlError as error:
+                found = error.sqlstate
+        expect(found, "42P01")
+
+
 def check_constraint_names(server):
     with server.connect() as client:
         client.query("CREATE TABLE people (id INTEGER PRIMARY KEY, mail TEXT NOT NULL UNIQUE)")
@@ -1103,6 +1157,7 @@ CHECKS = [
     check_values,
     check_time_zones,
     check_schemas,
+    check_temporary_tables,
     check_constraint_names,
     check_deferred_constraints,
     check_sequences,

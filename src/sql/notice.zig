@@ -38,6 +38,8 @@ pub const Notices = struct {
     items: std.ArrayList(Notice) = .empty,
     /// The notice about what the CASCADE of the statement drops, if there is one.
     cascade: ?Cascade = null,
+    /// Whether something runs that the user has not asked for, and need not know of.
+    is_quiet: bool = false,
 
     const Cascade = struct {
         index: usize,

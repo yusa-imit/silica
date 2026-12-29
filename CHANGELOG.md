@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tables say of schemas. There was only `public`, so the migrations of Drizzle, which begin with
   `CREATE SCHEMA IF NOT EXISTS "drizzle"`, could not start. A view, a DEFAULT or a CHECK keeps the tables, types and
   functions that it has found when it was made, whatever the path is later.
+- **`CREATE TEMP TABLE`**, with `ON COMMIT DROP` and `DELETE ROWS`, `CREATE TEMP VIEW`, `CREATE TEMP SEQUENCE`,
+  `pg_temp` and `DISCARD TEMP`. Only the session that has made such a table sees it, and it goes with the session.
+- `CREATE TABLE t (a, b) AS SELECT ...` gives the columns other names, and `WITH NO DATA` leaves the rows out. The
+  query can have parameters, and so can the one of EXPLAIN.
+- `SELECT ... INTO table`, which is another way to write `CREATE TABLE AS`. `CREATE UNLOGGED TABLE`, which makes a
+  table like any other.
 - A client can give settings in `options`, such as `options=-c search_path=app`.
 - **`CREATE EXTENSION "uuid-ossp"` and `pgcrypto`**, with `uuid_generate_v4()`, `crypt`, `gen_salt`, `digest`, `hmac`,
   `encrypt` and the others. Passwords with DES and the PGP functions are missing. `pg_available_extensions`.
@@ -219,6 +225,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DROP FUNCTION looked only at triggers.** What a DEFAULT, a CHECK, an index, a policy, a domain
   or a view called was gone, and each INSERT or SELECT failed from then on. Now it is refused, and CASCADE drops
   those too.
+- `DROP TABLE` and `DROP VIEW` take what GRANT has given along, and `RENAME TO` moves it. `.dump` wrote a GRANT for a
+  table that was not there, so the dump could not be loaded.
 - A function in the body of another one that is not there any more is named, instead of "the expression is not
   supported here".
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row

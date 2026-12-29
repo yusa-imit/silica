@@ -108,9 +108,10 @@ test "parse DELETE with missing table name should fail" {
 
 // ── CREATE TABLE Error Tests ─────────────────────
 
-test "a temporary table is refused, as it would stay" {
-    try expectParseFail("CREATE TEMP TABLE t (a INTEGER)");
-    try expectParseFail("CREATE TEMPORARY TABLE t AS SELECT 1");
+test "what cannot be temporary is refused" {
+    try expectParseFail("CREATE TEMP INDEX i ON t (a)");
+    try expectParseFail("CREATE TEMPORARY FUNCTION f() RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'");
+    try expectParseFail("CREATE TEMP TABLE t (a INTEGER) ON COMMIT NOTHING");
 }
 
 test "parse CREATE TABLE without columns should fail" {

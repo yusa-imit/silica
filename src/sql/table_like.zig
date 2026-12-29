@@ -78,7 +78,7 @@ const Source = struct {
         const view = try arena.create(ast.TableRef, .{ .table_name = .{ .name = name } });
         const star = try arena.allocator().dupe(ast.ResultColumn, &.{.all_columns});
         const query: ast.Stmt = .{ .select = .{ .columns = star, .from = view } };
-        const columns = try db.columnsOfQuery(arena, query);
+        const columns = try db.columnsOfQuery(arena, query, &.{});
         const table: TableInfo = .{ .name = name, .columns = columns, .constraints = &.{} };
         return .{ .table = table, .is_view = true };
     }

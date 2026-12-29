@@ -31,6 +31,7 @@ const system_rows = @import("system_rows.zig");
 const system_tables = @import("system_tables.zig");
 const system_types = @import("system_types.zig");
 const system_views = @import("system_views.zig");
+const temporary = @import("temporary.zig");
 const typing = @import("typing.zig");
 const Value = @import("executor.zig").Value;
 
@@ -193,6 +194,7 @@ pub const Snapshot = struct {
         };
         errdefer self.release();
         self.catalog = .open(self.arena.allocator(), db.pages);
+        self.catalog.temporary = db.catalog.temporary;
         try self.read();
         db.system_snapshot = self.share();
         return self;
@@ -283,6 +285,7 @@ pub const Snapshot = struct {
         }
         for (try self.catalog.listEntries(arena, .schema)) |entry| {
             if (std.mem.eql(u8, entry.name, schema_mod.public)) continue;
+            if (temporary.isSchema(entry.name) and !self.isOwn(entry.name)) continue;
             const number = try self.numberFor("schema", entry.name, "");
             try self.schemas.put(arena, number, entry.name);
         }
@@ -291,15 +294,15 @@ pub const Snapshot = struct {
     fn readAll(self: *Snapshot) !void {
         const own_catalog = &self.catalog;
         const arena = self.arena.allocator();
-        for (try own_catalog.listEntries(arena, .type)) |entry| try self.addType(entry.name);
-        for (try own_catalog.listEntries(arena, .domain)) |entry| try self.addType(entry.name);
-        for (try own_catalog.listEntries(arena, .table)) |entry| try self.addTable(entry.name);
-        for (try own_catalog.listEntries(arena, .sequence)) |entry| {
+        for (try self.entriesOf(.type)) |entry| try self.addType(entry.name);
+        for (try self.entriesOf(.domain)) |entry| try self.addType(entry.name);
+        for (try self.entriesOf(.table)) |entry| try self.addTable(entry.name);
+        for (try self.entriesOf(.sequence)) |entry| {
             const counter = try arena.create(Counter);
             counter.* = .{ .name = entry.name, .sequence = try .read(entry.value) };
             try self.addSequence(counter);
         }
-        for (try own_catalog.listEntries(arena, .function)) |entry| {
+        for (try self.entriesOf(.function)) |entry| {
             const number = try self.numberFor("function", entry.name, "");
             const info = try own_catalog.getFunction(entry.name);
             const place = self.placeOf(entry.name);
@@ -314,7 +317,24 @@ pub const Snapshot = struct {
             const number = try self.numberFor("role", entry.name, "");
             try self.roles.put(arena, number, try own_catalog.getRole(entry.name));
         }
-        for (try own_catalog.listEntries(arena, .view)) |entry| try self.addView(entry.name);
+        for (try self.entriesOf(.view)) |entry| try self.addView(entry.name);
+    }
+
+    /// Without what is temporary in other sessions.
+    fn entriesOf(self: *Snapshot, kind: Catalog.EntryKind) ![]const Catalog.Entry {
+        const arena = self.arena.allocator();
+        var own: std.ArrayList(Catalog.Entry) = .empty;
+        for (try self.catalog.listEntries(arena, kind)) |entry| {
+            const name = schema_mod.split(entry.name).schema;
+            if (!temporary.isSchema(name) or self.isOwn(name)) try own.append(arena, entry);
+        }
+        return own.items;
+    }
+
+    /// Whether the temporary schema with this name is the one of the session.
+    fn isOwn(self: *const Snapshot, name: []const u8) bool {
+        const has_one = self.db.catalog.temporary.mark != null;
+        return has_one and std.mem.eql(u8, name, self.db.catalog.temporary.name);
     }
 
     fn addRelation(self: *Snapshot, relation: Relation) Allocator.Error!void {
@@ -430,17 +450,30 @@ pub const Snapshot = struct {
         return null;
     }
 
+    /// The one of the session, if it has one.
+    pub fn temporarySchema(self: *const Snapshot) ?u32 {
+        const name = self.db.catalog.temporary.name;
+        return if (self.isOwn(name)) self.findSchema(name) else null;
+    }
+
     /// Whether a statement finds something by its name alone. `kind` tells what can hide it.
     pub fn isVisible(self: *const Snapshot, kind: Kind, schema: u32, own: []const u8) bool {
         const system = @backingInt(Schema.pg_catalog);
         const path = &self.db.catalog.path;
+        const own_temporary = if (kind == .function) null else self.temporarySchema();
+        if (own_temporary) |number| if (!path.has(temporary.alias)) {
+            if (schema == number) return true;
+            if (self.has(kind, number, own)) return false;
+        };
         // Without a word on it, the schema of the system comes first.
         if (!path.has(schema_mod.own)) {
             if (schema == system) return true;
             if (self.has(kind, system, own)) return false;
         }
         for (path.names) |name| {
-            const number = self.findSchema(name) orelse continue;
+            const is_temporary = std.mem.eql(u8, name, temporary.alias);
+            const found = if (is_temporary) own_temporary else self.findSchema(name);
+            const number = found orelse continue;
             if (number == schema) return true;
             if (self.has(kind, number, own)) return false;
         }

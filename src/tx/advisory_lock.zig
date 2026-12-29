@@ -93,10 +93,31 @@ pub const Locks = struct {
             .locks = self,
             .gpa = gpa,
             .number = self.session_number,
+            .place = self.freePlace(),
             .activity = activity,
         };
         self.sessions.append(&session.node);
         return session;
+    }
+
+    fn freePlace(self: *Locks) u32 {
+        var place: u32 = 1;
+        while (self.hasPlace(place)) place += 1;
+        return place;
+    }
+
+    fn hasPlace(self: *Locks, place: u32) bool {
+        var sessions = self.iterate();
+        return while (sessions.next()) |session| {
+            if (session.place == place) break true;
+        } else false;
+    }
+
+    /// Whether a session has this `Session.place`.
+    pub fn isPlaceTaken(self: *Locks, io: Io, place: u32) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.hasPlace(place);
     }
 
     /// Tells a session what somebody wants of it. Returns whether it is there.
@@ -199,6 +220,9 @@ pub const Session = struct {
     node: std.DoublyLinkedList.Node = .{},
     /// No other session that is there has the same one.
     number: u32,
+    /// The same is true for this one, which is as small as it can be. The next session gets it
+    /// again.
+    place: u32,
     /// Each lock that the session has, however often.
     held: std.AutoHashMapUnmanaged(Key, Held) = .empty,
     /// The locks of the transaction, the newest one last.
@@ -265,6 +289,11 @@ pub const Session = struct {
     /// The session has something else to do than what somebody wanted it to stop.
     pub fn goOn(self: *Session) void {
         _ = self.wish.cmpxchgStrong(.stop, .none, .monotonic, .monotonic);
+    }
+
+    /// The session does what it has to do before it leaves.
+    pub fn forgetWishes(self: *Session) void {
+        self.wish.store(.none, .monotonic);
     }
 
     pub fn hasToLeave(self: *const Session) bool {
