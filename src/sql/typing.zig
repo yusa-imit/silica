@@ -121,6 +121,8 @@ const untyped: Target = .{ .column_type = .untyped };
 
 /// The column that says of a table that it has a row, where no column of its own does.
 const row_mark = [_]u8{select_plan.slot_mark} ++ "row";
+/// The column that has the whole row, see `Shared.wholes`.
+const row_whole = [_]u8{select_plan.slot_mark} ++ "whole";
 
 /// The type without limits. The INTEGER of that is a BIGINT.
 fn plain(column_type: ColumnType) Target {
@@ -593,6 +595,11 @@ const Shared = struct {
     text_lists: std.AutoHashMapUnmanaged(*const Expr, []const bool) = .empty,
     /// The tables that need a column to tell whether they have a row, see `row_mark`.
     marked: std.AutoHashMapUnmanaged(*const ast.TableRef, void) = .empty,
+    /// The tables with a name for two columns whose rows somebody wants as a whole, with all names.
+    /// Such a row comes from the table itself, because no name tells the columns apart.
+    wholes: std.AutoHashMapUnmanaged(*const ast.TableRef, []const u8) = .empty,
+    /// The fields of such a row, by what stands for it.
+    whole_fields: std.AutoHashMapUnmanaged(*const Expr, []const *const Expr) = .empty,
 
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
@@ -907,7 +914,8 @@ const Shared = struct {
         from: *const ast.TableRef,
         copy: *const ast.TableRef,
     ) Shared.Error!*const ast.TableRef {
-        if (!self.marked.contains(from)) return copy;
+        const whole = self.wholes.get(from);
+        if (whole == null and !self.marked.contains(from)) return copy;
         const alias = switch (from.*) {
             .table_name => |table| table.alias orelse table.name,
             .table_function => |function| function.alias orelse function.name,
@@ -915,11 +923,14 @@ const Shared = struct {
             inline .subquery, .values_table => |query| query.alias,
             .joined => return copy,
         };
-        const is_there = try self.arena.create(Expr);
-        is_there.* = .{ .boolean_literal = true };
+        const own = try self.arena.create(Expr);
+        own.* = if (whole) |names|
+            .{ .record = .{ .names = names, .values = try self.valuesByPlace(names) } }
+        else
+            .{ .boolean_literal = true };
         const items = [_]ast.ResultColumn{
             .{ .table_all_columns = alias },
-            .{ .expr = .{ .value = is_there, .alias = row_mark } },
+            .{ .expr = .{ .value = own, .alias = if (whole == null) row_mark else row_whole } },
         };
         const select = try self.arena.create(ast.SelectStmt);
         select.* = .{ .columns = try self.arena.dupe(ast.ResultColumn, &items), .from = copy };
@@ -934,6 +945,39 @@ const Shared = struct {
             },
         } };
         return marked;
+    }
+
+    /// What stands for the whole row of a table with a name for two columns. An outer join gives
+    /// NULL where there is none.
+    fn wholeRow(
+        self: *Shared,
+        table: []const u8,
+        source: *const ast.TableRef,
+        names: []const u8,
+    ) Allocator.Error!*const Expr {
+        try self.wholes.put(self.arena, source, names);
+        const row = try self.arena.create(Expr);
+        row.* = .{ .column_ref = .{ .prefix = table, .name = row_whole } };
+        const fields = try self.arena.alloc(*const Expr, record_mod.countOf(names));
+        for (fields, 0..) |*to, place| {
+            const field = try self.arena.create(Expr);
+            const name = try select_plan.placeName(self.arena, place);
+            field.* = .{ .field = .{ .row = row, .name = name.name } };
+            to.* = field;
+        }
+        try self.whole_fields.put(self.arena, row, fields);
+        return row;
+    }
+
+    /// The columns of a row by their places, as many as there are names.
+    fn valuesByPlace(self: *Shared, names: []const u8) Allocator.Error![]const *const Expr {
+        const values = try self.arena.alloc(*const Expr, record_mod.countOf(names));
+        for (values, 0..) |*value, place| {
+            const column = try self.arena.create(Expr);
+            column.* = .{ .column_ref = try select_plan.placeName(self.arena, place) };
+            value.* = column;
+        }
+        return values;
     }
 
     /// The elements of a row, where `u.*` stands for each of its columns.
@@ -966,7 +1010,11 @@ const Shared = struct {
     fn starOf(self: *const Shared, value: *const Expr) ?[]const *const Expr {
         if (value.* != .column_ref or !std.mem.eql(u8, value.column_ref.name, "*")) return null;
         const row = self.rows.get(value) orelse return null;
-        return if (row.* == .record) row.record.values else row.case_expr.else_expr.?.record.values;
+        return switch (row.*) {
+            .record => |record| record.values,
+            .case_expr => |choice| choice.else_expr.?.record.values,
+            else => self.whole_fields.get(row).?,
+        };
     }
 
     /// A result has the name of what the statement says, and not of the functions in its place.
@@ -2379,13 +2427,17 @@ const Typing = struct {
             try values.append(gpa, try arena.create(Expr, .{ .column_ref = name }));
             if (key == null and column.is_not_null) key = own_name;
         }
-        const row = try arena.create(Expr, .{ .record = .{
-            .names = try record_mod.joinNames(gpa, names.items),
-            .values = values.items,
-        } });
         const first = for (columns) |*column| {
             if (std.mem.eql(u8, column.table, table)) break column;
         } else unreachable; // SAFETY: `columnsOf` has found one.
+        const all_names = try record_mod.joinNames(gpa, names.items);
+        if (first.source) |source| if (hasTwice(names.items)) {
+            return self.shared.?.wholeRow(table, source, all_names);
+        };
+        const row = try arena.create(Expr, .{ .record = .{
+            .names = all_names,
+            .values = values.items,
+        } });
         if (!first.is_optional) return row;
         if (key == null and first.has_hidden) key = hiddenKeyOf(names.items);
         if (key == null) if (first.source) |source| {
@@ -2403,6 +2455,12 @@ const Typing = struct {
             }}),
             .else_expr = row,
         } });
+    }
+
+    fn hasTwice(names: []const []const u8) bool {
+        return for (names, 1..) |name, next| {
+            for (names[next..]) |other| if (std.ascii.eqlIgnoreCase(name, other)) return true;
+        } else false;
     }
 
     /// A hidden column of a table with these columns, which every row has.

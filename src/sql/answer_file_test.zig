@@ -132,6 +132,10 @@ test "rows of tables in all places" {
     try expectAnswers("whole_row_places");
 }
 
+test "whole rows with a name for two columns" {
+    try expectAnswers("whole_row_twice");
+}
+
 test "functions in SQL that give rows" {
     try expectAnswers("set_function");
 }

@@ -1800,6 +1800,9 @@ pub fn evalExpr(
             defer value.free(allocator);
             if (value == .null_value) return .null_value;
             if (value != .record) return error.TypeError;
+            if (select_plan.placeOfName(.{ .name = field.name })) |place| {
+                return value.record.values[place].dupe(allocator);
+            }
             var names = value.record.fieldNames();
             for (value.record.values) |own| {
                 if (std.mem.eql(u8, names.next(), field.name)) return own.dupe(allocator);
@@ -3663,7 +3666,7 @@ pub const ProjectOp = struct {
         table: ?[]const u8,
 
         fn takes(self: Star, column: []const u8) bool {
-            if (select_plan.isSlot(column)) return false;
+            if (select_plan.isSlot(bareName(column))) return false;
             return isOfTable(column, self.table orelse return true);
         }
     };
