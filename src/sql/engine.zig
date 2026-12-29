@@ -37,6 +37,7 @@ const analyzer_mod = @import("analyzer.zig");
 const arrange_mod = @import("arrange.zig");
 const array_entries = @import("array_entries.zig");
 const ArrangeOp = arrange_mod.ArrangeOp;
+const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const cascade = @import("cascade.zig");
@@ -52,6 +53,7 @@ const enum_type = @import("enum_type.zig");
 const Deferred = deferred_mod.Deferred;
 const function_rows = @import("function_rows.zig");
 const foreign_key = @import("foreign_key.zig");
+const reason = @import("reason.zig");
 const rewrite = @import("rewrite.zig");
 const search_entries = @import("search_entries.zig");
 const trigram = @import("trigram.zig");
@@ -3550,12 +3552,19 @@ pub const Database = struct {
                 return evalError(err);
         }
         const step = if (tfs.args.len > 2) values[2] else null;
+        const reasons = reason.total();
+        const gpa = self.allocator;
+        const series = series_mod.Series.init(gpa, values[0], values[1], step) catch |err| {
+            if (err != error.TypeError or reason.total() != reasons) return evalError(err);
+            const given = values[0..tfs.args.len];
+            const name = tfs.function_name;
+            return evalError(call_failure.tellOf(err, self.allocator, name, tfs.args, given));
+        };
         const op = try self.allocator.create(SeriesOp);
         errdefer self.allocator.destroy(op);
         op.* = .{
             .gpa = self.allocator,
-            .series = series_mod.Series.init(self.allocator, values[0], values[1], step) catch |err|
-                return evalError(err),
+            .series = series,
             .names = try tfsColumns(self.allocator, tfs),
         };
         assert(op.names.len == @as(usize, if (tfs.with_ordinality) 2 else 1));
@@ -3680,7 +3689,11 @@ pub const Database = struct {
             switch (value) {
                 .null_value => {},
                 .array => |elements| try appendElements(arena, list, elements),
-                else => return EngineError.TypeMismatch,
+                else => {
+                    const err: executor_mod.EvalError = error.TypeError;
+                    const own = [_]executor_mod.Operand{.{ .value = value, .expr = arg }};
+                    return evalError(call_failure.tell(err, arena, "unnest", &own));
+                },
             }
             rows_count = @max(rows_count, list.items.len);
         }
@@ -4897,8 +4910,8 @@ pub const Database = struct {
         limit: PlanNode.Limit,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const limit_count = try self.evalRowCount(limit.limit_expr, ops);
-        const offset_count = try self.evalRowCount(limit.offset_expr, ops) orelse 0;
+        const limit_count = try self.evalRowCount(.limit, limit.limit_expr, ops);
+        const offset_count = try self.evalRowCount(.offset, limit.offset_expr, ops) orelse 0;
         if (limit_count) |count| if (!limit.with_ties) {
             ops.row_goal = count +| offset_count;
         };
@@ -4916,6 +4929,7 @@ pub const Database = struct {
     /// The number in LIMIT or OFFSET. NULL is the same as no such clause.
     fn evalRowCount(
         self: *Database,
+        which: enum { limit, offset },
         clause: ?*const ast_mod.Expr,
         ops: *const OperatorChain,
     ) EngineError!?u64 {
@@ -4930,8 +4944,11 @@ pub const Database = struct {
             return evalError(err);
         if (count == .null_value) return null;
         return std.math.cast(u64, count.integer) orelse {
-            const text = "LIMIT and OFFSET cannot be negative, as {d} is";
-            return self.failAs("2201W", EngineError.ValueOutOfRange, "", text, .{count.integer});
+            const err = EngineError.ValueOutOfRange;
+            return switch (which) {
+                .limit => self.failAs("2201W", err, "", "LIMIT must not be negative", .{}),
+                .offset => self.failAs("2201X", err, "", "OFFSET must not be negative", .{}),
+            };
         };
     }
 
@@ -7557,7 +7574,7 @@ pub const Database = struct {
         var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
         defer analyzer.deinit();
         analyzer.analyze(stmt);
-        try self.checkAnalysis(&analyzer);
+        try self.checkAnalysis(&analyzer, .{ .stmt = stmt });
         return analyzer.needs_types;
     }
 
@@ -7570,14 +7587,55 @@ pub const Database = struct {
         return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt), &.{});
     }
 
+    /// What an analyzer has read.
+    pub const Analyzed = union(enum) {
+        stmt: ast_mod.Stmt,
+        /// An expression over the rows of a table.
+        row: struct { expr: *const ast_mod.Expr, table: *const TableInfo },
+    };
+
     /// Fails with the first mistake that the analyzer has found.
-    pub fn checkAnalysis(self: *Database, analyzer: *const Analyzer) EngineError!void {
+    pub fn checkAnalysis(
+        self: *Database,
+        analyzer: *const Analyzer,
+        analyzed: Analyzed,
+    ) EngineError!void {
         if (analyzer.is_out_of_memory) return EngineError.OutOfMemory;
         if (self.has_too_many_views) return self.tooManyViews();
         if (analyzer.errors.items.len == 0) return;
         const first = &analyzer.errors.items[0];
+        if (first.call) |*call| return self.refuseCall(call, first.part, analyzed);
         const failed = self.refuse(first.kind.sqlstate(), first.part, "{s}", .{first.message});
         if (first.hint.len > 0) self.detail.suggest("{s}", .{first.hint});
+        return failed;
+    }
+
+    /// There is no function for a call. Says which types its arguments have.
+    pub fn refuseCall(
+        self: *Database,
+        call: *const analyzer_mod.WrongCall,
+        part: []const u8,
+        analyzed: Analyzed,
+    ) EngineError {
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const types = try arena.allocator().alloc(cast.Target, call.args.len);
+        @memset(types, .{ .column_type = .untyped });
+        var source = self.typeSource();
+        source.sought = .{ .exprs = call.args, .types = types };
+        const looked = switch (analyzed) {
+            .stmt => |stmt| typing.findTypesOf(&arena, source, stmt),
+            .row => |row| typing.findTypesIn(&arena, source, row.expr, row.table),
+        };
+        // Another mistake is behind this one, or it is this one.
+        looked catch |err| if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+        const wrong: call_failure.NoFunction = .{
+            .is_procedure = call.is_procedure,
+            .name = schema_mod.asked(call.name),
+            .types = types,
+        };
+        const failed = self.refuse("42883", part, "{f}", .{wrong});
+        self.detail.suggest("{s}", .{wrong.hint()});
         return failed;
     }
 
@@ -9138,15 +9196,22 @@ pub const Database = struct {
                 .getTable = @ptrCast(&catalogGetTable),
                 .getColumnType = @ptrCast(&catalogGetColumnType),
                 .tableExists = @ptrCast(&catalogTableExists),
-                .functionExists = @ptrCast(&catalogFunctionExists),
+                .findFunction = @ptrCast(&catalogFindFunction),
             },
         };
     }
 
     /// An error of the disk is not one of the name. It comes back when the function is called.
-    fn catalogFunctionExists(self: *Database, name: []const u8) bool {
-        if (extension.findFunction(&self.catalog, name) catch return true) |_| return true;
-        return self.catalog.callsFunction(name) catch true;
+    fn catalogFindFunction(self: *Database, name: []const u8, count: usize) SchemaProvider.Found {
+        // A call that cannot read the catalog says so.
+        const of_extension = extension.findFunction(&self.catalog, name) catch return .function;
+        if (of_extension) |function| {
+            return if (function.takesCount(count)) .function else .other_arguments;
+        }
+        const is_there = self.catalog.callsFunction(name) catch return .function;
+        if (!is_there) return .nothing;
+        const own = self.catalog.getFunction(name) catch return .function;
+        return if (own.takesCount(count)) .function else .other_arguments;
     }
 
     fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {

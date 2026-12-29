@@ -392,7 +392,7 @@ fn describeConstraint(err: anyerror) ?Failure {
         },
         error.CardinalityViolation => .{
             .sqlstate = "21000",
-            .message = "more than one row where only one can be",
+            .message = "more than one row returned by a subquery used as an expression",
         },
         error.RecursionTooLong => .{
             .sqlstate = "54000",

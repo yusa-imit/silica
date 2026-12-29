@@ -73,6 +73,10 @@ pub const Function = struct {
     result: Target,
     /// Which arguments make the result NULL if they are.
     is_strict: bool = true,
+
+    pub fn takesCount(self: *const Function, count: usize) bool {
+        return count >= self.required and count <= self.arguments.len;
+    }
 };
 
 pub const Kind = union(enum) {
@@ -395,9 +399,7 @@ pub fn run(
     function: *const Function,
     values: []const Value,
 ) EvalError!Value {
-    if (values.len < function.required or values.len > function.arguments.len) {
-        return error.TypeError;
-    }
+    if (!function.takesCount(values.len)) return error.TypeError;
     if (function.is_strict) for (values) |value| if (value == .null_value) return .null_value;
     switch (function.kind) {
         .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),

@@ -72,8 +72,8 @@ pub fn isBuiltin(name: []const u8) bool {
         planner.aggFuncFromName(name) != null;
 }
 
-/// Refuses a call with too many or too few arguments, and puts the last ones into an array for a
-/// VARIADIC parameter.
+/// Puts the last arguments into an array for a VARIADIC parameter. The analyzer refuses a call with
+/// too many or too few of them.
 pub fn fitArguments(
     parser: *Parser,
     start: Token,
@@ -91,12 +91,10 @@ pub fn fitArguments(
         try args.append(arena, try withType(parser, array, function));
     }
     const takes_word = !is_spread or function.isVariadic() and args.items.len == count;
-    const has_fitting_count = args.items.len <= count and
-        args.items.len >= function.requiredCount();
-    if (has_fitting_count and takes_word) return;
+    if (takes_word) return;
+    const text = "{s} {s} has no VARIADIC parameter at this place";
     const kind = if (function.is_procedure) "procedure" else "function";
-    const text = "{s} {s} does not take {d} arguments";
-    return parser.refuse(start, "42883", text, .{ kind, function.name, args.items.len });
+    return parser.refuse(start, "42883", text, .{ kind, function.name });
 }
 
 /// Texts of the statement get the type of the parameter, as they do in a list of arguments.

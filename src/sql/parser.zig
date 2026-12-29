@@ -7131,11 +7131,16 @@ pub const Parser = struct {
             _ = try self.expect(.kw_by);
             const order_by = try self.parseOrderByItems();
             _ = try self.expect(.right_paren);
+            const filter = try self.parseFilter();
+            if (self.check(.kw_over)) {
+                const text = "OVER is not supported for ordered-set aggregate {s}";
+                return self.refuse(start, "0A000", text, .{name});
+            }
             return self.arena.create(ast.Expr, .{ .ordered_set_agg = .{
                 .name = name,
                 .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
                 .order_by = order_by,
-                .filter_clause = try self.parseFilter(),
+                .filter_clause = filter,
             } }) catch return error.OutOfMemory;
         }
 
@@ -7145,8 +7150,8 @@ pub const Parser = struct {
         // Check for OVER clause — converts to window function
         if (self.check(.kw_over)) {
             if (agg_order_by.len > 0) {
-                try self.addError(self.peek(), "ORDER BY in a window function goes behind OVER");
-                return error.ParseFailed;
+                const text = "aggregate ORDER BY is not implemented for window functions";
+                return self.refuse(start, "0A000", text, .{});
             }
             return self.arena.create(ast.Expr, .{
                 .window_function = try self.parseWindowSpec(.{

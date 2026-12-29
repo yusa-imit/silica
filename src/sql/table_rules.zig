@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Analyzer = @import("analyzer.zig").Analyzer;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
+const Place = @import("call_place.zig").Place;
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const catalog = @import("catalog.zig");
@@ -16,9 +17,9 @@ const constraint_mod = @import("constraint.zig");
 const domain_type = @import("domain_type.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
-const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
+const select_plan = @import("select_plan.zig");
 const stability = @import("stability.zig");
 const stored_time = @import("stored_time.zig");
 const typing = @import("typing.zig");
@@ -122,7 +123,7 @@ pub fn checkColumn(
         try checkCondition(db, arena, table, constraint.rule.check.sql);
     }
     if (definition.generated_expr_sql) |sql| {
-        const expr = try rowExpr(db, arena, table, sql);
+        const expr = try rowExpr(db, arena, table, sql, .generated);
         // It is not computed yet, or no longer right, when this one is.
         const others: GeneratedColumns = .{ .table = table };
         if (rewrite.any(others, *const Expr, expr)) {
@@ -188,24 +189,26 @@ pub fn typedDefault(
         const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
         return db.refuse("42601", column.name, text, .{column.name});
     }
+    try checkReadsNothing(db, default);
+    const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
+    try analyze(db, &no_table, default, .default);
     const expr = typing.shareTypesIn(arena, db.typeSource(), default, &.{}) catch |err|
         return db.typingError(err);
     // A user's function can do anything, such as add rows. It must not run before there is a row.
     if (rewrite.any(OwnCall{ .db = db }, *const ast.Expr, expr)) {
-        try checkReadsNothing(db, expr);
-        const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
         const own_type = typing.typeIn(arena, db.typeSource(), expr, &no_table) catch |err|
             return db.typingError(err);
         if (cast.isAssignable(own_type, .ofColumn(column))) return expr;
-        const text = "column \"{s}\" is of type {t} but default expression is of type {t}";
-        const args = .{ column.name, column.column_type, own_type.column_type };
+        const text = "column \"{s}\" is of type {f} but default expression is of type {f}";
+        const wanted: cast_failure.TypeName = .{ .target = .ofColumn(column) };
+        const own: cast_failure.TypeName = .{ .target = own_type };
+        const args = .{ column.name, wanted, own };
         return db.fail(error.TypeMismatch, "", text, args);
     }
     db.sequences.is_trial = true;
     defer db.sequences.is_trial = false;
     const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
         if (err != error.ExecutionError) return err;
-        try checkReadsNothing(db, expr);
         const text = "the DEFAULT of column \"{s}\" has no value without a row";
         return db.refuse("0A000", column.name, text, .{column.name});
     };
@@ -231,7 +234,8 @@ const ReadsRow = struct {
     pub const enters_queries = true;
 
     pub fn holds(self: ReadsRow, expr: *const ast.Expr) ?bool {
-        return if (expr.* == .column_ref and !self.of_query) true else null;
+        if (expr.* != .column_ref or self.of_query) return null;
+        return if (select_plan.isStar(expr)) null else true; // The one of `count(*)`.
     }
 
     pub fn holdsForQuery(self: ReadsRow, _: *const ast.SelectStmt) bool {
@@ -274,38 +278,39 @@ pub fn checkCondition(
     table: *const TableInfo,
     sql: []const u8,
 ) EngineError!void {
-    return checkRowCondition(db, arena, table, sql, "CHECK");
+    return checkRowCondition(db, arena, table, sql, .check);
 }
 
-/// `place` is where the condition stands, for a message.
 pub fn checkRowCondition(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
     sql: []const u8,
-    comptime place: []const u8,
+    place: Place,
 ) EngineError!void {
-    const expr = try rowExpr(db, arena, table, sql);
+    const expr = try rowExpr(db, arena, table, sql, place);
     const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
         return db.typingError(err);
     const column_type = found.column_type;
     // Only its value tells the type of `NULL`, and of some functions.
     if (column_type == .boolean or column_type == .untyped) return;
-    const text = "argument of " ++ place ++ " must be type boolean, not type {f}";
+    const text = "argument of {s} must be type boolean, not type {f}";
     const name: cast_failure.TypeName = .{ .target = found };
-    return db.fail(EngineError.TypeMismatch, "", text, .{name});
+    const word = if (place == .check) "CHECK" else "WHERE";
+    return db.fail(EngineError.TypeMismatch, "", text, .{ word, name });
 }
 
 pub const TypedExpr = struct { expr: *const Expr, type: cast.Target };
 
-/// What ALTER COLUMN ... TYPE ... USING makes from a row.
+/// What ALTER COLUMN ... TYPE ... USING or an index makes from a row.
 pub fn usingExpr(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
     sql: []const u8,
+    place: Place,
 ) EngineError!TypedExpr {
-    const expr = try rowExpr(db, arena, table, sql);
+    const expr = try rowExpr(db, arena, table, sql, place);
     const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
         return db.typingError(err);
     return .{ .expr = expr, .type = found };
@@ -317,61 +322,37 @@ fn rowExpr(
     arena: *ast.AstArena,
     table: *const TableInfo,
     sql: []const u8,
+    place: Place,
 ) EngineError!*const Expr {
     const expr = try db.parseStoredExpr(arena, sql);
-    for (std.enums.values(OtherRows.Reader)) |reader| {
-        if (!rewrite.any(OtherRows{ .reader = reader }, *const Expr, expr)) continue;
-        const text = "a CHECK, a generated column, an index, USING and the WHERE of COPY read " ++
-            "one row, so they have no {s}";
-        return db.refuse(reader.sqlstate(), "", text, .{reader.name()});
+    if (rewrite.any(Queries{}, *const Expr, expr)) {
+        return db.refuse("0A000", "", "cannot use subquery in {s}", .{place.nameOfOne()});
     }
-    var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());
-    defer analyzer.deinit();
-    analyzer.analyzeRowExpr(table, expr);
-    try db.checkAnalysis(&analyzer);
+    try analyze(db, table, expr, place);
     return db.typedRowExpr(arena, table, &.{}, expr);
 }
 
-/// Finds what reads more than one row.
-const OtherRows = struct {
-    reader: Reader,
+fn analyze(
+    db: *Database,
+    table: *const TableInfo,
+    expr: *const Expr,
+    place: Place,
+) EngineError!void {
+    var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());
+    defer analyzer.deinit();
+    analyzer.analyzeRowExpr(table, expr, place);
+    try db.checkAnalysis(&analyzer, .{ .row = .{ .expr = expr, .table = table } });
+}
 
+const Queries = struct {
     pub const enters_queries = true;
 
-    const Reader = enum {
-        query,
-        aggregate,
-        window,
+    pub fn holds(_: Queries, _: *const Expr) ?bool {
+        return null;
+    }
 
-        fn sqlstate(reader: Reader) *const [5:0]u8 {
-            return switch (reader) {
-                .query => "0A000",
-                .aggregate => "42803",
-                .window => "42P20",
-            };
-        }
-
-        fn name(reader: Reader) []const u8 {
-            return switch (reader) {
-                .query => "subquery",
-                .aggregate => "aggregate function",
-                .window => "window function",
-            };
-        }
-    };
-
-    pub fn holds(self: OtherRows, expr: *const Expr) ?bool {
-        const reader: Reader = switch (expr.*) {
-            .subquery, .array_subquery, .exists => .query,
-            .window_function => .window,
-            .ordered_set_agg => .aggregate,
-            .function_call => |call| if (planner.aggFuncFromName(call.name) != null)
-                .aggregate
-            else
-                return null,
-            else => return null,
-        };
-        return if (reader == self.reader) true else null;
+    pub fn holdsForQuery(_: Queries, _: *const ast.SelectStmt) bool {
+        return true;
     }
 };
 

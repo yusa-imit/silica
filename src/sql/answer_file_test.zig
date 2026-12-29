@@ -403,3 +403,11 @@ test "the values of variables in PL/pgSQL" {
 test "why a JSON function fails" {
     try expectAnswers("json_failure");
 }
+
+test "calls that no function takes" {
+    try expectAnswers("call_failure");
+}
+
+test "functions in places where they cannot be" {
+    try expectAnswers("call_place");
+}

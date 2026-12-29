@@ -186,6 +186,9 @@ pub const TypeName = struct {
             const is_array = self.target.column_type == .array;
             return writer.writeAll(if (is_array) "citext[]" else "citext");
         }
+        const is_list = self.target.column_type == .array;
+        // The texts in a list become TEXT if nothing else is known.
+        if (is_list and self.target.modifier.element == .untyped) return writer.writeAll("text[]");
         const number = system_types.numberOf(self.target) orelse system_types.unknown;
         _ = try system_types.write(writer, number, null);
     }

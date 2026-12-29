@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
+const call_failure = @import("call_failure.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const OperatorChain = engine.OperatorChain;
@@ -208,7 +209,11 @@ pub fn rowsOf(
             (if (own == .text) wanted.typeOfText(.untyped) else null) orelse continue;
         arguments[i] = cast.cast(arena, own, target, .assignment) catch |err|
             return engine.evalError(err);
-        if (!wanted.takes(cast.typeOf(arguments[i]))) return engine.evalError(error.TypeError);
+        if (!wanted.takes(cast.typeOf(arguments[i]))) {
+            const err: executor.EvalError = error.TypeError;
+            const name = scan.function_name;
+            return engine.evalError(call_failure.tellOf(err, arena, name, scan.args, arguments));
+        }
     }
     const given = function.rows.?(db, arena, arguments) catch |err| return engine.evalError(err);
     const rows = try gpa.alloc([]Value, given.len);

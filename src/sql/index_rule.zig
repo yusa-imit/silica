@@ -19,8 +19,6 @@ const hidden_column = @import("hidden_column.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Value = @import("executor.zig").Value;
-const rewrite = @import("rewrite.zig");
-const select_plan = @import("select_plan.zig");
 const stability = @import("stability.zig");
 const stored_time = @import("stored_time.zig");
 const extension_mod = @import("extension.zig");
@@ -321,11 +319,10 @@ fn checkedExpr(
     sql: []const u8,
     use: Use,
 ) EngineError!TypedExpr {
-    const typed = try table_rules.usingExpr(db, arena, table, sql);
-    if (select_plan.contains(.set, typed.expr)) {
-        const text = "set-returning functions are not allowed in index {t}s";
-        return db.refuse("0A000", rewrite.nameIn(typed.expr) orelse "", text, .{use});
-    }
+    const typed = try table_rules.usingExpr(db, arena, table, sql, switch (use) {
+        .expression => .index,
+        .predicate => .index_condition,
+    });
     if (try stability.changing(db, typed.expr, .always)) |name| {
         const text = "functions in index {t} must be marked IMMUTABLE";
         const err = db.refuse("42P17", name, text, .{use});

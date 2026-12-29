@@ -195,8 +195,7 @@ pub fn write(
         .triggers = &triggers,
         .keeps_rows = foreign_key.hasAny(&target.table) or triggers.items.len > 0,
         .where = if (stmt.where_sql) |sql| where: {
-            const what = "WHERE";
-            try table_rules.checkRowCondition(db, arena, &target.table, sql, what);
+            try table_rules.checkRowCondition(db, arena, &target.table, sql, .copy);
             break :where try db.storedExpr(arena, &target.table, &.{}, sql);
         } else null,
     };

@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const arithmetic = @import("arithmetic.zig");
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
+const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor = @import("executor.zig");
@@ -24,6 +25,7 @@ const planner = @import("planner.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
+const reason = @import("reason.zig");
 const sort_key = @import("sort_key.zig");
 const stable_sort = @import("stable_sort.zig");
 const Evaluator = sort_key.Evaluator;
@@ -60,6 +62,16 @@ pub const Accumulator = struct {
 
     /// Take the arguments for one more row. The caller keeps them.
     pub fn add(self: *Accumulator, args: []const Value) Error!void {
+        const reasons = reason.total();
+        self.take(args) catch |err| {
+            if (err != error.TypeError or reason.total() != reasons) return err;
+            var operands: [args_max]executor.Operand = undefined;
+            for (operands[0..args.len], args) |*operand, arg| operand.* = .{ .value = arg };
+            return call_failure.tell(err, self.gpa, @tagName(self.func), operands[0..args.len]);
+        };
+    }
+
+    fn take(self: *Accumulator, args: []const Value) Error!void {
         const takes_null = switch (self.func) {
             .array_agg, .string_agg => true,
             .json_agg, .json_object_agg, .jsonb_agg, .jsonb_object_agg => true,
@@ -472,14 +484,36 @@ const Call = struct {
         given: Value,
     ) Error!Value {
         if (given == .null_value) return .null_value;
-        const fraction = try realOf(given);
-        if (!(fraction >= 0 and fraction <= 1)) return error.ValueOutOfRange;
-        if (expr.func == .percentile_cont) return .{ .real = try interpolated(entries, fraction) };
+        const fraction = realOf(given) catch |err| return noSet(gpa, expr, entries, given, err);
+        if (!(fraction >= 0 and fraction <= 1)) {
+            const text = "percentile value {d} is not between 0 and 1";
+            const err: Error = error.ValueOutOfRange;
+            return reason.give(err, "22003", text, .{fraction});
+        }
+        if (expr.func == .percentile_cont) {
+            const value = interpolated(entries, fraction) catch |err|
+                return noSet(gpa, expr, entries, given, err);
+            return .{ .real = value };
+        }
         const count: f64 = @floatFromInt(entries.len);
         const place: usize = @intFromFloat(@max(@ceil(fraction * count), 1));
         return entries[place - 1].keys[0].dupe(gpa);
     }
 };
+
+/// Says which types the function has got.
+fn noSet(
+    gpa: Allocator,
+    expr: *const AggregateExpr,
+    entries: []const Entry,
+    fraction: Value,
+    err: Error,
+) Error {
+    if (err != error.TypeError) return err;
+    const values = [_]Value{ fraction, entries[0].keys[0] };
+    const exprs = [_]*const ast.Expr{ expr.args[0], expr.order_by[0].expr };
+    return call_failure.tellOf(err, gpa, @tagName(expr.func), &exprs, &values);
+}
 
 /// The most frequent of the sorted values, the first if there are several.
 fn modeOf(entries: []const Entry) Value {

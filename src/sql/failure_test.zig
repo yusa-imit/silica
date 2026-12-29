@@ -286,31 +286,31 @@ test "a function that does not exist is refused without a row" {
         .{
             "SELECT foo(id) FROM t WHERE id > 5",
             "42883",
-            "function foo does not exist",
+            "function foo(integer) does not exist",
             "foo(id) FROM t WHERE id > 5",
         },
         .{
             "SELECT upper(name, 1) FROM t",
             "42883",
-            "function upper does not take 2 arguments",
+            "function upper(text, integer) does not exist",
             "upper(name, 1) FROM t",
         },
         .{
             "SELECT sum(id, 1) FROM t",
             "42883",
-            "function sum does not take 2 arguments",
+            "function sum(integer, integer) does not exist",
             "sum(id, 1) FROM t",
         },
         .{
             "SELECT row_number() FROM t",
-            "42P20",
-            "window function row_number needs an OVER clause",
+            "42809",
+            "window function row_number requires an OVER clause",
             "row_number() FROM t",
         },
         .{
             "SELECT upper(name) OVER () FROM t",
             "42809",
-            "upper is neither a window function nor an aggregate function",
+            "OVER specified, but upper is not a window function nor an aggregate function",
             "upper(name) OVER () FROM t",
         },
         .{
@@ -327,55 +327,56 @@ test "a rule of groups is told with the column that breaks it" {
         .{
             "SELECT name, count(*) FROM u JOIN t ON t.id = t_id GROUP BY at",
             "42803",
-            "column \"name\" has to be in GROUP BY or in an aggregate function",
+            "column \"t.name\" must appear in the GROUP BY clause or be used in an aggregate " ++
+                "function",
             "name, count(*) FROM u JOIN t ON t.id = t_id GROUP BY at",
         },
         .{
             "SELECT 1 FROM t WHERE count(*) > 1",
             "42803",
-            "an aggregate function cannot be in WHERE",
+            "aggregate functions are not allowed in WHERE",
             "count(*) > 1",
         },
         .{
             "INSERT INTO t (id) VALUES (count(*))",
             "42803",
-            "an aggregate function cannot be in VALUES",
+            "aggregate functions are not allowed in VALUES",
             "count(*))",
         },
         .{
             "SELECT 1 FROM generate_series(1, max(3))",
             "42803",
-            "an aggregate function cannot be in FROM",
+            "aggregate functions are not allowed in functions in FROM",
             "max(3))",
         },
         .{
             "SELECT max(count(*)) FROM t",
             "42803",
-            "an aggregate function cannot be in the arguments of an aggregate function",
+            "aggregate function calls cannot be nested",
             "count(*)) FROM t",
         },
         .{
             "SELECT 1 FROM t GROUP BY id HAVING row_number() OVER () > 1",
             "42P20",
-            "a window function cannot be in HAVING",
+            "window functions are not allowed in HAVING",
             "row_number() OVER () > 1",
         },
         .{
             "SELECT id FROM t ORDER BY 5",
             "42P10",
-            "ORDER BY position 5 is not in the SELECT list, which ends at 1",
+            "ORDER BY position 5 is not in select list",
             null,
         },
         .{
             "SELECT DISTINCT id FROM t ORDER BY name",
             "42P10",
-            "ORDER BY of SELECT DISTINCT can only have what is in the SELECT list",
+            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
             "name",
         },
         .{
             "SELECT sum(*) FROM t",
             "42883",
-            "sum cannot have *, only count(*) can",
+            "function sum() does not exist",
             "sum(*) FROM t",
         },
     });
@@ -439,7 +440,7 @@ test "a message has the types that do not fit" {
         .{
             "INSERT INTO t VALUES (3, 'c', 3, 4)",
             "42601",
-            "\"t\" has 3 columns, and a new row 4 values",
+            "INSERT has more expressions than target columns",
             null,
         },
         .{
@@ -451,7 +452,7 @@ test "a message has the types that do not fit" {
         .{
             "INSERT INTO t (id, name) VALUES (3)",
             "42601",
-            "a new row needs 2 values, not 1",
+            "INSERT has more target columns than expressions",
             null,
         },
         .{
@@ -478,11 +479,11 @@ test "a message has the types that do not fit" {
             "values that need one type have different ones, as in CASE, COALESCE, VALUES or UNION",
             null,
         },
-        .{ "SELECT 1 LIMIT -1", "2201W", "LIMIT and OFFSET cannot be negative, as -1 is", null },
+        .{ "SELECT 1 LIMIT -1", "2201W", "LIMIT must not be negative", null },
         .{
             "SELECT 1 UNION SELECT 1, 2",
             "42601",
-            "each query of a set operation must have the same number of columns, not 1 and 2",
+            "each UNION query must have the same number of columns",
             null,
         },
     });

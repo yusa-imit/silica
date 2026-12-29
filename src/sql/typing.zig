@@ -183,6 +183,20 @@ pub const Source = struct {
     uses: ?*Uses = null,
     /// Gets the functions of the operators that an extension has, if somebody wants to know them.
     operators: ?*std.ArrayList([]const u8) = null,
+    /// Gets the types of some expressions, if somebody wants to know them.
+    sought: ?Sought = null,
+};
+
+/// Expressions of a statement, and a type for each. It stays as it is for one that nobody reads.
+pub const Sought = struct {
+    exprs: []const *const Expr,
+    types: []Target,
+
+    fn note(self: Sought, expr: *const Expr, own: Target) void {
+        for (self.exprs, self.types) |wanted, *to| if (wanted == expr) {
+            to.* = own;
+        };
+    }
 };
 
 /// What an expression has to do with the time zone of the session.
@@ -406,6 +420,24 @@ pub fn typeIn(
         .parameters = &.{},
     };
     return typing.typeOf(expr, &.{ .columns = columns });
+}
+
+/// Looks for the types of the expressions in `source.sought`.
+pub fn findTypesIn(
+    arena: *ast.AstArena,
+    source: Source,
+    expr: *const Expr,
+    table: *const catalog.TableInfo,
+) Error!void {
+    assert(source.sought != null);
+    _ = try typeIn(arena, source, expr, table);
+}
+
+/// As `findTypesIn`, in a statement.
+pub fn findTypesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!void {
+    assert(source.sought != null);
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    _ = try typing.statement(stmt);
 }
 
 /// Looks through an expression that something with the type `target` gets, for `source.zone_use`.
@@ -1194,13 +1226,13 @@ const Typing = struct {
 
     /// The columns that a procedure gives, or null if it gives none.
     fn outputsOf(self: *Typing, call: *const ast.CallStmt) Error!?[]const Column {
+        _ = try self.typesOf(call.args, &self.outer);
         const own = self.source.catalog;
         const procedure = own.getFunction(call.name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         const parameters = procedure.arguments();
         const count = @min(call.args.len, parameters.len);
         for (call.args[0..count], parameters[0..count]) |arg, *parameter| {
-            _ = try self.typeOf(arg, &self.outer);
             self.giveParameter(arg, parameter.type);
         }
         const arena = self.arena.allocator();
@@ -2307,6 +2339,7 @@ const Typing = struct {
     /// does not have to fit into it.
     fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
         const target = try self.typeWithLimits(expr, scope);
+        if (self.source.sought) |sought| sought.note(expr, target);
         const is_choice = switch (expr.*) {
             .column_ref, .paren, .cast, .subquery => return target,
             .case_expr => true,

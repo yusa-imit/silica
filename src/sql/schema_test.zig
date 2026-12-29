@@ -147,7 +147,7 @@ test "the body of a function finds what the path of its call says" {
     try session.run("SET search_path = public");
     try session.expect(calls, "1|1|2|102");
     try session.expect("SELECT app.b()", "100");
-    try expectFailure(&session, "SELECT app.a()", "42883", "function app.a does not exist");
+    try expectFailure(&session, "SELECT app.a()", "42883", "function app.a() does not exist");
 }
 
 test "a trigger, a policy and a foreign key in another schema" {
@@ -400,7 +400,7 @@ test "the functions of an extension in a schema" {
     defer session.deinit();
     const nothing = "00000000-0000-0000-0000-000000000000";
     try session.expect("SELECT extensions.uuid_nil()", nothing);
-    try expectFailure(&session, "SELECT uuid_nil()", "42883", "function uuid_nil does not exist");
+    try expectFailure(&session, "SELECT uuid_nil()", "42883", "function uuid_nil() does not exist");
     try session.run("SET search_path = public, extensions");
     try session.expect("SELECT uuid_nil()", nothing);
     try session.run("CREATE TABLE t (id UUID DEFAULT uuid_nil())");
