@@ -147,27 +147,65 @@ pub const GIN = struct {
 
     /// The rows with these elements, in the order of their keys. The caller owns them.
     pub fn find(self: *GIN, wanted: Wanted) ![]RowKey {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        var tree: BTree = .init(self.pages, self.root_page_id);
-        const finder: Finder = .{
-            .arena = arena.allocator(),
-            .gpa = self.allocator,
-            .tree = &tree,
-        };
-        var source = try finder.sourceOf(wanted);
-        defer source.deinit();
-
-        var rows: std.ArrayList(RowKey) = .empty;
-        errdefer rows.deinit(self.allocator);
-        var from: RowKey = @splat(0);
-        while (try source.firstFrom(from)) |row| {
-            try rows.append(self.allocator, row);
-            from = keyAfter(row) orelse break;
-        }
-        return rows.toOwnedSlice(self.allocator);
+        return findRows(self.allocator, self.pages, .{
+            .index = .{ .root_page_id = self.root_page_id, .wanted = wanted },
+        });
     }
 };
+
+/// What a condition wants of one or more indexes of a table. No list is empty.
+pub const Search = union(enum) {
+    index: struct { root_page_id: u32, wanted: Wanted },
+    all: []const Search,
+    any: []const Search,
+
+    /// The root of an index that it looks into, the first one that the condition names.
+    pub fn firstIndex(self: *const Search) u32 {
+        return switch (self.*) {
+            .index => |index| index.root_page_id,
+            .all, .any => |parts| parts[0].firstIndex(),
+        };
+    }
+};
+
+/// The rows that the indexes find, in the order of their keys. The caller owns them.
+pub fn findRows(gpa: Allocator, pages: *Pages, search: Search) ![]RowKey {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var source = try sourceOfSearch(arena.allocator(), gpa, pages, search);
+    defer source.deinit();
+
+    var rows: std.ArrayList(RowKey) = .empty;
+    errdefer rows.deinit(gpa);
+    var from: RowKey = @splat(0);
+    while (try source.firstFrom(from)) |row| {
+        try rows.append(gpa, row);
+        from = keyAfter(row) orelse break;
+    }
+    return rows.toOwnedSlice(gpa);
+}
+
+fn sourceOfSearch(arena: Allocator, gpa: Allocator, pages: *Pages, search: Search) !Source {
+    switch (search) {
+        .index => |index| {
+            const tree = try arena.create(BTree);
+            tree.* = .init(pages, index.root_page_id);
+            const finder: Finder = .{ .arena = arena, .gpa = gpa, .tree = tree };
+            return finder.sourceOf(index.wanted);
+        },
+        .all, .any => |parts| {
+            assert(parts.len > 0);
+            const sources = try arena.alloc(Source, parts.len);
+            var count: usize = 0;
+            errdefer for (sources[0..count]) |*source| source.deinit();
+            for (sources, parts) |*source, part| {
+                source.* = try sourceOfSearch(arena, gpa, pages, part);
+                count += 1;
+            }
+            return if (search == .all) .{ .all = sources } else .{ .any = sources };
+        },
+    }
+}
 
 fn keyAfter(row: RowKey) ?RowKey {
     const next = std.math.add(u64, std.mem.readInt(u64, &row, .big), 1) catch return null;
@@ -186,12 +224,26 @@ const Source = union(enum) {
     sorted: SortedRows,
     all: []Source,
     any: []Source,
+    some: Some,
+
+    /// The rows that at least `count` of the parts have.
+    const Some = struct {
+        count: usize,
+        parts: []Source,
+        /// Where each part stands: its first row that is not before the last one that was asked
+        /// for. Null if it has no more.
+        rows: []?RowKey,
+        /// Has room for all of `rows`.
+        sorted: []RowKey,
+        was_asked: bool = false,
+    };
 
     fn deinit(self: *Source) void {
         switch (self.*) {
             .list => |*list| list.cursor.deinit(),
             .sorted => {},
             .all, .any => |parts| for (parts) |*part| part.deinit(),
+            .some => |some| for (some.parts) |*part| part.deinit(),
         }
     }
 
@@ -218,7 +270,41 @@ const Source = union(enum) {
                 }
                 return first;
             },
+            .some => |*some| return firstOfSome(some, from),
         }
+    }
+
+    fn firstOfSome(some: *Some, start: RowKey) anyerror!?RowKey {
+        var from = start;
+        while (true) {
+            for (some.parts, some.rows) |*part, *row| {
+                if (some.was_asked and !isBefore(row.* orelse continue, from)) continue;
+                row.* = try part.firstFrom(from);
+            }
+            some.was_asked = true;
+            const sorted = inOrder(some);
+            if (sorted.len < some.count) return null;
+            // No row before this one is in so many parts.
+            const last = sorted[some.count - 1];
+            var count: usize = 0;
+            for (sorted) |*row| count += @intFromBool(std.mem.eql(u8, row, &last));
+            if (count >= some.count) return last;
+            from = last;
+        }
+    }
+
+    fn inOrder(some: *Some) []const RowKey {
+        var count: usize = 0;
+        for (some.rows) |row| {
+            some.sorted[count] = row orelse continue;
+            count += 1;
+        }
+        std.mem.sort(RowKey, some.sorted[0..count], {}, struct {
+            fn lessThan(_: void, a: RowKey, b: RowKey) bool {
+                return isBefore(a, b);
+            }
+        }.lessThan);
+        return some.sorted[0..count];
     }
 };
 
@@ -235,18 +321,33 @@ const Finder = struct {
                 .cursor = .init(self.gpa, self.tree),
             } },
             .start => |start| return .{ .sorted = .{ .rows = try self.rowsWithStart(start) } },
-            .all, .any => |parts| {
-                assert(parts.len > 0);
-                const sources = try self.arena.alloc(Source, parts.len);
-                var count: usize = 0;
-                errdefer for (sources[0..count]) |*source| source.deinit();
-                for (sources, parts) |*source, part| {
-                    source.* = try self.sourceOf(part);
-                    count += 1;
-                }
-                return if (wanted == .all) .{ .all = sources } else .{ .any = sources };
+            .all => |parts| return .{ .all = try self.sourcesOf(parts) },
+            .any => |parts| return .{ .any = try self.sourcesOf(parts) },
+            .some => |some| {
+                assert(some.count > 0 and some.count <= some.parts.len);
+                const rows = try self.arena.alloc(?RowKey, some.parts.len);
+                const sorted = try self.arena.alloc(RowKey, some.parts.len);
+                const parts = try self.sourcesOf(some.parts);
+                return .{ .some = .{
+                    .count = some.count,
+                    .parts = parts,
+                    .rows = rows,
+                    .sorted = sorted,
+                } };
             },
         }
+    }
+
+    fn sourcesOf(self: Finder, parts: []const Wanted) anyerror![]Source {
+        assert(parts.len > 0);
+        const sources = try self.arena.alloc(Source, parts.len);
+        var count: usize = 0;
+        errdefer for (sources[0..count]) |*source| source.deinit();
+        for (sources, parts) |*source, part| {
+            source.* = try self.sourceOf(part);
+            count += 1;
+        }
+        return sources;
     }
 
     /// The rows of all elements that begin with `start`, or can do so if they are long. The
@@ -433,6 +534,8 @@ pub const Wanted = union(enum) {
     start: []const u8,
     all: []const Wanted,
     any: []const Wanted,
+    /// At least so many of the parts.
+    some: struct { count: usize, parts: []const Wanted },
 
     /// All of these elements, or null if there are none.
     pub fn allOf(arena: Allocator, elements: []const []const u8) Allocator.Error!?Wanted {
@@ -990,7 +1093,7 @@ const Words = struct {
     }
 
     fn wanted(self: Words, depth: usize) Allocator.Error!Wanted {
-        const kind = self.random.uintLessThan(u8, if (depth < 3) 4 else 2);
+        const kind = self.random.uintLessThan(u8, if (depth < 3) 5 else 2);
         if (kind == 0) return .{ .element = try self.word() };
         if (kind == 1) {
             // The entry of a long word has only its first 32 bytes.
@@ -999,7 +1102,14 @@ const Words = struct {
         }
         const parts = try self.arena.alloc(Wanted, self.random.intRangeAtMost(usize, 1, 4));
         for (parts) |*part| part.* = try self.wanted(depth + 1);
-        return if (kind == 2) .{ .all = parts } else .{ .any = parts };
+        return switch (kind) {
+            2 => .{ .all = parts },
+            3 => .{ .any = parts },
+            else => .{ .some = .{
+                .count = self.random.intRangeAtMost(usize, 1, parts.len),
+                .parts = parts,
+            } },
+        };
     }
 
     fn has(row: []const []const u8, query: Wanted) bool {
@@ -1016,6 +1126,11 @@ const Words = struct {
             .any => |parts| return for (parts) |part| {
                 if (has(row, part)) break true;
             } else false,
+            .some => |some| {
+                var count: usize = 0;
+                for (some.parts) |part| count += @intFromBool(has(row, part));
+                return count >= some.count;
+            },
         }
     }
 };

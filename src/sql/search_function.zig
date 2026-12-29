@@ -7,6 +7,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const function_mod = @import("function.zig");
 const json = @import("json.zig");
 const search_headline = @import("search_headline.zig");
+const cast = @import("cast.zig");
 const search_query = @import("search_query.zig");
 const search_rank = @import("search_rank.zig");
 const search_vector = @import("search_vector.zig");
@@ -396,10 +397,7 @@ fn rankOf(
     const query: Query = try .parse(arena, values[1].tsquery);
     const bits: u6 = if (values.len > 2) @truncate(@as(u64, @bitCast(values[2].integer))) else 0;
     const result = try rank(arena, weights, vector, query, @bitCast(bits));
-    // It has the digits of a REAL of 4 bytes, as in PostgreSQL.
-    var buffer: [64]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{e}", .{result}) catch return error.ValueOutOfRange;
-    return .{ .real = std.fmt.parseFloat(f64, text) catch return error.ValueOutOfRange };
+    return .{ .real = cast.ofShortReal(result) };
 }
 
 /// The weights of D, C, B and A. One below 0 stands for the usual one.

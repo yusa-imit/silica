@@ -62,6 +62,7 @@ pub const GinOpClass = enum(u8) {
     array_ops = 1,
     jsonb_ops = 2,
     tsvector_ops = 3,
+    trgm_ops = 4,
 
     /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
     pub fn of(column_type: ColumnType) GinOpClass {
@@ -71,6 +72,17 @@ pub const GinOpClass = enum(u8) {
             .tsvector => .tsvector_ops,
             else => .none,
         };
+    }
+
+    /// The one of an index of values of this type. `classes` are the names in the catalog.
+    pub fn ofIndex(
+        index_type: IndexType,
+        column_type: ColumnType,
+        classes: []const []const u8,
+    ) GinOpClass {
+        // GiST has another way to find the same rows.
+        if (classes.len > 0 and std.mem.endsWith(u8, classes[0], "_trgm_ops")) return .trgm_ops;
+        return if (index_type == .gin) .of(column_type) else .none;
     }
 };
 

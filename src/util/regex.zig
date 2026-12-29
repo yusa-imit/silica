@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const fixed = @import("regex/fixed.zig");
 const parser = @import("regex/parser.zig");
 const plan_mod = @import("regex/plan.zig");
 const program_mod = @import("regex/program.zig");
@@ -16,6 +17,7 @@ const Machine = program_mod.Machine;
 const Program = program_mod.Program;
 
 pub const Match = program_mod.Match;
+pub const Fixed = fixed.Fixed;
 
 pub const Error = error{
     /// Not a regular expression.
@@ -86,6 +88,13 @@ pub const Regex = struct {
             .groups_count = parsed.groups_count,
             .programs_count = compiler.programs_count,
         };
+    }
+
+    /// What each text has that an expression matches, or null if they have nothing in common.
+    pub fn fixedOf(arena: Allocator, pattern: []const u21, options: Options) Error!?Fixed {
+        var compiler: Compiler = .{ .arena = arena };
+        const parsed = try parser.parse(&compiler, pattern, options, .not_needed);
+        return fixed.of(arena, parsed.node);
     }
 
     /// The text has to live as long as the searcher.

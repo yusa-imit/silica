@@ -21,6 +21,7 @@ const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const stability = @import("stability.zig");
 const stored_time = @import("stored_time.zig");
+const extension_mod = @import("extension.zig");
 const system_operators = @import("system_operators.zig");
 const system_types = @import("system_types.zig");
 const table_rules = @import("table_rules.zig");
@@ -266,7 +267,7 @@ fn className(
     target: cast.Target,
 ) EngineError![]const u8 {
     if (name.len == 0) return "";
-    const class = system_operators.find(method, name) orelse {
+    const class = try findClass(db, method, name) orelse {
         const text = "operator class \"{s}\" does not exist for access method \"{t}\"";
         return db.refuse("42704", name, text, .{ name, method });
     };
@@ -276,6 +277,18 @@ fn className(
         return db.refuse("42804", name, text, .{ name, target.column_type });
     }
     return if (class.isDefault()) "" else class.name;
+}
+
+fn findClass(
+    db: *Database,
+    method: IndexType,
+    name: []const u8,
+) EngineError!?*const system_operators.Class {
+    const class = system_operators.find(method, name) orelse return null;
+    const extension = extension_mod.find(class.extension orelse return class).?;
+    const is_there = extension_mod.isThere(&db.catalog, extension) catch |err|
+        return Database.catalogError(err);
+    return if (is_there) class else null;
 }
 
 fn checkCondition(

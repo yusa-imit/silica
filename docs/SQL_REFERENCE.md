@@ -2199,8 +2199,9 @@ ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and ch
 **Index methods:**
 - `BTREE` (default) — B+Tree index
 - `HASH`, `GIST` — The same as `BTREE`
-- `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, and for `@@` of full-text search. It
-  has an entry for each element of each row, so it can be larger than the table
+- `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, for `@@` of full-text search, and for LIKE with the
+  operator class [`gin_trgm_ops`](#pg_trgm). It has an entry for each element of each row, so it can be larger than
+  the table. It is for one column or expression
 
 **Examples:**
 ```sql
@@ -2624,9 +2625,10 @@ ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
 DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, and `plpgsql`, which is always there. Any other
-one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a default, an
-index, a view or a constraint calls one of its functions, and with CASCADE it drops those too.
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, and `plpgsql`, which is always there.
+Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
+default, an index, a view or a constraint uses one of its functions or operators, and with CASCADE it drops
+those too.
 
 ### uuid-ossp
 
@@ -2652,6 +2654,49 @@ index, a view or a constraint calls one of its functions, and with CASCADE it dr
 Each round more takes `crypt` twice as long, which is what protects a password: 6 is the default as in
 PostgreSQL, and 10 to 12 is what most programs use today. Passwords with DES (`gen_salt('des')`) and the PGP
 functions such as `pgp_sym_encrypt` are missing.
+
+### pg_trgm
+
+For texts that contain something, and for texts that are written almost the same. A trigram is a part of a word
+with 3 characters: `cat` has `"  c"`, `" ca"`, `cat` and `"at "`. An index of them finds what LIKE looks for in the
+middle of a text, which no other index can do.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+CREATE INDEX customers_name ON customers USING GIN (name gin_trgm_ops);
+
+SELECT id FROM customers WHERE name ILIKE '%smith%';
+SELECT id FROM customers WHERE name ~* 'sm[iy]th';
+SELECT id FROM customers WHERE name % 'jon smit' ORDER BY name <-> 'jon smit' LIMIT 5;
+```
+
+| Function | Description |
+|----------|-------------|
+| `similarity(a, b)` | How similar two texts are, from 0 to 1: the trigrams of both, divided by the ones of either |
+| `word_similarity(a, b)` | How similar `a` is to the part of `b` that is most like it |
+| `strict_word_similarity(a, b)` | The same for whole words of `b` |
+| `show_trgm(text)` | The trigrams of a text. One with other letters than those of ASCII is shown as a number |
+| `show_limit()`, `set_limit(limit)` | The setting `pg_trgm.similarity_threshold`, which `SET` can change too |
+
+| Operator | Whether the texts are similar enough | Setting with the limit |
+|----------|--------------------------------------|------------------------|
+| `a % b` | `similarity` | `pg_trgm.similarity_threshold`, 0.3 |
+| `a <% b`, `b %> a` | `word_similarity` | `pg_trgm.word_similarity_threshold`, 0.6 |
+| `a <<% b`, `b %>> a` | `strict_word_similarity` | `pg_trgm.strict_word_similarity_threshold`, 0.5 |
+
+`<->`, `<<->`, `<->>`, `<<<->` and `<->>>` give the distances, which are 1 minus these similarities.
+
+An index with `gin_trgm_ops` or `gist_trgm_ops` helps with LIKE, ILIKE, `~`, `~*`, `=` and the operators of the
+table above, also behind AND and OR. Both make the same index here.
+
+- The index needs 3 characters in a row, or 2 with the start or the end of a word: `LIKE '%smi%'` and `LIKE 'sm%'`
+  use it, and `LIKE '%sm%'` reads the whole table.
+- A Korean word of 2 syllables has no trigram inside: `LIKE '%서울%'` reads the whole table, and `LIKE '서울%'`
+  or `LIKE '%서울시%'` uses the index.
+- `ORDER BY name <-> 'x' LIMIT 5` alone sorts all rows. With `name % 'x'` beside it, the index finds them first.
+- With the extension in another schema (`SCHEMA ext`), only the functions need that schema in `search_path`. In
+  PostgreSQL the operators and `gin_trgm_ops` do too.
 
 ---
 

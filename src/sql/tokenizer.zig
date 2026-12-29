@@ -1,6 +1,8 @@
 //! SQL tokenizer: splits SQL source text into `Token` values for `parser.zig`.
 
 const std = @import("std");
+
+const trigram_function = @import("trigram_function.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -198,6 +200,8 @@ pub const TokenType = enum {
     power, // ^
     overlaps, // &&
     followed_by, // <->
+    /// One of `trigram_function.signs`.
+    trigram_operator, // <%
     query_not, // !!
 
     // Punctuation
@@ -630,7 +634,7 @@ pub const Tokenizer = struct {
             },
             '*' => return self.singleChar(.star),
             '/' => return self.singleChar(.slash),
-            '%' => return self.singleChar(.percent),
+            '%' => return self.trigramOperator() orelse self.singleChar(.percent),
             '~' => {
                 if (std.mem.startsWith(u8, self.source[start..], "~*")) {
                     self.pos += 2;
@@ -675,6 +679,7 @@ pub const Tokenizer = struct {
                 return .{ .type = .invalid, .start = start, .len = 1 };
             },
             '<' => {
+                if (self.trigramOperator()) |token| return token;
                 self.pos += 1;
                 if (std.mem.startsWith(u8, self.source[start..], "<->")) {
                     self.pos += 2;
@@ -876,6 +881,13 @@ pub const Tokenizer = struct {
 
     fn beginsComment(text: []const u8) bool {
         return std.mem.startsWith(u8, text, "/*");
+    }
+
+    fn trigramOperator(self: *Tokenizer) ?Token {
+        const start = self.pos;
+        const sign = trigram_function.signAt(self.source[start..]) orelse return null;
+        self.pos += @intCast(sign.len);
+        return .{ .type = .trigram_operator, .start = start, .len = @intCast(sign.len) };
     }
 
     fn singleChar(self: *Tokenizer, token_type: TokenType) Token {

@@ -19,6 +19,7 @@ const function_mod = @import("function.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
+const trigram_function = @import("trigram_function.zig");
 const schema_mod = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const with_query = @import("with_query.zig");
@@ -1920,7 +1921,10 @@ pub const Analyzer = struct {
                 }
             },
             .function_call => |f| {
-                if (!isMatchRecognizeNavFunction(f.name)) {
+                const is_trigram = f.is_operator and trigram_function.signOf(f.name) != null;
+                if (is_trigram) {
+                    // `typing.zig` knows whether the database has it.
+                } else if (!isMatchRecognizeNavFunction(f.name)) {
                     self.checkFunction(f.name, f.written orelse f.name, f.args.len);
                     if (f.is_set) self.checkSetPlace(f.name);
                 } else if (self.mr_pattern_vars == null) {
@@ -2117,10 +2121,16 @@ pub const Analyzer = struct {
         const b = self.typeOf(right);
         // `document - 'key'` leaves out a part.
         if (a == .json or a == .jsonb or a == .array) return;
+        // `typing.zig` knows whether the texts can be compared.
+        if (std.mem.eql(u8, operator, "%") and isText(a) and isText(b)) return;
         if (!isNeverComputed(a) and !isNeverComputed(b)) return;
         const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
         const text = "cannot compute {t} " ++ operator ++ " {t}";
         self.addErrorAt(part, .operator_not_found, text, .{ a, b });
+    }
+
+    fn isText(column_type: ColumnType) bool {
+        return column_type == .text or column_type == .untyped;
     }
 
     /// Whether + - * / and % have no result for the type, whatever is on the other side.

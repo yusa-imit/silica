@@ -3321,55 +3321,42 @@ pub const IndexOnlyScanOp = struct {
     }
 };
 
-/// The rows that a GIN index finds for a query. The first call of `next` searches all of them.
+/// The rows of a table that its GIN indexes have found.
 pub const GinIndexScanOp = struct {
     allocator: Allocator,
     pages: *Pages,
     data_root_page_id: u32,
-    gin_root_page_id: u32,
-    opclass: gin_index_mod.OpClass,
-    query_value: []const u8,
+    /// The rows that can be meant, which belong to this scan.
+    found: []const gin_index_mod.RowKey,
+    /// The root of the index that found them, or of the first one of several.
+    index_root_page_id: u32 = 0,
+    /// How many of them have been read.
+    cursor: usize = 0,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     shared_names: SharedNames = .{},
     reader: stored_row.Reader = .{},
 
-    /// What the index has found, once it has been asked.
-    found: ?[]gin_index_mod.RowKey = null,
-    /// How many of them have been read.
-    cursor: usize = 0,
-
     pub fn init(
         allocator: Allocator,
         pages: *Pages,
         data_root_page_id: u32,
-        gin_root_page_id: u32,
-        opclass: gin_index_mod.OpClass,
-        query_value: []const u8,
+        found: []const gin_index_mod.RowKey,
         col_names: []const []const u8,
     ) GinIndexScanOp {
         return .{
             .allocator = allocator,
             .pages = pages,
             .data_root_page_id = data_root_page_id,
-            .gin_root_page_id = gin_root_page_id,
-            .opclass = opclass,
-            .query_value = query_value,
+            .found = found,
             .col_names = col_names,
         };
     }
 
     pub fn next(self: *GinIndexScanOp) ExecError!?Row {
-        const found = self.found orelse found: {
-            var gin: gin_index_mod.GIN =
-                .init(self.allocator, self.pages, self.gin_root_page_id, self.opclass);
-            self.found = gin.search(self.query_value) catch |err|
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
-            break :found self.found.?;
-        };
         var tree: BTree = .init(self.pages, self.data_root_page_id);
-        while (self.cursor < found.len) {
-            const key = &found[self.cursor];
+        while (self.cursor < self.found.len) {
+            const key = &self.found[self.cursor];
             self.cursor += 1;
             const read = tree.get(self.allocator, key) catch return ExecError.StorageError;
             const row_data = read orelse continue;
@@ -3386,14 +3373,13 @@ pub const GinIndexScanOp = struct {
                 &self.shared_names,
             );
         }
-
         return null;
     }
 
     pub fn close(self: *GinIndexScanOp) void {
         self.shared_names.close();
-        self.allocator.free(self.found orelse return);
-        self.found = null;
+        self.allocator.free(self.found);
+        self.found = &.{};
     }
 
     pub fn columns(self: *GinIndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {

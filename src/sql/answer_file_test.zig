@@ -264,6 +264,10 @@ test "the views that tell about privileges" {
     try expectAnswers("grant_view");
 }
 
+test "how similar texts are, and indexes of trigrams" {
+    try expectAnswers("trigram");
+}
+
 test "roles" {
     try expectAnswers("role");
 }

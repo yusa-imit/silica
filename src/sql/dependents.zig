@@ -9,6 +9,7 @@ const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const domain_type = @import("domain_type.zig");
 const Domain = @import("domain.zig").Domain;
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
@@ -16,6 +17,9 @@ const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
 const StoredText = stored_text.StoredText;
+const system_operators = @import("system_operators.zig");
+const trigram_function = @import("trigram_function.zig");
+const typing = @import("typing.zig");
 
 pub const UsingColumn = struct { table: []const u8, name: []const u8, is_array: bool };
 
@@ -204,6 +208,102 @@ pub const Dependents = struct {
         try self.texts.append(gpa, owner);
         const reason = "{f} depends on function {s}";
         try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ owner, sign }));
+    }
+
+    /// The texts with an operator of `pg_trgm`. Only the types tell what `%` and `<->` are.
+    pub fn addOperatorsOf(self: *Dependents) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try allTexts(self.db, gpa)) |*text| {
+            if (std.mem.findAny(u8, text.sql, "%<") == null) continue;
+            const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
+                continue;
+            for (try self.operatorsIn(text, &parsed)) |name| {
+                const sign = trigram_function.signOf(name).?;
+                const reason = "{f} depends on operator {s}(text,text)";
+                try self.texts.append(gpa, text.owner);
+                const args = .{ text.owner, sign };
+                try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+                break;
+            }
+        }
+    }
+
+    /// The functions of the operators in a text, as far as somebody can still read it.
+    fn operatorsIn(
+        self: *Dependents,
+        text: *const StoredText,
+        parsed: *const stored_text.Parsed,
+    ) EngineError![]const []const u8 {
+        const db = self.db;
+        const found = switch (parsed.root) {
+            .expr => |expr| found: {
+                const place = placeOf(text.owner);
+                const table = if (place) |own| try db.openTable(own.table) else null;
+                defer if (table) |*own| own.deinit(db.allocator);
+                const columns = if (table) |*own|
+                    try db.rowColumns(self.arena.allocator(), own, place.?.row_names)
+                else
+                    try self.valueOf(text.owner);
+                break :found typing.operatorsIn(self.arena, db.typeSource(), expr, columns);
+            },
+            .stmts => |stmts| found: {
+                if (stmts.len != 1) return &.{};
+                const query: ast.Stmt = switch (stmts[0]) {
+                    .create_view => |*view| .{ .select = view.select },
+                    .select => stmts[0],
+                    else => return &.{},
+                };
+                break :found typing.operatorsOf(self.arena, db.typeSource(), query);
+            },
+        };
+        return found catch |err| if (err == error.OutOfMemory) error.OutOfMemory else &.{};
+    }
+
+    /// The table that an expression can read, if there is one.
+    fn placeOf(
+        owner: stored_text.Owner,
+    ) ?struct { table: []const u8, row_names: []const []const u8 = &.{} } {
+        return switch (owner) {
+            .default, .generated, .check, .policy => |of| .{ .table = of.table },
+            .index => |of| .{ .table = of.table },
+            .trigger => |trigger| .{ .table = trigger.table, .row_names = &.{ "new", "old" } },
+            .view, .materialized_view, .function, .domain_default, .domain_check => null,
+        };
+    }
+
+    /// What the condition of a domain reads.
+    fn valueOf(self: *Dependents, owner: stored_text.Owner) EngineError![]const typing.Column {
+        if (owner != .domain_check) return &.{};
+        const found = self.db.catalog.findDomain(owner.domain_check.domain) catch |err|
+            return Database.catalogError(err);
+        const column = domain_type.valueColumn((found orelse return &.{}).base);
+        const table = domain_type.tableOf(&.{column});
+        return self.db.rowColumns(self.arena.allocator(), &table, &.{});
+    }
+
+    /// The indexes with an operator class of an extension.
+    pub fn addIndexesOf(self: *Dependents, extension: []const u8) EngineError!void {
+        const db = self.db;
+        const gpa = self.arena.allocator();
+        const tables = db.catalog.listTables(gpa) catch |err| return Database.catalogError(err);
+        for (tables) |table_name| {
+            const table = try db.openTable(table_name);
+            defer table.deinit(db.allocator);
+            for (table.indexes) |*index| for (index.classes) |name| {
+                const class = system_operators.find(index.index_type, name) orelse continue;
+                if (!std.mem.eql(u8, class.extension orelse continue, extension)) continue;
+                const owner: stored_text.Owner = .{ .index = .{
+                    .table = table_name,
+                    .name = try gpa.dupe(u8, index.index_name),
+                    .expression = null,
+                } };
+                const reason = "{f} depends on operator class {s} for access method {t}";
+                const args = .{ owner, class.name, class.method };
+                try self.texts.append(gpa, owner);
+                try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+                break;
+            };
+        }
     }
 
     /// `kind` and `names` are what the statement names.
