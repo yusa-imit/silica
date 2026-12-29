@@ -308,6 +308,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **To read a page that is not in memory took longer the larger `cache_size` was**: 4 us more with 2000 pages and 45 us
+  with 16,000. The cache left a mark for each page that it let go, and went past all of them to look for another one.
 - **After a statement that had written many rows, each later one of the session was slower**, until the session ended:
   300 short UPDATEs took 11 ms before an INSERT of 300,000 rows and 113 ms after it. A session kept a lock for each row
   that it wrote, about 200 bytes, though only one session writes at a time, and each COMMIT looked at the places of all

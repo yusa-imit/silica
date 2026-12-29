@@ -10,8 +10,8 @@
         },
         .strata = .{
             // v0.7.0, reading the pages as they were at a savepoint, and transactions with a long log
-            .url = "https://github.com/yusa-imit/strata/archive/ce2f107d25958c8dfb3739cbbc7deca920496789.tar.gz",
-            .hash = "strata-0.7.0-eginAWicIABnAWMGwGJuMW7hOlADg7bUgzTgTqYvRy5Y",
+            .url = "https://github.com/yusa-imit/strata/archive/bd29309870d36083c15cbd12fb72cd23115dd1e2.tar.gz",
+            .hash = "strata-0.7.0-eginAVmxIACjTl05PX77PIJ9LSaRHCK5JVj5M5z161bZ",
         },
         .synod = .{
             // v0.6.0, and a new server that is a voter only when the group can go on with it
