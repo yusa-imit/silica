@@ -107,7 +107,12 @@ pub const Session = struct {
         if (result.rows == null) return null;
         var output: Writer.Allocating = .init(allocator);
         defer output.deinit();
-        const columns = (try forecast).columns.?;
+        const description = forecast catch |err| {
+            // `exec` has forgotten why.
+            if (self.db.describeResult(&arena, sql, &result)) |_| {} else |_| {}
+            return err;
+        };
+        const columns = description.columns.?;
         const rows_count = try writeRows(&result, columns, '\n', &output.writer);
         // As psql, which writes nothing for rows without columns.
         if (rows_count == 0 or columns.len == 0) return null;

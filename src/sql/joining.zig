@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const json_function = @import("json_function.zig");
 const search_function = @import("search_function.zig");
 const Value = @import("executor.zig").Value;
@@ -35,7 +36,10 @@ pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
         defer gpa.free(text);
         return .{ .text = try std.mem.concat(gpa, u8, &.{ left.text, text }) };
     }
-    if (right != .text) return error.TypeError;
+    if (right != .text) {
+        const err: Error = error.TypeError;
+        return cast_failure.missingOperator(err, left, "||", right);
+    }
     const text = try cast.asText(gpa, left);
     defer gpa.free(text);
     return .{ .text = try std.mem.concat(gpa, u8, &.{ text, right.text }) };

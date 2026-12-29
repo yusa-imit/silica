@@ -629,7 +629,7 @@ fn execAndDisplay(
         stdout,
     ) catch |err| {
         printNotices(stderr, &db.notices);
-        printError(stderr, db.failure(err).message);
+        printFailure(stderr, &db.failure(err), sql_to_execute);
         return false;
     };
     printNotices(stderr, &db.notices);
@@ -8096,7 +8096,7 @@ test "an import reads quotes, keeps blanks and names the lines that do not fit" 
         const has_quote_error = std.mem.find(u8, err.buffered(), "quote has no end") != null;
         if (text.ptr == rows.ptr) {
             try std.testing.expect(std.mem.find(u8, out.buffered(), "Imported 4 rows") != null);
-            const message = "line 6: \"four\" is no integer";
+            const message = "line 6: invalid input syntax for type integer: \"four\"";
             try std.testing.expect(std.mem.find(u8, err.buffered(), message) != null);
             try std.testing.expect(std.mem.find(u8, err.buffered(), "line 7: it has 1") != null);
         } else {
@@ -11889,7 +11889,7 @@ test ".read takes the data of COPY from the file, and the guards of pg_dump" {
     const errors = stderr.buffered();
     for ([_][]const u8{
         ": relation \"nowhere\" does not exist\n",
-        ": \"x\" is no integer, which column \"id\" needs\n",
+        ": invalid input syntax for type integer: \"x\"\n",
         "CONTEXT:  COPY t, line 1, column id: \"x\"\n",
         ": \\d is a command of psql.",
     }) |expected| try std.testing.expect(std.mem.find(u8, errors, expected) != null);

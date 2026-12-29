@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const catalog_mod = @import("catalog.zig");
 const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
@@ -27,6 +28,8 @@ const with_query = @import("with_query.zig");
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
 const TableInfo = catalog_mod.TableInfo;
+const Target = cast.Target;
+const TypeName = cast_failure.TypeName;
 
 // ── Analysis Errors ────────────────────────
 
@@ -35,6 +38,8 @@ pub const AnalysisError = struct {
     kind: ErrorKind,
     /// The part of the statement that is wrong. Empty if it is not one part.
     part: []const u8 = "",
+    /// What the user can do about it. Empty if there is nothing to say.
+    hint: []const u8 = "",
 };
 
 pub const ErrorKind = enum {
@@ -137,7 +142,14 @@ pub const ResolvedColumn = struct {
     table: []const u8,
     column: []const u8,
     column_type: ColumnType,
+    /// Without what the catalog keeps apart from the column, see `Analyzer.shownTarget`.
+    modifier: catalog_mod.TypeModifier = .{},
+    has_modifier: bool = false,
     index: usize,
+
+    fn target(self: *const ResolvedColumn) Target {
+        return .{ .column_type = self.column_type, .modifier = self.modifier };
+    }
 };
 
 // ── Schema Provider ────────────────────────
@@ -153,7 +165,14 @@ pub const SchemaProvider = struct {
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
         /// Whether CREATE FUNCTION has made a function with this name.
         functionExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
+        /// The type of a column of a table with all that the catalog knows about it. The names are
+        /// of such a column.
+        getColumnType: *const fn (ptr: *anyopaque, table: []const u8, column: []const u8) ?Target,
     };
+
+    pub fn getColumnType(self: SchemaProvider, table: []const u8, column: []const u8) ?Target {
+        return self.vtable.getColumnType(self.ptr, table, column);
+    }
 
     pub fn getTable(self: SchemaProvider, allocator: Allocator, name: []const u8) ?TableInfo {
         return self.vtable.getTable(self.ptr, allocator, name);
@@ -575,6 +594,8 @@ pub const Analyzer = struct {
                     .table = table.alias,
                     .column = column.name,
                     .column_type = column.column_type,
+                    .modifier = column.modifier,
+                    .has_modifier = column.flags.has_modifier,
                     .index = i,
                 } };
             }
@@ -777,27 +798,33 @@ pub const Analyzer = struct {
         }
         if (columns.len == 1) {
             const part = rewrite.nameIn(value) orelse "";
-            self.checkComparableTypes(part, self.typeOf(value), columns[0].column_type);
+            self.checkComparableTypes(part, value, "=", .ofColumn(&columns[0]));
         }
     }
 
     /// `ARRAY(SELECT ...)`. Returns the type of its elements.
-    fn analyzeArrayQuery(self: *Analyzer, stmt: *const ast.SelectStmt) ColumnType {
+    fn analyzeArrayQuery(self: *Analyzer, stmt: *const ast.SelectStmt) Target {
         const columns = self.analyzeSubquery(stmt);
-        if (columns.len == 1) return columns[0].column_type;
+        if (columns.len == 1) return .ofColumn(&columns[0]);
         if (columns.len > 1) {
             const text = "a subquery that gives an array needs 1 column, not {d}";
             self.addError(.column_count_mismatch, text, .{columns.len});
         }
-        return .untyped;
+        return .{ .column_type = .untyped };
     }
 
     /// `value op ANY (array)` and `value op ALL (SELECT ...)`.
-    fn analyzeQuantified(self: *Analyzer, value: *const ast.Expr, array: *const ast.Expr) void {
+    fn analyzeQuantified(
+        self: *Analyzer,
+        value: *const ast.Expr,
+        op: ast.BinaryOp,
+        array: *const ast.Expr,
+    ) void {
         self.analyzeExpr(value);
         if (array.* != .array_subquery) return self.analyzeExpr(array);
         const element = self.analyzeArrayQuery(array.array_subquery);
-        self.checkComparableTypes(rewrite.nameIn(value) orelse "", self.typeOf(value), element);
+        const part = rewrite.nameIn(value) orelse "";
+        self.checkComparableTypes(part, value, op.sign(), element);
     }
 
     fn analyzeSubquery(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
@@ -845,7 +872,7 @@ pub const Analyzer = struct {
 
         // WHERE
         self.set_place = .where;
-        if (stmt.where) |where| self.analyzeCondition(where);
+        if (stmt.where) |where| self.analyzeCondition(where, "WHERE");
         self.set_place = null;
 
         const columns = self.outputColumns(stmt.columns);
@@ -860,7 +887,7 @@ pub const Analyzer = struct {
 
         // HAVING
         self.set_place = .having;
-        if (stmt.having) |having| self.analyzeCondition(having);
+        if (stmt.having) |having| self.analyzeCondition(having, "HAVING");
 
         self.set_place = .window;
         // WINDOW clause — validate definitions and resolve references
@@ -920,7 +947,7 @@ pub const Analyzer = struct {
                 const place = self.set_place;
                 self.set_place = .on;
                 defer self.set_place = place;
-                self.analyzeCondition(condition);
+                self.analyzeCondition(condition, "JOIN/ON");
             }
             if (join.using) |using| self.shareColumns(using, start, middle);
         }
@@ -959,7 +986,9 @@ pub const Analyzer = struct {
             };
             const a = self.columnToShare(left, name, "left") orelse return;
             const b = self.columnToShare(right, name, "right") orelse return;
-            self.checkComparableTypes(name, a.column_type, b.column_type);
+            if (!a.column_type.isComparableWith(b.column_type)) {
+                self.noteMissingOperator(name, "=", a.target(), b.target());
+            }
             try columns.append(arena, .{
                 .name = a.column,
                 .column_type = if (a.column_type == b.column_type) a.column_type else .untyped,
@@ -1023,6 +1052,7 @@ pub const Analyzer = struct {
                 .expr => |e| columns.append(arena, .{
                     .name = e.alias orelse ast.outputName(e.value),
                     .column_type = self.typeOf(e.value),
+                    .modifier = self.targetOf(e.value).modifier,
                     .flags = .{},
                 }) catch return &.{},
             }
@@ -1032,17 +1062,45 @@ pub const Analyzer = struct {
 
     /// The type of an expression, and `.untyped` if only its value tells.
     fn typeOf(self: *Analyzer, expr: *const ast.Expr) ColumnType {
+        return self.targetOf(expr).column_type;
+    }
+
+    /// The type of an expression with its size, which tells an INTEGER from a BIGINT.
+    fn targetOf(self: *Analyzer, expr: *const ast.Expr) Target {
         return switch (expr.*) {
             .column_ref => |name| switch (self.findColumn(name)) {
-                .column => |column| column.column_type,
-                else => if (self.isRow(name)) .record else .untyped,
+                .column => |column| column.target(),
+                else => .{ .column_type = if (self.isRow(name)) .record else .untyped },
             },
-            .integer_literal => .integer,
+            .integer_literal => |number| cast_failure.typeOf(.{ .integer = number }),
+            .cast => |conversion| .fromAst(conversion.target_type, conversion.modifier),
+            .paren => |inner| self.targetOf(inner),
+            else => .{ .column_type = self.plainTypeOf(expr) },
+        };
+    }
+
+    /// The type of an expression for a message. It asks the catalog what tells a REAL from a
+    /// DOUBLE PRECISION, and a VARCHAR from a TEXT.
+    fn shownTarget(self: *Analyzer, expr: *const ast.Expr) Target {
+        const target = self.targetOf(expr);
+        const bare = rewrite.bare(expr);
+        if (bare.* != .column_ref) return target;
+        const column = switch (self.findColumn(bare.column_ref)) {
+            .column => |column| column,
+            else => return target,
+        };
+        if (!column.has_modifier) return target;
+        const relation = for (self.scope_tables.items) |*table| {
+            if (std.mem.eql(u8, table.alias, column.table)) break table.table_name;
+        } else return target;
+        return self.schema.getColumnType(relation, column.column) orelse target;
+    }
+
+    fn plainTypeOf(self: *Analyzer, expr: *const ast.Expr) ColumnType {
+        return switch (expr.*) {
             .float_literal => .real,
             .numeric_literal => .numeric,
             .blob_literal => .blob,
-            .cast => |conversion| catalog_mod.columnTypeFromAst(conversion.target_type),
-            .paren => |inner| self.typeOf(inner),
             .unary_op => |operation| switch (operation.op) {
                 .not => .boolean,
                 else => self.typeOf(operation.operand),
@@ -1076,34 +1134,61 @@ pub const Analyzer = struct {
     }
 
     /// A comparison of two types that have no order between them is an error, as in PostgreSQL.
-    fn checkComparable(self: *Analyzer, left: *const ast.Expr, right: *const ast.Expr) void {
+    fn checkComparable(
+        self: *Analyzer,
+        left: *const ast.Expr,
+        sign: []const u8,
+        right: *const ast.Expr,
+    ) void {
+        if (self.typeOf(left).isComparableWith(self.typeOf(right))) return;
         const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
-        self.checkComparableTypes(part, self.typeOf(left), self.typeOf(right));
+        self.noteMissingOperator(part, sign, self.shownTarget(left), self.shownTarget(right));
     }
 
     fn checkComparableTypes(
         self: *Analyzer,
         part: []const u8,
-        left: ColumnType,
-        right: ColumnType,
+        left: *const ast.Expr,
+        sign: []const u8,
+        right: Target,
     ) void {
-        if (left.isComparableWith(right)) return;
-        const text = "cannot compare {t} with {t}";
-        self.addErrorAt(part, .operator_not_found, text, .{ left, right });
+        if (self.typeOf(left).isComparableWith(right.column_type)) return;
+        self.noteMissingOperator(part, sign, self.shownTarget(left), right);
     }
 
-    /// An expression that selects rows, such as the one behind WHERE.
-    fn analyzeCondition(self: *Analyzer, condition: *const ast.Expr) void {
+    fn noteMissingOperator(
+        self: *Analyzer,
+        part: []const u8,
+        sign: []const u8,
+        left: Target,
+        right: Target,
+    ) void {
+        const names: [2]TypeName = .{ .{ .target = left }, .{ .target = right } };
+        const text = cast_failure.missing_operator_text;
+        self.addErrorAt(part, .operator_not_found, text, .{ names[0], sign, names[1] });
+        self.setHint(cast_failure.missing_operator_hint);
+    }
+
+    /// For the last error.
+    fn setHint(self: *Analyzer, hint: []const u8) void {
+        if (self.is_out_of_memory) return;
+        self.errors.items[self.errors.items.len - 1].hint = hint;
+    }
+
+    /// An expression that selects rows. `place` is where it stands, for a message.
+    fn analyzeCondition(self: *Analyzer, condition: *const ast.Expr, place: []const u8) void {
         self.analyzeExpr(condition);
-        self.checkCondition(condition);
+        self.checkCondition(condition, place);
     }
 
     /// `WHERE id = 1 OR 2` is an error, as in PostgreSQL. A text of the statement can be a BOOLEAN.
-    fn checkCondition(self: *Analyzer, condition: *const ast.Expr) void {
+    fn checkCondition(self: *Analyzer, condition: *const ast.Expr, place: []const u8) void {
         const column_type = self.typeOf(condition);
         if (column_type == .boolean or column_type == .untyped) return;
-        const text = "a condition must be type boolean, not type {t}";
-        self.addErrorAt(rewrite.nameIn(condition) orelse "", .type_mismatch, text, .{column_type});
+        const name: TypeName = .{ .target = self.shownTarget(condition) };
+        const text = "argument of {s} must be type boolean, not type {f}";
+        const part = rewrite.nameIn(condition) orelse "";
+        self.addErrorAt(part, .type_mismatch, text, .{ place, name });
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
@@ -1144,7 +1229,7 @@ pub const Analyzer = struct {
         defer self.closeScope();
         if (!self.addToScope(stmt.alias orelse stmt.table, stmt.table, table.columns)) return;
         self.analyzeAssignments(stmt.table, table, clause.assignments);
-        if (clause.where) |where| self.analyzeCondition(where);
+        if (clause.where) |where| self.analyzeCondition(where, "WHERE");
     }
 
     /// The rows that INSERT or MERGE adds to a table.
@@ -1235,7 +1320,7 @@ pub const Analyzer = struct {
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
         self.analyzeAssignments(stmt.table, &table_info, stmt.assignments);
-        if (stmt.where) |where| self.analyzeCondition(where);
+        if (stmt.where) |where| self.analyzeCondition(where, "WHERE");
         self.analyzeReturning(stmt.returning);
     }
 
@@ -1268,22 +1353,44 @@ pub const Analyzer = struct {
                 const column = assignment.column;
                 self.addErrorAt(column, .invalid_expression, text, .{column});
             }
-            var found = false;
-            for (table.columns) |col| {
-                if (std.ascii.eqlIgnoreCase(col.name, assignment.column)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) self.noteMissingColumn(table_name, assignment.column);
             self.analyzeExpr(assignment.value);
+            const column = for (table.columns) |*column| {
+                if (std.ascii.eqlIgnoreCase(column.name, assignment.column)) break column;
+            } else {
+                self.noteMissingColumn(table_name, assignment.column);
+                continue;
+            };
+            self.checkAssignable(table_name, column, assignment.value);
         }
+    }
+
+    /// A value whose type is never one for the column is an error also if there are no rows.
+    fn checkAssignable(
+        self: *Analyzer,
+        table: []const u8,
+        column: *const ColumnInfo,
+        value: *const ast.Expr,
+    ) void {
+        const from = self.targetOf(value);
+        // The text of another column can be the text of a number.
+        if (from.column_type == .text or cast.isAssignable(from, .ofColumn(column))) return;
+        const wanted = if (column.flags.has_modifier)
+            self.schema.getColumnType(table, column.name) orelse Target.ofColumn(column)
+        else
+            Target.ofColumn(column);
+        const wanted_name: TypeName = .{ .target = wanted };
+        const own_name: TypeName = .{ .target = self.shownTarget(value) };
+        const part = rewrite.nameIn(value) orelse column.name;
+        self.addErrorAt(part, .type_mismatch, cast_failure.wrong_column_text, .{
+            column.name, wanted_name, own_name,
+        });
+        self.setHint(cast_failure.wrong_column_hint);
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
         self.analyzeWith(&stmt.with);
         if (!self.addTarget(stmt.table, stmt.alias, stmt.using)) return;
-        if (stmt.where) |where| self.analyzeCondition(where);
+        if (stmt.where) |where| self.analyzeCondition(where, "WHERE");
         self.analyzeReturning(stmt.returning);
     }
 
@@ -1298,7 +1405,7 @@ pub const Analyzer = struct {
         self.resolveTableRef(stmt.source);
         // Without the source, every name of it would be one more error.
         if (self.currentTables().len != 2) return;
-        self.analyzeCondition(stmt.on);
+        self.analyzeCondition(stmt.on, "JOIN/ON");
 
         const tables: [2]ScopeTable = self.currentTables()[0..2].*;
         for (stmt.when_clauses) |clause| {
@@ -1310,7 +1417,7 @@ pub const Analyzer = struct {
             };
             self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len - 1].start);
             self.scope_tables.appendSliceAssumeCapacity(visible);
-            if (clause.extra_cond) |condition| self.analyzeCondition(condition);
+            if (clause.extra_cond) |condition| self.analyzeCondition(condition, "WHEN");
             switch (clause.action) {
                 .nothing, .delete => {},
                 .update => |update| {
@@ -1452,7 +1559,7 @@ pub const Analyzer = struct {
 
         // Validate WHEN condition if present
         if (stmt.when_condition) |cond| {
-            self.analyzeCondition(cond);
+            self.analyzeCondition(cond, "WHEN");
         }
 
         // Note: Body syntax validation is deferred to executor
@@ -1531,8 +1638,8 @@ pub const Analyzer = struct {
 
         // The conditions read a row of the table.
         if (!self.addTableToScope(stmt.table_name, null)) return;
-        if (stmt.using_expr) |*expr| self.analyzeCondition(expr);
-        if (stmt.with_check_expr) |*expr| self.analyzeCondition(expr);
+        if (stmt.using_expr) |*expr| self.analyzeCondition(expr, "POLICY");
+        if (stmt.with_check_expr) |*expr| self.analyzeCondition(expr, "POLICY");
     }
 
     fn analyzeDropPolicy(self: *Analyzer, stmt: *const ast.DropPolicyStmt) void {
@@ -1760,7 +1867,7 @@ pub const Analyzer = struct {
                 // MATCH_NUMBER/CLASSIFIER.
                 self.mr_pattern_vars = pattern_vars.items;
                 self.mr_source_columns = source_columns;
-                for (mr.spec.define) |def| self.analyzeCondition(def.condition);
+                for (mr.spec.define) |def| self.analyzeCondition(def.condition, "DEFINE");
                 for (mr.spec.measures) |m| self.analyzeExpr(m.expr);
                 self.mr_pattern_vars = null;
                 self.mr_source_columns = null;
@@ -1818,7 +1925,7 @@ pub const Analyzer = struct {
             self.scopes[self.scopes_len - 1].start = start;
             around.is_hidden = true;
             defer around.is_hidden = false;
-            self.analyzeCondition(condition);
+            self.analyzeCondition(condition, "JOIN/ON");
         }
     }
 
@@ -1900,7 +2007,7 @@ pub const Analyzer = struct {
             },
             .unary_op => |u| {
                 self.analyzeExpr(u.operand);
-                if (u.op == .not) self.checkCondition(u.operand);
+                if (u.op == .not) self.checkCondition(u.operand, "NOT");
             },
             .binary_op => |b| {
                 self.analyzeExpr(b.left);
@@ -1912,16 +2019,15 @@ pub const Analyzer = struct {
                     .greater_than,
                     .less_than_or_equal,
                     .greater_than_or_equal,
-                    => self.checkComparable(b.left, b.right),
+                    => self.checkComparable(b.left, b.op.sign(), b.right),
                     .@"and", .@"or" => {
-                        self.checkCondition(b.left);
-                        self.checkCondition(b.right);
+                        const place = if (b.op == .@"and") "AND" else "OR";
+                        self.checkCondition(b.left, place);
+                        self.checkCondition(b.right, place);
                     },
-                    .add => self.checkArithmetic("+", b.left, b.right),
-                    .subtract => self.checkArithmetic("-", b.left, b.right),
-                    .multiply => self.checkArithmetic("*", b.left, b.right),
-                    .divide => self.checkArithmetic("/", b.left, b.right),
-                    .modulo => self.checkArithmetic("%", b.left, b.right),
+                    .add, .subtract, .multiply, .divide, .modulo => {
+                        self.checkArithmetic(b.op, b.left, b.right);
+                    },
                     else => {},
                 }
             },
@@ -1951,15 +2057,15 @@ pub const Analyzer = struct {
                 for (f.args) |arg| {
                     if (!isBareStar(arg)) self.analyzeExpr(arg);
                 }
-                if (f.filter_clause) |condition| self.analyzeCondition(condition);
+                if (f.filter_clause) |condition| self.analyzeCondition(condition, "FILTER");
                 for (f.order_by) |item| self.analyzeExpr(item.expr);
             },
             .between => |b| {
                 self.analyzeExpr(b.expr);
                 self.analyzeExpr(b.low);
                 self.analyzeExpr(b.high);
-                self.checkComparable(b.expr, b.low);
-                self.checkComparable(b.expr, b.high);
+                self.checkComparable(b.expr, ">=", b.low);
+                self.checkComparable(b.expr, "<=", b.high);
             },
             .in_list => |il| {
                 self.analyzeExpr(il.expr);
@@ -1968,7 +2074,7 @@ pub const Analyzer = struct {
                 }
                 for (il.list) |item| {
                     self.analyzeExpr(item);
-                    self.checkComparable(il.expr, item);
+                    self.checkComparable(il.expr, "=", item);
                 }
             },
             .is_null => |isn| {
@@ -1977,7 +2083,7 @@ pub const Analyzer = struct {
             .is_distinct_from => |idf| {
                 self.analyzeExpr(idf.left);
                 self.analyzeExpr(idf.right);
-                self.checkComparable(idf.left, idf.right);
+                self.checkComparable(idf.left, "=", idf.right);
             },
             .is_json => |ij| {
                 self.analyzeExpr(ij.expr);
@@ -1985,6 +2091,15 @@ pub const Analyzer = struct {
             .like => |l| {
                 self.analyzeExpr(l.expr);
                 self.analyzeExpr(l.pattern);
+                const is_fit = isText(self.typeOf(l.expr)) and isText(self.typeOf(l.pattern));
+                const both_blob = self.typeOf(l.expr) == .blob and self.typeOf(l.pattern) != .text;
+                if (is_fit or both_blob or l.similar) return;
+                const sign: []const u8 = if (l.ilike)
+                    if (l.negated) "!~~*" else "~~*"
+                else if (l.negated) "!~~" else "~~";
+                const part = rewrite.nameIn(l.expr) orelse "";
+                const left = self.shownTarget(l.expr);
+                self.noteMissingOperator(part, sign, left, self.shownTarget(l.pattern));
             },
             .case_expr => |c| {
                 const place = self.set_place;
@@ -1994,8 +2109,8 @@ pub const Analyzer = struct {
                 for (c.when_clauses) |wc| {
                     self.analyzeExpr(wc.condition);
                     if (c.operand) |operand| {
-                        self.checkComparable(operand, wc.condition);
-                    } else self.checkCondition(wc.condition);
+                        self.checkComparable(operand, "=", wc.condition);
+                    } else self.checkCondition(wc.condition, "CASE/WHEN");
                     self.analyzeExpr(wc.result);
                 }
                 if (c.else_expr) |el| self.analyzeExpr(el);
@@ -2018,7 +2133,7 @@ pub const Analyzer = struct {
                 for (wf.partition_by) |pb| self.analyzeExpr(pb);
                 // Analyze ORDER BY expressions
                 for (wf.order_by) |ob| self.analyzeExpr(ob.expr);
-                if (wf.filter_clause) |condition| self.analyzeCondition(condition);
+                if (wf.filter_clause) |condition| self.analyzeCondition(condition, "FILTER");
                 self.analyzeFrame(wf.frame);
             },
             .array_constructor => |elements| {
@@ -2028,8 +2143,8 @@ pub const Analyzer = struct {
                 self.analyzeExpr(sub.array);
                 self.analyzeExpr(sub.index);
             },
-            .any => |quantified| self.analyzeQuantified(quantified.expr, quantified.array),
-            .all => |quantified| self.analyzeQuantified(quantified.expr, quantified.array),
+            .any => |any| self.analyzeQuantified(any.expr, any.op, any.array),
+            .all => |all| self.analyzeQuantified(all.expr, all.op, all.array),
             .subquery => |query| {
                 const columns = self.analyzeSubquery(query);
                 if (columns.len > 1) {
@@ -2118,7 +2233,7 @@ pub const Analyzer = struct {
 
     fn checkArithmetic(
         self: *Analyzer,
-        comptime operator: []const u8,
+        op: ast.BinaryOp,
         left: *const ast.Expr,
         right: *const ast.Expr,
     ) void {
@@ -2127,11 +2242,10 @@ pub const Analyzer = struct {
         // `document - 'key'` leaves out a part.
         if (a == .json or a == .jsonb or a == .array) return;
         // `typing.zig` knows whether the texts can be compared.
-        if (std.mem.eql(u8, operator, "%") and isText(a) and isText(b)) return;
+        if (op == .modulo and isText(a) and isText(b)) return;
         if (!isNeverComputed(a) and !isNeverComputed(b)) return;
         const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
-        const text = "cannot compute {t} " ++ operator ++ " {t}";
-        self.addErrorAt(part, .operator_not_found, text, .{ a, b });
+        self.noteMissingOperator(part, op.sign(), self.shownTarget(left), self.shownTarget(right));
     }
 
     fn isText(column_type: ColumnType) bool {
@@ -2198,10 +2312,15 @@ pub const MemorySchema = struct {
             .ptr = @ptrCast(self),
             .vtable = &.{
                 .getTable = memoryGetTable,
+                .getColumnType = memoryGetColumnType,
                 .tableExists = memoryTableExists,
                 .functionExists = memoryFunctionExists,
             },
         };
+    }
+
+    fn memoryGetColumnType(_: *anyopaque, _: []const u8, _: []const u8) ?Target {
+        return null;
     }
 
     fn memoryGetTable(ptr: *anyopaque, _: Allocator, name: []const u8) ?TableInfo {

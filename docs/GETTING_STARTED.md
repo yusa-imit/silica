@@ -290,7 +290,8 @@ Values go in both directions as text or in the binary format, except TSVECTOR an
 always text. The time zone of a session is UTC, or the one that the program gives when it connects, as the
 driver for Java does.
 
-**Errors** have the SQLSTATE of PostgreSQL and name what is wrong. psql shows the place in the statement:
+**Errors** have the SQLSTATE of PostgreSQL and name what is wrong, most of them in its words. psql shows the place in
+the statement:
 
 ```
 => SELECT nme FROM accounts;

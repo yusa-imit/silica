@@ -37,6 +37,7 @@ const arrange_mod = @import("arrange.zig");
 const array_entries = @import("array_entries.zig");
 const ArrangeOp = arrange_mod.ArrangeOp;
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
@@ -944,9 +945,16 @@ const OpenRows = struct {
     has_failed: bool = false,
     /// `Database.deadline` of the statement.
     deadline: ?Io.Timestamp,
+    /// `Database.statement`. The rows need it anyway: their plan has parts of it.
+    statement: ?[]const u8,
 
     /// What the session was doing.
-    const Outer = struct { source: Pages.Source, watched: ?*Database, deadline: ?Io.Timestamp };
+    const Outer = struct {
+        source: Pages.Source,
+        watched: ?*Database,
+        deadline: ?Io.Timestamp,
+        statement: ?[]const u8,
+    };
 
     fn init(db: *Database, rows: RowIterator) OpenRows {
         const source = db.pages.source;
@@ -957,6 +965,7 @@ const OpenRows = struct {
             .rows = rows,
             .source = source,
             .deadline = db.deadline,
+            .statement = db.statement,
         };
     }
 
@@ -1024,15 +1033,18 @@ const OpenRows = struct {
             .source = self.pages.source,
             .watched = interrupt.begin(db),
             .deadline = db.deadline,
+            .statement = db.statement,
         };
         self.pages.source = self.source;
         db.deadline = self.deadline;
+        db.statement = self.statement;
         return outer;
     }
 
     fn leave(self: *OpenRows, outer: *const Outer) void {
         self.deadline = self.db.deadline;
         self.db.deadline = outer.deadline;
+        self.db.statement = outer.statement;
         self.pages.source = outer.source;
         interrupt.end(outer.watched);
     }
@@ -1725,6 +1737,7 @@ pub const Database = struct {
         const open_rows = operators.open_rows orelse return self.describe(arena, sql, &.{});
         const outer = open_rows.enter();
         defer open_rows.leave(&outer);
+        self.statement = null; // This is no statement inside of the one that reads the rows.
         return self.describe(arena, sql, &.{});
     }
 
@@ -5210,7 +5223,11 @@ pub const Database = struct {
         expr: *const ast_mod.Expr,
         row: *const Row,
     ) EngineError!Value {
-        return self.valueFor(gpa, column, try self.valueOf(gpa, expr, row));
+        return self.valueFor(gpa, column, try self.valueOf(gpa, expr, row)) catch |err| {
+            const literal = rewrite.bare(expr);
+            if (literal.* == .string_literal) self.pointAt(err, literal.string_literal);
+            return err;
+        };
     }
 
     /// A value as the column has it that it goes into.
@@ -5222,32 +5239,18 @@ pub const Database = struct {
     ) EngineError!Value {
         return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |cast_error| {
             const err = evalError(cast_error);
-            var arena: std.heap.ArenaAllocator = .init(self.allocator);
-            defer arena.deinit();
-            const own_type = cast.Target.ofValue(value).column_type;
             const name = column.name;
-            switch (err) {
-                error.InvalidValue => {
-                    const text = "\"{s}\" is no {t}, which column \"{s}\" needs";
-                    const shown = try KeyText.textOf(arena.allocator(), value);
-                    if (column.column_type == .@"enum") {
-                        const type_name = column.modifier.enumeration.?.name;
-                        return self.fail(err, "", wrong_label_text, .{ type_name, shown });
-                    }
-                    return self.fail(err, "", text, .{ shown, column.column_type, name });
-                },
-                error.ValueOutOfRange => {
-                    const text = "\"{s}\" is too big or too long for column \"{s}\"";
-                    const shown = try KeyText.textOf(arena.allocator(), value);
-                    const state = if (column.column_type == .text) "22001" else "22003";
-                    return self.failAs(state, err, "", text, .{ shown, name });
-                },
-                error.TypeMismatch => {
-                    const text = "column \"{s}\" is {t}, and the value is {t}";
-                    return self.fail(err, "", text, .{ name, column.column_type, own_type });
-                },
-                else => return err,
+            if (err == error.OutOfMemory) return err;
+            if (err != error.TypeMismatch) {
+                self.detail.place("column \"{s}\"", .{name});
+                return err;
             }
+            const text = cast_failure.wrong_column_text;
+            const own: cast_failure.TypeName = .{ .target = cast_failure.typeOf(value) };
+            const wanted: cast_failure.TypeName = .{ .target = .ofColumn(column) };
+            const failed = self.fail(err, "", text, .{ name, wanted, own });
+            self.detail.suggest(cast_failure.wrong_column_hint, .{});
+            return failed;
         };
     }
 
@@ -5344,7 +5347,30 @@ pub const Database = struct {
             if (expr.* == .column_default or !target.takesValueOf(index)) continue;
             given[index] = try self.valueOf(arena, expr, row);
         }
-        return self.wholeRow(arena, target, given);
+        return self.wholeRow(arena, target, given) catch |err| {
+            const columns = target.table.columns;
+            for (exprs, targets) |expr, index| self.pointAtValue(err, expr, &columns[index]);
+            return err;
+        };
+    }
+
+    /// Says where the statement has the literal that a column has refused with `err`, if it is
+    /// this one.
+    fn pointAtValue(
+        self: *Database,
+        err: EngineError,
+        expr: *const ast_mod.Expr,
+        column: *const catalog_mod.ColumnInfo,
+    ) void {
+        const literal = rewrite.bare(expr);
+        if (literal.* != .string_literal) return;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const value: Value = .{ .text = literal.string_literal };
+        const result = cast.convert(arena.allocator(), value, .ofColumn(column), .assignment);
+        if (result) |_| return else |refused| {
+            if (evalError(refused) == err) self.pointAt(err, literal.string_literal);
+        }
     }
 
     /// A new row of a table, without its generated columns. The columns that are not given get
@@ -7119,7 +7145,9 @@ pub const Database = struct {
         if (self.has_too_many_views) return self.tooManyViews();
         if (analyzer.errors.items.len == 0) return;
         const first = &analyzer.errors.items[0];
-        return self.refuse(first.kind.sqlstate(), first.part, "{s}", .{first.message});
+        const failed = self.refuse(first.kind.sqlstate(), first.part, "{s}", .{first.message});
+        if (first.hint.len > 0) self.detail.suggest("{s}", .{first.hint});
+        return failed;
     }
 
     fn tooManyViews(self: *Database) EngineError {
@@ -7180,6 +7208,12 @@ pub const Database = struct {
         const position = failure_mod.positionOf(self.statement orelse "", part);
         self.detail.set(err, sqlstate, position, format, args);
         return err;
+    }
+
+    /// Say where the statement has the literal that `err` is about, if nothing has said it.
+    pub fn pointAt(self: *Database, err: anyerror, literal: []const u8) void {
+        if (!self.detail.isAbout(err) or self.detail.position != null) return;
+        self.detail.position = failure_mod.positionOf(self.statement orelse "", literal);
     }
 
     /// For an object that is not a table: its kind, such as `type`, is in the message.
@@ -7951,6 +7985,8 @@ pub const Database = struct {
                 return self.refuse("42883", "", text, .{});
             },
             error.InvalidSearchText => EngineError.InvalidSearchText,
+            error.InvalidValue => EngineError.InvalidValue,
+            error.ValueOutOfRange => EngineError.ValueOutOfRange,
             error.NoOperator => {
                 const text = "the operator does not take values of these types";
                 return self.refuse("42883", "", text, .{});
@@ -8725,6 +8761,7 @@ pub const Database = struct {
             .ptr = @ptrCast(self),
             .vtable = &.{
                 .getTable = @ptrCast(&catalogGetTable),
+                .getColumnType = @ptrCast(&catalogGetColumnType),
                 .tableExists = @ptrCast(&catalogTableExists),
                 .functionExists = @ptrCast(&catalogFunctionExists),
             },
@@ -8735,6 +8772,15 @@ pub const Database = struct {
     fn catalogFunctionExists(self: *Database, name: []const u8) bool {
         if (extension.findFunction(&self.catalog, name) catch return true) |_| return true;
         return self.catalog.callsFunction(name) catch true;
+    }
+
+    fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {
+        const info = self.catalog.getTable(table) catch return null;
+        defer info.deinit(self.allocator);
+        for (info.columns) |*each| {
+            if (std.mem.eql(u8, each.name, column)) return .ofColumn(each);
+        }
+        return null;
     }
 
     fn catalogGetTable(self: *Database, _: Allocator, name: []const u8) ?TableInfo {

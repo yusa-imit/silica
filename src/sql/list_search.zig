@@ -110,7 +110,7 @@ fn contained(
     else
         place.type;
     const gpa = condition.arena.allocator();
-    const query = cast.cast(gpa, given, target, .assignment) catch return null;
+    const query = cast.convert(gpa, given, target, .assignment) catch return null;
     const bytes = try executor.serializeValueBytes(gpa, query);
     const parts = engine.ginOpClassImpl(class).wantedBy(gpa, bytes) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;

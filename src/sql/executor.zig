@@ -22,6 +22,7 @@ const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
@@ -36,7 +37,9 @@ const Function = function_mod.Function;
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const reason = @import("reason.zig");
 const Record = @import("record.zig").Record;
+const rewrite = @import("rewrite.zig");
 const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const json = @import("json.zig");
@@ -1241,11 +1244,18 @@ pub const Operand = struct {
         return expr.* == .row_constructor;
     }
 
+    fn failedWith(operand: Operand, err: EvalError) EvalError {
+        return if (operand.expr) |expr| failedAt(expr, err) else err;
+    }
+
     /// The value for a comparison with `other`. The caller frees it.
     pub fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
         if (operand.isUntyped() and other != .null_value) {
             const target: cast.Target = .ofValue(other);
-            return cast.cast(gpa, operand.value, target, .assignment);
+            return cast.convert(gpa, operand.value, target, .assignment) catch |err| {
+                const told = cast_failure.tell(operand.value, cast_failure.typeOf(other), err);
+                return operand.failedWith(told);
+            };
         }
         const expr = operand.expr orelse return operand.value.dupe(gpa);
         const is_row = expr.* == .row_constructor and operand.value == .record;
@@ -1350,8 +1360,14 @@ noinline fn evalOperands(
         return evalBinaryOp(gpa, op, left.value, right.value);
     };
     if (left.isUntyped() and right.isUntyped()) return EvalError.TypeError;
-    if (left.isUntyped()) return evalWithText(gpa, operator, left.value, right.value, .left);
-    if (right.isUntyped()) return evalWithText(gpa, operator, right.value, left.value, .right);
+    if (left.isUntyped()) {
+        return evalWithText(gpa, operator, left.value, right.value, .left) catch |err|
+            return left.failedWith(err);
+    }
+    if (right.isUntyped()) {
+        return evalWithText(gpa, operator, right.value, left.value, .right) catch |err|
+            return right.failedWith(err);
+    }
     return evalBinaryOp(gpa, op, left.value, right.value);
 }
 
@@ -1440,12 +1456,23 @@ fn evalWithText(
 ) EvalError!Value {
     if (other == .null_value) return .null_value;
     const column_type = arithmetic.typeBeside(operator, other) orelse return EvalError.TypeError;
-    const value = try cast.cast(gpa, text, .{ .column_type = column_type }, .assignment);
+    const target: cast.Target = .{ .column_type = column_type };
+    const value = cast.convert(gpa, text, target, .assignment) catch |err| {
+        const is_same = column_type == cast.typeOf(other);
+        return cast_failure.tell(text, if (is_same) cast_failure.typeOf(other) else target, err);
+    };
     defer value.free(gpa);
     return switch (side) {
         .left => arithmetic.apply(operator, value, other),
         .right => arithmetic.apply(operator, other, value),
     };
+}
+
+/// Says where the statement has the literal that an error is about.
+pub noinline fn failedAt(expr: *const ast.Expr, err: EvalError) EvalError {
+    const literal = rewrite.bare(expr);
+    if (literal.* == .string_literal) reason.pointAt(err, literal.string_literal);
+    return err;
 }
 
 /// `expr IN (list)`. A list with one subquery stands for the rows of the subquery.
@@ -1672,7 +1699,8 @@ pub fn evalExpr(
             defer val.free(allocator);
             const target: cast.Target = .fromAst(c.target_type, c.modifier);
             const domain = c.modifier.domain orelse
-                return cast.cast(allocator, val, target, .explicit);
+                return cast.cast(allocator, val, target, .explicit) catch |err|
+                    return failedAt(c.expr, err);
             return castToDomain(allocator, val, domain, catalog);
         },
 
@@ -1918,7 +1946,8 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     if (operand == .null_value) return .null_value;
     if (op == .bitwise_not) {
         if (operand == .inet or operand == .cidr) return network_function.otherBits(&.{operand});
-        return if (operand == .integer) .{ .integer = ~operand.integer } else EvalError.TypeError;
+        if (operand == .integer) return .{ .integer = ~operand.integer };
+        return cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "~", operand);
     }
     std.debug.assert(op == .negate);
     return switch (operand) {
@@ -1926,7 +1955,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
         .real => |v| .{ .real = -v },
         .numeric => |v| .{ .numeric = try numeric_math.negated(v) },
         .interval => |v| .{ .interval = try arithmetic.negated(v) },
-        else => EvalError.TypeError,
+        else => cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "-", operand),
     };
 }
 
@@ -1998,7 +2027,7 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
 fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
     std.debug.assert(left != .null_value);
     std.debug.assert(right != .null_value);
-    if (isComparisonOp(op) and !isComparable(left, right)) return EvalError.TypeError;
+    if (isComparisonOp(op) and !isComparable(left, right)) return missingOperator(op, left, right);
     return switch (op) {
         .add => arithmetic.apply(.add, left, right),
         .subtract => arithmetic.apply(.subtract, left, right),
@@ -2019,7 +2048,7 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
         .concat => joining.join(allocator, left, right),
 
         .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => {
-            if (left != .integer or right != .integer) return EvalError.TypeError;
+            if (left != .integer or right != .integer) return missingOperator(op, left, right);
             return .{ .integer = evalBitwise(op, left.integer, right.integer) };
         },
 
@@ -2043,6 +2072,11 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
         // Full-text search
         .ts_match => .{ .boolean = try search_function.matches(allocator, left, right) },
     };
+}
+
+fn missingOperator(op: ast.BinaryOp, left: Value, right: Value) EvalError {
+    const err: EvalError = EvalError.TypeError;
+    return cast_failure.missingOperator(err, left, op.sign(), right);
 }
 
 fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {

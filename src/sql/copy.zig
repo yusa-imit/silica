@@ -195,7 +195,7 @@ pub fn write(
         .triggers = &triggers,
         .keeps_rows = foreign_key.hasAny(&target.table) or triggers.items.len > 0,
         .where = if (stmt.where_sql) |sql| where: {
-            const what = "argument of WHERE";
+            const what = "WHERE";
             try table_rules.checkRowCondition(db, arena, &target.table, sql, what);
             break :where try db.storedExpr(arena, &target.table, &.{}, sql);
         } else null,
@@ -460,6 +460,8 @@ const Rows = struct {
         } else if (column == null) line_text else "";
         const has_quotes = value == null or value.? != .null_value;
         const quote = if (has_quotes) "\"" else "";
+        // Which column it is stands here too.
+        if (column != null) detail.context_len = 0;
         const format = "COPY {s}, line {d}{s}{s}{s}{s}{s}{s}";
         detail.place(format, .{
             table,

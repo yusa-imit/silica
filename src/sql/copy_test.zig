@@ -125,7 +125,7 @@ test "the WHERE of COPY takes some of the rows" {
     for ([_]struct { []const u8, []const u8, []const u8 }{
         .{ "nope = 1", "42703", "column \"nope\" does not exist" },
         .{ "id", "42804", "argument of WHERE must be type boolean, not type integer" },
-        .{ "name = 1", "42883", "cannot compare text with integer" },
+        .{ "name = 1", "42883", "operator does not exist: text = integer" },
     }) |case| {
         const condition, const sqlstate, const message = case;
         var buffer: [100]u8 = undefined;
@@ -148,7 +148,7 @@ test "an error tells the place in the data, and nothing stays" {
     for ([_]struct { []const u8, []const u8, Failure }{
         .{ text, "1\ta\t1\nx\tb\t2\n", .{
             .sqlstate = "22P02",
-            .message = "\"x\" is no integer, which column \"id\" needs",
+            .message = "invalid input syntax for type integer: \"x\"",
             .context = "COPY t, line 2, column id: \"x\"",
         } },
         .{ text, "1\ta\n", .{

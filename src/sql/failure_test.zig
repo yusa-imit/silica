@@ -419,11 +419,16 @@ test "a name that is there already has its place" {
 
 test "a message has the types that do not fit" {
     try expectFailures(&.{
-        .{ "SELECT 1 FROM u WHERE at = 5", "42883", "cannot compare date with integer", "at = 5" },
+        .{
+            "SELECT 1 FROM u WHERE at = 5",
+            "42883",
+            "operator does not exist: date = integer",
+            "at = 5",
+        },
         .{
             "SELECT 1 FROM t WHERE id",
             "42804",
-            "a condition must be type boolean, not type integer",
+            "argument of WHERE must be type boolean, not type integer",
             "id",
         },
         .{
@@ -447,16 +452,21 @@ test "a message has the types that do not fit" {
         .{
             "INSERT INTO t VALUES ('abc', 'x', 1)",
             "22P02",
-            "\"abc\" is no integer, which column \"id\" needs",
-            null,
+            "invalid input syntax for type integer: \"abc\"",
+            "'abc', 'x', 1)",
         },
         .{
             "INSERT INTO t VALUES (true, 'x', 1)",
             "42804",
-            "column \"id\" is integer, and the value is boolean",
+            "column \"id\" is of type integer but expression is of type boolean",
             null,
         },
-        .{ "SELECT name * 2 FROM t", "42883", "cannot compute text * integer", "name * 2 FROM t" },
+        .{
+            "SELECT name * 2 FROM t",
+            "42883",
+            "operator does not exist: text * integer",
+            "name * 2 FROM t",
+        },
         .{
             "SELECT CASE WHEN t.id = 1 THEN name ELSE at END FROM t, u",
             "42804",

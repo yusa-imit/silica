@@ -268,6 +268,10 @@ test "how similar texts are, and indexes of trigrams" {
     try expectAnswers("trigram");
 }
 
+test "values that do not fit, and what the errors say" {
+    try expectAnswers("values_that_do_not_fit");
+}
+
 test "addresses and networks" {
     try expectAnswers("network");
 }

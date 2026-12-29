@@ -35,6 +35,11 @@ pub fn end(outer: ?*Database) void {
     session = outer;
 }
 
+/// The session whose statement this thread runs, if there is one.
+pub fn current() ?*Database {
+    return session;
+}
+
 /// For each row that a statement reads or changes, and for each round of a loop that can be long.
 pub inline fn goOn() Error!void {
     if (builtin.is_test) try countForTest();

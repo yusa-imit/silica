@@ -222,9 +222,16 @@ const Client = struct {
                 _ = try reader.takeSentinel(0);
             } else {
                 try writer.print(" {s}", .{try reader.takeSentinel(0)});
-                _ = try reader.takeSentinel(0); // The message.
-                if (try reader.takeByte() != 'P') return;
-                try writer.print(" at {s}", .{try reader.takeSentinel(0)});
+                while (true) switch (try reader.takeByte()) {
+                    0 => return,
+                    'P' => try writer.print(" at {s}", .{try reader.takeSentinel(0)}),
+                    'W' => {
+                        const context = try reader.takeSentinel(0);
+                        const is_parameter = std.mem.find(u8, context, " parameter $") != null;
+                        if (is_parameter) try writer.print(" in {s}", .{context});
+                    },
+                    else => _ = try reader.takeSentinel(0),
+                };
             },
             else => try std.testing.expectEqual(0, payload.len),
         }
@@ -344,10 +351,10 @@ test "addresses and networks have the bytes of PostgreSQL" {
         \\.. T i:869 n:650 ; D 192.168.1.5/24|ffff::/32 ; C SELECT 1 ; Z I
         \\B ~a~1,1~#02210004c0a80105,#02000004c0a80105~0
         \\S
-        \\=> E 22P03 ; Z I
+        \\=> E 22P03 in unnamed portal parameter $1 ; Z I
         \\B ~a~1,1~#02200004c0a80105,#02000004c0a80105~0
         \\S
-        \\=> E 22P03 ; Z I
+        \\=> E 22P03 in unnamed portal parameter $2 ; Z I
         \\P ~SELECT id FROM (VALUES (1, inet '10.0.0.1')) t(id, ip) WHERE ip << $1~
         \\D S
         \\B ~~~10.0.0.0/8~
@@ -404,6 +411,22 @@ test "an error has the place of the mistake in the text of the client" {
     );
 }
 
+test "an error in a parameter says which one it is" {
+    try expectTranscript(
+        \\P ~SELECT $1::INTEGER, $2::DATE~
+        \\B ~~~1,2024-13-01~
+        \\S
+        \\=> 1 ; E 22008 in unnamed portal parameter $2 = '...' ; Z I
+        \\P s~SELECT $1::INTEGER, $2::UUID~
+        \\B p~s~0,1~x,#00~
+        \\S
+        \\=> 1 ; E 22P02 in portal "p" parameter $1 = '...' ; Z I
+        \\B p~s~0,1~1,#00~
+        \\S
+        \\=> E 22P03 in portal "p" parameter $2 ; Z I
+    );
+}
+
 test "nothing runs after an error until Sync" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
@@ -420,7 +443,7 @@ test "nothing runs after an error until Sync" {
         \\B ~~~~
         \\E
         \\S
-        \\=> 1 ; E 22P02 ; Z I
+        \\=> 1 ; E 22P02 in unnamed portal parameter $1 = '...' ; Z I
         \\P ~SELECT * FROM nothing~
         \\B ~~~~
         \\D P

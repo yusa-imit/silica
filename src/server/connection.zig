@@ -856,6 +856,54 @@ pub const Connection = struct {
         statement.columns = description.columns;
     }
 
+    fn readParameters(
+        self: *Connection,
+        arena: Allocator,
+        parameter_oids: []const i32,
+        message: *const wire.Bind,
+    ) ![]const Value {
+        const count = parameter_oids.len;
+        if (message.param_values.len != count) return error.ParameterCountMismatch;
+        // A value that its type does not take tells the session why.
+        const outer = silica.interrupt.begin(self.db);
+        defer silica.interrupt.end(outer);
+        const values = try arena.alloc(Value, count);
+        for (values, message.param_values, parameter_oids, 0..) |*value, bytes, type_oid, i| {
+            const format = try formatOf(message.param_formats, count, i);
+            // The message is gone when the portal runs.
+            const own_bytes = try arena.dupe(u8, bytes orelse {
+                value.* = .null_value;
+                continue;
+            });
+            value.* = value_format.decode(arena, own_bytes, type_oid, format) catch |err|
+                return self.failParameter(message.portal_name, i + 1, format, err);
+        }
+        return values;
+    }
+
+    /// Returns `err`, and the message of it says which parameter it was.
+    fn failParameter(
+        self: *Connection,
+        portal: []const u8,
+        number: usize,
+        format: Format,
+        err: value_format.Error,
+    ) value_format.Error {
+        if (err == error.OutOfMemory) return err;
+        const detail = &self.db.detail;
+        if (!detail.isAbout(err)) {
+            const plain = silica.failure.describe(err);
+            detail.set(err, plain.sqlstate, null, "{s}", .{plain.message});
+        }
+        const value = if (format == .text) " = '...'" else "";
+        if (portal.len == 0) {
+            detail.place("unnamed portal parameter ${d}{s}", .{ number, value });
+        } else {
+            detail.place("portal \"{s}\" parameter ${d}{s}", .{ portal, number, value });
+        }
+        return err;
+    }
+
     fn bind(self: *Connection, message: *const wire.Bind) !void {
         const name = message.portal_name;
         if (name.len > 0 and self.portals.contains(name)) return error.PortalExists;
@@ -869,7 +917,7 @@ pub const Connection = struct {
         const arena = portal.arena.allocator();
         portal.query = try arena.dupe(u8, statement.query);
         self.db.useTimeZone();
-        portal.parameters = try readParameters(arena, statement.parameter_oids, message);
+        portal.parameters = try self.readParameters(arena, statement.parameter_oids, message);
         const types = try arena.alloc(Target, statement.parameter_oids.len);
         for (types, statement.parameter_oids) |*to, type_oid| to.* = value_format.typeOf(type_oid);
         portal.parameter_types = types;
@@ -1149,26 +1197,6 @@ fn formatOf(codes: []const i16, places: usize, index: usize) !Format {
         else => codes[index],
     };
     return std.enums.fromInt(Format, code) orelse error.InvalidMessage;
-}
-
-fn readParameters(
-    arena: Allocator,
-    parameter_oids: []const i32,
-    message: *const wire.Bind,
-) ![]const Value {
-    const count = parameter_oids.len;
-    if (message.param_values.len != count) return error.ParameterCountMismatch;
-    const values = try arena.alloc(Value, count);
-    for (values, message.param_values, parameter_oids, 0..) |*value, bytes, type_oid, i| {
-        const format = try formatOf(message.param_formats, count, i);
-        // The message is gone when the portal runs.
-        const own_bytes = try arena.dupe(u8, bytes orelse {
-            value.* = .null_value;
-            continue;
-        });
-        value.* = try value_format.decode(arena, own_bytes, type_oid, format);
-    }
-    return values;
 }
 
 /// Some statements for transactions tell in their message that they did nothing. The client gets

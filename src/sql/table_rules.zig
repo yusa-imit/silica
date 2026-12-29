@@ -8,6 +8,7 @@ const Analyzer = @import("analyzer.zig").Analyzer;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const TableInfo = catalog.TableInfo;
@@ -273,16 +274,16 @@ pub fn checkCondition(
     table: *const TableInfo,
     sql: []const u8,
 ) EngineError!void {
-    return checkRowCondition(db, arena, table, sql, "a CHECK");
+    return checkRowCondition(db, arena, table, sql, "CHECK");
 }
 
-/// `what` it is, for the message of an error.
+/// `place` is where the condition stands, for a message.
 pub fn checkRowCondition(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
     sql: []const u8,
-    comptime what: []const u8,
+    comptime place: []const u8,
 ) EngineError!void {
     const expr = try rowExpr(db, arena, table, sql);
     const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
@@ -290,8 +291,9 @@ pub fn checkRowCondition(
     const column_type = found.column_type;
     // Only its value tells the type of `NULL`, and of some functions.
     if (column_type == .boolean or column_type == .untyped) return;
-    const text = what ++ " must be type boolean, not type {t}";
-    return db.fail(EngineError.TypeMismatch, "", text, .{column_type});
+    const text = "argument of " ++ place ++ " must be type boolean, not type {f}";
+    const name: cast_failure.TypeName = .{ .target = found };
+    return db.fail(EngineError.TypeMismatch, "", text, .{name});
 }
 
 pub const TypedExpr = struct { expr: *const Expr, type: cast.Target };

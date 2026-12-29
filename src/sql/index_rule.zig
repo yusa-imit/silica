@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const catalog = @import("catalog.zig");
 const IndexInfo = catalog.IndexInfo;
 const IndexType = catalog.IndexType;
@@ -297,10 +298,11 @@ fn checkCondition(
     table: *const TableInfo,
     sql: []const u8,
 ) EngineError!void {
-    const column_type = (try checkedExpr(db, arena, table, sql, .predicate)).type.column_type;
-    if (column_type == .boolean or column_type == .untyped) return;
-    const text = "argument of WHERE must be type boolean, not type {t}";
-    return db.failAs("42804", error.TypeMismatch, "", text, .{column_type});
+    const found = (try checkedExpr(db, arena, table, sql, .predicate)).type;
+    if (found.column_type == .boolean or found.column_type == .untyped) return;
+    const text = "argument of WHERE must be type boolean, not type {f}";
+    const name: cast_failure.TypeName = .{ .target = found };
+    return db.failAs("42804", error.TypeMismatch, "", text, .{name});
 }
 
 const Use = enum { expression, predicate };

@@ -41,7 +41,7 @@ test "a value that is no JSON is refused" {
         .{ "CAST(CAST('{\"a\":1}' AS JSONB) AS INTEGER)", error.InvalidValue },
         .{ "length(CAST('{\"a\":1}' AS JSONB))", error.TypeError },
         .{ "upper(CAST('{\"a\":1}' AS JSONB))", error.TypeError },
-        .{ "CAST('{\"a\":1}' AS JSONB) LIKE '%a%'", error.TypeError },
+        .{ "CAST('{\"a\":1}' AS JSONB) LIKE '%a%'", error.AnalysisError },
         .{ "CAST('5' AS JSONB) + 1", error.TypeError },
     });
 }

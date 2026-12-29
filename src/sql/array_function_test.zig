@@ -30,7 +30,7 @@ test "rows are found by an array of another length and by one with NULL" {
     try session.expect("SELECT count(DISTINCT tags) FROM t", "4");
     try session.run("UPDATE t SET tags = array_append(tags, 'x') WHERE id IN (4, 5)");
     try session.expect("SELECT tags FROM t WHERE id IN (4, 5)", "{x};{x}");
-    try session.expectError(error.TypeMismatch, "UPDATE t SET tags = 5");
+    try session.expectError(error.AnalysisError, "UPDATE t SET tags = 5");
 }
 
 test "an array has one dimension, or none if it is empty" {

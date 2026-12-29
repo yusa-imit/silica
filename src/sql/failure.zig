@@ -65,7 +65,7 @@ pub const Detail = struct {
         const text = writer.buffered();
         self.text_len = if (is_whole) text.len else wholeCharacters(text);
         assert(self.text_len > 0);
-        self.err = err;
+        self.err = known(err);
         self.sqlstate = sqlstate.*;
         self.position = position;
         self.explanation = .{};
@@ -75,6 +75,16 @@ pub const Detail = struct {
         self.column = .{};
         self.constraint = .{};
         self.room_len = 0;
+    }
+
+    /// The rows have another name for one of the errors than the statements.
+    fn known(err: anyerror) anyerror {
+        return if (err == error.TypeError) error.TypeMismatch else err;
+    }
+
+    /// Whether the last `set` was about this error.
+    pub fn isAbout(self: *const Detail, err: anyerror) bool {
+        return self.err != null and self.err.? == known(err);
     }
 
     /// What the failure of the last `set` was about.
@@ -127,7 +137,7 @@ pub const Detail = struct {
 
     /// What to tell the user about `err`, which a statement has just returned.
     pub fn failure(self: *const Detail, err: anyerror) Failure {
-        if (self.err == null or self.err.? != err) return describe(err);
+        if (!self.isAbout(err)) return describe(err);
         return .{
             .sqlstate = &self.sqlstate,
             .message = self.text[0..self.text_len],

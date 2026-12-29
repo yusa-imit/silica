@@ -26,6 +26,8 @@ const network_function = @import("network_function.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
+const reason = @import("reason.zig");
+const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const extension = @import("extension.zig");
@@ -146,6 +148,9 @@ pub const Error = Allocator.Error || error{
     MissingOperator,
     /// A text of the statement is no `tsvector` or `tsquery`.
     InvalidSearchText,
+    /// A text of the statement is no value of the type that it needs. `reason.give` has said why.
+    InvalidValue,
+    ValueOutOfRange,
     /// `enum_range(1)` and its like.
     EnumNeeded,
     /// A text of the statement is no value of an enum, see `WrongLabel`.
@@ -1118,7 +1123,9 @@ const Typing = struct {
     fn assign(self: *Typing, assignments: []const ast.Assignment, scope: *const Scope) Error!void {
         for (assignments) |assignment| {
             const own = try self.typeOf(assignment.value, scope);
-            try self.put(assignment.value, own, scope.find(.{ .name = assignment.column }));
+            const column = scope.find(.{ .name = assignment.column });
+            try self.checkText(assignment.value, column);
+            try self.put(assignment.value, own, column);
         }
     }
 
@@ -1806,7 +1813,7 @@ const Typing = struct {
     /// `expr` stands beside something of a type. If it has none of its own, it gets this one.
     fn give(self: *Typing, expr: *const Expr, target: Target) Error!void {
         self.giveParameter(expr, target);
-        try self.checkLabel(expr, target);
+        try self.checkText(expr, target);
         try self.noteMoment(expr, target);
         if (self.shared) |shared| try shared.addText(expr, target);
     }
@@ -1835,6 +1842,26 @@ const Typing = struct {
             else => {},
         };
         if (has_zone and has_none) use.changes_value = true;
+    }
+
+    /// A text of the statement has to be a value of the type that it gets, also if no row needs it.
+    fn checkText(self: *Typing, expr: *const Expr, target: Target) Error!void {
+        if (target.modifier.enumeration != null) return self.checkLabel(expr, target);
+        if (!isTyped(target) or target.column_type == .text) return;
+        // The name of an object is looked up later, and an array of texts can be anything.
+        if (target.objectType() != null) return;
+        const literal = rewrite.bare(expr);
+        if (literal.* != .string_literal) return;
+        const value: Value = .{ .text = literal.string_literal };
+        const arena = self.arena.allocator();
+        _ = cast.cast(arena, value, withoutLimits(target), .explicit) catch |err| {
+            reason.pointAt(err, literal.string_literal);
+            return switch (err) {
+                // What is missing here can be there for the row.
+                error.TypeError => {},
+                else => |refused| refused,
+            };
+        };
     }
 
     /// A text of the statement has to be a value of the enum, also if no row needs it.
@@ -1926,7 +1953,7 @@ const Typing = struct {
         if (self.shared) |shared| try shared.add(exprs, own, target);
         self.noteMix(own);
         for (exprs) |expr| {
-            try self.checkLabel(expr, target);
+            try self.checkText(expr, target);
             try self.noteMoment(expr, target);
             self.giveParameter(expr, target);
         }
@@ -2153,7 +2180,7 @@ const Typing = struct {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
                 const own = try self.typeOf(conversion.expr, scope);
                 if (own.isOtherEnum(target)) return error.EnumsDiffer;
-                try self.checkLabel(conversion.expr, target);
+                try self.checkText(conversion.expr, target);
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
                 if (inputFunction(target)) |name| {
@@ -2564,8 +2591,10 @@ const Typing = struct {
             else => return,
         };
         const arena = self.arena.allocator();
-        _ = cast.cast(arena, .{ .text = text }, plain(wanted), .explicit) catch |err|
+        _ = cast.cast(arena, .{ .text = text }, plain(wanted), .explicit) catch |err| {
+            reason.pointAt(err, text);
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSearchText;
+        };
     }
 
     /// `enum_range(NULL::mood)` and its like
