@@ -68,7 +68,7 @@ pub const value_name = "value";
 
 // ── The record of a domain ──
 
-/// The first byte of a record. In one of Silica 2.0, it is the number of an `ast.DataType`.
+/// The first byte of a record. In one of Silica 2.0, it is the number of a type.
 const mark = 0xFF;
 
 const Flags = packed struct(u8) {
@@ -150,8 +150,7 @@ pub fn read(arena: Allocator, name: []const u8, record: []const u8) Error!Record
 
 /// Silica 2.0 read the condition of a domain and forgot it, and no column could have the domain.
 fn readOld(arena: Allocator, name: []const u8, record: []const u8) Error!Record {
-    const data_type = std.enums.fromInt(ast.DataType, record[0]) orelse
-        return error.InvalidSchemaData;
+    const data_type = ast.DataType.ofSilica2(record[0]) orelse return error.InvalidSchemaData;
     const len = std.mem.readInt(u16, record[2..4], .little);
     if (record.len != 4 + @as(usize, len)) return error.InvalidSchemaData;
     var checks: []const Check = &.{};
@@ -204,7 +203,17 @@ test "a record gives the domain back" {
 test "a record of Silica 2.0 has only the type" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const record = [_]u8{ @backingInt(ast.DataType.type_text), 0, 0, 0 };
+    for ([_]struct { u8, catalog.ColumnType }{
+        .{ 0, .integer },   .{ 2, .real },     .{ 3, .text },  .{ 9, .timestamp },
+        .{ 10, .interval }, .{ 11, .numeric }, .{ 13, .uuid }, .{ 18, .jsonb },
+    }) |case| {
+        const stored = [_]u8{ case[0], 0, 0, 0 };
+        const read_domain = (try read(arena.allocator(), "d", &stored)).domain;
+        try std.testing.expectEqual(case[1], read_domain.base.column_type);
+    }
+    const unknown = read(arena.allocator(), "d", &.{ 21, 0, 0, 0 });
+    try std.testing.expectError(error.InvalidSchemaData, unknown);
+    const record = [_]u8{ 3, 0, 0, 0 };
     const found = try read(arena.allocator(), "email", &record);
     try std.testing.expectEqual(catalog.ColumnType.text, found.domain.base.column_type);
     try std.testing.expect(found.domain.takesAll());

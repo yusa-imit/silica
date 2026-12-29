@@ -22,8 +22,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   GROUPING SETS, UNION, INTERSECT and EXCEPT. INSERT with ON CONFLICT and RETURNING, UPDATE, DELETE,
   MERGE, COPY from and to files and clients. The files of `pg_dump` can be read.
 - **Types**: SMALLINT, INTEGER, BIGINT, REAL, DOUBLE PRECISION, NUMERIC, BOOLEAN, TEXT, VARCHAR, CHAR,
-  BLOB, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY, arrays, and
-  enums of your own.
+  BLOB, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, UUID, INET, CIDR, JSON, JSONB, TSVECTOR, TSQUERY,
+  arrays, and enums of your own.
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
   generated columns.
 - **Schema**: schemas with a search path, views that can be written to, triggers and functions in SQL and

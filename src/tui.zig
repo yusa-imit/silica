@@ -1991,7 +1991,7 @@ fn valueToString(allocator: std.mem.Allocator, val: Value) ![]const u8 {
         .interval => |v| try executor.formatInterval(allocator, v),
         .numeric => |v| try executor.formatNumeric(allocator, v),
         .uuid => |v| try executor.formatUuid(allocator, v),
-        .array, .record => try silica.cast.format(allocator, val),
+        .array, .record, .inet, .cidr => try silica.cast.format(allocator, val),
         .tsvector => |v| try allocator.dupe(u8, v),
         .tsquery, .json, .jsonb => |v| try allocator.dupe(u8, v),
         .null_value => try allocator.dupe(u8, "NULL"),

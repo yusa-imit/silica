@@ -12,6 +12,8 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
+const network_mod = @import("network.zig");
+const Network = network_mod.Network;
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
@@ -188,6 +190,16 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
             .text => |text| try parseUuid(text),
             else => return Error.TypeError,
         } },
+        .inet => .{ .inet = switch (value) {
+            .inet, .cidr => |network| network,
+            .text => |text| Network.parseInet(text) catch return Error.InvalidValue,
+            else => return Error.TypeError,
+        } },
+        .cidr => .{ .cidr = switch (value) {
+            .inet, .cidr => |network| network.masked(),
+            .text => |text| Network.parseCidr(text) catch return Error.InvalidValue,
+            else => return Error.TypeError,
+        } },
         .array => .{ .array = try toArray(gpa, value, target.element(), context) },
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
         .record => if (value == .record) try value.dupe(gpa) else return Error.TypeError,
@@ -215,6 +227,7 @@ pub fn isAssignable(from: Target, to: Target) bool {
         .timestamptz => old == .date or old == .timestamp,
         .time => old == .timestamp or old == .timestamptz or old == .interval,
         .interval => old == .time,
+        .inet, .cidr => old == .inet or old == .cidr,
         .json => old == .jsonb,
         .jsonb => old == .json,
         else => false,
@@ -325,6 +338,8 @@ pub fn typeOf(value: Value) ColumnType {
         .interval => .interval,
         .numeric => .numeric,
         .uuid => .uuid,
+        .inet => .inet,
+        .cidr => .cidr,
         .array => .array,
         .tsvector => .tsvector,
         .tsquery => .tsquery,
@@ -590,9 +605,16 @@ fn toText(gpa: Allocator, value: Value, modifier: TypeModifier, context: Context
     return try gpa.dupe(u8, kept);
 }
 
+/// What a cast to TEXT gives. It differs from what a query shows for an address, which has the bits
+/// of its network here even if they are all.
+pub fn asText(gpa: Allocator, value: Value) Error![]u8 {
+    if (value == .inet) return network_mod.format(gpa, value.inet, .always);
+    return format(gpa, value);
+}
+
 /// The text of a value with `length_max` characters, or without a limit if that is 0.
 fn toShortText(gpa: Allocator, value: Value, length_max: u32, context: Context) Error![]u8 {
-    const text = try format(gpa, value);
+    const text = try asText(gpa, value);
     if (length_max == 0) return text;
     const bytes_count = characterStart(text, length_max) orelse return text;
     defer gpa.free(text);
@@ -1345,6 +1367,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .interval => |v| formatInterval(gpa, v),
         .numeric => |v| formatNumeric(gpa, v),
         .uuid => |v| formatUuid(gpa, v),
+        .inet, .cidr => |v| network_mod.format(gpa, v, if (value == .cidr) .always else .if_needed),
         .array => |v| formatArray(gpa, v),
         .record => |v| record_mod.format(gpa, v),
     };
@@ -1560,6 +1583,8 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .interval => .type_interval,
         .numeric => .type_numeric,
         .uuid => .type_uuid,
+        .inet => .type_inet,
+        .cidr => .type_cidr,
     };
     const text = try arena.create(ast.Expr);
     text.* = .{ .string_literal = if (value == .text) value.text else try format(arena, value) };

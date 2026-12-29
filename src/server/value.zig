@@ -12,6 +12,7 @@ const cast = silica.cast;
 const ObjectType = silica.catalog.ObjectType;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
+const Network = silica.network.Network;
 const Value = silica.executor.Value;
 const ColumnType = @FieldType(Target, "column_type");
 
@@ -51,6 +52,8 @@ pub const oid = struct {
     pub const interval = 1186;
     pub const numeric = 1700;
     pub const uuid = 2950;
+    pub const inet = 869;
+    pub const cidr = 650;
     pub const tsvector = 3614;
     pub const tsquery = 3615;
     pub const record = 2249;
@@ -80,6 +83,8 @@ const arrays = [_]struct { array: i32, element: i32 }{
     .{ .array = 1187, .element = oid.interval },
     .{ .array = 1231, .element = oid.numeric },
     .{ .array = 2951, .element = oid.uuid },
+    .{ .array = 1041, .element = oid.inet },
+    .{ .array = 651, .element = oid.cidr },
     .{ .array = 3807, .element = oid.jsonb },
 };
 
@@ -112,6 +117,8 @@ pub fn oidOf(target: Target) i32 {
         .interval => oid.interval,
         .numeric => oid.numeric,
         .uuid => oid.uuid,
+        .inet => oid.inet,
+        .cidr => oid.cidr,
         .json => oid.json,
         .jsonb => oid.jsonb,
         .tsvector => oid.tsvector,
@@ -163,6 +170,8 @@ pub fn typeOf(type_oid: i32) Target {
         oid.interval => .interval,
         oid.numeric => .numeric,
         oid.uuid => .uuid,
+        oid.inet => .inet,
+        oid.cidr => .cidr,
         oid.json => .json,
         oid.jsonb => .jsonb,
         oid.tsvector => .tsvector,
@@ -288,10 +297,34 @@ fn writeBinary(
         },
         .numeric => |numeric| try writeNumeric(writer, numeric),
         .uuid => |bytes| try writer.writeAll(&bytes),
+        .inet, .cidr => |network| try writeNetwork(writer, network, value == .cidr),
         .array => |elements| try writeArray(arena, writer, elements, target),
         .record => |record| try writeRecord(arena, writer, record.values),
         .tsvector, .tsquery => return error.UnsupportedBinaryType,
     }
+}
+
+/// What PostgreSQL has for the two kinds of addresses, whatever the system calls them.
+const family_v4 = 2;
+const family_v6 = 3;
+
+fn writeNetwork(writer: *std.Io.Writer, network: Network, is_cidr: bool) std.Io.Writer.Error!void {
+    const bytes = network.bytes();
+    const family: u8 = if (network.is_v6) family_v6 else family_v4;
+    try writer.writeAll(&.{ family, network.prefix, @intFromBool(is_cidr), @intCast(bytes.len) });
+    try writer.writeAll(bytes);
+}
+
+fn readNetwork(bytes: []const u8, is_cidr: bool) error{InvalidBinaryValue}!Network {
+    if (bytes.len < 4) return error.InvalidBinaryValue;
+    var network: Network = .{ .is_v6 = bytes[0] == family_v6, .prefix = bytes[1] };
+    const address = bytes[4..];
+    const is_known = bytes[0] == family_v4 or bytes[0] == family_v6;
+    if (!is_known or address.len != network.bytes().len) return error.InvalidBinaryValue;
+    if (network.prefix > network.width()) return error.InvalidBinaryValue;
+    @memcpy(network.address[0..address.len], address);
+    if (is_cidr and !network.eql(network.masked())) return error.InvalidBinaryValue;
+    return network;
 }
 
 /// The first byte of a JSONB value.
@@ -423,6 +456,8 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         },
         oid.bytea => .{ .blob = bytes },
         oid.uuid => .{ .uuid = if (bytes.len == 16) bytes[0..16].* else return invalid },
+        oid.inet => .{ .inet = try readNetwork(bytes, false) },
+        oid.cidr => .{ .cidr = try readNetwork(bytes, true) },
         oid.date => {
             const since_2000 = try readInt(i32, bytes);
             if (isInfinite(since_2000)) return error.ValueOutOfRange;

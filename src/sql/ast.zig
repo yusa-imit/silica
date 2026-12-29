@@ -23,7 +23,7 @@ pub const Name = struct {
 
 /// SQL data type as declared in DDL.
 pub const DataType = enum {
-    /// Until Silica 2.0, INTEGER had eight bytes too, and this number.
+    /// Until Silica 2.0, INTEGER had eight bytes too.
     type_bigint,
     /// INT, until Silica 2.0.
     type_old_int,
@@ -41,6 +41,8 @@ pub const DataType = enum {
     type_numeric,
     type_decimal,
     type_uuid,
+    type_inet,
+    type_cidr,
     type_serial,
     type_bigserial,
     type_array,
@@ -48,8 +50,7 @@ pub const DataType = enum {
     type_jsonb,
     type_tsvector,
     type_tsquery,
-    /// One that CREATE TYPE has made, see `TypeModifier.enumeration`. The numbers of all of these
-    /// are in the database file.
+    /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
     type_enum,
     type_integer,
     type_smallint,
@@ -62,6 +63,20 @@ pub const DataType = enum {
     /// `name` and `"char"`, the types of the names and the codes in the catalog.
     type_name,
     type_code,
+
+    /// The type that has this number in the functions and the domains of a file of Silica 2.0 and
+    /// older. Newer files have the numbers of `catalog.ColumnType`.
+    pub fn ofSilica2(number: u8) ?DataType {
+        const types = [_]DataType{
+            .type_bigint,  .type_old_int,   .type_double,   .type_text,
+            .type_blob,    .type_boolean,   .type_varchar,  .type_date,
+            .type_time,    .type_timestamp, .type_interval, .type_numeric,
+            .type_decimal, .type_uuid,      .type_serial,   .type_bigserial,
+            .type_array,   .type_json,      .type_jsonb,    .type_tsvector,
+            .type_tsquery,
+        };
+        return if (number < types.len) types[number] else null;
+    }
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.

@@ -109,6 +109,13 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
 /// their `ColumnType`.
 const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14, character = 0x15 };
 
+comptime {
+    for (@typeInfo(TypeByte).@"enum".field_values) |byte| {
+        const other = std.enums.fromInt(ColumnType, byte) orelse continue;
+        std.debug.assert(other == .record); // No column can have it.
+    }
+}
+
 fn typeByte(column: *const ColumnInfo) u8 {
     if (column.column_type == .integer) switch (column.modifier.precision) {
         2 => return @backingInt(TypeByte.smallint),

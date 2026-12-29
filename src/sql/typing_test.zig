@@ -453,3 +453,32 @@ test "a parameter has the type of what it is used with" {
         }
     }
 }
+
+test "a long chain of operators gets its type in one pass" {
+    // Twice the time for each operator would be more than a day for these.
+    const Chain = struct { before: []const u8 = "", middle: []const u8, after: []const u8 };
+    const count = 60;
+    for ([_]Chain{
+        .{ .middle = "1", .after = " << 1" },
+        .{ .middle = "1", .after = " >> 1" },
+        .{ .middle = "NULL", .after = " << 1" },
+        .{ .middle = "1", .after = " % 7" },
+        .{ .middle = "1", .after = " + 7" },
+        .{ .before = "~ ", .middle = "1", .after = "" },
+        .{ .middle = "'a'::tsquery", .after = " <-> 'b'::tsquery" },
+        .{ .middle = "'a'::tsquery", .after = " && 'b'::tsquery" },
+        .{ .middle = "'10.0.0.1'::inet", .after = " + 1" },
+        .{ .before = "(ROW(1, ", .middle = "1", .after = ")).f2" },
+    }) |chain| {
+        errdefer std.log.err("the chain {s}{s}{s}", .{ chain.before, chain.middle, chain.after });
+        var sql: std.ArrayList(u8) = .empty;
+        defer sql.deinit(allocator);
+        try sql.appendSlice(allocator, "SELECT ARRAY[1], ");
+        for (0..count) |_| try sql.appendSlice(allocator, chain.before);
+        try sql.appendSlice(allocator, chain.middle);
+        for (0..count) |_| try sql.appendSlice(allocator, chain.after);
+        var session = try Session.init(&.{});
+        defer session.deinit();
+        try session.run(sql.items);
+    }
+}

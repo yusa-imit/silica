@@ -284,7 +284,7 @@ too.
 | BLOB | bytea | | JSON, JSONB | json, jsonb |
 | BOOLEAN | boolean | | arrays | arrays of these types |
 | DATE, TIME, TIMESTAMP | date, time, timestamp | | TSVECTOR, TSQUERY | tsvector, tsquery |
-| TIMESTAMPTZ | timestamptz | | | |
+| TIMESTAMPTZ | timestamptz | | INET, CIDR | inet, cidr |
 
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
 always text. The time zone of a session is UTC, or the one that the program gives when it connects, as the

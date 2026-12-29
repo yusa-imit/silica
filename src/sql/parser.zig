@@ -23,6 +23,7 @@ const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
+const network_function = @import("network_function.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
 const role = @import("role.zig");
@@ -3229,6 +3230,8 @@ pub const Parser = struct {
         .{ "bool", .type_boolean },
         .{ "bytea", .type_blob },
         .{ "timestamptz", .type_timestamptz },
+        .{ "inet", .type_inet },
+        .{ "cidr", .type_cidr },
     });
 
     /// The types of the columns of the system tables.
@@ -3283,6 +3286,8 @@ pub const Parser = struct {
         .{ "bool", .type_boolean },
         .{ "bytea", .type_blob },
         .{ "uuid", .type_uuid },
+        .{ "inet", .type_inet },
+        .{ "cidr", .type_cidr },
         .{ "json", .type_json },
         .{ "jsonb", .type_jsonb },
         .{ "tsvector", .type_tsvector },
@@ -3294,7 +3299,7 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz money bit varbit xml inet cidr xid pg_lsn regoperator " ++
+        const names = "timetz money bit varbit xml xid pg_lsn regoperator " ++
             "macaddr macaddr8 jsonpath point line lseg box path polygon circle " ++
             "int4range int8range numrange daterange tsrange tstzrange void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
@@ -6418,6 +6423,7 @@ pub const Parser = struct {
                 .overlaps => "arrayoverlap",
                 .followed_by => "tsquery_phrase",
                 .trigram_operator => trigram_function.functionOf(self.lexeme(self.peek())),
+                .network_operator => network_function.nameOf(self.lexeme(self.peek())),
                 else => null,
             };
             if (function) |name| {
@@ -7727,7 +7733,8 @@ pub const Parser = struct {
             .ts_match => precedence.other,
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
-            .overlaps, .followed_by, .trigram_operator => precedence.other,
+            .overlaps, .followed_by => precedence.other,
+            .trigram_operator, .network_operator => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))
                 precedence.zone

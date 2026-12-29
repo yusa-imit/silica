@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 
 const executor = @import("executor.zig");
 const json = @import("json.zig");
+const Network = @import("network.zig").Network;
 const numeric = @import("numeric.zig");
 const Value = executor.Value;
 
@@ -39,6 +40,9 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
         .time, .timestamp, .timestamptz => |micros| try appendInteger(gpa, key, micros),
         .interval => |duration| try appendInteger(gpa, key, executor.intervalMicros(duration)),
         .uuid => |uuid| try key.appendSlice(gpa, &uuid),
+        .inet, .cidr => |network| {
+            network.writeKey(try key.addManyAsArray(gpa, Network.key_length));
+        },
         .text, .blob, .tsvector, .tsquery, .json => |bytes| try appendBytes(gpa, key, bytes),
         .@"enum" => |label| {
             std.mem.writeInt(u64, try key.addManyAsArray(gpa, 8), label.place, .big);

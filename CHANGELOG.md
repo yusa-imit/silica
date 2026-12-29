@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A condition with OR can use the GIN indexes of both sides.
 - **`jsonb_to_recordset`**, `jsonb_to_record` and the same for JSON: `AS t (id INTEGER, name TEXT)` says which columns
   the rows have. `jsonb_each` and `json_each_text` can stand in a SELECT list, also as `(jsonb_each(data)).*`.
+- **`INET` and `CIDR`**, for addresses and networks of IPv4 and IPv6, with `<<`, `>>=`, `&&`, `host`, `network`,
+  `masklen` and the others. `inet_client_addr()`, and `client_addr` of `pg_stat_activity` is an INET.
 - `regexp_matches`, `OVERLAPS`, `statement_timestamp`, `transaction_timestamp`, `parse_ident`, `pg_size_bytes`,
   `unistr`, `jsonb_set_lax`, and `percentile_cont` and `percentile_disc` with an array.
 - `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.
@@ -244,6 +246,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- A chain of `<<`, `>>`, `%` or `<->`, such as `1 << 1 << 1 ...`, took twice the time for each operator, so 40 of them
+  kept the server busy for hours, and nobody could stop the statement. `~~~1` and `(ROW(1, (ROW ...).f2)).f2` did too.
 - **A server of a group could say that an UPDATE had failed that it had committed.** When another server came to
   lead right after the commit of a statement with RETURNING, the client got the SQLSTATE 25006, and might do it
   all again. The same could happen, with 40001, to a commit whose outcome a server had missed, once it got the

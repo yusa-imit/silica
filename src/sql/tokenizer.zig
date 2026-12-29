@@ -202,6 +202,7 @@ pub const TokenType = enum {
     followed_by, // <->
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
+    network_operator, // <<= and >>=
     query_not, // !!
 
     // Punctuation
@@ -697,7 +698,7 @@ pub const Tokenizer = struct {
                         },
                         '<' => {
                             self.pos += 1;
-                            return .{ .type = .left_shift, .start = start, .len = 2 };
+                            return self.shiftOr(.left_shift, start);
                         },
                         '@' => {
                             self.pos += 1;
@@ -735,7 +736,7 @@ pub const Tokenizer = struct {
                         },
                         '>' => {
                             self.pos += 1;
-                            return .{ .type = .right_shift, .start = start, .len = 2 };
+                            return self.shiftOr(.right_shift, start);
                         },
                         else => {},
                     }
@@ -888,6 +889,15 @@ pub const Tokenizer = struct {
         const sign = trigram_function.signAt(self.source[start..]) orelse return null;
         self.pos += @intCast(sign.len);
         return .{ .type = .trigram_operator, .start = start, .len = @intCast(sign.len) };
+    }
+
+    /// `<<` or `>>`, or one of them with `=` behind it.
+    fn shiftOr(self: *Tokenizer, shift: TokenType, start: u32) Token {
+        if (self.pos == self.source.len or self.source[self.pos] != '=') {
+            return .{ .type = shift, .start = start, .len = 2 };
+        }
+        self.pos += 1;
+        return .{ .type = .network_operator, .start = start, .len = 3 };
     }
 
     fn singleChar(self: *Tokenizer, token_type: TokenType) Token {
