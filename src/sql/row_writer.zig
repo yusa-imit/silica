@@ -3,6 +3,9 @@
 //! Most statements write when all their rows are computed. If a trigger or a function can look at
 //! the table in between, each row is written before the next one is computed, as in PostgreSQL. So
 //! a trigger that numbers the rows with `max(number) + 1` sees the rows before its own.
+//!
+//! If nothing needs the rows of an INSERT once they are written, they are written and forgotten in
+//! batches. So the rows of a query do not have to fit in memory.
 
 const std = @import("std");
 
@@ -38,8 +41,14 @@ pub const RowWriter = struct {
     updates: std.ArrayList(RowUpdate) = .empty,
     deletes: std.ArrayList(StoredEntry) = .empty,
     inserts: std.ArrayList(ChangedRow) = .empty,
-    /// What became of each row that is written.
+    /// What became of each row that is written, unless there are batches.
     done: std.ArrayList(ChangedRow) = .empty,
+    /// How many rows are written.
+    count: usize = 0,
+    /// Has the rows of a batch, in place of `arena`.
+    batch: ?ast.AstArena = null,
+
+    const batch_max = 1000;
 
     pub fn init(
         db: *Database,
@@ -58,6 +67,10 @@ pub const RowWriter = struct {
             .is_prompt = calls_company or triggers.hasBeforeRow(),
             .has_company = calls_company or triggers.hasAnyBefore(),
         };
+    }
+
+    pub fn deinit(self: *RowWriter) void {
+        if (self.batch) |*batch| batch.deinit();
     }
 
     /// One row of an UPDATE. Each expression of SET reads `row`. Returns the new values, or null
@@ -110,16 +123,23 @@ pub const RowWriter = struct {
         given: []Value,
         on_conflict: ?*const ast.OnConflictClause,
     ) EngineError!?ChangedRow {
-        const gpa = self.arena.allocator();
+        const gpa = self.insertArena().allocator();
         const proposed: ChangedRow = .{ .old = null, .new = given };
         const values = try self.triggers.complete(gpa, target, proposed, given) orelse return null;
         const row: ChangedRow = .{ .old = null, .new = values };
         if (!self.is_prompt) {
             try self.inserts.append(gpa, row);
-            return row;
+            if (self.batch == null or self.inserts.items.len < batch_max) return row;
+            try self.finishInserts(target, on_conflict);
+            return null;
         }
         const written = try self.write(target, &.{row}, on_conflict);
         return if (written.len == 0) null else written[0];
+    }
+
+    /// Owns a row to insert, and all that is made for it.
+    pub fn insertArena(self: *RowWriter) *ast.AstArena {
+        return if (self.batch) |*batch| batch else self.arena;
     }
 
     /// Writes the rows of `insert` that wait.
@@ -129,7 +149,10 @@ pub const RowWriter = struct {
         on_conflict: ?*const ast.OnConflictClause,
     ) EngineError!void {
         _ = try self.write(target, self.inserts.items, on_conflict);
-        self.inserts.clearRetainingCapacity();
+        if (self.batch) |*batch| {
+            self.inserts = .empty;
+            _ = batch.arena.reset(.retain_capacity);
+        } else self.inserts.clearRetainingCapacity();
     }
 
     fn write(
@@ -138,9 +161,10 @@ pub const RowWriter = struct {
         rows: []const ChangedRow,
         on_conflict: ?*const ast.OnConflictClause,
     ) EngineError![]const ChangedRow {
-        const written =
-            try self.db.insertRows(self.arena, target, rows, on_conflict, self.triggers);
-        try self.done.appendSlice(self.arena.allocator(), written);
+        const arena = self.insertArena();
+        const written = try self.db.insertRows(arena, target, rows, on_conflict, self.triggers);
+        self.count += written.len;
+        if (self.batch == null) try self.done.appendSlice(self.arena.allocator(), written);
         return written;
     }
 
@@ -167,6 +191,7 @@ pub const RowWriter = struct {
                 .{ .old = row.old_values, .new = row.new_values, .key = row.key };
             try self.done.append(gpa, change);
         }
+        self.count += self.deletes.items.len + self.updates.items.len;
         self.deletes.clearRetainingCapacity();
         self.updates.clearRetainingCapacity();
     }

@@ -523,6 +523,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15 MB written the other way round. It finds out by reading both sides in turn until one ends.
 - `count(DISTINCT x)` and the other aggregates with DISTINCT keep each value once in memory. They kept that of every
   row, so 100 values in 2,000,000 rows took 320 MB.
+- `INSERT ... SELECT` writes its rows in batches of 1000 and forgets them, unless a trigger, a foreign key, a
+  DEFERRABLE key, `RETURNING` or `ON CONFLICT` needs them. It kept all of them until the end of the statement.
+- Reading a whole table takes a third less time.
 - A client that is not logged in after a minute loses its connection. Until now some that said nothing could keep all
   others out.
 - **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.

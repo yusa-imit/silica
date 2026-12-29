@@ -599,3 +599,7 @@ test "joins of sides with many and few rows" {
 test "DISTINCT in the call of an aggregate" {
     try expectAnswers("aggregate_distinct");
 }
+
+test "INSERT writes the rows of a query in batches" {
+    try expectAnswers("insert_batch");
+}
