@@ -15,6 +15,7 @@ const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Target = cast.Target;
+const TypeName = @import("cast_failure.zig").TypeName;
 const condition_names = @import("condition_names.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -26,13 +27,13 @@ const failure_mod = @import("failure.zig");
 const function_rows = @import("function_rows.zig");
 const inside = @import("inside.zig");
 const interrupt = @import("interrupt.zig");
-const json_part = @import("json_part.zig");
 const Level = @import("notice.zig").Level;
 const names_mod = @import("plpgsql_names.zig");
 const Found = names_mod.Found;
 const Known = names_mod.Known;
 const Pages = @import("../storage/pages.zig").Pages;
 const parser_mod = @import("parser.zig");
+const part_change = @import("part_change.zig");
 const Parser = parser_mod.Parser;
 const schema = @import("schema.zig");
 const plpgsql_parser = @import("plpgsql_parser.zig");
@@ -431,7 +432,7 @@ fn knownOf(
     variable: *const tree.Variable,
 ) EngineError!Known {
     switch (variable.type) {
-        .plain => |target| return .{ .plain = target },
+        .plain => |target| return knownAs(arena, target),
         .record => return .{ .record = null },
         .row => |name| {
             const table = try db.openTable(name);
@@ -449,9 +450,16 @@ fn knownOf(
                 const text = "column \"{s}\" of relation \"{s}\" does not exist";
                 return db.refuse("42703", "", text, .{ path.name, schema.ownName(path.table) });
             };
-            return .{ .plain = .ofColumn(&table.columns[place]) };
+            return knownAs(arena, .ofColumn(&table.columns[place]));
         },
     }
+}
+
+/// A variable of a composite type is a record that has the columns of the type.
+fn knownAs(arena: Allocator, target: Target) Allocator.Error!Known {
+    const composite = target.modifier.composite;
+    if (target.column_type != .record or composite == null) return .{ .plain = target };
+    return .{ .record = try function_rows.columnsOfType(arena, composite.?) };
 }
 
 // ── Calls ────────────────────────────
@@ -920,7 +928,10 @@ const Run = struct {
     fn body(self: *Run, arguments: []const Value) EngineError!void {
         const given = &self.compiled.given;
         assert(arguments.len == given.inputs.len);
-        for (arguments, given.inputs) |value, place| try self.keep(place, value);
+        for (arguments, given.inputs) |value, place| switch (self.compiled.known[place]) {
+            .plain => try self.keep(place, value),
+            .record => try self.store(place, .{ .plain = value }),
+        };
         if (self.compiled.is_sql) {
             return self.allStatements() catch |err| return self.fail(err);
         }
@@ -942,7 +953,7 @@ const Run = struct {
     fn outputValues(self: *Run, gpa: Allocator) Allocator.Error![]const Value {
         const outputs = self.compiled.given.outputs;
         const values = try gpa.alloc(Value, outputs.len);
-        for (values, outputs) |*value, place| value.* = self.slots[place].plain;
+        for (values, outputs) |*value, place| value.* = try self.plainOf(self.slots[place]);
         return values;
     }
 
@@ -1546,7 +1557,7 @@ const Run = struct {
         }
         const known = self.compiled.known[place.variable];
         const is_array = known == .plain and known.plain.column_type == .array;
-        if (place.field == null and is_array != (slice > 0)) {
+        if (place.steps.len == 0 and is_array != (slice > 0)) {
             const text = if (is_array)
                 "FOREACH loop variable must not be of an array type"
             else
@@ -1600,19 +1611,20 @@ const Run = struct {
 
     fn assign(self: *Run, place: *const tree.Place, value: Slot) EngineError!void {
         const variable = &self.compiled.body.variables[place.variable];
-        if (place.field) |name| return self.assignField(place, name, value);
-        if (place.subscripts.len > 0) {
-            const known = self.compiled.known[place.variable];
-            const has_parts = known == .plain and
-                (known.plain.column_type == .array or known.plain.column_type == .jsonb);
-            if (!has_parts) {
-                const text = "cannot subscript \"{s}\", which is no array";
-                return self.db.refuse("42804", "", text, .{variable.name});
-            }
-            const array = &self.slots[place.variable].plain;
-            return self.changePart(array, known.plain, place.subscripts, value);
+        if (place.steps.len == 0) return self.store(place.variable, value);
+        switch (place.steps[0]) {
+            .field => return self.assignField(place, value),
+            .subscripts => {},
         }
-        return self.store(place.variable, value);
+        const known = self.compiled.known[place.variable];
+        const has_parts = known == .plain and
+            (known.plain.column_type == .array or known.plain.column_type == .jsonb);
+        if (!has_parts) {
+            const text = "cannot subscript \"{s}\", which is no array";
+            return self.db.refuse("42804", "", text, .{variable.name});
+        }
+        const held = &self.slots[place.variable].plain;
+        return self.changePart(held, known.plain, variable.name, place.steps, value);
     }
 
     /// Gives a variable a value of its type.
@@ -1661,10 +1673,11 @@ const Run = struct {
 
     fn assignField(
         self: *Run,
+        /// Its first step is the field.
         place: *const tree.Place,
-        name: []const u8,
         value: Slot,
     ) EngineError!void {
+        const name = place.steps[0].field;
         const variable = &self.compiled.body.variables[place.variable];
         const slot = &self.slots[place.variable];
         if (slot.* != .record) {
@@ -1693,8 +1706,8 @@ const Run = struct {
         };
         const target = columns[index].type;
         const field = @constCast(&slot.record.values[index]); // The variable owns it.
-        const subscripts = place.subscripts;
-        if (subscripts.len > 0) return self.changePart(field, target, subscripts, value);
+        const rest = place.steps[1..];
+        if (rest.len > 0) return self.changePart(field, target, variable.name, rest, value);
         const scratch = self.scratch.allocator();
         const new = try convert(self.db, scratch, try self.plainOf(value), target);
         const own = try new.dupe(self.owner);
@@ -1737,38 +1750,62 @@ const Run = struct {
         return .{ .shape = try self.shapeOf(columns), .values = plain.record.values };
     }
 
-    /// Changes an element, a slice, or what the keys lead to, in the value of a variable.
+    /// Changes a field, an element, a slice, or what the keys lead to, in the value of a variable.
     fn changePart(
         self: *Run,
         held: *Value,
+        /// The type of the whole value.
         target: Target,
-        subscripts: []const tree.Subscript,
+        /// The one of the variable.
+        name: []const u8,
+        path: []const tree.Step,
         value: Slot,
     ) EngineError!void {
         const scratch = self.scratch.allocator();
-        if (target.column_type == .jsonb) {
-            const steps = try self.stepsOf(subscripts);
-            const new = try convert(self.db, scratch, try self.plainOf(value), target);
-            const changed = json_part.set(self.owner, held.*, steps, new) catch |err|
-                return engine.evalError(err);
-            held.free(self.owner);
-            held.* = changed;
-            return;
+        const steps = try scratch.alloc(part_change.Step, path.len);
+        var wanted = target;
+        for (steps, path) |*step, own| switch (own) {
+            .field => |field| {
+                const names = if (wanted.modifier.composite) |composite| composite.names else "";
+                wanted = part_change.fieldType(wanted, field, name) catch |err|
+                    return engine.evalError(err);
+                step.* = .{ .field = .{ .name = field, .names = names } };
+            },
+            .subscripts => |subscripts| if (wanted.column_type == .jsonb) {
+                step.* = .{ .keys = try self.keysOf(subscripts) };
+            } else {
+                if (wanted.column_type != .array) {
+                    const text = "cannot subscript type {f} because it does not support " ++
+                        "subscripting";
+                    const type_name: TypeName = .{ .target = wanted };
+                    return self.db.refuse("42804", "", text, .{type_name});
+                }
+                const places = try self.placesOf(subscripts);
+                step.* = .{ .elements = places };
+                if (!array_part.hasSlice(places)) wanted = wanted.element();
+            },
+        };
+        const new = try convert(self.db, scratch, try self.plainOf(value), wanted);
+        if (steps.len == 1 and steps[0] == .elements) {
+            if (try self.setElement(held, steps[0].elements, new)) return;
         }
-        const places = try scratch.alloc(array_part.Place, subscripts.len);
+        const changed = part_change.set(self.owner, held.*, steps, new) catch |err|
+            return engine.evalError(err);
+        held.free(self.owner);
+        held.* = changed;
+    }
+
+    fn placesOf(
+        self: *Run,
+        subscripts: []const tree.Subscript,
+    ) EngineError![]const array_part.Place {
+        const places = try self.scratch.allocator().alloc(array_part.Place, subscripts.len);
         for (places, subscripts) |*place, subscript| place.* = .{
             .first = if (subscript.first) |first| try self.limitOf(first) else null,
             .last = if (subscript.last) |last| try self.limitOf(last) else null,
             .is_slice = subscript.is_slice,
         };
-        const wanted = if (array_part.hasSlice(places)) target else target.element();
-        const new = try convert(self.db, scratch, try self.plainOf(value), wanted);
-        if (try self.setElement(held, places, new)) return;
-        const old: []const Value = if (held.* == .null_value) &.{} else held.array;
-        const changed = array_part.set(self.owner, old, places, new) catch |err|
-            return engine.evalError(err);
-        held.free(self.owner);
-        held.* = .{ .array = changed };
+        return places;
     }
 
     /// Changes one element in its place, or adds one, so that a loop over a long array does not
@@ -1799,7 +1836,7 @@ const Run = struct {
     }
 
     /// The keys and places in a JSONB.
-    fn stepsOf(self: *Run, subscripts: []const tree.Subscript) EngineError![]const Value {
+    fn keysOf(self: *Run, subscripts: []const tree.Subscript) EngineError![]const Value {
         const scratch = self.scratch.allocator();
         const steps = try scratch.alloc(Value, subscripts.len);
         for (steps, subscripts) |*step, subscript| {
@@ -1831,7 +1868,7 @@ const Run = struct {
         row: ?[]const Value,
     ) EngineError!void {
         const first = &places[0];
-        const is_record = places.len == 1 and first.field == null and
+        const is_record = places.len == 1 and first.steps.len == 0 and
             self.compiled.known[first.variable] == .record;
         if (is_record) {
             const own = self.compiled.known[first.variable].record orelse columns;
@@ -1989,7 +2026,7 @@ const Run = struct {
     /// Whether one record gets a whole row, and has to know its columns.
     fn needsColumns(self: *const Run, places: []const tree.Place) bool {
         const first = &places[0];
-        if (places.len != 1 or first.field != null) return false;
+        if (places.len != 1 or first.steps.len > 0) return false;
         const known = self.compiled.known[first.variable];
         return known == .record and known.record == null;
     }
@@ -2082,8 +2119,8 @@ const Run = struct {
                 continue;
             };
             const columns = self.compiled.shapes.items[self.slots[use.variable].record.shape];
-            const own: tree.Place = .{ .variable = use.variable };
-            try self.assignField(&own, columns[field].name, plain);
+            const steps: []const tree.Step = &.{.{ .field = columns[field].name }};
+            try self.assignField(&.{ .variable = use.variable, .steps = steps }, plain);
         }
     }
 

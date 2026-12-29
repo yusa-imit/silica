@@ -18,9 +18,12 @@ pub fn tell(value: Value, target: Target, err: cast.Error) cast.Error {
     const name: TypeName = .{ .target = target };
     return switch (err) {
         error.OutOfMemory => err,
-        error.TypeError => reason.give(err, "42846", "cannot cast type {f} to {f}", .{
-            TypeName{ .target = typeOf(value) }, name,
-        }),
+        error.TypeError => if (value == .text and isAnonymous(target))
+            reason.give(err, "0A000", "input of anonymous composite types is not implemented", .{})
+        else
+            reason.give(err, "42846", "cannot cast type {f} to {f}", .{
+                TypeName{ .target = typeOf(value) }, name,
+            }),
         error.InvalidSearchText => reason.give(err, "42601", "syntax error in {f}: \"{s}\"", .{
             name, if (value == .text) value.text else "",
         }),
@@ -40,6 +43,10 @@ pub fn tell(value: Value, target: Target, err: cast.Error) cast.Error {
             else => refuseLarge(err, value, target),
         },
     };
+}
+
+fn isAnonymous(target: Target) bool {
+    return target.column_type == .record and target.modifier.composite == null;
 }
 
 fn refuseText(err: cast.Error, text: []const u8, target: Target) cast.Error {
@@ -179,6 +186,11 @@ pub const TypeName = struct {
     pub fn format(self: TypeName, writer: *Writer) Writer.Error!void {
         if (self.target.modifier.enumeration) |enumeration| {
             try writer.writeAll(enumeration.name);
+            if (self.target.column_type == .array) try writer.writeAll("[]");
+            return;
+        }
+        if (self.target.modifier.composite) |composite| {
+            try writer.writeAll(composite.name);
             if (self.target.column_type == .array) try writer.writeAll("[]");
             return;
         }

@@ -27,6 +27,7 @@ const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
 const catalog_mod = @import("catalog.zig");
+const part_change = @import("part_change.zig");
 const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
@@ -1021,6 +1022,13 @@ fn sizeOfValue(data: []const u8, start: usize) !usize {
             }
             break :size size;
         },
+        0x15 => size: {
+            var size: usize = 5 + @as(usize, try readLength(data, start + 1));
+            const count = try readLength(data, start + size);
+            size += 4;
+            for (0..count) |_| size += try sizeOfValue(data, start + size);
+            break :size size;
+        },
         // The others need no memory.
         else => (try deserializeValue(Allocator.failing, data, start)).bytes_read,
     };
@@ -1348,8 +1356,18 @@ fn compareArrays(op: ast.BinaryOp, left: Value, right: Value) EvalError!bool {
 
 /// Two rows that are values, as in `NEW = OLD`. A NULL in them is equal to another NULL too.
 fn compareRecords(op: ast.BinaryOp, left: []const Value, right: []const Value) EvalError!bool {
-    if (left.len != right.len) return EvalError.TypeError;
-    for (left, right) |a, b| if (!isComparable(a, b)) return EvalError.TypeError;
+    if (left.len != right.len) {
+        const text = "cannot compare record types with different numbers of columns";
+        return reason.give(EvalError.TypeError, "42804", text, .{});
+    }
+    for (left, right, 1..) |a, b, number| if (!isComparable(a, b)) {
+        const text = "cannot compare dissimilar column types {f} and {f} at record column {d}";
+        return reason.give(EvalError.TypeError, "42804", text, .{
+            cast_failure.TypeName{ .target = cast_failure.typeOf(a) },
+            cast_failure.TypeName{ .target = cast_failure.typeOf(b) },
+            number,
+        });
+    };
     return holds(op, Value.compare(.{ .array = left }, .{ .array = right }));
 }
 
@@ -1822,8 +1840,8 @@ pub fn evalExpr(
             defer if (lent == null) array.free(allocator);
             return evalSubscript(io, allocator, array, subscript.places, row, catalog);
         },
-        .array_change => {
-            return evalArrayChange(io, allocator, expr, row, catalog);
+        .part_change => {
+            return evalPartChange(io, allocator, expr, row, catalog);
         },
 
         .any => |quantified| {
@@ -2049,25 +2067,6 @@ fn evalPlaces(
     return if (has_null) null else buffer[0..exprs.len];
 }
 
-/// What a column gets by `SET data['key'] = '1'`, where `document` is a JSONB or NULL.
-fn evalJsonChange(
-    io: Io,
-    gpa: Allocator,
-    expr: *const ast.Expr,
-    document: Value,
-    row: *const Row,
-    catalog: ?*Catalog,
-) EvalError!Value {
-    const change = expr.array_change;
-    const steps = try evalSteps(io, gpa, change.places, row, catalog);
-    defer (Value{ .array = steps }).free(gpa);
-    const written = try evalExpr(io, gpa, change.value, row, catalog);
-    defer written.free(gpa);
-    const new = try cast.cast(gpa, written, .{ .column_type = .jsonb }, .assignment);
-    defer new.free(gpa);
-    return json_part.set(gpa, document, steps, new);
-}
-
 /// The keys and the places for a part of a JSONB. The caller owns them.
 fn evalSteps(
     io: Io,
@@ -2089,38 +2088,44 @@ fn evalSteps(
     return steps;
 }
 
-/// What a column gets by `SET a[2] = 5`.
-noinline fn evalArrayChange(
+/// What a column gets by `SET a[2] = 5` or `SET home.city = 'x'`.
+noinline fn evalPartChange(
     io: Io,
     gpa: Allocator,
     expr: *const ast.Expr,
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Value {
-    const change = expr.array_change;
-    const array = try evalExpr(io, gpa, change.array, row, catalog);
-    defer array.free(gpa);
-    if (change.is_json) return evalJsonChange(io, gpa, expr, array, row, catalog);
-    const own: []const Value = switch (array) {
-        .null_value => &.{},
-        .array => |elements| elements,
-        else => return cast_failure.noSubscripts(@as(EvalError, EvalError.TypeError), array),
+    const change = &expr.part_change;
+    const whole = try evalExpr(io, gpa, change.whole, row, catalog);
+    defer whole.free(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try arena.alloc(part_change.Step, change.steps.len);
+    for (steps, change.steps) |*step, own| step.* = switch (own) {
+        .field => |field| .{ .field = .{ .name = field.name, .names = field.names } },
+        .elements => |exprs| .{ .elements = elements: {
+            const buffer = try arena.create([array_part.dimensions_max]array_part.Place);
+            break :elements try evalPlaces(io, arena, exprs, buffer, row, catalog) orelse {
+                const text = "array subscript in assignment must not be null";
+                return reason.give(@as(EvalError, EvalError.TypeError), "22004", text, .{});
+            };
+        } },
+        .keys => |exprs| .{ .keys = try evalSteps(io, arena, exprs, row, catalog) },
     };
-    var buffer: [array_part.dimensions_max]array_part.Place = undefined;
-    const places = try evalPlaces(io, gpa, change.places, &buffer, row, catalog) orelse {
-        const text = "array subscript in assignment must not be null";
-        return reason.give(@as(EvalError, EvalError.TypeError), "22004", text, .{});
+    const value = try evalExpr(io, arena, change.value, row, catalog);
+    const target: ?cast.Target = switch (steps[steps.len - 1]) {
+        .field => null,
+        .keys => .{ .column_type = .jsonb },
+        // The column knows the type of the elements, and gives it to all of them later.
+        .elements => |places| if (value == .text and array_part.hasSlice(places))
+            .{ .column_type = .array, .modifier = .{ .element = .text } }
+        else
+            null,
     };
-    const value = try evalExpr(io, gpa, change.value, row, catalog);
-    defer value.free(gpa);
-    if (value != .text or !array_part.hasSlice(places)) {
-        return .{ .array = try array_part.set(gpa, own, places, value) };
-    }
-    // The column knows the type of the elements, and gives it to all of them later.
-    const list: cast.Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
-    const texts = try cast.cast(gpa, value, list, .assignment);
-    defer texts.free(gpa);
-    return .{ .array = try array_part.set(gpa, own, places, texts) };
+    const new = if (target) |own| try cast.cast(arena, value, own, .assignment) else value;
+    return part_change.set(gpa, whole, steps, new);
 }
 
 /// The number of a subscript or of an offset. A decimal is rounded, as in PostgreSQL.

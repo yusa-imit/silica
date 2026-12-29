@@ -164,7 +164,7 @@ fn columnNames(arena: Allocator, relation: *const Relation) Allocator.Error![]co
             return names;
         },
         .system_view => |view| return view.columns,
-        .index, .sequence => return &.{},
+        .index, .sequence, .composite => return &.{},
     }
 }
 

@@ -135,8 +135,12 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
             try add(arena, &texts, parameter.default_sql, owner);
             try addType(arena, &texts, parameter.type, owner);
         }
-        if (function.result.kind == .value) {
-            try addType(arena, &texts, function.result.kind.value, owner);
+        switch (function.result.kind) {
+            .value => |target| try addType(arena, &texts, target, owner),
+            .row => |name| if (try catalog.findComposite(name)) |composite| {
+                try addType(arena, &texts, composite.target(), owner);
+            },
+            .record, .nothing, .trigger => {},
         }
     }
     return texts.items;

@@ -250,6 +250,7 @@ fn expanded(
     part: *const Parser.StarPart,
 ) Allocator.Error!?[]const u8 {
     if (star.columns.len == 0) return null;
+    if (star.row) |row| return try expandedRow(gpa, star, part, row);
     var text: std.ArrayList(u8) = .empty;
     if (part.is_table) try text.appendSlice(gpa, "SELECT ");
     // Of `t.*`, the text has the table and the point already.
@@ -278,6 +279,22 @@ fn expanded(
         try text.appendSlice(gpa, try written(gpa, column.name));
     }
     if (part.is_table) try text.appendSlice(gpa, " FROM");
+    return text.items;
+}
+
+/// `(p.home).*`, whose text has all before the star already.
+fn expandedRow(
+    gpa: Allocator,
+    star: *const typing.Uses.Star,
+    part: *const Parser.StarPart,
+    row: *const ast.Expr,
+) Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (star.columns, 0..) |*column, i| {
+        if (i > 0) try text.print(gpa, ", {s}", .{part.before});
+        try text.appendSlice(gpa, try written(gpa, column.name));
+    }
+    _ = row;
     return text.items;
 }
 

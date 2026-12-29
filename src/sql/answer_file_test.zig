@@ -411,3 +411,43 @@ test "calls that no function takes" {
 test "functions in places where they cannot be" {
     try expectAnswers("call_place");
 }
+
+test "composite types" {
+    try expectAnswers("composite");
+}
+
+test "changes of composite types" {
+    try expectAnswers("composite_type");
+}
+
+test "composite types in the system catalogs" {
+    try expectAnswers("composite_catalog");
+}
+
+test "composite types where a table is meant" {
+    try expectAnswers("composite_relation");
+}
+
+test "rows of a composite type in queries" {
+    try expectAnswers("composite_query");
+}
+
+test "unnest of rows with a composite type" {
+    try expectAnswers("composite_unnest");
+}
+
+test "changes in a part of a value" {
+    try expectAnswers("composite_part");
+}
+
+test "composite types in functions" {
+    try expectAnswers("composite_function");
+}
+
+test "places for rows of a composite type" {
+    try expectAnswers("composite_place");
+}
+
+test "columns of a composite type" {
+    try expectAnswers("composite_column");
+}

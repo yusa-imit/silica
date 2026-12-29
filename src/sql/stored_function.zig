@@ -280,11 +280,18 @@ fn finish(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
     try setParameters(arena, function);
     function.has_statements = switch (function.language) {
         .sql => function.result.is_set or function.givesRows() or
-            function.path != null or
+            function.path != null or takesRow(function) or
             sql_function.hasStatements(function.body, function.volatility),
         .plpgsql => true,
         .unknown => false,
     };
+}
+
+/// Whether a parameter has fields, which only the variables of `plpgsql.zig` have.
+fn takesRow(function: *const StoredFunction) bool {
+    return for (function.parameters) |*parameter| {
+        if (parameter.type.column_type == .record) break true;
+    } else false;
 }
 
 fn setParameters(arena: Allocator, function: *StoredFunction) Allocator.Error!void {

@@ -12,6 +12,8 @@ const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const Composite = @import("composite.zig").Composite;
+const composite_type = @import("composite_type.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const default_privilege = @import("default_privilege.zig");
@@ -28,14 +30,16 @@ const dump = @import("dump.zig");
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
-const Relabeled = alter_table.Relabeled;
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
 const stored_text = @import("stored_text.zig");
+const type_literal = @import("type_literal.zig");
+const TypeChange = @import("type_change.zig").TypeChange;
 const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
 
 pub fn create(db: *Database, stmt: *const ast.CreateTypeStmt) EngineError!void {
+    if (stmt.fields) |fields| return composite_type.create(db, stmt.name, fields);
     for (stmt.values, 0..) |label, i| {
         try checkLabel(db, label);
         for (stmt.values[0..i]) |other| if (std.mem.eql(u8, label, other)) {
@@ -60,11 +64,16 @@ fn checkLabel(db: *Database, label: []const u8) EngineError!void {
 pub fn checkNewName(db: *Database, name: []const u8) EngineError!void {
     const found = try relation.kindOf(db, name);
     if (relation.hasRowType(found)) return nameTaken(db, name);
-    return checkTableName(db, name);
+    return checkNoType(db, name);
 }
 
 /// Refuse the name for a new table or view, see `checkNewName`.
 pub fn checkTableName(db: *Database, name: []const u8) EngineError!void {
+    if (try relation.kindOf(db, name) == .@"composite type") return db.tableExists(name);
+    return checkNoType(db, name);
+}
+
+fn checkNoType(db: *Database, name: []const u8) EngineError!void {
     if (try exists(db, name) or try isOfExtension(db, name)) return nameTaken(db, name);
 }
 
@@ -74,11 +83,14 @@ fn isOfExtension(db: *Database, name: []const u8) EngineError!bool {
     return found != null;
 }
 
-/// Whether there is a type or a domain with the name.
+/// Whether CREATE TYPE or CREATE DOMAIN has made a type with the name.
 pub fn exists(db: *Database, name: []const u8) EngineError!bool {
-    const is_enum = db.catalog.enumTypeExists(name) catch |err| return Database.catalogError(err);
-    return is_enum or
-        db.catalog.domainExists(name) catch |err| return Database.catalogError(err);
+    for ([_]catalog.Catalog.EntryKind{ .type, .domain, .composite }) |kind| {
+        const is_there = db.catalog.hasEntry(kind, name) catch |err|
+            return Database.catalogError(err);
+        if (is_there) return true;
+    }
+    return false;
 }
 
 /// For a statement that names a type or a domain.
@@ -126,6 +138,14 @@ pub fn alter(
     arena: *ast.AstArena,
     stmt: *const ast.AlterTypeStmt,
 ) EngineError!void {
+    const composite = db.catalog.findComposite(stmt.name) catch |err|
+        return Database.catalogError(err);
+    if (composite) |own| return composite_type.alter(db, arena, own, stmt);
+    const changes_fields = stmt.action == .change_fields or stmt.action == .rename_field;
+    if (changes_fields and relation.hasRowType(try relation.kindOf(db, stmt.name))) {
+        const text = "\"{s}\" is not a composite type";
+        return db.refuse("42809", stmt.name, text, .{schema.ownName(stmt.name)});
+    }
     const enumeration = try open(db, stmt.name);
     switch (stmt.action) {
         .add_value => |*new| {
@@ -152,13 +172,17 @@ pub fn alter(
             if (enumeration.find(names.new_name) != null) return labelTaken(db, names.new_name);
             const labels = try arena.allocator().dupe(Label, enumeration.labels);
             labels[index].text = names.new_name;
-            const relabeled: Relabeled = .{ .old = enumeration, .new = labels };
-            try renameInTexts(db, arena, &relabeled, names.old_name);
+            const change: TypeChange = .{ .labels = .{ .old = enumeration, .new = labels } };
+            try type_literal.change(db, arena, &change, names.old_name);
             try replaceLabels(db, arena, enumeration, labels);
         },
         .rename => |new_name| try rename(db, arena, enumeration.name, new_name),
         .move_to => |new_name| if (!std.mem.eql(u8, enumeration.name, new_name)) {
             try rename(db, arena, enumeration.name, new_name);
+        },
+        .change_fields, .rename_field => {
+            const text = "type \"{s}\" is not a composite type";
+            return db.refuse("42809", stmt.name, text, .{stmt.name});
         },
     }
 }
@@ -205,13 +229,24 @@ fn replaceLabels(
     const columns = try dependents.columnsOf(db, arena.allocator(), enumeration.name, .values);
     db.catalog.storeEnumType(enumeration.name, labels) catch |err|
         return Database.catalogError(err);
+    const change: TypeChange = .{ .labels = .{ .old = enumeration, .new = labels } };
+    try changeRows(db, arena, columns, &change);
+}
+
+/// Changes the values of a type in the rows of all tables that have a column with them.
+pub fn changeRows(
+    db: *Database,
+    arena: *ast.AstArena,
+    columns: []const dependents.UsingColumn,
+    change: *const TypeChange,
+) EngineError!void {
     for (columns, 0..) |column, i| {
         db.catalog.dropColumnStats(column.table, column.name) catch |err|
             return Database.catalogError(err);
         if (i > 0 and std.mem.eql(u8, columns[i - 1].table, column.table)) continue;
         const table = try db.openTable(column.table);
         defer table.deinit(db.allocator);
-        try alter_table.relabel(db, arena, &table, .{ .old = enumeration, .new = labels });
+        try alter_table.changeOwnType(db, arena, &table, change);
     }
 }
 
@@ -232,12 +267,13 @@ pub fn rename(
             if (!std.mem.eql(u8, part.text, old_name)) continue;
             try changes.append(gpa, .{ .token = part.token, .text = shown });
         }
-        try replaceParts(db, gpa, text, changes.items);
+        try dependents.replaceParts(db, gpa, text, changes.items);
     }
 
     const columns = try dependents.columnsOf(db, gpa, old_name, .name);
     const domains = try dependents.domainsOf(db, gpa, old_name);
-    renameRecords(db, old_name, new_name, columns, domains) catch |err|
+    const rows = try dependents.compositesOf(db, gpa, old_name);
+    renameRecords(db, old_name, new_name, columns, domains, rows) catch |err|
         return Database.catalogError(err);
 }
 
@@ -247,15 +283,18 @@ fn renameRecords(
     new_name: []const u8,
     columns: []const dependents.UsingColumn,
     domains: []const *const Domain,
+    rows: []const *const Composite,
 ) !void {
     const own = &db.catalog;
     try own.moveDescription(
         &.{ .kind = .type, .name = old_name },
         &.{ .kind = .type, .name = new_name },
     );
-    const enumeration = try own.findEnumeration(old_name);
-    if (enumeration) |old| {
+    if (try own.findEnumeration(old_name)) |old| {
         try own.storeEnumType(new_name, old.labels);
+    } else if (try own.findComposite(old_name)) |old| {
+        try own.storeComposite(new_name, old.fields);
+        try own.moveColumnComments(old_name, new_name);
     } else {
         var domain = (try own.findDomain(old_name)).?.*;
         domain.name = new_name;
@@ -271,178 +310,31 @@ fn renameRecords(
         const table = try own.getTable(of.table);
         defer table.deinit(db.allocator);
         var column = table.columns[table.columnIndex(of.name).?];
-        column.modifier.enumeration = renamed.enumeration;
-        column.modifier.domain = renamed.domain;
+        column.modifier.setOwn(&renamed);
         try own.storeColumnEntries(of.table, &column);
     }
     for (domains) |of| {
         var domain = of.*;
-        domain.base.modifier.enumeration = renamed.enumeration;
-        domain.base.modifier.domain = renamed.domain;
+        domain.base.modifier.setOwn(&renamed);
         try own.storeDomain(&domain);
+    }
+    for (rows) |of| {
+        const fields = try db.allocator.dupe(Composite.Field, of.fields);
+        defer db.allocator.free(fields);
+        for (fields) |*field| {
+            const is_it = std.mem.eql(u8, field.type.modifier.typeName(), old_name);
+            if (is_it) field.type.modifier.setOwn(&renamed);
+        }
+        try own.storeComposite(of.name, fields);
     }
     try dropRecord(db, old_name);
 }
 
 fn dropRecord(db: *Database, name: []const u8) !void {
     if (try db.catalog.enumTypeExists(name)) return db.catalog.dropEnumType(name, false);
+    if (try db.catalog.hasEntry(.composite, name)) return db.catalog.dropComposite(name);
     try db.catalog.dropDomain(name);
 }
-
-fn replaceParts(
-    db: *Database,
-    arena: Allocator,
-    text: *const StoredText,
-    changes: []Change,
-) EngineError!void {
-    if (changes.len == 0) return;
-    switch (text.owner) {
-        .policy, .trigger, .function => {
-            const why = "{f} has the old name in its text, so it has to be dropped first";
-            return db.refuse("2BP01", "", why, .{text.owner});
-        },
-        else => {},
-    }
-    const sql = try stored_text.changed(arena, text.sql, changes);
-    stored_text.replace(&db.catalog, arena, text.owner, sql) catch |err|
-        return Database.catalogError(err);
-}
-
-/// Writes the new name of a label into the texts that have the old one as a value of the enum.
-fn renameInTexts(
-    db: *Database,
-    arena: *ast.AstArena,
-    relabeled: *const Relabeled,
-    old_label: []const u8,
-) EngineError!void {
-    const gpa = arena.allocator();
-    for (try dependents.allTexts(db, gpa)) |*text| {
-        const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
-        var changes: std.ArrayList(Change) = .empty;
-        switch (text.owner) {
-            // Their expressions read more than one row, so nobody looks at the types here.
-            .policy, .trigger, .function => for (parsed.parts.literals.items) |part| {
-                if (!std.mem.eql(u8, part.text, old_label)) continue;
-                try changes.append(gpa, .{ .token = part.token, .text = "" });
-            },
-            else => {
-                var found_values: std.ArrayList(Finder.Found) = .empty;
-                var is_out_of_memory = false;
-                try findValues(db, arena, text, &parsed, .{
-                    .arena = gpa,
-                    .relabeled = relabeled,
-                    .found = &found_values,
-                    .is_out_of_memory = &is_out_of_memory,
-                });
-                for (found_values.items) |found| for (parsed.parts.literals.items) |part| {
-                    const is_same = part.text.ptr == found.old.ptr and
-                        part.text.len == found.old.len;
-                    if (!is_same) continue;
-                    const new = try dump.quotedText(gpa, found.new);
-                    try changes.append(gpa, .{ .token = part.token, .text = new });
-                };
-            },
-        }
-        try replaceParts(db, gpa, text, changes.items);
-    }
-}
-
-/// Looks for texts that become values of the enum, once the types of a stored text are known.
-fn findValues(
-    db: *Database,
-    arena: *ast.AstArena,
-    text: *const StoredText,
-    parsed: *const stored_text.Parsed,
-    finder: Finder,
-) EngineError!void {
-    switch (text.owner) {
-        .view, .materialized_view => for (parsed.root.stmts) |stmt| {
-            const query: ast.Stmt = switch (stmt) {
-                .create_view => |view| .{ .select = view.select },
-                else => stmt,
-            };
-            // Nobody can read a view of tables that are not there any more.
-            const typed = db.typedStatement(arena, query) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return,
-            };
-            _ = rewrite.any(finder, ast.Stmt, typed);
-        },
-        .domain_default, .domain_check => {
-            const name = text.owner.domainName().?;
-            const found = db.catalog.findDomain(name) catch |err|
-                return Database.catalogError(err);
-            const base = found.?.base;
-            const columns = [_]catalog.ColumnInfo{domain_type.valueColumn(base)};
-            const table = domain_type.tableOf(&columns);
-            var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
-            if (text.owner == .domain_default) typed = try castTo(arena, typed, base);
-            _ = rewrite.any(finder, *const Expr, typed);
-        },
-        inline .default, .generated, .check, .index => |of| {
-            const table = try db.openTable(of.table);
-            defer table.deinit(db.allocator);
-            var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
-            if (text.owner == .default or text.owner == .generated) {
-                const column = &table.columns[table.columnIndex(of.name).?];
-                typed = try castTo(arena, typed, .ofColumn(column));
-            }
-            _ = rewrite.any(finder, *const Expr, typed);
-        },
-        .policy, .trigger, .function => unreachable,
-    }
-    if (finder.is_out_of_memory.*) return EngineError.OutOfMemory;
-}
-
-/// The value of a DEFAULT, if the type has an enumeration.
-fn castTo(
-    arena: *ast.AstArena,
-    expr: *const Expr,
-    target: cast.Target,
-) Allocator.Error!*const Expr {
-    if (target.modifier.enumeration == null) return expr;
-    const type_name = target.toAst().?;
-    return arena.create(Expr, .{ .cast = .{
-        .expr = expr,
-        .target_type = type_name.data_type,
-        .modifier = type_name.modifier,
-    } });
-}
-
-/// Collects the texts under a CAST to the enum or to an array of it.
-const Finder = struct {
-    arena: Allocator,
-    relabeled: *const Relabeled,
-    found: *std.ArrayList(Found),
-    is_out_of_memory: *bool,
-
-    const Found = struct { old: []const u8, new: []const u8 };
-
-    pub const enters_queries = true;
-
-    pub fn holds(self: Finder, expr: *const Expr) ?bool {
-        if (expr.* != .cast) return null;
-        const conversion = &expr.cast;
-        const enumeration = conversion.modifier.enumeration orelse return null;
-        if (!std.mem.eql(u8, enumeration.name, self.relabeled.old.name)) return null;
-        const inner = rewrite.bare(conversion.expr);
-        if (inner.* != .string_literal) return null;
-        const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
-        self.add(inner.string_literal, target) catch {
-            self.is_out_of_memory.* = true;
-        };
-        return null;
-    }
-
-    fn add(self: Finder, text: []const u8, target: cast.Target) Allocator.Error!void {
-        const old = cast.cast(self.arena, .{ .text = text }, target, .explicit) catch |err| {
-            return if (err == error.OutOfMemory) error.OutOfMemory; // It was no value before.
-        };
-        const new = try self.relabeled.value(self.arena, old);
-        const new_text = try cast.format(self.arena, new);
-        try self.found.append(self.arena, .{ .old = text, .new = new_text });
-    }
-};
 
 // ── DROP TYPE ──
 

@@ -104,7 +104,7 @@ test "casts" {
         .{ "SELECT m = x FROM t", "! 42883" },
         .{ "SELECT m = c FROM t", "! 42883" },
         .{ "SELECT m::text = c::text FROM t", "t" },
-        .{ "SELECT m::color FROM t", "! 42804" },
+        .{ "SELECT m::color FROM t", "! 42846" },
         .{ "SELECT m::text::color FROM t", "ok" },
         .{ "SELECT x::color FROM t", "! 22P02" },
         .{ "SELECT 1::mood", "! 42846" },

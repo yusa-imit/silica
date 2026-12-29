@@ -3074,7 +3074,7 @@ pub const Database = struct {
                 return self.refuse("42701", name, text, .{name});
             }
             try self.checkColumnName(name);
-            if (from.type.column_type == .record) {
+            if (from.type.column_type == .record and from.type.modifier.composite == null) {
                 const text = "column \"{s}\" has pseudo-type record";
                 return self.refuse("42P16", "", text, .{name});
             }
@@ -5589,6 +5589,8 @@ pub const Database = struct {
     ) EngineError!Value {
         return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |cast_error| {
             const err = evalError(cast_error);
+            // It says which part of the row is wrong.
+            if (value == .record and column.modifier.composite != null) return err;
             const name = column.name;
             if (err == error.OutOfMemory) return err;
             if (err != error.TypeMismatch) {
@@ -7741,6 +7743,14 @@ pub const Database = struct {
             return self.refuse("42809", name, text, .{schema_mod.ownName(name)});
         }
         if (system_catalog.has(name)) return relation.isOfSystem(self, name);
+        const kind = relation.kindOf(self, name) catch null;
+        if (relation.hasNoRows(kind)) {
+            const own = schema_mod.ownName(name);
+            const err = self.refuse("42809", own, "cannot open relation \"{s}\"", .{own});
+            const kinds = if (kind == .index) "indexes" else "composite types";
+            self.detail.explain("This operation is not supported for {s}.", .{kinds});
+            return err;
+        }
         const text = "relation \"{s}\" does not exist";
         return self.fail(EngineError.TableNotFound, name, text, .{schema_mod.asked(name)});
     }
@@ -9189,6 +9199,8 @@ pub const Database = struct {
                 .getTable = @ptrCast(&catalogGetTable),
                 .getColumnType = @ptrCast(&catalogGetColumnType),
                 .tableExists = @ptrCast(&catalogTableExists),
+                .hasNoRows = @ptrCast(&catalogHasNoRows),
+                .hasRowTypes = @ptrCast(&catalogHasRowTypes),
                 .findFunction = @ptrCast(&catalogFindFunction),
             },
         };
@@ -9214,6 +9226,15 @@ pub const Database = struct {
             if (std.mem.eql(u8, each.name, column)) return .ofColumn(each);
         }
         return null;
+    }
+
+    fn catalogHasRowTypes(self: *Database) bool {
+        return self.catalog.hasEntries(.composite) catch false;
+    }
+
+    fn catalogHasNoRows(self: *Database, name: []const u8) bool {
+        const kind = relation.kindOf(self, name) catch return false;
+        return relation.hasNoRows(kind);
     }
 
     /// A plan has the names of the columns, so its arena owns the result.

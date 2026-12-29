@@ -22,6 +22,7 @@ const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
 const domain_mod = @import("domain.zig");
+const Composite = @import("composite.zig").Composite;
 const Domain = domain_mod.Domain;
 const engine = @import("engine.zig");
 const rewrite = @import("rewrite.zig");
@@ -85,7 +86,8 @@ pub const Dump = struct {
                 try self.out.writeAll(";\n");
             },
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
-            .domain => for (try self.domains()) |domain| try self.writeDomain(domain),
+            .domain => try self.writeTypes(),
+            .composite => {}, // They come among the domains.
             .role => for (try self.entries(kind)) |entry| {
                 self.object = entry.name;
                 try privilege_dump.writeRole(self, entry.name);
@@ -846,6 +848,52 @@ pub const Dump = struct {
         try self.out.writeAll(");\n");
     }
 
+    /// The domains and the composite types, each after what it is made of.
+    fn writeTypes(self: *Dump) !void {
+        var done: std.StringHashMapUnmanaged(void) = .empty;
+        for (try self.domains()) |domain| try self.writeWithParts(&done, domain.target());
+        for (try self.entries(.composite)) |entry| {
+            self.object = entry.name;
+            const composite = try self.db.catalog.findComposite(entry.name) orelse continue;
+            try self.writeWithParts(&done, composite.target());
+        }
+    }
+
+    fn writeWithParts(
+        self: *Dump,
+        done: *std.StringHashMapUnmanaged(void),
+        target: cast.Target,
+    ) anyerror!void {
+        const modifier = &target.modifier;
+        if (modifier.domain == null and modifier.composite == null) return;
+        const known = try done.getOrPut(self.arena.allocator(), modifier.typeName());
+        if (known.found_existing) return;
+        if (modifier.domain) |domain| {
+            try self.writeWithParts(done, domain.base);
+            return self.writeDomain(domain);
+        }
+        const composite = modifier.composite.?;
+        for (composite.fields) |*field| try self.writeWithParts(done, field.type);
+        try self.writeComposite(composite);
+    }
+
+    fn writeComposite(self: *Dump, composite: *const Composite) !void {
+        self.object = composite.name;
+        try self.out.writeAll("\nCREATE TYPE ");
+        try self.writeFullName(composite.name);
+        try self.out.writeAll(" AS (");
+        for (composite.fields, 0..) |*field, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            try self.writeName(field.name);
+            try self.out.writeAll(" ");
+            try writeType(self.out, field.type);
+        }
+        try self.out.writeAll(");\n");
+        for (composite.fields) |*field| {
+            try self.writeComment("COLUMN", composite.name, field.name);
+        }
+    }
+
     /// The domains, each after the one that it is made of.
     fn domains(self: *Dump) ![]const *const Domain {
         const gpa = self.arena.allocator();
@@ -969,6 +1017,7 @@ pub const Dump = struct {
         self.object = name;
         const kind = (try self.db.catalog.getFunction(name)).result.kind;
         if (kind != .row) return null;
+        if (try self.db.catalog.hasEntry(.composite, kind.row)) return null;
         const is_view = try self.db.catalog.hasEntry(.materialized_view, kind.row);
         return if (is_view) .materialized_view else .table;
     }
@@ -1347,6 +1396,7 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
         },
         .@"enum" => try schema_mod.shown(modifier.enumeration.?.name).format(out),
+        .record => try schema_mod.shown(modifier.composite.?.name).format(out),
         .integer => if (target.objectType()) |object| {
             try writeUpper(out, @tagName(object));
         } else {
@@ -1774,6 +1824,31 @@ test "a dump keeps the comments" {
         \\CREATE TABLE "only" (LIKE a INCLUDING ALL EXCLUDING COMMENTS);
         \\INSERT INTO a DEFAULT VALUES;
         \\INSERT INTO z DEFAULT VALUES;
+        \\
+    );
+}
+
+test "a dump makes the composite types again, each after the ones inside it" {
+    try expectRoundTrip(
+        \\CREATE TYPE z_mood AS ENUM ('sad', 'it''s ok');
+        \\CREATE TYPE spot AS (lat REAL, "Long" DOUBLE PRECISION);
+        \\CREATE TYPE address AS (street VARCHAR(20), "the city" TEXT, at spot, spots spot[],
+        \\  mood z_mood, price NUMERIC(6,2));
+        \\CREATE DOMAIN home AS address CHECK ((VALUE)."the city" <> 'nowhere');
+        \\CREATE FUNCTION city(a address) RETURNS TEXT LANGUAGE sql AS 'SELECT a."the city"';
+        \\CREATE FUNCTION homes() RETURNS SETOF address LANGUAGE sql AS 'SELECT a FROM p';
+        \\CREATE TABLE p (id INTEGER PRIMARY KEY,
+        \\  a address DEFAULT '(d,e,,,sad,1)',
+        \\  others address[], h home, UNIQUE (a), CHECK ((a).price > 0));
+        \\CREATE INDEX by_city ON p (((a)."the city"));
+        \\CREATE VIEW v AS SELECT id, (a).*, (a).at.lat AS x FROM p;
+        \\COMMENT ON TYPE address IS 'where';
+        \\COMMENT ON COLUMN address."the city" IS 'its name';
+        \\INSERT INTO p (id) VALUES (1);
+        \\INSERT INTO p VALUES
+        \\  (2, ROW('it''s, "here"', ' b\', ROW(1.5, -2), '{"(1,2)",NULL}', 'it''s ok', 5),
+        \\  ARRAY[ROW('', NULL, NULL, '{}', NULL, 0.5)::address, NULL], '(a,b,,,,)'),
+        \\  (3, NULL, '{}', NULL);
         \\
     );
 }

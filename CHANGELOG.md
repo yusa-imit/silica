@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arrays, in PL/pgSQL with `FOREACH ... SLICE`, and in the binary format of the drivers. **Parts of arrays**:
   `tags[2:3]`, `(array_agg(name))[1:5]`, and `UPDATE t SET tags[1] = 'new'`. An index on arrays that hold other arrays,
   which only `ARRAY[a, b]` could make, needs a `REINDEX`.
+- **Composite types**: `CREATE TYPE address AS (street TEXT, city TEXT)` for columns, arrays, variables, and what a
+  function takes and returns. `(home).city`, `(home).*`, `UPDATE people SET home.city = 'Bern'`,
+  `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for
+  each field. `INSERT INTO t (tags[1], tags[2])` works too.
 - **`data['tags'][0]`** for a JSONB, and `UPDATE t SET data['tags'][0] = '"new"'`, also for variables in PL/pgSQL.
 - **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`. They know the
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.

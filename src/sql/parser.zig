@@ -166,6 +166,8 @@ pub const Parser = struct {
         place: usize,
         token: Token,
         is_table: bool = false,
+        /// What stands before the star.
+        before: []const u8 = "",
     };
 
     /// NATURAL JOIN.
@@ -1533,13 +1535,12 @@ pub const Parser = struct {
         var cols = std.ArrayListUnmanaged(ast.ResultColumn).empty;
         const stars_start = if (self.parts) |parts| parts.stars.items.len else 0;
         while (true) {
+            const start = self.peek();
             const column = try self.parseResultColumn();
-            try self.noteOutput(&column, cols.items.len);
-            if (column == .expr and column.expr.value.* == .field and
-                std.mem.eql(u8, column.expr.value.field.name, "*"))
-            {
+            try self.noteOutput(start, &column, cols.items.len);
+            const is_added = ast.isRowStar(column) and
                 try own_function.addFields(self, &cols, column.expr.value.field.row);
-            } else cols.append(a, column) catch return error.OutOfMemory;
+            if (!is_added) try cols.append(a, column);
             if (!self.match(.comma)) break;
         }
         const items = cols.toOwnedSlice(a) catch return error.OutOfMemory;
@@ -1551,14 +1552,22 @@ pub const Parser = struct {
     }
 
     /// `column` ends before the next token, and gets the place in its list.
-    fn noteOutput(self: *Parser, column: *const ast.ResultColumn, place: usize) Error!void {
+    fn noteOutput(
+        self: *Parser,
+        start: Token,
+        column: *const ast.ResultColumn,
+        place: usize,
+    ) Error!void {
         const parts = self.parts orelse return;
         const token = self.tokens[self.pos - 1];
+        if (column.* != .expr or ast.isRowStar(column.*)) return parts.stars.append(parts.gpa, .{
+            .items = &.{},
+            .place = place,
+            .token = token,
+            .before = self.source[start.start..token.start],
+        });
         switch (column.*) {
-            .all_columns, .table_all_columns => {
-                const star: StarPart = .{ .items = &.{}, .place = place, .token = token };
-                try parts.stars.append(parts.gpa, star);
-            },
+            .all_columns, .table_all_columns => unreachable,
             .expr => |*own| if (own.alias == null) {
                 try parts.outputs.append(parts.gpa, .{ .value = own.value, .token = token });
             },
@@ -2363,13 +2372,15 @@ pub const Parser = struct {
         const alias = if (self.match(.kw_as)) try self.expectIdentifier() else table.alias;
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
-        var columns = if (has_columns) try self.parseColumnNames() else null;
+        const parts = if (has_columns) try self.parseInsertedColumns() else null;
+        var columns = if (parts) |own| own.columns else null;
         const overriding = try self.parseOverriding();
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
         var query: ?*const ast.SelectStmt = null;
         // VALUES can have DEFAULT here, so it is no query.
         if (!self.check(.kw_values) and try self.peekIsQuery()) {
             query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+            if (parts) |own| query = try self.insertedQuery(&own, query.?);
         } else if (columns == null and self.match(.kw_default)) {
             // One row without any value of its own.
             _ = try self.expect(.kw_values);
@@ -2378,7 +2389,12 @@ pub const Parser = struct {
         } else {
             _ = try self.expect(.kw_values);
             while (true) {
-                try rows.append(a, try self.parseInsertRow());
+                const start = self.peek();
+                const row = try self.parseInsertRow();
+                try rows.append(a, if (parts) |own|
+                    try self.insertedRow(start, &own, row)
+                else
+                    row);
                 if (!self.match(.comma)) break;
             }
         }
@@ -2442,6 +2458,85 @@ pub const Parser = struct {
             .on_conflict = on_conflict,
             .returning = returning,
         };
+    }
+
+    /// What gets the values of a new row.
+    const Inserted = struct {
+        columns: []const []const u8,
+        /// `home.city` or `list[1]` among the columns. Empty if there is nothing like that.
+        parts: []const Assigned,
+    };
+
+    fn parseInsertedColumns(self: *Parser) Error!Inserted {
+        _ = try self.expect(.left_paren);
+        var parts: std.ArrayList(Assigned) = .empty;
+        var columns: std.ArrayList([]const u8) = .empty;
+        var has_parts = false;
+        while (true) {
+            const part = try self.parseAssigned(null);
+            const is_there = part.steps.len > 0 and for (parts.items) |*other| {
+                if (other.steps.len > 0 and std.mem.eql(u8, other.column, part.column)) break true;
+            } else false;
+            if (part.steps.len > 0) has_parts = true;
+            try parts.append(self.alloc(), part);
+            if (!is_there) try columns.append(self.alloc(), part.column);
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return .{ .columns = columns.items, .parts = if (has_parts) parts.items else &.{} };
+    }
+
+    /// The values of the columns, where one can be made of several.
+    fn insertedRow(
+        self: *Parser,
+        start: Token,
+        to: *const Inserted,
+        row: []const *const ast.Expr,
+    ) Error![]const *const ast.Expr {
+        if (to.parts.len == 0) return row;
+        if (row.len != to.parts.len) {
+            const text = "INSERT has more {s} than {s}";
+            const has_more = row.len > to.parts.len;
+            return self.refuse(start, syntax_error, text, .{
+                if (has_more) "expressions" else "target columns",
+                if (has_more) "target columns" else "expressions",
+            });
+        }
+        var assignments: std.ArrayList(ast.Assignment) = .empty;
+        for (to.parts, row) |part, value| try self.assign(&assignments, part, value);
+        const values = try self.alloc().alloc(*const ast.Expr, assignments.items.len);
+        for (values, assignments.items) |*value, *assignment| value.* = assignment.value;
+        return values;
+    }
+
+    /// `SELECT q.a, (NULL with q.b in its field) FROM (query) AS q (a, b)`
+    fn insertedQuery(
+        self: *Parser,
+        to: *const Inserted,
+        query: *const ast.SelectStmt,
+    ) Error!*const ast.SelectStmt {
+        if (to.parts.len == 0) return query;
+        const name = try self.unnamed();
+        const names = try self.alloc().alloc([]const u8, to.parts.len);
+        var assignments: std.ArrayList(ast.Assignment) = .empty;
+        for (names, to.parts) |*column, part| {
+            column.* = try self.unnamed();
+            const value: ast.Expr = .{ .column_ref = .{ .prefix = name, .name = column.* } };
+            try self.assign(&assignments, part, try self.arena.create(ast.Expr, value));
+        }
+        const items = try self.alloc().alloc(ast.ResultColumn, assignments.items.len);
+        for (items, assignments.items) |*item, *assignment| {
+            item.* = .{ .expr = .{ .value = assignment.value, .alias = assignment.column } };
+        }
+        return self.arena.create(ast.SelectStmt, .{
+            .columns = items,
+            .from = try self.arena.create(ast.TableRef, .{ .subquery = .{
+                .select = query,
+                .alias = name,
+                .column_names = names,
+                .names_all = true,
+            } }),
+        });
     }
 
     /// `(a, b)`, or null if there is no parenthesis.
@@ -2537,22 +2632,37 @@ pub const Parser = struct {
         }
     }
 
-    /// What gets a value: a column, or a part of the array in it.
+    /// What gets a value: a column, or a part of the array or the row in it.
     const Assigned = struct {
         column: []const u8,
-        array: *const ast.Expr,
-        places: []const ast.ArrayPlace,
+        /// The value of the column so far.
+        whole: *const ast.Expr,
+        steps: []const ast.PartStep,
         token: Token,
     };
 
-    fn parseAssigned(self: *Parser, target: []const u8) Error!Assigned {
+    /// `target` is null for a new row, which has no values so far.
+    fn parseAssigned(self: *Parser, target: ?[]const u8) Error!Assigned {
         const token = self.peek();
         const column = try self.expectIdentifier();
-        const name: ast.Name = .{ .prefix = target, .name = column };
+        const whole: ast.Expr = if (target) |table|
+            .{ .column_ref = .{ .prefix = table, .name = column } }
+        else
+            .null_literal;
+        var steps: std.ArrayList(ast.PartStep) = .empty;
+        while (true) {
+            if (self.match(.dot)) {
+                const name = try self.expectIdentifier();
+                try steps.append(self.alloc(), .{ .field = .{ .name = name } });
+            } else if (self.check(.left_bracket)) {
+                const places = try self.parseArrayPlaces();
+                try steps.append(self.alloc(), .{ .elements = places });
+            } else break;
+        }
         return .{
             .column = column,
-            .array = try self.arena.create(ast.Expr, .{ .column_ref = name }),
-            .places = try self.parseArrayPlaces(),
+            .whole = try self.arena.create(ast.Expr, whole),
+            .steps = steps.items,
             .token = token,
         };
     }
@@ -2564,20 +2674,22 @@ pub const Parser = struct {
         place: Assigned,
         value: *const ast.Expr,
     ) Error!void {
-        if (place.places.len == 0) {
+        if (place.steps.len == 0) {
             return assignments.append(self.alloc(), .{ .column = place.column, .value = value });
         }
         if (value.* == .column_default) {
-            const text = "cannot set an array element to DEFAULT";
-            return self.refuse(place.token, "0A000", text, .{});
+            const is_field = place.steps[0] == .field;
+            return self.refuse(place.token, "0A000", "cannot set {s} to DEFAULT", .{
+                if (is_field) "a subfield" else "an array element",
+            });
         }
         const before: ?*ast.Assignment = for (assignments.items) |*other| {
-            const is_part = other.value.* == .array_change;
+            const is_part = other.value.* == .part_change;
             if (is_part and std.mem.eql(u8, other.column, place.column)) break other;
         } else null;
-        const change = try self.arena.create(ast.Expr, .{ .array_change = .{
-            .array = if (before) |other| other.value else place.array,
-            .places = place.places,
+        const change = try self.arena.create(ast.Expr, .{ .part_change = .{
+            .whole = if (before) |other| other.value else place.whole,
+            .steps = place.steps,
             .value = value,
         } });
         if (before) |other| {
@@ -2632,8 +2744,8 @@ pub const Parser = struct {
         const name = try self.unnamed();
         const columns = try self.alloc().alloc([]const u8, places.len);
         for (columns, places) |*column, place| {
-            // Two parts of an array need names of their own.
-            column.* = if (place.places.len > 0) try self.unnamed() else place.column;
+            // Two parts of a value need names of their own.
+            column.* = if (place.steps.len > 0) try self.unnamed() else place.column;
         }
         const row = try self.arena.create(ast.TableRef, .{ .subquery = .{
             .select = try self.arena.create(ast.SelectStmt, query),
@@ -2770,17 +2882,19 @@ pub const Parser = struct {
             try self.addError(self.peek(), text);
             return error.ParseFailed;
         }
-        const columns = try self.parseColumnNames();
-        if (columns == null and self.match(.kw_default)) {
+        const parts = if (self.check(.left_paren)) try self.parseInsertedColumns() else null;
+        if (parts == null and self.match(.kw_default)) {
             _ = try self.expect(.kw_values);
             return .{ .insert = .{ .columns = &.{}, .values = &.{} } };
         }
         const overriding = try self.parseOverriding();
         _ = try self.expect(.kw_values);
+        const start = self.peek();
+        const row = try self.parseInsertRow();
         return .{ .insert = .{
-            .columns = columns,
+            .columns = if (parts) |own| own.columns else null,
             .overriding = overriding,
-            .values = try self.parseInsertRow(),
+            .values = if (parts) |own| try self.insertedRow(start, &own, row) else row,
         } };
     }
 
@@ -3199,7 +3313,7 @@ pub const Parser = struct {
         if (data_type == .type_array and !is_domain) return .{ .data_type = .type_array };
 
         if (self.check(.left_paren)) {
-            if (data_type == .type_enum or is_domain) {
+            if (data_type == .type_enum or data_type == .type_composite or is_domain) {
                 const text = "type modifier is not allowed for type \"{s}\"";
                 return self.refuse(start, syntax_error, text, .{self.nameOf(start)});
             }
@@ -3472,6 +3586,10 @@ pub const Parser = struct {
         const found = catalog.findEnumeration(name) catch |err| return ownTypeError(err);
         if (found) |enumeration| {
             return .{ .data_type = .type_enum, .modifier = .{ .enumeration = enumeration } };
+        }
+        const row = catalog.findComposite(name) catch |err| return ownTypeError(err);
+        if (row) |composite| {
+            return .{ .data_type = .type_composite, .modifier = .{ .composite = composite } };
         }
         const own = catalog.findDomain(name) catch |err| return ownTypeError(err);
         const domain = own orelse {
@@ -4210,6 +4328,10 @@ pub const Parser = struct {
 
     fn parseTypeAction(self: *Parser, name: []const u8) Error!ast.AlterTypeStmt.Action {
         if (try self.matchNewSchema(name)) |new_name| return .{ .move_to = new_name };
+        const starts_change = self.check(.kw_add) or self.check(.kw_drop) or self.check(.kw_alter);
+        if (starts_change and self.wordsAhead(&.{"attribute"}, 1)) {
+            return .{ .change_fields = try self.parseFieldChanges() };
+        }
         if (self.match(.kw_add)) {
             try self.expectWord("value");
             const if_not_exists = try self.matchIfNotExists();
@@ -4227,6 +4349,13 @@ pub const Parser = struct {
         }
         _ = try self.expect(.kw_rename);
         if (self.match(.kw_to)) return .{ .rename = try self.expectNameBeside(name) };
+        if (self.matchWord("attribute")) {
+            const old_name = try self.expectIdentifier();
+            _ = try self.expect(.kw_to);
+            const new_name = try self.expectIdentifier();
+            _ = self.matchCascade();
+            return .{ .rename_field = .{ .old_name = old_name, .new_name = new_name } };
+        }
         try self.expectWord("value");
         const old_label = try self.expectLabel();
         _ = try self.expect(.kw_to);
@@ -4234,6 +4363,37 @@ pub const Parser = struct {
             .old_name = old_label,
             .new_name = try self.expectLabel(),
         } };
+    }
+
+    /// ADD, DROP and ALTER ATTRIBUTE of a composite type.
+    fn parseFieldChanges(self: *Parser) Error![]const ast.AlterTypeStmt.FieldChange {
+        var changes: std.ArrayList(ast.AlterTypeStmt.FieldChange) = .empty;
+        while (true) {
+            const verb = self.advance().type;
+            try self.expectWord("attribute");
+            const change: ast.AlterTypeStmt.FieldChange = switch (verb) {
+                .kw_add => .{ .add = try self.parseNamedType() },
+                .kw_drop => .{ .drop = .{
+                    .if_exists = try self.matchIfExists(),
+                    .name = try self.expectIdentifier(),
+                    .cascade = self.matchCascade(),
+                } },
+                .kw_alter => retype: {
+                    const name = try self.expectIdentifier();
+                    if (self.match(.kw_set)) try self.expectWord("data");
+                    _ = try self.expect(.kw_type);
+                    const type_name = try self.parseTypeOfValues("expected the new type");
+                    break :retype .{ .retype = .{ .name = name, .type = type_name } };
+                },
+                else => {
+                    try self.addError(self.peek(), "expected ADD, DROP or ALTER ATTRIBUTE");
+                    return error.ParseFailed;
+                },
+            };
+            if (verb != .kw_drop) _ = self.matchCascade();
+            try changes.append(self.alloc(), change);
+            if (!self.match(.comma)) return changes.items;
+        }
     }
 
     fn expectLabel(self: *Parser) Error![]const u8 {
@@ -4988,6 +5148,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_type);
         const name = try self.expectNewName();
         _ = try self.expect(.kw_as);
+        if (self.match(.left_paren)) return .{ .name = name, .fields = try self.parseFields() };
         _ = try self.expect(.kw_enum);
         _ = try self.expect(.left_paren);
 
@@ -5008,16 +5169,34 @@ pub const Parser = struct {
         return .{ .name = name, .values = values.toOwnedSlice(a) catch return error.OutOfMemory };
     }
 
-    // ── CREATE DOMAIN / ALTER DOMAIN ──
+    /// The fields of a composite type. It can have none.
+    fn parseFields(self: *Parser) Error![]const ast.NamedType {
+        var fields: std.ArrayList(ast.NamedType) = .empty;
+        while (!self.check(.right_paren) or fields.items.len > 0) {
+            const start = self.peek();
+            const field = try self.parseNamedType();
+            for (fields.items) |*other| if (std.mem.eql(u8, other.name, field.name)) {
+                const text = "column \"{s}\" specified more than once";
+                return self.refuse(start, "42701", text, .{field.name});
+            };
+            try fields.append(self.alloc(), field);
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return fields.items;
+    }
 
-    fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
-        _ = try self.expect(.kw_domain);
-        const name = try self.expectNewName();
-        _ = self.match(.kw_as);
+    fn parseNamedType(self: *Parser) Error!ast.NamedType {
+        const name = try self.expectIdentifier();
+        const type_name = try self.parseTypeOfValues("expected the type of the field");
+        return .{ .name = name, .type = type_name };
+    }
+
+    /// A type that values can have. SERIAL is only one for the column of a table.
+    fn parseTypeOfValues(self: *Parser, missing: []const u8) Error!ast.TypeName {
         const start = self.peek();
-        const base = try self.parseTypeName() orelse
-            return self.noType("expected the type of the domain");
-        switch (base.data_type) {
+        const found = try self.parseTypeName() orelse return self.noType(missing);
+        switch (found.data_type) {
             .type_serial, .type_bigserial, .type_smallserial => {
                 const text = "type \"{s}\" does not exist";
                 return self.refuse(start, "42704", text, .{self.nameOf(start)});
@@ -5025,6 +5204,16 @@ pub const Parser = struct {
             else => {},
         }
         if (self.matchWord("collate")) try self.parseCollation();
+        return found;
+    }
+
+    // ── CREATE DOMAIN / ALTER DOMAIN ──
+
+    fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
+        _ = try self.expect(.kw_domain);
+        const name = try self.expectNewName();
+        _ = self.match(.kw_as);
+        const base = try self.parseTypeOfValues("expected the type of the domain");
         return .{
             .name = name,
             .base = base,
@@ -5373,7 +5562,11 @@ pub const Parser = struct {
         else if (self.matchWord("record"))
             .record
         else if (try self.parseTypeOfColumn() orelse try self.parseTypeName()) |own|
-            .{ .value = own }
+            // The rows of a composite type are like those of a table.
+            if (own.data_type == .type_composite)
+                .{ .row = own.modifier.composite.?.name }
+            else
+                .{ .value = own }
         else
             .{ .row = try self.parseRowType() orelse
                 return self.noType("expected return type after RETURNS") };
@@ -6405,6 +6598,16 @@ pub const Parser = struct {
 
     // ── Expression parser (Pratt / precedence climbing) ──────────
 
+    /// Whether a field of the value can be named without parentheses around it: `(home).at.lat`,
+    /// `homes[1].city` and `$1.city`.
+    fn canHaveField(value: *const ast.Expr) bool {
+        return switch (value.*) {
+            .field, .array_subscript, .bind_parameter => true,
+            .column_ref => |name| name.is_field,
+            else => false,
+        };
+    }
+
     /// A value with what binds closer than any operator: `value[index]` and `value::type`.
     fn parsePostfix(self: *Parser) Error!*const ast.Expr {
         var value = if (self.typedTextAhead())
@@ -6417,6 +6620,9 @@ pub const Parser = struct {
                     .array = value,
                     .places = try self.parseArrayPlaces(),
                 } });
+                try self.addLevels(1);
+            } else if (self.check(.dot) and canHaveField(value)) {
+                value = try self.parseField(value);
                 try self.addLevels(1);
             } else if (self.match(.type_cast)) {
                 const target = try self.parseTypeName() orelse
@@ -6866,10 +7072,8 @@ pub const Parser = struct {
                         ast.SelectStmt,
                         sel,
                     ) catch return error.OutOfMemory;
-                    return self.arena.create(
-                        ast.Expr,
-                        .{ .subquery = sel_ptr },
-                    ) catch return error.OutOfMemory;
+                    const query = try self.arena.create(ast.Expr, .{ .subquery = sel_ptr });
+                    return if (self.check(.dot)) self.parseField(query) else query;
                 }
                 const inner = try self.parseExpr(0);
                 // (e1, e2, ...) → row_constructor; (e) → paren

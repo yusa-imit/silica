@@ -9,6 +9,7 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Target = cast.Target;
 const Catalog = @import("catalog.zig").Catalog;
+const Composite = @import("composite.zig").Composite;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -58,11 +59,15 @@ pub fn columnsOf(
     }
 }
 
+/// The columns of a table, or of a composite type.
 fn columnsOfTable(
     catalog: *Catalog,
     arena: Allocator,
     name: []const u8,
 ) ColumnsError![]const typing.Column {
+    const composite = catalog.findComposite(name) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+    if (composite) |own| return columnsOfType(arena, own);
     const table = catalog.getTable(name) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TableNotFound => error.TableNotFound,
@@ -72,6 +77,17 @@ fn columnsOfTable(
     const columns = try arena.alloc(typing.Column, table.columns.len);
     for (columns, table.columns) |*to, *column| {
         to.* = .{ .name = try arena.dupe(u8, column.name), .type = .ofColumn(column) };
+    }
+    return columns;
+}
+
+pub fn columnsOfType(
+    arena: Allocator,
+    composite: *const Composite,
+) Allocator.Error![]const typing.Column {
+    const columns = try arena.alloc(typing.Column, composite.fields.len);
+    for (columns, composite.fields) |*to, *field| {
+        to.* = .{ .name = field.name, .type = field.type };
     }
     return columns;
 }

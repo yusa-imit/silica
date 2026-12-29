@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const composite_mod = @import("composite.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
@@ -82,6 +83,7 @@ pub const Target = struct {
                     target.modifier.precision,
                 .scale = target.modifier.scale,
                 .enumeration = target.modifier.enumeration,
+                .composite = target.modifier.composite,
             },
         };
     }
@@ -98,6 +100,13 @@ pub const Target = struct {
     pub fn isOtherEnum(a: Target, b: Target) bool {
         const left = a.modifier.enumeration orelse return false;
         const right = b.modifier.enumeration orelse return false;
+        return !std.mem.eql(u8, left.name, right.name);
+    }
+
+    /// As `isOtherEnum`, also for the types of rows. These can be compared all the same.
+    pub fn isOtherOwn(a: Target, b: Target) bool {
+        const left = a.modifier.composite orelse return a.isOtherEnum(b);
+        const right = b.modifier.composite orelse return false;
         return !std.mem.eql(u8, left.name, right.name);
     }
 
@@ -142,7 +151,8 @@ pub const Target = struct {
 
     fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
-            .untyped, .record => null,
+            .untyped => null,
+            .record => if (modifier.composite != null) .type_composite else null,
             .integer => switch (modifier.precision) {
                 0 => .type_bigint,
                 2 => .type_smallint,
@@ -236,7 +246,9 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
         } },
         .array => .{ .array = try toArray(gpa, value, target.element(), context) },
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
-        .record => if (value == .record) try value.dupe(gpa) else return Error.TypeError,
+        .record => if (target.modifier.composite) |composite|
+            .{ .record = try composite_mod.convert(gpa, value, composite, context) }
+        else if (value == .record) try value.dupe(gpa) else return Error.TypeError,
         .json => .{ .json = try toJson(gpa, value, context) },
         .jsonpath => .{ .jsonpath = switch (value) {
             .text => |text| try json_path.normalized(gpa, text),
@@ -257,7 +269,7 @@ pub fn isAssignable(from: Target, to: Target) bool {
     if (old == .array and to.column_type == .array) {
         return isAssignable(from.element(), to.element());
     }
-    if (old == to.column_type) return !from.isOtherEnum(to);
+    if (old == to.column_type) return !from.isOtherOwn(to);
     return switch (to.column_type) {
         .text, .citext => true,
         .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
@@ -1675,7 +1687,9 @@ pub fn columnToExpr(
     value: Value,
     column: Target,
 ) error{OutOfMemory}!ast.Expr {
-    if (value == .null_value or column.modifier.enumeration == null) return toExpr(arena, value);
+    const modifier = &column.modifier;
+    const has_own_type = modifier.enumeration != null or modifier.composite != null;
+    if (value == .null_value or !has_own_type) return toExpr(arena, value);
     const text = try arena.create(ast.Expr);
     text.* = .{ .string_literal = try format(arena, value) };
     const target = column.toAst().?;

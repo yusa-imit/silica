@@ -175,9 +175,7 @@ pub fn checkField(
 ) Parser.Error!void {
     const columns = try fieldsOf(parser, row);
     if (std.mem.eql(u8, name, "*")) {
-        if (columns != null or parser.names_own_type and parser.catalog == null) return;
-        const text = "the columns of the row before .* are not known";
-        return parser.refuse(start, "0A000", text, .{});
+        return; // `typing.zig` has the columns of the others.
     }
     for (columns orelse return) |*column| if (std.mem.eql(u8, column.name, name)) return;
     if (try find(parser, row.function_call.name)) |function| if (function.result.kind == .row) {
@@ -188,18 +186,19 @@ pub fn checkField(
     return parser.refuse(start, "42703", text, .{name});
 }
 
-/// `(f(1)).*` is `(f(1)).a, (f(1)).b`.
+/// `(f(1)).*` is `(f(1)).a, (f(1)).b`. False if the row is another one.
 pub fn addFields(
     parser: *Parser,
     results: *std.ArrayListUnmanaged(ast.ResultColumn),
     row: *const Expr,
-) Parser.Error!void {
+) Parser.Error!bool {
     const arena = parser.arena.allocator();
-    for (try fieldsOf(parser, row) orelse &.{}) |*column| {
+    for (try fieldsOf(parser, row) orelse return false) |*column| {
         const field: Expr = .{ .field = .{ .row = row, .name = column.name } };
         const value = try parser.arena.create(Expr, field);
         try results.append(arena, .{ .expr = .{ .value = value } });
     }
+    return true;
 }
 
 fn fieldsOf(parser: *Parser, row: *const Expr) Parser.Error!?[]const typing.Column {

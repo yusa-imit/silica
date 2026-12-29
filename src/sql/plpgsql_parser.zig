@@ -524,7 +524,8 @@ pub const Reader = struct {
         }
     }
 
-    /// `name`, `label.name`, `record.field` or `label.record.field`, with `[1]` behind it.
+    /// `name`, `label.name`, `record.field` or `label.record.field`, with `[1]` or `.field` behind
+    /// it.
     fn readPlace(self: *Reader) Error!Place {
         const sql = &self.sql;
         const token = sql.peek();
@@ -532,18 +533,29 @@ pub const Reader = struct {
         var place: Place = undefined;
         if (self.scope.find("", first)) |variable| {
             place = .{ .variable = variable };
-            if (sql.match(.dot)) place.field = try sql.expectIdentifier();
         } else if (sql.match(.dot)) {
             const name = try sql.expectIdentifier();
             const variable = self.scope.find(first, name) orelse return self.unknown(token);
             place = .{ .variable = variable };
-            if (sql.match(.dot)) place.field = try sql.expectIdentifier();
         } else return self.unknown(token);
-        place.subscripts = try self.readSubscripts();
+        place.steps = try self.readSteps();
         const variable = &self.variables.items[place.variable];
         if (!variable.is_constant) return place;
         const text = "variable \"{s}\" is declared CONSTANT";
         return sql.refuse(token, "22005", text, .{variable.name});
+    }
+
+    fn readSteps(self: *Reader) Error![]const tree.Step {
+        var steps: std.ArrayList(tree.Step) = .empty;
+        while (true) {
+            if (self.sql.match(.dot)) {
+                try steps.append(self.arena, .{ .field = try self.sql.expectIdentifier() });
+                continue;
+            }
+            const subscripts = try self.readSubscripts();
+            if (subscripts.len == 0) return steps.items;
+            try steps.append(self.arena, .{ .subscripts = subscripts });
+        }
     }
 
     fn readSubscripts(self: *Reader) Error![]const tree.Subscript {

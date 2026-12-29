@@ -89,10 +89,14 @@ pub const Sql = struct {
 /// What gets a value.
 pub const Place = struct {
     variable: u32,
+    /// What leads to a part of the variable: `home.city` or `list[1]`.
+    steps: []const Step = &.{},
+};
+
+pub const Step = union(enum) {
     /// One of the columns of a record.
-    field: ?[]const u8 = null,
-    /// `list[1]`
-    subscripts: []const Subscript = &.{},
+    field: []const u8,
+    subscripts: []const Subscript,
 };
 
 /// One of the subscripts in `a[1][2] := 5` or `a[2:3] := '{5,6}'`.

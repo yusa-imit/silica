@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const catalog = @import("catalog.zig");
 const Domain = @import("domain.zig").Domain;
+const Composite = @import("composite.zig").Composite;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -55,6 +56,8 @@ pub const DataType = enum {
     type_tsquery,
     /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
     type_enum,
+    /// The type of a row that CREATE TYPE has made, see `TypeModifier.composite`.
+    type_composite,
     type_integer,
     type_smallint,
     type_smallserial,
@@ -94,6 +97,7 @@ pub const TypeModifier = struct {
     enumeration: ?*const Enumeration = null,
     /// The domain that is named. The rest is the type of its values.
     domain: ?*const Domain = null,
+    composite: ?*const Composite = null,
 };
 
 pub const TypeName = struct {
@@ -347,6 +351,12 @@ pub const ResultColumn = union(enum) {
     },
 };
 
+/// Whether the column is `(expression).*`, the fields of a row.
+pub fn isRowStar(column: ResultColumn) bool {
+    if (column != .expr or column.expr.value.* != .field) return false;
+    return std.mem.eql(u8, column.expr.value.field.name, "*");
+}
+
 /// The name of a result column that has no alias.
 pub fn outputName(expr: *const Expr) []const u8 {
     return ownName(expr) orelse switch (expr.*) {
@@ -416,6 +426,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
             schema.ownName(found.name)
         else
             "enum",
+        .type_composite => if (conversion.modifier.composite) |found|
+            schema.ownName(found.name)
+        else
+            "record",
         else => |other| @tagName(other)["type_".len..],
     };
 }
@@ -568,13 +582,11 @@ pub const Expr = union(enum) {
         array: *const Expr,
         places: []const ArrayPlace,
     },
-    /// The array with a new value in a part of it, for `SET a[2] = 5`.
-    array_change: struct {
-        array: *const Expr,
-        places: []const ArrayPlace,
+    /// The value with a new one in a part of it, for `SET a[2] = 5` and `SET home.city = 'x'`.
+    part_change: struct {
+        whole: *const Expr,
+        steps: []const PartStep,
         value: *const Expr,
-        /// Whether it is a JSONB, for which `typing.zig` looks. A NULL does not say.
-        is_json: bool = false,
     },
     /// expr op ANY(array) — true if comparison holds for any array element
     any: struct {
@@ -1077,6 +1089,18 @@ pub const ArrayPlace = struct {
     is_slice: bool = false,
 };
 
+/// What leads from a value to a part of it.
+pub const PartStep = union(enum) {
+    field: struct {
+        name: []const u8,
+        /// The names of all fields as a `Record` has them, from `typing.zig`.
+        names: []const u8 = "",
+    },
+    elements: []const ArrayPlace,
+    /// The steps in a JSONB, which `typing.zig` tells from the places in an array.
+    keys: []const ArrayPlace,
+};
+
 pub const Assignment = struct {
     column: []const u8,
     value: *const Expr,
@@ -1199,7 +1223,8 @@ pub const IndexItem = struct {
     pub fn column(self: *const IndexItem) ?[]const u8 {
         var inner = self.expr;
         while (inner.* == .paren) inner = inner.paren;
-        return if (inner.* == .column_ref) inner.column_ref.name else null;
+        const is_column = inner.* == .column_ref and !inner.column_ref.is_field;
+        return if (is_column) inner.column_ref.name else null;
     }
 };
 
@@ -1450,14 +1475,19 @@ pub const SchemaStmt = union(enum) {
     drop: DropStmt,
 };
 
-/// CREATE TYPE AS ENUM statement.
+/// CREATE TYPE AS ENUM, or CREATE TYPE AS with the fields of a row.
 pub const CreateTypeStmt = struct {
     name: []const u8,
     /// The labels of an ENUM.
-    values: []const []const u8,
+    values: []const []const u8 = &.{},
+    /// Those of a row, or null for an ENUM.
+    fields: ?[]const NamedType = null,
 };
 
-/// ALTER TYPE of an ENUM. Its name is the one before the statement.
+/// A field of a row and its type.
+pub const NamedType = struct { name: []const u8, type: TypeName };
+
+/// ALTER TYPE of an ENUM or of a row. Its name is the one before the statement.
 pub const AlterTypeStmt = struct {
     name: []const u8,
     action: Action,
@@ -1470,9 +1500,17 @@ pub const AlterTypeStmt = struct {
             beside: ?struct { label: []const u8, is_before: bool } = null,
         },
         rename_value: NewName,
+        change_fields: []const FieldChange,
+        rename_field: NewName,
         rename: []const u8,
         /// SET SCHEMA, with the whole new name.
         move_to: []const u8,
+    };
+
+    pub const FieldChange = union(enum) {
+        add: NamedType,
+        drop: struct { name: []const u8, if_exists: bool, cascade: bool },
+        retype: NamedType,
     };
 };
 

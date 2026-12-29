@@ -1281,6 +1281,39 @@ test "a client gets the values of an enum as texts, and sends them so" {
     );
 }
 
+test "a client gets the values of a composite type as texts, and sends them so" {
+    try expectTranscript(
+        \\Q CREATE TYPE home AS (city TEXT); CREATE TABLE t (id INTEGER, h home, a home[])
+        \\=> C CREATE TYPE ; C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1, $2, $3)~
+        \\D S 
+        \\B ~~~1,(Bern),{(Oslo)}~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 25 1009 ; n ; 2 ; C INSERT 0 1 ; Z I
+        \\P ~SELECT h, a, (h).city, ROW(id) FROM t WHERE h = $1::home~
+        \\D S 
+        \\B ~~~(Bern)~1
+        \\D P 
+        \\E 
+        \\S
+        \\=> 1 ; t 25 ; T h:25 a:1009 city:25 row:2249 ; 2 ; T h:25:b a:1009:b city:25:b row:2249:b
+        \\.. ; D x284265726e29|x0000000100000000000000190000000100000001000000062
+        \\..84f736c6f29|x4265726e|x0000000100000014000000080000000000000001 ; C SELECT 1 ; Z I
+        \\P ~INSERT INTO t (id, h) SELECT 2, u FROM unnest($1::home[]) AS u RETURNING *~
+        \\D S 
+        \\B ~~~{(Rome)}~
+        \\E 
+        \\S
+        \\=> 1 ; t 1009 ; T id:23 h:25 a:1009 ; 2 ; D 2|(Rome)|NULL ; C INSERT 0 1 ; Z I
+        \\P ~SELECT $1::home~
+        \\B ~~~Bern~
+        \\E 
+        \\S
+        \\=> 1 ; 2 ; E 22P02 ; Z I
+    );
+}
+
 test "a client sends the data of a COPY" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)

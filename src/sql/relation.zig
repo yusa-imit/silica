@@ -11,6 +11,7 @@ const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const enum_type = @import("enum_type.zig");
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
 const notice = @import("notice.zig");
@@ -24,7 +25,7 @@ const typing = @import("typing.zig");
 const view_text = @import("view_text.zig");
 const with_query = @import("with_query.zig");
 
-pub const Kind = enum { table, view, @"materialized view", index, sequence };
+pub const Kind = enum { table, view, @"materialized view", index, sequence, @"composite type" };
 
 /// Null if nothing has the name.
 pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
@@ -38,7 +39,10 @@ pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
         found.table.deinit(db.allocator);
         return .index;
     }
-    return if (try sequence.exists(db, name)) .sequence else null;
+    if (try sequence.exists(db, name)) return .sequence;
+    const is_type = db.catalog.hasEntry(.composite, name) catch |err|
+        return Database.catalogError(err);
+    return if (is_type) .@"composite type" else null;
 }
 
 fn checkKind(db: *Database, name: []const u8, wanted: Kind, found: Kind) EngineError!void {
@@ -51,12 +55,20 @@ fn checkKind(db: *Database, name: []const u8, wanted: Kind, found: Kind) EngineE
 /// The object that a statement other than DROP names.
 pub fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
     const found = try kindOf(db, name) orelse return notFound(db, name);
+    if (found == .@"composite type" and (wanted == .table or wanted == .index)) {
+        return db.refuse("42809", name, "\"{s}\" is a composite type", .{schema.ownName(name)});
+    }
     try checkKind(db, name, wanted, found);
 }
 
 /// Whether the rows have a type of their own, with the name of the relation.
 pub fn hasRowType(kind: ?Kind) bool {
     return kind == .table or kind == .view or kind == .@"materialized view";
+}
+
+/// Whether no query can read it, though it has a name and columns.
+pub fn hasNoRows(kind: ?Kind) bool {
+    return kind == .index or kind == .@"composite type";
 }
 
 pub fn checkRelation(db: *Database, name: []const u8) EngineError!void {
@@ -104,6 +116,7 @@ fn dropped(
                 .@"materialized view" => "MATERIALIZED VIEW",
                 .index => "INDEX",
                 .sequence => "SEQUENCE",
+                .@"composite type" => "TYPE",
             },
             if (found == .index) "an" else "a",
             found,
@@ -636,9 +649,10 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
         .function, .procedure, .routine => return routine.checkOwned(db, stmt),
         .type, .domain => {
             const is_there = switch (stmt.kind) {
-                .domain => db.catalog.domainExists(name),
-                else => db.catalog.enumTypeExists(name),
-            } catch |err| return Database.catalogError(err);
+                .domain => db.catalog.domainExists(name) catch |err|
+                    return Database.catalogError(err),
+                else => try enum_type.exists(db, name),
+            };
             if (is_there or stmt.if_exists) return;
             const err = EngineError.TableNotFound;
             return db.failAs("42704", err, name, "type \"{s}\" does not exist", .{name});
@@ -647,7 +661,8 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
     const found = try kindOf(db, name);
     if (found == null and stmt.if_exists) return;
     // ALTER TABLE is for all of them.
-    try checkNamed(db, name, if (wanted == .table) found orelse .table else wanted);
+    const is_any = wanted == .table and found != .@"composite type";
+    try checkNamed(db, name, if (is_any) found orelse .table else wanted);
 }
 
 // ── COMMENT ON ──
@@ -677,6 +692,12 @@ fn commentOnColumn(
     column: []const u8,
     text: []const u8,
 ) EngineError!void {
+    const composite = db.catalog.findComposite(name) catch |err| return Database.catalogError(err);
+    if (composite) |own| {
+        const place = own.indexOf(column) orelse return db.noColumn(name, column);
+        return db.catalog.setComment(name, own.fields[place].name, text) catch |err|
+            Database.catalogError(err);
+    }
     if (try kindOf(db, name) == .view) return commentOnViewColumn(db, name, column, text);
     const table = try db.openTable(name);
     defer table.deinit(db.allocator);
