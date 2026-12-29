@@ -43,6 +43,7 @@ const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
 const copy_mod = @import("copy.zig");
+const deferrable_key = @import("deferrable_key.zig");
 const deferred_mod = @import("deferred.zig");
 const Domain = @import("domain.zig").Domain;
 const domain_type = @import("domain_type.zig");
@@ -5736,7 +5737,10 @@ pub const Database = struct {
         const gpa = arena.allocator();
         const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
         if (try self.hasValues(idx, values)) {
-            return self.duplicateKey(table_info, idx, values, .writing_row);
+            // The end of the statement looks at a DEFERRABLE one.
+            if (!deferrable_key.isIndex(table_info, idx)) {
+                return self.duplicateKey(table_info, idx, values, .writing_row);
+            }
         }
         try self.insertIndexEntry(table_info, idx, values, row, row_key, header);
     }
@@ -5838,25 +5842,36 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         conflict_target: ?ast_mod.ConflictTarget,
     ) EngineError!void {
-        const target = conflict_target orelse return;
+        const target = conflict_target orelse {
+            return if (deferrable_key.hasAny(table_info)) self.noArbiter() else {};
+        };
         if (target == .constraint) {
             const name = target.constraint;
             const constraint = table_info.findConstraint(name) orelse {
                 const text = "constraint \"{s}\" for table \"{s}\" does not exist";
                 return self.refuse("42704", name, text, .{ name, table_info.name });
             };
-            if (constraint.keyColumns() != null) return;
+            if (constraint.keyColumns() != null) {
+                return if (constraint.flags.is_deferrable) self.noArbiter() else {};
+            }
             const text = "constraint in ON CONFLICT clause has no associated index";
             return self.refuse("42809", name, text, .{});
         }
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         for (table_info.indexes) |*idx| {
-            if (try self.isTarget(&arena, table_info, idx, target)) return;
+            if (!try self.isTarget(&arena, table_info, idx, target)) continue;
+            return if (deferrable_key.isIndex(table_info, idx)) self.noArbiter() else {};
         }
         const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
         const part = rewrite.nameIn(target.index.items[0].expr) orelse "";
         return self.refuse("42P10", part, text, .{table_info.name});
+    }
+
+    fn noArbiter(self: *Database) EngineError {
+        const text = "ON CONFLICT does not support deferrable unique constraints/exclusion " ++
+            "constraints as arbiters";
+        return self.refuse("55000", "", text, .{});
     }
 
     /// What an index-only scan needs of a row: its header, the values of the indexed columns and
@@ -6022,6 +6037,7 @@ pub const Database = struct {
             const table = try self.openTable(name);
             defer table.deinit(self.allocator);
             try materialized_view.checkUse(self, &table, .truncate);
+            try self.current_txn.?.deferred.checkTable(self, name, "TRUNCATE");
         }
         const triggers = try arena.allocator().alloc(Triggers, names.len);
         for (triggers, names) |*of_table, name| {

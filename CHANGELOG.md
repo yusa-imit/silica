@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones read. That was an error.
 - What IF EXISTS and IF NOT EXISTS leave out is a notice for all statements, with the SQLSTATE of PostgreSQL.
 - A condition with OR can use the GIN indexes of both sides.
+- **`UNIQUE (list, position) DEFERRABLE`**, and a `PRIMARY KEY` too: two rows can change their places in a list with two
+  statements. `INITIALLY DEFERRED` and `SET CONSTRAINTS` work as for foreign keys.
 - **`JSONPATH`**: `data @? '$.tags[*] ? (@ == "new")'`, `data @@ '$.price > 10'`, `jsonb_path_query` and the others,
   with everything that the language has in PostgreSQL 16. GIN indexes on JSONB find the rows for `@?` and `@@`.
   `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read the same language, and `JSON_QUERY` gives a JSONB.

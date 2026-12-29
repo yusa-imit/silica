@@ -94,7 +94,25 @@ A foreign key that is `DEFERRABLE INITIALLY DEFERRED` is checked when the transa
 then, a row can name one that is not there yet, and a row that others name can go and come back. If a
 key is still broken at the end, COMMIT is an error and takes the transaction back. With `DEFERRABLE`
 alone, that is so after `SET CONSTRAINTS`, see below. The actions `CASCADE`, `RESTRICT`, `SET NULL` and
-`SET DEFAULT` never wait. No other constraint can be `DEFERRABLE`.
+`SET DEFAULT` never wait.
+
+**Keys that wait:**
+
+A `PRIMARY KEY` or `UNIQUE` can be `DEFERRABLE` too. Two rows can have the same values then while a transaction runs,
+and one of them has to get others before it commits:
+
+```sql
+CREATE TABLE tasks (id INTEGER PRIMARY KEY, position INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED);
+INSERT INTO tasks VALUES (1, 1), (2, 2);
+BEGIN;
+UPDATE tasks SET position = 2 WHERE id = 1;
+UPDATE tasks SET position = 1 WHERE id = 2;
+COMMIT;
+```
+
+`DEFERRABLE` alone looks at the end of each statement, until `SET CONSTRAINTS` says otherwise. As in PostgreSQL, a
+foreign key cannot name such a key, `ON CONFLICT` cannot use one, and a query with `GROUP BY` of such a primary key has
+to name the other columns too. A CHECK never waits.
 
 An action looks for the rows that name a row. Make an index on the columns of a foreign key if the
 table is large: there is none by itself, and without one, each deleted row costs a look at the whole
@@ -1310,7 +1328,7 @@ COMMIT;  -- Only alice committed
 SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE};
 ```
 
-Says for the rest of the transaction when foreign keys that are `DEFERRABLE` are checked: at its end, or
+Says for the rest of the transaction when the keys and foreign keys that are `DEFERRABLE` are checked: at its end, or
 after each statement. `IMMEDIATE` checks at once what has been put off, and is an error if a key is
 broken.
 

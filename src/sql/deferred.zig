@@ -1,8 +1,9 @@
-//! The foreign keys that a transaction may break for a while.
+//! The keys and foreign keys that a transaction may break for a while.
 //!
 //! Most rows fulfil a DEFERRABLE foreign key at once, also when it is DEFERRED. Only a key that
 //! does not is kept here, and is looked at again when the transaction commits. By then the row that
-//! it names is there, or no row has the key any more, or the transaction fails.
+//! it names is there, or no row has the key any more, or the transaction fails. So it is with the
+//! values that two rows have in a UNIQUE or a PRIMARY KEY.
 //!
 //! Nothing leaves the list before the transaction ends: ROLLBACK TO can bring back a row that SET
 //! CONSTRAINTS IMMEDIATE has not seen.
@@ -14,6 +15,7 @@ const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
 const Constraint = constraint_mod.Constraint;
 const Database = @import("engine.zig").Database;
+const deferrable_key = @import("deferrable_key.zig");
 const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
@@ -88,6 +90,26 @@ pub const Deferred = struct {
         });
     }
 
+    /// Look at a UNIQUE or a PRIMARY KEY again at the end, of which two rows have these values.
+    pub fn keepKey(
+        self: *Deferred,
+        table: []const u8,
+        constraint: []const u8,
+        values: []const Value,
+    ) EngineError!void {
+        const gpa = self.arena.allocator();
+        const own = try gpa.alloc(Value, values.len);
+        for (own, values) |*copy, value| copy.* = try value.dupe(gpa);
+        const name = try gpa.dupe(u8, table);
+        try self.broken.append(gpa, .{
+            .table = name,
+            .changed_table = name,
+            .constraint = try gpa.dupe(u8, constraint),
+            .changed = null,
+            .values = own,
+        });
+    }
+
     /// At the end of the transaction.
     pub fn check(self: *const Deferred, db: *Database) EngineError!void {
         for (self.broken.items) |*broken| try broken.check(db);
@@ -110,15 +132,24 @@ pub const Deferred = struct {
         }
     }
 
-    /// Refuse to alter a table that has a broken key, which could not be found after that.
-    pub fn checkTable(self: *const Deferred, db: *Database, table: []const u8) EngineError!void {
+    /// Refuse to alter or empty a table that has a broken key, which could not be found after that.
+    pub fn checkTable(
+        self: *const Deferred,
+        db: *Database,
+        table: []const u8,
+        comptime statement: []const u8,
+    ) EngineError!void {
         for (self.broken.items) |*broken| {
             const is_meant = std.mem.eql(u8, broken.table, table) or
                 std.mem.eql(u8, broken.changed_table, table);
             if (!is_meant) continue;
             broken.check(db) catch |err| {
-                if (err != error.ForeignKeyViolation) return err;
-                const text = "cannot ALTER TABLE \"{s}\" because it has pending trigger events";
+                switch (err) {
+                    error.ForeignKeyViolation, error.UniqueConstraintViolation => {},
+                    else => return err,
+                }
+                const text = "cannot " ++ statement ++ " \"{s}\" because it has pending " ++
+                    "trigger events";
                 const refused = db.refuse("55006", table, text, .{schema.ownName(table)});
                 const detail = "Constraint \"{s}\" of table \"{s}\" is broken until now.";
                 db.detail.explain(detail, .{ broken.constraint, schema.ownName(broken.table) });
@@ -143,10 +174,11 @@ const Order = struct {
 };
 
 const Broken = struct {
-    /// The table with the foreign key.
+    /// The table with the constraint.
     table: []const u8,
     constraint: []const u8,
-    changed: Side,
+    /// Null for a UNIQUE or a PRIMARY KEY.
+    changed: ?Side,
     changed_table: []const u8,
     /// The key, in the order of the columns of the constraint.
     values: []const Value,
@@ -159,6 +191,8 @@ const Broken = struct {
         const child = try foreign_key.openTable(db, self.table) orelse return;
         defer child.deinit(db.allocator);
         const constraint = child.findConstraint(self.constraint) orelse return;
+        const changed = self.changed orelse
+            return deferrable_key.checkAgain(db, gpa, &child, constraint, self.values);
         if (constraint.rule != .foreign_key) return;
         const parent_name = constraint.rule.foreign_key.parent;
         const parent = try foreign_key.openTable(db, parent_name) orelse return;
@@ -168,14 +202,14 @@ const Broken = struct {
         const key = &reference.key;
         const child_row = try self.rowOf(gpa, &child, key.columns);
         const parent_row = try self.rowOf(gpa, &parent, key.parent_columns);
-        const found = switch (self.changed) {
+        const found = switch (changed) {
             .child => try reference.keyOfChild(db, gpa, child_row),
             .parent => try reference.keyOfParent(db, gpa, parent_row),
         } orelse return;
         if (try reference.hasParent(db, found)) return;
         const rows = try reference.rowsWith(db, gpa, found, parent_row, 1);
         if (rows.len == 0) return;
-        return switch (self.changed) {
+        return switch (changed) {
             .child => reference.noParent(db, gpa, child_row),
             .parent => reference.isNamed(db, gpa, parent_row),
         };

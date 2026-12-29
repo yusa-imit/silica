@@ -140,7 +140,8 @@ pub const List = struct {
                 .check => |check| .{ .check = check.sql },
                 .not_null, .default, .foreign_key => continue,
             };
-            try self.add(.{ .name = constraint.name orelse "", .rule = rule });
+            const flags = constraint.flags;
+            try self.add(.{ .name = constraint.name orelse "", .rule = rule, .flags = flags });
         }
     }
 
@@ -156,11 +157,12 @@ pub const List = struct {
     }
 
     /// A UNIQUE with the columns of another key says nothing new. As in PostgreSQL, one of the two
-    /// is left: the PRIMARY KEY if there is one, with the first of the names.
+    /// is left: the PRIMARY KEY if there is one, with the first of the names. Both stay if only one
+    /// is DEFERRABLE.
     fn add(self: *List, new: Constraint) Allocator.Error!void {
         if (new.keyColumns()) |names| for (self.items.items) |*old| {
             const old_names = old.keyColumns() orelse continue;
-            if (old_names.len != names.len) continue;
+            if (old_names.len != names.len or old.flags != new.flags) continue;
             for (old_names, names) |old_name, name| {
                 if (!std.ascii.eqlIgnoreCase(old_name, name)) break;
             } else return merge(old, new);

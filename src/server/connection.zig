@@ -216,7 +216,10 @@ const Command = enum {
             .start => "START TRANSACTION",
             .commit => "COMMIT",
             .rollback => "ROLLBACK",
-            .set => "SET",
+            .set => if (std.mem.find(u8, message, "SET CONSTRAINTS") != null)
+                "SET CONSTRAINTS"
+            else
+                "SET",
             .deallocate => "DEALLOCATE",
             .discard => "DISCARD ALL",
             .raft => "RAFT",

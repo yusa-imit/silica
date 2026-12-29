@@ -337,9 +337,13 @@ pub const Dump = struct {
             .foreign_key => |*key| try self.writeForeignKey(key),
         }
         if (constraint.keyColumns()) |names| try self.writeNames(names);
-        if (constraint.flags.is_deferrable) try self.out.writeAll(" DEFERRABLE");
-        if (constraint.flags.is_deferred) try self.out.writeAll(" INITIALLY DEFERRED");
-        if (constraint.flags.is_not_valid) try self.out.writeAll(" NOT VALID");
+        try self.writeFlags(constraint.flags);
+    }
+
+    fn writeFlags(self: *Dump, flags: ast.ConstraintFlags) !void {
+        if (flags.is_deferrable) try self.out.writeAll(" DEFERRABLE");
+        if (flags.is_deferred) try self.out.writeAll(" INITIALLY DEFERRED");
+        if (flags.is_not_valid) try self.out.writeAll(" NOT VALID");
     }
 
     fn writeConstraintName(
@@ -411,6 +415,7 @@ pub const Dump = struct {
             try self.writeConstraintName(table, &rest[0]);
             try self.out.writeAll(" PRIMARY KEY");
             if (flags.autoincrement and !is_identity) try self.out.writeAll(" AUTOINCREMENT");
+            try self.writeFlags(rest[0].flags);
             rest = rest[1..];
         }
         const says_not_null = flags.not_null and !has_key and !flags.autoincrement;
@@ -418,6 +423,7 @@ pub const Dump = struct {
         while (isBehind(table, column, rest, .unique)) : (rest = rest[1..]) {
             try self.writeConstraintName(table, &rest[0]);
             try self.out.writeAll(" UNIQUE");
+            try self.writeFlags(rest[0].flags);
         }
         if (standsAlone(column.default_expr)) {
             try self.writeExpression(" DEFAULT ", column.default_expr, "");
@@ -1575,6 +1581,10 @@ test "a dump says when constraints are checked" {
         \\INSERT INTO c VALUES (1, 1, -1);
         \\ALTER TABLE c ADD CHECK (d > 0) NOT VALID, ADD CONSTRAINT late CHECK (d > 1) NOT VALID,
         \\  ADD FOREIGN KEY (d) REFERENCES p DEFERRABLE INITIALLY DEFERRED NOT VALID;
+        \\CREATE TABLE k (a INTEGER PRIMARY KEY DEFERRABLE, b INTEGER UNIQUE INITIALLY DEFERRED,
+        \\  d INTEGER, UNIQUE (b), UNIQUE (b, d) DEFERRABLE,
+        \\  CONSTRAINT named UNIQUE (d) DEFERRABLE);
+        \\ALTER TABLE k ADD CONSTRAINT late UNIQUE (d, b) DEFERRABLE INITIALLY DEFERRED;
     );
 }
 
