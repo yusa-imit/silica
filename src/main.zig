@@ -173,6 +173,7 @@ pub const relation_test = @import("sql/relation_test.zig");
 pub const failure_test = @import("sql/failure_test.zig");
 pub const foreign_key_test = @import("sql/foreign_key_test.zig");
 pub const open_test = @import("sql/open_test.zig");
+pub const caseless_test = @import("sql/caseless_test.zig");
 pub const answer_file_test = @import("sql/answer_file_test.zig");
 pub const answer_test = @import("sql/answer_test.zig");
 pub const policy_test = @import("sql/policy_test.zig");

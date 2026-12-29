@@ -3405,7 +3405,9 @@ pub const Parser = struct {
             var whole = token;
             if (schema != null) whole.start = self.tokens[self.pos - 2].start;
             whole.len = token.start + token.len - whole.start;
-            try parts.types.append(parts.gpa, .{ .text = name, .token = whole });
+            const is_of_extension = data_type == .type_citext;
+            const text = if (is_of_extension) extension.caseless_name else name;
+            try parts.types.append(parts.gpa, .{ .text = text, .token = whole });
         }
         _ = self.advance();
         return data_type;
@@ -3419,7 +3421,11 @@ pub const Parser = struct {
             return .{ .data_type = .type_enum, .modifier = .{ .enumeration = enumeration } };
         }
         const own = catalog.findDomain(name) catch |err| return ownTypeError(err);
-        const domain = own orelse return null;
+        const domain = own orelse {
+            const found_type = extension.findType(catalog, name) catch |err|
+                return ownTypeError(err);
+            return .{ .data_type = found_type orelse return null };
+        };
         // Of a type of the catalog, only one of a damaged record has no name in SQL.
         var type_name = domain.base.toAst() orelse return error.InvalidSchemaData;
         type_name.modifier.domain = domain;

@@ -880,7 +880,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
         .array => |v| executor.formatArray(allocator, v) catch null,
-        .record, .inet, .cidr => cast.format(allocator, val) catch null,
+        .record, .inet, .cidr, .citext => cast.format(allocator, val) catch null,
         .tsvector => |v| allocator.dupe(u8, v) catch null,
         .tsquery, .json, .jsonb => |v| allocator.dupe(u8, v) catch null,
         .null_value => allocator.dupe(u8, null_display) catch null,
@@ -1096,7 +1096,7 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
-        .array, .record, .inet, .cidr => {
+        .array, .record, .inet, .cidr, .citext => {
             const s = cast.format(allocator, val) catch return;
             defer allocator.free(s);
             obj.addString(key, s) catch {};

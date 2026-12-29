@@ -13,7 +13,9 @@ const analyzer = @import("analyzer.zig");
 const settings_mod = @import("../config/parameters.zig");
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
+const caseless = @import("caseless.zig");
 const cast = @import("cast.zig");
+const TypeName = @import("cast_failure.zig").TypeName;
 const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
@@ -271,7 +273,7 @@ pub fn shareTypesIn(
     const needs_types = for (columns) |*column| {
         if (column.type.column_type == .timestamptz) break true;
         if (column.type.modifier.enumeration != null) break true;
-        if (column.type.hasCharacters()) break true;
+        if (column.type.hasCharacters() or column.type.isCaseless()) break true;
     } else false;
     if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr) and
         !rewrite.any(RowNames{ .columns = columns }, *const Expr, expr)) return expr;
@@ -473,6 +475,9 @@ const SharedPlaces = struct {
                 // See `networkType`.
                 if (conversion.target_type == .type_inet) return true;
                 if (conversion.target_type == .type_cidr) return true;
+                // See `readAsText`.
+                if (conversion.target_type == .type_citext) return true;
+                if (conversion.modifier.element == .type_citext) return true;
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift, .modulo => return true,
@@ -545,6 +550,10 @@ const Shared = struct {
     rows: std.AutoHashMapUnmanaged(*const Expr, *const Expr) = .empty,
     /// The texts that are a TIMESTAMPTZ, with the moment in UTC.
     moments: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The calls of functions that `caseless.zig` has for a CITEXT.
+    caseless: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The `IN` whose query has a CITEXT in some columns, where a text is compared with it.
+    text_lists: std.AutoHashMapUnmanaged(*const Expr, []const bool) = .empty,
     /// The tables that need a column to tell whether they have a row, see `row_mark`.
     marked: std.AutoHashMapUnmanaged(*const ast.TableRef, void) = .empty,
 
@@ -609,7 +618,7 @@ const Shared = struct {
         return result;
     }
 
-    /// A text or a parameter beside the value of an enum or of a CHAR.
+    /// A text or a parameter beside the value of an enum, of a CHAR or of a CITEXT.
     fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
         if (inputFunction(target)) |name| {
             if (rewrite.bare(value).* == .string_literal) {
@@ -617,7 +626,9 @@ const Shared = struct {
             }
             return;
         }
-        if (target.modifier.enumeration == null and !target.hasCharacters()) return;
+        const is_text = target.modifier.enumeration == null and !target.hasCharacters() and
+            !target.isCaseless();
+        if (is_text) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
             else => return,
@@ -661,6 +672,7 @@ const Shared = struct {
             return if (is_same) false else error.TypesDiffer;
         }
         // All of these are texts.
+        if (from.column_type == .citext) return target.column_type != .citext;
         if (target.column_type == .text) return target.hasCharacters() and !from.hasCharacters();
         return from.column_type != target.column_type;
     }
@@ -752,7 +764,39 @@ const Shared = struct {
         if (self.subscripts.contains(from)) return self.fromOne(copy);
         if (self.places.contains(from)) return self.moved(.subtract, copy);
         if (self.ranges.get(from)) |enumeration| return self.withLabels(copy, enumeration);
+        if (self.caseless.contains(from)) return caseless.standFor(self.arena, copy);
+        if (self.text_lists.get(from)) |columns| return self.withTextList(copy, columns);
         return copy;
+    }
+
+    /// `x IN (SELECT ...)` with some columns of the query as texts.
+    fn withTextList(
+        self: *Shared,
+        in: *const Expr,
+        columns: []const bool,
+    ) Allocator.Error!*const Expr {
+        const alias = "result";
+        const names = try self.arena.alloc([]const u8, columns.len);
+        const items = try self.arena.alloc(ast.ResultColumn, columns.len);
+        for (names, items, columns, 1..) |*name, *item, is_text, place| {
+            name.* = try std.fmt.allocPrint(self.arena, "column{d}", .{place});
+            const value = try self.arena.create(Expr);
+            value.* = .{ .column_ref = .{ .prefix = alias, .name = name.* } };
+            const text: ast.TypeName = .{ .data_type = .type_text };
+            const own = if (is_text) try self.castTo(value, text) else value;
+            item.* = .{ .expr = .{ .value = own } };
+        }
+        const inner = in.in_list.list[0].subquery;
+        const from = try self.arena.create(ast.TableRef);
+        from.* = .{ .subquery = .{ .select = inner, .alias = alias, .column_names = names } };
+        const query = try self.arena.create(ast.SelectStmt);
+        query.* = .{ .columns = items, .from = from };
+        const list = try self.arena.create(Expr);
+        list.* = .{ .subquery = query };
+        const result = try self.arena.create(Expr);
+        result.* = in.*;
+        result.in_list.list = try self.arena.dupe(*const Expr, &.{list});
+        return result;
     }
 
     fn castTo(
@@ -1818,6 +1862,20 @@ const Typing = struct {
         if (self.shared) |shared| try shared.addText(expr, target);
     }
 
+    /// A CITEXT beside a value that is no such one is compared as a text.
+    fn readAsText(
+        self: *Typing,
+        expr: *const Expr,
+        own: Target,
+        beside: Target,
+    ) Allocator.Error!void {
+        const shared = self.shared orelse return;
+        if (!own.isCaseless() or beside.isCaseless() or !isTyped(beside)) return;
+        const is_array = own.column_type == .array;
+        const target = if (is_array) arrayOf(plain(.text)) else plain(.text);
+        try shared.exprs.put(shared.arena, expr, target.toAst().?);
+    }
+
     /// As in PostgreSQL, a text of the statement is a moment as soon as something says that it is a
     /// TIMESTAMPTZ. The time zone that the session has later does not move it.
     fn noteMoment(self: *Typing, expr: *const Expr, target: Target) Allocator.Error!void {
@@ -1919,7 +1977,10 @@ const Typing = struct {
             try checkComparable(target, each);
             target = common(target, each);
         }
-        for (exprs) |expr| try self.give(expr, target);
+        for (exprs, own) |expr, each| {
+            try self.give(expr, target);
+            try self.readAsText(expr, each, target);
+        }
         return target;
     }
 
@@ -2266,16 +2327,7 @@ const Typing = struct {
                 _ = try self.oneType(&.{ between.expr, between.low, between.high }, scope);
             },
             .in_list => |in| {
-                const wanted = rewrite.bare(in.expr);
-                if (wanted.* == .row_constructor and in.list[0].* == .subquery) {
-                    const fields = wanted.row_constructor;
-                    _ = try self.typesOf(fields, scope);
-                    const columns = try self.query(in.list[0].subquery, scope);
-                    for (columns[0..@min(columns.len, fields.len)], 0..) |column, i| {
-                        try self.give(fields[i], column.type);
-                    }
-                    return;
-                }
+                if (in.list[0].* == .subquery) return self.inQuery(expr, scope);
                 const values = try self.arena.allocator().alloc(*const Expr, in.list.len + 1);
                 values[0] = in.expr;
                 @memcpy(values[1..], in.list);
@@ -2286,7 +2338,11 @@ const Typing = struct {
             .is_json => |is_json| try self.want(is_json.expr, scope, plain(.text)),
             .like => |like| {
                 try self.want(like.expr, scope, plain(.text));
-                try self.want(like.pattern, scope, plain(.text));
+                const pattern = try self.typeOf(like.pattern, scope);
+                self.giveParameter(like.pattern, plain(.text));
+                if (pattern.column_type != .citext) return;
+                // Beside one of these, a text of the statement is one too.
+                if (self.shared) |shared| try shared.addText(like.expr, pattern);
             },
             .exists => |exists| _ = try self.query(exists.subquery, scope),
             inline .any, .all => |each| {
@@ -2295,9 +2351,31 @@ const Typing = struct {
                 if (isTyped(value)) try checkComparable(arrayOf(value), array);
                 try self.give(each.array, arrayOf(value));
                 try self.give(each.expr, elementOf(array));
+                try self.readAsText(each.array, array, value);
+                try self.readAsText(each.expr, value, elementOf(array));
             },
             else => unreachable, // `typeOf` has the others.
         }
+    }
+
+    /// `expr IN (SELECT ...)`, where `expr` can be a row.
+    fn inQuery(self: *Typing, in: *const Expr, scope: *const Scope) Error!void {
+        const wanted = rewrite.bare(in.in_list.expr);
+        const is_row = wanted.* == .row_constructor;
+        const fields = if (is_row) wanted.row_constructor else &.{in.in_list.expr};
+        const own = try self.typesOf(fields, scope);
+        const columns = try self.query(in.in_list.list[0].subquery, scope);
+        if (columns.len != fields.len) return; // The analyzer refuses it.
+        const are_texts = try self.arena.allocator().alloc(bool, columns.len);
+        for (are_texts, fields, own, columns) |*is_text, field, each, *column| {
+            self.noteMix(&.{ each, column.type });
+            if (wanted.* != .row_constructor) try checkComparable(each, column.type);
+            try self.give(field, column.type);
+            try self.readAsText(field, each, column.type);
+            is_text.* = column.type.isCaseless() and isTyped(each) and !each.isCaseless();
+        }
+        if (std.mem.findScalar(bool, are_texts, true) == null) return;
+        if (self.shared) |shared| try shared.text_lists.put(shared.arena, in, are_texts);
     }
 
     fn caseType(
@@ -2446,8 +2524,8 @@ const Typing = struct {
         var text: std.Io.Writer.Allocating = .init(gpa);
         for ([_]Target{ a, b }, 0..) |target, i| {
             if (i > 0) text.writer.print(" {s} ", .{sign}) catch return error.OutOfMemory;
-            const number = system_types.numberOf(target) orelse system_types.unknown;
-            _ = system_types.write(&text.writer, number, null) catch return error.OutOfMemory;
+            const own_name: TypeName = .{ .target = target };
+            text.writer.print("{f}", .{own_name}) catch return error.OutOfMemory;
         }
         self.source.wrong_label.* = .{ .text = text.written(), .type_name = "" };
         return error.MissingOperator;
@@ -2507,6 +2585,8 @@ const Typing = struct {
                 if (try self.oneRowType(&.{ left, right }, scope)) return plain(.boolean);
                 try self.give(left, b);
                 try self.give(right, a);
+                try self.readAsText(left, a, b);
+                try self.readAsText(right, b, a);
                 return plain(.boolean);
             },
             .@"and", .@"or" => {
@@ -2569,6 +2649,7 @@ const Typing = struct {
     ) Error!void {
         const wanted_left: ColumnType = switch (a.column_type) {
             .tsvector, .tsquery, .text => a.column_type,
+            .citext => .text,
             .untyped => if (b.column_type == .tsvector) .tsquery else .text,
             else => return error.NoOperator,
         };
@@ -2577,7 +2658,8 @@ const Typing = struct {
             .tsquery => .tsvector,
             else => if (b.column_type == .tsquery) .tsquery else .text,
         };
-        if (isTyped(b) and b.column_type != wanted_right) return error.NoOperator;
+        const own_right: ColumnType = if (b.column_type == .citext) .text else b.column_type;
+        if (isTyped(b) and own_right != wanted_right) return error.NoOperator;
         self.giveParameter(left, plain(wanted_left));
         self.giveParameter(right, plain(wanted_right));
         if (wanted_left == .tsquery) try self.checkSearchText(left, wanted_left);
@@ -2690,7 +2772,7 @@ const Typing = struct {
         if (args.len == 1 and SharedPlaces.isTypeOf(name)) {
             return self.typeOfType(call, args[0], scope);
         }
-        const target = try self.functionType(name, args, scope);
+        const target = try self.functionType(call, name, args, scope);
         const shared = self.shared orelse return target;
         if (target.column_type == .numeric and SharedPlaces.isSum(name)) {
             // The sum of whole numbers is one, until the statement needs the NUMERIC.
@@ -2726,8 +2808,8 @@ const Typing = struct {
             system_text.writeName(&text.writer, own_name) catch return error.OutOfMemory;
             text.writer.writeAll(end) catch return error.OutOfMemory;
         } else {
-            const number = system_types.numberOf(target) orelse system_types.unknown;
-            _ = system_types.write(&text.writer, number, null) catch return error.OutOfMemory;
+            const plain_name: TypeName = .{ .target = target };
+            text.writer.print("{f}", .{plain_name}) catch return error.OutOfMemory;
         }
         try shared.type_names.put(shared.arena, call, text.written());
         return result;
@@ -2753,6 +2835,7 @@ const Typing = struct {
 
     fn functionType(
         self: *Typing,
+        call: *const Expr,
         name: []const u8,
         args: []const *const Expr,
         scope: *const Scope,
@@ -2761,6 +2844,7 @@ const Typing = struct {
         const lower = if (name.len <= buffer.len) std.ascii.lowerString(&buffer, name) else name;
         if (set_function.find(lower)) |function| {
             const types = try self.typesOfSet(lower, args, scope);
+            try self.noteCaseless(call, lower, args, types);
             if (function.columns.len > 1) return plain(.record);
             return rowFunctionType(lower, 0, types);
         }
@@ -2778,7 +2862,29 @@ const Typing = struct {
             try self.want(args[1], scope, integer);
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
-        return self.resultType(lower, result, args, try self.typesOf(args, scope));
+        const types = try self.typesOf(args, scope);
+        try self.noteCaseless(call, lower, args, types);
+        return self.resultType(lower, result, args, types);
+    }
+
+    /// Notes a call of a function that `caseless.zig` has for these types.
+    fn noteCaseless(
+        self: *Typing,
+        call: *const Expr,
+        lower: []const u8,
+        args: []const *const Expr,
+        types: []const Target,
+    ) Allocator.Error!void {
+        if (types.len < 2 or types[0].column_type != .citext) return;
+        const is_open = !isTyped(types[1]) or types[1].column_type == .citext;
+        const is_operator = call.* == .function_call and call.function_call.is_operator;
+        const is_one = if (is_operator)
+            types.len == 2 and std.mem.eql(u8, lower, "regexp_like")
+        else
+            is_open and caseless.has(lower, types.len);
+        if (!is_one) return;
+        self.giveParameter(args[1], types[0]);
+        if (self.shared) |shared| try shared.caseless.put(shared.arena, call, {});
     }
 
     /// What a function gives for arguments of these types.
@@ -2981,6 +3087,8 @@ fn common(left: Target, right: Target) Target {
         const has_zone = a.column_type == .timestamptz or b.column_type == .timestamptz;
         return plain(if (has_zone) .timestamptz else .timestamp);
     }
+    // Of a CITEXT and a text, both are texts.
+    if (a.column_type == .citext and b.column_type == .text) return withoutLength(b);
     // One of them is an INET and the other a CIDR.
     if (network_function.isNetwork(a.column_type) and network_function.isNetwork(b.column_type)) {
         return plain(.inet);
@@ -3030,7 +3138,7 @@ fn trigramFunction(name: []const u8) ?[]const u8 {
 }
 
 fn isTextOrOpen(target: Target) bool {
-    return !isTyped(target) or target.column_type == .text;
+    return !isTyped(target) or target.column_type == .text or target.column_type == .citext;
 }
 
 /// The type of a parameter beside a value of a type, as in PostgreSQL. Null for a date plus

@@ -43,6 +43,7 @@ const rewrite = @import("rewrite.zig");
 const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const json = @import("json.zig");
+const letters = @import("../util/letters.zig");
 const json_function = @import("json_function.zig");
 const Network = @import("network.zig").Network;
 const network_function = @import("network_function.zig");
@@ -152,6 +153,7 @@ pub const Value = union(enum) {
     integer: i64,
     real: f64,
     text: []const u8,
+    citext: []const u8,
     blob: []const u8,
     boolean: bool,
     date: i32, // days since epoch (1970-01-01)
@@ -208,8 +210,14 @@ pub const Value = union(enum) {
                 else => .lt,
             },
             .text => |av| switch (b) {
-                .text => |bv| std.mem.order(u8, av, bv),
+                // A CITEXT beside a text is compared as one.
+                .text, .citext => |bv| std.mem.order(u8, av, bv),
                 else => .gt, // text > numbers
+            },
+            .citext => |av| switch (b) {
+                .citext => |bv| letters.orderOfSmall(av, bv),
+                .text => |bv| std.mem.order(u8, av, bv),
+                else => .gt,
             },
             .blob => |av| switch (b) {
                 .blob => |bv| std.mem.order(u8, av, bv),
@@ -362,10 +370,16 @@ pub const Value = union(enum) {
         };
     }
 
+    /// A CITEXT as the text that it is, and any other value as it is. Both have the same bytes.
+    pub fn plain(self: Value) Value {
+        return if (self == .citext) .{ .text = self.citext } else self;
+    }
+
     /// Duplicate a value, allocating copies of text/blob/array data.
     pub fn dupe(self: Value, allocator: Allocator) !Value {
         return switch (self) {
             .text => |v| .{ .text = try allocator.dupe(u8, v) },
+            .citext => |v| .{ .citext = try allocator.dupe(u8, v) },
             .blob => |v| .{ .blob = try allocator.dupe(u8, v) },
             .array => |v| {
                 const elems = try allocator.alloc(Value, v.len);
@@ -390,7 +404,7 @@ pub const Value = union(enum) {
     /// Free heap-allocated value data.
     pub fn free(self: Value, allocator: Allocator) void {
         switch (self) {
-            .text => |v| allocator.free(v),
+            .text, .citext => |v| allocator.free(v),
             .blob => |v| allocator.free(v),
             .array => |v| {
                 for (v) |elem| elem.free(allocator);
@@ -595,7 +609,7 @@ fn serializedValueSize(v: Value) usize {
     switch (v) {
         .integer => s += 8,
         .real => s += 8,
-        .text => |t| s += 4 + t.len,
+        .text, .citext => |t| s += 4 + t.len,
         .blob => |b| s += 4 + b.len,
         .boolean => s += 1,
         .date => s += 4,
@@ -633,6 +647,7 @@ fn bytesTag(value: Value) u8 {
         .tsquery => 0x10,
         .json => 0x11,
         .jsonb => 0x12,
+        .citext => 0x18,
         else => unreachable, // The other values are not stored that way.
     };
 }
@@ -720,7 +735,7 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos = appendCounted(buf, pos + 1, record.names);
             pos = serializeValues(buf, pos, record.values);
         },
-        .text, .blob, .tsvector, .tsquery, .json, .jsonb => |bytes| {
+        .text, .citext, .blob, .tsvector, .tsquery, .json, .jsonb => |bytes| {
             buf[pos] = bytesTag(v);
             pos = appendCounted(buf, pos + 1, bytes);
         },
@@ -909,7 +924,7 @@ fn deserializeValue(
             const record: Record = .{ .names = names.bytes, .values = values };
             return .{ .value = .{ .record = record }, .bytes_read = pos - start };
         },
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18 => {
             const stored = try readLenPrefixed(allocator, data, pos);
             const bytes = stored.bytes;
             const value: Value = switch (tag) {
@@ -918,6 +933,7 @@ fn deserializeValue(
                 0x0F => .{ .tsvector = bytes },
                 0x10 => .{ .tsquery = bytes },
                 0x11 => .{ .json = bytes },
+                0x18 => .{ .citext = bytes },
                 else => .{ .jsonb = bytes },
             };
             std.debug.assert(bytesTag(value) == tag);
@@ -974,7 +990,7 @@ fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const b
 fn sizeOfValue(data: []const u8, start: usize) !usize {
     if (start >= data.len) return error.InvalidRowData;
     const size: usize = switch (data[start]) {
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => 5 + try readLength(data, start + 1),
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18 => 5 + try readLength(data, start + 1),
         0x14 => 13 + try readLength(data, start + 9),
         0x0C => size: {
             var size: usize = 5;
@@ -1851,9 +1867,14 @@ noinline fn evalLike(
     const pattern = try evalExpr(io, gpa, like.pattern, row, catalog);
     defer pattern.free(gpa);
     if (value == .null_value or pattern == .null_value) return null;
-    if (value != .text or pattern != .text) return EvalError.TypeError;
-    if (like.similar) return try pattern_mod.isSimilar(gpa, value.text, pattern.text);
-    return try pattern_mod.isLike(value.text, pattern.text, .{ .ignore_case = like.ilike });
+    const text, const wanted = .{ value.plain(), pattern.plain() };
+    if (text != .text or wanted != .text) return EvalError.TypeError;
+    const ignore_case = like.ilike or value == .citext;
+    if (like.similar) {
+        const options: pattern_mod.LikeOptions = .{ .ignore_case = ignore_case };
+        return try pattern_mod.isSimilar(gpa, text.text, wanted.text, options);
+    }
+    return try pattern_mod.isLike(text.text, wanted.text, .{ .ignore_case = ignore_case });
 }
 
 noinline fn evalElements(
@@ -2170,6 +2191,7 @@ fn evalNamed(
     var has_null = false;
     for (values, operands, 0..) |*value, *operand, i| {
         const argument = function.argument(i) orelse return EvalError.TypeError;
+        if (argument != .any and argument != .element) operand.value = operand.value.plain();
         if (operand.value == .null_value) {
             has_null = true;
         } else {
@@ -2590,6 +2612,7 @@ noinline fn evalSpecial(
             .uuid => "uuid",
             .inet => "inet",
             .cidr => "cidr",
+            .citext => "citext",
             .array => "array",
             .record => "record",
             .tsvector => "tsvector",
@@ -5153,6 +5176,7 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             hasher.update(std.mem.asBytes(&micros));
         },
         .text, .blob, .tsvector, .tsquery, .json => |bytes| hasher.update(bytes),
+        .citext => |text| letters.hashSmall(hasher, text),
         .jsonb => |text| json.hash(hasher, text),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),

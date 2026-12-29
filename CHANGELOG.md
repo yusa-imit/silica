@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `encrypt` and the others. Passwords with DES and the PGP functions are missing. `pg_available_extensions`.
 - **`CREATE EXTENSION pg_trgm`**: `similarity`, `word_similarity`, `%`, `<->` and the others, and indexes with
   `gin_trgm_ops` or `gist_trgm_ops`. They find `LIKE '%word%'`, ILIKE, `~` and `~*` without reading the whole table.
+- **`CREATE EXTENSION citext`**: the type `CITEXT` for texts such as addresses of mail, in which case does not count,
+  neither for `=`, UNIQUE and LIKE nor for ORDER BY and indexes.
 - A condition with OR can use the GIN indexes of both sides.
 - **`jsonb_to_recordset`**, `jsonb_to_record` and the same for JSON: `AS t (id INTEGER, name TEXT)` says which columns
   the rows have. `jsonb_each` and `json_each_text` can stand in a SELECT list, also as `(jsonb_each(data)).*`.

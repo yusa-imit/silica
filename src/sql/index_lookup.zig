@@ -438,6 +438,10 @@ fn literalValue(expr: *const Expr) ?Value {
     const value = literalValue(conversion.expr) orelse return null;
     const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
     if (target.modifier.domain != null) return null; // It can refuse the value.
+    if (target.column_type == .citext) {
+        const own = value.plain();
+        return if (own == .text) .{ .citext = own.text } else null;
+    }
     if (target.column_type == .@"enum") {
         const enumeration = target.modifier.enumeration orelse return null;
         if (value != .text) return null;
@@ -454,6 +458,11 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
     switch (target.column_type) {
         .untyped => return constant,
         .text => return if (constant == .text) constant else null,
+        // A text of the statement is one too. Another text would have made one of the column.
+        .citext => {
+            const own = constant.plain();
+            return if (own == .text) .{ .citext = own.text } else null;
+        },
         .@"enum" => return if (constant == .@"enum") constant else null,
         // A number that is too large for the column is in no row, and so not in the index either.
         .integer => if (constant == .integer) return constant,

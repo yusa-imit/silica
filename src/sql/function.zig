@@ -103,7 +103,8 @@ pub const Argument = enum {
 
     /// The type that a value of the type `own` gets here if it can stand for one of another type.
     /// Null if it stays as it is.
-    pub fn typeOfValue(self: Argument, own: ColumnType) ?cast.Target {
+    pub fn typeOfValue(self: Argument, given: ColumnType) ?cast.Target {
+        const own = if (given == .citext) .text else given;
         const holds_json = own == .json or own == .jsonb or own == .text;
         return switch (self) {
             .json => if (holds_json and own != .json) .{ .column_type = .json } else null,
@@ -126,7 +127,8 @@ pub const Argument = enum {
     };
 
     /// Whether a value of this type can stand here, once it has the type of `typeOfValue`.
-    pub fn takes(self: Argument, own: ColumnType) bool {
+    pub fn takes(self: Argument, given: ColumnType) bool {
+        const own = if (given == .citext) .text else given;
         return switch (self) {
             .any, .element => true,
             .text, .search_config => own == .text,

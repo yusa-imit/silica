@@ -837,6 +837,7 @@ const Rows = struct {
 
     fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
         if (own.kind == .domain) return self.addDomain(own, own.kind.domain);
+        if (own.kind == .caseless) return self.addCaseless(own);
         const is_row = own.kind == .row_of;
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
         try self.add(.pg_type, .{
@@ -866,6 +867,35 @@ const Rows = struct {
         try self.addArrayType(own.array, name, own.schema, own.number);
     }
 
+    /// The type CITEXT, which is stored and read as a text.
+    fn addCaseless(self: *Rows, own: *const system_catalog.OwnType) !void {
+        const functions = system_text.ownFunctionNumber("text");
+        const shape: Shape = .of(system_types.text);
+        try self.add(.pg_type, .{
+            .oid = own.number,
+            .typname = own.own,
+            .typnamespace = own.schema,
+            .typowner = system_catalog.owner,
+            .typlen = shape.size,
+            .typtype = "b",
+            .typcategory = "S",
+            .typisdefined = true,
+            .typdelim = ",",
+            .typarray = own.array,
+            .typinput = functions,
+            .typoutput = functions + 1,
+            .typreceive = functions + 2,
+            .typsend = functions + 3,
+            .typalign = shape.alignment,
+            .typstorage = shape.storage,
+            .typtypmod = -1,
+            .typcollation = shape.collation,
+            .typacl = try self.privilegesOf(.type, "", own.name),
+        });
+        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
+        try self.addArrayType(own.array, name, own.schema, own.number);
+    }
+
     fn addDomain(self: *Rows, own: *const system_catalog.OwnType, domain: *const Domain) !void {
         const values = domain.base.withoutDomain();
         const shape: Shape = .ofValues(self.snapshot, values);
@@ -878,6 +908,7 @@ const Rows = struct {
         const category: []const u8 = switch (values.column_type) {
             .@"enum" => "E",
             .array => "A",
+            .citext => "S",
             else => if (system_types.find(self.snapshot.typeNumber(values))) |found|
                 try self.arena.dupe(u8, &.{found.type.category})
             else
@@ -922,6 +953,8 @@ const Rows = struct {
         element: u32,
     ) !void {
         const functions = system_text.ownFunctionNumber("array");
+        const is_caseless = element != 0 and element == self.snapshot.caseless_type;
+        const collation = Shape.of(if (is_caseless) system_types.text else element).collation;
         try self.add(.pg_type, .{
             .oid = number,
             .typname = name,
@@ -940,7 +973,7 @@ const Rows = struct {
             .typalign = "i",
             .typstorage = "x",
             .typtypmod = -1,
-            .typcollation = Shape.of(element).collation,
+            .typcollation = collation,
         });
     }
 
@@ -1477,6 +1510,7 @@ const Shape = struct {
 
     /// The one of the values of a type, which can be a domain.
     fn ofValues(snapshot: *const Snapshot, target: cast.Target) Shape {
+        if (target.column_type == .citext) return .of(system_types.text);
         const number = snapshot.typeNumber(target.withoutDomain());
         // An array of a type that somebody has made is like an array of numbers.
         const is_array = target.column_type == .array and system_types.find(number) == null;

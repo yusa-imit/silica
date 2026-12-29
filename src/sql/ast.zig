@@ -43,6 +43,8 @@ pub const DataType = enum {
     type_uuid,
     type_inet,
     type_cidr,
+    /// A text whose letters have no case when it is compared. It is one of `extension.zig`.
+    type_citext,
     type_serial,
     type_bigserial,
     type_array,

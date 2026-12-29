@@ -661,6 +661,7 @@ pub fn typeNameAlone(gpa: Allocator, target: Target) Allocator.Error![]const u8 
 fn typeName(gpa: Allocator, target: Target) Allocator.Error![]const u8 {
     if (target.modifier.domain) |domain| return domain.name;
     if (target.modifier.enumeration) |enumeration| return enumeration.name;
+    if (target.isCaseless()) return if (target.column_type == .array) "citext[]" else "citext";
     const number = system_types.numberOf(target) orelse return "text";
     const limits: ?i32 = if (target.column_type == .text) system_types.limitsOf(target) else null;
     var output: std.Io.Writer.Allocating = .init(gpa);

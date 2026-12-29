@@ -314,11 +314,11 @@ fn valueToIndexKey(allocator: Allocator, val: Value) ![]u8 {
             return buf;
         },
         .uuid => |u| try allocator.dupe(u8, &u),
-        .array, .record, .inet, .cidr => try allocator.alloc(u8, 0), // not indexed in vacuum
+        // Vacuum has no index of these.
+        .array, .record, .inet, .cidr, .citext, .null_value => try allocator.alloc(u8, 0),
         .tsvector => |t| try allocator.dupe(u8, t),
         .tsquery, .json, .jsonb => |t| try allocator.dupe(u8, t),
         .@"enum" => |label| try allocator.dupe(u8, label.text),
-        .null_value => try allocator.alloc(u8, 0),
         .blob => |b| try allocator.dupe(u8, b),
     };
 }

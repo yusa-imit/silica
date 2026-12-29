@@ -369,6 +369,30 @@ test "addresses and networks have the bytes of PostgreSQL" {
     );
 }
 
+test "a text without case is a text for a client" {
+    try expectTranscript(
+        \\Q CREATE EXTENSION citext
+        \\=> C CREATE EXTENSION ; Z I
+        \\Q CREATE TABLE t (id INTEGER, mail CITEXT, tags CITEXT[])
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES (1, $1, $2)~
+        \\D S
+        \\B ~~~Kim@a.b,{X}~
+        \\E
+        \\S
+        \\=> 1 ; t 25 1009 ; n ; 2 ; C INSERT 0 1 ; Z I
+        \\P ~SELECT mail, tags FROM t WHERE mail = $1 AND $2 = ANY (tags)~
+        \\D S
+        \\B ~~~KIM@A.B,x~
+        \\E
+        \\B ~~~nobody,x~
+        \\E
+        \\S
+        \\=> 1 ; t 25 25 ; T mail:25 tags:1009 ; 2 ; D Kim@a.b|{X} ; C SELECT 1 ; 2 ;
+        \\.. C SELECT 0 ; Z I
+    );
+}
+
 test "text is not taken for a number or for NULL" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER, name TEXT)

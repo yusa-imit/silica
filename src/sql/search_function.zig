@@ -302,7 +302,8 @@ fn joined(arena: Allocator, values: []const Value, link: Link) Error!Value {
 
 /// `document @@ query`, or the other way round for a vector. A document that is a text has its
 /// words, and a query that is one asks for all of them.
-pub fn matches(gpa: Allocator, left: Value, right: Value) Error!bool {
+pub fn matches(gpa: Allocator, given_left: Value, given_right: Value) Error!bool {
+    const left, const right = .{ given_left.plain(), given_right.plain() };
     var arena_state: ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

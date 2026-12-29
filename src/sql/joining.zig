@@ -15,9 +15,13 @@ const ColumnType = @FieldType(cast.Target, "column_type");
 pub const Error = json_function.Error;
 
 /// `left || right`. The caller frees the result.
-pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
-    assert(left != .null_value);
-    assert(right != .null_value);
+pub fn join(gpa: Allocator, given_left: Value, given_right: Value) Error!Value {
+    assert(given_left != .null_value);
+    assert(given_right != .null_value);
+    const left, const right = if (given_left == .array or given_right == .array)
+        .{ given_left, given_right }
+    else
+        .{ given_left.plain(), given_right.plain() };
     if (left == .array or right == .array) return joinArrays(gpa, left, right);
     if (left == .text and right == .text) {
         return .{ .text = try std.mem.concat(gpa, u8, &.{ left.text, right.text }) };

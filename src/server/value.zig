@@ -107,7 +107,7 @@ pub fn oidOf(target: Target) i32 {
             else => unreachable,
         },
         // The number of an enum is one that no client knows, and most read it as a text.
-        .untyped, .@"enum" => oid.text,
+        .untyped, .@"enum", .citext => oid.text,
         .blob => oid.bytea,
         .boolean => oid.boolean,
         .date => oid.date,
@@ -272,7 +272,7 @@ fn writeBinary(
         },
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
-        .text, .json => |text| try writer.writeAll(text),
+        .text, .citext, .json => |text| try writer.writeAll(text),
         .@"enum" => |label| try writer.writeAll(label.text),
         .jsonb => |text| {
             try writer.writeByte(jsonb_version);
