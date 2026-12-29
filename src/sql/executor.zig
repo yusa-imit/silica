@@ -42,6 +42,9 @@ const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const range_function = @import("range_function.zig");
+const range_mod = @import("range.zig");
+const Range = range_mod.Range;
 const reason = @import("reason.zig");
 const Record = @import("record.zig").Record;
 const rewrite = @import("rewrite.zig");
@@ -174,6 +177,8 @@ pub const Value = union(enum) {
     uuid: [16]u8, // 128-bit UUID
     inet: Network,
     cidr: Network,
+    range: *const Range,
+    multirange: []const Range, // in order, and without empty ones
     array: []const Value, // variable-length typed array
     tsvector: []const u8, // serialized text search vector
     tsquery: []const u8, // serialized text search query
@@ -279,6 +284,14 @@ pub const Value = union(enum) {
             .inet, .cidr => |av| switch (b) {
                 .inet, .cidr => |bv| av.order(bv),
                 else => .lt,
+            },
+            .range => |av| switch (b) {
+                .range => |bv| av.order(bv),
+                else => .gt,
+            },
+            .multirange => |av| switch (b) {
+                .multirange => |bv| range_mod.orderOf(av, bv),
+                else => .gt,
             },
             .array => |av| switch (b) {
                 .array => |bv| {
@@ -406,6 +419,8 @@ pub const Value = union(enum) {
                 return .{ .array = elems };
             },
             .record => |v| .{ .record = try v.dupe(allocator) },
+            .range => |v| .{ .range = try v.dupe(allocator) },
+            .multirange => |v| .{ .multirange = try allocator.dupe(Range, v) },
             .tsvector => |v| .{ .tsvector = try allocator.dupe(u8, v) },
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
             .json => |v| .{ .json = try allocator.dupe(u8, v) },
@@ -429,6 +444,8 @@ pub const Value = union(enum) {
                 allocator.free(v);
             },
             .record => |v| v.free(allocator),
+            .range => |v| allocator.destroy(v),
+            .multirange => |v| allocator.free(v),
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
             .json, .jsonb, .jsonpath => |v| allocator.free(v),
@@ -637,6 +654,11 @@ fn serializedValueSize(v: Value) usize {
         .numeric => s += 17,
         .uuid => s += 16,
         .inet, .cidr => s += Network.stored_length,
+        .range => |range| s += serializedRangeSize(range),
+        .multirange => |ranges| {
+            s += 4;
+            for (ranges) |*range| s += serializedRangeSize(range);
+        },
         .array => |arr| {
             s += 4; // element count (u32)
             for (arr) |elem| {
@@ -745,6 +767,7 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             network.store(buf[pos + 1 ..][0..Network.stored_length]);
             pos += 1 + Network.stored_length;
         },
+        .range, .multirange => pos = serializeRanges(buf, pos, v),
         .array => |arr| {
             buf[pos] = 0x0C;
             pos = serializeValues(buf, pos + 1, arr);
@@ -865,6 +888,91 @@ fn deserializeNetwork(tag: u8, data: []const u8) !DeserializeResult {
     return .{ .value = value, .bytes_read = 1 + stored.len };
 }
 
+fn serializedRangeSize(range: *const Range) usize {
+    return 1 + serializedValueSize(range.lower) + serializedValueSize(range.upper);
+}
+
+/// What the first byte of a range says of it.
+const RangeFlags = packed struct(u8) {
+    is_empty: bool,
+    has_lower: bool,
+    has_upper: bool,
+    unused: u5 = 0,
+};
+
+fn serializeRange(buffer: []u8, start: usize, range: *const Range) usize {
+    const flags: RangeFlags = .{
+        .is_empty = range.is_empty,
+        .has_lower = range.has_lower,
+        .has_upper = range.has_upper,
+    };
+    buffer[start] = @bitCast(flags);
+    const pos = serializeValue(buffer, start + 1, range.lower);
+    return serializeValue(buffer, pos, range.upper);
+}
+
+fn serializeRanges(buffer: []u8, start: usize, value: Value) usize {
+    buffer[start] = if (value == .range) 0x1A else 0x1B;
+    if (value == .range) return serializeRange(buffer, start + 1, value.range);
+    const ranges = value.multirange;
+    std.mem.writeInt(u32, buffer[start + 1 ..][0..4], @intCast(ranges.len), .little);
+    var pos = start + 5;
+    for (ranges) |*range| pos = serializeRange(buffer, pos, range);
+    return pos;
+}
+
+/// Moves `pos` behind the range.
+fn deserializeRange(
+    gpa: Allocator,
+    data: []const u8,
+    pos: *usize,
+) error{ OutOfMemory, InvalidRowData }!Range {
+    if (pos.* == data.len) return error.InvalidRowData;
+    const flags: RangeFlags = @bitCast(data[pos.*]);
+    if (flags.unused != 0) return error.InvalidRowData;
+    pos.* += 1;
+    var range: Range = .{
+        .is_empty = flags.is_empty,
+        .has_lower = flags.has_lower,
+        .has_upper = flags.has_upper,
+    };
+    for ([_]*Value{ &range.lower, &range.upper }) |end| {
+        const found = try deserializeValue(gpa, data, pos.*);
+        end.* = found.value;
+        pos.* += found.bytes_read;
+        switch (found.value) {
+            .integer, .numeric, .date, .timestamp, .timestamptz, .null_value => {},
+            else => {
+                found.value.free(gpa);
+                return error.InvalidRowData;
+            },
+        }
+    }
+    return range;
+}
+
+/// The values that `deserializeValue` leaves to this. `data` is behind the tag.
+fn deserializeOther(gpa: Allocator, tag: u8, data: []const u8) !DeserializeResult {
+    var pos: usize = 0;
+    switch (tag) {
+        0x1A => {
+            const range = try deserializeRange(gpa, data, &pos);
+            return .{ .value = .{ .range = try range.dupe(gpa) }, .bytes_read = 1 + pos };
+        },
+        0x1B => {
+            if (data.len < 4) return error.InvalidRowData;
+            const count = std.mem.readInt(u32, data[0..4], .little);
+            pos = 4;
+            if (count > data.len) return error.InvalidRowData;
+            const ranges = try gpa.alloc(Range, count);
+            errdefer gpa.free(ranges);
+            for (ranges) |*range| range.* = try deserializeRange(gpa, data, &pos);
+            return .{ .value = .{ .multirange = ranges }, .bytes_read = 1 + pos };
+        },
+        else => return deserializeNetwork(tag, data),
+    }
+}
+
 fn valueOfBytes(tag: u8, bytes: []const u8) Value {
     const value: Value = switch (tag) {
         0x03 => .{ .text = bytes },
@@ -971,7 +1079,7 @@ fn deserializeValue(
             return .{ .value = .{ .@"enum" = label }, .bytes_read = text.end - start };
         },
         0x00 => return .{ .value = .null_value, .bytes_read = 1 },
-        else => return deserializeNetwork(tag, data[pos..]),
+        else => return deserializeOther(allocator, tag, data[pos..]),
     }
 }
 
@@ -1011,7 +1119,7 @@ fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const b
 }
 
 /// How many bytes a stored value has.
-fn sizeOfValue(data: []const u8, start: usize) !usize {
+fn sizeOfValue(data: []const u8, start: usize) error{InvalidRowData}!usize {
     if (start >= data.len) return error.InvalidRowData;
     const size: usize = switch (data[start]) {
         0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19 => 5 + try readLength(data, start + 1),
@@ -1030,10 +1138,25 @@ fn sizeOfValue(data: []const u8, start: usize) !usize {
             for (0..count) |_| size += try sizeOfValue(data, start + size);
             break :size size;
         },
+        0x1A => 1 + try sizeOfRange(data, start + 1),
+        0x1B => size: {
+            var size: usize = 5;
+            for (0..try readLength(data, start + 1)) |_| {
+                size += try sizeOfRange(data, start + size);
+            }
+            break :size size;
+        },
         // The others need no memory.
-        else => (try deserializeValue(Allocator.failing, data, start)).bytes_read,
+        else => (deserializeValue(Allocator.failing, data, start) catch
+            return error.InvalidRowData).bytes_read,
     };
     return if (size > data.len - start) error.InvalidRowData else size;
+}
+
+/// The flags and the two ends.
+fn sizeOfRange(data: []const u8, start: usize) error{InvalidRowData}!usize {
+    const lower = try sizeOfValue(data, start + 1);
+    return 1 + lower + try sizeOfValue(data, start + 1 + lower);
 }
 
 fn readLength(data: []const u8, start: usize) !u32 {
@@ -1405,6 +1528,11 @@ noinline fn evalOperands(
     }
     if (op == .subtract and left.value == .jsonb and right.value != .null_value) {
         return json_function.without(gpa, left.value.jsonb, right.value);
+    }
+    if (range_function.isBeside(left.value, right.value)) {
+        if (range_function.signOf(op)) |sign| {
+            return range_function.apply(gpa, sign, left.value, right.value);
+        }
     }
     if (network_function.isBeside(left.value, right.value)) {
         if (network_function.signOf(op)) |sign| {
@@ -2866,6 +2994,8 @@ noinline fn evalSpecial(
             .uuid => "uuid",
             .inet => "inet",
             .cidr => "cidr",
+            .range => "range",
+            .multirange => "multirange",
             .citext => "citext",
             .array => "array",
             .record => "record",
@@ -5435,11 +5565,20 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             hasher.update(network.bytes());
             hasher.update(&.{network.prefix});
         },
+        .range => |range| hashRange(hasher, range),
+        .multirange => |ranges| for (ranges) |*range| hashRange(hasher, range),
         .array => |items| for (items) |item| hashValue(hasher, item),
         .record => |record| for (record.values) |item| hashValue(hasher, item),
         .@"enum" => |label| hasher.update(std.mem.asBytes(&label.place)),
         .null_value => hasher.update("null"),
     }
+}
+
+fn hashRange(hasher: *std.hash.Wyhash, range: *const Range) void {
+    const flags = [_]bool{ range.is_empty, range.has_lower, range.has_upper };
+    hasher.update(std.mem.asBytes(&flags));
+    hashValue(hasher, range.lower);
+    hashValue(hasher, range.upper);
 }
 
 pub fn combineRows(allocator: Allocator, left: *const Row, right: *const Row) ExecError!Row {

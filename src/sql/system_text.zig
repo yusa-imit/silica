@@ -161,8 +161,8 @@ const OwnFunction = struct {
 
 const function_ends = [_][]const u8{ "in", "out", "recv", "send" };
 const own_function_min = 14_000;
-/// The last two are for all types of a kind.
-pub const own_function_kinds = [_][]const u8{ "enum", "array", "domain" };
+/// The functions for all types of a kind.
+pub const own_function_kinds = [_][]const u8{ "enum", "array", "domain", "range", "multirange" };
 pub const own_function_count =
     (system_types.types.len + own_function_kinds.len) * function_ends.len;
 
@@ -176,6 +176,11 @@ fn ownFunction(place: usize) OwnFunction {
     const own_type = &system_types.types[owner];
     const separator = if (own_type.hasLongFunctionNames()) "_" else "";
     return .{ .prefix = own_type.name, .separator = separator, .last = last };
+}
+
+fn hasOwnFunction(place: usize) bool {
+    const owner = place / function_ends.len;
+    return owner >= system_types.types.len or !system_types.types[owner].sharesFunctions();
 }
 
 fn ownFunctionName(number: u32) ?OwnFunction {
@@ -193,8 +198,9 @@ pub fn ownFunctionNumber(prefix: []const u8) u32 {
     return @intCast(own_function_min + place * function_ends.len);
 }
 
-/// The name of the function in a place of the list. `gpa` owns it.
-pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!struct { u32, []const u8 } {
+/// The name of the function in a place of the list, or null if there is none. `gpa` owns it.
+pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!?struct { u32, []const u8 } {
+    if (!hasOwnFunction(place)) return null;
     const function = ownFunction(place);
     const parts = [_][]const u8{ function.prefix, function.separator, function.last };
     return .{ @intCast(own_function_min + place), try std.mem.concat(gpa, u8, &parts) };
@@ -202,6 +208,7 @@ pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!struct { u32,
 
 pub fn findOwnFunction(name: []const u8) ?u32 {
     for (0..own_function_count) |place| {
+        if (!hasOwnFunction(place)) continue;
         const function = ownFunction(place);
         const rest = std.mem.cutPrefix(u8, name, function.prefix) orelse continue;
         const last = std.mem.cutPrefix(u8, rest, function.separator) orelse continue;

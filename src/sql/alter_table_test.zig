@@ -66,8 +66,8 @@ test "what an error about a new type suggests" {
     });
     defer session.deinit();
     const typed = try session.failureOf("ALTER TABLE t ALTER b TYPE DATE");
-    try std.testing.expectEqualStrings("You might need to specify \"USING b::DATE\".", typed.hint);
-    const read = try session.failureOf("ALTER TABLE t ALTER a TYPE INTEGER");
+    try std.testing.expectEqualStrings("You might need to specify \"USING b::date\".", typed.hint);
+    const read = try session.failureOf("ALTER TABLE t ALTER a TYPE VARCHAR(5)");
     try std.testing.expectEqualStrings(
         "Column \"a\" is used by generated column \"b\".",
         read.detail,

@@ -1480,6 +1480,8 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         } else {
             try out.writeAll(integerName(modifier.precision));
         },
+        .range => try writeUpper(out, target.rangeKind().?.name()),
+        .multirange => try writeUpper(out, target.rangeKind().?.multirangeName()),
         .untyped => unreachable,
         else => |found| try writeUpper(out, @tagName(found)),
     }
@@ -1633,6 +1635,25 @@ fn expectRoundTrip(statements: []const u8) !void {
     const text_of_copy = try dumpText(&copy);
     defer testing.allocator.free(text_of_copy);
     try testing.expectEqualStrings(text, text_of_copy);
+}
+
+test "a dump has the ranges of columns, domains and functions" {
+    try expectRoundTrip(
+        \\CREATE DOMAIN hours AS INT4RANGE CHECK (VALUE <@ '[0,24)');
+        \\CREATE TABLE t (
+        \\  id INTEGER PRIMARY KEY, open hours DEFAULT '[9,17)',
+        \\  during TSTZRANGE CHECK (NOT isempty(during)), days DATERANGE[],
+        \\  free NUMMULTIRANGE DEFAULT '{[1,2.5)}'
+        \\);
+        \\INSERT INTO t VALUES
+        \\  (1, '[8,12]', '[2024-01-01 10:00+00,)', '{"[2024-01-01,2024-01-05)",NULL}', '{}');
+        \\INSERT INTO t (id) VALUES (2);
+        \\CREATE INDEX by_time ON t (during, lower(open));
+        \\CREATE FUNCTION length(r INT4RANGE) RETURNS INTEGER LANGUAGE sql
+        \\  AS 'SELECT upper(r) - lower(r)';
+        \\CREATE VIEW v AS
+        \\  SELECT id, open * '[10,20)'::INT4RANGE AS late FROM t WHERE open -|- '[17,18)';
+    );
 }
 
 test "a dump makes the extensions before what needs them" {

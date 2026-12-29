@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const range_function = @import("range_function.zig");
 const trigram_function = @import("trigram_function.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -203,6 +204,8 @@ pub const TokenType = enum {
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
     network_operator, // <<= and >>=
+    /// One that `range_function.signAt` finds.
+    range_operator, // -|-
     path_exists, // @?
     query_not, // !!
 
@@ -623,6 +626,7 @@ pub const Tokenizer = struct {
             },
             '+' => return self.singleChar(.plus),
             '-' => {
+                if (self.rangeOperator()) |token| return token;
                 self.pos += 1;
                 if (self.pos < self.source.len and self.source[self.pos] == '>') {
                     self.pos += 1;
@@ -645,6 +649,7 @@ pub const Tokenizer = struct {
                 return self.singleChar(.bitwise_not);
             },
             '&' => {
+                if (self.rangeOperator()) |token| return token;
                 if (!std.mem.startsWith(u8, self.source[start..], "&&")) {
                     return self.singleChar(.bitwise_and);
                 }
@@ -894,6 +899,13 @@ pub const Tokenizer = struct {
         const sign = trigram_function.signAt(self.source[start..]) orelse return null;
         self.pos += @intCast(sign.len);
         return .{ .type = .trigram_operator, .start = start, .len = @intCast(sign.len) };
+    }
+
+    fn rangeOperator(self: *Tokenizer) ?Token {
+        const start = self.pos;
+        const sign = range_function.signAt(self.source[start..]) orelse return null;
+        self.pos += @intCast(sign.len);
+        return .{ .type = .range_operator, .start = start, .len = @intCast(sign.len) };
     }
 
     /// `<<` or `>>`, or one of them with `=` behind it.

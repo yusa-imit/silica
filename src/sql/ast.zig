@@ -7,6 +7,7 @@ const catalog = @import("catalog.zig");
 const Domain = @import("domain.zig").Domain;
 const Composite = @import("composite.zig").Composite;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const range_mod = @import("range.zig");
 const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
 const TokenType = tokenizer.TokenType;
@@ -66,6 +67,9 @@ pub const DataType = enum {
     /// One whose values number the objects of the catalog, such as `oid` and `regclass`. The
     /// precision is a `catalog.ObjectType`.
     type_object,
+    /// The precision is a `range.Kind`.
+    type_range,
+    type_multirange,
     /// `name` and `"char"`, the types of the names and the codes in the catalog.
     type_name,
     type_code,
@@ -416,6 +420,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_object => object: {
             const object: catalog.ObjectType = @fromBackingInt(conversion.modifier.precision);
             break :object @tagName(object);
+        },
+        .type_range, .type_multirange => |own| range: {
+            const kind = range_mod.Kind.of(conversion.modifier.precision).?;
+            break :range if (own == .type_range) kind.name() else kind.multirangeName();
         },
         .type_blob => "bytea",
         .type_boolean => "bool",

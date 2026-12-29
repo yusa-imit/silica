@@ -54,6 +54,7 @@ pub const Class = struct {
     /// Whether an index has it if nobody names one.
     pub fn isDefault(self: *const Class) bool {
         return self.extension == null and !std.mem.eql(u8, self.name, "varchar_ops") and
+            !std.mem.eql(u8, self.name, "cidr_ops") and
             !std.mem.endsWith(u8, self.name, "_pattern_ops") and
             !std.mem.endsWith(u8, self.name, "_path_ops");
     }
@@ -98,6 +99,10 @@ pub const classes = [_]Class{
     .of(.btree, "tsvector_ops", 10071, "tsvector_ops", 3626, 3614, 0),
     .of(.btree, "tsquery_ops", 10074, "tsquery_ops", 3683, 3615, 0),
     .of(.btree, "jsonb_ops", 10088, "jsonb_ops", 4033, 3802, 0),
+    .of(.btree, "cidr_ops", 10009, "network_ops", 1974, 869, 0),
+    .of(.btree, "inet_ops", 10015, "network_ops", 1974, 869, 0),
+    .of(.btree, "range_ops", 10076, "range_ops", 3901, any_range, 0),
+    .of(.btree, "multirange_ops", 10080, "multirange_ops", 4199, any_multirange, 0),
     .of(.btree, "text_pattern_ops", 4217, "text_pattern_ops", 2095, 25, 0),
     .of(.btree, "varchar_pattern_ops", 4218, "text_pattern_ops", 2095, 25, 0),
     .of(.btree, "bpchar_pattern_ops", 4219, "bpchar_pattern_ops", 2097, 1042, 0),
@@ -125,6 +130,10 @@ pub const classes = [_]Class{
     .of(.hash, "uuid_ops", 10066, "uuid_ops", 2969, 2950, 0),
     .of(.hash, "enum_ops", 10070, "enum_ops", 3523, 3500, 0),
     .of(.hash, "jsonb_ops", 10089, "jsonb_ops", 4034, 3802, 0),
+    .of(.hash, "cidr_ops", 10010, "network_ops", 1975, 869, 0),
+    .of(.hash, "inet_ops", 10016, "network_ops", 1975, 869, 0),
+    .of(.hash, "range_ops", 10077, "range_ops", 3903, any_range, 0),
+    .of(.hash, "multirange_ops", 10081, "multirange_ops", 4225, any_multirange, 0),
     .of(.hash, "text_pattern_ops", 10056, "text_pattern_ops", 2229, 25, 0),
     .of(.hash, "varchar_pattern_ops", 10057, "text_pattern_ops", 2229, 25, 0),
     .of(.hash, "bpchar_pattern_ops", 10058, "bpchar_pattern_ops", 2231, 1042, 0),
@@ -142,13 +151,16 @@ pub const classes = [_]Class{
 
 const any_array = 2277;
 const any_enum = 3500;
+const any_range = 3831;
+const any_multirange = 4537;
 
 /// The number of the class of an index of a type. 0 if there is none.
 pub fn numberFor(method: IndexType, type_number: u32) u32 {
     const wanted = standardType(type_number);
     return for (&classes) |*class| {
         if (class.method != method or class.of_type != wanted) continue;
-        if (class.extension == null) break class.number;
+        // One that is not of an extension and not the usual one works for the same values.
+        if (class.extension == null and class.isDefault()) break class.number;
     } else 0;
 }
 
@@ -164,7 +176,12 @@ fn standardType(number: u32) u32 {
     if (found.is_array) return any_array;
     return switch (found.type.number) {
         system_types.varchar => system_types.text,
-        else => if (found.type.isObject()) system_types.oid else number,
+        system_types.cidr => system_types.inet,
+        else => switch (found.type.letter()[0]) {
+            'r' => any_range,
+            'm' => any_multirange,
+            else => if (found.type.isObject()) system_types.oid else number,
+        },
     };
 }
 
@@ -176,6 +193,9 @@ test numberFor {
     try expect(10000, numberFor(.btree, 1007)); // integer[]
     try expect(10069, numberFor(.btree, 40_000)); // The number of an enum.
     try expect(10037, numberFor(.hash, system_types.text));
+    try expect(10015, numberFor(.btree, system_types.cidr));
+    try expect(10076, numberFor(.btree, 3904)); // int4range
+    try expect(10081, numberFor(.hash, 4451)); // int4multirange
     try expect(10090, numberFor(.gin, system_types.jsonb));
     try expect(0, numberFor(.gin, system_types.int4));
     try expect(0, numberFor(.gin, system_types.text));

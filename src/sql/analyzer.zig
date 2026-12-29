@@ -345,7 +345,7 @@ pub const Analyzer = struct {
             // The columns of `SchemaProvider` do not say what the elements of an array are.
             .@"enum", .array, .record, .untyped => self.needs_types = true,
             // Few operators and functions take these.
-            .tsvector, .tsquery => self.needs_types = true,
+            .tsvector, .tsquery, .range, .multirange => self.needs_types = true,
             // Another text beside one of these changes how the two are compared.
             .citext => self.needs_types = true,
             .text => if (cast.Target.ofColumn(column).hasCharacters()) {

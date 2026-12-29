@@ -293,6 +293,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A name for a join in parentheses**: `FROM (a JOIN b ON a.id = b.a_id) AS q (id, name)`.
 - **`u.full_name` calls the function `full_name(u)`** if the table `u` has no such column, and `(home).label` the one for
   a composite type.
+- **Ranges**: `INT4RANGE`, `INT8RANGE`, `NUMRANGE`, `TSRANGE`, `TSTZRANGE` and `DATERANGE`, and a multirange for each,
+  with their constructors, the operators `@>`, `&&`, `-|-` and the others, `lower`, `upper`, `range_merge`, `range_agg`
+  and `range_intersect_agg`. Drivers get them in the binary form too.
 
 ### Fixed
 - **A prepared statement of the library lost its columns** when another statement had run in between: `prepare` with
