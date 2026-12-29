@@ -767,7 +767,10 @@ pub const Group = struct {
             self.settle(.committed);
             return self.noteApplied(at);
         };
-        self.makeWay(at);
+        // All of an older term comes before what is new, so the commit is not there.
+        const pending = self.pending;
+        const is_over = pending != null and at.term.order(pending.?.position.term) == .gt;
+        self.makeWay(at, if (is_over) .lost else .unknown);
         self.replaceBy(.{ .record = record }, at) catch |err| return applyError(err);
         return self.noteApplied(at);
     }
@@ -779,7 +782,8 @@ pub const Group = struct {
         defer guard.end();
         // Only applications that are ahead of the log start from nothing.
         const source = reader orelse return error.StateMachineFailed;
-        self.makeWay(at);
+        // What is on its way can be among all that comes at once.
+        self.makeWay(at, .unknown);
         self.replaceBy(.{ .database = source }, at) catch |err| {
             if (err == error.ReadFailed) return error.ReadFailed;
             return applyError(err);
@@ -802,13 +806,11 @@ pub const Group = struct {
     }
 
     /// Something comes, up to `at`, that no session of this server has done. So another server has
-    /// led in the term of `at` or after it.
-    fn makeWay(self: *Group, at: Position) void {
+    /// led in the term of `at` or after it. `outcome` is what that says of a commit on its way.
+    fn makeWay(self: *Group, at: Position, outcome: Pending.Outcome) void {
         if (at.term.order(self.term_over) == .gt) self.term_over = at.term;
         self.stopLeading();
-        const pending = self.pending orelse return;
-        // All of an older term comes before what is new, so the commit is not there.
-        self.settle(if (at.term.order(pending.position.term) == .gt) .lost else .unknown);
+        if (self.pending != null) self.settle(outcome);
     }
 
     const Source = union(enum) { record: []const u8, database: *Io.Reader };
@@ -889,3 +891,55 @@ pub const Group = struct {
         return .{ .ptr = copy, .vtable = &.{ .write = Copy.write, .release = Copy.release } };
     }
 };
+
+test "what becomes of a commit when another server leads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var own: silica.engine.Database = try .open(io, gpa, ":memory:", .{});
+    defer own.close();
+    var other: silica.engine.Database = try .open(io, gpa, ":memory:", .{});
+    defer other.close();
+    var transaction: Transaction = undefined;
+
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(gpa);
+    try other.storage.store.begin_write(&transaction, io, .none);
+    transaction.release_edit(try transaction.create(io, strata.store.page_type_min));
+    try std.testing.expect(try transaction.write_changes(io, gpa, &record, 1 << 20));
+    try transaction.commit(io);
+    var database: Io.Writer.Allocating = .init(gpa);
+    defer database.deinit();
+    {
+        var snapshot = try other.storage.store.begin_read(io);
+        defer snapshot.end(io);
+        try snapshot.write_to(io, &database.writer);
+    }
+
+    // Only what `apply` and `restore` use.
+    var group: Group = undefined;
+    group.gpa = gpa;
+    group.io = io;
+    group.storage = own.storage;
+    group.mutex = .init;
+    group.is_leading = .init(false);
+    group.term_over = .zero;
+    const before: Position = .{ .term = @fromBackingInt(3), .end = 10 };
+    const after: Position = .{ .term = @fromBackingInt(4), .end = 1 };
+    for ([_]Group.Pending.Outcome{ .lost, .unknown }) |expected| {
+        try own.storage.store.begin_write(&transaction, io, .none);
+        var pending: Group.Pending = .{ .transaction = &transaction, .position = before };
+        group.pending = &pending;
+        Group.enter(&group);
+        defer Group.leave(&group);
+        if (expected == .lost) {
+            // The log had no such commit before this one.
+            try Group.apply(&group, record.items, after);
+        } else {
+            // All that the log had until now, and nobody can tell what that was.
+            var reader: Io.Reader = .fixed(database.written());
+            try Group.restore(&group, &reader, after);
+        }
+        try std.testing.expectEqual(expected, pending.outcome);
+        try std.testing.expect(group.pending == null);
+    }
+}

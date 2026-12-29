@@ -10,6 +10,7 @@ const Database = silica.engine.Database;
 
 test {
     _ = @import("auth.zig");
+    _ = @import("group.zig");
     _ = @import("protocol_test.zig");
     _ = @import("server.zig");
     _ = @import("session.zig");

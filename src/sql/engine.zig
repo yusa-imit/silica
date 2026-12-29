@@ -1330,6 +1330,8 @@ pub const Database = struct {
     exec_mutex: Io.Mutex = .init,
     /// The text that is running, null between two of them. Empty for a plan without its text.
     statement: ?[]const u8 = null,
+    /// Of `execDescribed`, while it runs.
+    described_rows: ?*DescribedRows = null,
     /// See `failure`.
     detail: failure_mod.Detail = .{},
     /// For `currval` and `lastval`.
@@ -1676,6 +1678,31 @@ pub const Database = struct {
         return self.describeUnlocked(arena, sql, given);
     }
 
+    /// What the rows are of a statement that has changed something, see `execDescribed`.
+    pub const DescribedRows = struct {
+        arena: *AstArena,
+        /// Null if there are none, or if the statement has changed nothing: then `describeResult`
+        /// knows them.
+        columns: ?[]const typing.Column = null,
+        _sql: []const u8 = "",
+    };
+
+    /// As `execSQL`, but it finds out what the rows are before the commit of the statement. After
+    /// that nothing may fail any more, or the client hears of an error and does it all again.
+    pub fn execDescribed(
+        self: *Database,
+        sql: []const u8,
+        rows: *DescribedRows,
+    ) EngineError!QueryResult {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        assert(self.described_rows == null);
+        rows._sql = sql;
+        self.described_rows = rows;
+        defer self.described_rows = null;
+        return self.execSQLUnlocked(sql);
+    }
+
     /// What the rows of `result` are, that `sql` has given. This reads the same commit as they do,
     /// so no other server has to be asked again whether there is a newer one.
     pub fn describeResult(
@@ -1700,6 +1727,16 @@ pub const Database = struct {
         var scope = self.enter(sql);
         defer self.leave(&scope);
         try self.startStatement(&scope, .read);
+        return self.describeText(arena, sql, given);
+    }
+
+    /// The statement has its pages.
+    fn describeText(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+        given: []const cast.Target,
+    ) EngineError!typing.Description {
         const gpa = arena.allocator();
         var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
         try self.useSessionNames(&parser);
@@ -2670,6 +2707,13 @@ pub const Database = struct {
             }
             return result;
         }
+        if (is_statement and result.rows != null) if (self.described_rows) |rows| {
+            const description = self.describeText(rows.arena, rows._sql, &.{}) catch |err| {
+                self.takeBack(scope);
+                return err;
+            };
+            rows.columns = description.columns;
+        };
         if (self.pages.failure_count != scope.failure_count) {
             // Somebody has ignored an error of the disk.
             self.takeBack(scope);

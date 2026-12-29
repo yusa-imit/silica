@@ -222,6 +222,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- **A server of a group could say that an UPDATE had failed that it had committed.** When another server came to
+  lead right after the commit of a statement with RETURNING, the client got the SQLSTATE 25006, and might do it
+  all again. The same could happen, with 40001, to a commit whose outcome a server had missed, once it got the
+  whole database from another one. It says 08007 then, which means that nobody knows.
 - `users u JOIN unnest($1) AS q (x) ON true RIGHT JOIN posts p ON p.user_id = u.id` failed with "column does not
   exist" if an index found the rows of `users`.
 - **DROP FUNCTION looked only at triggers.** What a DEFAULT, a CHECK, an index, a policy, a domain
