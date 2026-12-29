@@ -595,3 +595,7 @@ test "what ANALYZE finds out, in pg_stats and the views beside it" {
 test "joins of sides with many and few rows" {
     try expectAnswers("join_side");
 }
+
+test "DISTINCT in the call of an aggregate" {
+    try expectAnswers("aggregate_distinct");
+}

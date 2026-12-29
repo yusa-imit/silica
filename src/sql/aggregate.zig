@@ -391,12 +391,14 @@ pub fn addRow(
 const Entry = struct {
     args: []const Value,
     keys: []const Value,
+    /// The place of another entry whose arguments have the same hash, for DISTINCT.
+    next: ?usize = null,
 
     fn lessThan(items: []const ast.OrderByItem, a: Entry, b: Entry) bool {
         return sort_key.compareAll(items, a.keys, b.keys) == .lt;
     }
 
-    /// The order for DISTINCT: rows with the same arguments are neighbors.
+    /// The order for DISTINCT: that of the arguments, where ORDER BY does not say more.
     fn lessThanOfAll(items: []const ast.OrderByItem, a: Entry, b: Entry) bool {
         const order = sort_key.compareAll(items, a.keys, b.keys);
         if (order != .eq) return order == .lt;
@@ -414,6 +416,8 @@ const Call = struct {
     accumulator: Accumulator,
     /// What the function needs of the rows, if it gets their values in an order.
     entries: std.ArrayList(Entry) = .empty,
+    /// The place of the last entry with a hash, for DISTINCT.
+    places: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     /// The argument of percentile_cont and percentile_disc.
     fraction: Value = .null_value,
 
@@ -439,6 +443,7 @@ const Call = struct {
             return addRow(&self.accumulator, evaluator, expr.filter, expr.args, row);
         }
         if (!try evaluator.keeps(expr.filter, row)) return;
+        if (expr.distinct and kind == .sorted) return self.addDistinct(evaluator, kept, expr, row);
         var in_kept = evaluator;
         in_kept.gpa = kept;
         const keys = try in_kept.evalKeys(expr.order_by, row);
@@ -454,6 +459,33 @@ const Call = struct {
         try self.entries.append(kept, .{ .args = &.{}, .keys = keys });
     }
 
+    /// Keeps the values of the row if none before it had the same ones. ORDER BY has some of them.
+    fn addDistinct(
+        self: *Call,
+        evaluator: Evaluator,
+        kept: Allocator,
+        expr: *const AggregateExpr,
+        row: *const Row,
+    ) Error!void {
+        const args = try evaluator.evalAll(expr.args, row);
+        defer sort_key.freeValues(evaluator.gpa, args);
+        var hasher: std.hash.Wyhash = .init(0);
+        for (args) |arg| executor.hashValue(&hasher, arg);
+        const place = try self.places.getOrPut(kept, hasher.final());
+        const last: ?usize = if (place.found_existing) place.value_ptr.* else null;
+        var next = last;
+        while (next) |i| : (next = self.entries.items[i].next) {
+            if (sort_key.equalAll(self.entries.items[i].args, args)) return;
+        }
+        place.value_ptr.* = self.entries.items.len;
+        const own_args = try kept.alloc(Value, args.len);
+        for (own_args, args) |*to, from| to.* = try from.dupe(kept);
+        var in_kept = evaluator;
+        in_kept.gpa = kept;
+        const keys = try in_kept.evalKeys(expr.order_by, row);
+        try self.entries.append(kept, .{ .args = own_args, .keys = keys, .next = last });
+    }
+
     /// The value for all rows. The caller owns it. No row can come after this.
     fn result(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
         switch (kindOf(expr)) {
@@ -464,7 +496,7 @@ const Call = struct {
         return self.accumulator.result();
     }
 
-    /// Give the values to the function in the order of ORDER BY, and each only once for DISTINCT.
+    /// Give the values to the function in the order of ORDER BY.
     fn addSorted(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!void {
         const entries = self.entries.items;
         if (expr.distinct) {
@@ -472,11 +504,9 @@ const Call = struct {
         } else {
             try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThan);
         }
-        for (entries, 0..) |entry, i| {
+        for (entries) |entry| {
             try interrupt.goOn();
-            const is_repeated = expr.distinct and i > 0 and
-                sort_key.equalAll(entries[i - 1].args, entry.args);
-            if (!is_repeated) try self.accumulator.add(entry.args);
+            try self.accumulator.add(entry.args);
         }
     }
 
@@ -1035,4 +1065,22 @@ test "sums keep all digits" {
     const day: Value = .{ .interval = .{ .months = 0, .days = 1, .micros = 0 } };
     const two: Value = .{ .interval = .{ .months = 0, .days = 2, .micros = 0 } };
     try expectAggregate(.sum, &.{ &.{day}, &.{day} }, two);
+}
+
+test "DISTINCT keeps each value once in memory" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const args = [_]*const ast.Expr{&.{ .column_ref = .{ .name = "n" } }};
+    const expr: AggregateExpr = .{ .func = .count, .args = &args, .distinct = true };
+    const evaluator: Evaluator = .{ .io = testing.io, .gpa = testing.allocator, .catalog = null };
+    var call: Call = .{ .accumulator = .{ .gpa = testing.allocator, .func = .count } };
+    defer call.accumulator.deinit();
+    for (0..1000) |i| {
+        var values = [_]Value{.{ .integer = @intCast(i % 3) }};
+        const row: Row = .{ .columns = &.{"n"}, .values = &values, .allocator = testing.allocator };
+        try call.add(evaluator, arena.allocator(), &expr, &row);
+    }
+    try testing.expectEqual(3, call.entries.items.len);
+    const count = try call.result(testing.allocator, &expr);
+    try testing.expectEqual(3, count.integer);
 }

@@ -746,9 +746,9 @@ const SelectPlan = struct {
             for (call.args) |arg| {
                 if (self.same(arg, item.expr)) break;
             } else {
-                const text = "ORDER BY of {s} with DISTINCT can only have its argument";
-                const part = rewrite.nameIn(item.expr);
-                return self.planner.refuse("42P10", part, text, .{call.name});
+                const text = "in an aggregate with DISTINCT, " ++
+                    "ORDER BY expressions must appear in argument list";
+                return self.planner.refuse("42P10", rewrite.nameIn(item.expr), text, .{});
             }
         };
         return .{
