@@ -323,3 +323,7 @@ test "a generated column that becomes a usual one" {
 test "what IF EXISTS leaves out" {
     try expectAnswers("if_exists");
 }
+
+test "joins on values that are computed" {
+    try expectAnswers("join_computed");
+}

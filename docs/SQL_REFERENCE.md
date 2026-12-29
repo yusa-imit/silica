@@ -3020,9 +3020,10 @@ other in a circle after CREATE OR REPLACE VIEW.
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
    foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>` and `@@`.
    ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
-2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
-   side has few rows, an index on the column of the other one finds their matches. It
-   compares every pair of rows if the condition has no `column = column` for the two tables.
+2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
+   side has few rows, an index on the column of the other one finds their matches. The values can be computed,
+   as in `lower(a.name) = lower(b.name)`, but not by a function that is VOLATILE, which is what `CREATE FUNCTION`
+   makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows.
 3. A prepared statement is parsed and planned once.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
 5. `EXPLAIN` shows the plan, but not which index a scan uses.

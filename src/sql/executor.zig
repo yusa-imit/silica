@@ -42,6 +42,7 @@ const Record = @import("record.zig").Record;
 const rewrite = @import("rewrite.zig");
 const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
+const join_key = @import("join_key.zig");
 const json = @import("json.zig");
 const letters = @import("../util/letters.zig");
 const json_function = @import("json_function.zig");
@@ -4780,17 +4781,7 @@ pub const SideFinder = struct {
 /// With a `finder` for the right side, some rows of the left side are read, then those of the
 /// right side that they can match, and so on.
 pub const JoinOp = struct {
-    pub const Side = enum { left, right };
-
-    /// Two columns that the ON condition compares, by their places in the rows.
-    const Key = struct {
-        left: usize,
-        right: usize,
-
-        fn at(self: Key, side: Side) usize {
-            return if (side == .left) self.left else self.right;
-        }
-    };
+    pub const Side = join_key.Side;
 
     /// How many rows of one side to look for on the other at once.
     const batch_max = 1024;
@@ -4807,9 +4798,11 @@ pub const JoinOp = struct {
     outer_row: ?*const Row = null,
 
     /// Compare a row of the left side only with the rows of the right side that have the same key.
-    /// The key is each `left column = right column` that has to be true in the ON condition.
+    /// The key is each `left value = right value` that has to be true in the ON condition.
     /// Without one, every pair is compared, as if this were false.
     is_hashed: bool = false,
+    /// Whether the key can have other values than those of columns, see `join_key.canCompute`.
+    can_compute: bool = false,
     finder: ?SideFinder = null,
     /// The left side of the plan, if the finder has given other rows for it. It has `names`.
     named_left: ?RowIterator = null,
@@ -4822,13 +4815,15 @@ pub const JoinOp = struct {
     shared_names: SharedNames = .{},
     left_width: usize = 0,
     right_width: usize = 0,
-    /// The values of the pair that is compared. The rows own them.
+    /// The values of the pair that is compared, or of one side of it. The rows own them.
     pair: []Value = &.{},
 
     right_rows: std.ArrayListUnmanaged(Row) = .empty,
     /// Which of `right_rows` have a match. Only for RIGHT and FULL.
     right_matched: std.DynamicBitSetUnmanaged = .{},
-    keys: std.ArrayListUnmanaged(Key) = .empty,
+    keys: std.ArrayList(join_key.Key) = .empty,
+    /// Whether `buckets` has all of `right_rows`. If not, each one is compared.
+    has_buckets: bool = false,
     /// The places in `right_rows` by the hash of the key.
     buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(usize)) = .empty,
 
@@ -4925,7 +4920,10 @@ pub const JoinOp = struct {
         self.left_width = left.len;
         self.right_width = right.len;
         self.pair = try gpa.alloc(Value, self.names.len);
-        if (self.is_hashed) if (self.on_condition) |condition| try self.findKeys(condition);
+        if (self.is_hashed) if (self.on_condition) |condition| {
+            const sides: join_key.Pair = .{ .names = self.names, .left_width = left.len };
+            try join_key.addKeys(gpa, &self.keys, sides, condition, self.can_compute);
+        };
         if (self.keys.items.len == 0) self.finder = null;
 
         if (self.finder == null or self.finder.?.side == .left) {
@@ -4950,18 +4948,20 @@ pub const JoinOp = struct {
         const finder = self.finder.?;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const listed = try arena.alloc(ListedColumn, self.keys.items.len);
-        for (listed, self.keys.items) |*column, key| {
+        var listed: std.ArrayList(ListedColumn) = .empty;
+        for (self.keys.items) |*key| {
+            if (key.at(finder.side) != .column) continue;
             const values = try arena.alloc(Value, rows.len);
             const other: Side = if (finder.side == .left) .right else .left;
-            for (values, rows) |*value, *row| value.* = row.values[key.at(other)];
-            const start_of_side = if (finder.side == .left) 0 else self.left_width;
-            column.* = .{
-                .name = self.names[start_of_side + key.at(finder.side)],
-                .values = values,
-            };
+            for (values, rows) |*value, *row| {
+                self.setSide(other, row.values);
+                value.* = try self.valueOf(arena, key.at(other)) orelse return null;
+            }
+            const name = self.names[key.at(finder.side).column];
+            try listed.append(arena, .{ .name = name, .values = values });
         }
-        return finder.find(finder.context, listed);
+        if (listed.items.len == 0) return null;
+        return finder.find(finder.context, listed.items);
     }
 
     /// Replaces `right_rows`.
@@ -5013,14 +5013,32 @@ pub const JoinOp = struct {
         self.left_row = try self.nextLeft() orelse return false;
         self.is_left_matched = false;
         self.next_candidate = 0;
-        const values = self.left_row.?.values;
-        @memcpy(self.pair[0..self.left_width], values);
-        if (self.keys.items.len > 0) {
-            const hash = self.keyHash(values, .left);
-            const bucket = if (hash) |h| self.buckets.get(h) else null;
-            self.candidates = if (bucket) |rows| rows.items else &.{};
-        }
+        self.setSide(.left, self.left_row.?.values);
+        self.candidates = null;
+        if (self.has_buckets) switch (try self.keyHash(.left)) {
+            .unknown => {},
+            .none => self.candidates = &.{},
+            .hash => |hash| {
+                const bucket = self.buckets.get(hash);
+                self.candidates = if (bucket) |rows| rows.items else &.{};
+            },
+        };
         return true;
+    }
+
+    /// Puts the values of a row into the pair.
+    fn setSide(self: *JoinOp, side: Side, values: []const Value) void {
+        const start_of_side = if (side == .left) 0 else self.left_width;
+        @memcpy(self.pair[start_of_side..][0..values.len], values);
+    }
+
+    fn pairRow(self: *const JoinOp) Row {
+        return .{
+            .columns = self.names,
+            .values = self.pair,
+            .allocator = self.allocator,
+            .outer = self.outer_row,
+        };
     }
 
     fn nextRight(self: *JoinOp) ?usize {
@@ -5034,14 +5052,8 @@ pub const JoinOp = struct {
     /// Whether the ON condition is true for the row of the left side and this one.
     fn isMatch(self: *JoinOp, right_index: usize) ExecError!bool {
         const condition = self.on_condition orelse return true;
-        const values = self.right_rows.items[right_index].values;
-        @memcpy(self.pair[self.left_width..][0..self.right_width], values);
-        const row: Row = .{
-            .columns = self.names,
-            .values = self.pair,
-            .allocator = self.allocator,
-            .outer = self.outer_row,
-        };
+        self.setSide(.right, self.right_rows.items[right_index].values);
+        const row = self.pairRow();
         return try evalCondition(self.io, self.allocator, condition, &row, self.catalog) == true;
     }
 
@@ -5072,53 +5084,62 @@ pub const JoinOp = struct {
         var others = self.buckets.valueIterator();
         while (others.next()) |bucket| bucket.deinit(self.allocator);
         self.buckets.clearRetainingCapacity();
-        if (self.keys.items.len == 0) return;
+        for (self.keys.items) |*key| key.kind = null;
+        self.has_buckets = self.keys.items.len > 0;
+        if (!self.has_buckets) return;
         for (self.right_rows.items, 0..) |*row, index| {
-            const hash = self.keyHash(row.values, .right) orelse continue;
+            self.setSide(.right, row.values);
+            const hash = switch (try self.keyHash(.right)) {
+                .none => continue,
+                .unknown => {
+                    self.has_buckets = false;
+                    return;
+                },
+                .hash => |hash| hash,
+            };
             const bucket = try self.buckets.getOrPutValue(self.allocator, hash, .empty);
             try bucket.value_ptr.append(self.allocator, index);
         }
     }
 
-    /// Collect the equalities that have to be true for the condition to be true.
-    fn findKeys(self: *JoinOp, condition: *const ast.Expr) ExecError!void {
-        switch (condition.*) {
-            .paren => |inner| try self.findKeys(inner),
-            .binary_op => |op| switch (op.op) {
-                .@"and" => {
-                    try self.findKeys(op.left);
-                    try self.findKeys(op.right);
-                },
-                .equal => {
-                    const a = self.columnOf(op.left) orelse return;
-                    const b = self.columnOf(op.right) orelse return;
-                    const left = @min(a, b);
-                    const right = @max(a, b);
-                    if (left >= self.left_width or right < self.left_width) return;
-                    if (right - self.left_width >= self.right_width) return;
-                    const key: Key = .{ .left = left, .right = right - self.left_width };
-                    try self.keys.append(self.allocator, key);
-                },
-                else => {},
-            },
-            else => {},
-        }
-    }
+    const KeyHash = union(enum) {
+        /// A value of the key is NULL, which is equal to nothing.
+        none,
+        /// The row has to be compared with all others: a value of the key is an error, which the
+        /// parts of the condition before it may leave out, or of another kind than the others.
+        unknown,
+        hash: u64,
+    };
 
-    fn columnOf(self: *const JoinOp, expr: *const ast.Expr) ?usize {
-        return if (expr.* == .column_ref) findColumn(self.names, expr.column_ref) else null;
-    }
-
-    /// Null if a value of the key is NULL: it is equal to nothing.
-    fn keyHash(self: *const JoinOp, values: []const Value, side: Side) ?u64 {
+    /// For the row that this side of the pair has.
+    fn keyHash(self: *JoinOp, side: Side) ExecError!KeyHash {
         std.debug.assert(self.keys.items.len > 0);
+        const gpa = self.allocator;
         var hasher = std.hash.Wyhash.init(0);
-        for (self.keys.items) |key| {
-            const value = values[key.at(side)];
-            if (value == .null_value) return null;
+        for (self.keys.items) |*key| {
+            const operand = key.at(side);
+            const value = try self.valueOf(gpa, operand) orelse return .unknown;
+            defer if (operand == .computed) value.free(gpa);
+            if (value == .null_value) return .none;
+            const kind: join_key.Kind = .of(value);
+            if (side == .right and key.kind == null) key.kind = kind;
+            if (kind != key.kind orelse return .none) return .unknown;
             hashValue(&hasher, value);
         }
-        return hasher.final();
+        return .{ .hash = hasher.final() };
+    }
+
+    /// Null if it is an error. `gpa` owns a value that is computed.
+    fn valueOf(self: *JoinOp, gpa: Allocator, operand: join_key.Operand) ExecError!?Value {
+        const expr = switch (operand) {
+            .column => |place| return self.pair[place],
+            .computed => |expr| expr,
+        };
+        const row = self.pairRow();
+        return evalExpr(self.io, gpa, expr, &row, self.catalog) catch |err| switch (err) {
+            error.OutOfMemory, error.Stopped, error.StackTooDeep => |own| own,
+            else => null,
+        };
     }
 
     pub fn close(self: *JoinOp) void {

@@ -1,5 +1,9 @@
 //! The tables of FROM: commas, JOIN and parentheses. The answers are those of PostgreSQL 16.
 
+const std = @import("std");
+const allocator = std.testing.allocator;
+
+const interrupt = @import("interrupt.zig");
 const Session = @import("answer_test.zig").Session;
 
 const tables = [_][]const u8{
@@ -196,4 +200,42 @@ test "the columns of * have the order of FROM, whatever the order of the joins" 
             "ORDER BY 1",
         "1|10|3|20|5|10|20;2|11|4|21|6|11|21",
     );
+}
+
+test "a join on a computed value does not compare all pairs" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE a (id INTEGER, x TEXT)",
+        "CREATE TABLE b (id INTEGER, y TEXT, n INTEGER)",
+        "INSERT INTO a SELECT n, CASE WHEN n = 7 THEN 'x7' ELSE n::text END " ++
+            "FROM generate_series(1, 500) n",
+        "INSERT INTO b SELECT n, n::varchar, n + 1 FROM generate_series(1, 500) n",
+        "CREATE FUNCTION same(n INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS 'SELECT n'",
+        "CREATE FUNCTION other(n INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT n'",
+    });
+    defer session.deinit();
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "a JOIN b ON upper(a.x) = upper(b.y)", "499" },
+        .{ "a, b WHERE upper(a.x) = upper(b.y)", "499" },
+        .{ "a LEFT JOIN b ON a.id * 2 = b.n AND a.x <> b.y", "500" },
+        .{ "a FULL JOIN b ON a.id = b.n - 1", "500" },
+        .{ "a JOIN b ON same(a.id) = b.n", "499" },
+        // Another call could have another result.
+        .{ "a JOIN b ON other(a.id) = b.n", null },
+        .{ "a JOIN b ON (SELECT a.id) = b.n", null },
+        // Only the row with 'x7' is compared with all others.
+        .{ "a LEFT JOIN b ON a.id <> 7 AND a.x::INTEGER = b.n", "500" },
+        .{ "a LEFT JOIN b ON b.id <> 7 AND a.id = nullif(b.y, '7')::INTEGER", "500" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const sql = try std.mem.concat(allocator, u8, &.{ "SELECT count(*) FROM ", case[0] });
+        defer allocator.free(sql);
+        interrupt.rows_until_stop = 20_000;
+        defer interrupt.rows_until_stop = null;
+        const wanted = case[1] orelse {
+            try session.expectError(error.Stopped, sql);
+            continue;
+        };
+        try session.expect(sql, wanted);
+    }
 }
