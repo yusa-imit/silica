@@ -127,7 +127,6 @@ pub const ChangedRows = struct {
             while (try join.next()) |key| {
                 if (!try self.take(key)) continue;
                 const stored = try self.scan.find(key) orelse continue;
-                try db.lockRow(&self.target.table, stored.key);
                 return .{ .stored = stored, .row = join.row.? };
             }
             return null;
@@ -142,7 +141,6 @@ pub const ChangedRows = struct {
             const values = stored.values;
             if (!try db.takesRow(scratch, self.target, self.predicate, values, &origin)) continue;
             if (!try self.take(stored.key)) continue;
-            try db.lockRow(&self.target.table, stored.key);
             const row = try db.namedRow(scratch, self.target, values, &origin);
             return .{ .stored = stored, .row = row };
         }

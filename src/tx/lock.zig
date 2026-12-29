@@ -126,7 +126,9 @@ pub const RowLockInfo = struct {
     pub fn addHolder(self: *RowLockInfo, allocator: Allocator, xid: u32) !void {
         // Check if already holding
         if (self.isHeldBy(xid)) return;
-        try self.holders.append(allocator, xid);
+        // Most have one, so room for more would be wasted.
+        try self.holders.ensureTotalCapacityPrecise(allocator, self.holders.items.len + 1);
+        self.holders.appendAssumeCapacity(xid);
     }
 
     /// Remove a holder from this lock. Returns true if lock is now empty.
@@ -340,6 +342,9 @@ pub const LockManager = struct {
     /// the critical sections are short, do no I/O, and some callers cannot return an error.
     mutex: Io.Mutex = .init,
 
+    /// The map of rows is freed after a transaction that has locked more.
+    const kept_max = 1024;
+
     pub fn init(io: Io, allocator: Allocator) LockManager {
         return .{
             .io = io,
@@ -539,20 +544,18 @@ pub const LockManager = struct {
         self.wait_for.removeNode(self.allocator, xid);
 
         // Release all row locks
-        var row_targets_to_remove = std.ArrayListUnmanaged(LockTarget).empty;
-        defer row_targets_to_remove.deinit(self.allocator);
-
         var row_it = self.row_locks.iterator();
         while (row_it.next()) |entry| {
-            const is_empty = entry.value_ptr.removeHolder(xid);
-            if (is_empty) {
-                row_targets_to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
-            }
+            if (!entry.value_ptr.removeHolder(xid)) continue;
+            entry.value_ptr.deinit(self.allocator);
+            self.row_locks.removeByPtr(entry.key_ptr);
         }
-
-        for (row_targets_to_remove.items) |target| {
-            var removed = self.row_locks.fetchRemove(target).?;
-            removed.value.deinit(self.allocator);
+        // The map keeps the places of all entries that it has ever had at once, and looks at each
+        // of them here and for a row without a lock.
+        if (self.row_locks.count() == 0) {
+            if (self.row_locks.capacity() <= kept_max) {
+                self.row_locks.clearRetainingCapacity();
+            } else self.row_locks.clearAndFree(self.allocator);
         }
 
         // Release all table locks
