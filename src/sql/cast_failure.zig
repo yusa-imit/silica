@@ -14,6 +14,7 @@ const Value = @import("executor.zig").Value;
 
 /// Tells the session why the conversion of `value` has failed with `err`. Returns that.
 pub fn tell(value: Value, target: Target, err: cast.Error) cast.Error {
+    if (value == .citext and err != error.TypeError) return tell(value.plain(), target, err);
     const name: TypeName = .{ .target = target };
     return switch (err) {
         error.OutOfMemory => err,
@@ -173,6 +174,10 @@ pub const TypeName = struct {
             try writer.writeAll(enumeration.name);
             if (self.target.column_type == .array) try writer.writeAll("[]");
             return;
+        }
+        if (self.target.isCaseless()) {
+            const is_array = self.target.column_type == .array;
+            return writer.writeAll(if (is_array) "citext[]" else "citext");
         }
         const number = system_types.numberOf(self.target) orelse system_types.unknown;
         _ = try system_types.write(writer, number, null);

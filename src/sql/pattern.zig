@@ -69,13 +69,19 @@ fn endsInEscape(pattern: []const u8) bool {
 }
 
 /// Whether the whole text fits.
-pub fn isSimilar(gpa: Allocator, text: []const u8, pattern: []const u8) regex.Error!bool {
+pub fn isSimilar(
+    gpa: Allocator,
+    text: []const u8,
+    pattern: []const u8,
+    options: LikeOptions,
+) regex.Error!bool {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const codes = (try Characters.init(arena, pattern)).codes;
+    const own_options: regex.Options = .{ .ignore_case = options.ignore_case };
     const expression: regex.Regex =
-        try .compile(arena, try expressionOf(arena, codes), .{}, .not_needed);
+        try .compile(arena, try expressionOf(arena, codes), own_options, .not_needed);
     const text_codes = (try Characters.init(arena, text)).codes;
     var searcher = try expression.searcher(arena, text_codes);
     return searcher.isMatch();

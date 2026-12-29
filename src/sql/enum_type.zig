@@ -18,6 +18,7 @@ const default_privilege = @import("default_privilege.zig");
 const dependents = @import("dependents.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enumeration_mod = @import("enumeration.zig");
+const extension = @import("extension.zig");
 const Enumeration = enumeration_mod.Enumeration;
 const Domain = @import("domain.zig").Domain;
 const domain_type = @import("domain_type.zig");
@@ -57,12 +58,19 @@ fn checkLabel(db: *Database, label: []const u8) EngineError!void {
 /// A table and a view are types of their rows, so a type cannot have the name of one.
 pub fn checkNewName(db: *Database, name: []const u8) EngineError!void {
     const found = try relation.kindOf(db, name);
-    if (relation.hasRowType(found) or try exists(db, name)) return nameTaken(db, name);
+    if (relation.hasRowType(found)) return nameTaken(db, name);
+    return checkTableName(db, name);
 }
 
 /// Refuse the name for a new table or view, see `checkNewName`.
 pub fn checkTableName(db: *Database, name: []const u8) EngineError!void {
-    if (try exists(db, name)) return nameTaken(db, name);
+    if (try exists(db, name) or try isOfExtension(db, name)) return nameTaken(db, name);
+}
+
+fn isOfExtension(db: *Database, name: []const u8) EngineError!bool {
+    const found = extension.findType(&db.catalog, name) catch |err|
+        return Database.catalogError(err);
+    return found != null;
 }
 
 /// Whether there is a type or a domain with the name.
@@ -88,6 +96,15 @@ fn nameTaken(db: *Database, name: []const u8) EngineError {
 pub fn notFound(db: *Database, name: []const u8) EngineError {
     const text = "type \"{s}\" does not exist";
     return db.failAs("42704", EngineError.TableNotFound, name, text, .{name});
+}
+
+/// For a DROP of a type that an extension has made.
+fn isNeeded(db: *Database, name: []const u8) EngineError {
+    const own = schema.ownName(name);
+    const text = "cannot drop type {s} because extension {s} requires it";
+    const err = db.refuse("2BP01", name, text, .{ own, own });
+    db.detail.suggest("You can drop extension {s} instead.", .{own});
+    return err;
 }
 
 /// The type that a statement names.
@@ -451,7 +468,7 @@ pub fn drop(
             if (!hasName(names.items, name)) try names.append(gpa, name);
         } else if (stmt.if_exists) {
             try schema.tellMissing(db, "type", name);
-        } else return notFound(db, name);
+        } else return if (try isOfExtension(db, name)) isNeeded(db, name) else notFound(db, name);
     }
 
     var others: dependents.Dependents = .{ .db = db, .arena = arena };

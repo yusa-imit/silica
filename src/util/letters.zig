@@ -64,6 +64,62 @@ fn inOtherCase(list: []const CaseRange, character: u21) u21 {
     return @intCast(@as(i32, character) + distance);
 }
 
+/// The bytes of a text in small letters. The keys of indexes and the hashes of values are made of
+/// them, so that another table of letters needs new indexes for the columns of the type CITEXT.
+pub const Small = struct {
+    text: []const u8,
+    at: usize = 0,
+    /// The letter that `at` is behind of, and how many of its bytes have been given.
+    letter: [4]u8 = undefined,
+    length: usize = 0,
+    given: usize = 0,
+
+    pub fn next(self: *Small) ?u8 {
+        if (self.given < self.length) {
+            defer self.given += 1;
+            return self.letter[self.given];
+        }
+        if (self.at == self.text.len) return null;
+        const first = self.text[self.at];
+        if (wideAt(self.text[self.at..])) |character| {
+            // SAFETY: It comes from as many bytes.
+            self.at += std.unicode.utf8CodepointSequenceLength(character) catch unreachable;
+            // SAFETY: The tables have characters only.
+            self.length = std.unicode.utf8Encode(small(character), &self.letter) catch unreachable;
+            self.given = 1;
+            return self.letter[0];
+        }
+        self.at += 1;
+        return std.ascii.toLower(first);
+    }
+};
+
+/// The order of two texts in small letters.
+pub fn orderOfSmall(a: []const u8, b: []const u8) std.math.Order {
+    var left: Small = .{ .text = a };
+    var right: Small = .{ .text = b };
+    while (true) {
+        const one = left.next() orelse return if (right.next() == null) .eq else .lt;
+        const other = right.next() orelse return .gt;
+        if (one != other) return std.math.order(one, other);
+    }
+}
+
+/// Gives the text in small letters to a hash.
+pub fn hashSmall(hasher: *std.hash.Wyhash, text: []const u8) void {
+    var bytes: Small = .{ .text = text };
+    var buffer: [64]u8 = undefined;
+    var count: usize = 0;
+    while (bytes.next()) |byte| {
+        buffer[count] = byte;
+        count += 1;
+        if (count < buffer.len) continue;
+        hasher.update(&buffer);
+        count = 0;
+    }
+    hasher.update(buffer[0..count]);
+}
+
 /// Appends the text in small letters. Bytes that are no UTF-8 stay as they are.
 pub fn appendSmall(
     gpa: std.mem.Allocator,
@@ -682,4 +738,36 @@ test appendSmall {
     list.clearRetainingCapacity();
     try appendCapital(std.testing.allocator, &list, "école \xffa\xe2 가 ı");
     try std.testing.expectEqualStrings("ÉCOLE \xffA\xe2 가 I", list.items);
+}
+
+test orderOfSmall {
+    const Order = std.math.Order;
+    const cases = [_]struct { []const u8, []const u8, Order }{
+        .{ "", "", .eq },
+        .{ "", "a", .lt },
+        .{ "École", "éCOLE", .eq },
+        .{ "Écolea", "éCOLE", .gt },
+        // The point goes, so that the small letter has a byte less.
+        .{ "İx", "ix", .eq },
+        .{ "a", "B", .lt },
+        .{ "Z", "a", .gt },
+        .{ "_", "A", .lt },
+        .{ "\xffA", "\xffa", .eq },
+        .{ "\xe2", "\xe2\x82", .lt },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case[2], orderOfSmall(case[0], case[1]));
+        try std.testing.expectEqual(case[2].invert(), orderOfSmall(case[1], case[0]));
+        const has_one_hash = hashOfSmall(case[0]) == hashOfSmall(case[1]);
+        try std.testing.expectEqual(case[2] == .eq, has_one_hash);
+    }
+    const capitals_only: [100]u8 = @splat('A');
+    const smalls_only: [100]u8 = @splat('a');
+    try std.testing.expectEqual(hashOfSmall(&capitals_only), hashOfSmall(&smalls_only));
+}
+
+fn hashOfSmall(text: []const u8) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    hashSmall(&hasher, text);
+    return hasher.final();
 }

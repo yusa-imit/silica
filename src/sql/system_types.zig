@@ -207,7 +207,7 @@ fn arrayOf(element: u32) u32 {
 pub fn numberOf(target: Target) ?u32 {
     const modifier = target.modifier;
     return switch (target.column_type) {
-        .untyped, .@"enum" => null,
+        .untyped, .@"enum", .citext => null,
         .integer => if (target.objectType()) |object| switch (object) {
             .oid => oid,
             .regclass => 2205,

@@ -24,6 +24,7 @@ const EvalError = executor.EvalError;
 const Value = executor.Value;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const schema_mod = @import("schema.zig");
+const Span = @import("stability.zig").Span;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const interrupt = @import("interrupt.zig");
@@ -126,8 +127,8 @@ pub const Kind = union(enum) {
     /// One that needs nothing of the catalog. The extensions have only such ones.
     plain: struct {
         run: Run,
-        /// Whether the same arguments always give the same result.
-        is_fixed: bool,
+        /// How long the same arguments give the same result. Null if that is never sure.
+        holds: ?Span,
     },
     /// For what no database here has.
     nothing,
@@ -203,8 +204,19 @@ pub fn fixed(
     comptime arguments: []const Target,
     comptime result: Target,
 ) Function {
-    const kind: Kind = .{ .plain = .{ .run = run_it, .is_fixed = true } };
+    const kind: Kind = .{ .plain = .{ .run = run_it, .holds = .always } };
     return call(kind, arguments, arguments.len, result);
+}
+
+/// The same for the same arguments within a statement.
+pub fn stable(
+    comptime run_it: Run,
+    comptime arguments: []const Target,
+    comptime required: u8,
+    comptime result: Target,
+) Function {
+    const kind: Kind = .{ .plain = .{ .run = run_it, .holds = .in_statement } };
+    return call(kind, arguments, required, result);
 }
 
 pub fn changing(
@@ -213,7 +225,7 @@ pub fn changing(
     comptime required: u8,
     comptime result: Target,
 ) Function {
-    return call(.{ .plain = .{ .run = run_it, .is_fixed = false } }, arguments, required, result);
+    return call(.{ .plain = .{ .run = run_it, .holds = null } }, arguments, required, result);
 }
 
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{

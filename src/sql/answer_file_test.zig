@@ -291,3 +291,23 @@ test "roles" {
 test "the cases of letters beyond ASCII" {
     try expectAnswers("letters");
 }
+
+test "texts without case" {
+    try expectAnswers("citext");
+}
+
+test "columns, domains and functions with texts without case" {
+    try expectAnswers("citext_use");
+}
+
+test "the functions of texts without case" {
+    try expectAnswers("citext_function");
+}
+
+test "texts without case in another schema" {
+    try expectAnswers("citext_schema");
+}
+
+test "texts without their accents" {
+    try expectAnswers("unaccent");
+}

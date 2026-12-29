@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
+const extension = @import("extension.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -18,10 +19,16 @@ const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
 const StoredText = stored_text.StoredText;
 const system_operators = @import("system_operators.zig");
+const Target = @import("cast.zig").Target;
 const trigram_function = @import("trigram_function.zig");
 const typing = @import("typing.zig");
 
-pub const UsingColumn = struct { table: []const u8, name: []const u8, is_array: bool };
+pub const UsingColumn = struct {
+    table: []const u8,
+    name: []const u8,
+    is_array: bool,
+    is_generated: bool,
+};
 
 /// What a column has of a type.
 const Part = enum {
@@ -48,7 +55,7 @@ pub fn columnsOf(
         defer table.deinit(db.allocator);
         for (table.columns) |*column| {
             const own = switch (part) {
-                .name => column.modifier.typeName(),
+                .name => typeNameOf(.ofColumn(column)),
                 .values => if (column.modifier.enumeration) |found| found.name else "",
             };
             if (!std.mem.eql(u8, own, name)) continue;
@@ -56,10 +63,17 @@ pub fn columnsOf(
                 .table = table_name,
                 .name = try arena.dupe(u8, column.name),
                 .is_array = column.column_type == .array,
+                .is_generated = column.flags.is_generated,
             });
         }
     }
     return columns.items;
+}
+
+/// The name of a type that a DROP can remove, or an empty text.
+fn typeNameOf(target: Target) []const u8 {
+    const name = target.modifier.typeName();
+    return if (name.len == 0 and target.isCaseless()) extension.caseless_name else name;
 }
 
 /// The domains whose base is the type with the name.
@@ -77,7 +91,7 @@ pub fn domainsOf(
             else => return Database.catalogError(err),
         };
         const domain = found orelse continue;
-        if (!std.mem.eql(u8, domain.base.modifier.typeName(), name)) continue;
+        if (!std.mem.eql(u8, typeNameOf(domain.base), name)) continue;
         try domains.append(arena, domain);
     }
     return domains.items;
@@ -282,7 +296,7 @@ pub const Dependents = struct {
     }
 
     /// The indexes with an operator class of an extension.
-    pub fn addIndexesOf(self: *Dependents, extension: []const u8) EngineError!void {
+    pub fn addIndexesOf(self: *Dependents, wanted: []const u8) EngineError!void {
         const db = self.db;
         const gpa = self.arena.allocator();
         const tables = db.catalog.listTables(gpa) catch |err| return Database.catalogError(err);
@@ -291,7 +305,7 @@ pub const Dependents = struct {
             defer table.deinit(db.allocator);
             for (table.indexes) |*index| for (index.classes) |name| {
                 const class = system_operators.find(index.index_type, name) orelse continue;
-                if (!std.mem.eql(u8, class.extension orelse continue, extension)) continue;
+                if (!std.mem.eql(u8, class.extension orelse continue, wanted)) continue;
                 const owner: stored_text.Owner = .{ .index = .{
                     .table = table_name,
                     .name = try gpa.dupe(u8, index.index_name),
@@ -355,7 +369,11 @@ pub const Dependents = struct {
             else => try self.dropOwner(owner),
         };
         try relation.dropViews(db, self.arena, gone.items);
-        for (self.columns.items) |column| try self.dropColumn(column.table, column.name);
+        // A generated column can read one of the others, but no other generated one.
+        for ([_]bool{ true, false }) |is_generated| for (self.columns.items) |column| {
+            if (column.is_generated != is_generated) continue;
+            try self.dropColumn(column.table, column.name);
+        };
 
         // The views that read one of the columns.
         gone.clearRetainingCapacity();

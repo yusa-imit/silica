@@ -124,6 +124,8 @@ pub const ColumnType = enum(u8) {
     // The records of tables have 0x14 and 0x15 for others, see `table_record.TypeByte`.
     inet = 0x16,
     cidr = 0x17,
+    /// A text that is equal to another one if only the case of their letters differs.
+    citext = 0x18,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -146,6 +148,7 @@ pub const ColumnType = enum(u8) {
             .integer, .real, .numeric => .numeric,
             .date, .timestamp, .timestamptz => .timestamp,
             .inet, .cidr => .inet,
+            .citext => .text,
             else => column_type,
         };
     }
@@ -169,6 +172,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_uuid => .uuid,
         .type_inet => .inet,
         .type_cidr => .cidr,
+        .type_citext => .citext,
         .type_smallserial, .type_serial, .type_bigserial, .type_object => .integer,
         .type_name, .type_code => .text,
         .type_array => .array,

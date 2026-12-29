@@ -210,7 +210,8 @@ pub const List = struct {
 
     fn isSimple(value: Value) bool {
         return switch (value) {
-            .integer, .real, .numeric, .text, .uuid, .inet, .cidr, .boolean, .@"enum" => true,
+            .integer, .real, .numeric, .text, .citext, .uuid, .inet, .cidr, .boolean => true,
+            .@"enum" => true,
             .date, .time, .timestamp, .timestamptz => true,
             else => false,
         };

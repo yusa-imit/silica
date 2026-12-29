@@ -47,6 +47,7 @@ pub const ValueType = enum {
     uuid,
     inet,
     cidr,
+    citext,
     array,
     json,
     jsonb,
@@ -72,6 +73,7 @@ pub const ValueType = enum {
             .uuid => .uuid,
             .inet => .inet,
             .cidr => .cidr,
+            .citext => .citext,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -99,6 +101,7 @@ pub const ValueType = enum {
             .uuid => .uuid,
             .inet => .inet,
             .cidr => .cidr,
+            .citext => .citext,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -583,7 +586,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .jsonb => 3802, // JSONB
         .tsvector => 3614, // TSVECTOR
         .tsquery => 3615, // TSQUERY
-        .@"enum" => 25, // A client sees a text.
+        .@"enum", .citext => 25, // A client sees a text.
         .untyped => 25, // default to TEXT
     };
 }

@@ -1512,6 +1512,20 @@ test "a dump makes the extensions before what needs them" {
     );
 }
 
+test "a dump makes texts without case again" {
+    try expectRoundTrip(
+        \\CREATE EXTENSION citext;
+        \\CREATE DOMAIN mail AS CITEXT CHECK (value ~ '@');
+        \\CREATE TABLE a (id CITEXT PRIMARY KEY, tags CITEXT[] DEFAULT '{A}', of_domain mail,
+        \\  word CITEXT DEFAULT 'It''s' CHECK (word <> 'NO'));
+        \\CREATE INDEX by_word ON a (word) WHERE word <> 'none';
+        \\CREATE VIEW v AS SELECT id FROM a WHERE word = 'it''s' AND id <> 'x'::citext;
+        \\CREATE FUNCTION f(a CITEXT, b CITEXT[]) RETURNS CITEXT LANGUAGE sql AS 'SELECT a';
+        \\INSERT INTO a (id, of_domain) VALUES ('Ab', 'C@d');
+        \\
+    );
+}
+
 test "a dump makes constraints and indexes of several columns again" {
     try expectRoundTrip(
         \\CREATE TABLE t (a INTEGER CHECK (a > 0) CHECK (a < 9), b TEXT UNIQUE, c DATE,

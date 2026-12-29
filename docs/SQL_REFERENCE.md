@@ -2679,10 +2679,10 @@ ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
 DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, and `plpgsql`, which is always there.
-Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
-default, an index, a view or a constraint uses one of its functions or operators, and with CASCADE it drops
-those too.
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, and `plpgsql`, which
+is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
+column, a default, an index, a view or a constraint uses its type or one of its functions or operators, and with
+CASCADE it drops those too.
 
 ### uuid-ossp
 
@@ -2751,6 +2751,57 @@ table above, also behind AND and OR. Both make the same index here.
 - `ORDER BY name <-> 'x' LIMIT 5` alone sorts all rows. With `name % 'x'` beside it, the index finds them first.
 - With the extension in another schema (`SCHEMA ext`), only the functions need that schema in `search_path`. In
   PostgreSQL the operators and `gin_trgm_ops` do too.
+
+### citext
+
+A `CITEXT` is a TEXT in which case does not count. It keeps the letters as they were written:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS citext;
+CREATE TABLE members (id INTEGER PRIMARY KEY, email CITEXT NOT NULL UNIQUE);
+INSERT INTO members VALUES (1, 'Kim@Example.com');
+
+SELECT email FROM members WHERE email = 'kim@example.com';  -- Kim@Example.com
+SELECT id FROM members WHERE email LIKE 'KIM@%';            -- 1
+```
+
+So a second `KIM@example.com` is a duplicate, and `=`, `<`, IN, ORDER BY, GROUP BY, DISTINCT, joins, indexes and
+foreign keys see no case. The same is true for LIKE, `~` and the functions `replace`, `split_part`, `strpos`,
+`translate`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array` and
+`regexp_split_to_table`. The flag `c` of the last five makes case count.
+
+- Beside a value that is a TEXT for sure, such as a column with that type or `'kim'::text`, both are compared as
+  texts, in which case counts. A text in quotes alone and a parameter are read as a CITEXT.
+- A client gets a TEXT, and `lower(email)` and `email || 'x'` give one.
+- Letters beyond ASCII have a case too: `'ÉCOLE'` is equal to `'école'`. PostgreSQL knows these only with a locale
+  such as `C.UTF-8`.
+- A foreign key from a CITEXT to a TEXT, or the other way round, is an error.
+- With the extension in another schema (`SCHEMA ext`), the operators work without that schema in `search_path`. In
+  PostgreSQL the comparison would silently see the case.
+- The functions `citext()`, `citext_eq` and the others that PostgreSQL has for its operators are missing.
+
+### unaccent
+
+`unaccent(text)` gives a text without the accents of its letters: `Hôtel` becomes `Hotel`, `Æsir` becomes `AEsir`,
+and `½` becomes `1/2`. The characters and what they become are those of PostgreSQL 16.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS unaccent;
+SELECT unaccent('Crème Brûlée');  -- Creme Brulee
+SELECT id FROM customers WHERE unaccent(name) ILIKE unaccent('%josé%');
+```
+
+An index cannot have the function itself, as in PostgreSQL, but one that calls it:
+
+```sql
+CREATE FUNCTION plain_text(value TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE STRICT
+AS $$ SELECT unaccent('public.unaccent', lower(value)) $$;
+CREATE INDEX customers_plain_name ON customers (plain_text(name));
+SELECT id FROM customers WHERE plain_text(name) = plain_text('José');
+```
+
+The first argument is the name of the dictionary, which can only be this one. Configurations of full-text search
+cannot use it, because `CREATE TEXT SEARCH CONFIGURATION` is missing.
 
 ---
 

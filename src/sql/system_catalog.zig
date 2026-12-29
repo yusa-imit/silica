@@ -20,6 +20,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
 const Domain = @import("domain.zig").Domain;
+const extension = @import("extension.zig");
 const Enumeration = enumeration.Enumeration;
 const grant = @import("grant.zig");
 const own_function = @import("own_function.zig");
@@ -110,6 +111,8 @@ pub const OwnType = struct {
         domain: *const Domain,
         /// The number of the table or the view.
         row_of: u32,
+        /// The type CITEXT of the extension with this name.
+        caseless,
     },
 };
 
@@ -131,6 +134,8 @@ pub const Snapshot = struct {
     /// That of `search_path`, because some rows have names that depend on it.
     path_key: u64,
     user_count: u32 = 1,
+    /// The number of the type CITEXT, or 0.
+    caseless_type: u32 = 0,
     /// The names of the schemas.
     schemas: std.AutoArrayHashMapUnmanaged(u32, []const u8) = .empty,
     relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
@@ -318,6 +323,7 @@ pub const Snapshot = struct {
         const arena = self.arena.allocator();
         for (try self.entriesOf(.type)) |entry| try self.addType(entry.name);
         for (try self.entriesOf(.domain)) |entry| try self.addType(entry.name);
+        try self.addCaseless();
         for (try self.entriesOf(.table)) |entry| try self.addTable(entry.name);
         for (try self.entriesOf(.sequence)) |entry| {
             const counter = try arena.create(Counter);
@@ -409,6 +415,24 @@ pub const Snapshot = struct {
                 .{ .domain = (try self.catalog.findDomain(name)).? },
         });
         try self.type_numbers.put(arena, name, number);
+    }
+
+    /// The type of the extension `citext`, if the database has it.
+    fn addCaseless(self: *Snapshot) !void {
+        const arena = self.arena.allocator();
+        const own = extension.caseless_name;
+        const entry = try self.catalog.getEntry(arena, .extension, own) orelse return;
+        const name = try schema_mod.join(arena, extension.schemaIn(entry), own);
+        const place = self.placeOf(name);
+        self.caseless_type = try self.numberFor("type", name, "");
+        try self.types.put(arena, self.caseless_type, .{
+            .number = self.caseless_type,
+            .array = try self.numberFor("type", name, "[]"),
+            .name = name,
+            .own = place.own,
+            .schema = place.schema,
+            .kind = .caseless,
+        });
     }
 
     fn addTable(self: *Snapshot, name: []const u8) !void {
@@ -559,8 +583,13 @@ pub const Snapshot = struct {
     pub fn typeNumber(self: *const Snapshot, target: cast.Target) u32 {
         if (target.modifier.domain) |domain| return self.type_numbers.get(domain.name) orelse 0;
         if (system_types.numberOf(target)) |number| return number;
-        const found = target.modifier.enumeration orelse return 0;
-        const number = self.type_numbers.get(found.name) orelse return 0;
+        const number = if (target.isCaseless())
+            self.caseless_type
+        else if (target.modifier.enumeration) |found|
+            self.type_numbers.get(found.name) orelse 0
+        else
+            0;
+        if (number == 0) return 0;
         return if (target.column_type == .array) self.types.get(number).?.array else number;
     }
 };

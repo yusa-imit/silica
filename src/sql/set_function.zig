@@ -190,8 +190,9 @@ pub fn rowsOf(
     const arena = arena_state.allocator();
     const arguments = try arena.alloc(Value, scan.args.len);
     for (arguments, scan.args) |*argument, expr| {
-        argument.* = executor.evalExpr(db.io, arena, expr, row, &db.catalog) catch |err|
+        const value = executor.evalExpr(db.io, arena, expr, row, &db.catalog) catch |err|
             return engine.evalError(err);
+        argument.* = value.plain();
     }
     const given = function.rows.?(db, arena, arguments) catch |err| return engine.evalError(err);
     const rows = try gpa.alloc([]Value, given.len);

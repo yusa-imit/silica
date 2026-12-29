@@ -117,6 +117,12 @@ pub const Target = struct {
             target.modifier.precision == TypeModifier.character;
     }
 
+    /// Whether it is a CITEXT or an array of them.
+    pub fn isCaseless(target: Target) bool {
+        return target.column_type == .citext or
+            (target.column_type == .array and target.modifier.element == .citext);
+    }
+
     /// If it is one of these, or an array of them.
     pub fn objectType(target: Target) ?ObjectType {
         const inner = if (target.column_type == .array) target.element() else target;
@@ -179,6 +185,8 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
 /// As `cast`, for a try that can fail.
 pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) Error!Value {
     if (value == .null_value) return .null_value;
+    // From here on, a CITEXT is a text as any other one.
+    if (value == .citext) return convert(gpa, .{ .text = value.citext }, target, context);
     if (value == .jsonb and context == .explicit) {
         if (try scalarOfJsonb(value.jsonb, target)) |scalar| return scalar;
     }
@@ -187,6 +195,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
         .integer => .{ .integer = try inBytes(try toInteger(value, context), target.modifier) },
         .real => .{ .real = try toReal(value) },
         .text => .{ .text = try toText(gpa, value, target.modifier, context) },
+        .citext => .{ .citext = try toText(gpa, value, .{}, context) },
         .blob => .{ .blob = try toBlob(gpa, value) },
         .boolean => .{ .boolean = try toBoolean(value, context) },
         .date => .{ .date = try toDate(value) },
@@ -232,7 +241,7 @@ pub fn isAssignable(from: Target, to: Target) bool {
     }
     if (old == to.column_type) return !from.isOtherEnum(to);
     return switch (to.column_type) {
-        .text => true,
+        .text, .citext => true,
         .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
         .date => old == .timestamp or old == .timestamptz,
         .timestamp => old == .date or old == .timestamptz,
@@ -271,6 +280,7 @@ pub fn keepsAll(old: Target, new: Target) bool {
 /// The value as a value of the type, or null if it would lose something, such as the .6 of 1.6 for
 /// an INTEGER. The caller owns the result.
 pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemory}!?Value {
+    if (value == .citext) return withoutLoss(gpa, .{ .text = value.citext }, target);
     if (value == .text and target.column_type == .blob) {
         return .{ .blob = try gpa.dupe(u8, value.text) }; // A \\ in it is two characters.
     }
@@ -352,6 +362,7 @@ pub fn typeOf(value: Value) ColumnType {
         .uuid => .uuid,
         .inet => .inet,
         .cidr => .cidr,
+        .citext => .citext,
         .array => .array,
         .tsvector => .tsvector,
         .tsquery => .tsquery,
@@ -1396,7 +1407,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .integer => |v| std.fmt.allocPrint(gpa, "{d}", .{v}),
         .real => |v| formatReal(gpa, v),
         .boolean => |v| gpa.dupe(u8, if (v) "true" else "false"),
-        .text, .tsvector, .tsquery, .json, .jsonb => |text| gpa.dupe(u8, text),
+        .text, .citext, .tsvector, .tsquery, .json, .jsonb => |text| gpa.dupe(u8, text),
         .@"enum" => |label| gpa.dupe(u8, label.text),
         .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
         .date => |v| formatDate(gpa, v),
@@ -1624,6 +1635,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .uuid => .type_uuid,
         .inet => .type_inet,
         .cidr => .type_cidr,
+        .citext => .type_citext,
     };
     const text = try arena.create(ast.Expr);
     text.* = .{ .string_literal = if (value == .text) value.text else try format(arena, value) };

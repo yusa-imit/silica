@@ -353,6 +353,8 @@ pub const Analyzer = struct {
             .@"enum", .array, .untyped => self.needs_types = true,
             // Few operators and functions take these.
             .tsvector, .tsquery => self.needs_types = true,
+            // Another text beside one of these changes how the two are compared.
+            .citext => self.needs_types = true,
             .text => if (cast.Target.ofColumn(column).hasCharacters()) {
                 self.needs_types = true;
             },
@@ -986,7 +988,11 @@ pub const Analyzer = struct {
             };
             const a = self.columnToShare(left, name, "left") orelse return;
             const b = self.columnToShare(right, name, "right") orelse return;
-            if (!a.column_type.isComparableWith(b.column_type)) {
+            const is_mixed = (a.column_type == .citext) != (b.column_type == .citext);
+            const is_open = a.column_type == .untyped or b.column_type == .untyped;
+            // PostgreSQL would compare a CITEXT and a text as two texts, which no cast says here.
+            const is_known = is_mixed and !is_open;
+            if (is_known or !a.column_type.isComparableWith(b.column_type)) {
                 self.noteMissingOperator(name, "=", a.target(), b.target());
             }
             try columns.append(arena, .{
@@ -1373,7 +1379,8 @@ pub const Analyzer = struct {
     ) void {
         const from = self.targetOf(value);
         // The text of another column can be the text of a number.
-        if (from.column_type == .text or cast.isAssignable(from, .ofColumn(column))) return;
+        const is_text = from.column_type == .text or from.column_type == .citext;
+        if (is_text or cast.isAssignable(from, .ofColumn(column))) return;
         const wanted = if (column.flags.has_modifier)
             self.schema.getColumnType(table, column.name) orelse Target.ofColumn(column)
         else
@@ -2249,13 +2256,16 @@ pub const Analyzer = struct {
     }
 
     fn isText(column_type: ColumnType) bool {
-        return column_type == .text or column_type == .untyped;
+        return switch (column_type) {
+            .text, .citext, .untyped => true,
+            else => false,
+        };
     }
 
     /// Whether + - * / and % have no result for the type, whatever is on the other side.
     fn isNeverComputed(column_type: ColumnType) bool {
         return switch (column_type) {
-            .text, .boolean, .blob, .uuid => true,
+            .text, .citext, .boolean, .blob, .uuid => true,
             else => false,
         };
     }

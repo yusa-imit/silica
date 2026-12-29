@@ -165,7 +165,7 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
     switch (value) {
         .null_value => return writer.writeAll("null"),
         .json, .jsonb => |text| return writer.writeAll(text),
-        .text => |text| return json.writeString(writer, text),
+        .text, .citext => |text| return json.writeString(writer, text),
         .array => |elements| {
             try writer.writeByte('[');
             for (elements, 0..) |element, i| {
@@ -844,10 +844,10 @@ pub const TableFunction = struct {
 
 /// The document that rows come from, as the type that the function reads. NULL stays NULL.
 pub fn documentAs(gpa: Allocator, argument: Value, is_jsonb: bool) Error!Value {
-    const target: catalog.ColumnType = if (is_jsonb) .jsonb else .json;
+    const target: cast.Target = .{ .column_type = if (is_jsonb) .jsonb else .json };
     return switch (argument) {
         .null_value => .null_value,
-        .text, .json, .jsonb => cast.cast(gpa, argument, .{ .column_type = target }, .explicit),
+        .text, .citext, .json, .jsonb => cast.cast(gpa, argument, target, .explicit),
         else => error.TypeError,
     };
 }

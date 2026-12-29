@@ -15,6 +15,7 @@ const crypto = @import("crypto_function.zig");
 const Database = @import("engine.zig").Database;
 const Dependents = @import("dependents.zig").Dependents;
 const dump = @import("dump.zig");
+const enum_type = @import("enum_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
@@ -23,8 +24,10 @@ const system_function = @import("system_function.zig");
 const changing = system_function.changing;
 const fixed = system_function.fixed;
 const Function = system_function.Function;
+const stable = system_function.stable;
 const Target = @import("cast.zig").Target;
 const trigram = @import("trigram_function.zig");
+const unaccent = @import("unaccent.zig");
 const uuid = @import("uuid_function.zig");
 
 pub const Extension = struct {
@@ -34,12 +37,23 @@ pub const Extension = struct {
     /// Whether each database has it from the start.
     is_given: bool = false,
     functions: []const Entry = &.{},
+    /// The type that it brings, which has its name.
+    type: ?ast.DataType = null,
 };
+
+/// The name of an extension and of its type.
+pub const caseless_name = "citext";
 
 const Entry = struct { []const u8, Function };
 
 /// In the order of their names.
 pub const all = [_]Extension{
+    .{
+        .name = caseless_name,
+        .version = "1.6",
+        .description = "data type for case-insensitive character strings",
+        .type = .type_citext,
+    },
     .{
         .name = "pgcrypto",
         .version = "1.3",
@@ -125,6 +139,14 @@ pub const all = [_]Extension{
         .is_given = true,
     },
     .{
+        .name = unaccent.name,
+        .version = "1.1",
+        .description = "text search dictionary that removes accents",
+        .functions = &.{
+            .{ "unaccent", stable(unaccent.run, &.{ text, text }, 1, text) },
+        },
+    },
+    .{
         .name = "uuid-ossp",
         .version = "1.1",
         .description = "generate universally unique identifiers (UUIDs)",
@@ -206,6 +228,19 @@ pub fn findFunction(catalog: *Catalog, full: []const u8) !?*const Function {
     const entry = try catalog.getEntry(gpa, .extension, place.extension.name) orelse return null;
     defer gpa.free(entry);
     return if (name.isIn(schemaIn(entry))) place.function else null;
+}
+
+/// The type with this name in the catalog, if the database has its extension. A name without a
+/// schema finds it wherever it is, as an operator of an extension.
+pub fn findType(catalog: *Catalog, full: []const u8) !?ast.DataType {
+    const name = schema.split(full);
+    const extension = find(name.own) orelse return null;
+    if (extension.type == null) return null;
+    const gpa = catalog.allocator;
+    const entry = try catalog.getEntry(gpa, .extension, name.own) orelse return null;
+    defer gpa.free(entry);
+    const is_meant = name.isIn(schema.public) or name.isIn(schemaIn(entry));
+    return if (is_meant) extension.type else null;
 }
 
 // ── Statements ───────────────────────
@@ -313,7 +348,7 @@ fn move(
     var others: Dependents = .{ .db = db, .arena = arena };
     try addDependents(&others, gpa, extension, old);
     if (!others.isEmpty()) {
-        const why = "something in the database calls the functions of extension \"{s}\"";
+        const why = "something in the database needs extension \"{s}\"";
         return db.refuse("0A000", name, why, .{name});
     }
     try checkNames(db, gpa, extension, wanted);
@@ -357,6 +392,11 @@ fn checkNames(
         const why = "function \"{s}\" already exists with same argument types";
         return db.refuse("42723", entry[0], why, .{entry[0]});
     }
+    if (extension.type == null) return;
+    const name = try schema.join(arena, wanted, extension.name);
+    if (!try enum_type.exists(db, name)) return;
+    const why = "type \"{s}\" already exists";
+    return db.refuse("42710", extension.name, why, .{extension.name});
 }
 
 fn create(
@@ -367,7 +407,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has pg_trgm, pgcrypto and uuid-ossp, and PL/pgSQL without one.";
+        const others = "Silica has citext, pg_trgm, pgcrypto and uuid-ossp, and PL/pgSQL " ++
+            "without one.";
         db.detail.explain(others, .{});
         return err;
     };
@@ -391,7 +432,7 @@ fn create(
     try store(db, arena, extension, wanted);
 }
 
-/// Adds what calls the functions of an extension.
+/// Adds what calls the functions of an extension or has its type.
 fn addDependents(
     others: *Dependents,
     gpa: Allocator,
@@ -402,6 +443,7 @@ fn addDependents(
         const name = try schema.join(gpa, own_schema, entry[0]);
         try others.addCallsOf(name, try signOf(gpa, entry));
     }
+    if (extension.type != null) try others.addOfType(extension.name);
 }
 
 pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
