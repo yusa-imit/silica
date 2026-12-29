@@ -23,6 +23,7 @@ const dump = @import("dump.zig");
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
@@ -472,7 +473,7 @@ fn rewriteTable(
     const indexes = try gpa.dupe(IndexInfo, altered.indexes);
     for (indexes) |*index| {
         index.* = try db.emptyIndex(index.*);
-        try db.fillIndex(&new, index.*, .refuse_duplicates);
+        try index_build.fill(db, &new, index, .refuse_duplicates);
     }
     new.indexes = indexes;
     db.catalog.replaceTable(&new) catch |err| return Database.catalogError(err);

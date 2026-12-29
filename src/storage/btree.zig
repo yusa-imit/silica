@@ -906,7 +906,8 @@ pub const BTree = struct {
             return null;
         }
 
-        const split_point = leafSplitPoint(cells);
+        const is_last = insert_pos == old_count and siblings.next == 0;
+        const split_point = if (is_last) lastSplitPoint(cells) else leafSplitPoint(cells);
         // The promoted key is the first key of the new (right) page.
         const promoted_key = try allocator.dupe(u8, cells[split_point].key);
         errdefer allocator.free(promoted_key);
@@ -1366,6 +1367,21 @@ fn leafSplitPoint(cells: []const CellRef) u32 {
         left += size;
     }
     return @intCast(cells.len - 1);
+}
+
+/// As `leafSplitPoint`, for a cell behind all others of the tree. Keys that come in their order go
+/// to the right page from then on, so the left one is not left half empty. It keeps about nine
+/// tenths, which leaves some room for values that grow.
+fn lastSplitPoint(cells: []const CellRef) u32 {
+    assert(cells.len >= 2);
+    const right_max = leafCellsSize(cells) / 10;
+    var split_point = cells.len - 1;
+    var right = leafCellsSize(cells[split_point..]);
+    while (split_point > 1) : (split_point -= 1) {
+        right += leafCellsSize(cells[split_point - 1 ..][0..1]);
+        if (right > right_max) break;
+    }
+    return @intCast(split_point);
 }
 
 /// Read all cells of an internal page. Their keys point into `data`.
@@ -4212,6 +4228,42 @@ test "BTree: random rows of any size, compared with a model" {
             try std.testing.expectEqual(page_count, fixture.pages.pageCount());
         }
     }
+}
+
+test "BTree: keys that come in their order leave the pages nearly full" {
+    const allocator = std.testing.allocator;
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 24);
+    defer fixture.deinit();
+    var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+
+    var size: usize = 0;
+    var buffer: [200]u8 = @splat('v');
+    for (0..5000) |i| {
+        const key = try std.fmt.bufPrint(buffer[0..8], "{d:0>8}", .{i});
+        const value = buffer[8..][0..prng.random().uintAtMost(usize, 100)];
+        try tree.insert(key, value);
+        size += key.len + value.len;
+    }
+    const pages_size = @as(usize, fixture.pages.pageCount()) * 4096;
+    try std.testing.expect(size * 100 / pages_size > 75);
+
+    // Others still have room between them.
+    for (0..5000) |i| {
+        try tree.insert(try std.fmt.bufPrint(&buffer, "{d:0>8}.", .{i}), "");
+    }
+    var cursor: Cursor = .init(allocator, &tree);
+    defer cursor.deinit();
+    try cursor.seekFirst();
+    for (0..10_000) |i| {
+        const entry = try cursor.next() orelse return error.TestUnexpectedResult;
+        defer allocator.free(entry.key);
+        defer allocator.free(entry.value);
+        try std.testing.expectEqual(i / 2, try std.fmt.parseInt(usize, entry.key[0..8], 10));
+        try std.testing.expectEqual(8 + i % 2, entry.key.len);
+    }
+    try std.testing.expectEqual(null, try cursor.next());
 }
 
 test "BTree: a key that is too long for a page is rejected" {

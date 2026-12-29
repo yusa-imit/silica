@@ -345,12 +345,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of PostgreSQL now.
 - **A statement that failed kept what its `set_config` had changed** outside of a transaction, and
   `set_config(name, value, true)` had no effect there on the rest of the statement.
+- **CREATE INDEX on a few million rows failed** with "reading or writing the database file failed", and so did other
+  large statements: their log had more files than a process may have open. The table stayed as it was.
 - An error for a setting that does not exist says its name.
 - `EXISTS (SELECT 1 FROM p WHERE p.id = 5 AND p.user_id = u.id)` was the error "column does not exist" if `p.id` has
   an index.
 - `'5' & 3` was an error: `&`, `|`, `<<` and `>>` read a text of the statement as a number, as `+` does.
 
 ### Changed
+- **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.
+  `maintenance_work_mem`, 64 MB, says how much memory they may take until then.
+- A table or an index whose keys come in their order, such as most primary keys, takes about half as many pages.
 - **BEFORE triggers for each row run just before their row is written**, as in PostgreSQL, so that the one of the
   second row sees the first one in the table. They ran for all rows before the first was written. A function that is
   not IMMUTABLE or STABLE sees the rows too that its statement has written so far.
