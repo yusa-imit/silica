@@ -88,14 +88,17 @@ pub fn settledWhen(
     return try settledExpr(db, arena, columns, sql, .{ .column_type = .boolean });
 }
 
-/// As `settledExpr`, for the statement that makes a view.
+/// As `settledExpr`, for the statement that makes a view, or the query of one.
 pub fn settledView(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError![]const u8 {
     if (std.mem.findScalar(u8, sql, '\'') == null) return sql;
     const parsed = try parse(db, arena, sql, false) orelse return sql;
     var use: typing.ZoneUse = .{};
     for (parsed.root.stmts) |stmt| {
-        if (stmt != .create_view) continue;
-        const select: ast.Stmt = .{ .select = stmt.create_view.select };
+        const select: ast.Stmt = switch (stmt) {
+            .create_view => |*view| .{ .select = view.select },
+            .select => stmt,
+            else => continue,
+        };
         typing.noteZonesOf(arena, sourceOf(db, &use), select) catch |err| switch (err) {
             error.OutOfMemory => return EngineError.OutOfMemory,
             else => return sql, // It says what is wrong as soon as somebody reads the view.

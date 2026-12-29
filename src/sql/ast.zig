@@ -1020,6 +1020,8 @@ pub const CreateTableStmt = struct {
     as_select: ?*const SelectStmt = null,
     column_names: []const []const u8 = &.{},
     has_data: bool = true,
+    /// The text of the query of CREATE MATERIALIZED VIEW. Empty for a table.
+    view_text: []const u8 = "",
     /// Null without ON COMMIT.
     on_commit: ?OnCommit = null,
 };
@@ -1226,6 +1228,7 @@ pub const AlterOwnerStmt = struct {
     pub const Kind = enum {
         table,
         view,
+        materialized_view,
         sequence,
         index,
         function,
@@ -1255,6 +1258,7 @@ pub const CommentStmt = struct {
         table,
         column,
         view,
+        materialized_view,
         index,
         sequence,
         schema,
@@ -1737,8 +1741,17 @@ pub const AlterTableAction = union(enum) {
     set_schema: []const u8,
 };
 
+/// REFRESH MATERIALIZED VIEW
+pub const RefreshStmt = struct {
+    name: []const u8,
+    is_concurrent: bool = false,
+    has_data: bool = true,
+};
+
 pub const AlterTableStmt = struct {
     table_name: []const u8,
+    /// Whether it says MATERIALIZED VIEW.
+    is_of_view: bool = false,
     if_exists: bool = false,
     actions: []const AlterTableAction,
 };
@@ -1831,6 +1844,8 @@ pub const Stmt = union(enum) {
     merge: MergeStmt,
     create_table: CreateTableStmt,
     drop_table: DropStmt,
+    refresh: RefreshStmt,
+    drop_materialized_view: DropStmt,
     create_index: CreateIndexStmt,
     drop_index: DropStmt,
     alter_index: AlterIndexStmt,
@@ -1888,7 +1903,8 @@ pub const Stmt = union(enum) {
 
     /// The query of CREATE TABLE AS.
     pub fn queryOfTable(self: *const Stmt) ?*const SelectStmt {
-        return if (self.* == .create_table) self.create_table.as_select else null;
+        if (self.* != .create_table or self.create_table.view_text.len > 0) return null;
+        return self.create_table.as_select;
     }
 
     /// The RETURNING of a statement that changes rows, or null.

@@ -126,8 +126,16 @@ pub fn parse(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError!a
 }
 
 /// Runs a statement such as CREATE TABLE. Returns how many rows it has changed.
-pub fn runText(db: *Database, sql: []const u8) EngineError!u64 {
-    if (db.change_depth > 0) {
+pub fn runText(
+    db: *Database,
+    sql: []const u8,
+    effect: enum {
+        changes_schema,
+        /// Only the rows of a materialized view, which no statement around this one can change.
+        fills_view,
+    },
+) EngineError!u64 {
+    if (db.change_depth > 0 and effect == .changes_schema) {
         const text = "a function cannot change the schema while the statement that calls it " ++
             "changes rows";
         return db.refuse("55006", "", text, .{});

@@ -11,7 +11,8 @@
 //!   flags of each constraint: u8, from version 4 on
 //!
 //! From version 5 on, an index ends with its expressions, its condition, and the order and the
-//! operator class of each column.
+//! operator class of each column. Version 6 is for materialized views alone, and ends with a byte
+//! that says whether it has the rows of its query.
 //!
 //! Older records have the count of the indexes at once, and indexes of one column. Before version
 //! 3, PRIMARY KEY and UNIQUE behind a column are flags of the column, and the indexes of all keys
@@ -37,6 +38,7 @@ const TypeModifier = catalog.TypeModifier;
 
 const versioned_mark = 0xffff;
 const version_now = 5;
+const version_of_view = 6;
 
 const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
 
@@ -93,13 +95,14 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
         },
     };
     try out.writeInt(u16, versioned_mark, .little);
-    try out.writeByte(version_now);
+    try out.writeByte(if (table.isView()) version_of_view else version_now);
     try writeCount(out, table.indexes.len);
     for (table.indexes) |*index| try writeIndex(out, index);
     try writeNames(out, table.children);
     try writeCount(out, table.constraints.len);
     for (table.constraints) |constraint| try writeText(out, constraint.name);
     for (table.constraints) |constraint| try out.writeByte(@bitCast(constraint.flags));
+    if (table.is_filled) |is_filled| try out.writeByte(@intFromBool(is_filled));
 }
 
 /// The bytes for the types that are a `ColumnType` and something more. The others are the number of
@@ -186,6 +189,7 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
         .data_root_page_id = root_page_id,
         .indexes = try record.indexes.toOwnedSlice(gpa),
         .children = children,
+        .is_filled = record.is_filled,
     };
 }
 
@@ -204,6 +208,7 @@ const Record = struct {
     constraints: std.ArrayList(Constraint) = .empty,
     indexes: std.ArrayList(IndexInfo) = .empty,
     children: []const []const u8 = &.{},
+    is_filled: ?bool = null,
 
     const Error = ReadError || Reader.Error;
 
@@ -262,7 +267,7 @@ const Record = struct {
             return;
         }
         self.version = try self.in.takeByte();
-        if (self.version == 0 or self.version > version_now) return error.InvalidSchemaData;
+        if (self.version == 0 or self.version > version_of_view) return error.InvalidSchemaData;
         for (0..try self.count()) |_| try self.readIndex(null);
         if (self.version > 1) self.children = try self.names();
         if (self.version > 2) {
@@ -275,6 +280,11 @@ const Record = struct {
                 if (constraint.flags._ != 0) return error.InvalidSchemaData;
             }
         }
+        if (self.version == version_of_view) self.is_filled = switch (try self.in.takeByte()) {
+            0 => false,
+            1 => true,
+            else => return error.InvalidSchemaData,
+        };
     }
 
     /// The constraints as they are since version 3: also those behind a column, all with a name,

@@ -12,6 +12,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
 const Value = executor.Value;
+const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const schema = @import("schema.zig");
@@ -392,6 +393,7 @@ fn createTrigger(
     arena: *ast.AstArena,
     stmt: *const ast.CreateTriggerStmt,
 ) EngineError!void {
+    try materialized_view.checkName(db, stmt.table_name, .trigger);
     try trigger.check(db, arena, stmt);
     var settled = stmt.*;
     settled.when_condition_sql = try stored_time.settledWhen(db, arena, stmt);

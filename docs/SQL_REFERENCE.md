@@ -2241,8 +2241,6 @@ FROM users
 WHERE last_login > current_timestamp - INTERVAL '1 day';
 ```
 
-There are no materialized views. `CREATE TABLE ... AS SELECT` keeps the rows of a query.
-
 ### DROP VIEW
 
 ```text
@@ -2252,6 +2250,48 @@ DROP VIEW [IF EXISTS] view_name [, ...] [CASCADE | RESTRICT];
 It is an error if another view reads this one, unless the statement names that too. `CASCADE` drops both.
 A view keeps the text of its query: if a table or a column in it gets another name, the view is an error
 until it is made again.
+
+### Materialized Views
+
+```text
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name [(column_name, ...)] AS query [WITH [NO] DATA];
+REFRESH MATERIALIZED VIEW [CONCURRENTLY] view_name [WITH [NO] DATA];
+ALTER MATERIALIZED VIEW [IF EXISTS] view_name RENAME TO new_name;
+ALTER MATERIALIZED VIEW [IF EXISTS] view_name RENAME [COLUMN] old_name TO new_name;
+ALTER MATERIALIZED VIEW [IF EXISTS] view_name SET SCHEMA schema_name;
+DROP MATERIALIZED VIEW [IF EXISTS] view_name [, ...] [CASCADE | RESTRICT];
+```
+
+A materialized view keeps the rows of its query, so reading it costs no more than reading a table, and it can have
+indexes. The rows stay as they are until REFRESH runs the query again.
+
+```sql
+CREATE MATERIALIZED VIEW posts_per_user AS
+SELECT user_id, count(*) AS post_count FROM posts GROUP BY user_id;
+CREATE UNIQUE INDEX ON posts_per_user (user_id);
+SELECT post_count FROM posts_per_user WHERE user_id = 1;
+REFRESH MATERIALIZED VIEW posts_per_user;
+```
+
+- With `WITH NO DATA`, the view has no rows, and it is an error to read it before the first REFRESH.
+- Nobody waits for a REFRESH to read the view: until it is committed, the others see the rows before it.
+  `CONCURRENTLY` changes nothing. As in PostgreSQL, it is only for a view that has rows and a unique index over plain
+  columns.
+- No other statement changes the rows. A trigger can call REFRESH to keep the view up to date:
+
+```sql
+CREATE FUNCTION refresh_posts_per_user() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  REFRESH MATERIALIZED VIEW posts_per_user;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER refresh_posts_per_user AFTER INSERT OR UPDATE OR DELETE ON posts
+FOR EACH STATEMENT EXECUTE FUNCTION refresh_posts_per_user();
+```
+
+- If a column of a table that `SELECT *` reads comes or goes, REFRESH is an error until the view is made again. In
+  PostgreSQL, the view keeps the columns that it had.
+- `.dump` and `pg_dump` write the query and not the rows. REFRESH fills the view when the dump is loaded.
 
 ---
 

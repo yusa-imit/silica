@@ -603,7 +603,7 @@ pub const Analyzer = struct {
             .vacuum => {},
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
-            .drop_view => {},
+            .drop_view, .drop_materialized_view, .refresh => {},
             .schema, .extension, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},

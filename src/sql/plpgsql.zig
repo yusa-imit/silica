@@ -2126,7 +2126,9 @@ const Run = struct {
             const text = "a function that is not volatile cannot change the schema";
             return db.refuse("0A000", "", text, .{});
         }
-        self.row_count = try inside.runText(db, sql);
+        const is_refresh = stmt == .refresh;
+        self.row_count =
+            try inside.runText(db, sql, if (is_refresh) .fills_view else .changes_schema);
     }
 
     /// CALL in EXECUTE. As in PostgreSQL, the procedure cannot end the transaction there.

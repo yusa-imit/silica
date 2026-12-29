@@ -63,6 +63,7 @@ const routine = @import("routine.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const system_catalog = @import("system_catalog.zig");
+const materialized_view = @import("materialized_view.zig");
 const temporary = @import("temporary.zig");
 const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
@@ -410,6 +411,8 @@ pub const EngineError = error{
     DefinitionTooLarge,
     /// A function in PL/pgSQL has raised an error, or did not handle one.
     FunctionFailed,
+    /// A materialized view has no rows before its first REFRESH.
+    ViewNotFilled,
     /// Somebody wants the statement to stop, or it has run for too long.
     Stopped,
 };
@@ -478,6 +481,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.CheckConstraintViolation => EngineError.CheckConstraintViolation,
         error.ConstraintViolation => EngineError.ConstraintViolation,
         error.FunctionFailed => EngineError.FunctionFailed,
+        error.ViewNotFilled => EngineError.ViewNotFilled,
         error.Stopped => EngineError.Stopped,
         error.StackTooDeep => EngineError.StackTooDeep,
         else => EngineError.ExecutionError,
@@ -2850,9 +2854,11 @@ pub const Database = struct {
         arena: *AstArena,
         create: *const ast_mod.CreateTableStmt,
     ) EngineError!QueryResult {
+        const is_view = create.view_text.len > 0;
+        const unfilled = if (is_view) "CREATE MATERIALIZED VIEW" else "CREATE TABLE AS";
         if (try constraint_mod.isRelation(self, create.name)) {
             try self.checkTaken(create.name, create.if_not_exists);
-            return .{ .message = "CREATE TABLE AS" };
+            return .{ .message = unfilled };
         }
         try enum_type.checkTableName(self, create.name);
         const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
@@ -2862,7 +2868,8 @@ pub const Database = struct {
         const rows = if (create.has_data) query else null;
         const count = try self.writeNewTable(arena, create.name, columns, rows);
         try temporary.noteOnCommit(self, create);
-        if (!create.has_data) return .{ .message = "CREATE TABLE AS" };
+        if (is_view) try materialized_view.finish(self, arena, create);
+        if (!create.has_data) return .{ .message = unfilled };
         // As PostgreSQL has it, with the number of the rows.
         return .{ .message = "SELECT", .rows_affected = count };
     }
@@ -2912,18 +2919,33 @@ pub const Database = struct {
         query: ?ast_mod.Stmt,
     ) EngineError!u64 {
         const rows = if (query) |own| try self.rowsFor(arena, columns, own) else &.{};
-        const root = BTree.create(self.pages) catch return EngineError.StorageError;
+        const root = try self.emptyRows();
         self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
         if (rows.len == 0) return 0;
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
-        const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
-        const written = try self.insertRows(arena, &target, rows, null, &triggers);
+        return self.addRows(arena, &target, rows);
+    }
+
+    /// The root page of a table without rows.
+    pub fn emptyRows(self: *Database) EngineError!u32 {
+        return BTree.create(self.pages) catch return EngineError.StorageError;
+    }
+
+    /// Writes the rows of `rowsFor`, and returns how many there are.
+    pub fn addRows(
+        self: *Database,
+        arena: *AstArena,
+        target: *const WriteTarget,
+        rows: []const ChangedRow,
+    ) EngineError!u64 {
+        const triggers: Triggers = try .load(self, arena, target, .{ .insert = true });
+        const written = try self.insertRows(arena, target, rows, null, &triggers);
         return written.len;
     }
 
     /// The rows of `query` with the types of `columns`.
-    fn rowsFor(
+    pub fn rowsFor(
         self: *Database,
         arena: *AstArena,
         columns: []const ColumnInfo,
@@ -2943,6 +2965,11 @@ pub const Database = struct {
             var row = from;
             defer row.deinit();
             const values = try gpa.alloc(Value, columns.len);
+            if (row.values.len != columns.len) {
+                // `SELECT *` of a materialized view, and its table has another column since then.
+                const text = "the query gives {d} columns now, and the view has {d}";
+                return self.refuse("0A000", "", text, .{ row.values.len, columns.len });
+            }
             for (values, row.values, columns) |*value, own, *column| {
                 value.* = try self.valueFor(gpa, column, own);
             }
@@ -3783,6 +3810,8 @@ pub const Database = struct {
         table_info: *catalog_mod.TableInfo,
     ) EngineError!RowIterator {
         defer table_info.deinit(self.allocator);
+        try materialized_view.checkFilled(self, table_info);
+        try materialized_view.checkLock(self, table_info, &scan, ops.locking_clauses);
 
         // Register SSI read for SERIALIZABLE transactions
 
@@ -3995,7 +4024,7 @@ pub const Database = struct {
     ) EngineError!?RowIterator {
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
-        if (table.indexes.len == 0) return null;
+        if (table.indexes.len == 0 or table.is_filled == false) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var condition: index_lookup.Condition = try .read(
@@ -4064,7 +4093,7 @@ pub const Database = struct {
             return self.buildOrderedJoin(source, predicate, items, row_goal, wanted, ops);
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
-        if (table.indexes.len == 0) return null;
+        if (table.indexes.len == 0 or table.is_filled == false) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var condition: index_lookup.Condition = try .read(
@@ -4308,6 +4337,7 @@ pub const Database = struct {
         // Look up the table to find schema and index info
         var table_info = self.catalog.getTable(scan.table) catch return null;
         defer table_info.deinit(self.allocator);
+        if (table_info.is_filled == false) return null; // The scan of all rows says so.
 
         // Register SSI read for SERIALIZABLE transactions
 
@@ -5904,6 +5934,11 @@ pub const Database = struct {
         stmt: *const ast_mod.TruncateStmt,
     ) EngineError!void {
         const names = try relation.truncated(self, arena.allocator(), stmt);
+        for (names) |name| {
+            const table = try self.openTable(name);
+            defer table.deinit(self.allocator);
+            try materialized_view.checkUse(self, &table, .truncate);
+        }
         const triggers = try arena.allocator().alloc(Triggers, names.len);
         for (triggers, names) |*of_table, name| {
             of_table.* = try .loadFor(self, arena, name, &.{}, .{ .truncate = true });
@@ -6120,6 +6155,7 @@ pub const Database = struct {
             error.UnknownTimeZone,
             error.CardinalityViolation,
             error.FunctionFailed,
+            error.ViewNotFilled,
             error.StackTooDeep,
             error.Stopped,
             => |of_expression| of_expression,
@@ -6588,6 +6624,7 @@ pub const Database = struct {
             error.CheckConstraintViolation => error.CheckConstraintViolation,
             error.ConstraintViolation => error.ConstraintViolation,
             error.FunctionFailed => error.FunctionFailed,
+            error.ViewNotFilled => error.ViewNotFilled,
             error.Stopped => error.Stopped,
             error.StackTooDeep => error.StackTooDeep,
             else => error.UnsupportedExpression,
@@ -6994,7 +7031,7 @@ pub const Database = struct {
     }
 
     /// Refuse a statement that names something which is not there.
-    fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
+    pub fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
         _ = try self.checkedStatement(stmt);
     }
 
@@ -7429,6 +7466,14 @@ pub const Database = struct {
                 try relation.drop(self, arena.?, .view, &dv);
                 return .{ .message = "DROP VIEW" };
             },
+            .drop_materialized_view => |*own| {
+                try relation.drop(self, arena.?, .@"materialized view", own);
+                return .{ .message = "DROP MATERIALIZED VIEW" };
+            },
+            .refresh => |*own| {
+                try materialized_view.refresh(self, arena.?, own);
+                return .{ .message = "REFRESH MATERIALIZED VIEW" };
+            },
             .schema => |*own| return .{ .message = try schema_mod.execute(self, arena.?, own) },
             .extension => |*own| return .{ .message = try extension.execute(self, arena.?, own) },
             .create_type => |*create| {
@@ -7534,6 +7579,7 @@ pub const Database = struct {
             },
             .create_policy => |cp| {
                 try self.checkStatement(stmt);
+                try materialized_view.checkName(self, cp.table_name, .policy);
                 const policy = try stored_time.settledPolicy(self, arena.?, &cp);
                 self.catalog.createPolicy(policy) catch |err| {
                     return switch (err) {
@@ -7565,7 +7611,8 @@ pub const Database = struct {
                 };
 
                 try alter_table.execute(self, arena.?, &at);
-                return .{ .message = "ALTER TABLE" };
+                const answer = if (at.is_of_view) "ALTER MATERIALIZED VIEW" else "ALTER TABLE";
+                return .{ .message = answer };
             },
             .create_index => |ci| {
                 return self.executeCreateIndex(&ci);
@@ -7592,6 +7639,7 @@ pub const Database = struct {
                 return .{ .message = switch (ao.kind) {
                     .table => "ALTER TABLE",
                     .view => "ALTER VIEW",
+                    .materialized_view => "ALTER MATERIALIZED VIEW",
                     .sequence => "ALTER SEQUENCE",
                     .index => "ALTER INDEX",
                     .function => "ALTER FUNCTION",

@@ -985,6 +985,8 @@ pub const EvalError = cast.Error || function_mod.Error || interrupt.Error || err
     ConstraintViolation,
     /// A function that a user has made has failed. Its database knows more.
     FunctionFailed,
+    /// A subquery reads a materialized view that has no rows yet.
+    ViewNotFilled,
     /// Functions that call each other would take the whole stack.
     StackTooDeep,
 };

@@ -20,11 +20,15 @@ const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
 const with_query = @import("with_query.zig");
 
-pub const Kind = enum { table, view, index, sequence };
+pub const Kind = enum { table, view, @"materialized view", index, sequence };
 
 /// Null if nothing has the name.
 pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
-    if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) return .table;
+    if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) {
+        const is_view = db.catalog.hasEntry(.materialized_view, name) catch |err|
+            return Database.catalogError(err);
+        return if (is_view) .@"materialized view" else .table;
+    }
     if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return .view;
     if (try db.findNamedIndex(name)) |found| {
         found.table.deinit(db.allocator);
@@ -41,9 +45,14 @@ fn checkKind(db: *Database, name: []const u8, wanted: Kind, found: Kind) EngineE
 }
 
 /// The object that a statement other than DROP names.
-fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
+pub fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
     const found = try kindOf(db, name) orelse return notFound(db, name);
     try checkKind(db, name, wanted, found);
+}
+
+/// Whether the rows have a type of their own, with the name of the relation.
+pub fn hasRowType(kind: ?Kind) bool {
+    return kind == .table or kind == .view or kind == .@"materialized view";
 }
 
 pub fn checkRelation(db: *Database, name: []const u8) EngineError!void {
@@ -88,6 +97,7 @@ fn dropped(
             switch (found) {
                 .table => "TABLE",
                 .view => "VIEW",
+                .@"materialized view" => "MATERIALIZED VIEW",
                 .index => "INDEX",
                 .sequence => "SEQUENCE",
             },
@@ -101,7 +111,7 @@ fn dropped(
 
 // ── DROP ──
 
-/// DROP TABLE and DROP VIEW
+/// DROP TABLE, DROP VIEW and DROP MATERIALIZED VIEW
 pub fn drop(
     db: *Database,
     arena: *ast.AstArena,
@@ -111,7 +121,7 @@ pub fn drop(
     var going: Going = .{ .db = db, .arena = arena };
     for (stmt.names) |name| {
         _ = try dropped(db, name, kind, stmt.if_exists) orelse continue;
-        _ = try going.add(if (kind == .table) &going.tables else &going.views, name);
+        _ = try going.add(if (kind == .view) &going.views else &going.tables, name);
     }
     try going.addDependents();
     const reasons = going.reasons.items;
@@ -130,7 +140,10 @@ pub fn dropViews(
     names: []const []const u8,
 ) EngineError!void {
     var going: Going = .{ .db = db, .arena = arena };
-    for (names) |name| _ = try going.add(&going.views, name);
+    for (names) |name| {
+        const kind = try kindOf(db, name) orelse continue;
+        _ = try going.add(if (kind == .view) &going.views else &going.tables, name);
+    }
     try going.addDependents();
     try going.drop(true);
 }
@@ -184,18 +197,23 @@ const Going = struct {
 
     fn addDependents(self: *Going) EngineError!void {
         const all_views = try viewsOf(self.db, self.arena);
-        // Only views depend on what is found here, and nothing else depends on a foreign key.
-        for (self.tables.items) |name| try self.addForeignKeys(name);
-        for (self.tables.items) |name| {
-            for (try functionsOf(self.db, self.arena.allocator(), name)) |function| {
-                _ = try self.add(&self.functions, function);
-                const args = .{ schema.shown(function), schema.shown(name) };
-                try self.addReason("function {f}() depends on type {f}", args);
-            }
+        const gpa = self.arena.allocator();
+        const tables = try gpa.dupe([]const u8, self.tables.items);
+        const views = try gpa.dupe([]const u8, self.views.items);
+        // Nothing else depends on a foreign key or on one of the functions.
+        for (tables) |name| try self.addForeignKeys(name);
+        for (tables) |name| try self.addFunctions(name);
+        for (tables) |name| try self.addReaders(all_views, name);
+        for (views) |name| try self.addReaders(all_views, name);
+    }
+
+    /// Adds the functions that give rows of a table.
+    fn addFunctions(self: *Going, name: []const u8) EngineError!void {
+        for (try functionsOf(self.db, self.arena.allocator(), name)) |function| {
+            _ = try self.add(&self.functions, function);
+            const args = .{ schema.shown(function), schema.shown(name) };
+            try self.addReason("function {f}() depends on type {f}", args);
         }
-        for (self.tables.items) |name| try self.addReaders(all_views, .table, name);
-        const named_count = self.views.items.len;
-        for (0..named_count) |i| try self.addReaders(all_views, .view, self.views.items[i]);
     }
 
     fn addForeignKeys(self: *Going, name: []const u8) EngineError!void {
@@ -216,18 +234,16 @@ const Going = struct {
     }
 
     /// Adds the views that read `name`, and the ones that read those.
-    fn addReaders(
-        self: *Going,
-        all_views: []const View,
-        kind: Kind,
-        name: []const u8,
-    ) EngineError!void {
+    fn addReaders(self: *Going, all_views: []const View, name: []const u8) EngineError!void {
         for (all_views) |*view| {
-            if (!with_query.readsTable(view.query, name)) continue;
-            if (!try self.add(&self.views, view.name)) continue;
-            const args = .{ schema.shown(view.name), kind, schema.shown(name) };
-            try self.addReason("view {f} depends on {t} {f}", args);
-            try self.addReaders(all_views, .view, view.name);
+            if (!view.reads(name)) continue;
+            const names = if (view.kind == .view) &self.views else &self.tables;
+            if (!try self.add(names, view.name)) continue;
+            const kind = try kindOf(self.db, name) orelse .table;
+            const args = .{ view.kind, schema.shown(view.name), kind, schema.shown(name) };
+            try self.addReason("{t} {f} depends on {t} {f}", args);
+            if (view.kind != .view) try self.addFunctions(view.name);
+            try self.addReaders(all_views, view.name);
         }
     }
 
@@ -272,23 +288,71 @@ const Going = struct {
     }
 };
 
-const View = struct { name: []const u8, query: *const ast.SelectStmt };
+pub const View = struct {
+    name: []const u8,
+    kind: Kind,
+    /// Null if nobody can read it. Such a view depends on nothing.
+    query: ?*const ast.SelectStmt,
 
-/// The views whose queries can be read. A view that is damaged depends on nothing.
-fn viewsOf(db: *Database, arena: *ast.AstArena) EngineError![]const View {
-    const gpa = arena.allocator();
-    const names = db.catalog.listViews(gpa) catch |err| return Database.catalogError(err);
+    fn reads(self: *const View, name: []const u8) bool {
+        return if (self.query) |query| with_query.readsTable(query, name) else false;
+    }
+};
+
+/// Both kinds of views.
+pub fn viewsOf(db: *Database, arena: *ast.AstArena) EngineError![]const View {
     var views: std.ArrayList(View) = .empty;
-    for (names) |name| {
-        const query = db.catalog.viewQuery(arena, name) catch |err| switch (err) {
+    try addViews(db, arena, &views, .view, .view);
+    try addViews(db, arena, &views, .materialized_view, .@"materialized view");
+    return views.items;
+}
+
+fn addViews(
+    db: *Database,
+    arena: *ast.AstArena,
+    views: *std.ArrayList(View),
+    entry_kind: catalog.Catalog.EntryKind,
+    kind: Kind,
+) EngineError!void {
+    const gpa = arena.allocator();
+    const entries = db.catalog.listEntries(gpa, entry_kind) catch |err|
+        return Database.catalogError(err);
+    for (entries) |entry| {
+        const query = db.catalog.viewQuery(arena, entry.name) catch |err| switch (err) {
             error.InvalidSchemaData => null,
             else => return Database.catalogError(err),
         };
-        if (query == null) continue;
-        try views.append(gpa, .{ .name = name, .query = query.? });
+        try views.append(gpa, .{ .name = entry.name, .kind = kind, .query = query });
     }
-    return views.items;
 }
+
+/// All views, each behind the ones that it reads.
+pub fn viewsInOrder(db: *Database, arena: *ast.AstArena) EngineError![]const View {
+    const gpa = arena.allocator();
+    var order: ViewOrder = .{ .all = try viewsOf(db, arena) };
+    order.is_seen = try gpa.alloc(bool, order.all.len);
+    @memset(order.is_seen, false);
+    try order.found.ensureTotalCapacity(gpa, order.all.len);
+    for (0..order.all.len) |place| order.add(place);
+    return order.found.items;
+}
+
+const ViewOrder = struct {
+    all: []const View,
+    /// Views can read each other in a circle, although no query can use them then.
+    is_seen: []bool = &.{},
+    found: std.ArrayList(View) = .empty,
+
+    fn add(self: *ViewOrder, place: usize) void {
+        if (self.is_seen[place]) return;
+        self.is_seen[place] = true;
+        const view = &self.all[place];
+        for (self.all, 0..) |*other, i| {
+            if (!self.is_seen[i] and view.reads(other.name)) self.add(i);
+        }
+        self.found.appendAssumeCapacity(view.*);
+    }
+};
 
 /// A view that reads the table or the view, or null if there is none.
 pub fn readerOf(
@@ -297,7 +361,7 @@ pub fn readerOf(
     name: []const u8,
 ) EngineError!?[]const u8 {
     for (try viewsOf(db, arena)) |*view| {
-        if (with_query.readsTable(view.query, name)) return view.name;
+        if (view.reads(name)) return view.name;
     }
     return null;
 }
@@ -481,6 +545,7 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
     const wanted: Kind = switch (stmt.kind) {
         .table => .table,
         .view => .view,
+        .materialized_view => .@"materialized view",
         .index => .index,
         .sequence => .sequence,
         .schema => return schema.checkThere(db, name),
@@ -510,6 +575,7 @@ pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {
         .column => return commentOnColumn(db, name, stmt.column, text),
         .table => .table,
         .view => .view,
+        .materialized_view => .@"materialized view",
         .index => .index,
         .sequence => .sequence,
         else => unreachable, // SAFETY: `comment.zig` has these.

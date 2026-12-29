@@ -690,6 +690,13 @@ const Call = struct {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 switch (found.kind) {
                     .view => |view| try system_text.writeView(out, &view.info),
+                    .table => |table| {
+                        const own = &self.db.catalog;
+                        const name = table.name;
+                        const query = own.getEntry(self.arena, .materialized_view, name) catch |err|
+                            return evalError(self.db, Database.catalogError(err));
+                        try system_text.writeQuery(out, query orelse return .null_value);
+                    },
                     .system_view => |view| try out.print(" {s};", .{view.query}),
                     else => return .null_value,
                 }

@@ -266,7 +266,7 @@ const Rows = struct {
             .relam = heap,
             .relfilenode = table.data_root_page_id,
             .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
-            .relkind = "r",
+            .relkind = if (table.isView()) "m" else "r",
             .relpersistence = self.persistenceOf(relation),
             .relreplident = "d",
             .relhasindex = table.indexes.len > 0,
@@ -275,7 +275,8 @@ const Rows = struct {
             // As in PostgreSQL, a foreign key is kept by triggers.
             .relhastriggers = has_keys or try self.hasTriggers(table.name),
             .relrowsecurity = try self.snapshot.catalog.isRLSEnabled(table.name),
-            .relispopulated = true,
+            .relhasrules = table.isView(),
+            .relispopulated = table.is_filled orelse true,
         });
     }
 

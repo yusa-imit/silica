@@ -561,6 +561,7 @@ fn isOfSystem(db: *Database, name: []const u8) EngineError {
 const Members = struct {
     tables: []const []const u8,
     views: []const []const u8,
+    materialized_views: []const []const u8,
     sequences: []const []const u8,
     functions: []const []const u8,
     types: []const []const u8,
@@ -570,14 +571,29 @@ const Members = struct {
 
     fn of(db: *Database, arena: Allocator, schema: []const u8) EngineError!Members {
         return .{
-            .tables = try named(db, arena, schema, .table),
+            .tables = try tablesIn(db, arena, schema),
             .views = try named(db, arena, schema, .view),
+            .materialized_views = try named(db, arena, schema, .materialized_view),
             .sequences = try named(db, arena, schema, .sequence),
             .functions = try named(db, arena, schema, .function),
             .types = try named(db, arena, schema, .type),
             .domains = try named(db, arena, schema, .domain),
             .extensions = try extensionsIn(db, arena, schema),
         };
+    }
+
+    fn tablesIn(
+        db: *Database,
+        arena: Allocator,
+        schema: []const u8,
+    ) EngineError![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (try named(db, arena, schema, .table)) |name| {
+            const is_view = db.catalog.hasEntry(.materialized_view, name) catch |err|
+                return Database.catalogError(err);
+            if (!is_view) try names.append(arena, name);
+        }
+        return names.items;
     }
 
     fn extensionsIn(
@@ -611,8 +627,9 @@ const Members = struct {
     }
 
     fn count(self: *const Members) usize {
-        return self.tables.len + self.views.len + self.sequences.len + self.functions.len +
-            self.types.len + self.domains.len + self.extensions.len;
+        return self.tables.len + self.views.len + self.materialized_views.len +
+            self.sequences.len + self.functions.len + self.types.len + self.domains.len +
+            self.extensions.len;
     }
 
     fn isEmpty(self: *const Members) bool {
@@ -658,6 +675,7 @@ fn refuseToDrop(
         .{ "type", members.domains },
         .{ "table", members.tables },
         .{ "view", members.views },
+        .{ "materialized view", members.materialized_views },
         .{ "sequence", members.sequences },
         .{ "function", members.functions },
     };
@@ -689,6 +707,12 @@ pub fn dropMembers(db: *Database, arena: *ast.AstArena, name: []const u8) Engine
     try tellCascades(db, gpa, "view", views);
     if (views.len > 0) {
         try relation.drop(db, arena, .view, &.{ .names = views, .cascade = true });
+    }
+    const materialized_views = (try Members.of(db, gpa, name)).materialized_views;
+    try tellCascades(db, gpa, "materialized view", materialized_views);
+    if (materialized_views.len > 0) {
+        const all: ast.DropStmt = .{ .names = materialized_views, .cascade = true };
+        try relation.drop(db, arena, .@"materialized view", &all);
     }
     const tables = (try Members.of(db, gpa, name)).tables;
     try tellCascades(db, gpa, "table", tables);

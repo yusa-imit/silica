@@ -25,7 +25,9 @@ pub fn execute(
     const name = stmt.name;
     const owner = stmt.owner;
     const described: Described = switch (stmt.kind) {
-        .table, .column, .view, .index, .sequence => return relation.comment(db, stmt),
+        .table, .column, .view, .materialized_view, .index, .sequence => {
+            return relation.comment(db, stmt);
+        },
         .function, .procedure, .routine => described: {
             try routine.checkThere(db, arena.allocator(), stmt);
             break :described .{ .kind = .function, .name = name };
