@@ -287,3 +287,7 @@ test "OVERLAPS, lists of percentiles, and other functions" {
 test "roles" {
     try expectAnswers("role");
 }
+
+test "the cases of letters beyond ASCII" {
+    try expectAnswers("letters");
+}

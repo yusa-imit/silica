@@ -70,17 +70,23 @@ const Reader = struct {
     }
 };
 
-/// The character of a class with one, or with both cases of one.
+/// The small letter of a class that has one character, or one letter in several cases.
 fn onlyOne(class: *const class_mod.Class) ?u21 {
-    const first = class.ascii.findFirstSet();
-    if (class.ranges.len > 1 or (class.ranges.len == 1 and first != null)) return null;
-    if (class.ranges.len == 1) {
-        const range = class.ranges[0];
-        return if (range[0] == range[1]) letters.small(range[0]) else null;
+    var result: ?u21 = null;
+    if (class.ascii.count() > cases_max or class.ranges.len > cases_max) return null;
+    var bytes = class.ascii.iterator(.{});
+    while (bytes.next()) |byte| {
+        const character = letters.small(@intCast(byte));
+        if (character != result orelse character) return null;
+        result = character;
     }
-    const byte: u8 = @intCast(first orelse return null);
-    var others = class.ascii;
-    others.unset(byte);
-    others.unset(std.ascii.toLower(byte));
-    return if (others.count() == 0) std.ascii.toLower(byte) else null;
+    for (class.ranges) |range| {
+        const character = letters.small(range[0]);
+        if (range[0] != range[1] or character != result orelse character) return null;
+        result = character;
+    }
+    return result;
 }
+
+/// Few letters have more than two, as `ǆ`, `ǅ` and `Ǆ`.
+const cases_max = 3;

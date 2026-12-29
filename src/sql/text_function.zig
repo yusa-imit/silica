@@ -1,7 +1,7 @@
 //! The functions for texts and bytes, as PostgreSQL has them. They count characters, not bytes.
 //!
-//! `upper`, `lower` and `initcap` change the letters A to Z only. All characters beyond ASCII are
-//! letters for `initcap`, as they are in PostgreSQL with a UTF-8 locale.
+//! `upper`, `lower` and `initcap` know the case of all letters, as PostgreSQL does in the locale
+//! C.UTF-8, see `letters.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,6 +20,7 @@ const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
 const Error = function_mod.Error;
 const Function = function_mod.Function;
+const letters = @import("../util/letters.zig");
 const Value = @import("executor.zig").Value;
 
 /// A longer text is an error, as in PostgreSQL. `repeat('x', 1000000000000)` ends no process.
@@ -312,22 +313,39 @@ fn splitPart(gpa: Allocator, arguments: []const Value) Error!Value {
 // ── Changes ──
 
 fn upper(gpa: Allocator, arguments: []const Value) Error!Value {
-    return .{ .text = try std.ascii.allocUpperString(gpa, arguments[0].text) };
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    try letters.appendCapital(gpa, &list, arguments[0].text);
+    return .{ .text = try list.toOwnedSlice(gpa) };
 }
 
 fn lower(gpa: Allocator, arguments: []const Value) Error!Value {
-    return .{ .text = try std.ascii.allocLowerString(gpa, arguments[0].text) };
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    try letters.appendSmall(gpa, &list, arguments[0].text);
+    return .{ .text = try list.toOwnedSlice(gpa) };
 }
 
 /// The first letter of each word as a capital, and the others small.
 fn initcap(gpa: Allocator, arguments: []const Value) Error!Value {
-    const result = try gpa.dupe(u8, arguments[0].text);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    var characters: Characters = .{ .text = arguments[0].text };
     var is_in_word = false;
-    for (result) |*byte| {
-        byte.* = if (is_in_word) std.ascii.toLower(byte.*) else std.ascii.toUpper(byte.*);
-        is_in_word = std.ascii.isAlphanumeric(byte.*) or !std.ascii.isAscii(byte.*);
+    while (characters.next()) |character| {
+        if (is_in_word) {
+            try letters.appendSmall(gpa, &list, character);
+        } else {
+            try letters.appendCapital(gpa, &list, character);
+        }
+        is_in_word = isInWord(character);
     }
-    return .{ .text = result };
+    return .{ .text = try list.toOwnedSlice(gpa) };
+}
+
+fn isInWord(character: []const u8) bool {
+    if (character.len == 1) return std.ascii.isAlphanumeric(character[0]);
+    return letters.isLetterOrDigit(std.unicode.utf8Decode(character) catch return false);
 }
 
 fn reverse(gpa: Allocator, arguments: []const Value) Error!Value {
@@ -771,9 +789,9 @@ fn takeName(gpa: Allocator, rest: *[]const u8) Error![]u8 {
         else => break,
     };
     if (end == 0) return error.InvalidArgument;
-    const letters = rest.*[0..end];
+    const word = rest.*[0..end];
     rest.* = rest.*[end..];
-    return std.ascii.allocLowerString(gpa, letters);
+    return std.ascii.allocLowerString(gpa, word);
 }
 
 /// `1.5 GB` as a number of bytes, as `pg_size_pretty` writes it.
