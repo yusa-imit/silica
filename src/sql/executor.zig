@@ -99,6 +99,7 @@ const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
 const stored_row = @import("stored_row.zig");
+const LentRow = @import("lent_row.zig").LentRow;
 const LockManager = lock_mod.LockManager;
 const LockMode = lock_mod.LockMode;
 const LockTarget = lock_mod.LockTarget;
@@ -512,12 +513,18 @@ pub const Row = struct {
             // The rows above `results` stay the same as long as these are there.
             if (row.results != null) is_read = null;
             if (row.is_read) |flag| is_read = flag;
-            const index = findColumn(row.columns, name) orelse continue;
+            const index = row.placeOf(name) orelse continue;
             if (is_read) |flag| flag.* = true;
             // A row from before ALTER TABLE ADD COLUMN is shorter.
             return if (index < row.values.len) row.values[index] else .null_value;
         }
         return null;
+    }
+
+    fn placeOf(self: *const Row, name: ast.Name) ?usize {
+        const names = self.names orelse return findColumn(self.columns, name);
+        std.debug.assert(names.list.ptr == self.columns.ptr);
+        return names.placeOf(name);
     }
 
     /// The value of a column by its name without a table.
@@ -581,6 +588,15 @@ pub fn findColumn(columns: []const []const u8, name: ast.Name) ?usize {
         if (without_table == null and tableName(column) == null) without_table = i;
     }
     return without_table;
+}
+
+/// Whether a name means this column, and with a table one of that table.
+pub fn isNamed(column: []const u8, name: ast.Name) bool {
+    if (name.prefix) |table| {
+        return isOfTable(column, table) and std.ascii.eqlIgnoreCase(bareName(column), name.name);
+    }
+    return std.ascii.eqlIgnoreCase(column, name.name) or
+        std.ascii.eqlIgnoreCase(bareName(column), name.name);
 }
 
 /// `a` of the column `t.a`.
@@ -981,7 +997,7 @@ fn deserializeOther(gpa: Allocator, tag: u8, data: []const u8) !DeserializeResul
     }
 }
 
-fn valueOfBytes(tag: u8, bytes: []const u8) Value {
+pub fn valueOfBytes(tag: u8, bytes: []const u8) Value {
     const value: Value = switch (tag) {
         0x03 => .{ .text = bytes },
         0x04 => .{ .blob = bytes },
@@ -996,7 +1012,7 @@ fn valueOfBytes(tag: u8, bytes: []const u8) Value {
     return value;
 }
 
-fn deserializeValue(
+pub fn deserializeValue(
     allocator: Allocator,
     data: []const u8,
     start: usize,
@@ -1109,11 +1125,13 @@ pub fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]con
         for (values[0..inited]) |v| v.free(allocator);
         allocator.free(values);
     }
+    const end = endOfNeeded(needed, col_count);
+    @memset(values[end..], .null_value);
 
-    for (values, 0..) |*v, i| {
+    for (values[0..end], 0..) |*v, i| {
         if (needed) |columns| if (i < columns.len and !columns[i]) {
             v.* = .null_value;
-            pos += try sizeOfValue(data, pos);
+            pos += try sizeAt(data, pos);
             inited += 1;
             continue;
         };
@@ -1124,6 +1142,35 @@ pub fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]con
     }
 
     return values;
+}
+
+/// How many of the first columns have to be read, so that nobody looks at those behind them.
+pub fn endOfNeeded(needed: ?[]const bool, count: usize) usize {
+    const columns = needed orelse return count;
+    if (columns.len < count) return count;
+    const last = std.mem.findScalarLast(bool, columns[0..count], true) orelse return 0;
+    return last + 1;
+}
+
+/// How many bytes a stored value with a tag has, or 0 if that is not the same for all.
+const fixed_sizes: [256]u8 = sizes: {
+    var sizes: [256]u8 = @splat(0);
+    sizes[0x00] = 1;
+    sizes[0x05] = 2;
+    sizes[0x06] = 5;
+    for ([_]u8{ 0x01, 0x02, 0x07, 0x08, 0x13 }) |tag| sizes[tag] = 9;
+    for ([_]u8{ 0x09, 0x0B }) |tag| sizes[tag] = 17;
+    sizes[0x0A] = 18;
+    break :sizes sizes;
+};
+
+/// The same as `sizeOfValue`, quicker for most values.
+pub inline fn sizeAt(data: []const u8, start: usize) error{InvalidRowData}!usize {
+    if (start < data.len) {
+        const size = fixed_sizes[data[start]];
+        if (size > 0 and size <= data.len - start) return size;
+    }
+    return sizeOfValue(data, start);
 }
 
 /// How many bytes a stored value has.
@@ -1350,6 +1397,8 @@ pub fn truthOf(gpa: Allocator, condition: Operand) EvalError!Truth {
     };
 }
 
+const BinaryOperation = @FieldType(ast.Expr, "binary_op");
+
 /// Whether a condition is true for a row. Null is unknown.
 pub fn evalCondition(
     io: Io,
@@ -1358,6 +1407,13 @@ pub fn evalCondition(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Truth {
+    if (condition.* == .paren) return evalCondition(io, gpa, condition.paren, row, catalog);
+    if (condition.* == .binary_op) {
+        const operation = &condition.binary_op;
+        const op = operation.op;
+        if (op == .@"and" or op == .@"or") return evalAndOr(io, gpa, operation, row, catalog);
+        if (isComparisonOp(op)) return evalComparison(io, gpa, operation, row, catalog);
+    }
     const value = try evalExpr(io, gpa, condition, row, catalog);
     defer value.free(gpa);
     return truthOf(gpa, .{ .value = value, .expr = condition });
@@ -1428,6 +1484,15 @@ pub const Operand = struct {
         return if (operand.expr) |expr| failedAt(expr, err) else err;
     }
 
+    /// Whether a comparison with `other` takes the value as it is.
+    fn isReadyBeside(operand: Operand, other: Value) bool {
+        return switch (operand.value) {
+            .array, .record => false,
+            .text => other == .text or other == .null_value or !operand.isUntyped(),
+            else => true,
+        };
+    }
+
     /// The value for a comparison with `other`. The caller frees it.
     pub fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
         if (operand.isUntyped() and other != .null_value) {
@@ -1465,6 +1530,9 @@ pub fn compareOperands(
     left: Operand,
     right: Operand,
 ) EvalError!Truth {
+    if (left.isReadyBeside(right.value) and right.isReadyBeside(left.value)) {
+        return compareReady(op, left.value, right.value);
+    }
     const left_value = try left.valueBeside(gpa, right.value);
     defer left_value.free(gpa);
     const right_value = try right.valueBeside(gpa, left_value);
@@ -1479,6 +1547,16 @@ pub fn compareOperands(
         return try compareRecords(op, a, b);
     }
     return compareTruth(gpa, op, left_value, right_value);
+}
+
+/// For two values that need nothing before.
+fn compareReady(op: ast.BinaryOp, left: Value, right: Value) EvalError!Truth {
+    if (left == .integer and right == .integer) {
+        return holds(op, std.math.order(left.integer, right.integer));
+    }
+    if (left == .null_value or right == .null_value) return null;
+    if (!isComparable(left, right)) return missingOperator(op, left, right);
+    return holds(op, left.compare(right));
 }
 
 /// Unlike in rows, a NULL in an array is a value that is equal to another NULL.
@@ -1868,7 +1946,10 @@ pub fn evalExpr(
 
         .binary_op => |op| {
             if (op.op == .@"and" or op.op == .@"or") {
-                return evalAndOr(io, allocator, expr, row, catalog);
+                return truthValue(try evalAndOr(io, allocator, &op, row, catalog));
+            }
+            if (isComparisonOp(op.op)) {
+                return truthValue(try evalComparison(io, allocator, &op, row, catalog));
             }
             const lent_left = lentValue(row, op.left);
             const left = lent_left orelse try evalExpr(io, allocator, op.left, row, catalog);
@@ -2142,25 +2223,49 @@ noinline fn evalRecord(
 fn evalAndOr(
     io: Io,
     gpa: Allocator,
-    expr: *const ast.Expr,
+    operation: *const BinaryOperation,
     row: *const Row,
     catalog: ?*Catalog,
-) EvalError!Value {
-    const operation = expr.binary_op;
+) EvalError!Truth {
     std.debug.assert(operation.op == .@"and" or operation.op == .@"or");
     const left = try evalCondition(io, gpa, operation.left, row, catalog);
-    if (left == (operation.op == .@"or")) return truthValue(left);
+    if (left == (operation.op == .@"or")) return left;
     const right = try evalCondition(io, gpa, operation.right, row, catalog);
-    const is_and = operation.op == .@"and";
-    return truthValue(if (is_and) truthAnd(left, right) else truthOr(left, right));
+    return if (operation.op == .@"and") truthAnd(left, right) else truthOr(left, right);
 }
 
-/// The value of an expression that is only the name of a column. It belongs to the row, so that an
-/// operator does not have to copy a long text to look at it. Null for any other expression.
-fn lentValue(row: *const Row, expr: *const ast.Expr) ?Value {
+fn evalComparison(
+    io: Io,
+    gpa: Allocator,
+    operation: *const BinaryOperation,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Truth {
+    const lent_left = lentValue(row, operation.left);
+    const left = lent_left orelse try evalExpr(io, gpa, operation.left, row, catalog);
+    defer if (lent_left == null) left.free(gpa);
+    const lent_right = lentValue(row, operation.right);
+    const right = lent_right orelse try evalExpr(io, gpa, operation.right, row, catalog);
+    defer if (lent_right == null) right.free(gpa);
+    return compareOperands(
+        gpa,
+        operation.op,
+        .{ .value = left, .expr = operation.left },
+        .{ .value = right, .expr = operation.right },
+    );
+}
+
+/// The value of an expression that is only the name of a column or a text. It belongs to the row or
+/// to the statement, so that an operator does not have to copy a long text to look at it. Null for
+/// any other expression.
+pub fn lentValue(row: *const Row, expr: *const ast.Expr) ?Value {
     var bare = expr;
     while (bare.* == .paren) bare = bare.paren;
-    return if (bare.* == .column_ref) row.get(bare.column_ref) else null;
+    return switch (bare.*) {
+        .column_ref => |name| row.get(name),
+        .string_literal => |text| .{ .text = text },
+        else => null,
+    };
 }
 
 /// `array[1]`, `array[1][2]` or `array[2:3]`.
@@ -3127,6 +3232,7 @@ pub const RowIterator = struct {
 
     pub const VTable = struct {
         next: *const fn (ptr: *anyopaque) ExecError!?Row,
+        lend: ?*const fn (ptr: *anyopaque) ExecError!?Row = null,
         close: *const fn (ptr: *anyopaque) void,
         columns: *const fn (ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8,
     };
@@ -3134,6 +3240,15 @@ pub const RowIterator = struct {
     pub fn next(self: RowIterator) ExecError!?Row {
         try interrupt.goOn();
         return self.vtable.next(self.ptr);
+    }
+
+    /// Like `next`, for somebody who needs the row only up to the next call: it can belong to the
+    /// operator, which then does not make it anew each time. The caller does not change the row,
+    /// and takes nothing out of it. `deinit` is right for both kinds.
+    pub fn lend(self: RowIterator) ExecError!?Row {
+        try interrupt.goOn();
+        const lend_or_next = self.vtable.lend orelse self.vtable.next;
+        return lend_or_next(self.ptr);
     }
 
     pub fn close(self: RowIterator) void {
@@ -3153,6 +3268,7 @@ pub const RowIterator = struct {
             .ptr = op,
             .vtable = &.{
                 .next = @ptrCast(&Op.next),
+                .lend = if (@hasDecl(Op, "lend")) @ptrCast(&Op.lend) else null,
                 .close = @ptrCast(&Op.close),
                 .columns = @ptrCast(&Op.columns),
             },
@@ -3160,7 +3276,7 @@ pub const RowIterator = struct {
     }
 };
 
-const HiddenValues = [hidden_column.count]Value;
+pub const HiddenValues = [hidden_column.count]Value;
 
 fn hiddenValues(table: ?u32, key: []const u8, header: stored_row.RowHeader) ?HiddenValues {
     const origin: hidden_column.Origin = .{ .key = key, .header = header };
@@ -3213,6 +3329,7 @@ pub const ScanOp = struct {
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     shared_names: SharedNames = .{},
+    lent: ?LentRow = null,
     /// Which columns the query reads, or null if it needs all. The others are NULL.
     needed: ?[]const bool = null,
     /// The number of the table if the last of `col_names` are the hidden columns.
@@ -3279,6 +3396,33 @@ pub const ScanOp = struct {
     }
 
     pub fn next(self: *ScanOp) ExecError!?Row {
+        const entry = try self.nextEntry() orelse return null;
+        const stored = stored_row.split(entry.value);
+        return try readStored(
+            self.allocator,
+            stored.values,
+            self.col_names,
+            self.col_defaults,
+            self.needed,
+            hiddenValues(self.hidden_table, entry.key, stored.header),
+            &self.shared_names,
+        );
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *ScanOp) ExecError!?Row {
+        const entry = try self.nextEntry() orelse return null;
+        const stored = stored_row.split(entry.value);
+        if (self.lent == null) self.lent = .init(self.allocator);
+        const names = try self.shared_names.of(self.allocator, self.col_names);
+        defer names.release(); // `shared_names` keeps them.
+        const hidden = hiddenValues(self.hidden_table, entry.key, stored.header);
+        const defaults = self.col_defaults;
+        return try self.lent.?.read(stored.values, names, defaults, self.needed, hidden);
+    }
+
+    /// The next row that the statement sees. It is valid up to the next call.
+    fn nextEntry(self: *ScanOp) ExecError!?Cursor.LentEntry {
         if (!self.opened) try self.open();
 
         while (true) {
@@ -3293,19 +3437,12 @@ pub const ScanOp = struct {
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
             if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
-            return try readStored(
-                self.allocator,
-                stored.values,
-                self.col_names,
-                self.col_defaults,
-                self.needed,
-                hiddenValues(self.hidden_table, entry.key, stored.header),
-                &self.shared_names,
-            );
+            return entry;
         }
     }
 
     pub fn close(self: *ScanOp) void {
+        if (self.lent) |*lent| lent.deinit();
         self.shared_names.close();
         if (self.cursor) |*c| c.deinit();
     }
@@ -3853,8 +3990,17 @@ pub const FilterOp = struct {
     }
 
     pub fn next(self: *FilterOp) ExecError!?Row {
+        return self.nextOf(RowIterator.next);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *FilterOp) ExecError!?Row {
+        return self.nextOf(RowIterator.lend);
+    }
+
+    fn nextOf(self: *FilterOp, comptime read: fn (RowIterator) ExecError!?Row) ExecError!?Row {
         while (true) {
-            var row = try self.input.next() orelse return null;
+            var row = try read(self.input) orelse return null;
             errdefer row.deinit();
             const truth = try evalCondition(
                 self.io,
@@ -3911,7 +4057,7 @@ pub const ProjectOp = struct {
     }
 
     pub fn next(self: *ProjectOp) ExecError!?Row {
-        var row = try self.input.next() orelse return null;
+        var row = try self.input.lend() orelse return null;
         defer row.deinit();
 
         const gpa = self.allocator;
@@ -5385,6 +5531,15 @@ pub const JoinOp = struct {
         return row;
     }
 
+    /// The same for a row that is gone before the next one comes.
+    fn lendOf(self: *JoinOp, side: Side) ExecError!?Row {
+        if (self.ended.contains(side)) return null;
+        const source = if (side == .left) self.left else self.right;
+        const row = try source.lend();
+        if (row == null) self.ended.insert(side);
+        return row;
+    }
+
     /// Reads the next rows of the left side, and those of the right side that they can match.
     /// False if there are no more.
     fn readBatch(self: *JoinOp) ExecError!bool {
@@ -5414,7 +5569,7 @@ pub const JoinOp = struct {
     /// The next row of the side that is not held.
     fn nextOther(self: *JoinOp) ExecError!?Row {
         while (self.next_in_batch == self.batch.items.len) {
-            if (self.finder == null) return self.nextOf(self.held.other());
+            if (self.finder == null) return self.lendOf(self.held.other());
             if (!try self.readBatch()) return null;
         }
         defer self.next_in_batch += 1;

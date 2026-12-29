@@ -1,0 +1,181 @@
+//! Rows that an operator lends. A query that counts rows or adds up their values looks at each one
+//! for a moment, so nobody has to make a list of values and copies of the texts for each of them.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const executor = @import("executor.zig");
+const HiddenValues = executor.HiddenValues;
+const Label = @import("enumeration.zig").Label;
+const Network = @import("network.zig").Network;
+const Range = @import("range.zig").Range;
+const Row = executor.Row;
+const Value = executor.Value;
+const RowNames = @import("row_names.zig").RowNames;
+
+const ReadError = error{ OutOfMemory, InvalidRowData };
+
+/// The memory of rows that an operator lends: each one takes the place of the one before it.
+pub const LentRow = struct {
+    arena: std.heap.ArenaAllocator,
+    values: []Value = &.{},
+
+    pub fn init(gpa: Allocator) LentRow {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *LentRow) void {
+        self.arena.child_allocator.free(self.values);
+        self.arena.deinit();
+    }
+
+    /// Like `readStored`. The row needs `bytes`, and `names` with all that is in them.
+    pub fn read(
+        self: *LentRow,
+        bytes: []const u8,
+        names: *RowNames,
+        defaults: ?[]const Value,
+        needed: ?[]const bool,
+        hidden: ?HiddenValues,
+    ) ReadError!Row {
+        const gpa = self.arena.child_allocator;
+        _ = self.arena.reset(.retain_capacity);
+        // A row has no more columns than its table: DROP COLUMN writes all rows anew.
+        if (self.values.len == 0) self.values = try gpa.alloc(Value, names.list.len);
+        const own_count = names.list.len - if (hidden) |*last| last.len else 0;
+        const own = self.values[0..own_count];
+        const count = try lendColumns(self.arena.allocator(), bytes, needed, own);
+        for (own[count..], count..) |*value, place| {
+            value.* = if (defaults) |known| known[place] else .null_value;
+        }
+        if (hidden) |*last| @memcpy(self.values[own_count..], last);
+        return .{
+            .columns = names.list,
+            .names = names,
+            .values = self.values,
+            .allocator = gpa,
+            .is_lent = true,
+        };
+    }
+};
+
+/// Like `deserializeColumns` for a row that nobody frees: its texts are parts of `data`, and what
+/// else needs memory is in `arena`. The result says how many of `values` the row has.
+fn lendColumns(
+    arena: Allocator,
+    data: []const u8,
+    needed: ?[]const bool,
+    values: []Value,
+) ReadError!usize {
+    if (data.len < 2) return error.InvalidRowData;
+    const count = std.mem.readInt(u16, data[0..2], .little);
+    if (count > values.len) return error.InvalidRowData;
+    const end = executor.endOfNeeded(needed, count);
+    @memset(values[end..count], .null_value);
+    var pos: usize = 2;
+    for (values[0..end], 0..) |*value, i| {
+        const size = try executor.sizeAt(data, pos);
+        const is_needed = if (needed) |columns| i >= columns.len or columns[i] else true;
+        value.* = if (is_needed) try lendValue(arena, data, pos, size) else .null_value;
+        pos += size;
+    }
+    return count;
+}
+
+fn lendValue(
+    arena: Allocator,
+    data: []const u8,
+    start: usize,
+    size: usize,
+) ReadError!Value {
+    const bytes = data[start..][0..size];
+    const tag = bytes[0];
+    return switch (tag) {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19 => executor.valueOfBytes(tag, bytes[5..]),
+        0x14 => .{ .@"enum" = .{
+            .place = std.mem.readInt(u64, bytes[1..9], .little),
+            .text = bytes[13..],
+        } },
+        else => (try executor.deserializeValue(arena, data, start)).value,
+    };
+}
+
+// ── Tests ────────────────────────────
+
+const testing = std.testing;
+
+test "a lent row has the values that one of its own has" {
+    const gpa = testing.allocator;
+    const mood: Label = .{ .text = "good", .place = 7 };
+    const range: Range = .{ .lower = .{ .integer = 1 }, .has_lower = true };
+    const values = [_]Value{
+        .null_value,
+        .{ .integer = -5 },
+        .{ .real = 0.5 },
+        .{ .text = "a text" },
+        .{ .blob = "\x00\xff" },
+        .{ .boolean = true },
+        .{ .date = 20_000 },
+        .{ .time = 1 },
+        .{ .timestamp = 2 },
+        .{ .timestamptz = 3 },
+        .{ .interval = .{ .months = 1, .days = 2, .micros = 3 } },
+        .{ .numeric = .{ .value = 1234, .scale = 2 } },
+        .{ .uuid = @splat(9) },
+        .{ .array = &.{ .{ .text = "x" }, .null_value } },
+        .{ .record = .{ .values = &.{ .{ .integer = 1 }, .{ .text = "y" } } } },
+        .{ .json = "{}" },
+        .{ .jsonb = "[1]" },
+        .{ .citext = "Name" },
+        .{ .@"enum" = mood },
+        .{ .range = &range },
+        .{ .multirange = &.{range} },
+        .{ .inet = try .parseInet("10.0.0.1") },
+        .{ .text = "" },
+    };
+    const bytes = try executor.serializeRow(gpa, &values);
+    defer gpa.free(bytes);
+    // Two columns are newer than the row.
+    const defaults = values ++ [_]Value{ .{ .text = "later" }, .null_value };
+    var list: [defaults.len][]const u8 = @splat("t.a");
+    const names = try RowNames.create(gpa, try gpa.dupe([]const u8, &list));
+    defer names.release();
+
+    var lent: LentRow = .init(gpa);
+    defer lent.deinit();
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    for (0..200) |round| {
+        var needed: [defaults.len]bool = undefined;
+        const share = prng.random().uintAtMost(u8, 4);
+        for (&needed) |*is_needed| is_needed.* = prng.random().uintLessThan(u8, 4) < share;
+        const wanted: ?[]const bool = if (round == 0) null else &needed;
+        const own = try executor.deserializeColumns(gpa, bytes, wanted);
+        defer {
+            for (own) |value| value.free(gpa);
+            gpa.free(own);
+        }
+        var row = try lent.read(bytes, names, &defaults, wanted, null);
+        defer row.deinit();
+        try testing.expectEqual(defaults.len, row.values.len);
+        try testing.expectEqualDeep(own, row.values[0..own.len]);
+        try testing.expectEqualDeep(defaults[own.len..], row.values[own.len..]);
+        const copy = try row.clone(gpa);
+        defer @constCast(&copy).deinit();
+        try testing.expectEqualDeep(own, copy.values[0..own.len]);
+    }
+}
+
+test "a damaged row is an error" {
+    const gpa = testing.allocator;
+    const values = [_]Value{ .{ .text = "a text" }, .{ .array = &.{.{ .text = "x" }} } };
+    const bytes = try executor.serializeRow(gpa, &values);
+    defer gpa.free(bytes);
+    const names = try RowNames.create(gpa, try gpa.dupe([]const u8, &.{ "a", "b" }));
+    defer names.release();
+    var lent: LentRow = .init(gpa);
+    defer lent.deinit();
+    for (0..bytes.len) |length| {
+        const row = lent.read(bytes[0..length], names, null, null, null);
+        try testing.expectError(error.InvalidRowData, row);
+    }
+}
