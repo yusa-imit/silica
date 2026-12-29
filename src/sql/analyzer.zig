@@ -136,6 +136,7 @@ pub const SchemaProvider = struct {
         return self.vtable.getColumnType(self.ptr, table, column);
     }
 
+    /// `allocator` is one of an arena, which owns the result.
     pub fn getTable(self: SchemaProvider, allocator: Allocator, name: []const u8) ?TableInfo {
         return self.vtable.getTable(self.ptr, allocator, name);
     }
