@@ -26,6 +26,7 @@ const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
 const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
+const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
 const role = @import("role.zig");
@@ -867,6 +868,7 @@ pub const Parser = struct {
         if (self.matchWord("CLUSTER")) return .{ .cluster = try maintenance.parseCluster(self) };
         if (self.matchWord("LOCK")) return .{ .lock = try maintenance.parseLock(self) };
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
+        if (try named_statement.parse(self)) |stmt| return stmt;
         if (self.matchWords(&.{ "reassign", "owned", "by" })) {
             const roles = try role.parseNames(self, role.parseName);
             _ = try self.expect(.kw_to);
@@ -2921,10 +2923,18 @@ pub const Parser = struct {
             self.pos = start;
             return null;
         }
-        const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+        const execute = if (self.matchWord("EXECUTE"))
+            try named_statement.parseExecute(self)
+        else
+            null;
+        const query = if (execute != null)
+            null
+        else
+            try self.arena.create(ast.SelectStmt, try self.parseSelect());
         return .{
             .name = "",
             .as_select = query,
+            .as_execute = execute,
             .column_names = names,
             .has_data = try self.parseWithData(),
             .on_commit = on_commit,
@@ -3313,6 +3323,10 @@ pub const Parser = struct {
     });
 
     /// What to say where a type has to come and none does.
+    pub fn expectTypeName(self: *Parser) Error!ast.TypeName {
+        return try self.parseTypeName() orelse self.noType("expected a type");
+    }
+
     fn noType(self: *Parser, expected: []const u8) Error {
         const token = self.peek();
         if (token.type != .identifier and token.type != .quoted_identifier) {
@@ -4407,7 +4421,7 @@ pub const Parser = struct {
             _ = self.advance();
             return found;
         }
-        _ = try self.parseTypeName() orelse return self.noType("expected a type");
+        _ = try self.expectTypeName();
         return self.refuse(token, "22023", sequence_type_text, .{});
     }
 
@@ -4837,7 +4851,7 @@ pub const Parser = struct {
     }
 
     fn parseNewType(self: *Parser) Error!ast.NewType {
-        const type_name = try self.parseTypeName() orelse return self.noType("expected a type");
+        const type_name = try self.expectTypeName();
         if (self.matchWord("collate")) try self.parseCollation();
         if (!self.match(.kw_using)) return .{ .type_name = type_name };
         const start = self.peek().start;
@@ -5777,7 +5791,14 @@ pub const Parser = struct {
             try self.addError(self.peek(), "expected statement after EXPLAIN");
             return error.ParseFailed;
         };
-        if (inner == .call) return self.refuse(start, "42601", "CALL has no plan to explain", .{});
+        switch (inner) {
+            .call => return self.refuse(start, "42601", "CALL has no plan to explain", .{}),
+            .prepare, .deallocate => {
+                try self.addError(start, "expected a statement that has a plan");
+                return error.ParseFailed;
+            },
+            else => {},
+        }
         const stmt_ptr = self.arena.create(ast.Stmt, inner) catch return error.OutOfMemory;
         return .{ .stmt = stmt_ptr, .analyze = analyze };
     }

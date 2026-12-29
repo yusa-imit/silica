@@ -27,6 +27,7 @@ pub const Table = struct {
     pub fn isView(self: *const Table) bool {
         return switch (self.id) {
             .pg_locks,
+            .pg_prepared_statements,
             .pg_roles,
             .pg_settings,
             .pg_stat_activity,
@@ -164,6 +165,7 @@ pub const Id = enum {
     pg_ts_template,
     pg_type,
     pg_locks,
+    pg_prepared_statements,
     pg_roles,
     pg_settings,
     pg_stat_activity,
@@ -372,6 +374,10 @@ pub const tables = [_]Table{
         \\locktype text?, database oid?, relation oid?, page int4?, tuple int8?, virtualxid text?,
         \\transactionid oid?, classid oid?, objid oid?, objsubid int2?, virtualtransaction text?,
         \\pid int4?, mode text?, granted bool?, fastpath bool?, waitstart timestamptz?
+    ),
+    .of(.pg_prepared_statements, 12095,
+        \\name text?, statement text?, prepare_time timestamptz?, parameter_types regtype[]?,
+        \\result_types regtype[]?, from_sql bool?, generic_plans int8?, custom_plans int8?
     ),
     .of(.pg_roles, 12000,
         \\rolname name?, rolsuper bool?, rolinherit bool?, rolcreaterole bool?,

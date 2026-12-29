@@ -343,3 +343,11 @@ test "JSONPATH: columns, conditions, views and functions" {
 test "deferrable keys" {
     try expectAnswers("deferrable_key");
 }
+
+test "statements that have a name" {
+    try expectAnswers("named_statement");
+}
+
+test "statements that have a name: the types of their parameters" {
+    try expectAnswers("named_statement_types");
+}

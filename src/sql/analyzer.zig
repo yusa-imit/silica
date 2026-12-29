@@ -92,6 +92,7 @@ const Place = enum {
     case,
     coalesce,
     delete,
+    execute,
     from,
     having,
     limit,
@@ -110,6 +111,7 @@ const Place = enum {
             .case => "CASE",
             .coalesce => "COALESCE",
             .delete => "DELETE",
+            .execute => "the arguments of EXECUTE",
             .from => "FROM",
             .having => "HAVING",
             .limit => "LIMIT",
@@ -127,7 +129,7 @@ const Place = enum {
     /// Whether an aggregate cannot be here either, and nothing after the analyzer says so.
     fn refusesAggregates(self: Place) bool {
         return switch (self) {
-            .delete, .from, .limit, .merge, .update, .values => true,
+            .delete, .execute, .from, .limit, .merge, .update, .values => true,
             // Its plan refuses them, or they are allowed.
             .aggregate, .case, .coalesce, .having, .on, .where, .window, .window_function => false,
             .statement => false,
@@ -615,6 +617,7 @@ pub const Analyzer = struct {
             .update => .update,
             .delete => .delete,
             .merge => .merge,
+            .execute => .execute,
             else => .statement,
         };
         switch (stmt) {
@@ -625,6 +628,9 @@ pub const Analyzer = struct {
             .merge => |s| self.analyzeMerge(&s),
             .create_table => |s| self.analyzeCreateTable(&s),
             .set, .show, .reset, .discard => {}, // Config commands need no semantic analysis
+            .prepare => |s| self.analyze(s.stmt.*),
+            .execute => |s| for (s.arguments) |argument| self.analyzeExpr(argument),
+            .deallocate => {},
             .drop_table => |s| self.analyzeDropTable(&s),
             .create_index => |s| self.analyzeCreateIndex(&s),
             .drop_index => {},
