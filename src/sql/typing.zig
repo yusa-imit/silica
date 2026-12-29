@@ -39,7 +39,9 @@ const json_path = @import("json_path.zig");
 const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
+const schema = @import("schema.zig");
 const select_plan = @import("select_plan.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const explain_statement = @import("explain_statement.zig");
 const extension = @import("extension.zig");
 const system_function = @import("system_function.zig");
@@ -60,7 +62,8 @@ pub const Column = struct {
     is_shared: bool = false,
     /// Whether its table has the columns of `hidden_column.zig` too.
     has_hidden: bool = false,
-    /// The name of the table in the catalog, or an empty text if the column is from no table.
+    /// The name of the table in the catalog, or of the type of the rows of a function. An empty
+    /// text if there is none.
     of_table: []const u8 = "",
     /// What has the column in FROM.
     source: ?*const ast.TableRef = null,
@@ -97,6 +100,8 @@ pub const Uses = struct {
     counted: std.ArrayList(Origin) = .empty,
     /// The fields of composite types.
     fields: std.ArrayList(Field) = .empty,
+    /// The names in `u.full_name` and `(home).label` that are those of functions.
+    row_calls: std.ArrayList([]const u8) = .empty,
 
     /// A `.name` behind a row. The name is the one in the expression.
     pub const Field = struct { of: []const u8, name: []const u8 };
@@ -648,10 +653,14 @@ const Shared = struct {
     /// The tables with a name for two columns whose rows somebody wants as a whole, with all names.
     /// Such a row comes from the table itself, because no name tells the columns apart.
     wholes: std.AutoHashMapUnmanaged(*const ast.TableRef, []const u8) = .empty,
+    /// The functions that `u.full_name` calls, and their arguments.
+    row_calls: std.AutoHashMapUnmanaged(*const Expr, RowCall) = .empty,
     /// The fields of such a row, by what stands for it.
     whole_fields: std.AutoHashMapUnmanaged(*const Expr, []const *const Expr) = .empty,
     /// The calls of `unnest` that give the fields of rows.
     unnested: std.AutoHashMapUnmanaged(*const ast.TableRef, []const UnnestColumn) = .empty,
+
+    const RowCall = struct { name: []const u8, row: *const Expr };
 
     const PartKind = union(enum) {
         elements,
@@ -822,11 +831,17 @@ const Shared = struct {
 
     /// Puts a CAST around the values that change, and a function in the place of some operators.
     pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
-        const value = self.rows.get(from) orelse try self.rowWithStars(from) orelse
+        const value = self.rows.get(from) orelse try self.callOfRow(from) orelse
+            try self.rowWithStars(from) orelse
             try self.changed(from, try rewrite.children(self.arena, self, from));
         if (self.names.get(from)) |name| return self.callOf(name, value);
         const target = self.exprs.get(from) orelse return value;
         return self.castTo(value, target);
+    }
+
+    fn callOfRow(self: *Shared, from: *const Expr) Shared.Error!?*const Expr {
+        const known = self.row_calls.get(from) orelse return null;
+        return try self.callOf(known.name, try self.expr(known.row));
     }
 
     /// The expression itself with what its own types make of it.
@@ -1947,14 +1962,19 @@ const Typing = struct {
                 return self.withTable(columns, subquery.alias, subquery.column_names);
             },
             .table_function => |function| {
+                var row_type: []const u8 = "";
                 if (function.columns.len > 0) {
-                    _ = try self.ownFunctionType(function.name, function.args, scope);
+                    const own = try self.ownFunctionType(function.name, function.args, scope);
+                    const has_row = own.column_type == .record and !function.with_ordinality;
+                    if (has_row) if (own.modifier.composite) |row| {
+                        row_type = row.name;
+                    };
                 }
                 const arguments = try self.typesOfSet(function.name, function.args, scope);
                 if (std.ascii.eqlIgnoreCase(function.name, "unnest")) {
                     if (try self.unnestedRows(ref, arguments)) |columns| return columns;
                 }
-                return self.functionColumns(.{
+                const columns = try self.functionColumns(.{
                     .function_name = function.name,
                     .args = function.args,
                     .alias = function.alias,
@@ -1962,6 +1982,8 @@ const Typing = struct {
                     .column_names = function.column_names,
                     .columns = function.columns,
                 }, arguments);
+                for (columns) |*column| column.of_table = row_type;
+                return columns;
             },
             .values_table => |values| return self.valuesColumns(
                 values.rows,
@@ -2206,7 +2228,7 @@ const Typing = struct {
         self: *Typing,
         scan: PlanNode.TableFunctionScan,
         arguments: []const Target,
-    ) Error![]const Column {
+    ) Error![]Column {
         const arena = self.arena.allocator();
         const table = scan.alias orelse scan.function_name;
         const names = try planner.tableFunctionColumns(arena, scan);
@@ -2245,15 +2267,14 @@ const Typing = struct {
             }
             self.giveParameter(arg, wanted.type);
         }
+        return self.resultOf(function);
+    }
+
+    /// The type of what a function of the user gives.
+    fn resultOf(self: *Typing, function: *const StoredFunction) Error!Target {
         return switch (function.result.kind) {
             .value => |target| target,
-            .row => |of| row: {
-                const composite = self.source.catalog.findComposite(of) catch |err|
-                    return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
-                const own = composite orelse self.source.catalog.findRowType(of) catch |err|
-                    return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
-                break :row if (own) |found| found.target() else plain(.record);
-            },
+            .row => |of| self.rowTypeNamed(of),
             .record => plain(.record),
             .nothing, .trigger => untyped,
         };
@@ -2632,17 +2653,72 @@ const Typing = struct {
             const arena = self.arena;
             const row = try arena.create(Expr, .{ .column_ref = .{ .name = name.prefix.? } });
             const field = try arena.create(Expr, .{ .field = .{ .row = row, .name = name.name } });
-            if (self.shared) |shared| try shared.rows.put(shared.arena, expr, field);
-            return self.fieldType(row, name.name, scope);
+            const own = try self.fieldType(expr, row, name.name, scope);
+            const shared = self.shared orelse return own;
+            if (!shared.row_calls.contains(expr)) try shared.rows.put(shared.arena, expr, field);
+            return own;
         }
         const is_star = std.mem.eql(u8, name.name, "*");
         const table = if (is_star) name.prefix else if (name.prefix == null) name.name else null;
-        const columns = scope.columnsOf(table orelse return untyped);
+        const alias = table orelse {
+            return if (is_star) untyped else self.typeOfRowCall(expr, name, scope);
+        };
+        const columns = scope.columnsOf(alias);
         if (columns.len == 0) return untyped;
         if (self.shared) |shared| {
-            try shared.rows.put(shared.arena, expr, try self.rowOf(table.?, columns));
+            try shared.rows.put(shared.arena, expr, try self.rowOf(alias, columns));
         }
-        return self.typeOfRow(table.?, columns);
+        return self.typeOfRow(alias, columns);
+    }
+
+    /// `u.full_name` for a table `u` without such a column.
+    fn typeOfRowCall(
+        self: *Typing,
+        expr: *const Expr,
+        name: ast.Name,
+        scope: *const Scope,
+    ) Error!Target {
+        if (scope.columnsOf(name.prefix.?).len == 0) return untyped;
+        const row = try self.arena.create(Expr, .{ .column_ref = .{ .name = name.prefix.? } });
+        if (try self.callWith(expr, row, name.name, scope)) |own| return own;
+        const text = "column {s}.{s} does not exist";
+        const args = .{ name.prefix.?, name.name };
+        return reason.give(error.InvalidValue, "42703", text, args);
+    }
+
+    /// The type of the function that takes the row, if there is one with the name.
+    fn callWith(
+        self: *Typing,
+        expr: *const Expr,
+        row: *const Expr,
+        name: []const u8,
+        scope: *const Scope,
+    ) Error!?Target {
+        const own = self.source.catalog;
+        const found = schema.findOfRow(own, self.arena.allocator(), name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const function = found orelse return null;
+        const uses = self.source.uses;
+        const given = given: {
+            self.source.uses = null; // What the row names has been noted.
+            defer self.source.uses = uses;
+            break :given try self.typeOf(row, scope);
+        };
+        if (given.column_type != .record or given.modifier.composite == null) return null;
+        if (given.isOtherOwn(function.parameters[0].type)) return null;
+        if (uses) |all| {
+            // `nameType` has noted it as the name of a column.
+            for (all.names.items, 0..) |use, i| if (use.name == expr) {
+                _ = all.names.orderedRemove(i);
+                break;
+            };
+            try all.row_calls.append(self.arena.allocator(), name);
+        }
+        if (self.shared) |shared| {
+            const call: Shared.RowCall = .{ .name = function.name, .row = row };
+            try shared.row_calls.put(shared.arena, expr, call);
+        }
+        return try self.resultOf(function);
     }
 
     /// The type of the rows of a table of a query. Those of a subquery have none with a name.
@@ -2651,14 +2727,23 @@ const Typing = struct {
             if (std.mem.eql(u8, column.table, table)) break column;
         } else unreachable; // SAFETY: `columnsOf` has found one.
         if (first.of_table.len == 0) return plain(.record);
-        const found = self.source.catalog.findRowType(first.of_table) catch |err|
+        return self.rowTypeNamed(first.of_table);
+    }
+
+    /// The type of the rows of a table, or a composite type.
+    fn rowTypeNamed(self: *Typing, name: []const u8) Error!Target {
+        const own = self.source.catalog;
+        const composite = own.findComposite(name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
-        return if (found) |own| own.target() else plain(.record);
+        const found = composite orelse own.findRowType(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
+        return if (found) |row| row.target() else plain(.record);
     }
 
     /// The type of `(row).name`.
     fn fieldType(
         self: *Typing,
+        expr: *const Expr,
         row: *const Expr,
         name: []const u8,
         scope: *const Scope,
@@ -2671,6 +2756,7 @@ const Typing = struct {
             return field.type;
         };
         if (self.composite_name) |type_name| {
+            if (try self.callWith(expr, row, name, scope)) |own| return own;
             const text = "column \"{s}\" not found in data type {s}";
             return reason.give(error.InvalidValue, "42703", text, .{ name, type_name });
         }
@@ -2947,7 +3033,7 @@ const Typing = struct {
                 _ = try self.typesOf(record.values, scope);
                 return plain(.record);
             },
-            .field => |field| return self.fieldType(field.row, field.name, scope),
+            .field => |field| return self.fieldType(expr, field.row, field.name, scope),
             else => {
                 try self.conditionTypes(expr, scope);
                 return plain(.boolean);

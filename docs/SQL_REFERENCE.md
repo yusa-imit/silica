@@ -774,6 +774,10 @@ LEFT JOIN employees m ON e.manager_id = m.id;
 SELECT u.username, p.title, c.content
 FROM users u
 LEFT JOIN (posts p INNER JOIN comments c ON p.id = c.post_id) ON u.id = p.user_id;
+
+-- With a name behind them, they are one table, whose columns can get names too
+SELECT pc.title, pc.content AS comment
+FROM (posts p INNER JOIN comments c ON p.id = c.post_id) AS pc (post, author, title, body);
 ```
 
 `USING` joins the rows that have the same value in columns of the same name, and makes one column of the
@@ -1020,7 +1024,12 @@ SELECT (r).name FROM (SELECT u AS r FROM users u) AS q;
 
 CREATE FUNCTION full_name(u users) RETURNS TEXT LANGUAGE sql STABLE AS 'SELECT u.name || '' ('' || u.id || '')''';
 SELECT full_name(u) FROM users u;                        -- ann (1)
+SELECT u.full_name FROM users u;                         -- the same
 ```
+
+- `u.full_name` calls the function if the table has no column with the name, and `(home).label` one that takes the
+  composite type of `home`. The function takes nothing but the row, and gives one value. A view keeps such a call as
+  `full_name(u.*)`, so a new column with the name changes nothing in it.
 
 - `users[]` is an array of them, and `array_agg(u)` makes one. `unnest` gives a table again.
 - A row of another table does not fit, even if its columns are the same. `ROW(u.*)::people` makes one that does.
@@ -2894,6 +2903,21 @@ END $$;
 ```
 
 COMMIT and ROLLBACK can stand in the block, as in a procedure.
+
+### ALTER FUNCTION
+
+```text
+ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
+    RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name |
+    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT]
+    [SET search_path = schema_name, ... | RESET search_path | RESET ALL]
+};
+```
+
+- A view, a DEFAULT, a CHECK, an index and a trigger go on calling a function with another name or schema. The body of
+  another function has only the text that somebody wrote, so it asks for the old name.
+- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. `SECURITY DEFINER`, settings other
+  than `search_path` and `DEPENDS ON EXTENSION` are errors.
 
 ### DROP FUNCTION
 

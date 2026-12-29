@@ -287,6 +287,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `u.*` in a function, and `u IS NOT NULL`. The row of a table that an outer join finds nothing in is NULL.
   Only `row_to_json(u)` worked.
 - `array_to_json(array)`.
+- **`ALTER FUNCTION`** and `ALTER PROCEDURE` with `RENAME TO`, `SET SCHEMA`, `IMMUTABLE`, `STRICT` and
+  `SET search_path = ''`, which Supabase asks for in each function. Only `OWNER TO` worked. Views, defaults, checks,
+  indexes and triggers go on calling a function with a new name.
+- **A name for a join in parentheses**: `FROM (a JOIN b ON a.id = b.a_id) AS q (id, name)`.
+- **`u.full_name` calls the function `full_name(u)`** if the table `u` has no such column, and `(home).label` the one for
+  a composite type.
 
 ### Fixed
 - **A prepared statement of the library lost its columns** when another statement had run in between: `prepare` with

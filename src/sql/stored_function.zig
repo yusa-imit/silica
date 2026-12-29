@@ -80,6 +80,16 @@ pub const StoredFunction = struct {
         return self.language != .unknown and self.volatility == .vol;
     }
 
+    pub fn setPath(
+        self: *StoredFunction,
+        arena: Allocator,
+        text: []const u8,
+    ) Allocator.Error!void {
+        // The parser has written the text. One that is damaged finds nothing.
+        self.path = try Path.parse(arena, text, own_user) orelse .{ .names = &.{} };
+        self.path_text = text;
+    }
+
     /// How many arguments a call has to have at least.
     pub fn requiredCount(self: *const StoredFunction) usize {
         const parameters = self.arguments();
@@ -264,15 +274,9 @@ pub fn ofStatement(
         .is_strict = stmt.is_strict,
         .is_procedure = stmt.is_procedure,
     };
-    if (stmt.search_path) |text| try setPath(arena, function, text);
+    if (stmt.search_path) |text| try function.setPath(arena, text);
     try finish(arena, function);
     return function;
-}
-
-fn setPath(arena: Allocator, function: *StoredFunction, text: []const u8) Allocator.Error!void {
-    // The parser has written the text. One that is damaged finds nothing.
-    function.path = try Path.parse(arena, text, own_user) orelse .{ .names = &.{} };
-    function.path_text = text;
 }
 
 /// Sets what follows from the rest.
@@ -347,7 +351,7 @@ const Reader = struct {
             .is_strict = flags.is_strict,
             .is_procedure = flags.is_procedure,
         };
-        if (flags.has_path) try setPath(self.arena, &function, try self.text(u32));
+        if (flags.has_path) try function.setPath(self.arena, try self.text(u32));
         return function;
     }
 

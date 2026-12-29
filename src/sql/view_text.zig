@@ -224,11 +224,70 @@ pub fn settled(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError
         const table = try written(gpa, prefix);
         edit.text = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ table, name });
     }
+    if (reading.uses.row_calls.items.len > 0) try writeRowCalls(&reading, &edits);
     const text = try edits.done();
     if (text.ptr == sql.ptr) return sql;
     // To name the same things in other words must change nothing.
     const again = try Reading.of(db, arena, text) orelse return sql;
     return if (again.isLike(&reading, &.{})) text else sql;
+}
+
+/// `u.full_name` becomes `full_name(u.*)` and `(home).label` becomes `label(home)`, so that nothing
+/// changes once the table or the type gets a column with the name, and so that the view needs the
+/// function.
+fn writeRowCalls(reading: *const Reading, edits: *Edits) Allocator.Error!void {
+    var tokens: std.ArrayList(Token) = .empty;
+    var text: tokenizer.Tokenizer = .init(reading.sql);
+    while (true) {
+        const token = text.next();
+        if (token.type == .eof) break;
+        try tokens.append(edits.gpa, token);
+    }
+    for (reading.uses.row_calls.items) |name| {
+        const place = for (reading.parsed.parts.columns.items) |*part| {
+            if (part.text.ptr != name.ptr) continue;
+            const is_it = struct {
+                fn compare(start: usize, token: Token) std.math.Order {
+                    return std.math.order(start, token.start);
+                }
+            }.compare;
+            const start: usize = part.token.start;
+            break std.sort.binarySearch(Token, tokens.items, start, is_it) orelse continue;
+        } else continue;
+        try writeRowCall(edits, tokens.items[0 .. place + 1]);
+    }
+}
+
+/// The last of the tokens is the name of the function.
+fn writeRowCall(edits: *Edits, tokens: []const Token) Allocator.Error!void {
+    if (tokens.len < 3 or tokens[tokens.len - 2].type != .dot) return;
+    const name = tokens[tokens.len - 1];
+    const row = tokens.len - 3;
+    const first, const behind = if (tokens[row].type == .right_paren)
+        .{ opening(tokens[0 .. row + 1]) orelse return, "" }
+    else if (row > 0 and tokens[row - 1].type == .dot)
+        return // A table with its schema before it.
+    else
+        .{ row, ".*)" };
+    const start = try edits.at(tokens[first]);
+    const before = if (behind.len > 0) "(" else "";
+    const parts = [_][]const u8{ name.lexeme(edits.sql), before, start.text };
+    start.text = try std.mem.concat(edits.gpa, u8, &parts);
+    (try edits.at(tokens[tokens.len - 2])).text = "";
+    (try edits.at(name)).text = behind;
+}
+
+/// The place of the parenthesis that the last one closes.
+fn opening(tokens: []const Token) ?usize {
+    var depth: usize = 0;
+    var i = tokens.len;
+    while (i > 0) {
+        i -= 1;
+        if (tokens[i].type == .right_paren) depth += 1;
+        if (tokens[i].type == .left_paren) depth -= 1;
+        if (depth == 0) return i;
+    }
+    return null;
 }
 
 /// What NATURAL JOIN does by itself.
