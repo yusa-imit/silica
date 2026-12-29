@@ -24,6 +24,8 @@ const Pair = struct {
     failure: ?Quorum.Error = null,
     /// The leader loses the lead right after its next commit.
     steps_down: bool = false,
+    /// So many more times the leader hears that it leads, and then another one does.
+    looks_left: ?usize = null,
     /// How often the leader has asked whether it still leads.
     questions_count: usize = 0,
 
@@ -82,9 +84,53 @@ const Pair = struct {
         return row.values[0].integer;
     }
 
+    /// The leader loses the lead at every moment of `sql` at which it looks, and then not at all.
+    fn expectToldOfLead(self: *Pair, sql: []const u8) !void {
+        for (0..10_000) |looks_count| {
+            const leader = self.leader;
+            self.looks_left = looks_count;
+            const outcome = self.runAll(leader, sql);
+            const has_lost = self.looks_left == null;
+            self.looks_left = null;
+            if (!has_lost) return outcome;
+            if (outcome) |_| {
+                std.debug.print("{s}: taken after {d}\n", .{ sql, looks_count });
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.NotLeader, error.ReadOnlyTransaction, error.SerializationFailure => {},
+                else => {
+                    std.debug.print("{s}: {t} after {d}\n", .{ sql, err, looks_count });
+                    return err;
+                },
+            }
+            self.turn();
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn runAll(self: *Pair, index: usize, sql: []const u8) !void {
+        var result = try self.members[index].session.execSQL(sql);
+        defer result.close(gpa);
+        const rows = result.rows orelse return;
+        while (try rows.next()) |next| {
+            var row = next;
+            row.deinit();
+        }
+    }
+
     fn leads(context: *anyopaque) bool {
         const member: *Member = @ptrCast(@alignCast(context));
-        return member.pair.leader == member.index;
+        const pair = member.pair;
+        if (pair.leader != member.index) return false;
+        const looks_left = pair.looks_left orelse return true;
+        if (looks_left > 0) {
+            pair.looks_left = looks_left - 1;
+            return true;
+        }
+        pair.looks_left = null;
+        pair.leader = member.other().index;
+        pair.term += 1;
+        return false;
     }
 
     fn awaitNewest(context: *anyopaque) Quorum.Error!void {
@@ -288,6 +334,48 @@ test "a commit gives its rows, though another server leads then" {
     try std.testing.expectEqual(1, pair.leader);
     try std.testing.expectEqualStrings("new", described.columns.?[0].name);
     try expectNumber(&result, 2);
+}
+
+test "a statement during which the lead goes to another server says so" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (id INTEGER PRIMARY KEY, n BIGINT, w TEXT)");
+    try pair.run(0, "CREATE INDEX t_n ON t (n)");
+    try pair.run(0, "CREATE INDEX t_w ON t USING gin (to_tsvector('simple', w))");
+    try pair.run(0, "CREATE TABLE child (id INTEGER REFERENCES t ON DELETE CASCADE)");
+    try pair.run(0, "CREATE MATERIALIZED VIEW sums AS SELECT sum(id) AS n FROM child");
+    try pair.run(0, "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN " ++
+        "UPDATE t SET n = n + 1; " ++
+        "EXCEPTION WHEN OTHERS THEN INSERT INTO t VALUES (99, 0, 'x'); END $$");
+    try pair.run(0, "INSERT INTO t SELECT i, i, 'word ' || i FROM generate_series(1, 5) AS i");
+    try pair.run(0, "INSERT INTO child SELECT id FROM t");
+    for ([_][]const u8{
+        "INSERT INTO t VALUES (6, 6, 'six')",
+        "UPDATE t SET n = n + 1, w = w || ' more' RETURNING n",
+        "DELETE FROM t WHERE id = (SELECT min(id) FROM t) RETURNING id",
+        "INSERT INTO t VALUES (2, 6, 'six') ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+        "MERGE INTO t USING (VALUES (3), (70)) AS s (id) ON t.id = s.id " ++
+            "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 0, 'm')",
+        "SELECT f()",
+        "SELECT * FROM t FOR UPDATE",
+        "CREATE TABLE u AS SELECT * FROM t",
+        "CREATE INDEX t_nw ON t (n, w)",
+        "ALTER TABLE t ADD COLUMN more INTEGER DEFAULT 5",
+        "ALTER TABLE t ALTER COLUMN n TYPE TEXT USING n::text",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE SEQUENCE s",
+        "SELECT nextval('s')",
+        "REFRESH MATERIALIZED VIEW sums",
+        "ANALYZE t",
+        "REINDEX TABLE t",
+        "TRUNCATE child",
+        "DROP TABLE t CASCADE",
+        "VACUUM",
+    }) |sql| {
+        try pair.expectToldOfLead(sql);
+    }
 }
 
 fn expectNumber(result: *engine.QueryResult, expected: i64) !void {

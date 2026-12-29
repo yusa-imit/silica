@@ -108,6 +108,9 @@ pub const Pages = struct {
     /// Pages that were not there or could not be read or changed. Whoever runs a statement finds
     /// out here that somebody has ignored such an error.
     failure_count: u64 = 0,
+    /// Another server leads since the transaction has begun, so it cannot be committed. Most of
+    /// those who look at pages say of every error of them that the disk has failed.
+    has_lost_lead: bool = false,
     /// What is read while no statement is running, and how many pages of it are held.
     idle_snapshot: strata.store.Snapshot = undefined,
     idle_count: u32 = 0,
@@ -328,7 +331,7 @@ pub const Pages = struct {
         return .{ .id = page.id, .data = page.bytes[own_offset..] };
     }
 
-    fn checkWriting(self: *const Pages) !void {
+    fn checkWriting(self: *Pages) !void {
         if (self.backing == .old_file or !self.is_writing) return error.NoTransaction;
         if (self.source == .lease or self.source == .past) return error.NoTransaction;
         try self.checkLeading();
@@ -336,9 +339,11 @@ pub const Pages = struct {
 
     /// Otherwise the transaction cannot be committed any more, and what the new leader has changed
     /// waits for its end.
-    fn checkLeading(self: *const Pages) !void {
+    fn checkLeading(self: *Pages) !void {
         const quorum = self.quorum orelse return;
-        if (!quorum.leads()) return error.NotLeader;
+        if (quorum.leads()) return;
+        self.has_lost_lead = true;
+        return error.NotLeader;
     }
 
     // ── Adding and freeing ───────────────
@@ -366,6 +371,7 @@ pub const Pages = struct {
     pub fn begin(self: *Pages, timeout: Io.Timeout) !void {
         assert(!self.is_writing);
         try self.checkLeading();
+        self.has_lost_lead = false;
         try self.backing.store.begin_write(&self.transaction, self.io, timeout);
         errdefer self.transaction.rollback(self.io);
         if (self.quorum) |quorum| {

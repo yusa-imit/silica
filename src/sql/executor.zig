@@ -3096,6 +3096,8 @@ pub const ExecError = EvalError || error{
     StorageError,
     ExecutionError,
     LockConflict,
+    /// The rows are those of a transaction that cannot go on: another server leads now.
+    NotLeader,
     /// The rows of a result were asked for after the transaction that they belong to.
     TransactionEnded,
     /// A WITH query that reads itself has more rows than there is room for.

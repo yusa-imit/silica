@@ -987,7 +987,7 @@ pub const Catalog = struct {
 
     fn freePages(self: *Catalog, table_name: []const u8, listed: anyerror![]const u32) !void {
         const page_ids = listed catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.NotLeader) return err;
             // A damaged tree can go too. Its pages stay where they are, because nobody knows which
             // of them are its own. Nothing is lost with that but the space.
             log.warn("cannot free the pages of table {s}: {t}", .{ table_name, err });
