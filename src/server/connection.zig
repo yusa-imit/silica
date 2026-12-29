@@ -126,7 +126,9 @@ const Command = enum {
     /// SAVEPOINT and RELEASE, which need a transaction that the client has begun.
     savepoint,
     set,
-    /// Forgets prepared statements, which only the connection knows.
+    /// Runs a statement that has a name. The tag is the one of that statement.
+    execute,
+    /// Forgets prepared statements, which the connection has to do as well.
     deallocate,
     /// Forgets them too, and the settings.
     discard,
@@ -146,6 +148,7 @@ const Command = enum {
         while (true) {
             const token = tokenizer.next();
             if (token.type == .left_paren) continue;
+            if (isWord(sql, token, "EXECUTE")) return .execute;
             if (isWord(sql, token, "DEALLOCATE")) return .deallocate;
             if (isWord(sql, token, "DISCARD")) {
                 return if (tokenizer.next().type == .kw_all) .discard else .other;
@@ -220,10 +223,9 @@ const Command = enum {
                 "SET CONSTRAINTS"
             else
                 "SET",
-            .deallocate => "DEALLOCATE",
             .discard => "DISCARD ALL",
             .raft => "RAFT",
-            .savepoint => message,
+            .execute, .deallocate, .savepoint => message,
             // CREATE TABLE AS has the one of its query.
             .other => if (std.mem.eql(u8, message, "SELECT"))
                 try std.fmt.bufPrint(&buffer, "SELECT {d}", .{rows})
@@ -469,7 +471,10 @@ pub const Connection = struct {
         writer: *Writer,
     ) !void {
         switch (target_type) {
-            'S' => self.close(&self.statements, name),
+            'S' => {
+                self.close(&self.statements, name);
+                _ = self.db.named.remove(self.db.allocator, name);
+            },
             'P' => self.close(&self.portals, name),
             else => return self.fail(writer, error.InvalidMessage),
         }
@@ -573,23 +578,41 @@ pub const Connection = struct {
         result.close(self.allocator);
     }
 
-    /// DEALLOCATE [PREPARE] {name | ALL}
-    fn deallocate(self: *Connection, sql: []const u8) !void {
-        var tokenizer: Tokenizer = .init(sql);
-        _ = tokenizer.next();
-        var token = tokenizer.next();
-        if (isWord(sql, token, "PREPARE")) token = tokenizer.next();
-        const end = tokenizer.next().type;
-        if (end != .eof and end != .semicolon) return error.ParseError;
-        if (isWord(sql, token, "ALL")) return self.closeAll(&self.statements);
-        const text = token.lexeme(sql);
-        const name = switch (token.type) {
-            .eof, .semicolon => return error.ParseError,
-            .quoted_identifier => text[1 .. text.len - 1],
-            else => text,
-        };
-        if (!self.statements.contains(name)) return error.StatementNotFound;
-        self.close(&self.statements, name);
+    /// What a statement does. EXECUTE does what the statement does that it runs.
+    fn commandOf(self: *const Connection, sql: []const u8) Command {
+        const own: Command = .of(sql);
+        if (own != .execute) return own;
+        return .of(silica.named_statement.queryOf(self.db, sql) orelse return own);
+    }
+
+    /// Forgets the statements that the session does not know by their name any more.
+    fn dropForgotten(self: *Connection) !void {
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(self.allocator);
+        var known = self.statements.keyIterator();
+        while (known.next()) |name| {
+            if (name.len == 0 or self.db.named.get(name.*) != null) continue;
+            try names.append(self.allocator, name.*);
+        }
+        for (names.items) |name| self.close(&self.statements, name);
+    }
+
+    /// The statement with a name, which PREPARE can have made.
+    fn statementNamed(self: *Connection, name: []const u8) !*const Statement {
+        if (self.statements.getPtr(name)) |known| return known;
+        const named = self.db.named.get(name) orelse
+            return silica.named_statement.isMissing(self.db, name);
+        var statement: Statement = .{ .arena = .init(self.allocator) };
+        errdefer statement.deinit();
+        const arena = statement.arena.allocator();
+        statement.query = try arena.dupe(u8, named.query);
+        const parameter_oids = try arena.alloc(i32, named.parameters.len);
+        for (parameter_oids, named.parameters) |*to, target| to.* = value_format.oidOf(target);
+        try self.readStatement(&statement, parameter_oids);
+        const own_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(own_name);
+        try self.statements.put(self.allocator, own_name, statement);
+        return self.statements.getPtr(name).?;
     }
 
     // ── The simple protocol ──
@@ -623,22 +646,17 @@ pub const Connection = struct {
     }
 
     fn runSimpleStatement(self: *Connection, sql: []const u8, writer: *Writer) !void {
-        const command: Command = .of(sql);
+        const command = self.commandOf(sql);
         try self.checkAborted(command);
         if (command == .commit and self.is_aborted) {
             self.rollBackOpenTransaction();
             return Command.rollback.writeTag(writer, 0, "");
-        }
-        if (command == .deallocate) {
-            try self.deallocate(sql);
-            return command.writeTag(writer, 0, "");
         }
         if (command == .raft) return self.runRaft(sql, writer);
         if (silica.copy.clientDirection(self.allocator, sql) == .to) {
             const count = try copy_stream.writeRows(self.db, sql, writer);
             return command.writeTag(writer, count, "");
         }
-        if (command == .discard and self.db.current_txn == null) self.closeAll(&self.statements);
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var described: Database.DescribedRows = .{ .arena = &arena };
@@ -646,6 +664,7 @@ pub const Connection = struct {
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
         self.endAborted(command);
+        if (command == .deallocate or command == .discard) try self.dropForgotten();
 
         var row_count: u64 = 0;
         try self.writeNotices(writer); // The description of the rows would forget them.
@@ -819,7 +838,7 @@ pub const Connection = struct {
 
     fn parse(self: *Connection, message: *const wire.Parse) !void {
         const name = message.statement_name;
-        if (name.len > 0 and self.statements.contains(name)) return error.StatementExists;
+        if (self.db.named.get(name) != null) return silica.named_statement.exists(self.db, name);
         self.close(&self.statements, name);
 
         var statement: Statement = .{ .arena = .init(self.allocator) };
@@ -830,16 +849,35 @@ pub const Connection = struct {
         statement.is_empty = (statements.next() orelse statements.last()) == null;
         const command: Command = .of(message.query);
         if (!statement.is_empty) try self.checkAborted(command);
-        const needs_database =
-            !statement.is_empty and command != .deallocate and command != .raft;
-        if (needs_database) try self.readStatement(&statement, message.param_types);
         if (command == .raft) {
             statement.columns = (try raft_statement.Statement.parse(statement.query)).columnsOf();
+        } else if (!statement.is_empty) {
+            try self.readStatement(&statement, message.param_types);
         }
 
         const own_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(own_name);
+        if (name.len > 0) try self.shareName(name, &statement);
+        errdefer _ = self.db.named.remove(self.db.allocator, name);
         try self.statements.put(self.allocator, own_name, statement);
+    }
+
+    /// Lets EXECUTE and DEALLOCATE find the statement.
+    fn shareName(self: *Connection, name: []const u8, statement: *const Statement) !void {
+        const parameters = try self.allocator.alloc(Target, statement.parameter_oids.len);
+        defer self.allocator.free(parameters);
+        for (parameters, statement.parameter_oids) |*to, type_oid| {
+            to.* = value_format.typeOf(type_oid);
+        }
+        try self.db.named.add(self.db.allocator, &.{
+            .name = name,
+            .text = statement.query,
+            .query = statement.query,
+            .is_sql = false,
+            .parameters = parameters,
+            .columns = statement.columns,
+            .prepared_at = std.Io.Clock.real.now(self.db.io).toMicroseconds(),
+        });
     }
 
     /// Finds the types of the parameters and the columns. `given_oids` has the types that the
@@ -911,8 +949,7 @@ pub const Connection = struct {
         const name = message.portal_name;
         if (name.len > 0 and self.portals.contains(name)) return error.PortalExists;
         self.close(&self.portals, name);
-        const statement = self.statements.getPtr(message.statement_name) orelse
-            return error.StatementNotFound;
+        const statement = try self.statementNamed(message.statement_name);
         if (!statement.is_empty) try self.checkAborted(.of(statement.query));
 
         var portal: Portal = .{ .arena = .init(self.allocator), .is_empty = statement.is_empty };
@@ -950,8 +987,7 @@ pub const Connection = struct {
         defer arena.deinit();
         const columns, const formats = switch (target_type) {
             'S' => blk: {
-                const statement = self.statements.getPtr(name) orelse
-                    return error.StatementNotFound;
+                const statement = try self.statementNamed(name);
                 const parameters = statement.parameter_oids;
                 try (wire.ParameterDescription{ .param_types = parameters }).write(writer);
                 break :blk .{ statement.columns, @as([]const Format, &.{}) };
@@ -1030,7 +1066,7 @@ pub const Connection = struct {
 
     fn runPortal(self: *Connection, portal: *Portal) !Portal.Outcome {
         const arena = portal.arena.allocator();
-        const given: Command = .of(portal.query);
+        const given = self.commandOf(portal.query);
         try self.checkAborted(given);
         const is_commit_of_nothing = given == .commit and self.is_aborted;
         const command: Command = if (is_commit_of_nothing) .rollback else given;
@@ -1044,16 +1080,11 @@ pub const Connection = struct {
             self.is_implicit = false;
             return nothing;
         }
-        if (command == .deallocate) {
-            try self.deallocate(portal.query);
-            return nothing;
-        }
         const is_in_block = self.db.current_txn != null and !self.is_implicit;
         if (command == .savepoint and !is_in_block) return error.NoActiveTransaction;
         if (command == .discard) {
             if (is_in_block) return error.TransactionInProgress;
             try self.endImplicit();
-            self.closeAll(&self.statements);
         }
         if (command == .raft) {
             if (!is_in_block) try self.endImplicit();
@@ -1073,6 +1104,7 @@ pub const Connection = struct {
         if (self.db.current_txn == null) self.is_implicit = false; // COMMIT ends either kind.
         var result = try outcome;
         defer result.close(self.allocator);
+        if (command == .deallocate or command == .discard) try self.dropForgotten();
 
         var rows: Writer.Allocating = .init(arena);
         var row_ends: std.ArrayList(usize) = .empty;

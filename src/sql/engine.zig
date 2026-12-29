@@ -94,6 +94,7 @@ const index_lookup = @import("index_lookup.zig");
 const list_search = @import("list_search.zig");
 const index_join = @import("index_join.zig");
 const join_key = @import("join_key.zig");
+const named_statement = @import("named_statement.zig");
 const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const query_once = @import("query_once.zig");
 const Hint = index_join.Hint;
@@ -1360,6 +1361,8 @@ pub const Database = struct {
     detail: failure_mod.Detail = .{},
     /// For `currval` and `lastval`.
     sequences: SequenceSession = .{},
+    /// The statements that PREPARE and the extended protocol have given a name.
+    named: named_statement.Store = .{},
 
     /// Open or create a database file. One of an older version is brought to the current format:
     /// see `upgrade.zig`.
@@ -1507,6 +1510,7 @@ pub const Database = struct {
         self.lock_manager.deinit();
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
+        self.named.deinit(self.allocator);
         self.catalog.close();
         self.config.deinit();
         self.schema_arena.deinit();
@@ -1767,6 +1771,7 @@ pub const Database = struct {
         try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         switch (stmt) {
+            .execute => |*execute| return named_statement.describe(self, arena, execute),
             .select, .insert, .update, .delete, .merge, .explain, .call => {
                 try self.checkStatement(stmt);
             },
@@ -2134,10 +2139,11 @@ pub const Database = struct {
                 self.config.resetAll() catch |err| return settingError(err);
                 self.advisory_locks.giveBackAll(self.io);
                 self.sequences.forgetNumbers();
+                self.named.clear(self.allocator);
                 if (has_temporary) try temporary.discard(self, arena);
                 return .{ .message = "DISCARD ALL" };
             },
-            // The session keeps none.
+            // The session keeps none, only the texts of the statements that have a name.
             .plans => return .{ .message = "DISCARD PLANS" },
             .sequences => {
                 self.sequences.forgetNumbers();
@@ -2812,7 +2818,8 @@ pub const Database = struct {
     fn accessOf(self: *const Database, stmt: *const ast_mod.Stmt) Access {
         return switch (stmt.*) {
             .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
-            .set, .show, .reset => .none,
+            .set, .show, .reset, .deallocate => .none,
+            .prepare => .read,
             .discard => |what| switch (what) {
                 .plans, .sequences => .none,
                 .all, .temporary => if (self.catalog.temporary.mark == null) .none else .write,
@@ -7061,7 +7068,7 @@ pub const Database = struct {
     }
 
     /// The one statement of a text.
-    fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
+    pub fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
         // The names that errors have come from there.
         self.statement = parser.source;
         const stmt = parser.parseOnlyStatement() catch |err| {
@@ -7378,8 +7385,12 @@ pub const Database = struct {
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
         }
-        if (countParameters(&stmt) > parameters.len) return EngineError.UnboundParameter;
-        try self.startStatement(scope, access orelse self.accessOf(&stmt));
+        if (stmt != .prepare and countParameters(&stmt) > parameters.len) {
+            return EngineError.UnboundParameter;
+        }
+        var execution: ?named_statement.Execution = try .open(self, arena.?, &stmt);
+        const accessed = if (execution) |*own| own.accessTo(&stmt) else &stmt;
+        try self.startStatement(scope, access orelse self.accessOf(accessed));
         if (scope.access != .none) {
             try self.restoreNames(&p);
             if (p.names_own_type) {
@@ -7389,6 +7400,13 @@ pub const Database = struct {
         }
         if (parameters.len > 0) stmt = try bindAll(arena.?, stmt, parameters);
         self.setStatementContext();
+        if (execution) |*own| {
+            if (try self.callsWriter(stmt) and scope.access != .write) {
+                scope.has_to_write = true;
+                return EngineError.ReadOnlyTransaction;
+            }
+            stmt = try own.resolve(self, stmt);
+        }
         try temporary.prepare(self, arena.?, &stmt);
 
         // Handle DDL directly (before analysis/planning)
@@ -7448,108 +7466,7 @@ pub const Database = struct {
                 try maintenance.lock(self, lock, scope.outer_statement != null);
                 return .{ .message = "LOCK TABLE" };
             },
-            .transaction => |txn| {
-                switch (txn) {
-                    .begin => |begin_stmt| {
-                        self.beginAs(&begin_stmt.characteristics) catch |err| return switch (err) {
-                            error.TransactionInProgress => .{
-                                .message = "ERROR: already in a transaction",
-                            },
-                            else => err,
-                        };
-                        return .{ .message = "BEGIN" };
-                    },
-                    .set => |characteristics| {
-                        if (self.current_txn == null) return .{
-                            .message = "WARNING: SET TRANSACTION can only be used in a " ++
-                                "transaction",
-                        };
-                        try self.characterize(&characteristics);
-                        return .{ .message = "SET" };
-                    },
-                    .set_session => |characteristics| {
-                        if (characteristics.isolation_level) |level| {
-                            const name = "default_transaction_isolation";
-                            try self.setSetting(name, isolationName(level), false);
-                        }
-                        if (characteristics.is_read_only) |is_read_only| {
-                            const value = if (is_read_only) "on" else "off";
-                            try self.setSetting("default_transaction_read_only", value, false);
-                        }
-                        return .{ .message = "SET" };
-                    },
-                    .set_constraints => |*given| {
-                        if (given.names) |names| try deferred_mod.checkNames(self, names);
-                        const current = &(self.current_txn orelse return .{
-                            .message = "WARNING: SET CONSTRAINTS can only be used in " ++
-                                "transaction blocks",
-                        });
-                        try self.advanceStatement();
-                        try current.deferred.set(self, given);
-                        return .{ .message = "SET CONSTRAINTS" };
-                    },
-                    .commit => {
-                        self.commitTransaction() catch |err| switch (err) {
-                            EngineError.NoActiveTransaction => return .{
-                                .message = "WARNING: there is no transaction in progress",
-                            },
-                            else => return err,
-                        };
-                        return .{ .message = "COMMIT" };
-                    },
-                    .rollback => |rb| {
-                        if (rb.savepoint) |sp_name| {
-                            // ROLLBACK TO SAVEPOINT name
-                            self.rollbackToSavepoint(sp_name) catch |err| {
-                                return switch (err) {
-                                    EngineError.SavepointNotFound => .{
-                                        .message = "ERROR: savepoint not found",
-                                    },
-                                    EngineError.NoActiveTransaction => .{
-                                        .message = "ERROR: no transaction in progress",
-                                    },
-                                    else => .{ .message = "ERROR: rollback to savepoint failed" },
-                                };
-                            };
-                            return .{ .message = "ROLLBACK" };
-                        } else {
-                            self.rollbackTransaction() catch |err| switch (err) {
-                                EngineError.NoActiveTransaction => return .{
-                                    .message = "WARNING: there is no transaction in progress",
-                                },
-                                else => return err,
-                            };
-                            return .{ .message = "ROLLBACK" };
-                        }
-                    },
-                    .savepoint => |sp_name| {
-                        self.createSavepoint(sp_name) catch |err| {
-                            return switch (err) {
-                                EngineError.NoActiveTransaction => .{
-                                    .message = "ERROR: SAVEPOINT can only be used in " ++
-                                        "transaction blocks",
-                                },
-                                else => .{ .message = "ERROR: savepoint creation failed" },
-                            };
-                        };
-                        return .{ .message = "SAVEPOINT" };
-                    },
-                    .release => |sp_name| {
-                        self.releaseSavepoint(sp_name) catch |err| {
-                            return switch (err) {
-                                EngineError.SavepointNotFound => .{
-                                    .message = "ERROR: savepoint not found",
-                                },
-                                EngineError.NoActiveTransaction => .{
-                                    .message = "ERROR: no transaction in progress",
-                                },
-                                else => .{ .message = "ERROR: release savepoint failed" },
-                            };
-                        };
-                        return .{ .message = "RELEASE" };
-                    },
-                }
-            },
+            .transaction => |*txn| return self.runTransactionStatement(txn),
             .create_view => |*own| {
                 // The parser has read the statement, so only room for the text can be missing.
                 const text = p.wholeText() catch return EngineError.OutOfMemory;
@@ -7740,6 +7657,11 @@ pub const Database = struct {
                 return .{ .message = "RESET" };
             },
             .discard => |what| return self.discard(what, arena.?),
+            .prepare => |*own| {
+                try named_statement.prepare(self, arena.?, own, sql);
+                return .{ .message = "PREPARE" };
+            },
+            .deallocate => |*own| return named_statement.deallocate(self, own),
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
                 const provider = self.schemaProvider();
@@ -7859,6 +7781,112 @@ pub const Database = struct {
         return self.executePlan(owned_arena, plan);
     }
 
+    fn runTransactionStatement(
+        self: *Database,
+        stmt: *const ast_mod.TransactionStmt,
+    ) EngineError!QueryResult {
+        switch (stmt.*) {
+            .begin => |begin_stmt| {
+                self.beginAs(&begin_stmt.characteristics) catch |err| return switch (err) {
+                    error.TransactionInProgress => .{
+                        .message = "ERROR: already in a transaction",
+                    },
+                    else => err,
+                };
+                return .{ .message = "BEGIN" };
+            },
+            .set => |characteristics| {
+                if (self.current_txn == null) return .{
+                    .message = "WARNING: SET TRANSACTION can only be used in a " ++
+                        "transaction",
+                };
+                try self.characterize(&characteristics);
+                return .{ .message = "SET" };
+            },
+            .set_session => |characteristics| {
+                if (characteristics.isolation_level) |level| {
+                    const name = "default_transaction_isolation";
+                    try self.setSetting(name, isolationName(level), false);
+                }
+                if (characteristics.is_read_only) |is_read_only| {
+                    const value = if (is_read_only) "on" else "off";
+                    try self.setSetting("default_transaction_read_only", value, false);
+                }
+                return .{ .message = "SET" };
+            },
+            .set_constraints => |*given| {
+                if (given.names) |names| try deferred_mod.checkNames(self, names);
+                const current = &(self.current_txn orelse return .{
+                    .message = "WARNING: SET CONSTRAINTS can only be used in " ++
+                        "transaction blocks",
+                });
+                try self.advanceStatement();
+                try current.deferred.set(self, given);
+                return .{ .message = "SET CONSTRAINTS" };
+            },
+            .commit => {
+                self.commitTransaction() catch |err| switch (err) {
+                    EngineError.NoActiveTransaction => return .{
+                        .message = "WARNING: there is no transaction in progress",
+                    },
+                    else => return err,
+                };
+                return .{ .message = "COMMIT" };
+            },
+            .rollback => |rb| {
+                if (rb.savepoint) |sp_name| {
+                    // ROLLBACK TO SAVEPOINT name
+                    self.rollbackToSavepoint(sp_name) catch |err| {
+                        return switch (err) {
+                            EngineError.SavepointNotFound => .{
+                                .message = "ERROR: savepoint not found",
+                            },
+                            EngineError.NoActiveTransaction => .{
+                                .message = "ERROR: no transaction in progress",
+                            },
+                            else => .{ .message = "ERROR: rollback to savepoint failed" },
+                        };
+                    };
+                    return .{ .message = "ROLLBACK" };
+                } else {
+                    self.rollbackTransaction() catch |err| switch (err) {
+                        EngineError.NoActiveTransaction => return .{
+                            .message = "WARNING: there is no transaction in progress",
+                        },
+                        else => return err,
+                    };
+                    return .{ .message = "ROLLBACK" };
+                }
+            },
+            .savepoint => |sp_name| {
+                self.createSavepoint(sp_name) catch |err| {
+                    return switch (err) {
+                        EngineError.NoActiveTransaction => .{
+                            .message = "ERROR: SAVEPOINT can only be used in " ++
+                                "transaction blocks",
+                        },
+                        else => .{ .message = "ERROR: savepoint creation failed" },
+                    };
+                };
+                return .{ .message = "SAVEPOINT" };
+            },
+            .release => |sp_name| {
+                self.releaseSavepoint(sp_name) catch |err| {
+                    return switch (err) {
+                        EngineError.SavepointNotFound => .{
+                            .message = "ERROR: savepoint not found",
+                        },
+                        EngineError.NoActiveTransaction => .{
+                            .message = "ERROR: no transaction in progress",
+                        },
+                        else => .{ .message = "ERROR: release savepoint failed" },
+                    };
+                };
+                return .{ .message = "RELEASE" };
+            },
+        }
+    }
+
     fn changeSequence(
         self: *Database,
         arena: Allocator,
@@ -7879,6 +7907,13 @@ pub const Database = struct {
             },
             else => unreachable, // SAFETY: `runSQL` calls this for these three.
         }
+    }
+
+    /// Whether a function that the statement calls can change something.
+    fn callsWriter(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
+        self.catalog.effects = .{};
+        try self.checkStatement(stmt);
+        return self.catalog.effects.calls_writer;
     }
 
     /// The plan of a query, or of a statement that changes rows. `arena` owns it.

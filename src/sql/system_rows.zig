@@ -74,6 +74,7 @@ const Rows = struct {
             .pg_locks => try self.addLocks(),
             .pg_namespace => try self.addSchemas(),
             .pg_policy => try self.addPolicies(),
+            .pg_prepared_statements => try self.addPreparedStatements(),
             .pg_proc => try self.addFunctions(),
             .pg_roles => try self.addRoles(),
             .pg_sequence => try self.addSequences(),
@@ -1375,6 +1376,37 @@ const Rows = struct {
             .granted = true,
             .fastpath = false,
         });
+    }
+
+    /// The ones of this session.
+    fn addPreparedStatements(self: *Rows) !void {
+        for (self.snapshot.db.named.statements.values()) |named| {
+            const parameters = try self.arena.alloc(Value, named.parameters.len);
+            for (parameters, named.parameters) |*to, target| to.* = self.typeValue(target);
+            const columns = named.columns orelse &.{};
+            const results = try self.arena.alloc(Value, columns.len);
+            for (results, columns) |*to, *column| to.* = self.typeValue(column.type);
+            // PostgreSQL makes one plan for all values if there are none.
+            const is_generic = parameters.len == 0;
+            try self.add(.pg_prepared_statements, .{
+                .name = try self.arena.dupe(u8, named.name),
+                .statement = try self.arena.dupe(u8, named.text),
+                .prepare_time = momentOf(named.prepared_at),
+                .parameter_types = Value{ .array = parameters },
+                .result_types = if (named.columns == null) null else Value{ .array = results },
+                .from_sql = named.is_sql,
+                .generic_plans = if (is_generic) named.use_count else 0,
+                .custom_plans = if (is_generic) 0 else named.use_count,
+            });
+        }
+    }
+
+    fn typeValue(self: *const Rows, target: cast.Target) Value {
+        const shown: cast.Target = if (target.column_type == .untyped)
+            .{ .column_type = .text }
+        else
+            target;
+        return .{ .integer = self.snapshot.typeNumber(shown) };
     }
 
     fn addSessions(self: *Rows) !void {

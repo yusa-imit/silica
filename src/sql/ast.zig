@@ -1075,12 +1075,36 @@ pub const CreateTableStmt = struct {
     /// The query of CREATE TABLE AS. Its columns can get other names, and `WITH NO DATA` does not
     /// run it.
     as_select: ?*const SelectStmt = null,
+    /// The query is one that has a name. Then `as_select` gets it when the statement runs.
+    as_execute: ?ExecuteStmt = null,
     column_names: []const []const u8 = &.{},
     has_data: bool = true,
     /// The text of the query of CREATE MATERIALIZED VIEW. Empty for a table.
     view_text: []const u8 = "",
     /// Null without ON COMMIT.
     on_commit: ?OnCommit = null,
+};
+
+/// PREPARE name (types) AS statement.
+pub const PrepareStmt = struct {
+    name: []const u8,
+    /// The types of the first parameters. Null for one that the statement decides.
+    types: []const ?TypeName = &.{},
+    stmt: *const Stmt,
+    /// The text behind AS.
+    query: []const u8,
+};
+
+/// EXECUTE name (arguments).
+pub const ExecuteStmt = struct {
+    name: []const u8,
+    arguments: []const *const Expr = &.{},
+};
+
+/// DEALLOCATE name.
+pub const DeallocateStmt = struct {
+    /// Null for ALL.
+    name: ?[]const u8,
 };
 
 /// What the end of a transaction does with a temporary table.
@@ -2022,6 +2046,9 @@ pub const Stmt = union(enum) {
     show: ShowStmt,
     reset: ResetStmt,
     discard: Discard,
+    prepare: PrepareStmt,
+    execute: ExecuteStmt,
+    deallocate: DeallocateStmt,
     copy: CopyStmt,
     truncate: TruncateStmt,
     create_sequence: CreateSequenceStmt,

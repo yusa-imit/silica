@@ -1250,8 +1250,25 @@ const Typing = struct {
         for (both, 0..) |*column, i| {
             if (i < right.len) column.type = common(column.type, right[i].type);
         }
+        self.giveOutputs(stmt.columns, both);
+        var next: ?*const ast.SetOperation = operation;
+        while (next) |each| : (next = each.right.set_operation) {
+            self.giveOutputs(each.right.columns, both);
+        }
         if (self.shared) |shared| try shared.addSet(operation, columns, right, both);
         return both;
+    }
+
+    /// Gives the parameters that are outputs of a query the types of the outputs.
+    fn giveOutputs(
+        self: *Typing,
+        items: []const ast.ResultColumn,
+        columns: []const Column,
+    ) void {
+        for (items[0..@min(items.len, columns.len)], 0..) |item, i| {
+            if (item != .expr) return; // The place of those behind a star is not known here.
+            if (isTyped(columns[i].type)) self.giveParameter(item.expr.value, columns[i].type);
+        }
     }
 
     /// The keys of GROUP BY or ORDER BY. A name can be that of an output, which is no variable.
@@ -1787,7 +1804,18 @@ const Typing = struct {
             if (wanted.typeOfText(.untyped)) |target| self.giveParameter(arg, target);
             if (wanted == .path) try self.checkPath(arg);
         }
+        if (std.ascii.eqlIgnoreCase(name, "generate_series")) self.giveSeries(args, types);
         return types;
+    }
+
+    /// The parameters of a series have the type of its other ends, or are the step between them.
+    fn giveSeries(self: *Typing, args: []const *const Expr, types: []const Target) void {
+        const own = seriesType(types);
+        if (!isTyped(own)) return;
+        for (args, 0..) |arg, i| {
+            const is_step = i == 2 and isMoment(own.column_type);
+            self.giveParameter(arg, if (is_step) plain(.interval) else own);
+        }
     }
 
     fn functionColumns(
@@ -2400,6 +2428,7 @@ const Typing = struct {
         for (case.when_clauses) |when| {
             try conditions.append(arena, when.condition);
             try results.append(arena, when.result);
+            if (case.operand == null) self.giveParameter(when.condition, plain(.boolean));
         }
         _ = try self.oneType(conditions.items, scope);
         const target = try self.sharedType(results.items, scope);
@@ -2423,6 +2452,8 @@ const Typing = struct {
                 try self.give(right, a);
                 b = a;
             }
+            if (a.column_type == .array) self.giveParameter(right, a);
+            if (b.column_type == .array) self.giveParameter(left, b);
             if (self.shared) |shared| try shared.addJoin(join, a, b);
             return joinedArray(a, b);
         }
@@ -2746,6 +2777,9 @@ const Typing = struct {
         const array: Target = for (types) |each| {
             if (each.column_type == .array and each.modifier.enumeration != null) break each;
         } else untyped;
+        const known: Target = for (types) |each| {
+            if (each.column_type == .array and each.modifier.element != .untyped) break each;
+        } else untyped;
         const has_moment = std.mem.findScalar(ColumnType, own_types, .timestamptz) != null;
         for (args, types, 0..) |arg, arg_type, i| {
             const argument = function.argument(i) orelse return;
@@ -2762,6 +2796,11 @@ const Typing = struct {
                 try self.give(arg, wanted);
                 continue;
             }
+            if (isTyped(known)) switch (argument) {
+                .array => self.giveParameter(arg, withoutLimits(known)),
+                .element => self.giveParameter(arg, withoutLimits(elementOf(known))),
+                else => {},
+            };
             const target = argument.typeOfText(.untyped) orelse continue;
             switch (target.column_type) {
                 .array => if (target.modifier.element != .untyped) self.giveParameter(arg, target),
@@ -3066,7 +3105,7 @@ fn withoutLimits(target: Target) Target {
 }
 
 /// The type for a text or a parameter that stands beside a value of the type.
-fn withoutLength(target: Target) Target {
+pub fn withoutLength(target: Target) Target {
     var result = withoutLimits(target);
     result.modifier.length = 0;
     return result;

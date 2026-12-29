@@ -1036,6 +1036,7 @@ pub const Planner = struct {
             .vacuum, .cluster, .lock => self.planTransaction(),
             // Placeholder: config commands return empty plan
             .set, .show, .reset, .discard => self.planTransaction(),
+            .prepare, .execute, .deallocate => self.planTransaction(), // See `named_statement.zig`.
             .analyze => self.planTransaction(), // Milestone 20A: ANALYZE command
             .create_view => self.planTransaction(), // handled early in engine
             .drop_view => self.planTransaction(), // handled early in engine

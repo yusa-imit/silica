@@ -721,7 +721,7 @@ test "names of statements and portals" {
         \\Q DEALLOCATE nothing
         \\=> E 26000 ; Z I
         \\Q DEALLOCATE PREPARE ALL
-        \\=> C DEALLOCATE ; Z I
+        \\=> C DEALLOCATE ALL ; Z I
         \\P a~SELECT 1; SELECT 2~
         \\S
         \\=> E 42601 at 11 ; Z I
@@ -1413,5 +1413,169 @@ test "the binary format of COPY" {
         \\=> G 1:b ; E 22P04 ; Z I
         \\Q SELECT count(*) FROM t
         \\=> T count:20 ; D 2 ; C SELECT 1 ; Z I
+    );
+}
+
+test "EXECUTE and the extended protocol know the same statements" {
+    try expectTranscript(
+        \\Q CREATE TABLE pt (id INT PRIMARY KEY, name TEXT)
+        \\=> C CREATE TABLE ; Z I
+        \\P a~INSERT INTO pt VALUES ($1, $2) RETURNING id~
+        \\S
+        \\=> 1 ; Z I
+        \\Q EXECUTE a(1, 'one')
+        \\=> T id:23 ; D 1 ; C INSERT 0 1 ; Z I
+        \\Q EXECUTE a(1, 'one')
+        \\=> E 23505 ; Z I
+        \\Q EXECUTE A(2, 'two')
+        \\=> T id:23 ; D 2 ; C INSERT 0 1 ; Z I
+        \\Q EXECUTE a(2)
+        \\=> E 42601 ; Z I
+        \\P b~UPDATE pt SET name = $1 WHERE id = $2~
+        \\S
+        \\=> 1 ; Z I
+        \\Q EXECUTE b('uno', 1)
+        \\=> C UPDATE 1 ; Z I
+        \\Q PREPARE c AS DELETE FROM pt WHERE id = $1; EXECUTE c(2)
+        \\=> C PREPARE ; C DELETE 1 ; Z I
+        \\Q SELECT name, from_sql, custom_plans FROM pg_prepared_statements ORDER BY name
+        \\=> T name:25 from_sql:16 custom_plans:20 ; D a|f|3 ; D b|f|1 ; D c|t|1 ; C SELECT 3 ; Z I
+        \\D S c
+        \\B ~c~~5~
+        \\D P
+        \\E
+        \\S
+        \\=> t 23 ; n ; 2 ; n ; C DELETE 0 ; Z I
+        \\P d~EXECUTE a(3, 'three')~
+        \\D S d
+        \\B ~d~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t ; T id:23 ; 2 ; T id:23 ; D 3 ; C INSERT 0 1 ; Z I
+        \\B ~d~~~1
+        \\S
+        \\=> 2 ; Z I
+        \\P c~SELECT 1~
+        \\S
+        \\=> E 42P05 ; Z I
+        \\Q PREPARE a AS SELECT 1
+        \\=> E 42P05 ; Z I
+        \\C S c
+        \\S
+        \\=> 3 ; Z I
+        \\Q EXECUTE c(1)
+        \\=> E 26000 ; Z I
+        \\Q DEALLOCATE a
+        \\=> C DEALLOCATE ; Z I
+        \\B ~a~~5,x~
+        \\S
+        \\=> E 26000 ; Z I
+        \\B ~d~~~
+        \\E
+        \\S
+        \\=> 2 ; E 26000 ; Z I
+        \\P ~DEALLOCATE b~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; n ; C DEALLOCATE ; Z I
+        \\Q EXECUTE b('x', 1)
+        \\=> E 26000 ; Z I
+        \\P f~SELECT 7~
+        \\S
+        \\=> 1 ; Z I
+        \\P ~DEALLOCATE ALL~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C DEALLOCATE ALL ; Z I
+        \\B ~f~~~
+        \\S
+        \\=> E 26000 ; Z I
+        \\Q EXECUTE f
+        \\=> E 26000 ; Z I
+        \\P f~SELECT 8~
+        \\S
+        \\=> 1 ; Z I
+        \\Q DISCARD ALL
+        \\=> C DISCARD ALL ; Z I
+        \\Q EXECUTE f
+        \\=> E 26000 ; Z I
+        \\B ~f~~~
+        \\S
+        \\=> E 26000 ; Z I
+    );
+}
+
+test "EXECUTE has the tag and the rows of its statement" {
+    try expectTranscript(
+        \\Q PREPARE q AS SELECT * FROM generate_series(1, 3) x; EXECUTE q
+        \\=> C PREPARE ; T x:23 ; D 1 ; D 2 ; D 3 ; C SELECT 3 ; Z I
+        \\Q PREPARE "Q q" AS VALUES (1, 'a'), (2, 'b'); EXECUTE "Q q"
+        \\=> C PREPARE ; T column1:23 column2:25 ; D 1|a ; D 2|b ; C SELECT 2 ; Z I
+        \\Q CREATE TEMP TABLE tq AS EXECUTE q
+        \\=> C SELECT 3 ; Z I
+        \\Q SELECT * FROM tq
+        \\=> T x:23 ; D 1 ; D 2 ; D 3 ; C SELECT 3 ; Z I
+        \\Q EXECUTE nix
+        \\=> E 26000 ; Z I
+        \\D S nix
+        \\S
+        \\=> E 26000 ; Z I
+        \\B ~nix~~~
+        \\S
+        \\=> E 26000 ; Z I
+        \\B ~~~~
+        \\S
+        \\=> E 26000 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q EXECUTE nix
+        \\=> E 26000 ; Z E
+        \\Q EXECUTE q
+        \\=> E 25P02 ; Z E
+        \\Q DEALLOCATE q
+        \\=> E 25P02 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q EXECUTE q
+        \\=> T x:23 ; D 1 ; D 2 ; D 3 ; C SELECT 3 ; Z I
+        \\P ~EXECUTE q~
+        \\D S
+        \\B ~~~~
+        \\D P
+        \\E ~2
+        \\S
+        \\=> 1 ; t ; T x:23 ; 2 ; T x:23 ; D 1 ; D 2 ; s ; Z I
+        \\P ~PREPARE z AS SELECT 5~
+        \\D S
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t ; n ; 2 ; n ; C PREPARE ; Z I
+        \\Q EXECUTE z
+        \\=> T ?column?:23 ; D 5 ; C SELECT 1 ; Z I
+        \\P ~EXPLAIN EXECUTE z~
+        \\D S
+        \\S
+        \\=> 1 ; t ; T QUERY PLAN:25 ; Z I
+        \\P ~CREATE TEMP TABLE tz AS EXECUTE q~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; n ; C SELECT 3 ; Z I
+        \\Q SELECT count(*) FROM tz
+        \\=> T count:20 ; D 3 ; C SELECT 1 ; Z I
+        \\P nothing~~
+        \\S
+        \\=> 1 ; Z I
+        \\Q DEALLOCATE nothing
+        \\=> C DEALLOCATE ; Z I
+        \\Q DEALLOCATE nothing
+        \\=> E 26000 ; Z I
     );
 }

@@ -1179,6 +1179,35 @@ SELECT date, value,
 FROM metrics;
 ```
 
+### PREPARE and EXECUTE
+
+```text
+PREPARE name [(type, ...)] AS statement;
+EXECUTE name [(argument, ...)];
+DEALLOCATE [PREPARE] { name | ALL };
+```
+
+PREPARE gives a SELECT, VALUES, INSERT, UPDATE, DELETE or MERGE a name for the rest of the session. `$1`, `$2` and so on
+in it are parameters, which get their values from EXECUTE:
+
+```sql
+PREPARE by_day (DATE, INTEGER) AS SELECT * FROM events WHERE day = $1 ORDER BY id LIMIT $2;
+EXECUTE by_day('2026-12-29', 10);
+CREATE TABLE today AS EXECUTE by_day(current_date, 100);
+EXPLAIN EXECUTE by_day(current_date, 1);
+DEALLOCATE by_day;
+```
+
+- A parameter without a type, or with the type `unknown`, gets the one that its place asks for, such as that of the
+  column beside it.
+- An argument can be computed, but not by a query. It becomes a value of the type as in an INSERT.
+- Names are no part of a transaction: ROLLBACK does not take back a PREPARE. `DISCARD ALL` forgets all of them.
+- If the statement gives other columns than before, because a table has changed, EXECUTE is an error with SQLSTATE
+  `0A000`.
+- The statements that a driver prepares have names in the same place, so EXECUTE and DEALLOCATE find them, and a driver
+  finds those of PREPARE. `pg_prepared_statements` lists them.
+- EXECUTE reads and plans the statement each time.
+
 ---
 
 ## Transaction Control
@@ -2999,6 +3028,7 @@ sees its own changes there.
 | `pg_roles`, `pg_user`, `pg_auth_members`, `pg_default_acl` | [Roles and privileges](#roles-and-privileges) |
 | `pg_extension`, `pg_available_extensions` | [Extensions](#extensions) |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
+| `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
@@ -3091,7 +3121,7 @@ other in a circle after CREATE OR REPLACE VIEW.
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,
    as in `lower(a.name) = lower(b.name)`, but not by a function that is VOLATILE, which is what `CREATE FUNCTION`
    makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows.
-3. A prepared statement is parsed and planned once.
+3. A prepared statement of the library is parsed and planned once. The server and EXECUTE do that each time.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
 5. `EXPLAIN` shows the plan, but not which index a scan uses.
 
