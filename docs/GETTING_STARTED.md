@@ -225,6 +225,10 @@ The server serves one database file, and makes it if there is none:
 silica server --port 5433 --max-connections 100 mydb.db
 ```
 
+The server keeps the pages that were read last in memory, 128 MB of them. With a larger database and memory to
+spare, give it more: `--cache-size 2gb`. A transaction that changes much takes as much again. `SHOW shared_buffers`
+says how much the server has. The shell has the same option.
+
 It does not encrypt, and asks nobody for a password unless you want that. It listens on 127.0.0.1 unless
 `--host` says otherwise, and then everyone who reaches the port can read and change everything.
 

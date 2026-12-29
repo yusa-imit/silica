@@ -89,6 +89,14 @@ pub const all = [_]Definition{
         .description = "How much memory the entries of a new index take before they are written",
     },
     .{
+        .name = "shared_buffers",
+        .kind = .{ .kilobytes = .{ .min = 0 } },
+        .default = "8000kB",
+        .description = "Memory for the pages of the database, as it was opened",
+        .is_fixed = true,
+        .is_in_blocks = true,
+    },
+    .{
         .name = "statement_timeout",
         .kind = milliseconds,
         .default = "0",

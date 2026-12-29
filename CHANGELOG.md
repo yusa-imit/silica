@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`--cache-size`** sets how much memory the server and the shell use for pages of the database, 128 MB without it as in
+  PostgreSQL. They had 8 MB, and nobody could change it. `SHOW shared_buffers` says how much it is.
+- `pg_settings` shows amounts as numbers with a `unit`, and what a setting can be, as PostgreSQL does.
 - **`pg_stats`** shows what ANALYZE has found out about a column: the share of NULL, how many different values there
   are, the common ones and the bounds between the others, with the numbers of PostgreSQL. `pg_stat_user_tables`,
   `pg_stat_user_indexes` and those for all tables, in which the columns that count reads and writes are NULL, and

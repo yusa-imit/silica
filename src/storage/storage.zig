@@ -187,6 +187,11 @@ pub const Storage = struct {
         };
     }
 
+    /// How many pages may be in memory for reading. One in memory has all of its pages there.
+    pub fn cachePages(self: *const Storage) u32 {
+        return self.store.options.cache_pages_max;
+    }
+
     fn destroy(self: *Storage, io: Io) void {
         const gpa = self.gpa;
         self.store.close(io);

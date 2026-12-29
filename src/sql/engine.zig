@@ -333,6 +333,7 @@ fn collectOrLeaves(
 
 pub const OpenOptions = struct {
     page_size: u32 = 4096,
+    /// How many pages stay in memory for reading. A transaction keeps as many changed ones there.
     cache_size: u32 = 2000,
     /// Wait until a commit is on the disk before the statement returns. Without this, a power cut
     /// can take the last commits and damage the file; the end of the process alone does neither.
@@ -1502,6 +1503,7 @@ pub const Database = struct {
         pages.quorum = storage.quorum;
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
+        try showCacheSize(&config, storage);
         if (opts.lock_timeout_ms) |wait_ms| {
             // For SET and SHOW, 0 is no limit.
             var buffer: [16]u8 = undefined;
@@ -1538,6 +1540,14 @@ pub const Database = struct {
         db.applySettings();
         if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
         return db;
+    }
+
+    fn showCacheSize(config: *ConfigManager, storage: *const Storage) !void {
+        const bytes = @as(u64, storage.cachePages()) * storage.store.page_size;
+        var buffer: [24]u8 = undefined;
+        // SAFETY: a u64 has 20 digits at most.
+        const text = std.fmt.bufPrint(&buffer, "{d}kB", .{bytes >> 10}) catch unreachable;
+        try config.setFixed("shared_buffers", text);
     }
 
     /// The parameters that SET changes, with the values of the config file if there is one.
@@ -2610,6 +2620,7 @@ pub const Database = struct {
                 return failed;
             },
             error.InvalidParameterValue => return self.wrongSetting(name, text),
+            error.FixedParameter => return self.fixedSetting(name),
             else => return settingError(err),
         };
         if (!self.config.find(name).?.definition.is_user) return;
@@ -2653,6 +2664,14 @@ pub const Database = struct {
     fn unknownSetting(self: *Database, name: []const u8) EngineError {
         const text = "unrecognized configuration parameter \"{s}\"";
         return self.fail(EngineError.UnknownParameter, "", text, .{name});
+    }
+
+    fn fixedSetting(self: *Database, name: []const u8) EngineError {
+        const own_name = self.config.find(name).?.definition.name;
+        const is_of_start = std.mem.eql(u8, own_name, "shared_buffers");
+        const text = "parameter \"{s}\" cannot be changed{s}";
+        const rest = if (is_of_start) " without restarting the server" else "";
+        return self.fail(EngineError.FixedParameter, "", text, .{ own_name, rest });
     }
 
     /// The value of a setting as SHOW prints it, valid until the next change.
