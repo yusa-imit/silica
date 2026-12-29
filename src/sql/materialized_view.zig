@@ -158,10 +158,11 @@ pub fn checkAction(
     action: *const ast.AlterTableAction,
 ) EngineError!void {
     const what = switch (action.*) {
-        .rename_to, .rename_column, .set_schema, .owner, .no_change => return,
+        .rename_to, .rename_column, .set_schema, .owner => return,
+        .no_change, .set_check_option, .check_index => return,
         .add_column => "ADD COLUMN",
         .drop_column => "DROP COLUMN",
-        .add_constraint => "ADD CONSTRAINT",
+        .add_constraint, .add_key => "ADD CONSTRAINT",
         .drop_constraint => "DROP CONSTRAINT",
         .validate_constraint => "VALIDATE CONSTRAINT",
         .alter_constraint => "ALTER CONSTRAINT",
@@ -174,6 +175,7 @@ pub fn checkAction(
             .no_force => "NO FORCE ROW SECURITY",
         },
         .alter_column => |*change| switch (change.action) {
+            .no_change => return,
             .set_type => "ALTER COLUMN ... SET DATA TYPE",
             .set_default => "ALTER COLUMN ... SET DEFAULT",
             .drop_default => "ALTER COLUMN ... DROP DEFAULT",

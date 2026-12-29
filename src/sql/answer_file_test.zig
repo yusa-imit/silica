@@ -227,3 +227,23 @@ test "views follow new names in expressions" {
 test "views follow new names that clash" {
     try expectAnswers("view_clash");
 }
+
+test "how something is stored" {
+    try expectAnswers("storage_option");
+}
+
+test "constraints that take an index" {
+    try expectAnswers("key_of_index");
+}
+
+test "keywords as names" {
+    try expectAnswers("keyword_name");
+}
+
+test "queries without columns" {
+    try expectAnswers("no_columns");
+}
+
+test "the statements that maintain tables" {
+    try expectAnswers("maintenance");
+}

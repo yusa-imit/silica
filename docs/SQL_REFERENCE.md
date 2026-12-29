@@ -133,6 +133,13 @@ CREATE TABLE old_posts (LIKE posts INCLUDING ALL, archived_at TIMESTAMP);
 `CREATE UNLOGGED TABLE` makes a table like any other: its rows are as safe as those of the others, and it is not
 faster.
 
+Silica stores all rows in one way. What PostgreSQL has to choose another one is checked and changes nothing, so that
+the files of the tools work: `WITH (fillfactor = 70, autovacuum_enabled = off, ...)`, `USING heap`,
+`TABLESPACE pg_default`, and `STORAGE external` and `COMPRESSION pglz` behind the type of a column. ALTER TABLE has
+them too, with `SET (...)`, `RESET (...)`, `SET LOGGED`, `SET STATISTICS 100`, `CLUSTER ON index` and
+`REPLICA IDENTITY FULL`, and so have CREATE INDEX, ALTER INDEX, CREATE TABLE AS and CREATE MATERIALIZED VIEW. A
+name or a value that PostgreSQL does not know is an error.
+
 ### CREATE TABLE AS
 
 ```text
@@ -205,6 +212,7 @@ ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | 
 ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
 ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
     | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... } [NOT VALID]
+ADD [CONSTRAINT name] {PRIMARY KEY | UNIQUE} USING INDEX index_name
 DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
 VALIDATE CONSTRAINT name
 ALTER CONSTRAINT foreign_key_name [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]
@@ -230,6 +238,9 @@ first if its value cannot. The column of a policy, of the condition of a trigger
 makes its columns NOT NULL. A CHECK or a foreign key that is `NOT VALID` holds for new and changed rows,
 and `VALIDATE CONSTRAINT` looks at the others later. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
 `CASCADE` drops the foreign key too.
+
+`USING INDEX` makes a constraint of a unique index of the table. The index gets the name of the constraint. It has to
+be about columns only, in ascending order and without WHERE.
 
 **Examples:**
 ```sql
@@ -666,8 +677,11 @@ FROM table_name
 **Select list:**
 - `*` — All columns
 - `column_name` — Specific column
-- `expression AS alias` — Computed column with alias
+- `expression AS alias` — Computed column with alias. Without `AS`, most keywords can be the alias too, such as
+  `value`, `type` or `name`. Those that could go on with the query need it, such as `AS "order"`.
 - `table_name.*` — All columns from table
+
+The list can be empty in EXISTS and in a whole statement: `EXISTS (SELECT FROM users WHERE age > 90)`.
 
 **Examples:**
 ```sql
@@ -1178,6 +1192,16 @@ database and not on the rows. The others can read, and can also SELECT without t
 If another transaction has the lock, the statement waits for it. After five seconds it fails, with
 `NOWAIT` it fails at once, and with `SKIP LOCKED` it gives no rows. A query inside of a query can have
 these words too. `SKIP LOCKED` waits there, and fails after five seconds.
+
+### LOCK TABLE
+
+```text
+LOCK [TABLE] table_name [, ...] [IN mode MODE] [NOWAIT];
+```
+
+This gets the same lock before the first change, until the transaction ends. The modes
+`ACCESS SHARE` and `ROW SHARE` let others change rows in PostgreSQL, so they get no lock here. With all others, and
+without a mode, the other sessions can read and not write.
 
 ### Advisory Locks
 
@@ -2221,6 +2245,18 @@ key with it.
 REINDEX INDEX index_name;
 REINDEX TABLE table_name;
 ```
+
+### VACUUM, ANALYZE and CLUSTER
+
+```text
+VACUUM [(option, ...)] [table_name [(column_name, ...)], ...];
+ANALYZE [(option, ...)] [table_name [(column_name, ...)], ...];
+CLUSTER [table_name [USING index_name]];
+```
+
+`ANALYZE`, and `VACUUM ANALYZE`, count the values of the columns, from which the planner takes the order of the joins.
+Otherwise VACUUM and CLUSTER only check the names: the space of deleted rows is used again without them, and an index
+does not order the rows of its table. VACUUM cannot run in a transaction, as in PostgreSQL.
 
 ---
 

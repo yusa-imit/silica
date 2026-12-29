@@ -600,7 +600,7 @@ pub const Analyzer = struct {
             .create_index => |s| self.analyzeCreateIndex(&s),
             .drop_index => {},
             .transaction => {},
-            .vacuum => {},
+            .vacuum, .cluster, .lock => {},
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view, .drop_materialized_view, .refresh => {},

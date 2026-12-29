@@ -63,6 +63,7 @@ const routine = @import("routine.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const system_catalog = @import("system_catalog.zig");
+const maintenance = @import("maintenance.zig");
 const materialized_view = @import("materialized_view.zig");
 const temporary = @import("temporary.zig");
 const Snapshot = system_catalog.Snapshot;
@@ -2770,7 +2771,12 @@ pub const Database = struct {
                 .plans, .sequences => .none,
                 .all, .temporary => if (self.catalog.temporary.mark == null) .none else .write,
             },
-            .vacuum => .read,
+            .vacuum => |*vacuum| if (vacuum.analyzes) .write else .read,
+            .cluster => .read,
+            .lock => |*lock| switch (lock.mode) {
+                .nobody => .read,
+                .writers => if (lock.is_nowait) .lock_now else .lock,
+            },
             .explain => |*explain| if (explain.analyze and sequence_text.changesSequences(stmt))
                 .write
             else
@@ -7365,11 +7371,21 @@ pub const Database = struct {
                 try self.truncateTables(arena.?, &tr);
                 return .{ .message = "TRUNCATE TABLE" };
             },
-            .vacuum => |v| {
-                return self.executeVacuum(v.table_name);
+            .vacuum => |*vacuum| {
+                try maintenance.vacuum(self, vacuum);
+                return .{ .message = "VACUUM" };
             },
-            .analyze => |a| {
-                return self.executeAnalyze(a.table_name);
+            .analyze => |*analyze| {
+                try maintenance.analyze(self, analyze.tables);
+                return .{ .message = "ANALYZE" };
+            },
+            .cluster => |*cluster| {
+                try maintenance.cluster(self, cluster);
+                return .{ .message = "CLUSTER" };
+            },
+            .lock => |*lock| {
+                try maintenance.lock(self, lock, scope.outer_statement != null);
+                return .{ .message = "LOCK TABLE" };
             },
             .transaction => |txn| {
                 switch (txn) {
@@ -7985,50 +8001,22 @@ pub const Database = struct {
         };
     }
 
-    // ── VACUUM ──────────────────────────
-
-    /// A row that is deleted or changed leaves nothing behind, and its pages are used again, so
-    /// there is nothing to clean up.
-    fn executeVacuum(self: *Database, table_name: ?[]const u8) EngineError!QueryResult {
-        // As in PostgreSQL.
-        if (self.current_txn != null) return EngineError.TransactionError;
-        if (table_name) |name| {
-            const is_there = self.catalog.tableExists(name) catch |err| return storageError(err);
-            if (!is_there) return self.noTable(name);
-        }
-        return .{ .message = "VACUUM" };
-    }
-
     // ── ANALYZE ──────────────────────────
 
-    fn executeAnalyze(self: *Database, table_name: ?[]const u8) EngineError!QueryResult {
-        // ANALYZE can run inside a transaction (read-only operation)
-
-        if (table_name) |name| {
-            // Analyze a specific table
-            try self.analyzeTable(name);
-        } else {
-            // Analyze all tables
-            const tables = self.catalog.listTables(
-                self.allocator,
-            ) catch return EngineError.StorageError;
-            defer {
-                for (tables) |t| self.allocator.free(t);
-                self.allocator.free(tables);
-            }
-
-            for (tables) |tbl_name| {
-                // Skip errors, continue with other tables
-                self.analyzeTable(tbl_name) catch |err|
-                    if (err == error.Stopped) return err else continue;
-            }
+    /// Skips a table that it cannot read.
+    pub fn analyzeAll(self: *Database) EngineError!void {
+        const names = self.catalog.listTables(self.allocator) catch |err| return catalogError(err);
+        defer {
+            for (names) |name| self.allocator.free(name);
+            self.allocator.free(names);
         }
-
-        return .{ .message = "ANALYZE" };
+        for (names) |name| {
+            self.analyzeTable(name) catch |err| if (err == error.Stopped) return err;
+        }
     }
 
     /// Collect and store statistics for a single table.
-    fn analyzeTable(self: *Database, table_name: []const u8) EngineError!void {
+    pub fn analyzeTable(self: *Database, table_name: []const u8) EngineError!void {
         const table_info = self.catalog.getTable(table_name) catch return self.noTable(table_name);
         defer table_info.deinit(self.allocator);
 
@@ -13756,7 +13744,10 @@ test "VACUUM: error when inside transaction" {
 
     try db.beginTransaction(.read_committed);
     // VACUUM inside a transaction should fail
-    try testing.expectError(EngineError.TransactionError, db.exec("VACUUM"));
+    try testing.expectError(EngineError.AnalysisError, db.exec("VACUUM"));
+    const failure = db.failure(EngineError.AnalysisError);
+    try testing.expectEqualStrings("25001", failure.sqlstate);
+    try testing.expectEqualStrings("VACUUM cannot run inside a transaction block", failure.message);
     try db.rollbackTransaction();
 }
 

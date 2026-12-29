@@ -40,6 +40,9 @@ pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
 pub const schema = @import("sql/schema.zig");
+pub const keyword = @import("sql/keyword.zig");
+pub const maintenance = @import("sql/maintenance.zig");
+pub const storage_option = @import("sql/storage_option.zig");
 pub const temporary = @import("sql/temporary.zig");
 pub const materialized_view = @import("sql/materialized_view.zig");
 pub const view = @import("sql/view.zig");
