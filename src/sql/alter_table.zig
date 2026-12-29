@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const BTree = @import("../storage/btree.zig").BTree;
 const cast = @import("cast.zig");
+const TypeName = @import("cast_failure.zig").TypeName;
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
@@ -654,6 +655,20 @@ fn setType(
         const text = "column \"{s}\" numbers its rows, so it has to be an INTEGER";
         return db.refuse("0A000", name, text, .{name});
     }
+    const new_type: TypeName = .{ .target = to };
+    var using: ?*const ast.Expr = null;
+    if (new.using) |*given| {
+        using = try usingFor(db, arena, table, column, to, given.sql);
+    } else if (!cast.isAssignable(old, to)) {
+        const text = "column \"{s}\" cannot be cast automatically to type {f}";
+        const err = db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, new_type });
+        db.detail.suggest("You might need to specify \"USING {s}::{f}\".", .{ name, new_type });
+        return err;
+    }
+    if (column.flags.has_default and !cast.isAssignable(old, to)) {
+        const text = "default for column \"{s}\" cannot be cast automatically to type {f}";
+        return db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, new_type });
+    }
     for (table.columns) |*other| {
         if (!column_names.isIn(other.generated_expr, name)) continue;
         const text = "cannot alter type of a column used by a generated column";
@@ -671,21 +686,6 @@ fn setType(
         const reader = &readers[0];
         db.detail.explain(detail, .{ reader.kind, schema.shown(reader.name), name });
         return err;
-    }
-
-    const type_text = try dump.typeText(gpa, to);
-    var using: ?*const ast.Expr = null;
-    if (new.using) |*given| {
-        using = try usingFor(db, arena, table, column, to, given.sql);
-    } else if (!cast.isAssignable(old, to)) {
-        const text = "column \"{s}\" cannot be cast automatically to type {s}";
-        const err = db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, type_text });
-        db.detail.suggest("You might need to specify \"USING {s}::{s}\".", .{ name, type_text });
-        return err;
-    }
-    if (column.flags.has_default and !cast.isAssignable(old, to)) {
-        const text = "default for column \"{s}\" cannot be cast automatically to type {s}";
-        return db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, type_text });
     }
     if (old.column_type != to.column_type) {
         column.default_expr = try castFrom(db, arena, old, column.default_expr);
@@ -719,10 +719,10 @@ fn usingFor(
     }
     const using = try table_rules.usingExpr(db, arena, table, sql, .transform);
     if (isUnknown(using.expr) or cast.isAssignable(using.type, to)) return using.expr;
-    const type_text = try dump.typeText(arena.allocator(), to);
+    const new_type: TypeName = .{ .target = to };
     const text = "result of USING clause for column \"{s}\" cannot be cast automatically " ++
-        "to type {s}";
-    const err = db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, type_text });
+        "to type {f}";
+    const err = db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, new_type });
     db.detail.suggest("You might need to add an explicit cast.", .{});
     return err;
 }

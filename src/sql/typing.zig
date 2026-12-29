@@ -16,7 +16,8 @@ const Expr = ast.Expr;
 const caseless = @import("caseless.zig");
 const cast = @import("cast.zig");
 const call_failure = @import("call_failure.zig");
-const TypeName = @import("cast_failure.zig").TypeName;
+const cast_failure = @import("cast_failure.zig");
+const TypeName = cast_failure.TypeName;
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const Composite = composite_mod.Composite;
@@ -30,6 +31,8 @@ const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
 const network_function = @import("network_function.zig");
+const range_function = @import("range_function.zig");
+const range_mod = @import("range.zig");
 const part_change = @import("part_change.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
@@ -152,10 +155,21 @@ fn plain(column_type: ColumnType) Target {
 const bigint = plain(.integer);
 const integer = integerOf(4);
 
-fn cannotBecome(sqlstate: *const [5:0]u8, from: Target, to: Target) error{EnumsDiffer} {
+fn cannotBecome(from: Target, to: Target) error{EnumsDiffer} {
     const text = "could not convert type {f} to {f}";
     const names = .{ TypeName{ .target = from }, TypeName{ .target = to } };
-    return reason.give(@as(error{EnumsDiffer}, error.EnumsDiffer), sqlstate, text, names);
+    return reason.give(@as(error{EnumsDiffer}, error.EnumsDiffer), "42846", text, names);
+}
+
+/// The column that gets a value.
+const Filled = struct { name: []const u8 = "", type: Target };
+
+fn wrongColumn(own: Target, column: Filled) error{EnumsDiffer} {
+    const text = cast_failure.wrong_column_text;
+    const names = .{ column.name, TypeName{ .target = column.type }, TypeName{ .target = own } };
+    const err = reason.give(@as(error{EnumsDiffer}, error.EnumsDiffer), "42804", text, names);
+    reason.suggest(cast_failure.wrong_column_hint, .{});
+    return err;
 }
 
 /// The type of the numbers with so many bytes, see `TypeModifier.precision`.
@@ -175,8 +189,6 @@ pub const Error = Allocator.Error || error{
     TypesDiffer,
     /// A value of an enum becomes one of another enum.
     EnumsDiffer,
-    /// The values of two enums, or arrays of an enum and of another type, are compared.
-    NotComparable,
     /// The operator does not take the types of its sides, such as `tsvector @@ tsvector`.
     NoOperator,
     /// The database has no operator with this sign for the types, see `WrongLabel`.
@@ -343,6 +355,7 @@ pub fn shareTypesIn(
         const modifier = &column.type.modifier;
         if (modifier.enumeration != null or modifier.composite != null) break true;
         if (column.type.hasCharacters() or column.type.isCaseless()) break true;
+        if (column.type.rangeKind() != null) break true;
     } else false;
     if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr) and
         !rewrite.any(RowNames{ .columns = columns }, *const Expr, expr)) return expr;
@@ -562,6 +575,11 @@ const SharedPlaces = struct {
                 // See `networkType`.
                 if (conversion.target_type == .type_inet) return true;
                 if (conversion.target_type == .type_cidr) return true;
+                // See `rangeSignType`.
+                if (conversion.target_type == .type_range) return true;
+                if (conversion.target_type == .type_multirange) return true;
+                if (conversion.modifier.element == .type_range) return true;
+                if (conversion.modifier.element == .type_multirange) return true;
                 // See `readAsText`.
                 if (conversion.target_type == .type_citext) return true;
                 if (conversion.modifier.element == .type_citext) return true;
@@ -574,6 +592,8 @@ const SharedPlaces = struct {
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
                 if (json_fields.Function.find(call.name) != null) return true;
+                if (range_mod.Kind.find(call.name) != null) return true;
+                if (std.ascii.eqlIgnoreCase(call.name, "multirange")) return true;
                 if (system_function.find(call.name) != null) return true;
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
             },
@@ -740,7 +760,7 @@ const Shared = struct {
             return;
         };
         const has_rules = target.modifier.enumeration != null or target.hasCharacters() or
-            target.isCaseless() or is_place;
+            target.isCaseless() or target.rangeKind() != null or is_place;
         if (!has_rules) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
@@ -776,7 +796,7 @@ const Shared = struct {
     /// Whether a value of a type has to change to become one of the other.
     fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
-        if (from.isOtherOwn(target)) return cannotBecome("42846", from, target);
+        if (from.isOtherOwn(target)) return cannotBecome(from, target);
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             return differs(from.element(), target.element());
@@ -1378,7 +1398,7 @@ const Typing = struct {
         for (insert.values) |row| for (row, 0..) |value, i| {
             try self.noteInserted(columns, insert.columns, i, value);
             const own = try self.typeOf(value, &.{});
-            try self.put(value, own, insertedType(columns, insert.columns, i));
+            try self.put(value, own, insertedColumn(columns, insert.columns, i));
         };
         if (insert.query) |stmt| {
             for (stmt.columns, 0..) |item, i| {
@@ -1387,14 +1407,13 @@ const Typing = struct {
             }
             const given = try self.query(stmt, &self.outer);
             for (given, 0..) |*column, i| {
-                const target = insertedType(columns, insert.columns, i);
-                if (column.type.isOtherOwn(target)) {
-                    return cannotBecome("42804", column.type, target);
-                }
+                const target = insertedColumn(columns, insert.columns, i);
+                if (column.type.isOtherOwn(target.type)) return wrongColumn(column.type, target);
             }
             for (stmt.columns, 0..) |item, i| {
                 if (item != .expr) break; // The place of those behind a star is not known here.
-                try self.put(item.expr.value, untyped, insertedType(columns, insert.columns, i));
+                const target = insertedColumn(columns, insert.columns, i);
+                try self.put(item.expr.value, untyped, target);
             }
         }
         if (insert.on_conflict) |clause| {
@@ -1432,15 +1451,18 @@ const Typing = struct {
         // Only a statement that names its columns can have a part of one.
         const own_names = names orelse return;
         if (i >= own_names.len) return;
-        try self.noteNewValue(value, own_names[i], insertedType(columns, names, i));
+        try self.noteNewValue(value, own_names[i], insertedColumn(columns, names, i).type);
     }
 
     /// The type of the column that gets the value in place `i` of a new row.
-    fn insertedType(columns: []const Column, names: ?[]const []const u8, i: usize) Target {
-        const own_names = names orelse return if (i < columns.len) columns[i].type else untyped;
-        if (i >= own_names.len) return untyped;
+    fn insertedColumn(columns: []const Column, names: ?[]const []const u8, i: usize) Filled {
+        const own_names = names orelse {
+            if (i >= columns.len) return .{ .type = untyped };
+            return .{ .name = columns[i].name, .type = columns[i].type };
+        };
+        if (i >= own_names.len) return .{ .type = untyped };
         const scope: Scope = .{ .columns = columns };
-        return scope.find(.{ .name = own_names[i] });
+        return .{ .name = own_names[i], .type = scope.find(.{ .name = own_names[i] }) };
     }
 
     fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
@@ -1458,7 +1480,7 @@ const Typing = struct {
                 .insert => |insert| for (insert.values, 0..) |value, i| {
                     try self.noteInserted(target, insert.columns, i, value);
                     const own = try self.typeOf(value, &both);
-                    try self.put(value, own, insertedType(target, insert.columns, i));
+                    try self.put(value, own, insertedColumn(target, insert.columns, i));
                 },
             }
         }
@@ -1469,7 +1491,7 @@ const Typing = struct {
             const own = try self.typeOf(assignment.value, scope);
             const column = scope.find(.{ .name = assignment.column });
             try self.checkText(assignment.value, column);
-            try self.put(assignment.value, own, column);
+            try self.put(assignment.value, own, .{ .name = assignment.column, .type = column });
         }
     }
 
@@ -2185,7 +2207,16 @@ const Typing = struct {
             if (wanted == .path) try self.checkPath(arg);
         }
         if (std.ascii.eqlIgnoreCase(name, "generate_series")) self.giveSeries(args, types);
-        return types;
+        if (!std.ascii.eqlIgnoreCase(name, "unnest")) return types;
+        // The function reads an array, which a multirange becomes for it.
+        const arrays = try self.arena.allocator().dupe(Target, types);
+        for (arrays, args) |*array, arg| if (array.column_type == .multirange) {
+            const kind = array.rangeKind() orelse continue;
+            array.* = arrayOf(kind.range());
+            const shared = self.shared orelse continue;
+            try shared.names.put(shared.arena, arg, range_function.parts_name);
+        };
+        return arrays;
     }
 
     /// The parameters of a series have the type of its other ends, or are the step between them.
@@ -2399,8 +2430,9 @@ const Typing = struct {
     }
 
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
-    fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
-        if (own.isOtherOwn(column)) return cannotBecome("42804", own, column);
+    fn put(self: *Typing, expr: *const Expr, own: Target, filled: Filled) Error!void {
+        const column = filled.type;
+        if (own.isOtherOwn(column)) return wrongColumn(own, filled);
         try self.checkLabel(expr, column);
         try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
@@ -2537,7 +2569,7 @@ const Typing = struct {
         self.noteMix(own);
         var target = own[0];
         for (own[1..]) |each| {
-            try checkComparable(target, each);
+            if (!areComparable(target, each)) return self.missingOperator(target, "=", each);
             target = common(target, each);
         }
         for (exprs, own) |expr, each| {
@@ -2937,7 +2969,7 @@ const Typing = struct {
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
                 const own = try self.typeOf(conversion.expr, scope);
-                if (own.isOtherOwn(target)) {
+                if (own.isOtherOwn(target) or !range_function.canCast(own, target)) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
                     const to: TypeName = .{ .target = target };
@@ -3077,7 +3109,7 @@ const Typing = struct {
         const own = try self.typeOf(change.value, scope);
         try part_change.check(holder, own, target);
         try self.checkText(change.value, target);
-        try self.put(change.value, own, target);
+        try self.put(change.value, own, .{ .type = target });
         return whole;
     }
 
@@ -3134,7 +3166,9 @@ const Typing = struct {
             inline .any, .all => |each| {
                 const value = try self.typeOf(each.expr, scope);
                 const array = try self.typeOf(each.array, scope);
-                if (isTyped(value)) try checkComparable(arrayOf(value), array);
+                if (isTyped(value) and !areComparable(arrayOf(value), array)) {
+                    return self.missingOperator(value, each.op.sign(), elementOf(array));
+                }
                 try self.give(each.array, arrayOf(value));
                 try self.give(each.expr, elementOf(array));
                 try self.readAsText(each.array, array, value);
@@ -3155,7 +3189,9 @@ const Typing = struct {
         const are_texts = try self.arena.allocator().alloc(bool, columns.len);
         for (are_texts, fields, own, columns) |*is_text, field, each, *column| {
             self.noteMix(&.{ each, column.type });
-            if (wanted.* != .row_constructor) try checkComparable(each, column.type);
+            if (wanted.* != .row_constructor and !areComparable(each, column.type)) {
+                return self.missingOperator(each, "=", column.type);
+            }
             try self.give(field, column.type);
             try self.readAsText(field, each, column.type);
             is_text.* = column.type.isCaseless() and isTyped(each) and !each.isCaseless();
@@ -3193,12 +3229,12 @@ const Typing = struct {
         var a = try self.typeOf(left, scope);
         var b = try self.typeOf(right, scope);
         if (a.column_type == .array or b.column_type == .array) {
-            try checkComparable(a, b);
+            if (!areComparable(a, b)) return self.missingOperator(a, "||", b);
             // The operator does this for the other types, whose values know them.
-            if (!isTyped(a) and b.modifier.enumeration != null) {
+            if (!isTyped(a) and hasOwnKind(b)) {
                 try self.give(left, b);
                 a = b;
-            } else if (!isTyped(b) and a.modifier.enumeration != null) {
+            } else if (!isTyped(b) and hasOwnKind(a)) {
                 try self.give(right, a);
                 b = a;
             }
@@ -3206,6 +3242,9 @@ const Typing = struct {
             if (b.column_type == .array) self.giveParameter(left, b);
             if (self.shared) |shared| try shared.addJoin(join, a, b);
             return joinedArray(a, b);
+        }
+        if (range_function.isRange(a) and range_function.isRange(b)) {
+            return self.missingOperator(a, "||", b);
         }
         self.noteMix(&.{ a, b, plain(.text) });
         if (self.shared) |shared| {
@@ -3250,10 +3289,14 @@ const Typing = struct {
         const call = expr.function_call;
         const trigram = trigramFunction(call.name);
         const network = network_function.signOfFunction(call.name);
-        if (trigram == null and network == null) return null;
+        const of_range = range_function.signOfFunction(call.name);
+        if (trigram == null and network == null and of_range == null) return null;
         const sides = try self.sidesOf(call.args[0], call.args[1], scope);
+        if (of_range) |sign| if (try self.rangeSignType(sign, &sides)) |target| return target;
         const own = if (network) |sign|
             try self.networkType(sign, &sides)
+        else if (trigram == null)
+            return self.missingOperator(sides.a, of_range.?, sides.b)
         else own: {
             const has_other_meaning = std.mem.eql(u8, trigram.?, "similarity_dist");
             break :own try self.trigramType(expr, trigram.?, &sides, has_other_meaning);
@@ -3308,6 +3351,64 @@ const Typing = struct {
         return plain(operator.result);
     }
 
+    /// The type of an operator with a range or a multirange at one side, or null if there is none.
+    fn rangeSignType(self: *Typing, sign: []const u8, sides: *const Sides) Error!?Target {
+        if (!range_function.isRange(sides.a) and !range_function.isRange(sides.b)) return null;
+        const own = range_function.typesOf(sign, sides.a, sides.b) orelse
+            return self.missingOperator(sides.a, sign, sides.b);
+        try self.give(sides.left, own.left);
+        try self.give(sides.right, own.right);
+        return own.result;
+    }
+
+    /// The type of `int4range(1, 5)` or `int4multirange(a, b)`.
+    fn newRange(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        const kind, const what = range_mod.Kind.find(name).?;
+        const types = try self.typesOf(args, scope);
+        const is_range = what == .range;
+        for (args, types, 0..) |arg, own, i| {
+            const is_flags = is_range and i == 2;
+            const wanted = if (is_flags)
+                plain(.text)
+            else if (is_range) kind.element() else kind.range();
+            const is_taken = if (is_flags)
+                own.column_type == .text or !isTyped(own)
+            else if (is_range)
+                range_function.takesEnd(kind, own)
+            else
+                !isTyped(own) or (own.column_type == .range and own.rangeKind() == kind);
+            if (!is_taken) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+            }
+            try self.give(arg, wanted);
+        }
+        return if (is_range) kind.range() else kind.multirange();
+    }
+
+    /// All arguments of `range_merge` and its like have the same type.
+    fn giveRanges(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        types: []const Target,
+    ) Error!void {
+        const first = for (types) |own| {
+            if (range_function.isRange(own)) break own;
+        } else unreachable; // SAFETY: `resultOf` has found one.
+        for (args, types) |arg, own| {
+            const is_other = own.column_type != first.column_type or own.isOtherOwn(first);
+            if (isTyped(own) and is_other) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+            }
+            try self.give(arg, first);
+        }
+    }
+
     fn missingOperator(self: *Typing, a: Target, sign: []const u8, b: Target) Error {
         const gpa = self.arena.allocator();
         var text: std.Io.Writer.Allocating = .init(gpa);
@@ -3325,6 +3426,7 @@ const Typing = struct {
     fn shiftType(self: *Typing, shift: *const Expr, scope: *const Scope) Error!Target {
         const sides = try self.sidesOf(shift.binary_op.left, shift.binary_op.right, scope);
         const sign = network_function.signOf(shift.binary_op.op).?;
+        if (try self.rangeSignType(sign, &sides)) |target| return target;
         if (try self.networkType(sign, &sides)) |target| return target;
         self.giveParameter(sides.right, integer);
         const target = withoutLimits(self.typeWith(sides.left, sides.a, integer));
@@ -3347,6 +3449,9 @@ const Typing = struct {
         };
         const sides = try self.sidesOf(left, right, scope);
         const a, const b = .{ sides.a, sides.b };
+        if (range_function.signOf(op)) |sign| {
+            if (try self.rangeSignType(sign, &sides)) |target| return target;
+        }
         if (network_function.signOf(op)) |sign| {
             if (try self.networkType(sign, &sides)) |target| return target;
         }
@@ -3369,7 +3474,7 @@ const Typing = struct {
             .less_than_or_equal,
             .greater_than_or_equal,
             => {
-                try checkComparable(a, b);
+                if (!areComparable(a, b)) return self.missingOperator(a, op.sign(), b);
                 self.noteMix(&.{ a, b });
                 if (try self.oneRowType(&.{ left, right }, scope)) return plain(.boolean);
                 try self.give(left, b);
@@ -3396,7 +3501,7 @@ const Typing = struct {
             .json_extract_text, .json_path_extract_text => return plain(.text),
             .json_delete_path => return plain(.jsonb),
             .json_contains, .json_contained_by => {
-                try checkComparable(a, b);
+                if (!areComparable(a, b)) return self.missingOperator(a, op.sign(), b);
                 try self.give(left, b);
                 try self.give(right, a);
                 return plain(.boolean);
@@ -3561,7 +3666,8 @@ const Typing = struct {
         for (own_types, types) |*to, each| to.* = each.column_type;
         const function = named.formFor(own_types);
         const array: Target = for (types) |each| {
-            if (each.column_type == .array and each.modifier.enumeration != null) break each;
+            if (each.column_type != .array) continue;
+            if (hasOwnKind(each)) break each;
         } else untyped;
         const known: Target = for (types) |each| {
             if (each.column_type == .array and each.modifier.element != .untyped) break each;
@@ -3575,9 +3681,13 @@ const Typing = struct {
             }
             if (isTyped(array) and (argument == .array or argument == .element)) {
                 const wanted = if (argument == .array) array else elementOf(array);
-                try checkComparable(arg_type, wanted);
-                if (isTyped(arg_type) and arg_type.column_type != wanted.column_type) {
-                    return error.NotComparable;
+                const is_other = isTyped(arg_type) and arg_type.column_type != wanted.column_type;
+                if (is_other or !areComparable(arg_type, wanted)) {
+                    // The parser makes a function of this one operator.
+                    if (std.mem.eql(u8, name, "arrayoverlap")) {
+                        return self.missingOperator(types[0], "&&", types[1]);
+                    }
+                    return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
                 }
                 try self.give(arg, wanted);
                 continue;
@@ -3604,7 +3714,7 @@ const Typing = struct {
         const has_numbers = isNumber(left.column_type) and isNumber(right.column_type) and
             left.column_type != right.column_type;
         const target = if (has_numbers or !isTyped(left)) common(left, right) else left;
-        try checkComparable(left, right);
+        if (!areComparable(left, right)) return self.missingOperator(left, "=", right);
         if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
         for (args) |arg| try self.give(arg, target);
         return notVarchar(withoutLimits(target));
@@ -3716,6 +3826,7 @@ const Typing = struct {
         const of_extension = extension.findFunction(self.source.catalog, name) catch |err|
             if (err == error.OutOfMemory) return error.OutOfMemory else null; // A call says it.
         if (of_extension) |function| return self.catalogType(function, args, scope);
+        if (range_mod.Kind.find(lower) != null) return self.newRange(lower, args, scope);
         const result = function_results.get(lower) orelse {
             return self.ownFunctionType(name, args, scope);
         };
@@ -3759,6 +3870,14 @@ const Typing = struct {
         args: []const *const Expr,
         types: []const Target,
     ) Error!Target {
+        const has_order = std.mem.eql(u8, lower, "min") or std.mem.eql(u8, lower, "max");
+        if (has_order and types.len == 1 and range_function.isRange(types[0])) {
+            return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
+        }
+        if (range_function.resultOf(lower, types)) |target| {
+            try self.giveRanges(lower, args, types);
+            return target;
+        }
         try self.giveArguments(lower, args, types);
         if (self.source.zone_use) |use| {
             const has_zone = for (types) |own| {
@@ -3851,13 +3970,21 @@ fn isTyped(target: Target) bool {
     return target.column_type != .untyped;
 }
 
+/// Whether it is an enum, a range or an array of such values. These do not tell which one.
+fn hasOwnKind(target: Target) bool {
+    return target.modifier.enumeration != null or target.rangeKind() != null;
+}
+
 /// The analyzer refuses to compare most types that have nothing in common. It does not know which
 /// enum is which, nor the elements of an array. `ARRAY['a']` has texts, as in PostgreSQL.
-fn checkComparable(a: Target, b: Target) error{NotComparable}!void {
-    if (a.isOtherEnum(b)) return error.NotComparable;
-    if (a.column_type != .array or b.column_type != .array) return;
+fn areComparable(a: Target, b: Target) bool {
+    if (a.isOtherEnum(b)) return false;
+    if (a.rangeKind()) |kind| if (b.rangeKind()) |other| {
+        if (kind != other) return false;
+    };
+    if (a.column_type != .array or b.column_type != .array) return true;
     const has_enum = a.modifier.enumeration != null or b.modifier.enumeration != null;
-    if (has_enum and a.modifier.element != b.modifier.element) return error.NotComparable;
+    return !has_enum or a.modifier.element == b.modifier.element;
 }
 
 fn isNumber(column_type: ColumnType) bool {
@@ -4135,6 +4262,8 @@ const gives_bigint: Result = .{ .plain = bigint };
 const function_results = std.StaticStringMap(Result).initComptime(.{
     // Aggregates and window functions
     .{ "any_value", .first },
+    .{ "range_agg", .first },
+    .{ "range_intersect_agg", .first },
     .{ "array_agg", .array_of_first },
     .{ "avg", .average },
     .{ "bit_and", .first },
@@ -4269,7 +4398,12 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "initcap", gives(.text) },
     .{ "left", gives(.text) },
     .{ "length", gives_integer },
+    .{ "isempty", gives(.boolean) },
     .{ "lower", gives(.text) },
+    .{ "lower_inc", gives(.boolean) },
+    .{ "lower_inf", gives(.boolean) },
+    .{ "multirange", .first },
+    .{ "range_merge", .first },
     .{ "lpad", gives(.text) },
     .{ "ltrim", gives(.text) },
     .{ "md5", gives(.text) },
@@ -4307,6 +4441,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "translate", gives(.text) },
     .{ "trim", gives(.text) },
     .{ "upper", gives(.text) },
+    .{ "upper_inc", gives(.boolean) },
+    .{ "upper_inf", gives(.boolean) },
     // Dates and times
     .{ "age", gives(.interval) },
     .{ "clock_timestamp", gives(.timestamptz) },

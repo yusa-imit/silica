@@ -285,6 +285,7 @@ too.
 | BOOLEAN | boolean | | arrays | arrays of these types |
 | DATE, TIME, TIMESTAMP | date, time, timestamp | | TSVECTOR, TSQUERY | tsvector, tsquery |
 | TIMESTAMPTZ | timestamptz | | INET, CIDR | inet, cidr |
+| INT4RANGE, TSTZRANGE, ... | the same | | INT4MULTIRANGE, ... | the same |
 
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
 always text. The time zone of a session is UTC, or the one that the program gives when it connects, as the

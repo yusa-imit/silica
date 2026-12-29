@@ -1314,6 +1314,38 @@ test "a client gets the values of a composite type as texts, and sends them so" 
     );
 }
 
+test "a client gets ranges and sends them in both forms" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER, r INT4RANGE, m NUMMULTIRANGE, a DATERANGE[])
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1, $2, $3, $4)~
+        \\D S 
+        \\B ~~~1§[1,3]§{[1.5,2)}§{"[2024-01-01,2024-01-05)",empty}~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 3904 4532 3913 ; n ; 2 ; C INSERT 0 1 ; Z I
+        \\P ~SELECT r, m, a, lower(r) FROM t WHERE r = $1~
+        \\D S 
+        \\B ~~1~#0200000004000000010000000400000004~1
+        \\D P 
+        \\E 
+        \\S
+        \\=> 1 ; t 3904 ; T r:3904 m:4532 a:3913 lower:23 ; 2 ; T r:3904:b m:4532:b a:3913:b lower
+        \\..:23:b ; D x0200000004000000010000000400000004|x000000010000001f020000000c0002000000000
+        \\..001000113880000000a00010000000000000002|x000000010000000000000f48000000020000000100000
+        \\..01102000000040000223e00000004000022420000000101|x00000001 ; C SELECT 1 ; Z I
+        \\B ~~1~#0200000004000000010000~
+        \\S
+        \\=> E 22P03 in unnamed portal parameter $1 ; Z I
+        \\P ~SELECT $1::int4multirange, $2::int4range~
+        \\B ~~1~#00000001000000110200000004000000010000000400000005§#01~
+        \\D P 
+        \\E 
+        \\S
+        \\=> 1 ; 2 ; T int4multirange:4451 int4range:3904 ; D {[1,5)}|empty ; C SELECT 1 ; Z I
+    );
+}
+
 test "a client sends the data of a COPY" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)

@@ -10,6 +10,7 @@ const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const math_function = @import("math_function.zig");
 const network_function = @import("network_function.zig");
+const range_function = @import("range_function.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
 const text_function = @import("text_function.zig");
@@ -74,6 +75,8 @@ pub const Argument = enum {
     document,
     /// INET or CIDR.
     network,
+    /// A range or a multirange.
+    range,
     /// JSONPATH.
     path,
 
@@ -81,7 +84,7 @@ pub const Argument = enum {
     /// The arrays of the call have elements of the type `element`.
     pub fn typeOfText(self: Argument, element: ColumnType) ?cast.Target {
         const column_type: ColumnType = switch (self) {
-            .any, .text, .text_or_bytes, .place_or_pattern, .zone => return null,
+            .any, .text, .text_or_bytes, .place_or_pattern, .zone, .range => return null,
             .search_config, .document => return null,
             .element => if (element == .untyped) return null else element,
             .bytes => .blob,
@@ -164,6 +167,7 @@ pub const Argument = enum {
             .search_query => own == .tsquery,
             .document => own == .text or own == .json or own == .jsonb,
             .network => own == .inet or own == .cidr,
+            .range => own == .range or own == .multirange,
             .path => own == .jsonpath,
         };
     }
@@ -221,8 +225,9 @@ pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
     array_function.functions ++ json_function.functions ++ json_path_function.functions ++
-        math_function.functions ++ network_function.functions ++ regexp_function.functions ++
-        search_function.functions ++ text_function.functions ++ time_function.functions,
+        math_function.functions ++ network_function.functions ++ range_function.functions ++
+        regexp_function.functions ++ search_function.functions ++ text_function.functions ++
+        time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

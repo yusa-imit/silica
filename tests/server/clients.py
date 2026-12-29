@@ -443,7 +443,7 @@ def check_constraint_names(server):
         pets_check = {"schema": "public", "table": "pets", "constraint": "pets_owner_check"}
         with expect_error("23514", **pets_check):
             client.query("INSERT INTO pets VALUES (0)")
-        with expect_error("42804", hint='You might need to specify "USING mail::INTEGER".'):
+        with expect_error("42804", hint='You might need to specify "USING mail::integer".'):
             client.query("ALTER TABLE people ALTER mail TYPE INTEGER")
 
 

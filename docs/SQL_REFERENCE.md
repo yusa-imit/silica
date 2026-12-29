@@ -1733,6 +1733,58 @@ INSERT INTO visits VALUES (1, '192.168.1.5'), (2, '2001:db8::1');
 SELECT id, host(ip) FROM visits WHERE ip << '192.168.0.0/16';
 ```
 
+### Range Types
+
+A range has all values between two ends, such as the time of a booking. A multirange has several ranges, in
+order and with a gap between each two.
+
+| Range | Multirange | Of |
+|-------|------------|----|
+| `INT4RANGE`, `INT8RANGE` | `INT4MULTIRANGE`, `INT8MULTIRANGE` | INTEGER, BIGINT |
+| `NUMRANGE` | `NUMMULTIRANGE` | NUMERIC |
+| `TSRANGE`, `TSTZRANGE` | `TSMULTIRANGE`, `TSTZMULTIRANGE` | TIMESTAMP, TIMESTAMPTZ |
+| `DATERANGE` | `DATEMULTIRANGE` | DATE |
+
+As a text, `[` and `]` say that the end belongs to the range, and `(` and `)` that it does not: `[1,5)` has 1, 2, 3
+and 4. Without an end, as in `[2024-01-01,)`, it goes on for ever. `empty` has no value. Whole numbers and days have
+one form, so `[1,4]` becomes `[1,5)`. A multirange is `{[1,3),[5,7)}`.
+
+```sql
+CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, during TSRANGE NOT NULL CHECK (NOT isempty(during)));
+INSERT INTO bookings VALUES
+  (1, 7, '[2024-03-01 10:00,2024-03-01 12:00)'),
+  (2, 7, tsrange('2024-03-01 14:00', '2024-03-01 15:00'));
+SELECT id FROM bookings WHERE room = 7 AND during && tsrange('2024-03-01 11:30', '2024-03-01 13:00');
+SELECT id, upper(during) - lower(during) AS length FROM bookings WHERE during @> '2024-03-01 14:30'::timestamp;
+SELECT room, range_agg(during) FROM bookings GROUP BY room;
+```
+
+Each type is also a function that makes its ranges: `int4range(1, 5)`, `int4range(1, 5, '[]')` with both ends in
+it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` takes any number of ranges.
+
+| Operator | Description |
+|----------|-------------|
+| `a @> b`, `b <@ a` | Whether `a` has the value or all of the range `b` in it |
+| `a && b` | Whether they have a value in common |
+| `a << b`, `a >> b` | Whether all of `a` is before or after `b` |
+| `a &< b`, `a &> b` | Whether `a` does not go further up, or further down, than `b` |
+| `a -\|- b` | Whether one begins where the other ends |
+| `a + b`, `a * b`, `a - b` | All of both, what both have, and what only `a` has. It is an error if two ranges give one with a gap: a multirange can have it |
+| `=`, `<>`, `<`, `>`, `<=`, `>=` | By the lower ends, and then the upper ones. `empty` is the first |
+
+| Function | Example |
+|----------|---------|
+| `lower(r)`, `upper(r)` | `upper(int4range(1, 5))` → 5. NULL if there is no such end |
+| `isempty(r)` | `isempty(int4range(3, 3))` → true |
+| `lower_inc(r)`, `upper_inc(r)` | Whether the end belongs to the range |
+| `lower_inf(r)`, `upper_inf(r)` | Whether it has no such end |
+| `range_merge(a, b)`, `range_merge(m)` | The smallest range with both, or with all of a multirange |
+| `multirange(r)`, `unnest(m)` | A multirange of one range, and the ranges of one |
+| `range_agg(r)`, `range_intersect_agg(r)` | Aggregates: all ranges as a multirange, and what all have in common |
+
+An index over a range finds equal ones and gives their order. The other operators read the whole table. `EXCLUDE`
+and `CREATE TYPE ... AS RANGE` are missing.
+
 ### JSON Types
 
 | Type | Storage | Description |
@@ -2463,6 +2515,7 @@ too many digits for the template is shown as `#`.
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 | `bit_and(expr)`, `bit_or(expr)`, `bit_xor(expr)` | Of the bits of whole numbers | `SELECT bit_or(flags) FROM users` |
 | `any_value(expr)` | One of the values that are not NULL | `SELECT any_value(name) FROM users` |
+| `range_agg(expr)`, `range_intersect_agg(expr)` | All [ranges](#range-types), or what they have in common | `SELECT range_agg(during) FROM bookings` |
 
 ### Sequence Functions
 

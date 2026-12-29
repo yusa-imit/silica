@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ObjectType = catalog.ObjectType;
+const range = @import("range.zig");
 const Target = cast.Target;
 const TypeModifier = catalog.TypeModifier;
 
@@ -43,6 +44,39 @@ pub const Type = struct {
             .array = array,
             .alignment = alignment,
         };
+    }
+
+    fn ofRange(kind: range.Kind) Type {
+        const numbers = kind.numbers();
+        const own_name = kind.name();
+        const alignment = alignmentOf(kind);
+        return .of(numbers.range, own_name, own_name, -1, 'R', numbers.ranges, alignment);
+    }
+
+    fn ofMultirange(kind: range.Kind) Type {
+        const numbers = kind.numbers();
+        const own_name = kind.multirangeName();
+        const alignment = alignmentOf(kind);
+        return .of(numbers.multirange, own_name, own_name, -1, 'R', numbers.multiranges, alignment);
+    }
+
+    fn alignmentOf(kind: range.Kind) u8 {
+        return switch (kind) {
+            .int4, .num, .date => 'i',
+            .int8, .ts, .tstz => 'd',
+        };
+    }
+
+    /// What `typtype` has: `p` for a pseudo-type, `r` for a range, `m` for a multirange, or `b`.
+    pub fn letter(self: *const Type) []const u8 {
+        if (self.isPseudo()) return "p";
+        if (!self.sharesFunctions()) return "b";
+        return if (std.mem.endsWith(u8, self.name, "multirange")) "m" else "r";
+    }
+
+    /// Whether the names of its functions are those of all such types: `range_in`.
+    pub fn sharesFunctions(self: *const Type) bool {
+        return self.category == 'R';
     }
 
     /// Whether the names of its functions have a `_` before their last word: `date_in`, `int4in`.
@@ -181,9 +215,21 @@ pub const types = [_]Type{
     .of(3614, "tsvector", "tsvector", -1, 'U', 3643, 'i'),
     .of(3615, "tsquery", "tsquery", -1, 'U', 3645, 'i'),
     .of(jsonb, "jsonb", "jsonb", -1, 'U', 3807, 'i'),
+    .ofRange(.int4),
+    .ofRange(.num),
+    .ofRange(.ts),
+    .ofRange(.tstz),
+    .ofRange(.date),
+    .ofRange(.int8),
     .of(4072, "jsonpath", "jsonpath", -1, 'U', 4073, 'i'),
     .of(4089, "regnamespace", "regnamespace", 4, 'N', 4090, 'i'),
     .of(4096, "regrole", "regrole", 4, 'N', 4097, 'i'),
+    .ofMultirange(.int4),
+    .ofMultirange(.num),
+    .ofMultirange(.ts),
+    .ofMultirange(.tstz),
+    .ofMultirange(.date),
+    .ofMultirange(.int8),
 };
 
 /// What a number stands for: a type of the list, or an array of values of one.
@@ -251,6 +297,8 @@ pub fn numberOf(target: Target) ?u32 {
         .uuid => uuid,
         .inet => inet,
         .cidr => cidr,
+        .range => if (target.rangeKind()) |kind| kind.numbers().range else null,
+        .multirange => if (target.rangeKind()) |kind| kind.numbers().multirange else null,
         .json => json,
         .jsonb => jsonb,
         .jsonpath => 4072,

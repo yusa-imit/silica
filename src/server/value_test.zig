@@ -174,6 +174,14 @@ test "the number of a type leads back to it" {
     for (std.enums.values(ColumnType)) |column_type| switch (column_type) {
         // For a client, they are texts or have no number of their own.
         .untyped, .@"enum", .citext, .record => {},
+        .range, .multirange => for (std.enums.values(silica.range.Kind)) |kind| {
+            const target = if (column_type == .range) kind.range() else kind.multirange();
+            try std.testing.expectEqual(target, value.typeOf(value.oidOf(target)));
+            try std.testing.expectEqual(kind, value.typeOf(value.oidOf(.{
+                .column_type = .array,
+                .modifier = .{ .element = column_type, .precision = target.modifier.precision },
+            })).rangeKind());
+        },
         .array => {
             const back = value.typeOf(value.oidOf(.{
                 .column_type = .array,

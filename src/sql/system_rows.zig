@@ -22,6 +22,7 @@ const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
 const Network = @import("network.zig").Network;
 const privilege = @import("privilege.zig");
+const range = @import("range.zig");
 const role_mod = @import("role.zig");
 const settings = @import("../config/parameters.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
@@ -76,6 +77,7 @@ const Rows = struct {
             .pg_policy => try self.addPolicies(),
             .pg_prepared_statements => try self.addPreparedStatements(),
             .pg_proc => try self.addFunctions(),
+            .pg_range => try self.addRanges(),
             .pg_roles => try self.addRoles(),
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
@@ -106,7 +108,6 @@ const Rows = struct {
             .pg_publication,
             .pg_publication_namespace,
             .pg_publication_rel,
-            .pg_range,
             .pg_rewrite,
             .pg_shdescription,
             .pg_statistic_ext,
@@ -818,7 +819,12 @@ const Rows = struct {
 
     fn addTypes(self: *Rows) !void {
         for (&system_types.types) |*each| {
-            const functions = system_text.ownFunctionNumber(each.name);
+            const letter = each.letter();
+            const functions = system_text.ownFunctionNumber(switch (letter[0]) {
+                'r' => "range",
+                'm' => "multirange",
+                else => each.name,
+            });
             try self.add(.pg_type, .{
                 .oid = each.number,
                 .typname = each.name,
@@ -826,7 +832,7 @@ const Rows = struct {
                 .typowner = system_catalog.owner,
                 .typlen = each.size,
                 .typbyval = each.isByValue(),
-                .typtype = if (each.isPseudo()) "p" else "b",
+                .typtype = letter,
                 .typcategory = try self.arena.dupe(u8, &.{each.category}),
                 .typispreferred = each.isPreferred(),
                 .typisdefined = true,
@@ -850,6 +856,19 @@ const Rows = struct {
             try self.addArrayType(each.array, name, schema, each.number);
         }
         for (self.snapshot.types.values()) |*own| try self.addOwnType(own);
+    }
+
+    fn addRanges(self: *Rows) !void {
+        for (std.enums.values(range.Kind)) |kind| {
+            const inner = system_types.numberOf(kind.element()).?;
+            const numbers = kind.numbers();
+            try self.add(.pg_range, .{
+                .rngtypid = numbers.range,
+                .rngsubtype = inner,
+                .rngmultitypid = numbers.multirange,
+                .rngsubopc = system_operators.numberFor(.btree, inner),
+            });
+        }
     }
 
     fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
@@ -1028,7 +1047,8 @@ const Rows = struct {
 
     fn addFunctions(self: *Rows) !void {
         for (0..system_text.own_function_count) |place| {
-            const number, const name = try system_text.ownFunctionAt(self.arena, place);
+            const number, const name = try system_text.ownFunctionAt(self.arena, place) orelse
+                continue;
             try self.add(.pg_proc, .{
                 .oid = number,
                 .proname = name,

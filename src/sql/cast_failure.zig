@@ -8,6 +8,7 @@ const Target = cast.Target;
 const catalog = @import("catalog.zig");
 const TypeModifier = catalog.TypeModifier;
 const json = @import("json.zig");
+const range = @import("range.zig");
 const reason = @import("reason.zig");
 const system_types = @import("system_types.zig");
 const Value = @import("executor.zig").Value;
@@ -174,6 +175,9 @@ pub fn typeOf(value: Value) Target {
     var target: Target = .ofValue(value);
     var number = value;
     while (number == .array and number.array.len > 0) number = number.array[0];
+    if (range.isValue(number)) {
+        if (range.kindOf(number)) |kind| target.modifier.precision = @backingInt(kind);
+    }
     if (number != .integer) return target;
     if (std.math.cast(i32, number.integer) != null) target.modifier.precision = 4;
     return target;
@@ -201,6 +205,12 @@ pub const TypeName = struct {
         const is_list = self.target.column_type == .array;
         // The texts in a list become TEXT if nothing else is known.
         if (is_list and self.target.modifier.element == .untyped) return writer.writeAll("text[]");
+        if (self.target.column_type == .range and self.target.rangeKind() == null) {
+            return writer.writeAll("anyrange");
+        }
+        if (self.target.column_type == .multirange and self.target.rangeKind() == null) {
+            return writer.writeAll("anymultirange");
+        }
         const number = system_types.numberOf(self.target) orelse system_types.unknown;
         _ = try system_types.write(writer, number, null);
     }

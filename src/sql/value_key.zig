@@ -13,6 +13,7 @@ const json = @import("json.zig");
 const letters = @import("../util/letters.zig");
 const Network = @import("network.zig").Network;
 const numeric = @import("numeric.zig");
+const Range = @import("range.zig").Range;
 const Value = executor.Value;
 
 /// Before each value. NULL comes after all others, as in ORDER BY.
@@ -59,12 +60,35 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
             std.mem.writeInt(u64, try key.addManyAsArray(gpa, 8), label.place, .big);
         },
         .jsonb => |text| try json.appendKey(gpa, key, text),
+        .range => |range| try appendRange(gpa, key, range),
+        .multirange => |ranges| {
+            for (ranges) |*range| {
+                try key.append(gpa, @backingInt(Mark.value));
+                try appendRange(gpa, key, range);
+            }
+            try key.append(gpa, @backingInt(Mark.end));
+        },
         .array, .record => {
             const elements = if (value == .array) value.array else value.record.values;
             for (elements) |element| try append(gpa, key, element);
             try key.append(gpa, @backingInt(Mark.end));
         },
     }
+}
+
+/// The empty range comes first, and the others by their lower and then by their upper ends. One
+/// without a lower end begins before all others, and one without an upper end goes on behind them.
+fn appendRange(gpa: Allocator, key: *std.ArrayList(u8), range: *const Range) Allocator.Error!void {
+    try key.append(gpa, @intFromBool(!range.is_empty));
+    if (range.is_empty) return;
+    if (range.lower == .null_value) {
+        try key.append(gpa, 0);
+    } else {
+        try append(gpa, key, range.lower);
+        try key.append(gpa, @intFromBool(!range.has_lower));
+    }
+    try append(gpa, key, range.upper);
+    if (range.upper != .null_value) try key.append(gpa, @intFromBool(range.has_upper));
 }
 
 /// Big-endian, with the negative numbers before the others.
@@ -169,7 +193,31 @@ test "keys have the order of the values" {
         interval(-1, 0, 0), interval(0, 1, 0), interval(0, 0, std.time.us_per_day),
         interval(0, 30, 0), interval(1, 0, 0),
     };
+    const whole = &Range{};
+    const below = &Range{ .upper = .{ .integer = 3 } };
+    const one: Value = .{ .integer = 1 };
+    const small = &Range{ .lower = one, .has_lower = true, .upper = .{ .integer = 3 } };
+    const above = &Range{ .lower = one, .has_lower = true };
+    const behind = &Range{ .lower = one, .upper = .{ .integer = 3 }, .has_upper = true };
+    const ranges = [_]Value{
+        .{ .range = &.empty },
+        .{ .range = below },
+        .{ .range = whole },
+        .{ .range = small },
+        .{ .range = behind },
+        .{ .range = above },
+    };
+    const multiranges = [_]Value{
+        .{ .multirange = &.{} },
+        .{ .multirange = below[0..1] },
+        .{ .multirange = whole[0..1] },
+        .{ .multirange = small[0..1] },
+        .{ .multirange = &.{ small.*, .{ .lower = .{ .integer = 5 }, .has_lower = true } } },
+        .{ .multirange = above[0..1] },
+    };
     const lists = [_][]const Value{
+        &ranges,
+        &multiranges,
         &numbers,
         &reals,
         &texts,

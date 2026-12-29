@@ -22,6 +22,7 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const numeric = @import("numeric.zig");
 const planner = @import("planner.zig");
+const range_mod = @import("range.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
@@ -90,6 +91,23 @@ pub const Accumulator = struct {
             .bit_xor => self.bits = try integerOf(args[0]) ^ (self.bits orelse 0),
             .any_value => if (self.best == .null_value) {
                 self.best = try args[0].dupe(self.gpa);
+            },
+            .range_agg => {
+                if (!range_mod.isValue(args[0])) return error.TypeError;
+                const parts = range_mod.partsOf(args[0]);
+                try self.elements.ensureUnusedCapacity(self.gpa, parts.len);
+                for (parts) |*part| {
+                    self.elements.appendAssumeCapacity(.{ .range = try part.dupe(self.gpa) });
+                }
+            },
+            .range_intersect_agg => {
+                if (!range_mod.isValue(args[0])) return error.TypeError;
+                const shared = if (self.best == .null_value)
+                    try args[0].dupe(self.gpa)
+                else
+                    try range_mod.combined(self.gpa, .shared, self.best, args[0]);
+                self.best.free(self.gpa);
+                self.best = shared;
             },
             .array_agg => {
                 const first = if (self.elements.items.len > 0) self.elements.items[0] else null;
@@ -189,7 +207,13 @@ pub const Accumulator = struct {
             .count, .count_star, .regr_count => .{ .integer = self.count },
             .sum => self.sum.total(),
             .avg => self.sum.average(self.count),
-            .min, .max, .any_value => try self.best.dupe(self.gpa),
+            .min, .max, .any_value, .range_intersect_agg => try self.best.dupe(self.gpa),
+            .range_agg => {
+                const ranges = try self.gpa.alloc(range_mod.Range, self.elements.items.len);
+                defer self.gpa.free(ranges);
+                for (ranges, self.elements.items) |*to, element| to.* = element.range.*;
+                return .{ .multirange = try range_mod.joined(self.gpa, ranges) };
+            },
             .bool_and, .bool_or, .every => .{ .boolean = self.truth.? },
             .bit_and, .bit_or, .bit_xor => .{ .integer = self.bits.? },
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),

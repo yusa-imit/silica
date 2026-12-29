@@ -130,6 +130,9 @@ pub const ColumnType = enum(u8) {
     citext = 0x18,
     /// A path into JSON, as `json_path.zig` writes it.
     jsonpath = 0x19,
+    /// The precision of the modifier is a `range.Kind`, which says what is between the ends.
+    range = 0x1B, // In the records of tables, 0x1A is a `record`.
+    multirange = 0x1C,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -185,6 +188,8 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_jsonpath => .jsonpath,
         .type_tsvector => .tsvector,
         .type_tsquery => .tsquery,
+        .type_range => .range,
+        .type_multirange => .multirange,
         .type_enum => .@"enum",
         .type_composite => .record,
     };

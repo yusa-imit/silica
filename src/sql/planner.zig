@@ -48,6 +48,8 @@ pub const ValueType = enum {
     uuid,
     inet,
     cidr,
+    range,
+    multirange,
     citext,
     array,
     json,
@@ -75,6 +77,8 @@ pub const ValueType = enum {
             .uuid => .uuid,
             .inet => .inet,
             .cidr => .cidr,
+            .range => .range,
+            .multirange => .multirange,
             .citext => .citext,
             .array => .array,
             .json => .json,
@@ -104,6 +108,8 @@ pub const ValueType = enum {
             .uuid => .uuid,
             .inet => .inet,
             .cidr => .cidr,
+            .range => .range,
+            .multirange => .multirange,
             .citext => .citext,
             .array => .array,
             .json => .json,
@@ -152,6 +158,8 @@ pub const AggFunc = enum {
     bit_or,
     bit_xor,
     any_value,
+    range_agg,
+    range_intersect_agg,
     var_pop,
     var_samp,
     variance,
@@ -607,7 +615,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .jsonpath => 4072,
         .tsvector => 3614, // TSVECTOR
         .tsquery => 3615, // TSQUERY
-        .@"enum", .citext => 25, // A client sees a text.
+        .@"enum", .citext, .range, .multirange => 25, // A client sees a text.
         .untyped => 25, // default to TEXT
     };
 }
@@ -1537,6 +1545,8 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
     .{ "bit_or", .bit_or },
     .{ "bit_xor", .bit_xor },
     .{ "any_value", .any_value },
+    .{ "range_agg", .range_agg },
+    .{ "range_intersect_agg", .range_intersect_agg },
     .{ "var_pop", .var_pop },
     .{ "var_samp", .var_samp },
     .{ "variance", .variance },
@@ -1568,7 +1578,7 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
 
 /// The aggregate with this name, in any case.
 pub fn aggFuncFromName(name: []const u8) ?AggFunc {
-    var buffer: [16]u8 = undefined;
+    var buffer: [20]u8 = undefined;
     comptime std.debug.assert(agg_func_names.max_len <= buffer.len);
     if (name.len > buffer.len) return null;
     return agg_func_names.get(std.ascii.lowerString(&buffer, name));

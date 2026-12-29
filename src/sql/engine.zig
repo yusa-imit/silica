@@ -8427,10 +8427,6 @@ pub const Database = struct {
                 self.detail.rename(err, EngineError.TypeMismatch);
                 return EngineError.TypeMismatch;
             },
-            error.NotComparable => {
-                const text = "cannot compare values of an enum with values of another type";
-                return self.refuse("42883", "", text, .{});
-            },
             error.InvalidSearchText => EngineError.InvalidSearchText,
             error.InvalidValue => EngineError.InvalidValue,
             error.ValueOutOfRange => EngineError.ValueOutOfRange,

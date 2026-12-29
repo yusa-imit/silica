@@ -13,6 +13,7 @@ const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
 const regexp_function = @import("regexp_function.zig");
+const range_function = @import("range_function.zig");
 const search_function = @import("search_function.zig");
 const text_hash = @import("text_hash.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -63,7 +64,7 @@ pub const functions = [_]Entry{
         .call = length,
         .others = &.{search_function.length},
     } },
-    .{ "lower", fixed(&.{.text}, lower) },
+    .{ "lower", withRange(fixed(&.{.text}, lower), range_function.lower) },
     .{ "like_escape", fixed(&.{ .text, .text }, likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
     .{ "ltrim", optional(&.{ .text, .text }, 1, trimStart) },
@@ -112,13 +113,19 @@ pub const functions = [_]Entry{
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
     .{ "trim", optional(&.{ .text, .text }, 1, trimBoth) },
     .{ "unistr", fixed(&.{.text}, unescaped) },
-    .{ "upper", fixed(&.{.text}, upper) },
+    .{ "upper", withRange(fixed(&.{.text}, upper), range_function.upper) },
 };
 
 const Call = fn (Allocator, []const Value) Error!Value;
 
 fn fixed(comptime arguments: []const Argument, comptime call: Call) Function {
     return .{ .arguments = arguments, .required = arguments.len, .call = call };
+}
+
+fn withRange(comptime function: Function, comptime of_range: Function) Function {
+    var result = function;
+    result.others = &.{of_range};
+    return result;
 }
 
 fn optional(

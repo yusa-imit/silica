@@ -28,6 +28,8 @@ const maintenance = @import("maintenance.zig");
 const json_fields = @import("json_fields.zig");
 const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
+const range_function = @import("range_function.zig");
+const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
@@ -3459,7 +3461,10 @@ pub const Parser = struct {
             .type_name
         else if (std.mem.eql(u8, name, "regconfig") or std.mem.eql(u8, name, "regdictionary"))
             .type_text // The functions of full-text search take the name.
-        else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
+        else if (range_mod.Kind.find(name)) |found| range: {
+            modifier.precision = @backingInt(found[0]);
+            break :range if (found[1] == .range) .type_range else .type_multirange;
+        } else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
             modifier.precision = @backingInt(object);
             break :object .type_object;
         } else return null;
@@ -3514,8 +3519,7 @@ pub const Parser = struct {
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
         const names = "timetz money bit varbit xml xid pg_lsn regoperator " ++
-            "macaddr macaddr8 point line lseg box path polygon circle " ++
-            "int4range int8range numrange daterange tsrange tstzrange void record";
+            "macaddr macaddr8 point line lseg box path polygon circle void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
         while (words.next()) |word| pairs = pairs ++ .{.{word}};
@@ -6825,6 +6829,7 @@ pub const Parser = struct {
                 .followed_by => "tsquery_phrase",
                 .trigram_operator => trigram_function.functionOf(self.lexeme(self.peek())),
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
+                .range_operator => range_function.functionOf(self.lexeme(self.peek())),
                 .path_exists => json_path_function.exists_operator,
                 else => null,
             };
@@ -7466,6 +7471,15 @@ pub const Parser = struct {
                 .expr = call_args[0],
                 .target_type = data_type,
                 .function = name,
+            } });
+        };
+        const is_text = call_args.len == 1 and call_args[0].* == .string_literal;
+        if (is_text and is_plain) if (range_mod.Kind.find(name)) |found| {
+            const is_range = found[1] == .range;
+            return self.arena.create(ast.Expr, .{ .cast = .{
+                .expr = call_args[0],
+                .target_type = if (is_range) .type_range else .type_multirange,
+                .modifier = .{ .precision = @backingInt(found[0]) },
             } });
         };
         const call = try set_function.standardCall(a, .{ .name = name, .args = call_args });
@@ -8182,7 +8196,8 @@ pub const Parser = struct {
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
-            .trigram_operator, .network_operator, .path_exists => precedence.other,
+            .trigram_operator, .network_operator => precedence.other,
+            .range_operator, .path_exists => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))
                 precedence.zone

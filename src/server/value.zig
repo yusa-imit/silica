@@ -16,6 +16,8 @@ const Place = silica.hidden_column.Place;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Network = silica.network.Network;
+const range_mod = silica.range;
+const Range = range_mod.Range;
 const Value = silica.executor.Value;
 const ColumnType = @FieldType(Target, "column_type");
 
@@ -68,7 +70,21 @@ pub const oid = struct {
 };
 
 /// The arrays that a client can send or get, with the types of their elements.
-const arrays = [_]struct { array: i32, element: i32 }{
+const arrays = base_arrays ++ arraysOfRanges();
+
+const ArrayType = struct { array: i32, element: i32 };
+
+fn arraysOfRanges() [2 * std.enums.values(range_mod.Kind).len]ArrayType {
+    var result: [2 * std.enums.values(range_mod.Kind).len]ArrayType = undefined;
+    for (std.enums.values(range_mod.Kind), 0..) |kind, i| {
+        const numbers = kind.numbers();
+        result[2 * i] = .{ .array = numbers.ranges, .element = numbers.range };
+        result[2 * i + 1] = .{ .array = numbers.multiranges, .element = numbers.multirange };
+    }
+    return result;
+}
+
+const base_arrays = [_]ArrayType{
     .{ .array = 1000, .element = oid.boolean },
     .{ .array = 1001, .element = oid.bytea },
     .{ .array = 1016, .element = oid.int8 },
@@ -134,6 +150,7 @@ pub fn oidOf(target: Target) i32 {
         .uuid => oid.uuid,
         .inet => oid.inet,
         .cidr => oid.cidr,
+        .range, .multirange => @intCast(silica.system_types.numberOf(target) orelse oid.text),
         .json => oid.json,
         .jsonb => oid.jsonb,
         .jsonpath => oid.jsonpath,
@@ -157,6 +174,7 @@ pub fn typeOf(type_oid: i32) Target {
         array.modifier.element = element.column_type;
         return array;
     };
+    if (rangeOf(type_oid)) |target| return target;
     switch (type_oid) {
         oid.int2 => return .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
         oid.int4 => return .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
@@ -196,6 +214,14 @@ pub fn typeOf(type_oid: i32) Target {
         oid.tsquery => .tsquery,
         else => .untyped,
     } };
+}
+
+fn rangeOf(type_oid: i32) ?Target {
+    return for (std.enums.values(range_mod.Kind)) |kind| {
+        const numbers = kind.numbers();
+        if (type_oid == numbers.range) break kind.range();
+        if (type_oid == numbers.multirange) break kind.multirange();
+    } else null;
 }
 
 fn objectTarget(object: ObjectType) Target {
@@ -333,6 +359,14 @@ fn writeBinary(
         },
         .numeric => |numeric| try writeNumeric(writer, numeric),
         .uuid => |bytes| try writer.writeAll(&bytes),
+        .range => |range| try writeRange(arena, writer, range, target),
+        .multirange => |ranges| {
+            const kind = target.rangeKind() orelse return error.UnsupportedBinaryType;
+            try writer.writeInt(i32, @intCast(ranges.len), .big);
+            for (ranges) |*range| {
+                try writeField(arena, writer, .{ .range = range }, kind.range());
+            }
+        },
         .inet, .cidr => |network| try writeNetwork(writer, network, value == .cidr),
         .array => |elements| try writeArray(arena, writer, elements, target),
         .record => |record| {
@@ -342,6 +376,36 @@ fn writeBinary(
             try writer.writeAll(try textOf(arena, value));
         },
         .tsvector, .tsquery => return error.UnsupportedBinaryType,
+    }
+}
+
+/// What the first byte of a range says of it.
+const RangeFlags = packed struct(u8) {
+    is_empty: bool = false,
+    has_lower: bool = false,
+    has_upper: bool = false,
+    is_open_below: bool = false,
+    is_open_above: bool = false,
+    unused: u3 = 0,
+};
+
+/// The flags, and the ends that there are, each with its length before it.
+fn writeRange(
+    arena: Allocator,
+    writer: *std.Io.Writer,
+    range: *const Range,
+    target: Target,
+) WriteError!void {
+    const kind = target.rangeKind() orelse return error.UnsupportedBinaryType;
+    if (range.is_empty) return writer.writeByte(@bitCast(RangeFlags{ .is_empty = true }));
+    try writer.writeByte(@bitCast(RangeFlags{
+        .has_lower = range.has_lower,
+        .has_upper = range.has_upper,
+        .is_open_below = range.lower == .null_value,
+        .is_open_above = range.upper == .null_value,
+    }));
+    for ([_]Value{ range.lower, range.upper }) |end| {
+        if (end != .null_value) try writeField(arena, writer, end, kind.element());
     }
 }
 
@@ -452,11 +516,21 @@ fn writeElements(
             try writeElements(arena, writer, value.array, element);
             continue;
         }
-        var bytes: std.Io.Writer.Allocating = .init(arena);
-        try writeBinary(arena, &bytes.writer, value, element);
-        try writer.writeInt(i32, @intCast(bytes.written().len), .big);
-        try writer.writeAll(bytes.written());
+        try writeField(arena, writer, value, element);
     }
+}
+
+/// The value with its length before it.
+fn writeField(
+    arena: Allocator,
+    writer: *std.Io.Writer,
+    value: Value,
+    target: Target,
+) WriteError!void {
+    var bytes: std.Io.Writer.Allocating = .init(arena);
+    try writeBinary(arena, &bytes.writer, value, target);
+    try writer.writeInt(i32, @intCast(bytes.written().len), .big);
+    try writer.writeAll(bytes.written());
 }
 
 fn writeRecord(
@@ -472,10 +546,7 @@ fn writeRecord(
             try writer.writeInt(i32, -1, .big);
             continue;
         }
-        var bytes: std.Io.Writer.Allocating = .init(arena);
-        try writeBinary(arena, &bytes.writer, field, target);
-        try writer.writeInt(i32, @intCast(bytes.written().len), .big);
-        try writer.writeAll(bytes.written());
+        try writeField(arena, writer, field, target);
     }
 }
 
@@ -496,6 +567,11 @@ pub fn decode(arena: Allocator, bytes: []const u8, type_oid: i32, format: Format
 
 fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
     for (arrays) |pair| if (pair.array == type_oid) return readArray(arena, bytes, pair.element);
+    if (rangeOf(type_oid)) |target| {
+        if (target.column_type == .multirange) return readRanges(arena, bytes, target);
+        const range = try readRange(arena, bytes, target);
+        return .{ .range = try range.dupe(arena) };
+    }
     return switch (type_oid) {
         oid.int2 => .{ .integer = try readInt(i16, bytes) },
         oid.int4 => .{ .integer = try readInt(i32, bytes) },
@@ -556,6 +632,42 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.numeric => .{ .numeric = try readNumeric(bytes) },
         else => error.UnsupportedBinaryType,
     };
+}
+
+fn readRange(arena: Allocator, bytes: []const u8, target: Target) Error!Range {
+    const kind = target.rangeKind().?;
+    if (bytes.len == 0) return invalid;
+    const flags: RangeFlags = @bitCast(bytes[0]);
+    if (flags.is_empty) return .empty;
+    var range: Range = .{ .has_lower = flags.has_lower, .has_upper = flags.has_upper };
+    var reader: std.Io.Reader = .fixed(bytes[1..]);
+    const element_oid = oidOf(kind.element());
+    if (!flags.is_open_below) range.lower = try readField(arena, &reader, element_oid);
+    if (!flags.is_open_above) range.upper = try readField(arena, &reader, element_oid);
+    if (reader.bufferedLen() > 0) return invalid;
+    return .init(kind, range);
+}
+
+fn readRanges(arena: Allocator, bytes: []const u8, target: Target) Error!Value {
+    var reader: std.Io.Reader = .fixed(bytes);
+    const count = reader.takeInt(i32, .big) catch return invalid;
+    // Each range has its length and its flags.
+    if (count < 0 or count > bytes.len / 5) return invalid;
+    const ranges = try arena.alloc(Range, @intCast(count));
+    for (ranges) |*range| {
+        const length = reader.takeInt(u32, .big) catch return invalid;
+        const own_bytes = reader.take(length) catch return invalid;
+        range.* = try readRange(arena, own_bytes, target);
+    }
+    if (reader.bufferedLen() > 0) return invalid;
+    return .{ .multirange = try range_mod.joined(arena, ranges) };
+}
+
+/// A value with its length before it, which cannot be NULL.
+fn readField(arena: Allocator, reader: *std.Io.Reader, type_oid: i32) Error!Value {
+    const length = reader.takeInt(u32, .big) catch return invalid;
+    const bytes = reader.take(length) catch return invalid;
+    return readBinary(arena, bytes, type_oid);
 }
 
 fn checkedText(bytes: []const u8) error{InvalidEncoding}![]const u8 {

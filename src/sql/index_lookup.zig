@@ -525,6 +525,8 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
             return if (own == .text) .{ .citext = own.text } else null;
         },
         .@"enum" => return if (constant == .@"enum") constant else null,
+        .range => return if (constant == .range) constant else null,
+        .multirange => return if (constant == .multirange) constant else null,
         // A number that is too large for the column is in no row, and so not in the index either.
         .integer => if (constant == .integer) return constant,
         // These need memory for their value.

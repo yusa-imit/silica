@@ -483,3 +483,39 @@ test "a join in parentheses with a name" {
 test "functions of a row in the way of a column" {
     try expectAnswers("row_call");
 }
+
+test "texts, ends and constructors of ranges" {
+    try expectAnswers("range_value");
+}
+
+test "operators of ranges" {
+    try expectAnswers("range_operator");
+}
+
+test "multiranges and the aggregates of ranges" {
+    try expectAnswers("multirange");
+}
+
+test "columns, domains and functions with ranges" {
+    try expectAnswers("range_column");
+}
+
+test "queries over ranges" {
+    try expectAnswers("range_query");
+}
+
+test "arrays of ranges" {
+    try expectAnswers("range_array");
+}
+
+test "ranges beside values of other types" {
+    try expectAnswers("range_mismatch");
+}
+
+test "enums beside values of other types" {
+    try expectAnswers("enum_mismatch");
+}
+
+test "ranges without an end, in other forms and in order" {
+    try expectAnswers("range_text");
+}

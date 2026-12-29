@@ -11,6 +11,7 @@ const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
 const joining = @import("joining.zig");
 const network_function = @import("network_function.zig");
+const range_function = @import("range_function.zig");
 const reason = @import("reason.zig");
 const search_function = @import("search_function.zig");
 const Argument = function_mod.Argument;
@@ -40,7 +41,7 @@ pub const functions = [_]Entry{
             .required = 2,
             .call = overlaps,
             // `&&` stands between queries too.
-            .others = &.{ search_function.both, network_function.both },
+            .others = &.{ search_function.both, network_function.both, range_function.both },
         },
     },
     .{ "trim_array", strict(&.{ .array, .integer }, 2, trim) },

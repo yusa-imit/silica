@@ -21,6 +21,7 @@ const json_path = @import("json_path.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
 const Place = @import("hidden_column.zig").Place;
+const range_mod = @import("range.zig");
 const reason = @import("reason.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
@@ -77,15 +78,18 @@ pub const Target = struct {
             .modifier = .{
                 .element = dataType(target.modifier.element, target.modifier),
                 .length = target.modifier.length,
-                .precision = if (target.hasNamedPrecision() and target.objectType() == null)
-                    0
-                else
-                    target.modifier.precision,
+                .precision = if (target.saysAll()) 0 else target.modifier.precision,
                 .scale = target.modifier.scale,
                 .enumeration = target.modifier.enumeration,
                 .composite = target.modifier.composite,
             },
         };
+    }
+
+    /// Whether the name of the type in a statement stands for the precision.
+    fn saysAll(target: Target) bool {
+        const has_number = target.objectType() != null or target.rangeKind() != null;
+        return target.hasNamedPrecision() and !has_number;
     }
 
     /// The type of the elements of an array.
@@ -113,6 +117,7 @@ pub const Target = struct {
 
     /// As `isOtherEnum`, also for the types of rows. These can be compared all the same.
     pub fn isOtherOwn(a: Target, b: Target) bool {
+        if (a.rangeKind()) |kind| if (b.rangeKind()) |other| return kind != other;
         const left = a.modifier.composite orelse return a.isOtherEnum(b);
         const right = b.modifier.composite orelse return false;
         return !std.mem.eql(u8, left.name, right.name);
@@ -125,11 +130,20 @@ pub const Target = struct {
 
     /// Whether the precision is no limit, but says which type it is, or its elements are.
     pub fn hasNamedPrecision(target: Target) bool {
-        const inner = if (target.column_type == .array)
-            target.modifier.element
-        else
-            target.column_type;
-        return inner == .integer or inner == .text or inner == .real;
+        const inner = target.innerType();
+        return inner == .integer or inner == .text or inner == .real or
+            inner == .range or inner == .multirange;
+    }
+
+    fn innerType(target: Target) ColumnType {
+        return if (target.column_type == .array) target.modifier.element else target.column_type;
+    }
+
+    /// The kind of a range, of a multirange or of the elements of an array of them.
+    pub fn rangeKind(target: Target) ?range_mod.Kind {
+        const inner = target.innerType();
+        if (inner != .range and inner != .multirange) return null;
+        return .of(target.modifier.precision);
     }
 
     /// Whether it is a CHAR or an array of them. These have no spaces at the end here, and get
@@ -242,6 +256,14 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
             .text => |text| try parseUuid(text),
             else => return Error.TypeError,
         } },
+        .range => .{
+            .range = try range_mod.convert(gpa, value, target.rangeKind() orelse
+                return Error.TypeError),
+        },
+        .multirange => .{
+            .multirange = try range_mod.convertAll(gpa, value, target.rangeKind() orelse
+                return Error.TypeError),
+        },
         .inet => .{ .inet = switch (value) {
             .inet, .cidr => |network| network,
             .text => |text| Network.parseInet(text) catch return Error.InvalidValue,
@@ -401,6 +423,8 @@ pub fn typeOf(value: Value) ColumnType {
         .uuid => .uuid,
         .inet => .inet,
         .cidr => .cidr,
+        .range => .range,
+        .multirange => .multirange,
         .citext => .citext,
         .array => .array,
         .tsvector => .tsvector,
@@ -1544,6 +1568,8 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .inet, .cidr => |v| network_mod.format(gpa, v, if (value == .cidr) .always else .if_needed),
         .array => |v| formatArray(gpa, v),
         .record => |v| record_mod.format(gpa, v),
+        .range => |v| range_mod.format(gpa, v),
+        .multirange => |v| range_mod.formatAll(gpa, v),
     };
 }
 
@@ -1732,7 +1758,7 @@ pub fn variableToExpr(
 }
 
 /// An expression that has the value, and the type of it. The label of an enum is a text that takes
-/// its type from its place, as an array does.
+/// its type from its place, as an array and a range do.
 pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
     const target: ast.DataType = switch (value) {
         .integer => |integer| return .{ .integer_literal = integer },
@@ -1752,6 +1778,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
             return .{ .record = .{ .names = record.names, .values = values } };
         },
         .@"enum" => |label| return .{ .string_literal = label.text },
+        .range, .multirange => return .{ .string_literal = try format(arena, value) },
         .text => .type_text,
         .json => .type_json,
         .jsonpath => .type_jsonpath,
