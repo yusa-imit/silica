@@ -174,7 +174,7 @@ fn describeServerError(err: anyerror) []const u8 {
 /// The one of `init` looks for mistakes in the use of memory and asks the operating system for each
 /// page, which takes a large part of the time of a statement.
 fn allocatorOf(init: std.process.Init) std.mem.Allocator {
-    return if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
+    return if (builtin.mode == .debug) init.gpa else silica.slab_allocator.ofProgram();
 }
 
 /// stdout and stderr can be one file, and one that others write to. So their writers are streaming:

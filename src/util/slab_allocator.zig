@@ -1,0 +1,237 @@
+//! The allocator of the program: small pieces of memory from slabs of 64 KB, larger ones from the
+//! operating system.
+//!
+//! It is made like `std.heap.SmpAllocator`: the state is in shards, and each thread stays with one
+//! of them, so that threads seldom wait for each other. That one goes on to the next shard for
+//! good when its own has no memory of a size left. So a loop can end up getting memory from one
+//! shard and giving it back to another, where nobody looks for it, and maps new slabs forever: a
+//! join that needed 16 MB got 300 bytes more for every row. Here a thread changes its shard only if
+//! another thread is in the way, and before it maps a slab, it takes what the other shards have
+//! free.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
+const assert = std.debug.assert;
+const PageAllocator = std.heap.PageAllocator;
+
+/// Of the last allocator that the thread has used. Each one has a shard with this number, or one
+/// for the rest of a division.
+threadlocal var shard_index: u32 = 0;
+
+const slab_size: usize = @max(std.heap.page_size_max, 64 * 1024);
+/// A free piece has the address of the next one in it.
+const class_min = std.math.log2(@sizeOf(usize));
+const class_count = std.math.log2(slab_size) - class_min;
+
+pub const Shard = struct {
+    /// Two shards have no cache line in common.
+    _: void align(std.atomic.cache_line) = {},
+    mutex: std.atomic.Mutex = .unlocked,
+    /// For each class, the next piece of its last slab that nobody has had. At the end of a slab if
+    /// there is none.
+    next_addresses: [class_count]usize = @splat(0),
+    /// For each class, the first free piece, or 0.
+    free_addresses: [class_count]usize = @splat(0),
+};
+
+const shard_count_max = 128;
+var global_shards: [shard_count_max]Shard = @splat(.{});
+var global: SlabAllocator = .{ .shards = &.{} };
+
+/// The one for the whole program. Call this before there is a second thread.
+pub fn ofProgram() Allocator {
+    if (global.shards.len == 0) {
+        const cpu_count = std.Thread.getCpuCount() catch shard_count_max;
+        global.shards = global_shards[0..std.math.clamp(cpu_count, 1, shard_count_max)];
+    }
+    return global.allocator();
+}
+
+/// The size of a piece is a power of two. That of class 0 has room for an address.
+fn classOf(size: usize, alignment: Alignment) usize {
+    const bits = @bitSizeOf(usize) - @clz(size - 1);
+    return @max(bits, @backingInt(alignment), class_min) - class_min;
+}
+
+pub const SlabAllocator = struct {
+    shards: []Shard,
+    /// How many slabs have been mapped. They are never given back.
+    slab_count: std.atomic.Value(usize) = .init(0),
+
+    pub fn allocator(self: *SlabAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn lockShard(self: *SlabAllocator) *Shard {
+        var index = shard_index % self.shards.len;
+        while (!self.shards[index].mutex.tryLock()) index = (index + 1) % self.shards.len;
+        shard_index = @intCast(index);
+        return &self.shards[index];
+    }
+
+    fn alloc(context: *anyopaque, size: usize, alignment: Alignment, _: usize) ?[*]u8 {
+        const self: *SlabAllocator = @ptrCast(@alignCast(context));
+        const class = classOf(size, alignment);
+        if (class >= class_count) return PageAllocator.map(size, alignment);
+
+        const shard = self.lockShard();
+        defer shard.mutex.unlock();
+        if (shard.free_addresses[class] == 0) {
+            const next = shard.next_addresses[class];
+            if (next % slab_size != 0) {
+                shard.next_addresses[class] = next + (@as(usize, 1) << @intCast(class + class_min));
+                return @ptrFromInt(next);
+            }
+            shard.free_addresses[class] = self.takeFromOthers(shard, class);
+        }
+        const address = shard.free_addresses[class];
+        if (address == 0) return self.mapSlab(shard, class);
+        const first: *const usize = @ptrFromInt(address);
+        shard.free_addresses[class] = first.*;
+        return @ptrFromInt(address);
+    }
+
+    /// All free pieces that one of the other shards has, or 0.
+    fn takeFromOthers(self: *SlabAllocator, own: *const Shard, class: usize) usize {
+        @branchHint(.unlikely);
+        for (self.shards) |*shard| {
+            if (shard == own or !shard.mutex.tryLock()) continue;
+            defer shard.mutex.unlock();
+            const address = shard.free_addresses[class];
+            shard.free_addresses[class] = 0;
+            if (address != 0) return address;
+        }
+        return 0;
+    }
+
+    fn mapSlab(self: *SlabAllocator, shard: *Shard, class: usize) ?[*]u8 {
+        @branchHint(.unlikely);
+        // The address of a slab is a multiple of its size, which shows where it ends.
+        const slab = PageAllocator.map(slab_size, .fromByteUnits(slab_size)) orelse return null;
+        _ = self.slab_count.fetchAdd(1, .monotonic);
+        shard.next_addresses[class] = @intFromPtr(slab) + (@as(usize, 1) << @intCast(class + class_min));
+        return slab;
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: Alignment, new_size: usize, _: usize) bool {
+        const class = classOf(memory.len, alignment);
+        const new_class = classOf(new_size, alignment);
+        if (class < class_count) return new_class == class;
+        if (new_class < class_count) return false;
+        return PageAllocator.realloc(memory, alignment, new_size, false) != null;
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, new_size: usize, _: usize) ?[*]u8 {
+        const class = classOf(memory.len, alignment);
+        const new_class = classOf(new_size, alignment);
+        if (class < class_count) return if (new_class == class) memory.ptr else null;
+        if (new_class < class_count) return null;
+        return PageAllocator.realloc(memory, alignment, new_size, true);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: Alignment, _: usize) void {
+        const self: *SlabAllocator = @ptrCast(@alignCast(context));
+        const class = classOf(memory.len, alignment);
+        if (class >= class_count) return PageAllocator.unmap(@alignCast(memory));
+        const first: *usize = @ptrCast(@alignCast(memory.ptr));
+        const shard = self.lockShard();
+        defer shard.mutex.unlock();
+        first.* = shard.free_addresses[class];
+        shard.free_addresses[class] = @intFromPtr(first);
+    }
+};
+
+const testing = std.testing;
+
+fn testInstance(shards: []Shard) SlabAllocator {
+    for (shards) |*shard| shard.* = .{};
+    return .{ .shards = shards };
+}
+
+test "SlabAllocator: what each allocator has to do" {
+    var shards: [3]Shard = undefined;
+    var instance = testInstance(&shards);
+    const gpa = instance.allocator();
+    try std.heap.testAllocator(gpa);
+    try std.heap.testAllocatorAligned(gpa);
+    try std.heap.testAllocatorLargeAlignment(gpa);
+    try std.heap.testAllocatorAlignedShrink(gpa);
+}
+
+test "SlabAllocator: pieces do not overlap" {
+    var shards: [2]Shard = undefined;
+    var instance = testInstance(&shards);
+    const gpa = instance.allocator();
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    var pieces: [200][]u8 = @splat(&.{});
+    defer for (pieces) |piece| gpa.free(piece);
+    for (0..20_000) |i| {
+        const slot = random.uintLessThan(usize, pieces.len);
+        const old = pieces[slot];
+        try testing.expect(std.mem.allEqual(u8, old, @truncate(slot)));
+        gpa.free(old);
+        pieces[slot] = &.{};
+        const size_max = @as(usize, 1) << random.intRangeAtMost(u6, 0, if (i % 100 == 0) 18 else 11);
+        pieces[slot] = try gpa.alloc(u8, random.intRangeAtMost(usize, 1, size_max));
+        @memset(pieces[slot], @truncate(slot));
+    }
+}
+
+test "SlabAllocator: memory that comes back to another shard is used again" {
+    var shards: [2]Shard = undefined;
+    var instance = testInstance(&shards);
+    const gpa = instance.allocator();
+    for (0..5000) |_| {
+        shard_index = 0;
+        const piece = try gpa.alloc(u8, 200);
+        // As if another thread had been in the way.
+        shard_index = 1;
+        gpa.free(piece);
+    }
+    try testing.expectEqual(1, instance.slab_count.raw);
+}
+
+test "SlabAllocator: one thread gives back what another one gets" {
+    const Queue = struct {
+        items: [64]std.atomic.Value(usize) = @splat(.init(0)),
+
+        const count = 20_000;
+        const size = 100;
+
+        fn give(queue: *@This(), gpa: Allocator, is_full: *bool) void {
+            for (0..count) |i| {
+                const piece = gpa.alloc(u8, size) catch {
+                    is_full.* = true;
+                    return;
+                };
+                @memset(piece, @truncate(i));
+                const item = &queue.items[i % queue.items.len];
+                while (item.load(.acquire) != 0) std.Thread.yield() catch {};
+                item.store(@intFromPtr(piece.ptr), .release);
+            }
+        }
+    };
+    var shards: [2]Shard = undefined;
+    var instance = testInstance(&shards);
+    const gpa = instance.allocator();
+    var queue: Queue = .{};
+    var is_full = false;
+    const thread = try std.Thread.spawn(.{}, Queue.give, .{ &queue, gpa, &is_full });
+    defer thread.join();
+    for (0..Queue.count) |i| {
+        const item = &queue.items[i % queue.items.len];
+        while (item.load(.acquire) == 0) std.Thread.yield() catch {};
+        const piece: [*]u8 = @ptrFromInt(item.swap(0, .acq_rel));
+        try testing.expect(std.mem.allEqual(u8, piece[0..Queue.size], @truncate(i)));
+        gpa.free(piece[0..Queue.size]);
+    }
+    // The 64 pieces under way fill less than one slab.
+    try testing.expect(instance.slab_count.raw <= 4);
+}

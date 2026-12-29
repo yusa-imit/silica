@@ -305,6 +305,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **A long statement could take more memory with every row**, although it had given all of it back: a join of
+  2,000,000 rows that needs 15 MB got to 620 MB. The program has its own allocator now. The one of the standard
+  library put the memory where it did not look for it.
 - **What a client had set when it connected was gone after a first statement that failed**: its `application_name`,
   `TimeZone`, and `options` such as `-c statement_timeout=5s` went back to what the server has. So a time without a zone
   was in UTC from then on, and a statement had no limit.
