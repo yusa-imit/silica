@@ -174,6 +174,7 @@ pub const column_names = @import("sql/column_names.zig");
 pub const constraint_test = @import("sql/constraint_test.zig");
 pub const activity_test = @import("sql/activity_test.zig");
 pub const advisory_lock_test = @import("sql/advisory_lock_test.zig");
+pub const channel_test = @import("sql/channel_test.zig");
 pub const extension_test = @import("sql/extension_test.zig");
 pub const schema_test = @import("sql/schema_test.zig");
 pub const temporary_test = @import("sql/temporary_test.zig");
@@ -253,6 +254,7 @@ pub const mvcc = @import("tx/mvcc.zig");
 pub const lock = @import("tx/lock.zig");
 pub const activity = @import("tx/activity.zig");
 pub const advisory_lock = @import("tx/advisory_lock.zig");
+pub const notification = @import("tx/notification.zig");
 pub const vacuum = @import("tx/vacuum.zig");
 pub const jepsen_test = @import("tx/jepsen_test.zig");
 

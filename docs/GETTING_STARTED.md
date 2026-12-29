@@ -314,8 +314,11 @@ client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 **A statement stops** when its client asks for that, as with Ctrl-C in psql, or when its time is over. See
 [Stopping a Statement](SQL_REFERENCE.md#stopping-a-statement).
 
+**LISTEN and NOTIFY** wake other clients when something has happened, also those that send nothing. See
+[LISTEN and NOTIFY](SQL_REFERENCE.md#listen-and-notify).
+
 **Not there yet:**
-- `DECLARE CURSOR`, LISTEN and NOTIFY.
+- `DECLARE CURSOR`.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.
 
 ## A Database of PostgreSQL

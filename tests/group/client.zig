@@ -105,7 +105,7 @@ pub const Client = struct {
                         self.is_standby = std.mem.eql(u8, value, "on");
                     }
                 },
-                'C', 'I', 'K', 'N', 'R', 'T' => {},
+                'A', 'C', 'I', 'K', 'N', 'R', 'T' => {},
                 else => return error.InvalidReply,
             }
         }

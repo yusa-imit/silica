@@ -49,7 +49,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **One writer at a time.** Reading never waits. But while a transaction that has changed something is
   open, the changes of all others wait up to five seconds and then fail.
 - **No recovery to a point in time**, and no way to send the changes of one database to another one.
-- **SQL that is an error**: types with several fields, arrays of a domain, PREPARE and LISTEN.
+- **SQL that is an error**: cursors, partitions, inheritance, rules and arrays of a domain.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

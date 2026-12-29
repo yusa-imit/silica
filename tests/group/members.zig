@@ -247,6 +247,12 @@ fn runAll(self: *Test) !void {
         try self.awaitValue(id, "SELECT string_agg(v, ' ') FROM t", "two three four five");
     }
 
+    _ = try self.run(1, "LISTEN x; NOTIFY x, 'y'");
+    for ([_]u32{ 2, 3 }) |id| {
+        try self.expectFailure(id, "25006", "LISTEN x");
+        try self.expectFailure(id, "25006", "SELECT pg_notify('x', 'y')");
+    }
+
     try self.expectFailure(2, "57P01", "RAFT REMOVE 1");
     try self.expectFailure(1, "42704", "RAFT REMOVE 9");
     try self.expectFailure(1, "42710", try std.fmt.allocPrint(arena, "RAFT ADD 4{s}", .{three[1..]}));

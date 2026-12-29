@@ -95,6 +95,64 @@ const Clients = struct {
     }
 };
 
+/// Gives a client what other sessions tell its own one while it asks nothing. This needs a thread:
+/// the one of the connection waits for what the client sends.
+const Herald = struct {
+    server: *Server,
+    conn: *Connection,
+    stream: net.Stream,
+    future: ?Io.Future(Io.Cancelable!void) = null,
+    /// Whether the session rests.
+    is_resting: bool = false,
+
+    /// The connection waits for its client from now on.
+    fn rest(self: *Herald) void {
+        if (!self.conn.isTold()) return;
+        const io = self.server.io;
+        if (self.future == null) self.future = io.concurrent(run, .{self}) catch |err| {
+            // The client gets them with the answer to its next statement.
+            log.warn("notifications have to wait: {t}", .{err});
+            return;
+        };
+        self.conn.db.listener.rest(io);
+        self.is_resting = true;
+    }
+
+    /// The client has sent something, or has gone.
+    fn work(self: *Herald) void {
+        if (self.is_resting) self.conn.db.listener.work(self.server.io);
+        self.is_resting = false;
+    }
+
+    fn stop(self: *Herald) void {
+        // It says only that it was canceled.
+        if (self.future) |*future| future.cancel(self.server.io) catch {};
+        self.future = null;
+        self.work();
+    }
+
+    fn run(self: *Herald) Io.Cancelable!void {
+        const listener = self.conn.db.listener;
+        const io = self.server.io;
+        var response: Io.Writer.Allocating = .init(self.server.allocator);
+        defer response.deinit();
+        while (true) {
+            try listener.beginSending(io);
+            defer listener.endSending(io);
+            self.send(&response) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                log.warn("cannot send a notification: {t}", .{err});
+                return; // If the client has gone, the thread of the connection notices it.
+            };
+        }
+    }
+
+    fn send(self: *Herald, response: *Io.Writer.Allocating) !void {
+        try self.conn.writeNotifications(&response.writer);
+        try self.server.flushResponse(self.stream, response);
+    }
+};
+
 /// Server represents a TCP server that accepts PostgreSQL wire protocol connections
 pub const Server = struct {
     /// Used for sockets, clocks, randomness and the database. Must outlive the server.
@@ -599,19 +657,20 @@ pub const Server = struct {
     ) !void {
         var write_buf: Io.Writer.Allocating = .init(self.allocator);
         defer write_buf.deinit();
-        const reader = &stream_reader.interface;
+        var herald: Herald = .{ .server = self, .conn = conn, .stream = stream };
+        defer herald.stop();
 
         // Main message loop (startup handshake already completed)
         while (true) {
-            const is_there = awaitMessage(stream_reader, conn.idleTimeout()) catch |err|
+            herald.rest();
+            const next = self.nextMessage(stream_reader, conn.idleTimeout());
+            herald.work();
+            const came = next catch |err|
                 return if (err == error.EndOfStream) self.sayGoodbye(conn, stream) else err;
-            if (!is_there) {
+            const msg = came orelse {
                 try conn.writeIdleTooLong(&write_buf.writer);
                 return self.flushResponse(stream, &write_buf);
-            }
-            // Read next message from client
-            const msg = wire.readMessage(reader, self.allocator) catch |err|
-                return if (err == error.EndOfStream) self.sayGoodbye(conn, stream) else err;
+            };
             defer self.allocator.free(msg.payload);
 
             const goes_on =
@@ -634,6 +693,16 @@ pub const Server = struct {
         defer write_buf.deinit();
         try conn.writeEnded(&write_buf.writer);
         try self.flushResponse(stream, &write_buf);
+    }
+
+    /// What the client sends next, or null if nothing comes within `timeout`.
+    fn nextMessage(
+        self: *Self,
+        stream_reader: *net.Stream.Reader,
+        timeout: Io.Timeout,
+    ) !?wire.RawMessage {
+        if (!try awaitMessage(stream_reader, timeout)) return null;
+        return try wire.readMessage(&stream_reader.interface, self.allocator);
     }
 
     /// Whether the client sends something within `timeout`.

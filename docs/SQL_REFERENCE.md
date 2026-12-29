@@ -1423,6 +1423,52 @@ so that two of them do not run at the same time. It keeps nobody from reading or
   leads has them. When another one leads, they are gone, together with the connections.
 - `pg_locks` shows the locks of all sessions, and who waits.
 
+### LISTEN and NOTIFY
+
+```sql
+LISTEN jobs;
+NOTIFY jobs, 'number 7 is new';
+SELECT pg_notify('jobs', 'number 8 is new');
+UNLISTEN jobs;
+```
+
+A session tells others that something has happened, so that they need not ask again and again. A queue of jobs wakes
+its workers with it, and a trigger says which row is new. Channels are only names: nobody has to make them, and they
+have nothing to do with tables of the same name. All sessions of the database that listen to a channel hear what comes
+there, also the one that sends it.
+
+| Statement or function | |
+|---|---|
+| `LISTEN channel` | The session hears of the channel from its commit on |
+| `UNLISTEN channel`, `UNLISTEN *` | It does not any more. `DISCARD ALL` and the end of the session do the same |
+| `NOTIFY channel [, 'text']` | Tells all who listen. The text can have up to 7999 bytes |
+| `pg_notify(channel, text)` | The same with values that are computed. A name can have up to 63 bytes |
+| `pg_listening_channels()` | The channels that the session listens to |
+| `pg_notification_queue_usage()` | How full the queue is, from 0 to 1 |
+
+- What a transaction sends comes with its COMMIT, and not at all if it is taken back. So whoever hears of a row finds it.
+  Notifications come in the order of the commits.
+- The same text for the same channel comes only once from a transaction.
+- A session that is in a transaction hears nothing until that ends. What waits for it is in memory, up to 64 MB for all.
+  When that is full, NOTIFY fails with SQLSTATE 54000, so do not leave a transaction open in a session that listens.
+- A client of the server hears at once, also while it sends nothing. The drivers have functions for that, such as
+  `conn.notifies()` of psycopg. The shell shows what has come after each statement. A program with the library calls
+  `db.awaitNotification()`.
+- Nobody keeps what was sent while a session was not there. After it has connected again, it looks at the tables.
+- Of [three servers](THREE_SERVERS.md), only the one that leads takes LISTEN and NOTIFY.
+
+A trigger that tells of each new row:
+
+```sql
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, name TEXT);
+CREATE FUNCTION tell_job() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('jobs', row_to_json(NEW)::text);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER new_job AFTER INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION tell_job();
+```
+
 ### Stopping a Statement
 
 ```sql

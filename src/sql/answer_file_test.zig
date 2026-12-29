@@ -527,3 +527,7 @@ test "indexes over ranges" {
 test "rows that exclude each other" {
     try expectAnswers("exclusion");
 }
+
+test "channels that a session listens to" {
+    try expectAnswers("channel");
+}

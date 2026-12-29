@@ -1172,6 +1172,14 @@ pub const ExecuteStmt = struct {
     arguments: []const *const Expr = &.{},
 };
 
+/// What a session tells others, and what it wants to be told.
+pub const ChannelStmt = union(enum) {
+    listen: []const u8,
+    /// Null for all channels.
+    unlisten: ?[]const u8,
+    notify: struct { name: []const u8, payload: []const u8 },
+};
+
 /// DEALLOCATE name.
 pub const DeallocateStmt = struct {
     /// Null for ALL.
@@ -2174,6 +2182,7 @@ pub const Stmt = union(enum) {
     show: ShowStmt,
     reset: ResetStmt,
     discard: Discard,
+    channel: ChannelStmt,
     prepare: PrepareStmt,
     execute: ExecuteStmt,
     deallocate: DeallocateStmt,

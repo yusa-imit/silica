@@ -13,6 +13,7 @@ Comprehensive reference for the Silica Zig embedded API.
 - [Database](#database)
   - [Database.open()](#databaseopen)
   - [Database.close()](#databaseclose)
+  - [Database.awaitNotification()](#databaseawaitnotification)
   - [Database.exec()](#databaseexec)
   - [Database.prepare()](#databaseprepare)
   - [Database.begin()](#databasebegin)
@@ -161,6 +162,31 @@ in the log.
 **Errors:**
 - `error.TransactionInProgress` — Run COMMIT or ROLLBACK first
 - `error.PathAlreadyExists` — There is a file at `path`, or a log for it
+
+---
+
+### Database.awaitNotification()
+
+Waits for what another session tells this one with [NOTIFY](SQL_REFERENCE.md#listen-and-notify).
+
+```zig
+pub fn awaitNotification(self: *Database, arena: Allocator, timeout: Io.Timeout) !?Received
+```
+
+The session hears only of the channels that it has named in LISTEN. The result has the `channel`, the `payload` and
+the number of the `session` that has sent it, and `arena` owns the texts. It is null when `timeout` is over.
+`takeNotification(arena)` gives what is there without waiting.
+
+**Example:**
+```zig
+_ = try db.exec("LISTEN jobs");
+while (try db.awaitNotification(arena, .none)) |received| {
+    std.debug.print("{s}\n", .{received.payload});
+}
+```
+
+**Errors:**
+- `error.TransactionInProgress` — Nothing comes before COMMIT or ROLLBACK
 
 ---
 
