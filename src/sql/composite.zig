@@ -23,12 +23,22 @@ pub const Composite = struct {
     fields: []const Field,
     /// The names of the fields as a `Record` has them.
     names: []const u8,
+    /// Whether it is the type that the rows of a table have, and not one of CREATE TYPE.
+    is_of_table: bool = false,
 
     pub const Field = struct { name: []const u8, type: Target };
 
     /// The type of a column or a value of it.
     pub fn target(self: *const Composite) Target {
         return .{ .column_type = .record, .modifier = .{ .composite = self } };
+    }
+
+    pub fn hasFields(self: *const Composite, fields: []const Field) bool {
+        if (self.fields.len != fields.len) return false;
+        return for (self.fields, fields) |*own, *field| {
+            if (!std.mem.eql(u8, own.name, field.name)) break false;
+            if (!std.meta.eql(own.type, field.type)) break false;
+        } else true;
     }
 
     pub fn indexOf(self: *const Composite, name: []const u8) ?usize {

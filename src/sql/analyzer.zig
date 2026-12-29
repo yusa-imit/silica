@@ -20,6 +20,7 @@ const catalog_mod = @import("catalog.zig");
 const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
 const hidden_column = @import("hidden_column.zig");
+const json_fields = @import("json_fields.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
@@ -130,7 +131,7 @@ pub const SchemaProvider = struct {
     const VTable = struct {
         getTable: *const fn (ptr: *anyopaque, allocator: Allocator, name: []const u8) ?TableInfo,
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
-        hasRowTypes: *const fn (ptr: *anyopaque) bool,
+        findRowType: *const fn (ptr: *anyopaque, name: []const u8) ?*const Composite,
         hasNoRows: *const fn (ptr: *anyopaque, name: []const u8) bool,
         findFunction: *const fn (ptr: *anyopaque, name: []const u8, args_count: usize) Found,
         /// The type of a column of a table with all that the catalog knows about it. The names are
@@ -151,9 +152,9 @@ pub const SchemaProvider = struct {
         return self.vtable.tableExists(self.ptr, name);
     }
 
-    /// Whether CREATE TYPE has made the type of a row.
-    pub fn hasRowTypes(self: SchemaProvider) bool {
-        return self.vtable.hasRowTypes(self.ptr);
+    /// The type that the rows of a table have.
+    pub fn findRowType(self: SchemaProvider, name: []const u8) ?*const Composite {
+        return self.vtable.findRowType(self.ptr, name);
     }
 
     /// Whether an index or a composite type has the name. No query can read these.
@@ -460,15 +461,31 @@ pub const Analyzer = struct {
         self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
         if (!is_open or self.scope_tables.items.len == 0) return;
         const added = &self.scope_tables.items[self.scope_tables.items.len - 1];
-        added.is_open = self.schema.hasRowTypes();
+        added.is_open = true;
     }
 
-    /// Whether it is an array of which nobody knows here that its elements are no rows.
-    fn canHaveRows(self: *Analyzer, array: *const ast.Expr) bool {
-        return switch (rewrite.bare(array).*) {
-            .array_constructor, .cast, .string_literal, .null_literal => false,
-            else => self.shownTarget(array).modifier.element == .untyped,
+    /// Whether nobody knows here that a value is no row and has none.
+    fn canHaveRows(self: *Analyzer, value: *const ast.Expr) bool {
+        const parts = switch (rewrite.bare(value).*) {
+            .string_literal, .null_literal => return false,
+            .array_constructor => |elements| elements,
+            // What the functions of the database give is of the types of their arguments.
+            .function_call => |call| parts: {
+                const found = self.schema.findFunction(call.name, call.args.len);
+                break :parts if (found == .nothing) call.args else return true;
+            },
+            else => {
+                const target = self.shownTarget(value);
+                return switch (target.column_type) {
+                    .untyped, .record => true,
+                    .array => target.modifier.element == .untyped,
+                    else => false,
+                };
+            },
         };
+        return for (parts) |part| {
+            if (self.canHaveRows(part)) break true;
+        } else false;
     }
 
     /// The fields of rows as columns. False if no array is known to have rows.
@@ -1247,17 +1264,32 @@ pub const Analyzer = struct {
                     else => element.modifier.domain == null,
                 };
                 if (!is_known) break :target .{ .column_type = .array };
-                var modifier = element.modifier;
-                modifier.element = element.column_type;
-                break :target .{ .column_type = .array, .modifier = modifier };
+                break :target element.arrayOf();
             },
+            .function_call => |*call| self.jsonRowTarget(call) orelse
+                .{ .column_type = self.plainTypeOf(expr) },
             .paren => |inner| self.targetOf(inner),
             else => .{ .column_type = self.plainTypeOf(expr) },
         };
     }
 
     fn rowTarget(self: *const Analyzer, name: ast.Name) Target {
-        return .{ .column_type = if (self.isRow(name)) .record else .untyped };
+        if (!self.isRow(name)) return .{ .column_type = .untyped };
+        const is_star = std.mem.eql(u8, name.name, "*");
+        const table = self.findTable(if (is_star) name.prefix else name.name, false).?;
+        if (table.has_hidden) if (self.schema.findRowType(table.table_name)) |row| {
+            return row.target();
+        };
+        return .{ .column_type = .record };
+    }
+
+    /// The type of what a function of `json_fields.zig` gives, which its first argument has.
+    fn jsonRowTarget(self: *Analyzer, call: *const @FieldType(ast.Expr, "function_call")) ?Target {
+        const function = json_fields.Function.find(call.name) orelse return null;
+        if (call.args.len == 0) return null;
+        const row = self.shownTarget(call.args[0]);
+        if (row.column_type != .record) return null;
+        return if (function.is_set) row.arrayOf() else row;
     }
 
     /// The type of an expression for a message. It asks the catalog what tells a REAL from a
@@ -1935,6 +1967,7 @@ pub const Analyzer = struct {
         for (result[0..columns.len], columns, 0..) |*to, column, i| to.* = .{
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
             .column_type = column.column_type,
+            .modifier = column.modifier,
             .flags = .{},
         };
         if (cte.cycle) |cycle| {
@@ -2638,7 +2671,7 @@ pub const MemorySchema = struct {
                 .getTable = memoryGetTable,
                 .getColumnType = memoryGetColumnType,
                 .hasNoRows = memoryHasNoRows,
-                .hasRowTypes = memoryHasRowTypes,
+                .findRowType = memoryFindRowType,
                 .tableExists = memoryTableExists,
                 .findFunction = memoryFindFunction,
             },
@@ -2662,8 +2695,8 @@ pub const MemorySchema = struct {
         return false;
     }
 
-    fn memoryHasRowTypes(_: *anyopaque) bool {
-        return false;
+    fn memoryFindRowType(_: *anyopaque, _: []const u8) ?*const Composite {
+        return null;
     }
 
     fn memoryTableExists(ptr: *anyopaque, name: []const u8) bool {

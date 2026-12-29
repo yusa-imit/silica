@@ -30,6 +30,7 @@ const dump = @import("dump.zig");
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
+const routine = @import("routine.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
 const stored_text = @import("stored_text.zig");
@@ -259,22 +260,67 @@ pub fn rename(
 ) EngineError!void {
     const gpa = arena.allocator();
     try checkNewName(db, new_name);
-    const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(new_name)});
-    for (try dependents.allTexts(db, gpa)) |*text| {
-        const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
-        var changes: std.ArrayList(Change) = .empty;
-        for (parsed.parts.types.items) |part| {
-            if (!std.mem.eql(u8, part.text, old_name)) continue;
-            try changes.append(gpa, .{ .token = part.token, .text = shown });
-        }
-        try dependents.replaceParts(db, gpa, text, changes.items);
-    }
+    const functions: routine.Renaming = try .of(db, arena, old_name, new_name);
+    try renameInTexts(db, arena, old_name, new_name, .all);
 
     const columns = try dependents.columnsOf(db, gpa, old_name, .name);
     const domains = try dependents.domainsOf(db, gpa, old_name);
     const rows = try dependents.compositesOf(db, gpa, old_name);
     renameRecords(db, old_name, new_name, columns, domains, rows) catch |err|
         return Database.catalogError(err);
+    try functions.finish(new_name);
+}
+
+/// Puts the new name of a type into the texts of the catalog that name it. An error if one of them
+/// cannot change. See `routine.Renaming` for functions.
+pub fn renameInTexts(
+    db: *Database,
+    arena: *ast.AstArena,
+    old_name: []const u8,
+    new_name: []const u8,
+    texts: enum { all, without_views },
+) EngineError!void {
+    const gpa = arena.allocator();
+    for (try dependents.allTexts(db, gpa)) |*text| {
+        switch (text.owner) {
+            .function => continue,
+            .view, .materialized_view => if (texts == .without_views) continue,
+            else => {},
+        }
+        const changes = try namesIn(db, arena, text, old_name, new_name);
+        try dependents.replaceParts(db, gpa, text, changes);
+    }
+}
+
+/// The text with the new name of a type. Null if it does not have the old one.
+pub fn renamedIn(
+    db: *Database,
+    arena: *ast.AstArena,
+    text: *const stored_text.StoredText,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!?[]const u8 {
+    const changes = try namesIn(db, arena, text, old_name, new_name);
+    if (changes.len == 0) return null;
+    return try stored_text.changed(arena.allocator(), text.sql, changes);
+}
+
+fn namesIn(
+    db: *Database,
+    arena: *ast.AstArena,
+    text: *const stored_text.StoredText,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError![]Change {
+    const gpa = arena.allocator();
+    const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(new_name)});
+    const parsed = try stored_text.parse(&db.catalog, arena, text) orelse return &.{};
+    var changes: std.ArrayList(Change) = .empty;
+    for (parsed.parts.types.items) |part| {
+        if (!std.mem.eql(u8, part.text, old_name)) continue;
+        try changes.append(gpa, .{ .token = part.token, .text = shown });
+    }
+    return changes.items;
 }
 
 fn renameRecords(

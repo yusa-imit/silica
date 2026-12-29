@@ -440,9 +440,14 @@ pub const Renaming = struct {
         var self: Renaming = .{ .db = db, .arena = arena, .change = change };
         const has_other_name = !std.mem.eql(u8, own_name, schema.ownName(new_name));
         for (try relation.viewsInOrder(db, arena)) |view| {
-            if (!view.reads(old_name)) continue;
+            if (!view.reads(old_name) and !view.namesRowsOf(old_name)) continue;
             const reading = try readingOf(db, arena, &view) orelse continue;
             var edits: Edits = .{ .gpa = gpa, .sql = reading.sql };
+            for (reading.parsed.parts.types.items) |*part| {
+                if (!std.mem.eql(u8, part.text, old_name)) continue;
+                const edit = try edits.at(part.token);
+                edit.text = try writtenFull(gpa, new_name);
+            }
             for (reading.parsed.parts.tables.items) |*part| {
                 const is_it = for (reading.uses.tables.items) |name| {
                     if (part.name.ptr == name.ptr) break std.mem.eql(u8, name, old_name);

@@ -96,6 +96,14 @@ pub const Target = struct {
         return .{ .column_type = array.modifier.element, .modifier = modifier };
     }
 
+    /// The type of an array of values of this one.
+    pub fn arrayOf(target: Target) Target {
+        var modifier = target.modifier;
+        modifier.element = target.column_type;
+        modifier.domain = null;
+        return .{ .column_type = .array, .modifier = modifier };
+    }
+
     /// Whether both are types that CREATE TYPE has made, and not the same.
     pub fn isOtherEnum(a: Target, b: Target) bool {
         const left = a.modifier.enumeration orelse return false;

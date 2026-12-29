@@ -143,10 +143,10 @@ test "places that values share" {
             "NULL)", "" },
         .{ "SELECT coalesce(m, 'sad') FROM t ORDER BY id", "ok;sad;happy" },
         .{ "SELECT coalesce(m, 'nope') FROM t ORDER BY id", "! 22P02" },
-        .{ "SELECT coalesce(m, c) FROM t", "! 42804" },
+        .{ "SELECT coalesce(m, c) FROM t", "! 42846" },
         .{ "SELECT coalesce(m::text, c::text) FROM t ORDER BY id", "ok;ok;happy" },
         .{ "SELECT CASE WHEN id = 1 THEN m ELSE 'sad' END FROM t ORDER BY 1", "sad;sad;ok" },
-        .{ "SELECT CASE WHEN id = 1 THEN m ELSE c END FROM t ORDER BY 1", "! 42804" },
+        .{ "SELECT CASE WHEN id = 1 THEN m ELSE c END FROM t ORDER BY 1", "! 42846" },
         .{ "SELECT CASE m WHEN 'ok' THEN 1 WHEN 'happy' THEN 2 ELSE 3 END FROM t " ++
             "ORDER BY id", "1;3;2" },
         .{ "SELECT CASE m WHEN 'nope' THEN 1 END FROM t", "! 22P02" },
@@ -156,7 +156,7 @@ test "places that values share" {
             "ok|ok;ok|ok;happy|ok",
         },
         .{ "SELECT m FROM t UNION SELECT 'sad' ORDER BY 1", "sad;ok;happy;NULL" },
-        .{ "SELECT m FROM t UNION ALL SELECT c FROM t", "! 42804" },
+        .{ "SELECT m FROM t UNION ALL SELECT c FROM t", "! 42846" },
         .{ "SELECT m FROM t EXCEPT SELECT 'ok'::mood ORDER BY 1", "happy;NULL" },
         .{ "SELECT * FROM (VALUES ('ok'::mood), ('sad'), ('happy')) AS v (m) " ++
             "ORDER BY m", "sad;ok;happy" },

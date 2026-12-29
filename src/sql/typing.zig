@@ -15,9 +15,11 @@ const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const caseless = @import("caseless.zig");
 const cast = @import("cast.zig");
+const call_failure = @import("call_failure.zig");
 const TypeName = @import("cast_failure.zig").TypeName;
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
+const Composite = composite_mod.Composite;
 const UnnestColumn = composite_mod.UnnestColumn;
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
@@ -32,6 +34,7 @@ const part_change = @import("part_change.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
+const json_fields = @import("json_fields.zig");
 const json_path = @import("json_path.zig");
 const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
@@ -57,6 +60,8 @@ pub const Column = struct {
     is_shared: bool = false,
     /// Whether its table has the columns of `hidden_column.zig` too.
     has_hidden: bool = false,
+    /// The name of the table in the catalog, or an empty text if the column is from no table.
+    of_table: []const u8 = "",
     /// What has the column in FROM.
     source: ?*const ast.TableRef = null,
     /// Whether an outer join can have a row without one of that table.
@@ -141,6 +146,12 @@ fn plain(column_type: ColumnType) Target {
 
 const bigint = plain(.integer);
 const integer = integerOf(4);
+
+fn cannotBecome(sqlstate: *const [5:0]u8, from: Target, to: Target) error{EnumsDiffer} {
+    const text = "could not convert type {f} to {f}";
+    const names = .{ TypeName{ .target = from }, TypeName{ .target = to } };
+    return reason.give(@as(error{EnumsDiffer}, error.EnumsDiffer), sqlstate, text, names);
+}
 
 /// The type of the numbers with so many bytes, see `TypeModifier.precision`.
 fn integerOf(bytes: u8) Target {
@@ -557,6 +568,7 @@ const SharedPlaces = struct {
             .function_call => |call| {
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
+                if (json_fields.Function.find(call.name) != null) return true;
                 if (system_function.find(call.name) != null) return true;
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
             },
@@ -609,6 +621,8 @@ const Shared = struct {
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
     /// The calls of `enum_range` and its like. Their arguments can be NULL and only have a type.
     ranges: std.AutoHashMapUnmanaged(*const Expr, *const Enumeration) = .empty,
+    /// The calls of functions of `json_fields.zig`. Their first argument can be NULL too.
+    json_rows: std.AutoHashMapUnmanaged(*const Expr, *const Composite) = .empty,
     /// The functions that make a text of the number of an object, or the number of a text.
     names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The calls of `pg_typeof`, with the name of the type.
@@ -753,7 +767,7 @@ const Shared = struct {
     /// Whether a value of a type has to change to become one of the other.
     fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
-        if (from.isOtherOwn(target)) return error.EnumsDiffer;
+        if (from.isOtherOwn(target)) return cannotBecome("42846", from, target);
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             return differs(from.element(), target.element());
@@ -866,6 +880,12 @@ const Shared = struct {
         }
         if (self.places.contains(from)) return self.moved(.subtract, copy);
         if (self.ranges.get(from)) |enumeration| return self.withLabels(copy, enumeration);
+        if (self.json_rows.get(from)) |composite| {
+            const call = try self.arena.create(Expr);
+            call.* = copy.*;
+            call.function_call.row_type = composite;
+            return call;
+        }
         if (self.caseless.contains(from)) return caseless.standFor(self.arena, copy);
         if (self.text_lists.get(from)) |columns| return self.withTextList(copy, columns);
         return copy;
@@ -1353,7 +1373,9 @@ const Typing = struct {
             const given = try self.query(stmt, &self.outer);
             for (given, 0..) |*column, i| {
                 const target = insertedType(columns, insert.columns, i);
-                if (column.type.isOtherOwn(target)) return error.EnumsDiffer;
+                if (column.type.isOtherOwn(target)) {
+                    return cannotBecome("42804", column.type, target);
+                }
             }
             for (stmt.columns, 0..) |item, i| {
                 if (item != .expr) break; // The place of those behind a star is not known here.
@@ -1969,6 +1991,7 @@ const Typing = struct {
         const result = try arena.dupe(Column, try self.withTable(columns, alias, names));
         for (result, columns, 0..) |*column, *own, i| {
             column.has_hidden = own.has_hidden;
+            column.of_table = own.of_table;
             var origin = own.origin orelse continue;
             origin.has_other_name = i < names.len;
             column.origin = origin;
@@ -1987,6 +2010,7 @@ const Typing = struct {
         for (result, 0..) |*column, i| {
             column.table = table;
             column.has_hidden = false;
+            column.of_table = "";
             column.origin = null;
             column.is_not_null = false;
             if (i < names.len) column.name = names[i];
@@ -2021,6 +2045,7 @@ const Typing = struct {
             .name = try arena.dupe(u8, column.name),
             .type = .ofColumn(column),
             .has_hidden = true,
+            .of_table = name,
             .is_not_null = column.flags.not_null,
         };
         return self.withOrigin(columns, name);
@@ -2210,19 +2235,24 @@ const Typing = struct {
         args: []const *const Expr,
         scope: *const Scope,
     ) Error!Target {
-        _ = try self.typesOf(args, scope);
+        const given = try self.typesOf(args, scope);
         const function = self.source.catalog.getFunction(name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else untyped;
         const count = @min(args.len, function.parameters.len);
-        for (args[0..count], function.parameters[0..count]) |arg, *parameter| {
-            self.giveParameter(arg, parameter.type);
+        for (args[0..count], given[0..count], function.parameters[0..count]) |arg, own, *wanted| {
+            if (own.isOtherOwn(wanted.type)) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, given);
+            }
+            self.giveParameter(arg, wanted.type);
         }
         return switch (function.result.kind) {
             .value => |target| target,
-            .row => |table| row: {
-                const composite = self.source.catalog.findComposite(table) catch |err|
+            .row => |of| row: {
+                const composite = self.source.catalog.findComposite(of) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
-                break :row if (composite) |own| own.target() else plain(.record);
+                const own = composite orelse self.source.catalog.findRowType(of) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
+                break :row if (own) |found| found.target() else plain(.record);
             },
             .record => plain(.record),
             .nothing, .trigger => untyped,
@@ -2349,7 +2379,7 @@ const Typing = struct {
 
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
     fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
-        if (own.isOtherOwn(column)) return error.EnumsDiffer;
+        if (own.isOtherOwn(column)) return cannotBecome("42804", own, column);
         try self.checkLabel(expr, column);
         try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
@@ -2612,7 +2642,18 @@ const Typing = struct {
         if (self.shared) |shared| {
             try shared.rows.put(shared.arena, expr, try self.rowOf(table.?, columns));
         }
-        return plain(.record);
+        return self.typeOfRow(table.?, columns);
+    }
+
+    /// The type of the rows of a table of a query. Those of a subquery have none with a name.
+    fn typeOfRow(self: *Typing, table: []const u8, columns: []const Column) Error!Target {
+        const first = for (columns) |*column| {
+            if (std.mem.eql(u8, column.table, table)) break column;
+        } else unreachable; // SAFETY: `columnsOf` has found one.
+        if (first.of_table.len == 0) return plain(.record);
+        const found = self.source.catalog.findRowType(first.of_table) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
+        return if (found) |own| own.target() else plain(.record);
     }
 
     /// The type of `(row).name`.
@@ -2849,6 +2890,9 @@ const Typing = struct {
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
+                if (json_fields.Function.find(call.name)) |function| {
+                    return self.rowFromJson(expr, function, scope);
+                }
                 return self.callType(expr, call.name, call.args, scope);
             },
             .window_function => |call| {
@@ -3376,6 +3420,42 @@ const Typing = struct {
         if (self.shared) |shared| try shared.ranges.put(shared.arena, call, enumeration);
         const is_array = std.ascii.eqlIgnoreCase(call.function_call.name, "enum_range");
         return if (is_array) arrayOf(target) else target;
+    }
+
+    /// `jsonb_populate_record(NULL::users, document)` and its like
+    fn rowFromJson(
+        self: *Typing,
+        expr: *const Expr,
+        function: json_fields.Function,
+        scope: *const Scope,
+    ) Error!Target {
+        const call = &expr.function_call;
+        const types = try self.typesOf(call.args, scope);
+        if (types.len < 2) return untyped; // The analyzer has refused it.
+        const wanted = plain(if (function.is_jsonb) .jsonb else .json);
+        self.giveParameter(call.args[1], wanted);
+        const name = call.written orelse call.name;
+        const own = if (call.row_type) |known| known.target() else types[0];
+        if (isTyped(types[1]) and types[1].column_type != wanted.column_type) {
+            return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+        }
+        if (own.column_type != .record) {
+            const err: Error = error.InvalidValue;
+            if (isTyped(own)) {
+                const text = "first argument of {s} must be a row type";
+                return reason.give(err, "42804", text, .{name});
+            }
+            const text = "could not determine polymorphic type because input has type unknown";
+            return reason.give(err, "42804", text, .{});
+        }
+        const composite = own.modifier.composite orelse {
+            const text = "could not determine row type for result of {s}";
+            const err = reason.give(@as(Error, error.InvalidValue), "0A000", text, .{name});
+            reason.suggest("Give the row a type, as in NULL::name.", .{});
+            return err;
+        };
+        if (self.shared) |shared| try shared.json_rows.put(shared.arena, expr, composite);
+        return if (function.is_set) arrayOf(own) else own;
     }
 
     /// The parameters of a statement that are arguments of a function have the types of these. A

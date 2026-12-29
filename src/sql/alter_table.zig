@@ -1080,13 +1080,9 @@ fn renameTable(
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
     try enum_type.checkTableName(db, new_name);
     try relation.checkRules(db, gpa, table.name);
-    const functions = try relation.functionsOf(db, gpa, table.name);
-    if (functions.len > 0) {
-        const text = "the function \"{s}\" gives rows of \"{s}\", drop it first";
-        return db.refuse("2BP01", "", text, .{ functions[0], table.name });
-    }
-
+    const functions: routine.Renaming = try .of(db, arena, table.name, new_name);
     const texts: view_text.Renaming = try .ofTable(db, arena, table.name, new_name);
+    try enum_type.renameInTexts(db, arena, table.name, new_name, .without_views);
     db.catalog.renameTable(table.name, new_name) catch |err| return Database.catalogError(err);
     try sequence.renameOwner(
         db,
@@ -1095,5 +1091,6 @@ fn renameTable(
         .{ .table = new_name, .column = "" },
     );
     try foreign_key.renameTable(db, gpa, table, new_name);
+    try functions.finish(new_name);
     try texts.finish();
 }

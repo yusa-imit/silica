@@ -604,10 +604,12 @@ pub const Snapshot = struct {
     /// The number of a type, or 0 for none.
     pub fn typeNumber(self: *const Snapshot, target: cast.Target) u32 {
         if (target.modifier.domain) |domain| return self.type_numbers.get(domain.name) orelse 0;
-        const is_row = target.modifier.composite != null;
-        if (!is_row) if (system_types.numberOf(target)) |number| return number;
+        const row = target.modifier.composite;
+        if (row == null) if (system_types.numberOf(target)) |number| return number;
         const number = if (target.isCaseless())
             self.caseless_type
+        else if (row != null and row.?.is_of_table)
+            if (self.findRelation(row.?.name)) |relation| relation.row_type else 0
         else
             self.type_numbers.get(target.modifier.typeName()) orelse 0;
         if (number == 0) return 0;

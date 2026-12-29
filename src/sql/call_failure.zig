@@ -56,6 +56,10 @@ pub fn tell(
         } else true;
         to.* = if (has_type) cast_failure.typeOf(operand.value) else .{ .column_type = .untyped };
     }
+    return tellTypes(err, name, types);
+}
+
+pub fn tellTypes(err: anytype, name: []const u8, types: []const Target) @TypeOf(err) {
     const wrong: NoFunction = .{ .name = name, .types = types };
     const refused = reason.give(err, "42883", "{f}", .{wrong});
     reason.suggest("{s}", .{wrong.hint()});

@@ -501,6 +501,8 @@ pub const Expr = union(enum) {
         is_set: bool = false,
         /// The name in the statement, if it is not `name` that does what it says.
         written: ?[]const u8 = null,
+        /// The type of the row that a function of `json_fields.zig` makes.
+        row_type: ?*const Composite = null,
     },
     /// expr BETWEEN low AND high
     between: struct {

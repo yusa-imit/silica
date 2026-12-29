@@ -6,11 +6,13 @@ const Allocator = std.mem.Allocator;
 const WrongCall = @import("analyzer.zig").WrongCall;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const TypeModifier = @import("catalog.zig").TypeModifier;
 const default_privilege = @import("default_privilege.zig");
 const Dependents = @import("dependents.zig").Dependents;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
+const enum_type = @import("enum_type.zig");
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
 const Value = executor.Value;
@@ -22,6 +24,7 @@ const schema = @import("schema.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
+const stored_text = @import("stored_text.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const stored_time = @import("stored_time.zig");
 const trigger = @import("trigger.zig");
@@ -119,6 +122,88 @@ fn createFunction(
     };
     if (is_new) try default_privilege.apply(db, &.{ .kind = .function, .name = stmt.name });
 }
+
+/// The functions that take or give values of a type, which the rows of a table are too, while the
+/// type gets another name. As in PostgreSQL, their bodies keep the old one.
+pub const Renaming = struct {
+    db: *Database,
+    functions: []StoredFunction,
+    old_name: []const u8,
+
+    /// Reads them. The new name does not have to be there yet.
+    pub fn of(
+        db: *Database,
+        arena: *ast.AstArena,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) EngineError!Renaming {
+        const gpa = arena.allocator();
+        var functions: std.ArrayList(StoredFunction) = .empty;
+        const names = db.catalog.listFunctions(gpa) catch |err| return Database.catalogError(err);
+        for (names) |name| {
+            const function = db.catalog.getFunction(name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue, // A damaged one says nothing of its types.
+            };
+            if (!hasType(function, old_name)) continue;
+            var own = function.*;
+            const declared = try gpa.dupe(stored_function.Parameter, own.declared);
+            for (declared) |*parameter| {
+                if (parameter.default_sql.len == 0) continue;
+                const text: stored_text.StoredText = .{
+                    .sql = parameter.default_sql,
+                    .is_expression = true,
+                    .owner = .{ .function = name },
+                };
+                const changed = try enum_type.renamedIn(db, arena, &text, old_name, new_name);
+                parameter.default_sql = changed orelse continue;
+            }
+            own.declared = declared;
+            try functions.append(gpa, own);
+        }
+        return .{ .db = db, .functions = functions.items, .old_name = old_name };
+    }
+
+    fn hasType(function: *const StoredFunction, name: []const u8) bool {
+        for (function.declared) |*parameter| {
+            if (std.mem.eql(u8, parameter.type.modifier.typeName(), name)) return true;
+        }
+        return switch (function.result.kind) {
+            .row => |own| std.mem.eql(u8, own, name),
+            .value => |own| std.mem.eql(u8, own.modifier.typeName(), name),
+            .record, .nothing, .trigger => false,
+        };
+    }
+
+    /// Stores them, once the type has its new name.
+    pub fn finish(self: *const Renaming, new_name: []const u8) EngineError!void {
+        if (self.functions.len == 0) return;
+        const own = &self.db.catalog;
+        var renamed: TypeModifier = .{};
+        own.addOwnType(&renamed, new_name) catch |err| return Database.catalogError(err);
+        for (self.functions) |*function| {
+            for (@constCast(function.declared)) |*parameter| { // From `of`.
+                self.rename(&parameter.type.modifier, &renamed);
+            }
+            switch (function.result.kind) {
+                .row => |*row| if (std.mem.eql(u8, row.*, self.old_name)) {
+                    row.* = new_name;
+                },
+                .value => |*value| self.rename(&value.modifier, &renamed),
+                .record, .nothing, .trigger => {},
+            }
+            own.storeFunction(function) catch |err| return Database.catalogError(err);
+        }
+    }
+
+    fn rename(
+        self: *const Renaming,
+        modifier: *TypeModifier,
+        renamed: *const TypeModifier,
+    ) void {
+        if (std.mem.eql(u8, modifier.typeName(), self.old_name)) modifier.setOwn(renamed);
+    }
+};
 
 fn nameIsTaken(db: *Database, name: []const u8) EngineError {
     const text = "function \"{s}\" already exists with same argument types";

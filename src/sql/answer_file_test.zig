@@ -451,3 +451,23 @@ test "places for rows of a composite type" {
 test "columns of a composite type" {
     try expectAnswers("composite_column");
 }
+
+test "rows from the objects of a JSON" {
+    try expectAnswers("json_populate");
+}
+
+test "the rows of a table as a type" {
+    try expectAnswers("row_type");
+}
+
+test "whole rows in queries and functions" {
+    try expectAnswers("row_type_use");
+}
+
+test "calls with rows of a table" {
+    try expectAnswers("row_type_call");
+}
+
+test "another name for a type and for what uses it" {
+    try expectAnswers("row_type_change");
+}

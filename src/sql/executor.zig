@@ -51,6 +51,7 @@ const join_key = @import("join_key.zig");
 const json = @import("json.zig");
 const json_part = @import("json_part.zig");
 const letters = @import("../util/letters.zig");
+const json_fields = @import("json_fields.zig");
 const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
@@ -1799,6 +1800,9 @@ pub fn evalExpr(
         },
 
         .function_call => |fc| {
+            if (fc.row_type != null) {
+                return json_fields.evaluate(io, allocator, &fc, row, catalog);
+            }
             return evalFunctionCall(io, allocator, fc, row, catalog);
         },
 
@@ -2645,6 +2649,10 @@ const special_functions = std.StaticStringMapWithEql(
     .{ "current_timestamp", .{ 0, 1 } },
     .{ "gen_random_uuid", .{ 0, 0 } },
     .{ "greatest", .{ 1, any_count } },
+    .{ "json_populate_record", .{ 2, 3 } },
+    .{ "json_populate_recordset of", .{ 2, 3 } },
+    .{ "jsonb_populate_record", .{ 2, 2 } },
+    .{ "jsonb_populate_recordset of", .{ 2, 2 } },
     .{ "least", .{ 1, any_count } },
     .{ "localtimestamp", .{ 0, 1 } },
     .{ "now", .{ 0, 0 } },

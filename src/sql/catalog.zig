@@ -789,6 +789,8 @@ pub const Catalog = struct {
     domains: std.StringHashMapUnmanaged(KnownDomain) = .empty,
     /// As `enumerations`.
     composites: std.StringHashMapUnmanaged(KnownComposite) = .empty,
+    /// As `enumerations`, for the types that the rows of tables have.
+    row_types: std.StringHashMapUnmanaged(*const Composite) = .empty,
     /// As `enumerations`.
     functions: std.StringHashMapUnmanaged(KnownFunction) = .empty,
 
@@ -811,6 +813,7 @@ pub const Catalog = struct {
         self.enumerations.deinit(self.allocator);
         self.domains.deinit(self.allocator);
         self.composites.deinit(self.allocator);
+        self.row_types.deinit(self.allocator);
         self.functions.deinit(self.allocator);
         self.types_arena.deinit();
     }
@@ -1415,8 +1418,11 @@ pub const Catalog = struct {
             modifier.composite = composite;
             return;
         }
-        const domain = try self.findDomain(name) orelse return error.InvalidSchemaData;
-        modifier.* = domain.target().modifier;
+        if (try self.findDomain(name)) |domain| {
+            modifier.* = domain.target().modifier;
+            return;
+        }
+        modifier.composite = try self.findRowType(name) orelse return error.InvalidSchemaData;
     }
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
@@ -2105,6 +2111,32 @@ pub const Catalog = struct {
         return new;
     }
 
+    /// The type that the rows of a table have. Null if there is no such table. The result is valid
+    /// until `close`.
+    pub fn findRowType(self: *Catalog, name: []const u8) anyerror!?*const Composite {
+        const table = self.getTable(name) catch |err|
+            return if (err == error.TableNotFound) null else err;
+        defer table.deinit(self.allocator);
+        const fields = try self.allocator.alloc(Composite.Field, table.columns.len);
+        defer self.allocator.free(fields);
+        for (fields, table.columns) |*field, *column| {
+            field.* = .{ .name = column.name, .type = .ofColumn(column) };
+        }
+        const known = self.row_types.get(name);
+        if (known) |found| if (found.hasFields(fields)) return found;
+        const arena = self.types_arena.allocator();
+        for (fields) |*field| field.name = try arena.dupe(u8, field.name);
+        const new = try arena.create(Composite);
+        new.* = .{
+            .name = if (known) |found| found.name else try arena.dupe(u8, name),
+            .fields = try arena.dupe(Composite.Field, fields),
+            .names = try composite_mod.namesOf(arena, fields),
+            .is_of_table = true,
+        };
+        try self.row_types.put(self.allocator, new.name, new);
+        return new;
+    }
+
     pub fn dropComposite(self: *Catalog, name: []const u8) !void {
         try self.forget(&.{ .kind = .type, .name = name });
         try self.moveColumnComments(name, null);
@@ -2122,34 +2154,20 @@ pub const Catalog = struct {
     }
 
     /// Create or replace a stored function.
-    pub fn createFunction(
-        self: *Catalog,
-        stmt: *const ast.CreateFunctionStmt,
-    ) !void {
-        const key = try self.makeFunctionKey(stmt.name);
-        defer self.allocator.free(key);
-
-        // If OR REPLACE, delete existing entry first
-        if (stmt.or_replace) {
-            // Check if exists
-            const existing = try self.readKey(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                // Delete old entry before inserting new one
-                try self.tree.delete(key);
-            }
-        } else {
-            // Without OR REPLACE, fail if already exists
-            const existing = try self.readKey(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
-            }
+    pub fn createFunction(self: *Catalog, stmt: *const ast.CreateFunctionStmt) !void {
+        if (!stmt.or_replace and try self.hasEntry(.function, stmt.name)) {
+            return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
         }
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        try self.storeFunction(try stored_function.ofStatement(arena.allocator(), stmt));
+    }
 
-        const record = try stored_function.write(self.allocator, stmt);
+    /// In place of the function that has the name, if there is one.
+    pub fn storeFunction(self: *Catalog, function: *const StoredFunction) !void {
+        const record = try stored_function.write(self.allocator, function);
         defer self.allocator.free(record);
-        try self.tree.insert(key, record);
+        try self.setEntry(.function, function.name, record);
     }
 
     /// The result is valid until `close`.
