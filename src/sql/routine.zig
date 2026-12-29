@@ -16,6 +16,7 @@ const Value = executor.Value;
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
+const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
@@ -212,7 +213,7 @@ pub fn dropFunction(
     if (!try wanted.isThere(db, gpa)) {
         const sign, const kind = .{ try wanted.sign(gpa), wanted.shownKind() };
         if (!stmt.if_exists) return wanted.refuse(db, gpa);
-        return notice.tell(db, "{t} {s} does not exist, skipping", .{ kind, sign });
+        return notice.skip(db, "00000", "{t} {s} does not exist", .{ kind, sign });
     }
     const function = db.catalog.getFunction(stmt.name) catch |err|
         return Database.catalogError(err);
@@ -462,15 +463,20 @@ fn dropTrigger(
     arena: Allocator,
     stmt: *const ast.DropTriggerStmt,
 ) EngineError!void {
-    if (stmt.table_name) |table| if (!stmt.if_exists) {
-        const info = try db.openTable(table);
-        info.deinit(db.allocator);
-    };
+    if (stmt.table_name) |table| {
+        if (stmt.if_exists and try relation.kindOf(db, table) == null) {
+            return schema.tellMissing(db, "relation", table);
+        }
+        if (!stmt.if_exists) {
+            const info = try db.openTable(table);
+            info.deinit(db.allocator);
+        }
+    }
     const found = try find(db, arena, stmt.name, stmt.table_name) orelse {
         if (!stmt.if_exists) return noTrigger(db, stmt.name, stmt.table_name);
-        const text = "trigger \"{s}\" for relation \"{s}\" does not exist, skipping";
+        const text = "trigger \"{s}\" for relation \"{s}\" does not exist";
         const table = schema.ownName(stmt.table_name orelse "");
-        return notice.tell(db, text, .{ stmt.name, table });
+        return notice.skip(db, "00000", text, .{ stmt.name, table });
     };
     db.catalog.dropTrigger(found) catch |err| return Database.catalogError(err);
 }

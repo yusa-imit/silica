@@ -1353,7 +1353,9 @@ test "a column is renamed in all that names it" {
         error.CheckConstraintViolation,
         "INSERT INTO t (a, \"b b\") VALUES (3, -3)",
     );
-    try session.expectError(error.AnalysisError, "ALTER TABLE t DROP COLUMN \"b b\"");
+    try session.expectError(error.DependentObjects, "ALTER TABLE t DROP COLUMN \"b b\"");
+    try session.run("ALTER TABLE t DROP COLUMN \"b b\" CASCADE");
+    try session.expect("SELECT * FROM t ORDER BY a", "1|1;2|2");
 }
 
 test "a new table takes nothing over from a dropped one" {

@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CREATE EXTENSION citext`**: the type `CITEXT` for texts such as addresses of mail, in which case does not count,
   neither for `=`, UNIQUE and LIKE nor for ORDER BY and indexes.
 - **`CREATE EXTENSION unaccent`**: `unaccent('Hôtel')` is `Hotel`.
+- `ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION`, and `DROP COLUMN ... CASCADE` for a column that generated
+  ones read. That was an error.
+- What IF EXISTS and IF NOT EXISTS leave out is a notice for all statements, with the SQLSTATE of PostgreSQL.
 - A condition with OR can use the GIN indexes of both sides.
 - **`jsonb_to_recordset`**, `jsonb_to_record` and the same for JSON: `AS t (id INTEGER, name TEXT)` says which columns
   the rows have. `jsonb_each` and `json_each_text` can stand in a SELECT list, also as `(jsonb_each(data)).*`.

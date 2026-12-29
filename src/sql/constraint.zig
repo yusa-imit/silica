@@ -630,8 +630,11 @@ pub fn drop(
     part: *const ast.DroppedPart,
 ) EngineError!void {
     const name = part.name;
-    const dropped = table.findConstraint(name) orelse
-        return if (!part.if_exists) notFound(db, table.name, name);
+    const dropped = table.findConstraint(name) orelse {
+        if (!part.if_exists) return notFound(db, table.name, name);
+        const text = "constraint \"{s}\" of relation \"{s}\" does not exist";
+        return notice.skip(db, "00000", text, .{ name, schema.ownName(table.name) });
+    };
     var altered = table.*;
     var constraints: std.ArrayList(Constraint) = .empty;
     for (table.constraints) |*constraint| {

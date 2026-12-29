@@ -491,9 +491,9 @@ pub fn tellMissing(db: *Database, kind: []const u8, full: []const u8) EngineErro
     // The one of the session gets made when something comes into it.
     const is_own = name.isIn(temporary.alias) or name.isIn(db.catalog.temporary.name);
     if (!is_own and !try exists(db, name.schema)) {
-        return notice.tell(db, "schema \"{s}\" does not exist, skipping", .{name.schema});
+        return notice.skip(db, "00000", "schema \"{s}\" does not exist", .{name.schema});
     }
-    return notice.tell(db, "{s} \"{s}\" does not exist, skipping", .{ kind, name.own });
+    return notice.skip(db, "00000", "{s} \"{s}\" does not exist", .{ kind, name.own });
 }
 
 fn create(
@@ -506,7 +506,7 @@ fn create(
     if (try exists(db, name)) {
         const why = "schema \"{s}\" already exists";
         if (!if_not_exists) return db.refuse("42P06", name, why, .{name});
-        return notice.tell(db, why ++ ", skipping", .{name});
+        return notice.skip(db, "42P06", why, .{name});
     }
     db.catalog.createSchema(name) catch |err| return Database.catalogError(err);
     try default_privilege.apply(db, &.{ .kind = .schema, .name = name });
@@ -650,7 +650,7 @@ fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineEr
         if (!try exists(db, name)) {
             const why = "schema \"{s}\" does not exist";
             if (!stmt.if_exists) return db.refuse("3F000", name, why, .{name});
-            try notice.tell(db, why ++ ", skipping", .{name});
+            try notice.skip(db, "00000", why, .{name});
             continue;
         }
         if (std.mem.eql(u8, name, own) or std.mem.eql(u8, name, standard)) {

@@ -417,7 +417,7 @@ fn create(
     if (is_there) {
         const why = "extension \"{s}\" already exists";
         if (!stmt.if_not_exists) return db.refuse("42710", name, why, .{name});
-        return notice.tell(db, why ++ ", skipping", .{name});
+        return notice.skip(db, "42710", why, .{name});
     }
     const wanted = stmt.schema orelse try schema.firstOf(db) orelse
         return db.refuse("3F000", "", "no schema has been selected to create in", .{});
@@ -454,7 +454,7 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
         const extension = named(db, name) catch |err| {
             if (!stmt.if_exists or err != error.AnalysisError) return err;
             db.detail = .{};
-            try notice.tell(db, "extension \"{s}\" does not exist, skipping", .{name});
+            try notice.skip(db, "00000", "extension \"{s}\" does not exist", .{name});
             continue;
         };
         if (extension.is_given) {

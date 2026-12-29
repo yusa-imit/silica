@@ -111,7 +111,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .check, .foreign_key => .add_constraint,
         },
         .alter_column => |*alter| switch (alter.action) {
-            .drop_default, .drop_not_null, .drop_identity => .drop,
+            .drop_default, .drop_not_null, .drop_identity, .drop_expression => .drop,
             .set_type => .set_type,
             .set_not_null => .set_not_null,
             .set_default, .add_identity => .add_constraint,
@@ -211,8 +211,9 @@ fn addColumn(
 ) EngineError!void {
     if (table.columnIndex(definition.name) != null) {
         if (!if_not_exists) return db.columnExists(table.name, definition.name);
-        const text = "column \"{s}\" of relation \"{s}\" already exists, skipping";
-        return notice.tell(db, text, .{ definition.name, schema.ownName(table.name) });
+        const text = "column \"{s}\" of relation \"{s}\" already exists";
+        const args = .{ definition.name, schema.ownName(table.name) };
+        return notice.skip(db, "42701", text, args);
     }
     const gpa = arena.allocator();
     try view_text.settleReaders(db, arena, table.name);
@@ -302,16 +303,22 @@ pub fn dropColumn(
     part: *const ast.DroppedPart,
 ) EngineError!void {
     const name = part.name;
-    const dropped = table.columnIndex(name) orelse
-        return if (!part.if_exists) db.noColumn(table.name, name);
+    const dropped = table.columnIndex(name) orelse {
+        if (!part.if_exists) return db.noColumn(table.name, name);
+        const text = "column \"{s}\" of relation \"{s}\" does not exist";
+        return notice.skip(db, "00000", text, .{ name, schema.ownName(table.name) });
+    };
     if (table.columns.len == 1) {
         const text = "a table needs a column, and \"{s}\" is the only one of \"{s}\"";
         return db.refuse("0A000", name, text, .{ name, table.name });
     }
     const gpa = arena.allocator();
-    const naming = try foreign_key.namingOf(db, gpa, table, name);
-    try relation.dropUsersOf(db, arena, table.name, name, naming, part.cascade);
-    if (naming.len > 0) {
+    if (try relation.dropUsersOf(db, arena, table, name, part.cascade)) |generated| {
+        for (generated) |other| {
+            const now = try db.openTable(table.name);
+            defer now.deinit(db.allocator);
+            try dropColumn(db, arena, &now, &.{ .name = other, .cascade = true });
+        }
         const again = try db.openTable(table.name);
         defer again.deinit(db.allocator);
         return dropColumn(db, arena, &again, part);
@@ -322,11 +329,6 @@ pub fn dropColumn(
     var sources: std.ArrayList(?u16) = .empty;
     for (table.columns, 0..) |column, i| {
         if (i == dropped) continue;
-        // It would fail for every new row.
-        if (column_names.isIn(column.generated_expr, name)) {
-            const text = "the expression of column \"{s}\" needs column \"{s}\"";
-            return db.refuse("2BP01", name, text, .{ column.name, name });
-        }
         try columns.append(gpa, column);
         try sources.append(gpa, @intCast(i));
     }
@@ -825,13 +827,13 @@ fn alterColumn(
     switch (action) {
         .no_change => return,
         .set_default => |default| {
-            try checkNoIdentity(db, table, column, action);
+            try checkNoSource(db, table, column, action);
             column.flags.autoincrement = false;
             _ = try table_rules.typedDefault(db, arena, column, default.expr);
             column.default_expr = default.sql;
         },
         .drop_default => {
-            try checkNoIdentity(db, table, column, action);
+            try checkNoSource(db, table, column, action);
             column.flags.autoincrement = false;
             column.default_expr = "";
         },
@@ -856,12 +858,11 @@ fn alterColumn(
             column.numbering =
                 try sequence.alterColumn(db, gpa, table, column, change.kind, &change.options);
         },
-        .drop_identity => |*dropped| {
-            if (column.numbering.identity == null) {
-                return if (!dropped.if_exists) sequence.notIdentity(db, table.name, name);
-            }
-            try sequence.dropIdentity(db, gpa, table, column);
-            column.flags.autoincrement = false;
+        .drop_identity => |*part| {
+            if (!try dropIdentity(db, gpa, table, column, part.if_exists)) return;
+        },
+        .drop_expression => |*part| {
+            if (!try dropExpression(db, table, column, part.if_exists)) return;
         },
     }
     if (!column.flags.autoincrement) column.numbering = .{};
@@ -880,6 +881,62 @@ fn alterColumn(
     }
     db.catalog.storeColumnEntries(table.name, column) catch |err|
         return Database.catalogError(err);
+}
+
+/// False if the column is no identity column, and need not be one.
+fn dropIdentity(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    column: *ColumnInfo,
+    if_exists: bool,
+) EngineError!bool {
+    if (column.numbering.identity == null) {
+        if (!if_exists) return sequence.notIdentity(db, table.name, column.name);
+        const text = "column \"{s}\" of relation \"{s}\" is not an identity column";
+        try notice.skip(db, "00000", text, .{ column.name, schema.ownName(table.name) });
+        return false;
+    }
+    try sequence.dropIdentity(db, gpa, table, column);
+    column.flags.autoincrement = false;
+    return true;
+}
+
+/// False if the column is no generated one, and need not be one.
+fn dropExpression(
+    db: *Database,
+    table: *const TableInfo,
+    column: *ColumnInfo,
+    if_exists: bool,
+) EngineError!bool {
+    if (!column.flags.is_generated) {
+        const text = "column \"{s}\" of relation \"{s}\" is not a stored generated column";
+        const args = .{ column.name, schema.ownName(table.name) };
+        if (!if_exists) return db.refuse("55000", column.name, text, args);
+        try notice.skip(db, "00000", text, args);
+        return false;
+    }
+    column.flags.is_generated = false;
+    column.generated_expr = "";
+    return true;
+}
+
+/// Neither an identity column nor a generated one can have a DEFAULT.
+fn checkNoSource(
+    db: *Database,
+    table: *const TableInfo,
+    column: *const ColumnInfo,
+    action: ast.AlterColumnAction,
+) EngineError!void {
+    try checkNoIdentity(db, table, column, action);
+    if (!column.flags.is_generated) return;
+    const text = "column \"{s}\" of relation \"{s}\" is a generated column";
+    const args = .{ column.name, schema.ownName(table.name) };
+    const err = db.refuse("42601", column.name, text, args);
+    if (action != .drop_default) return err;
+    const hint = "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.";
+    db.detail.suggest(hint, .{});
+    return err;
 }
 
 /// The values of an identity column come from its sequence, and it has one for each row.

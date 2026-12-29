@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
+const column_names = @import("column_names.zig");
 const extension = @import("extension.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
@@ -19,6 +20,7 @@ const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
 const StoredText = stored_text.StoredText;
 const system_operators = @import("system_operators.zig");
+const TableInfo = @import("catalog.zig").TableInfo;
 const Target = @import("cast.zig").Target;
 const trigram_function = @import("trigram_function.zig");
 const typing = @import("typing.zig");
@@ -28,6 +30,8 @@ pub const UsingColumn = struct {
     name: []const u8,
     is_array: bool,
     is_generated: bool,
+    /// The generated columns of other types that read it.
+    readers: []const []const u8,
 };
 
 /// What a column has of a type.
@@ -64,10 +68,27 @@ pub fn columnsOf(
                 .name = try arena.dupe(u8, column.name),
                 .is_array = column.column_type == .array,
                 .is_generated = column.flags.is_generated,
+                .readers = try readersOf(arena, &table, column.name, name),
             });
         }
     }
     return columns.items;
+}
+
+/// The generated columns that read a column and are of another type than the one with the name.
+fn readersOf(
+    arena: Allocator,
+    table: *const TableInfo,
+    read: []const u8,
+    type_name: []const u8,
+) Allocator.Error![]const []const u8 {
+    var readers: std.ArrayList([]const u8) = .empty;
+    for (table.columns) |*column| {
+        if (!column_names.isIn(column.generated_expr, read)) continue;
+        if (std.mem.eql(u8, typeNameOf(.ofColumn(column)), type_name)) continue;
+        try readers.append(arena, try arena.dupe(u8, column.name));
+    }
+    return readers.items;
 }
 
 /// The name of a type that a DROP can remove, or an empty text.
@@ -129,6 +150,7 @@ pub const Dependents = struct {
             const suffix = if (column.is_array) "[]" else "";
             const args = .{ column.name, column.table, name, suffix };
             try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, text, args));
+            for (column.readers) |reader| try self.addReader(&column, reader);
         }
         for (try allTexts(self.db, gpa)) |*text| {
             const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
@@ -144,6 +166,29 @@ pub const Dependents = struct {
             if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
             try self.addTypedText(text.owner, name);
         }
+    }
+
+    /// Adds a generated column that reads `column`.
+    fn addReader(
+        self: *Dependents,
+        column: *const UsingColumn,
+        reader: []const u8,
+    ) Allocator.Error!void {
+        for (self.columns.items) |*other| {
+            if (!std.mem.eql(u8, other.table, column.table)) continue;
+            if (std.mem.eql(u8, other.name, reader)) return;
+        }
+        const gpa = self.arena.allocator();
+        try self.columns.append(gpa, .{
+            .table = column.table,
+            .name = reader,
+            .is_array = false,
+            .is_generated = true,
+            .readers = &.{},
+        });
+        const text = "column {s} of table {s} depends on column {s} of table {s}";
+        const args = .{ reader, column.table, column.name, column.table };
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, text, args));
     }
 
     /// Such a view cannot lose a column.
