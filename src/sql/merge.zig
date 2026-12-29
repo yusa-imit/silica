@@ -281,13 +281,11 @@ pub const Merge = struct {
             .delete => {
                 const policies = self.delete_policies;
                 try self.db.checkPolicies(scratch, self.target, policies, stored.values);
-                try self.db.lockRow(&self.target.table, stored.key);
                 _ = try self.writer.delete(stored);
             },
             .update => |update| {
                 const policies = self.target.conditions;
                 try self.db.checkPolicies(scratch, self.target, policies, stored.values);
-                try self.db.lockRow(&self.target.table, stored.key);
                 const found = try self.writer.update(
                     stored,
                     update.assignments,

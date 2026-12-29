@@ -308,6 +308,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **After a statement that had written many rows, each later one of the session was slower**, until the session ended:
+  300 short UPDATEs took 11 ms before an INSERT of 300,000 rows and 113 ms after it. A session kept a lock for each row
+  that it wrote, about 200 bytes, though only one session writes at a time, and each COMMIT looked at the places of all
+  locks that there had ever been. Now only `FOR UPDATE` and `FOR SHARE` keep locks, and nothing stays of them.
 - **What a client had set when it connected was gone after a first statement that failed**: its `application_name`,
   `TimeZone`, and `options` such as `-c statement_timeout=5s` went back to what the server has. So a time without a zone
   was in UTC from then on, and a statement had no limit.

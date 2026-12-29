@@ -379,7 +379,6 @@ const Cascade = struct {
         const triggers = &statement.triggers;
         var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
         for (rows) |row| {
-            try db.lockRow(&statement.target.table, row.key);
             _ = try writer.delete(row);
         }
         try writer.finish();
@@ -404,7 +403,6 @@ const Cascade = struct {
         const no_columns: executor.Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
         var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
         for (rows) |row| {
-            try db.lockRow(&statement.target.table, row.key);
             _ = try writer.update(row, assignments, places, &no_columns);
         }
         try writer.finish();
