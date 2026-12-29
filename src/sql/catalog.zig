@@ -126,13 +126,15 @@ pub const ColumnType = enum(u8) {
     cidr = 0x17,
     /// A text that is equal to another one if only the case of their letters differs.
     citext = 0x18,
+    /// A path into JSON, as `json_path.zig` writes it.
+    jsonpath = 0x19,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
     /// Whether values of the two types can be compared, as in PostgreSQL. True if one of the types
     /// is not known. JSON has no order, and equal values can have other texts.
     pub fn isComparableWith(left: ColumnType, right: ColumnType) bool {
-        if (left == .json or right == .json) return false;
+        for ([_]ColumnType{ left, right }) |own| if (own == .json or own == .jsonpath) return false;
         return left.canShareWith(right);
     }
 
@@ -178,6 +180,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_array => .array,
         .type_json => .json,
         .type_jsonb => .jsonb,
+        .type_jsonpath => .jsonpath,
         .type_tsvector => .tsvector,
         .type_tsquery => .tsquery,
         .type_enum => .@"enum",

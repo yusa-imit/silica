@@ -369,6 +369,34 @@ test "addresses and networks have the bytes of PostgreSQL" {
     );
 }
 
+test "a path into JSON has the bytes of PostgreSQL" {
+    try expectTranscript(
+        \\P a~SELECT jsonb '{"a": [1, 5]}' @? $1 AS e, jsonb '[1]' @@ $2 AS m, $3::jsonpath AS p~
+        \\D S a
+        \\B ~a~~$.a[*],$ == 1,$ . b ? (@ > 1)~1
+        \\D P
+        \\E
+        \\B ~a~1,1,1~#0124,#0124203d3d2036,#01242e61~0
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t 4072 4072 4072 ; T e:16 m:16 p:4072 ; 2 ; T e:16:b m:16:b p:4072:b ;
+        \\.. D x01|x01|x01242e2262223f2840203e203129 ; C SELECT 1 ; 2 ;
+        \\.. T e:16 m:16 p:4072 ; D t|f|$."a" ; C SELECT 1 ; Z I
+        \\B ~a~~$,$,$.~
+        \\S
+        \\=> E 42601 in unnamed portal parameter $3 = '...' ; Z I
+        \\P ~SELECT jsonb_path_query_array('{"a": [1, 5]}', $1, $2, $3) AS q~
+        \\D S
+        \\B ~~~$.a[*] ? (@ > $m),{"m":3},f~
+        \\E
+        \\S
+        \\=> 1 ; t 4072 3802 16 ; T q:3802 ; 2 ; D [5] ; C SELECT 1 ; Z I
+        \\Q SELECT ARRAY['$', '$.b']::jsonpath[] AS a
+        \\=> T a:4073 ; D {$,"$.\"b\""} ; C SELECT 1 ; Z I
+    );
+}
+
 test "a text without case is a text for a client" {
     try expectTranscript(
         \\Q CREATE EXTENSION citext

@@ -50,6 +50,7 @@ pub const DataType = enum {
     type_array,
     type_json,
     type_jsonb,
+    type_jsonpath,
     type_tsvector,
     type_tsquery,
     /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
@@ -641,7 +642,8 @@ pub const BinaryOp = enum {
     json_delete_path, // #-
 
     // Full-text search
-    ts_match, // @@
+    /// `@@`, for a search in text and for a path into JSON.
+    ts_match,
 
     /// How a statement writes it.
     pub fn sign(self: BinaryOp) []const u8 {

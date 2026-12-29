@@ -13,6 +13,7 @@ const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
 const cast_failure = @import("cast_failure.zig");
+const json_path = @import("json_path.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
 const reason = @import("reason.zig");
@@ -225,6 +226,11 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
         .@"enum" => .{ .@"enum" = try toLabel(gpa, value, target.modifier.enumeration) },
         .record => if (value == .record) try value.dupe(gpa) else return Error.TypeError,
         .json => .{ .json = try toJson(gpa, value, context) },
+        .jsonpath => .{ .jsonpath = switch (value) {
+            .text => |text| try json_path.normalized(gpa, text),
+            .jsonpath => |text| try gpa.dupe(u8, text),
+            else => return Error.TypeError,
+        } },
         .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
         .tsvector => .{ .tsvector = try toVector(gpa, value) },
         .tsquery => .{ .tsquery = try toQuery(gpa, value) },
@@ -367,6 +373,7 @@ pub fn typeOf(value: Value) ColumnType {
         .tsvector => .tsvector,
         .tsquery => .tsquery,
         .json => .json,
+        .jsonpath => .jsonpath,
         .jsonb => .jsonb,
         .@"enum" => .@"enum",
         .record => .record,
@@ -1407,7 +1414,9 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .integer => |v| std.fmt.allocPrint(gpa, "{d}", .{v}),
         .real => |v| formatReal(gpa, v),
         .boolean => |v| gpa.dupe(u8, if (v) "true" else "false"),
-        .text, .citext, .tsvector, .tsquery, .json, .jsonb => |text| gpa.dupe(u8, text),
+        .text, .citext, .tsvector, .tsquery, .json, .jsonb, .jsonpath => |text| {
+            return gpa.dupe(u8, text);
+        },
         .@"enum" => |label| gpa.dupe(u8, label.text),
         .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
         .date => |v| formatDate(gpa, v),
@@ -1625,6 +1634,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .@"enum" => |label| return .{ .string_literal = label.text },
         .text => .type_text,
         .json => .type_json,
+        .jsonpath => .type_jsonpath,
         .jsonb => .type_jsonb,
         .date => .type_date,
         .time => .type_time,

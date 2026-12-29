@@ -327,3 +327,15 @@ test "what IF EXISTS leaves out" {
 test "joins on values that are computed" {
     try expectAnswers("join_computed");
 }
+
+test "JSONPATH: its text, and mistakes in it" {
+    try expectAnswers("json_path");
+}
+
+test "JSONPATH: what a path leads to" {
+    try expectAnswers("json_path_query");
+}
+
+test "JSONPATH: columns, conditions, views and functions" {
+    try expectAnswers("json_path_table");
+}

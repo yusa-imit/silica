@@ -58,6 +58,7 @@ pub const oid = struct {
     pub const tsquery = 3615;
     pub const record = 2249;
     pub const jsonb = 3802;
+    pub const jsonpath = 4072;
 };
 
 /// The arrays that a client can send or get, with the types of their elements.
@@ -86,6 +87,7 @@ const arrays = [_]struct { array: i32, element: i32 }{
     .{ .array = 1041, .element = oid.inet },
     .{ .array = 651, .element = oid.cidr },
     .{ .array = 3807, .element = oid.jsonb },
+    .{ .array = 4073, .element = oid.jsonpath },
 };
 
 /// What a client is told about a type of silica.
@@ -121,6 +123,7 @@ pub fn oidOf(target: Target) i32 {
         .cidr => oid.cidr,
         .json => oid.json,
         .jsonb => oid.jsonb,
+        .jsonpath => oid.jsonpath,
         .tsvector => oid.tsvector,
         .tsquery => oid.tsquery,
         .record => oid.record,
@@ -174,6 +177,7 @@ pub fn typeOf(type_oid: i32) Target {
         oid.cidr => .cidr,
         oid.json => .json,
         oid.jsonb => .jsonb,
+        oid.jsonpath => .jsonpath,
         oid.tsvector => .tsvector,
         oid.tsquery => .tsquery,
         else => .untyped,
@@ -274,8 +278,8 @@ fn writeBinary(
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
         .text, .citext, .json => |text| try writer.writeAll(text),
         .@"enum" => |label| try writer.writeAll(label.text),
-        .jsonb => |text| {
-            try writer.writeByte(jsonb_version);
+        .jsonb, .jsonpath => |text| {
+            try writer.writeByte(json_version);
             try writer.writeAll(text);
         },
         .blob => |bytes| try writer.writeAll(bytes),
@@ -328,7 +332,7 @@ fn readNetwork(bytes: []const u8, is_cidr: bool) error{InvalidBinaryValue}!Netwo
 }
 
 /// The first byte of a JSONB value.
-const jsonb_version = 1;
+const json_version = 1;
 
 /// PostgreSQL counts from 2000-01-01, silica from 1970-01-01.
 const days_to_2000 = 10_957;
@@ -450,8 +454,8 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.unknown,
         oid.json,
         => .{ .text = try checkedText(bytes) },
-        oid.jsonb => {
-            if (bytes.len == 0 or bytes[0] != jsonb_version) return error.InvalidBinaryValue;
+        oid.jsonb, oid.jsonpath => {
+            if (bytes.len == 0 or bytes[0] != json_version) return error.InvalidBinaryValue;
             return .{ .text = try checkedText(bytes[1..]) };
         },
         oid.bytea => .{ .blob = bytes },

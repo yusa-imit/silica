@@ -51,6 +51,7 @@ pub const ValueType = enum {
     array,
     json,
     jsonb,
+    jsonpath,
     tsvector,
     tsquery,
     @"enum",
@@ -77,6 +78,7 @@ pub const ValueType = enum {
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
+            .jsonpath => .jsonpath,
             .tsvector => .tsvector,
             .tsquery => .tsquery,
             .@"enum" => .@"enum",
@@ -105,6 +107,7 @@ pub const ValueType = enum {
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
+            .jsonpath => .jsonpath,
             .tsvector => .tsvector,
             .tsquery => .tsquery,
             .@"enum" => .@"enum",
@@ -584,6 +587,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .record => 2249, // RECORD
         .json => 114, // JSON
         .jsonb => 3802, // JSONB
+        .jsonpath => 4072,
         .tsvector => 3614, // TSVECTOR
         .tsquery => 3615, // TSQUERY
         .@"enum", .citext => 25, // A client sees a text.

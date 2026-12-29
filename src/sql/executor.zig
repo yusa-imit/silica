@@ -46,6 +46,7 @@ const join_key = @import("join_key.zig");
 const json = @import("json.zig");
 const letters = @import("../util/letters.zig");
 const json_function = @import("json_function.zig");
+const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
 const network_function = @import("network_function.zig");
 const numeric_math = @import("numeric.zig");
@@ -171,6 +172,7 @@ pub const Value = union(enum) {
     tsquery: []const u8, // serialized text search query
     json: []const u8, // the text that a statement gave
     jsonb: []const u8, // as `json.normalized` writes it
+    jsonpath: []const u8, // as `json_path.normalized` writes it
     /// One of the labels of a type that CREATE TYPE has made.
     @"enum": Label,
     /// A row as one value.
@@ -311,6 +313,10 @@ pub const Value = union(enum) {
                 .jsonb => |bv| json.order(av, bv),
                 else => .gt,
             },
+            .jsonpath => |av| switch (b) {
+                .jsonpath => |bv| std.mem.order(u8, av, bv),
+                else => .gt,
+            },
             .@"enum" => |av| switch (b) {
                 .@"enum" => |bv| av.order(bv),
                 else => .gt,
@@ -393,6 +399,7 @@ pub const Value = union(enum) {
             .tsvector => |v| .{ .tsvector = try allocator.dupe(u8, v) },
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
             .json => |v| .{ .json = try allocator.dupe(u8, v) },
+            .jsonpath => |v| .{ .jsonpath = try allocator.dupe(u8, v) },
             .jsonb => |v| .{ .jsonb = try allocator.dupe(u8, v) },
             .@"enum" => |v| .{ .@"enum" = .{
                 .text = try allocator.dupe(u8, v.text),
@@ -414,7 +421,7 @@ pub const Value = union(enum) {
             .record => |v| v.free(allocator),
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
-            .json, .jsonb => |v| allocator.free(v),
+            .json, .jsonb, .jsonpath => |v| allocator.free(v),
             .@"enum" => |v| allocator.free(v.text),
             else => {},
         }
@@ -632,7 +639,7 @@ fn serializedValueSize(v: Value) usize {
         },
         .tsvector => |t| s += 4 + t.len,
         .tsquery => |t| s += 4 + t.len,
-        .json, .jsonb => |t| s += 4 + t.len,
+        .json, .jsonb, .jsonpath => |t| s += 4 + t.len,
         .@"enum" => |label| s += 8 + 4 + label.text.len,
         .null_value => {},
     }
@@ -649,6 +656,7 @@ fn bytesTag(value: Value) u8 {
         .json => 0x11,
         .jsonb => 0x12,
         .citext => 0x18,
+        .jsonpath => 0x19,
         else => unreachable, // The other values are not stored that way.
     };
 }
@@ -736,7 +744,7 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos = appendCounted(buf, pos + 1, record.names);
             pos = serializeValues(buf, pos, record.values);
         },
-        .text, .citext, .blob, .tsvector, .tsquery, .json, .jsonb => |bytes| {
+        .text, .citext, .blob, .tsvector, .tsquery, .json, .jsonb, .jsonpath => |bytes| {
             buf[pos] = bytesTag(v);
             pos = appendCounted(buf, pos + 1, bytes);
         },
@@ -847,6 +855,21 @@ fn deserializeNetwork(tag: u8, data: []const u8) !DeserializeResult {
     return .{ .value = value, .bytes_read = 1 + stored.len };
 }
 
+fn valueOfBytes(tag: u8, bytes: []const u8) Value {
+    const value: Value = switch (tag) {
+        0x03 => .{ .text = bytes },
+        0x04 => .{ .blob = bytes },
+        0x0F => .{ .tsvector = bytes },
+        0x10 => .{ .tsquery = bytes },
+        0x11 => .{ .json = bytes },
+        0x18 => .{ .citext = bytes },
+        0x19 => .{ .jsonpath = bytes },
+        else => .{ .jsonb = bytes },
+    };
+    std.debug.assert(bytesTag(value) == tag);
+    return value;
+}
+
 fn deserializeValue(
     allocator: Allocator,
     data: []const u8,
@@ -925,19 +948,9 @@ fn deserializeValue(
             const record: Record = .{ .names = names.bytes, .values = values };
             return .{ .value = .{ .record = record }, .bytes_read = pos - start };
         },
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18 => {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19 => {
             const stored = try readLenPrefixed(allocator, data, pos);
-            const bytes = stored.bytes;
-            const value: Value = switch (tag) {
-                0x03 => .{ .text = bytes },
-                0x04 => .{ .blob = bytes },
-                0x0F => .{ .tsvector = bytes },
-                0x10 => .{ .tsquery = bytes },
-                0x11 => .{ .json = bytes },
-                0x18 => .{ .citext = bytes },
-                else => .{ .jsonb = bytes },
-            };
-            std.debug.assert(bytesTag(value) == tag);
+            const value = valueOfBytes(tag, stored.bytes);
             return .{ .value = value, .bytes_read = stored.end - start };
         },
         0x14 => {
@@ -991,7 +1004,7 @@ fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const b
 fn sizeOfValue(data: []const u8, start: usize) !usize {
     if (start >= data.len) return error.InvalidRowData;
     const size: usize = switch (data[start]) {
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18 => 5 + try readLength(data, start + 1),
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19 => 5 + try readLength(data, start + 1),
         0x14 => 13 + try readLength(data, start + 9),
         0x0C => size: {
             var size: usize = 5;
@@ -1416,6 +1429,7 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
 /// one of them is the other one, but in front of a query it is a document.
 fn matchOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
     if (left.value == .null_value or right.value == .null_value) return .null_value;
+    if (left.value == .jsonb or right.value == .jsonpath) return matchPath(gpa, left, right);
     if (right.value == .tsvector and left.isUntyped()) {
         const query = try cast.cast(gpa, left.value, .{ .column_type = .tsquery }, .assignment);
         defer query.free(gpa);
@@ -1433,6 +1447,22 @@ fn matchOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value 
         return .{ .boolean = try search_function.matches(gpa, left.value, typed) };
     }
     return .{ .boolean = try search_function.matches(gpa, left.value, right.value) };
+}
+
+/// `document @@ path` for JSON.
+fn matchPath(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
+    const document = if (left.isUntyped())
+        try cast.cast(gpa, left.value, .{ .column_type = .jsonb }, .assignment)
+    else
+        try left.value.dupe(gpa);
+    defer document.free(gpa);
+    const path = if (right.isUntyped())
+        try cast.cast(gpa, right.value, .{ .column_type = .jsonpath }, .assignment)
+    else
+        try right.value.dupe(gpa);
+    defer path.free(gpa);
+    if (document != .jsonb or path != .jsonpath) return EvalError.TypeError;
+    return json_path_function.matches(gpa, document, path);
 }
 
 fn arithmeticOperator(op: ast.BinaryOp) ?arithmetic.Operator {
@@ -2619,6 +2649,7 @@ noinline fn evalSpecial(
             .tsvector => "tsvector",
             .tsquery => "tsquery",
             .json => "json",
+            .jsonpath => "jsonpath",
             .jsonb => "jsonb",
             .@"enum" => "enum",
             .null_value => "null",
@@ -5196,7 +5227,7 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             const micros = intervalMicros(interval); // '1 day' is equal to '24:00:00'.
             hasher.update(std.mem.asBytes(&micros));
         },
-        .text, .blob, .tsvector, .tsquery, .json => |bytes| hasher.update(bytes),
+        .text, .blob, .tsvector, .tsquery, .json, .jsonpath => |bytes| hasher.update(bytes),
         .citext => |text| letters.hashSmall(hasher, text),
         .jsonb => |text| json.hash(hasher, text),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
@@ -15304,10 +15335,10 @@ test "JSON_QUERY extract JSON array $.tags" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .json);
+    try std.testing.expect(result == .jsonb);
     // JSON_QUERY returns the array as a JSON text string
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "["));
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.jsonb, 1, "["));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.jsonb, 1, "]"));
 }
 
 test "JSON_QUERY extract JSON object $.address" {
@@ -15324,10 +15355,10 @@ test "JSON_QUERY extract JSON object $.address" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .json);
+    try std.testing.expect(result == .jsonb);
     // JSON_QUERY returns the object as a JSON text string
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "{"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "}"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.jsonb, 1, "{"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.jsonb, 1, "}"));
 }
 
 test "JSON_EXISTS returns true when path exists" {

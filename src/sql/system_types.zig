@@ -175,6 +175,7 @@ pub const types = [_]Type{
     .of(3614, "tsvector", "tsvector", -1, 'U', 3643, 'i'),
     .of(3615, "tsquery", "tsquery", -1, 'U', 3645, 'i'),
     .of(jsonb, "jsonb", "jsonb", -1, 'U', 3807, 'i'),
+    .of(4072, "jsonpath", "jsonpath", -1, 'U', 4073, 'i'),
     .of(4089, "regnamespace", "regnamespace", 4, 'N', 4090, 'i'),
     .of(4096, "regrole", "regrole", 4, 'N', 4097, 'i'),
 };
@@ -242,6 +243,7 @@ pub fn numberOf(target: Target) ?u32 {
         .cidr => cidr,
         .json => json,
         .jsonb => jsonb,
+        .jsonpath => 4072,
         .tsvector => 3614,
         .tsquery => 3615,
         .record => record,

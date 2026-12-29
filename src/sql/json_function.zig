@@ -17,6 +17,7 @@ const Entry = function.Entry;
 pub const Error = function.Error;
 const Node = json.Node;
 const executor = @import("executor.zig");
+const json_path_function = @import("json_path_function.zig");
 const Record = @import("record.zig").Record;
 const Value = executor.Value;
 
@@ -30,7 +31,7 @@ pub const functions = [_]Entry{
     .{ "json_build_array", builder(buildArray, .json) },
     .{ "json_build_object", builder(buildObject, .json) },
     .{ "json_exists", .{
-        .arguments = &.{ .json, .text },
+        .arguments = &.{ .jsonb, .text },
         .required = 2,
         .takes_null = true,
         .call = pathExists,
@@ -46,11 +47,11 @@ pub const functions = [_]Entry{
     } },
     .{ "json_object_keys", .{ .arguments = &.{.json}, .required = 1, .call = objectKeys } },
     .{ "json_pretty", .{ .arguments = &.{.jsonb}, .required = 1, .call = pretty } },
-    .{ "json_query", .{ .arguments = &.{ .json, .text }, .required = 2, .call = pathQuery } },
+    .{ "json_query", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = pathQuery } },
     .{ "json_set", inserter(setPath) },
     .{ "json_strip_nulls", .{ .arguments = &.{.json}, .required = 1, .call = stripNulls } },
     .{ "json_typeof", .{ .arguments = &.{.json}, .required = 1, .call = typeName } },
-    .{ "json_value", .{ .arguments = &.{ .json, .text }, .required = 2, .call = pathValue } },
+    .{ "json_value", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = pathValue } },
     .{ "jsonb_array_length", .{ .arguments = &.{.jsonb}, .required = 1, .call = arrayLength } },
     .{ "jsonb_build_array", builder(buildArray, .jsonb) },
     .{ "jsonb_build_object", builder(buildObject, .jsonb) },
@@ -739,38 +740,13 @@ fn hasKeys(document: Value, keys: []const Value, wanted: enum { any, all }) Erro
 
 // ── SQL/JSON paths ──
 
-/// What a path such as `$.a.b[0]` leads to.
-fn followPath(document: []const u8, path: []const u8) Error!?[]const u8 {
-    if (path.len == 0 or path[0] != '$') return error.InvalidArgument;
-    var text: ?[]const u8 = document;
-    var at: usize = 1;
-    // Reads the path to its end, so that a mistake in it is an error for every document.
-    while (at < path.len) {
-        const is_key = path[at] == '.';
-        if (!is_key and path[at] != '[') return error.InvalidArgument;
-        const start = at + 1;
-        at = std.mem.findAnyPos(u8, path, start, if (is_key) ".[" else "]") orelse path.len;
-        const step = path[start..at];
-        if (step.len == 0 or std.mem.findAny(u8, step, "*\"? ()") != null) {
-            return error.InvalidArgument;
-        }
-        if (is_key) {
-            const object = text orelse continue;
-            text = if (json.kindOf(object) == .object) json.member(object, step) else null;
-        } else {
-            const index = std.fmt.parseInt(u32, step, 10) catch return error.InvalidArgument;
-            if (at == path.len) return error.InvalidArgument; // No `]`.
-            at += 1;
-            const array = text orelse continue;
-            text = if (json.kindOf(array) == .array) json.element(array, index) else null;
-        }
-    }
-    return text;
-}
-
 /// A single value as text. NULL if there is none, or if it is an array or an object.
 fn pathValue(gpa: Allocator, args: []const Value) Error!Value {
-    const part = try followPath(try documentOf(args[0]), args[1].text) orelse return .null_value;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const document = args[0].jsonb;
+    const part = try json_path_function.onlyOne(arena.allocator(), document, args[1].text) orelse
+        return .null_value;
     return switch (json.kindOf(part)) {
         .array, .object => .null_value,
         else => textOf(gpa, part),
@@ -779,16 +755,24 @@ fn pathValue(gpa: Allocator, args: []const Value) Error!Value {
 
 /// An array or an object as JSON. NULL if there is none, or if it is a single value.
 fn pathQuery(gpa: Allocator, args: []const Value) Error!Value {
-    const part = try followPath(try documentOf(args[0]), args[1].text) orelse return .null_value;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const document = args[0].jsonb;
+    const part = try json_path_function.onlyOne(arena.allocator(), document, args[1].text) orelse
+        return .null_value;
     return switch (json.kindOf(part)) {
-        .array, .object => partOf(gpa, args[0], part),
+        .array, .object => .{ .jsonb = try gpa.dupe(u8, part) },
         else => .null_value,
     };
 }
 
-fn pathExists(_: Allocator, args: []const Value) Error!Value {
+fn pathExists(gpa: Allocator, args: []const Value) Error!Value {
     if (args[0] == .null_value or args[1] == .null_value) return .{ .boolean = false };
-    return .{ .boolean = try followPath(try documentOf(args[0]), args[1].text) != null };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const path = args[1].text;
+    const leads = try json_path_function.leadsSomewhere(arena.allocator(), args[0].jsonb, path);
+    return .{ .boolean = leads };
 }
 
 /// Whether a value is JSON of a kind, for `IS JSON`.

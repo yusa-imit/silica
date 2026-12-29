@@ -22,6 +22,9 @@ const gin_index = @import("../storage/gin_index.zig");
 const Search = gin_index.Search;
 const Wanted = gin_index.Wanted;
 const Condition = @import("index_lookup.zig").Condition;
+const json_path = @import("json_path.zig");
+const json_path_function = @import("json_path_function.zig");
+const json_path_index = @import("json_path_index.zig");
 const regex = @import("../util/regex.zig");
 const rewrite = @import("rewrite.zig");
 const trigram = @import("trigram.zig");
@@ -54,7 +57,8 @@ fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search
                 .json_contains => try contained(condition, .array_ops, left, right) orelse
                     contained(condition, .jsonb_ops, left, right),
                 .ts_match => try contained(condition, .tsvector_ops, left, right) orelse
-                    contained(condition, .tsvector_ops, right, left),
+                    try contained(condition, .tsvector_ops, right, left) orelse
+                    fitting(condition, left, right, json_path_index.matching),
                 .equal => try textLike(condition, left, right, .equal) orelse
                     textLike(condition, right, left, .equal),
                 else => null,
@@ -67,6 +71,9 @@ fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search
         .function_call => |call| {
             if (std.ascii.eqlIgnoreCase(call.name, "regexp_like")) {
                 return matching(condition, call.args);
+            }
+            if (std.mem.eql(u8, call.name, json_path_function.exists_operator)) {
+                return fitting(condition, call.args[0], call.args[1], json_path_index.existing);
             }
             const operator = trigram_function.operatorOf(&call) orelse return null;
             const limit = operator.limitIn(condition.db);
@@ -113,6 +120,27 @@ fn contained(
     const query = cast.convert(gpa, given, target, .assignment) catch return null;
     const bytes = try executor.serializeValueBytes(gpa, query);
     const parts = engine.ginOpClassImpl(class).wantedBy(gpa, bytes) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return searchIn(place.index, parts);
+}
+
+/// `documents @? path` and `documents @@ path`
+fn fitting(
+    condition: *const Condition,
+    documents: *const Expr,
+    wanted: *const Expr,
+    comptime wantedBy: fn (Allocator, json_path.Path) gin_index.OpClassError!?Wanted,
+) EngineError!?Search {
+    const place = try findIndex(condition, .jsonb_ops, documents) orelse return null;
+    const given = try condition.valueOfConstant(wanted) orelse return null;
+    const text = switch (given) {
+        .text, .jsonpath => |text| text,
+        else => return null,
+    };
+    const gpa = condition.arena.allocator();
+    const path = json_path.parse(gpa, text) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const parts = wantedBy(gpa, path) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     return searchIn(place.index, parts);
 }

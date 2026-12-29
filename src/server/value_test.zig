@@ -24,6 +24,7 @@ const cases = [_]Case{
     .{ .real, .untyped, "Infinity", "7ff0000000000000" },
     .{ .real, .untyped, "-Infinity", "fff0000000000000" },
     .{ .boolean, .untyped, "t", "01" },
+    .{ .jsonpath, .untyped, "$.\"a\"?(@ > 1)", "01242e2261223f2840203e203129" },
     .{ .boolean, .untyped, "f", "00" },
     .{ .text, .untyped, "", "" },
     .{ .text, .untyped, "a", "61" },
@@ -148,6 +149,25 @@ fn expectText(expected: []const u8, bytes: []const u8, type_oid: i32, format: va
     const arena = arena_state.allocator();
     const read = try value.decode(arena, bytes, type_oid, format);
     try std.testing.expectEqualStrings(expected, try value.textOf(arena, read));
+}
+
+test "the number of a type leads back to it" {
+    for (std.enums.values(ColumnType)) |column_type| switch (column_type) {
+        // For a client, they are texts or have no number of their own.
+        .untyped, .@"enum", .citext, .record => {},
+        .array => {
+            const back = value.typeOf(value.oidOf(.{
+                .column_type = .array,
+                .modifier = .{ .element = .jsonpath },
+            }));
+            try std.testing.expectEqual(column_type, back.column_type);
+            try std.testing.expectEqual(ColumnType.jsonpath, back.modifier.element);
+        },
+        else => {
+            const back = value.typeOf(value.oidOf(.{ .column_type = column_type }));
+            try std.testing.expectEqual(column_type, back.column_type);
+        },
+    };
 }
 
 test "a client can send types that silica does not have" {

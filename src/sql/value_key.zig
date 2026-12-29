@@ -44,7 +44,9 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
         .inet, .cidr => |network| {
             network.writeKey(try key.addManyAsArray(gpa, Network.key_length));
         },
-        .text, .blob, .tsvector, .tsquery, .json => |bytes| try appendBytes(gpa, key, bytes),
+        .text, .blob, .tsvector, .tsquery, .json, .jsonpath => |bytes| {
+            try appendBytes(gpa, key, bytes);
+        },
         .citext => |text| {
             var small: letters.Small = .{ .text = text };
             while (small.next()) |byte| {
