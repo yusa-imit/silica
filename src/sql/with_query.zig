@@ -16,6 +16,8 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
+const explain_plan = @import("explain_plan.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
@@ -247,6 +249,8 @@ pub const CommonTable = struct {
     rows: std.ArrayList([]Value) = .empty,
     /// Gives the rows that are not there yet. Null once it has no more.
     source: ?RowIterator,
+    /// Whether it has the rows of the last run of a recursion.
+    is_working: bool = false,
     /// The queries that the same places can name if this one has another name.
     outer: ?*const CommonTable,
     /// Is around the rows of the queries that can read this table. It has no columns. That way, the
@@ -427,6 +431,7 @@ pub fn openRecursion(
     defer db.allocator.free(columns);
     const working: *CommonTable = try .create(db.allocator, cte, columns, chain);
     errdefer working.destroy();
+    working.is_working = true;
     op.* = .{
         .db = db,
         .chain = chain,
@@ -439,7 +444,11 @@ pub fn openRecursion(
         op.cycle = try .init(db, clause, working.columns);
         op.names = op.cycle.?.names;
     }
-    return RowIterator.from(op);
+    const rows: RowIterator = .from(op);
+    const explanation = db.explanation orelse return rows;
+    const described = try explain_plan.recursion(explanation, rows, &operation, chain, working);
+    op.step_part = described.part;
+    return described.rows;
 }
 
 const RecursionOp = struct {
@@ -451,6 +460,8 @@ const RecursionOp = struct {
     names: []const []const u8,
     /// The part that runs, first the one before UNION. Null between two runs.
     part: ?Database.Part,
+    /// What EXPLAIN knows of the last part.
+    step_part: ?*explain.Part = null,
     /// The rows that the next runs read, from `found_next` on.
     found: std.ArrayList([]Value) = .empty,
     found_next: usize = 0,
@@ -497,6 +508,8 @@ const RecursionOp = struct {
         } else {
             std.mem.swap(std.ArrayList([]Value), &self.working.rows, &self.found);
         }
+        const scope = self.db.explainPart(self.step_part);
+        defer self.db.leavePart(&scope);
         self.part = self.db.openPart(self.operation.right, self.chain, self.working) catch |err|
             return Database.subqueryError(err);
         return true;

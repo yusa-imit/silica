@@ -1719,113 +1719,6 @@ fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![
     return columns.toOwnedSlice(arena);
 }
 
-// ── Plan Display (for EXPLAIN) ─────────────────────
-
-/// Display name of a set operation in EXPLAIN output.
-fn setOpDisplayName(op: ast.SetOpType) []const u8 {
-    const name = switch (op) {
-        .@"union" => "Union",
-        .union_all => "Union All",
-        .intersect => "Intersect",
-        .intersect_all => "Intersect All",
-        .except => "Except",
-        .except_all => "Except All",
-    };
-    std.debug.assert(name.len > 0);
-    std.debug.assert(name[0] >= 'A' and name[0] <= 'Z');
-    return name;
-}
-
-/// Format a logical plan as indented text (for EXPLAIN output).
-pub fn formatPlan(node: *const PlanNode, writer: anytype, depth: usize) !void {
-    // What only moves columns is not shown.
-    if (node.* == .arrange) return formatPlan(node.arrange.input, writer, depth);
-    if (node.* == .shared_columns) return formatPlan(node.shared_columns.input, writer, depth);
-    for (0..depth) |_| try writer.writeAll("  ");
-    try formatPlanHeader(node, writer);
-    switch (node.*) {
-        .scan, .table_function_scan, .values_table_scan, .values, .empty => {},
-        .arrange, .shared_columns => unreachable, // SAFETY: they returned above.
-        .filter => |f| try formatPlan(f.input, writer, depth + 1),
-        .project => |p| try formatPlan(p.input, writer, depth + 1),
-        .subquery_scan => |s| try formatPlan(s.input, writer, depth + 1),
-        .join => |j| {
-            try formatPlan(j.left, writer, depth + 1);
-            try formatPlan(j.right, writer, depth + 1);
-        },
-        .sort => |s| try formatPlan(s.input, writer, depth + 1),
-        .aggregate => |a| try formatPlan(a.input, writer, depth + 1),
-        .limit => |l| try formatPlan(l.input, writer, depth + 1),
-        .set_op => |s| {
-            try formatPlan(s.left, writer, depth + 1);
-            try formatPlan(s.right, writer, depth + 1);
-        },
-        .distinct => |d| try formatPlan(d.input, writer, depth + 1),
-        .unfold => |u| try formatPlan(u.input, writer, depth + 1),
-        .window => |w| try formatPlan(w.input, writer, depth + 1),
-        .match_recognize => |mr| try formatPlan(mr.input, writer, depth + 1),
-    }
-}
-
-/// Write the one-line EXPLAIN description of `node` (no indentation, no children).
-fn formatPlanHeader(node: *const PlanNode, writer: anytype) !void {
-    switch (node.*) {
-        .scan => |s| {
-            // Step 6: Distinguish index-only scan from regular scan for testing/visibility
-            if (s.index_only) {
-                try writer.print("Index Only Scan: {s}", .{s.table});
-            } else {
-                try writer.print("Scan: {s}", .{s.table});
-            }
-            if (s.alias) |a| try writer.print(" AS {s}", .{a});
-            try writer.writeAll("\n");
-        },
-        .table_function_scan => |tfs| {
-            try writer.print("TableFunction: {s}({d} args)", .{ tfs.function_name, tfs.args.len });
-            if (tfs.alias) |a| try writer.print(" AS {s}", .{a});
-            try writer.writeAll("\n");
-        },
-        .values_table_scan => |vts| {
-            try writer.print("ValuesTable: {s} ({d} rows)\n", .{ vts.alias, vts.rows.len });
-        },
-        .filter => try writer.writeAll("Filter\n"),
-        .project => |p| try writer.print("Project ({d} columns)\n", .{p.columns.len}),
-        .subquery_scan => |s| try writer.print("Subquery Scan: {s}\n", .{s.alias}),
-        .join => |j| try writer.print("Join ({s})\n", .{@tagName(j.join_type)}),
-        .arrange, .shared_columns => unreachable, // SAFETY: `formatPlan` leaves them out.
-        .sort => |s| try writer.print("Sort ({d} keys)\n", .{s.order_by.len}),
-        .aggregate => |a| {
-            try writer.print(
-                "Aggregate ({d} groups, {d} aggs)\n",
-                .{ a.group_by.len, a.aggregates.len },
-            );
-        },
-        .limit => |l| {
-            try writer.writeAll("Limit");
-            if (l.offset_expr != null) try writer.writeAll("+Offset");
-            try writer.writeAll("\n");
-        },
-        .set_op => |s| try writer.print("SetOp: {s}\n", .{setOpDisplayName(s.op)}),
-        .distinct => |d| {
-            if (d.on_exprs.len > 0) {
-                try writer.print("Distinct On ({d} exprs)\n", .{d.on_exprs.len});
-            } else {
-                try writer.writeAll("Distinct\n");
-            }
-        },
-        .window => |w| try writer.print("Window ({d} funcs)\n", .{w.funcs.len}),
-        .unfold => |u| try writer.print("Unfold ({d} sets)\n", .{u.calls.len}),
-        .match_recognize => |mr| {
-            try writer.print(
-                "MatchRecognize (rows_per_match={s}, skip={s})\n",
-                .{ @tagName(mr.spec.rows_per_match), @tagName(mr.spec.after_match_skip) },
-            );
-        },
-        .values => |v| try writer.print("Values: {s} ({d} rows)\n", .{ v.table, v.rows.len }),
-        .empty => |e| try writer.print("Empty: {s}\n", .{e.description}),
-    }
-}
-
 // ── Tests ────────────────────────────
 
 const testing = std.testing;
@@ -2314,69 +2207,6 @@ test "plan LEFT JOIN" {
     }
 }
 
-test "formatPlan simple select" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(testing.allocator, "SELECT * FROM users;", &arena, &schema);
-
-    var buf: [1024]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-    try testing.expect(std.mem.find(u8, output, "Project") != null);
-    try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
-}
-
-test "formatPlanHeader describes one node without children or indentation" {
-    const scan: PlanNode = .{ .scan = .{ .table = "t", .alias = "x", .index_only = true } };
-    const filter: PlanNode = .{ .filter = .{ .input = &scan, .predicate = undefined } };
-    const empty: PlanNode = .{ .empty = .{ .description = "none" } };
-
-    var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlanHeader(&scan, &w);
-    try testing.expectEqualStrings("Index Only Scan: t AS x\n", w.buffered());
-
-    // A filter prints only its own line; the child scan is formatPlan's job.
-    w = .fixed(&buf);
-    try formatPlanHeader(&filter, &w);
-    try testing.expectEqualStrings("Filter\n", w.buffered());
-
-    w = .fixed(&buf);
-    try formatPlanHeader(&empty, &w);
-    try testing.expectEqualStrings("Empty: none\n", w.buffered());
-
-    // formatPlan indents the child by two spaces per depth level.
-    w = .fixed(&buf);
-    try formatPlan(&filter, &w, 1);
-    try testing.expectEqualStrings("  Filter\n    Index Only Scan: t AS x\n", w.buffered());
-}
-
-test "formatPlan with filter and sort" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT name FROM users WHERE age > 18 ORDER BY name;",
-        &arena,
-        &schema,
-    );
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-    try testing.expect(std.mem.find(u8, output, "Sort") != null);
-    try testing.expect(std.mem.find(u8, output, "Filter") != null);
-    try testing.expect(std.mem.find(u8, output, "Scan") != null);
-}
-
 test "plan SELECT with aggregate functions" {
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();
@@ -2838,28 +2668,6 @@ test "plan chained set operations" {
     }
 }
 
-test "formatPlan set operation" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT id FROM users UNION ALL SELECT id FROM orders;",
-        &arena,
-        &schema,
-    );
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-    try testing.expect(std.mem.find(u8, output, "SetOp: Union All") != null);
-    try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
-    try testing.expect(std.mem.find(u8, output, "Scan: orders") != null);
-}
-
 test "plan SELECT DISTINCT" {
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();
@@ -2952,46 +2760,6 @@ test "plan DISTINCT with LIMIT" {
         },
         else => return error.InvalidPlan,
     }
-}
-
-test "formatPlan distinct" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT DISTINCT name FROM users;",
-        &arena,
-        &schema,
-    );
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-    try testing.expect(std.mem.find(u8, output, "Distinct\n") != null);
-}
-
-test "formatPlan distinct on" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT DISTINCT ON (name) name, age FROM users ORDER BY name;",
-        &arena,
-        &schema,
-    );
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-    try testing.expect(std.mem.find(u8, output, "Distinct On (1 exprs)") != null);
 }
 
 test "plan recursive CTE" {
@@ -3886,7 +3654,7 @@ test "deriveOutputSchema - SELECT * from table" {
     try testing.expectEqualStrings("age", output_schema.fields[3].name);
 }
 
-// ── MATCH_RECOGNIZE Phase 3 Tests (planTableRef + formatPlan) ──────────
+// ── MATCH_RECOGNIZE Phase 3 Tests (planTableRef) ──────────
 
 test "planTableRef: MATCH_RECOGNIZE produces PlanNode.match_recognize wrapping planned source" {
     const allocator = testing.allocator;
@@ -3934,56 +3702,4 @@ test "planTableRef: MATCH_RECOGNIZE preserves alias in plan node" {
     const mr = plan.root.project.input.match_recognize;
     try testing.expect(mr.alias != null);
     try testing.expectEqualStrings("my_mr", mr.alias.?);
-}
-
-test "formatPlan: MATCH_RECOGNIZE node outputs MatchRecognize text" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT * FROM orders MATCH_RECOGNIZE (ORDER BY id PATTERN (A+) DEFINE A AS A.amount " ++
-            "> 0) AS mr;",
-        &arena,
-        &schema,
-    );
-
-    // Collect formatPlan output in a fixed buffer
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-
-    try formatPlan(plan.root, &w, 0);
-    const output = w.buffered();
-
-    // Verify output contains "MatchRecognize"
-    try testing.expect(std.mem.find(u8, output, "MatchRecognize") != null);
-    // Verify nested Scan line appears
-    try testing.expect(std.mem.find(u8, output, "Scan: orders") != null);
-}
-
-test "formatPlan: MATCH_RECOGNIZE indents nested scan correctly" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "SELECT * FROM orders MATCH_RECOGNIZE (ORDER BY id PATTERN (A+) DEFINE A AS A.amount > 0);",
-        &arena,
-        &schema,
-    );
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-
-    try formatPlan(plan.root, &w, 1);
-    const output = w.buffered();
-
-    // Output should start with 2 spaces (depth=1, 2 spaces per level)
-    try testing.expect(output.len >= 2);
-    try testing.expect(output[0] == ' ');
-    try testing.expect(output[1] == ' ');
 }

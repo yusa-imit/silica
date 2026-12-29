@@ -13,6 +13,7 @@ const Error = Parser.Error;
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const storage_option = @import("storage_option.zig");
+const Token = @import("tokenizer.zig").Token;
 
 // ── Options ──
 
@@ -189,28 +190,84 @@ pub fn parseReindex(parser: *Parser) Error!ast.ReindexStmt {
 
 // ── EXPLAIN ──
 
-/// Behind EXPLAIN, whether it has ANALYZE.
-pub fn parseExplained(parser: *Parser) Error!bool {
+/// What stands between EXPLAIN and its statement.
+pub fn parseExplained(parser: *Parser) Error!ast.ExplainStmt.Options {
     const is_query = switch (parser.tokens[@min(parser.pos + 1, parser.tokens.len - 1)].type) {
         .kw_select, .kw_values, .kw_with, .kw_table, .left_paren => true,
         else => false,
     };
-    if (parser.check(.left_paren) and !is_query) {
-        const start = parser.peek();
-        const options = try parseOptions(parser, "EXPLAIN", &.{
-            "analyze",  "buffers",   "costs",   "format", "generic_plan", "memory",
-            "settings", "serialize", "summary", "timing", "verbose",      "wal",
-        });
-        for (options) |*option| if (std.ascii.eqlIgnoreCase(option.name, "format")) {
-            if (std.ascii.eqlIgnoreCase(option.value, "text")) continue;
-            const text = "EXPLAIN writes a plan only as text, not as \"{s}\"";
-            return parser.refuse(start, "0A000", text, .{option.value});
-        };
-        return isSet(options, "analyze");
+    if (!parser.check(.left_paren) or is_query) {
+        const analyzes = parser.match(.kw_analyze);
+        return .{ .analyze = analyzes, .verbose = parser.matchWord("verbose") };
     }
-    const analyzes = parser.match(.kw_analyze);
-    _ = parser.matchWord("verbose");
-    return analyzes;
+    const start = parser.peek();
+    const options = try parseOptions(parser, "EXPLAIN", &.{
+        "analyze",  "buffers",   "costs",   "format", "generic_plan", "memory",
+        "settings", "serialize", "summary", "timing", "verbose",      "wal",
+    });
+    var result: ast.ExplainStmt.Options = .{};
+    var is_generic = false;
+    var counts_log = false;
+    for (options) |*option| {
+        const Name = enum {
+            analyze,
+            buffers,
+            costs,
+            format,
+            generic_plan,
+            memory,
+            settings,
+            serialize,
+            summary,
+            timing,
+            verbose,
+            wal,
+        };
+        var buffer: [16]u8 = undefined;
+        // SAFETY: `parseOptions` takes no other names.
+        const name = std.meta.stringToEnum(Name, std.ascii.lowerString(&buffer, option.name)).?;
+        if (name == .serialize) continue;
+        if (name == .format) {
+            result.format = try formatOf(parser, start, option.value);
+            continue;
+        }
+        const is_on = option.value.len == 0 or storage_option.isTrue(option.value) orelse {
+            const text = "{t} requires a Boolean value";
+            return parser.refuse(start, "42601", text, .{name});
+        };
+        switch (name) {
+            .analyze => result.analyze = is_on,
+            .costs => result.costs = is_on,
+            .generic_plan => is_generic = is_on,
+            .summary => result.summary = is_on,
+            .timing => result.timing = is_on,
+            .verbose => result.verbose = is_on,
+            .wal => counts_log = is_on,
+            else => {}, // What they tell of PostgreSQL has no meaning here.
+        }
+    }
+    const refused: []const u8 = if (result.analyze)
+        if (is_generic) "s ANALYZE and GENERIC_PLAN cannot be used together" else return result
+    else if (counts_log)
+        " WAL requires ANALYZE"
+    else if (result.timing == true)
+        " TIMING requires ANALYZE"
+    else
+        return result;
+    return parser.refuse(start, "22023", "EXPLAIN option{s}", .{refused});
+}
+
+fn formatOf(
+    parser: *Parser,
+    start: Token,
+    value: []const u8,
+) Error!ast.ExplainStmt.Format {
+    if (value.len == 0) return parser.refuse(start, "42601", "format requires a parameter", .{});
+    inline for (comptime std.enums.values(ast.ExplainStmt.Format)) |format| {
+        if (std.ascii.eqlIgnoreCase(value, @tagName(format))) return format;
+    }
+    const text = "unrecognized value for EXPLAIN option \"format\": \"{s}\"";
+    return parser.refuse(start, "22023", text, .{value});
 }
 
 // ── LOCK TABLE ──
@@ -273,7 +330,7 @@ test "what only some statements know, or none here" {
         .{ "42601", "VACUUM (nix) a" },
         .{ "42601", "ANALYZE (full) a" },
         .{ "42601", "EXPLAIN (nix) SELECT 1" },
-        .{ "0A000", "EXPLAIN (FORMAT json) SELECT 1" },
+        .{ "22023", "EXPLAIN (FORMAT nix) SELECT 1" },
         .{ "42601", "LOCK a IN NIX MODE" },
         .{ "25P01", "LOCK a" },
         .{ "42704", "CLUSTER a USING a" },

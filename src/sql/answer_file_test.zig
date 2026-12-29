@@ -375,3 +375,7 @@ test "columns with the names of objects" {
 test "the hidden columns of a table" {
     try expectAnswers("hidden_column");
 }
+
+test "EXPLAIN of plans that are those of PostgreSQL" {
+    try expectAnswers("explain");
+}

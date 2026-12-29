@@ -24,6 +24,7 @@ const table_index = @import("table_index.zig");
 const RowKey = table_index.RowKey;
 const Bound = table_index.Bound;
 const Span = table_index.Span;
+const ListedColumn = @import("executor.zig").ListedColumn;
 const Value = @import("executor.zig").Value;
 
 /// How many groups of entries the lists of several columns can make together.
@@ -110,6 +111,51 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
             !deferrable_key.isIndex(condition.table, index),
         .is_exact = isExact(condition, index),
     };
+}
+
+/// What a search takes from a condition.
+pub const Uses = struct {
+    /// Whether it needs each of `Condition.parts`.
+    parts: []const bool,
+    listed: []const Listed,
+
+    /// A column that has to have what the other side of a join has.
+    pub const Listed = struct { name: []const u8, other: ListedColumn.Other };
+};
+
+pub fn usesOf(condition: *const Condition, search: *const Search) EngineError!Uses {
+    const arena = condition.arena.allocator();
+    const used = try arena.alloc(bool, condition.parts.len);
+    @memset(used, false);
+    var listed: std.ArrayList(Uses.Listed) = .empty;
+    const rule = try ruleOf(condition, search.index);
+    defer if (rule) |opened| opened.release();
+    // The column behind those with one value can have a range of them.
+    const count = @min(search.listed_count + 1, search.index.columnCount());
+    for (0..count) |i| {
+        const indexed: Indexed = .of(condition, search.index, rule, i);
+        for (condition.parts, used) |part, *is_used| {
+            var limits: Limits = .{};
+            try indexed.addLimits(condition, part, &limits);
+            if (!limits.isNone()) is_used.* = true;
+            if (indexed.place) |place| if (try condition.gives(part, place)) {
+                is_used.* = true;
+            };
+        }
+        for (condition.listed) |*own| if (own.place == indexed.place) try listed.append(arena, .{
+            .name = condition.table.columns[own.place].name,
+            .other = own.other,
+        });
+    }
+    return .{ .parts = used, .listed = listed.items };
+}
+
+/// Whether a part of a condition names the places of its rows, for `findPlaces`.
+pub fn namesPlaces(condition: *const Condition, part: *const Expr) EngineError!bool {
+    var own = condition.*;
+    own.parts = &.{part};
+    const keys = try findPlaces(own.arena.allocator(), &own);
+    return keys != null;
 }
 
 /// The keys of the rows whose places a condition names, as in `ctid = '(0,1)'` and
@@ -425,7 +471,8 @@ const Indexed = struct {
             .in_list => |list| {
                 if (list.negated or !self.is(condition, list.expr)) return false;
                 if (list.list.len == 1 and list.list[0].* == .subquery) {
-                    const found = try condition.listOf(list.list[0].subquery) orelse return false;
+                    const query = list.list[0].subquery;
+                    const found = try condition.listOf(self.type, query) orelse return false;
                     return self.addAll(condition, found, values);
                 }
                 for (list.list) |item| {
@@ -437,7 +484,7 @@ const Indexed = struct {
                 if (any.op != .equal or !self.is(condition, any.expr)) return false;
                 if (any.array.* == .array_subquery) {
                     const query = any.array.array_subquery;
-                    const found = try condition.listOf(query) orelse return false;
+                    const found = try condition.listOf(self.type, query) orelse return false;
                     return self.addAll(condition, found, values);
                 }
                 const array = try condition.valueOfConstant(any.array) orelse return false;
@@ -477,7 +524,7 @@ const Indexed = struct {
         expr: *const Expr,
         values: *std.ArrayList(Value),
     ) EngineError!bool {
-        const constant = try condition.valueOfConstant(expr) orelse return false;
+        const constant = try condition.valueFor(self.type, expr) orelse return false;
         if (constant == .null_value) return true;
         const value = valueToFind(self.type, constant) orelse return false;
         try values.append(condition.arena.allocator(), value);
@@ -486,7 +533,7 @@ const Indexed = struct {
 
     /// The value of the other side of a comparison, or null if the index cannot tell.
     fn valueOf(self: *const Indexed, condition: *const Condition, expr: *const Expr) !?Value {
-        const constant = try condition.valueOfConstant(expr) orelse return null;
+        const constant = try condition.valueFor(self.type, expr) orelse return null;
         return if (constant == .null_value) null else valueToFind(self.type, constant);
     }
 };

@@ -23,6 +23,8 @@ const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
+const explain_plan = @import("explain_plan.zig");
 const Origin = @import("hidden_column.zig").Origin;
 const inside = @import("inside.zig");
 const materialized_view = @import("materialized_view.zig");
@@ -60,15 +62,24 @@ pub fn execute(
         db.allocator.destroy(arena);
     }
     try db.checkWriteAllowed();
+    return run(db, arena, &plan);
+}
+
+/// As `execute`, without an end for `arena`. For EXPLAIN without ANALYZE, nothing changes.
+pub fn run(
+    db: *Database,
+    arena: *ast.AstArena,
+    plan: *const LogicalPlan,
+) EngineError!engine.QueryResult {
     const ops = try db.allocator.create(OperatorChain);
     ops.* = .{};
     defer ops.deinit(db.allocator);
-    const has_queries = query_once.hasQueries(LogicalPlan, plan);
+    const has_queries = query_once.hasQueries(LogicalPlan, plan.*);
     if (has_queries) try db.keepResults(ops);
     var statement: Statement = .{
         .db = db,
         .arena = arena,
-        .plan = &plan,
+        .plan = plan,
         .has_queries = has_queries,
         .ops = ops,
     };
@@ -119,9 +130,10 @@ const Statement = struct {
         db.change_depth += @intFromBool(is_change);
         defer db.change_depth -= @intFromBool(is_change);
         try self.begin(main, plan.changes_read);
-        if (self.hasCompany()) self.frozen = try inside.freeze(db);
+        const is_dry = db.isLooking();
+        if (!is_dry and self.hasCompany()) self.frozen = try inside.freeze(db);
         defer self.thaw();
-        for (self.begun.items) |change| try change.triggers.beforeStatement();
+        if (!is_dry) for (self.begun.items) |change| try change.triggers.beforeStatement();
         try self.openWith(plan.ctes);
 
         for (plan.changes_read) |place| try self.runPart(place);
@@ -266,8 +278,14 @@ const Statement = struct {
         part.has_run = true;
         const change = part.change;
         for (change.plan.changes_read) |other| try self.runPart(other);
+        const explanation = self.db.explanation;
+        const common_count = if (explanation) |own| own.common.items.len else 0;
         try self.db.openCommonTables(change.plan.ctes, change.ops);
         try self.runChange(change, change.ops);
+        if (explanation) |own| {
+            try own.giveCommon(common_count);
+            try own.keepCommon(self.plan.ctes[place].name);
+        }
         if (change.plan.returning == null) return;
         try part.table.give(try change.returned.toOwnedSlice(self.db.allocator));
     }
@@ -276,7 +294,9 @@ const Statement = struct {
     fn runChange(self: *Statement, change: *Change, ops: *OperatorChain) EngineError!void {
         change.ops = ops;
         change.target.scope = ops.outer_row;
-        try change.run();
+        if (self.db.explanation) |explanation| {
+            try change.explainRun(explanation);
+        } else try change.run();
         try self.changes.append(self.arena.allocator(), change);
     }
 
@@ -288,6 +308,12 @@ const Statement = struct {
             try self.runPart(place);
         }
         self.thaw();
+        if (self.db.explanation) |explanation| {
+            try explanation.giveCommon(0);
+            if (explanation.isDry()) return;
+        }
+        const scope = self.db.explainPart(null);
+        defer self.db.leavePart(&scope);
         for (self.changes.items) |change| {
             try cascade.finish(&change.target.table, &change.triggers, change.writer.done.items);
         }
@@ -357,6 +383,21 @@ const Change = struct {
         }
     }
 
+    fn explainRun(self: *Change, explanation: *explain.Explanation) EngineError!void {
+        const returning = self.plan.returning orelse &.{};
+        for (returning) |*column| if (column.* == .expr) {
+            try explanation.expectQueries(column.expr.value);
+        };
+        var counts: explain.Counts = .{};
+        var watch = explanation.watch(&counts);
+        watch.begin();
+        try self.run();
+        watch.end(false);
+        counts.rows = self.returned.items.len;
+        const done = self.writer.done.items;
+        try explain_plan.change(explanation, self.plan, &self.target, done, counts);
+    }
+
     fn conflictClause(self: *const Change) ?*const ast.OnConflictClause {
         return if (self.work == .insert) self.plan.root.values.on_conflict else null;
     }
@@ -387,8 +428,13 @@ const Change = struct {
             defer ops.deinit(db.allocator);
             const found = try db.openSelect(arena, query, self.ops, ops);
             defer found.close();
+            if (db.isLooking()) return;
             try self.insertFound(insert, found);
         } else {
+            if (db.explanation) |explanation| {
+                try explain_plan.givenRows(explanation, insert.rows);
+                if (explanation.isDry()) return;
+            }
             const targets = try db.insertTargets(gpa, target, insert.columns, insert.rows[0].len);
             try sequence.checkInserted(db, target, targets, insert.rows, false);
             const no_columns: Row = .{
@@ -524,6 +570,10 @@ const Change = struct {
         var rows: ChangedRows = undefined;
         try self.findRows(&rows, set.input);
         defer rows.deinit();
+        if (self.statement.db.explanation) |explanation| {
+            for (set.columns) |*column| try explanation.meetHere(column.expr);
+            if (explanation.isDry()) return;
+        }
         while (try rows.next()) |found| {
             const values = try self.writer.update(found.stored, set.columns, columns, &found.row);
             const header = try self.statement.db.newRowHeader();
@@ -557,6 +607,7 @@ const Change = struct {
         var rows: ChangedRows = undefined;
         try self.findRows(&rows, self.plan.root);
         defer rows.deinit();
+        if (self.statement.db.isLooking()) return;
         while (try rows.next()) |found| {
             const values = try self.writer.delete(found.stored);
             try self.returnChanged(&rows, values orelse continue, &found.stored.origin());

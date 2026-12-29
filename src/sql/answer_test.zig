@@ -2322,10 +2322,14 @@ test "CREATE TABLE AS and EXPLAIN take the parameters of their query" {
     }
     var explain = try session.db.prepare(allocator, "EXPLAIN SELECT * FROM t WHERE id = $1");
     defer explain.close();
-    try explain.bind(0, .{ .integer = 1 });
-    var plan = try explain.execute();
-    defer plan.close(allocator);
-    try std.testing.expect(std.mem.find(u8, plan.message, "Scan") != null);
+    for ([_]i64{ 1, 7 }) |id| {
+        try explain.bind(0, .{ .integer = id });
+        var plan = try explain.execute();
+        defer plan.close(allocator);
+        var line = (try plan.rows.?.next()).?;
+        defer line.deinit();
+        try std.testing.expectStringStartsWith(line.values[0].text, "Seq Scan on t");
+    }
 }
 
 // PostgreSQL has WHEN NOT MATCHED BY SOURCE since version 17. The answers follow its manual.

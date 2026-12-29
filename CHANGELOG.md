@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A condition with OR can use the GIN indexes of both sides.
 - **`UNIQUE (list, position) DEFERRABLE`**, and a `PRIMARY KEY` too: two rows can change their places in a list with two
   statements. `INITIALLY DEFERRED` and `SET CONSTRAINTS` work as for foreign keys.
+- **`EXPLAIN` shows the plan as PostgreSQL does**: which index a scan uses, what it looks for and what is checked for
+  each row, the queries inside expressions, and with ANALYZE the rows, loops and times of each step. It runs INSERT,
+  UPDATE, DELETE and MERGE too, which it did not. `FORMAT json`, `yaml` and `xml`, `VERBOSE`, `COSTS`, `TIMING` and
+  `SUMMARY`. The plan was a text of its own, a guess made before the indexes were chosen.
 - **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`. They know the
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.
 - A parameter gets its type from more places: beside an array, in UNION, in `generate_series` and behind WHEN. The

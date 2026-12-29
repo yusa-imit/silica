@@ -3164,6 +3164,53 @@ RAFT REMOVE 1;
 
 ---
 
+## EXPLAIN
+
+Shows how a statement finds its rows: which tables it reads as a whole, which indexes it uses, and in which order
+it joins. The text is that of PostgreSQL, so the tools that draw or check plans can read it.
+
+```sql
+EXPLAIN SELECT * FROM users WHERE id = 5;
+EXPLAIN ANALYZE SELECT u.name, count(*) FROM users u JOIN posts p ON p.user_id = u.id GROUP BY u.name;
+EXPLAIN (ANALYZE, COSTS off, FORMAT json) DELETE FROM users WHERE id = 5;
+EXPLAIN (VERBOSE) SELECT lower(name) FROM users ORDER BY 1;
+```
+
+```text
+HashAggregate  (cost=10.22..11.02 rows=80 width=16) (actual time=0.061..0.062 rows=4 loops=1)
+  Group Key: u.name
+  ->  Nested Loop  (cost=0.56..10.02 rows=80 width=80) (actual time=0.021..0.048 rows=80 loops=1)
+        ->  Index Scan using users_pkey on users u  (cost=0.28..0.69 rows=4 width=40) (actual time=...)
+              Index Cond: (id < 5)
+        ->  Index Scan using posts_user on posts p  (cost=0.28..2.33 rows=20 width=40) (actual time=...)
+              Index Cond: (user_id = u.id)
+Planning Time: 0.113 ms
+Execution Time: 0.094 ms
+```
+
+Rows go from the innermost lines to the first one. `Index Cond` is what an index looks for, and `Filter` is what is
+checked for each row that is read, so a large `Rows Removed by Filter` asks for an index. The costs are guesses for
+comparing plans, in no unit of time.
+
+| Option | |
+|---|---|
+| `ANALYZE` | Runs the statement, and shows for each step the time, the rows and how often it began. A DELETE deletes: put it between BEGIN and ROLLBACK to look at it. `rows` and `time` are those of one `loop`. |
+| `VERBOSE` | Shows the columns that each step gives, and the schemas. |
+| `COSTS off` | Leaves out the guesses. |
+| `TIMING off` | ANALYZE counts the rows without looking at the clock for each of them. |
+| `SUMMARY` | Shows the time for the plan, also without ANALYZE. |
+| `FORMAT` | `text`, `json`, `yaml` or `xml`. |
+
+`BUFFERS`, `WAL`, `SETTINGS` and `GENERIC_PLAN` are taken and show nothing. A statement can be a query, INSERT,
+UPDATE, DELETE, MERGE, `CREATE TABLE ... AS`, `CREATE MATERIALIZED VIEW` or EXECUTE. EXPLAIN never makes the table of the
+last ones, and ANALYZE refuses them.
+
+What is not as in PostgreSQL: a view or a WITH query that is read once is a step of its own and not a part of the query
+around it, `IN (SELECT ...)` is a `SubPlan` and not a join, a hash join has no line `Hash`, and a text such as `'a'` is
+shown without `::text`. The statements in functions, and the time of triggers, are not shown.
+
+---
+
 ## Limits
 
 | Part of a statement | At most |
@@ -3191,7 +3238,7 @@ other in a circle after CREATE OR REPLACE VIEW.
    makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows.
 3. A prepared statement of the library is parsed and planned once. The server and EXECUTE do that each time.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
-5. `EXPLAIN` shows the plan, but not which index a scan uses.
+5. [EXPLAIN](#explain) shows which index a statement uses, and `EXPLAIN ANALYZE` where its time goes.
 
 ---
 

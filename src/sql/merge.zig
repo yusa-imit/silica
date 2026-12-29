@@ -9,6 +9,8 @@ const ast = @import("ast.zig");
 const changed_rows = @import("changed_rows.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
+const explain_plan = @import("explain_plan.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
 const RowWriter = @import("row_writer.zig").RowWriter;
@@ -63,6 +65,8 @@ pub const Merge = struct {
     writer: *RowWriter = undefined,
     /// The rows that the statement changes. Null without other changes in it.
     taken: ?*changed_rows.Taken = null,
+    /// Counts the rows of the target and the pairs for EXPLAIN.
+    watches: ?explain_plan.MergeWatches = null,
 
     pub fn init(
         self: *Merge,
@@ -105,8 +109,14 @@ pub const Merge = struct {
         self.taken = taken;
         self.writer = writer;
         try self.readSource(source, ops);
+        if (self.db.explanation) |explanation| {
+            self.watches = try explain_plan.mergeRows(explanation, self.target, self.stmt);
+            if (explanation.isDry()) return;
+        }
+        if (self.watches) |*watches| watches.joined.begin();
         try self.visitTarget();
         try self.visitSource();
+        if (self.watches) |*watches| watches.joined.end(false);
         try writer.finish();
         try writer.finishInserts(&self.insert_target, null);
     }
@@ -213,7 +223,11 @@ pub const Merge = struct {
         var scan: RowScan = undefined;
         try scan.init(self.db, &self.target.table);
         defer scan.deinit();
-        while (try scan.next()) |stored| {
+        while (true) {
+            if (self.watches) |*watches| watches.scanned.begin();
+            const found = try scan.next();
+            if (self.watches) |*watches| watches.scanned.end(found != null);
+            const stored = found orelse return;
             const scratch = scan.scratch.allocator();
             @memcpy(self.pair.values[0..stored.values.len], stored.values);
             if (self.target.hidden_table) |number| {
@@ -242,6 +256,7 @@ pub const Merge = struct {
             if (!try self.db.isTrue(scratch, self.stmt.on, &self.pair)) continue;
             is_matched = true;
             is_source_matched.* = true;
+            if (self.watches) |*watches| watches.joined.counts.rows += 1;
             const action = try self.actionFor(scratch, .matched, &self.pair);
             if (action == .nothing) continue;
             // The result would depend on the order of the rows in the source.
@@ -256,6 +271,9 @@ pub const Merge = struct {
             try self.change(scratch, stored, action, &self.pair);
         }
         if (is_matched) return;
+        if (self.watches) |*watches| {
+            watches.joined.counts.rows += @intFromBool(watches.keeps_target);
+        }
         const row = self.targetRow();
         const action = try self.actionFor(scratch, .not_matched_source, &row);
         try self.change(scratch, stored, action, &row);
@@ -266,6 +284,9 @@ pub const Merge = struct {
         const gpa = self.arena.allocator();
         for (self.source, self.is_matched) |source, is_matched| {
             if (is_matched) continue;
+            if (self.watches) |*watches| {
+                watches.joined.counts.rows += @intFromBool(watches.keeps_source);
+            }
             @memcpy(self.pair.values[self.target.shown_names.len..], source);
             const row = self.sourceRow();
             switch (try self.actionFor(gpa, .not_matched, &row)) {
