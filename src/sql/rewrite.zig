@@ -20,7 +20,8 @@ fn isOwnType(comptime T: type) bool {
 /// queries inside expressions belong to it. With `setOperation`, it gets the set operations too,
 /// after the queries inside them. With `resultColumns`, it can give the whole list behind SELECT
 /// or RETURNING, or null to be asked about the expressions, and with `rowOfValues` each row behind
-/// VALUES. With `tableRef`, it has the last word on each table in FROM.
+/// VALUES. With `tableRef`, it has the last word on each table in FROM, and with `text` on each
+/// text.
 pub fn map(
     arena: Allocator,
     mapper: anytype,
@@ -30,7 +31,11 @@ pub fn map(
     if (T == *const Expr) return mapper.expr(value);
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
-            if (T == []const u8 or isOwnType(T)) return value;
+            if (isOwnType(T)) return value;
+            if (T == []const u8) {
+                if (@hasDecl(@TypeOf(mapper.*), "text")) return mapper.text(value);
+                return value;
+            }
             if (T == *const ast.SelectStmt and !@TypeOf(mapper.*).enters_queries) return value;
             if (pointer.size == .one) {
                 const copy = try arena.create(pointer.child);
@@ -82,6 +87,28 @@ pub fn map(
         else => @compileError("no expression can be in " ++ @typeName(T)),
     }
 }
+
+/// A copy of a part of a statement that shares nothing with it but the types that somebody has
+/// made. The catalog has those.
+pub fn copyOf(arena: Allocator, comptime T: type, value: T) Allocator.Error!T {
+    var copy: Copy = .{ .arena = arena };
+    return map(arena, &copy, T, value);
+}
+
+const Copy = struct {
+    arena: Allocator,
+
+    pub const Error = Allocator.Error;
+    pub const enters_queries = true;
+
+    pub fn expr(self: *Copy, from: *const Expr) Error!*const Expr {
+        return children(self.arena, self, from);
+    }
+
+    pub fn text(self: *Copy, from: []const u8) Error![]const u8 {
+        return self.arena.dupe(u8, from);
+    }
+};
 
 /// A copy of an expression with the answers of `mapper` for the expressions inside it.
 pub fn children(

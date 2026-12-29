@@ -188,6 +188,7 @@ pub const Target = struct {
                 TypeModifier.name => .type_name,
                 TypeModifier.code => .type_code,
                 TypeModifier.place => .type_text,
+                TypeModifier.cursor => .type_refcursor,
                 else => unreachable,
             },
             .real => if (modifier.precision == TypeModifier.real) .type_real else .type_double,

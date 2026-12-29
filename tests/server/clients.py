@@ -715,6 +715,20 @@ def check_cursors(server):
         expect(client.query("FETCH ABSOLUTE 10000 FROM held"), [("19999",)])
         client.query("CLOSE held")
         expect(client.query("SELECT count(*) FROM pg_cursors"), [("0",)])
+        # A function gives the names of two cursors, and the client reads both.
+        client.query(
+            "CREATE FUNCTION numbers(size integer) RETURNS SETOF refcursor LANGUAGE plpgsql AS $$ "
+            "DECLARE up refcursor; down refcursor; "
+            "BEGIN OPEN up FOR SELECT i FROM generate_series(1, size) i; RETURN NEXT up; "
+            "OPEN down FOR SELECT size - i FROM generate_series(1, size) i; RETURN NEXT down; END $$"
+        )
+        client.query("BEGIN")
+        up, down = (name for name, in client.query("SELECT numbers($1)", "1000"))
+        for _ in range(100):
+            for name in up, down:
+                expect(len(client.query(f'FETCH 10 FROM "{name}"')), 10)
+        expect(client.query(f'FETCH ALL FROM "{up}"'), [])
+        client.query("COMMIT")
 
 
 def expect_soon(server, sql, expected):

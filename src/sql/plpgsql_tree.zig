@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Token = @import("tokenizer.zig").Token;
 
@@ -24,6 +25,16 @@ pub const Variable = struct {
     is_constant: bool = false,
     is_not_null: bool = false,
     initial: ?*Sql = null,
+    /// For `name CURSOR FOR query`.
+    cursor: ?*const Cursor = null,
+};
+
+/// The query of a cursor that has one already where it is declared.
+pub const Cursor = struct {
+    /// Places in `Body.variables`. The query can name them.
+    parameters: []const u32,
+    query: *Sql,
+    is_scroll: ?bool,
 };
 
 pub const VariableType = union(enum) {
@@ -176,6 +187,10 @@ pub const Action = union(enum) {
         is_chained: bool,
     },
     execute: struct { query: Dynamic, into: ?Into },
+    open: Open,
+    fetch: Fetch,
+    /// CLOSE, with the variable.
+    close: u32,
     diagnose: struct { items: []const Diagnosis, is_stacked: bool },
     assert: struct { condition: *Sql, message: ?*Sql },
     nothing,
@@ -194,6 +209,7 @@ pub const Action = union(enum) {
                     "FOR over SELECT rows"
                 else
                     "FOR over EXECUTE statement",
+                .cursor => "FOR over cursor",
                 .elements => "FOREACH over array",
             },
             .leave => |leave| if (leave.is_continue) "CONTINUE" else "EXIT",
@@ -206,6 +222,9 @@ pub const Action = union(enum) {
             .call => "CALL",
             .finish => |own| if (own.is_commit) "COMMIT" else "ROLLBACK",
             .execute => "EXECUTE",
+            .open => "OPEN",
+            .fetch => |own| if (own.is_move) "MOVE" else "FETCH",
+            .close => "CLOSE",
             .diagnose => |own| if (own.is_stacked)
                 "GET STACKED DIAGNOSTICS"
             else
@@ -223,6 +242,26 @@ pub const Dynamic = struct { text: *Sql, arguments: []const *Sql };
 
 pub const Query = union(enum) { plain: *Sql, dynamic: Dynamic };
 
+pub const Open = struct {
+    variable: u32,
+    query: union(enum) {
+        /// That of the declaration, with a value for each of its parameters.
+        declared: []const *Sql,
+        given: struct { query: Query, is_scroll: ?bool },
+    },
+};
+
+/// FETCH and MOVE
+pub const Fetch = struct {
+    variable: u32,
+    step: ast.CursorStep,
+    /// The number of the step is multiplied by it.
+    count: ?*Sql = null,
+    is_move: bool,
+    /// What gets the row. Empty for MOVE.
+    places: []const Place = &.{},
+};
+
 pub const Loop = struct {
     kind: Kind,
     statements: []const Statement,
@@ -238,6 +277,8 @@ pub const Loop = struct {
             is_reverse: bool,
         },
         rows: struct { places: []const Place, query: Query },
+        /// `FOR record IN cursor(values)`
+        cursor: struct { variable: u32, arguments: []const *Sql, record: u32 },
         elements: struct {
             place: Place,
             array: *Sql,

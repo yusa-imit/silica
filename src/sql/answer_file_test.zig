@@ -535,3 +535,7 @@ test "channels that a session listens to" {
 test "cursors, and changes of the row that one is on" {
     try expectAnswers("cursor");
 }
+
+test "cursors of functions" {
+    try expectAnswers("plpgsql_cursor");
+}

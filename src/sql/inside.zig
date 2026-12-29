@@ -45,12 +45,7 @@ pub fn read(
     // EXPLAIN tells nothing of what functions and triggers do.
     const scope = db.explainPart(null);
     defer db.leavePart(&scope);
-    if (stmt != .select and !db.pages.is_writing) {
-        const text = "a function cannot change rows where it is called here";
-        return db.refuse("0A000", "", text, .{});
-    }
-    // SET TRANSACTION READ ONLY can stand before it.
-    if (stmt != .select) try db.checkNotReadOnly();
+    if (stmt != .select) try checkCanChange(db);
 
     const arena = try db.allocator.create(ast.AstArena);
     arena.* = .init(db.allocator);
@@ -63,6 +58,12 @@ pub fn read(
         const plan = try db.planOf(arena, stmt, &.{});
         if (wanted.has_columns) rows.columns = try columnsOf(db, gpa, arena, stmt);
         break :plan plan;
+    };
+    // Cursors have the rows as they were.
+    if (stmt != .select or plan.needsWriting()) db.keepOpenRows() catch |err| {
+        arena.deinit();
+        db.allocator.destroy(arena);
+        return err;
     };
     var result = try db.executePlan(arena, plan);
     defer result.close(db.allocator);
@@ -84,6 +85,15 @@ pub fn read(
     rows.rows = list.items;
     if (stmt == .select) rows.count = list.items.len;
     return rows;
+}
+
+pub fn checkCanChange(db: *Database) EngineError!void {
+    if (!db.pages.is_writing) {
+        const text = "a function cannot change rows where it is called here";
+        return db.refuse("0A000", "", text, .{});
+    }
+    // SET TRANSACTION READ ONLY can stand before it.
+    try db.checkNotReadOnly();
 }
 
 fn columnsOf(

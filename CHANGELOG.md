@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cursors**: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, with `SCROLL`, `WITH HOLD` and `BINARY`. A driver reads a large
   result a few rows at a time, and neither side has to hold it in memory. `UPDATE` and `DELETE ... WHERE CURRENT OF`
   change the row that a cursor is on, and `pg_cursors` lists the cursors.
+- **Cursors in PL/pgSQL**: `name CURSOR (parameters) FOR query`, `refcursor`, `OPEN`, `FETCH ... INTO`, `MOVE`, `CLOSE`,
+  `FOR row IN cursor LOOP` and `WHERE CURRENT OF`. A function can return a cursor, or several, that the program reads.
 - **Composite types**: `CREATE TYPE address AS (street TEXT, city TEXT)` for columns, arrays, variables, and what a
   function takes and returns. `(home).city`, `(home).*`, `UPDATE people SET home.city = 'Bern'`,
   `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for
@@ -266,7 +268,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 - **Functions in PL/pgSQL**, the language of PostgreSQL: `CREATE FUNCTION ... LANGUAGE plpgsql`, with variables,
   IF, CASE, all loops, `SELECT ... INTO`, EXECUTE, `EXCEPTION WHEN unique_violation THEN`, RAISE and
-  `GET DIAGNOSTICS`. An error says the line and the statement in the function. Cursors are missing.
+  `GET DIAGNOSTICS`. An error says the line and the statement in the function.
 - **Functions that give rows**: `RETURNS TABLE (id INTEGER, name TEXT)`, `RETURNS SETOF users` and `RETURNS SETOF
   record`, in SQL and in PL/pgSQL with `RETURN QUERY` and `RETURN NEXT`. `SELECT * FROM orders_of(7)` reads one like a
   table, also behind a table whose columns it takes, and with `WITH ORDINALITY`. They were an error.

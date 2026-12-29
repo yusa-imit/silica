@@ -1806,6 +1806,26 @@ test "a client fetches the rows of a cursor" {
     );
 }
 
+test "a function gives a client the names of its cursors" {
+    try expectTranscript(
+        \\Q CREATE FUNCTION open_it(c refcursor) RETURNS refcursor LANGUAGE plpgsql AS $$
+        \\.. BEGIN OPEN c FOR SELECT i AS id FROM generate_series(1, 3) i; RETURN c; END $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\P f~SELECT open_it($1)~
+        \\D S f
+        \\Q BEGIN
+        \\=> 1 ; t 1790 ; T open_it:1790 ; C BEGIN ; Z T
+        \\B ~f~~mine~
+        \\D P 
+        \\E
+        \\D P mine
+        \\S
+        \\Q FETCH ALL FROM mine; COMMIT
+        \\=> 2 ; T open_it:1790 ; D mine ; C SELECT 1 ; T id:23 ; Z T
+        \\.. ; T id:23 ; D 1 ; D 2 ; D 3 ; C FETCH 3 ; C COMMIT ; Z I
+    );
+}
+
 test "a driver describes a cursor that it has declared with parameters" {
     try expectTranscript(
         \\Q BEGIN
