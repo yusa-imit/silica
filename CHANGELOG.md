@@ -426,6 +426,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.
   `maintenance_work_mem`, 64 MB, says how much memory they may take until then.
 - A table or an index whose keys come in their order, such as most primary keys, takes about half as many pages.
+- `body = 'x'`, `body IS NULL`, `data->'id'` and `list[3]` look at the value of the row instead of making a copy of it
+  first. A loop over an array of 50,000 elements reads each of them 10 times as fast.
 - **BEFORE triggers for each row run just before their row is written**, as in PostgreSQL, so that the one of the
   second row sees the first one in the table. They ran for all rows before the first was written. A function that is
   not IMMUTABLE or STABLE sees the rows too that its statement has written so far.
