@@ -137,9 +137,18 @@ pub fn alter(
                 try rename(db, arena, stmt.table_name, name);
             },
             .rename_column => |*names| try renameColumn(db, arena, stmt.table_name, names),
+            .set_check_option => |option| try setCheckOption(db, stmt.table_name, option),
             else => {},
         }
     }
+}
+
+fn setCheckOption(db: *Database, name: []const u8, option: ast.CheckOption) EngineError!void {
+    const view = db.catalog.getView(name) catch |err| return Database.catalogError(err);
+    defer view.deinit();
+    const number = @backingInt(option);
+    db.catalog.createView(name, view.sql, true, false, view.column_names, number) catch |err|
+        return Database.catalogError(err);
 }
 
 fn rename(

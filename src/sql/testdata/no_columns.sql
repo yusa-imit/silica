@@ -1,0 +1,63 @@
+-- Queries without columns. See `answer_file_test.zig`.
+CREATE TABLE a (id int, s text);
+INSERT INTO a VALUES (1, 'x'), (2, 'y');
+SELECT;
+SELECT FROM a;
+SELECT ALL FROM a;
+SELECT FROM a WHERE id = 1;
+SELECT WHERE false;
+SELECT WHERE true;
+SELECT FROM a LIMIT 1;
+SELECT FROM a ORDER BY id;
+SELECT FROM a GROUP BY id;
+SELECT FROM a HAVING count(*) > 1;
+SELECT FROM a HAVING count(*) > 5;
+SELECT EXISTS (SELECT FROM a);
+--> t
+SELECT EXISTS (SELECT FROM a WHERE id = 5);
+--> f
+SELECT id, EXISTS (SELECT FROM a b WHERE b.id = a.id + 1) FROM a ORDER BY id;
+--> 1|t
+--> 2|f
+SELECT id FROM a WHERE EXISTS (SELECT FROM a b WHERE b.id > a.id);
+--> 1
+SELECT id FROM a WHERE NOT EXISTS (SELECT FROM a b WHERE b.id > a.id);
+--> 2
+SELECT FROM generate_series(1, 3);
+SELECT FROM a, a b;
+SELECT FROM a JOIN a b USING (id);
+SELECT FROM a FOR UPDATE;
+SELECT FROM a OFFSET 1 ROWS FETCH FIRST ROW ONLY;
+SELECT 1 FETCH FIRST ROW ONLY;
+--> 1
+SELECT id FROM a FETCH FIRST ROW ONLY;
+--> 1
+SELECT 1 "fetch";
+--> 1
+CREATE TABLE e2 ();
+INSERT INTO e2 DEFAULT VALUES;
+SELECT * FROM e2;
+ALTER TABLE e2 ADD COLUMN x int DEFAULT 5;
+SELECT * FROM e2;
+--> 5
+SELECT FROM a WINDOW w AS (ORDER BY id);
+DO $$ BEGIN IF EXISTS (SELECT FROM a WHERE id = 1) THEN RAISE NOTICE 'yes'; END IF; PERFORM FROM a; IF FOUND THEN RAISE NOTICE 'found'; END IF; END $$;
+--> NOTICE: yes
+--> NOTICE: found
+DO $$ DECLARE r record; BEGIN FOR r IN SELECT id FROM a LOOP RAISE NOTICE '%', r.id; END LOOP; FOR r IN SELECT id value, s text FROM a value LOOP RAISE NOTICE '% %', r.value, r.text; END LOOP; END $$;
+--> NOTICE: 1
+--> NOTICE: 2
+--> NOTICE: 1 x
+--> NOTICE: 2 y
+DO $$ DECLARE x int; BEGIN SELECT id INTO x FROM a WHERE id = 2; RAISE NOTICE '%', x; SELECT count(*) INTO STRICT x FROM a; RAISE NOTICE '%', x; END $$;
+--> NOTICE: 2
+--> NOTICE: 2
+CREATE TABLE st (s text STORAGE EXTERNAL COLLATE "C" NOT NULL, t text COMPRESSION pglz DEFAULT 'x', u text COLLATE "C" CHECK (u <> ''));
+INSERT INTO st VALUES ('a');
+INSERT INTO st VALUES (NULL);
+--> ERROR 23502: null value in column "s" of relation "st" violates not-null constraint
+SELECT * FROM st;
+--> a|x|NULL
+ALTER TABLE st ADD COLUMN w text STORAGE plain COMPRESSION lz4 DEFAULT 'w';
+SELECT * FROM st;
+--> a|x|NULL|w

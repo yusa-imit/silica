@@ -1256,20 +1256,10 @@ fn printStmtInfo(writer: anytype, stmt: silica.ast.Stmt) void {
             }
         },
         .explain => writer.writeAll("Parsed: EXPLAIN\n") catch {},
-        .vacuum => |v| {
-            if (v.table_name) |name| {
-                writer.print("Parsed: VACUUM {s}\n", .{name}) catch {};
-            } else {
-                writer.writeAll("Parsed: VACUUM\n") catch {};
-            }
-        },
-        .analyze => |a| {
-            if (a.table_name) |name| {
-                writer.print("Parsed: ANALYZE {s}\n", .{name}) catch {};
-            } else {
-                writer.writeAll("Parsed: ANALYZE\n") catch {};
-            }
-        },
+        .vacuum => writer.writeAll("Parsed: VACUUM\n") catch {},
+        .analyze => writer.writeAll("Parsed: ANALYZE\n") catch {},
+        .cluster => writer.writeAll("Parsed: CLUSTER\n") catch {},
+        .lock => writer.writeAll("Parsed: LOCK TABLE\n") catch {},
         else => printStmtInfoObjects(writer, stmt),
     }
 }

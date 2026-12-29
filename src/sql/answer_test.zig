@@ -109,7 +109,9 @@ pub const Session = struct {
         defer output.deinit();
         const columns = (try forecast).columns.?;
         const rows_count = try writeRows(&result, columns, '\n', &output.writer);
-        return if (rows_count > 0) try output.toOwnedSlice() else null;
+        // As psql, which writes nothing for rows without columns.
+        if (rows_count == 0 or columns.len == 0) return null;
+        return try output.toOwnedSlice();
     }
 
     fn textOf(result: *engine_mod.QueryResult, columns: []const typing.Column) ![]u8 {

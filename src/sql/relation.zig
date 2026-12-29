@@ -558,8 +558,11 @@ pub fn renameIndex(
     arena: Allocator,
     stmt: *const ast.AlterIndexStmt,
 ) EngineError!void {
-    if (stmt.if_exists and try kindOf(db, stmt.name) == null) return;
+    if (stmt.if_exists and try kindOf(db, stmt.name) == null) {
+        return schema.tellMissing(db, "relation", stmt.name);
+    }
     try checkNamed(db, stmt.name, .index);
+    const new_name = stmt.new_name orelse return;
     const found = (try db.findNamedIndex(stmt.name)).?;
     const table = &found.table;
     defer table.deinit(db.allocator);
@@ -569,18 +572,37 @@ pub fn renameIndex(
     if (table.constraintOf(&table.indexes[found.place])) |constraint| {
         const names: ast.NewName = .{
             .old_name = constraint.name,
-            .new_name = schema.ownName(stmt.new_name),
+            .new_name = schema.ownName(new_name),
         };
         return constraint_mod.rename(db, arena, table, &names);
     }
-    if (try kindOf(db, stmt.new_name) != null) return db.tableExists(stmt.new_name);
-    db.catalog.moveComment(old_name, stmt.new_name) catch |err|
+    if (try kindOf(db, new_name) != null) return db.tableExists(new_name);
+    db.catalog.moveComment(old_name, new_name) catch |err|
         return Database.catalogError(err);
     const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
-    indexes[found.place].index_name = stmt.new_name;
+    indexes[found.place].index_name = new_name;
     var altered = table.*;
     altered.indexes = indexes;
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// Of ALTER TABLE ... CLUSTER ON and REPLICA IDENTITY USING INDEX, which say how PostgreSQL shall
+/// store and send the rows.
+pub fn checkIndexOf(
+    db: *Database,
+    table: *const catalog.TableInfo,
+    name: []const u8,
+    is_unique: bool,
+) EngineError!void {
+    const index = for (table.indexes) |*index| {
+        if (table.isNamedLike(index, name)) break index;
+    } else {
+        const text = "index \"{s}\" for table \"{s}\" does not exist";
+        return db.refuse("42704", name, text, .{ name, schema.ownName(table.name) });
+    };
+    if (!is_unique or index.is_unique) return;
+    const text = "cannot use non-unique index \"{s}\" as replica identity";
+    return db.refuse("42809", name, text, .{name});
 }
 
 /// ALTER ... OWNER TO. Everybody can do everything here, so an owner would mean nothing. The

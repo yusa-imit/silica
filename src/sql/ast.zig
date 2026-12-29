@@ -1168,16 +1168,37 @@ pub const ExplainStmt = struct {
     analyze: bool = false,
 };
 
-/// VACUUM statement — reclaim dead tuples from a table (or all tables).
-pub const VacuumStmt = struct {
-    /// Optional table name to vacuum. null = vacuum all tables.
-    table_name: ?[]const u8 = null,
+/// A table of VACUUM or ANALYZE. ANALYZE looks at all columns, whichever the statement names.
+pub const MaintainedTable = struct {
+    name: []const u8,
+    columns: []const []const u8 = &.{},
 };
 
-/// ANALYZE statement: collect table statistics for query optimization.
+/// VACUUM, for all tables if it names none.
+pub const VacuumStmt = struct {
+    tables: []const MaintainedTable = &.{},
+    analyzes: bool = false,
+};
+
+/// ANALYZE looks at the rows of tables for the planner. Without tables, it is for all of them.
 pub const AnalyzeStmt = struct {
-    /// Optional table name to analyze. null = analyze all tables.
-    table_name: ?[]const u8 = null,
+    tables: []const MaintainedTable = &.{},
+};
+
+/// CLUSTER, for all tables if it names none.
+pub const ClusterStmt = struct {
+    table: ?[]const u8 = null,
+    index: ?[]const u8 = null,
+};
+
+/// Whom a LOCK TABLE keeps out. One transaction at a time can write, and those that read never
+/// wait, so the eight modes of PostgreSQL come down to these.
+pub const LockMode = enum { nobody, writers };
+
+pub const LockStmt = struct {
+    tables: []const []const u8,
+    mode: LockMode,
+    is_nowait: bool,
 };
 
 /// REINDEX statement: rebuild indexes to reclaim space and fix corruption.
@@ -1218,7 +1239,8 @@ pub const CreateViewStmt = struct {
 pub const AlterIndexStmt = struct {
     name: []const u8,
     if_exists: bool = false,
-    new_name: []const u8,
+    /// Null for what changes nothing here (`storage_option.zig`).
+    new_name: ?[]const u8 = null,
 };
 
 /// ALTER ... OWNER TO. Nothing has an owner, so it only looks whether the object is there.
@@ -1637,6 +1659,8 @@ pub const AlterColumnAction = union(enum) {
     /// The sequence of a column that numbers its rows, and what a statement may do beside it.
     set_identity: struct { kind: ?Identity = null, options: SequenceOptions = .{} },
     drop_identity: struct { if_exists: bool },
+    /// It says only how PostgreSQL stores the column (`storage_option.zig`).
+    no_change,
 };
 
 // ── Sequences ──
@@ -1734,13 +1758,26 @@ pub const AlterTableAction = union(enum) {
     trigger: TriggerSwitch,
     /// OWNER TO, which changes nothing.
     owner,
-    /// It says only how PostgreSQL stores the rows.
+    /// It says only how PostgreSQL stores the rows (`storage_option.zig`).
     no_change,
+    /// The index that PostgreSQL shall use for its storage has to be there.
+    check_index: struct { name: []const u8, is_unique: bool = false },
+    /// Of a view: `SET (check_option = local)`.
+    set_check_option: CheckOption,
+    add_key: KeyOfIndex,
     rename_column: NewName,
     rename_constraint: NewName,
     rename_to: []const u8,
     /// SET SCHEMA, with the whole new name.
     set_schema: []const u8,
+};
+
+/// `ADD CONSTRAINT name UNIQUE USING INDEX index`
+pub const KeyOfIndex = struct {
+    name: ?[]const u8,
+    index: []const u8,
+    is_primary: bool,
+    flags: ConstraintFlags,
 };
 
 /// REFRESH MATERIALIZED VIEW
@@ -1858,6 +1895,8 @@ pub const Stmt = union(enum) {
     explain: ExplainStmt,
     analyze: AnalyzeStmt,
     vacuum: VacuumStmt,
+    cluster: ClusterStmt,
+    lock: LockStmt,
     reindex: ReindexStmt,
     create_view: CreateViewStmt,
     drop_view: DropStmt,
@@ -2504,17 +2543,16 @@ test "DropPolicyStmt with if exists" {
 }
 
 test "AnalyzeStmt with table name" {
-    const stmt = AnalyzeStmt{
-        .table_name = "users",
-    };
+    const stmt: AnalyzeStmt = .{ .tables = &.{.{ .name = "users" }} };
 
-    try std.testing.expectEqualStrings("users", stmt.table_name.?);
+    try std.testing.expectEqualStrings("users", stmt.tables[0].name);
+    try std.testing.expectEqual(0, stmt.tables[0].columns.len);
 }
 
 test "AnalyzeStmt all tables" {
     const stmt = AnalyzeStmt{};
 
-    try std.testing.expect(stmt.table_name == null);
+    try std.testing.expectEqual(0, stmt.tables.len);
 }
 
 test "ExplainStmt basic explain" {

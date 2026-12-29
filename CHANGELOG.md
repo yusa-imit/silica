@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
 - **`CREATE MATERIALIZED VIEW`** and `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, with indexes, `WITH NO DATA`,
   `pg_matviews`, and the ones in the files of `pg_dump`. A trigger can call REFRESH.
+- **What tools write to choose how a table is stored**: `WITH (fillfactor = 70)`, `TABLESPACE pg_default`,
+  `USING heap`, `SET STATISTICS`, `SET STORAGE`, `REPLICA IDENTITY`, `CLUSTER ON` and the options of VACUUM, ANALYZE,
+  REINDEX and EXPLAIN. Silica checks them and stores rows as before.
+- `ADD CONSTRAINT ... UNIQUE USING INDEX` and `PRIMARY KEY USING INDEX`, with which a migration builds the index of a
+  constraint first. `LOCK TABLE`, `CLUSTER`, and `security_invoker` and `check_option` for a view.
+- `EXISTS (SELECT FROM users WHERE ...)`, a SELECT without columns. `FETCH FIRST ROW ONLY`.
+- Aliases that are keywords without AS, as in `SELECT 1 value, 'a' type`, and `if` as a name.
 - `ALTER VIEW ... RENAME TO`, `RENAME COLUMN` and `SET SCHEMA`, and `COMMENT ON COLUMN` for a view.
 - `WITH w AS MATERIALIZED (...)` and `NOT MATERIALIZED`. Both keep the rows of `w`, as WITH does without a word.
 - **`VALUES (1, 'a'), (2, 'b')` is a query**: a statement, a subquery, a part of UNION or a query of WITH.

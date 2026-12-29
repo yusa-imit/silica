@@ -17,6 +17,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -480,6 +481,98 @@ pub fn add(
         altered.indexes = try std.mem.concat(gpa, IndexInfo, &.{ table.indexes, &.{index} });
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// `ADD CONSTRAINT name UNIQUE USING INDEX index`. The index is there already, and gets the name of
+/// its constraint.
+pub fn addToIndex(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    key: *const ast.KeyOfIndex,
+) EngineError!void {
+    const gpa = arena.allocator();
+    const place = try placeOfIndex(db, table, key.index);
+    const indexes = try gpa.dupe(IndexInfo, table.indexes);
+    const index = &indexes[place];
+    try checkIndex(db, table, index);
+    const own_name = schema.ownName(index.index_name);
+    const name = key.name orelse own_name;
+    const is_renamed = !std.mem.eql(u8, name, own_name);
+    if (key.is_primary and table.primaryKey() != null) {
+        return table_rules.hasPrimaryKey(db, table.name);
+    }
+    if (is_renamed) {
+        const text = "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index " ++
+            "\"{s}\" to \"{s}\"";
+        try notice.tell(db, text, .{ own_name, name });
+    }
+    try checkName(db, table, name, is_renamed);
+
+    const names = try gpa.alloc([]const u8, 1 + index.other_columns.len);
+    names[0] = table.columns[index.column_index].name;
+    for (names[1..], index.other_columns) |*column, other| column.* = table.columns[other].name;
+    var altered = table.*;
+    if (key.is_primary) altered.columns = try withoutNull(db, gpa, table, names);
+    if (is_renamed) {
+        const full = try schema.beside(gpa, table.name, name);
+        db.catalog.moveComment(index.index_name, full) catch |err|
+            return Database.catalogError(err);
+        index.index_name = full;
+    }
+    const new: Constraint = .{
+        .name = name,
+        .flags = key.flags,
+        .rule = if (key.is_primary) .{ .primary_key = names } else .{ .unique = names },
+    };
+    altered.indexes = indexes;
+    altered.constraints = try std.mem.concat(gpa, Constraint, &.{ table.constraints, &.{new} });
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// The place of an index among those of its table.
+fn placeOfIndex(db: *Database, table: *const TableInfo, name: []const u8) EngineError!usize {
+    for (table.indexes, 0..) |*index, place| {
+        if (table.isNamedLike(index, name)) return place;
+    }
+    const full = try schema.beside(db.allocator, table.name, name);
+    defer if (full.ptr != name.ptr) db.allocator.free(full);
+    if (try relation.kindOf(db, full) == .index) {
+        const text = "index \"{s}\" does not belong to table \"{s}\"";
+        return db.refuse("55000", name, text, .{ name, schema.ownName(table.name) });
+    }
+    return db.refuse("42704", name, "index \"{s}\" does not exist", .{name});
+}
+
+/// Whether a constraint can have an index that CREATE INDEX has made.
+fn checkIndex(db: *Database, table: *const TableInfo, index: *const IndexInfo) EngineError!void {
+    const name = schema.ownName(index.index_name);
+    const why = "Cannot create a primary key or unique constraint using such an index.";
+    if (table.constraintOf(index) != null) {
+        const text = "index \"{s}\" is already associated with a constraint";
+        return db.refuse("55000", name, text, .{name});
+    }
+    if (!index.is_unique) {
+        const err = db.refuse("42809", name, "\"{s}\" is not a unique index", .{name});
+        db.detail.explain(why, .{});
+        return err;
+    }
+    if (index.expressions.len > 0) {
+        const err = db.refuse("42809", name, "index \"{s}\" contains expressions", .{name});
+        db.detail.explain(why, .{});
+        return err;
+    }
+    if (index.condition.len > 0) {
+        const err = db.refuse("42809", name, "\"{s}\" is a partial index", .{name});
+        db.detail.explain(why, .{});
+        return err;
+    }
+    for (index.orders, 1..) |order, number| if (order != IndexInfo.Order{}) {
+        const text = "index \"{s}\" column number {d} does not have default sorting behavior";
+        const err = db.refuse("42809", name, text, .{ name, number });
+        db.detail.explain(why, .{});
+        return err;
+    };
 }
 
 /// The columns of a table, with NOT NULL for those of a new PRIMARY KEY.

@@ -25,6 +25,7 @@ const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const index_rule = @import("index_rule.zig");
 const materialized_view = @import("materialized_view.zig");
+const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
@@ -113,10 +114,11 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_type => .set_type,
             .set_not_null => .set_not_null,
             .set_default, .add_identity => .add_constraint,
-            .set_identity => .others,
+            .set_identity, .no_change => .others,
         },
+        .add_key => .add_key,
         .validate_constraint, .alter_constraint, .row_security, .trigger, .owner => .others,
-        .no_change => .others,
+        .no_change, .check_index, .set_check_option => .others,
         // Alone in their statement.
         .rename_column, .rename_constraint, .rename_to, .set_schema => .others,
     };
@@ -175,6 +177,9 @@ fn alterTable(
         .trigger => |own| {
             return routine.enableTriggers(db, gpa, table.name, own.name, own.is_enabled);
         },
+        .add_key => |*key| constraint_mod.addToIndex(db, arena, table, key),
+        .check_index => |own| try relation.checkIndexOf(db, table, own.name, own.is_unique),
+        .set_check_option => {}, // See `view.alter`.
         .owner, .no_change => {},
     };
 }
@@ -204,7 +209,9 @@ fn addColumn(
     if_not_exists: bool,
 ) EngineError!void {
     if (table.columnIndex(definition.name) != null) {
-        return if (!if_not_exists) db.columnExists(table.name, definition.name);
+        if (!if_not_exists) return db.columnExists(table.name, definition.name);
+        const text = "column \"{s}\" of relation \"{s}\" already exists, skipping";
+        return notice.tell(db, text, .{ definition.name, schema.ownName(table.name) });
     }
     const gpa = arena.allocator();
     try view_text.settleReaders(db, arena, table.name);
@@ -810,6 +817,7 @@ fn alterColumn(
     const columns = try gpa.dupe(ColumnInfo, table.columns);
     const column = &columns[index];
     switch (action) {
+        .no_change => return,
         .set_default => |default| {
             try checkNoIdentity(db, table, column, action);
             column.flags.autoincrement = false;
