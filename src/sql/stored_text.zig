@@ -48,6 +48,16 @@ pub const Owner = union(enum) {
         };
     }
 
+    /// The table whose part it is.
+    pub fn tableName(owner: Owner) ?[]const u8 {
+        return switch (owner) {
+            .default, .generated, .check, .policy => |of| of.table,
+            .index => |of| of.table,
+            .trigger => |trigger| trigger.table,
+            .view, .materialized_view, .function, .domain_default, .domain_check => null,
+        };
+    }
+
     pub const OfTable = struct { table: []const u8, name: []const u8 };
     pub const OfIndex = struct {
         table: []const u8,
@@ -137,8 +147,10 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
         }
         switch (function.result.kind) {
             .value => |target| try addType(arena, &texts, target, owner),
-            .row => |name| if (try catalog.findComposite(name)) |composite| {
-                try addType(arena, &texts, composite.target(), owner);
+            .row => |name| {
+                const known = try catalog.findComposite(name);
+                const row = known orelse try catalog.findRowType(name) orelse continue;
+                try addType(arena, &texts, row.target(), owner);
             },
             .record, .nothing, .trigger => {},
         }

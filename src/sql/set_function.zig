@@ -82,6 +82,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "json_each", Function.pairs },
     .{ "json_each_text", Function.pairs },
     .{ "json_object_keys", Function{} },
+    .{ "json_populate_recordset", rowsOfType("json_populate_recordset of") },
     .{ "json_to_record", Function.record },
     .{ "json_to_recordset", Function.record },
     .{ "jsonb_array_elements", Function.elements },
@@ -89,6 +90,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_each", Function.pairs },
     .{ "jsonb_each_text", Function.pairs },
     .{ "jsonb_object_keys", Function{} },
+    .{ "jsonb_populate_recordset", rowsOfType("jsonb_populate_recordset of") },
     .{ "jsonb_path_query", json_path_function.query_function },
     .{ "jsonb_path_query_tz", json_path_function.query_function_tz },
     .{ "jsonb_to_record", Function.record },
@@ -108,6 +110,11 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     } },
     .{ "unnest", Function{} },
 });
+
+/// `array_name` is a function of `json_fields.zig`.
+fn rowsOfType(array_name: []const u8) Function {
+    return .{ .args_min = 2, .args_max = 2, .stands_for = .{ .elements_of = array_name } };
+}
 
 pub fn find(name: []const u8) ?Function {
     return functions.get(name);
@@ -159,7 +166,13 @@ pub fn standardCall(arena: Allocator, call: Call) Allocator.Error!Call {
         .itself => return call,
         .elements_of => |name| {
             const args = try arena.alloc(*const Expr, 1);
-            args[0] = try exprOf(arena, .{ .name = name, .args = call.args });
+            const list = try arena.create(Expr);
+            list.* = .{ .function_call = .{
+                .name = name,
+                .args = call.args,
+                .written = call.name,
+            } };
+            args[0] = list;
             return .{ .name = "unnest", .args = args };
         },
         .nothing => {

@@ -3,6 +3,7 @@
 //! share their names.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
@@ -11,14 +12,17 @@ const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const Dependents = @import("dependents.zig").Dependents;
 const enum_type = @import("enum_type.zig");
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
 const notice = @import("notice.zig");
+const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
 const schema = @import("schema.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
+const stored_text = @import("stored_text.zig");
 const system_catalog = @import("system_catalog.zig");
 const TableInfo = catalog.TableInfo;
 const typing = @import("typing.zig");
@@ -198,25 +202,6 @@ pub fn dropUsersOf(
     return generated.items;
 }
 
-/// The functions that give rows of a table. `arena` owns them.
-pub fn functionsOf(
-    db: *Database,
-    arena: Allocator,
-    table: []const u8,
-) EngineError![]const []const u8 {
-    const names = db.catalog.listFunctions(arena) catch |err| return Database.catalogError(err);
-    var found: std.ArrayList([]const u8) = .empty;
-    for (names) |name| {
-        const function = db.catalog.getFunction(name) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue, // A damaged one says nothing of its rows.
-        };
-        const kind = function.result.kind;
-        if (kind == .row and std.mem.eql(u8, kind.row, table)) try found.append(arena, name);
-    }
-    return found.items;
-}
-
 /// The tables and views that a DROP removes, with the foreign keys of tables that stay.
 const Going = struct {
     db: *Database,
@@ -224,8 +209,8 @@ const Going = struct {
     tables: std.ArrayList([]const u8) = .empty,
     views: std.ArrayList([]const u8) = .empty,
     foreign_keys: std.ArrayList(foreign_key.Needing) = .empty,
-    /// Those that give rows of the tables.
-    functions: std.ArrayList([]const u8) = .empty,
+    /// What names the types that the rows of the tables have, apart from views.
+    typed: std.ArrayList(stored_text.Owner) = .empty,
     /// Why each of them goes that the statement does not name.
     reasons: std.ArrayList([]const u8) = .empty,
 
@@ -250,9 +235,9 @@ const Going = struct {
         const gpa = self.arena.allocator();
         const tables = try gpa.dupe([]const u8, self.tables.items);
         const views = try gpa.dupe([]const u8, self.views.items);
-        // Nothing else depends on a foreign key or on one of the functions.
+        // Nothing else depends on a foreign key.
         for (tables) |name| try self.addForeignKeys(name);
-        for (tables) |name| try self.addFunctions(name);
+        for (tables) |name| try self.addTyped(all_views, name);
         for (tables) |name| try self.addReaders(all_views, name);
         for (views) |name| try self.addReaders(all_views, name);
     }
@@ -273,17 +258,37 @@ const Going = struct {
             if (!try self.add(names, view.name)) continue;
             const args = .{ view.kind, schema.shown(view.name), column, name };
             try self.addReason("{t} {f} depends on column {s} of table {f}", args);
-            if (view.kind != .view) try self.addFunctions(view.name);
+            if (view.kind != .view) try self.addTyped(all_views, view.name);
             try self.addReaders(all_views, view.name);
         }
     }
 
-    /// Adds the functions that give rows of a table.
-    fn addFunctions(self: *Going, name: []const u8) EngineError!void {
-        for (try functionsOf(self.db, self.arena.allocator(), name)) |function| {
-            _ = try self.add(&self.functions, function);
-            const args = .{ schema.shown(function), schema.shown(name) };
-            try self.addReason("function {f}() depends on type {f}", args);
+    /// Adds what names the type that the rows of a table have, such as a function that takes one.
+    fn addTyped(self: *Going, all_views: []const View, name: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        var others: Dependents = .{ .db = self.db, .arena = self.arena };
+        try others.addOfType(name);
+        // No column, domain or other type can be made of such a type.
+        assert(others.texts.items.len == others.reasons.items.len);
+        for (others.texts.items, others.reasons.items) |owner, why| {
+            switch (owner) {
+                .view, .materialized_view => |view| {
+                    const names = if (owner == .view) &self.views else &self.tables;
+                    if (!try self.add(names, view)) continue;
+                    if (owner != .view) try self.addTyped(all_views, view);
+                    try self.addReaders(all_views, view);
+                },
+                else => {
+                    const is_known = for (self.typed.items) |known| {
+                        if (std.meta.eql(known, owner)) break true;
+                    } else false;
+                    const table = owner.tableName();
+                    const is_own = table != null and hasName(self.tables.items, table.?);
+                    if (is_known or is_own) continue;
+                    try self.typed.append(gpa, owner);
+                },
+            }
+            try self.reasons.append(gpa, why);
         }
     }
 
@@ -313,7 +318,7 @@ const Going = struct {
             const kind = try kindOf(self.db, name) orelse .table;
             const args = .{ view.kind, schema.shown(view.name), kind, schema.shown(name) };
             try self.addReason("{t} {f} depends on {t} {f}", args);
-            if (view.kind != .view) try self.addFunctions(view.name);
+            if (view.kind != .view) try self.addTyped(all_views, view.name);
             try self.addReaders(all_views, view.name);
         }
     }
@@ -356,9 +361,9 @@ const Going = struct {
         for (self.views.items) |name| {
             db.catalog.dropView(name) catch |err| return Database.catalogError(err);
         }
-        for (self.functions.items) |name| {
-            const drop_function: ast.DropFunctionStmt = .{ .name = name, .is_cascade = true };
-            try routine.dropFunction(db, self.arena, &drop_function);
+        if (self.typed.items.len > 0) {
+            var others: Dependents = .{ .db = db, .arena = self.arena, .texts = self.typed };
+            try others.drop();
         }
         for (self.tables.items) |name| {
             db.catalog.dropTable(name, false) catch |err| return Database.catalogError(err);
@@ -374,6 +379,24 @@ pub const View = struct {
 
     pub fn reads(self: *const View, name: []const u8) bool {
         return if (self.query) |query| with_query.readsTable(query, name) else false;
+    }
+
+    /// Whether it names the type that the rows of a table have, as in `NULL::users`.
+    pub fn namesRowsOf(self: *const View, table: []const u8) bool {
+        const query = self.query orelse return false;
+        return rewrite.any(RowTypes{ .table = table }, *const ast.SelectStmt, query);
+    }
+};
+
+const RowTypes = struct {
+    table: []const u8,
+
+    pub const enters_queries = true;
+
+    pub fn holds(self: RowTypes, expr: *const ast.Expr) ?bool {
+        if (expr.* != .cast) return null;
+        const row = expr.cast.modifier.composite orelse return null;
+        return if (std.mem.eql(u8, row.name, self.table)) true else null;
     }
 };
 

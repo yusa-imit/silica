@@ -16,6 +16,7 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Target = cast.Target;
 const TypeName = @import("cast_failure.zig").TypeName;
+const Composite = @import("composite.zig").Composite;
 const condition_names = @import("condition_names.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -97,13 +98,21 @@ const Compiled = struct {
     given: Given,
     /// What the variables are before they get a value.
     known: []const Known,
+    /// The types of the records that have one.
+    row_types: []const ?*const Composite,
     /// The columns that records have had.
     shapes: std.ArrayList([]const typing.Column) = .empty,
     /// The SQL of the body with its variables, by its number.
     sql: []std.ArrayList(Ready),
 
     /// SQL for one state of the catalog and of the records.
-    const Ready = struct { schema: u64, shapes: []const u32, found: Found };
+    const Ready = struct {
+        schema: u64,
+        shapes: []const u32,
+        /// See `Run.fired_table`.
+        table: []const u8,
+        found: Found,
+    };
 
     fn destroy(self: *Compiled, gpa: Allocator) void {
         self.arena.deinit();
@@ -210,13 +219,25 @@ fn compile(
         .parameter_count = setting.parameters.len,
         .given = undefined,
         .known = undefined,
+        .row_types = undefined,
         .sql = undefined,
     };
     self.sign = try signOf(arena, name, setting.inputs);
     self.body = try readBody(db, &self.arena, name, text, setting, &self.given);
     const known = try arena.alloc(Known, self.body.variables.len);
-    for (known, self.body.variables) |*to, *variable| to.* = try knownOf(db, arena, variable);
+    const row_types = try arena.alloc(?*const Composite, known.len);
+    for (known, row_types, self.body.variables) |*to, *row_type, *variable| {
+        to.* = try knownOf(db, arena, variable);
+        row_type.* = switch (variable.type) {
+            .plain => |target| own: {
+                break :own if (target.column_type == .record) target.modifier.composite else null;
+            },
+            .row => |table| try rowTypeOf(db, table),
+            .record, .column => null,
+        };
+    }
     self.known = known;
+    self.row_types = row_types;
     self.sql = try arena.alloc(std.ArrayList(Compiled.Ready), self.body.sql_count);
     @memset(self.sql, .empty);
     // No record has these.
@@ -455,6 +476,10 @@ fn knownOf(
     }
 }
 
+fn rowTypeOf(db: *Database, table: []const u8) EngineError!?*const Composite {
+    return db.catalog.findRowType(table) catch |err| Database.catalogError(err);
+}
+
 /// A variable of a composite type is a record that has the columns of the type.
 fn knownAs(arena: Allocator, target: Target) Allocator.Error!Known {
     const composite = target.modifier.composite;
@@ -669,8 +694,12 @@ pub fn typeNameAlone(gpa: Allocator, target: Target) Allocator.Error![]const u8 
 
 /// A type as PostgreSQL writes it, with the length of a text.
 fn typeName(gpa: Allocator, target: Target) Allocator.Error![]const u8 {
-    if (target.modifier.domain) |domain| return domain.name;
-    if (target.modifier.enumeration) |enumeration| return enumeration.name;
+    const own_name = target.modifier.typeName();
+    if (own_name.len > 0) {
+        const is_array = target.column_type == .array and target.modifier.domain == null;
+        const end = if (is_array) "[]" else "";
+        return std.fmt.allocPrint(gpa, "{f}{s}", .{ schema.shown(own_name), end });
+    }
     if (target.isCaseless()) return if (target.column_type == .array) "citext[]" else "citext";
     const number = system_types.numberOf(target) orelse return "text";
     const limits: ?i32 = if (target.column_type == .text) system_types.limitsOf(target) else null;
@@ -762,6 +791,8 @@ const Run = struct {
     result: ?*const Value = null,
     /// That of a trigger.
     record_result: Record = .{},
+    /// The table whose trigger runs, or empty.
+    fired_table: []const u8 = "",
     row_count: u64 = 0,
     /// Where it is. Null before the first statement.
     place: ?Place = null,
@@ -833,6 +864,7 @@ const Run = struct {
     fn setTriggerVariables(self: *Run, event: *const Event) EngineError!void {
         const first = self.compiled.given.trigger.?;
         const own = event.trigger;
+        self.fired_table = event.table;
         for (std.enums.values(TriggerVariable), first..) |variable, place| {
             const text: []const u8 = switch (variable) {
                 .new, .old => {
@@ -1895,9 +1927,8 @@ const Run = struct {
             shape.* = if (slot.* == .record) slot.record.shape else 0;
         }
         for (list.items) |*entry| {
-            if (entry.schema == version and std.mem.eql(u32, entry.shapes, shapes)) {
-                return &entry.found;
-            }
+            if (entry.schema != version or !std.mem.eql(u32, entry.shapes, shapes)) continue;
+            if (std.mem.eql(u8, entry.table, self.fired_table)) return &entry.found;
         }
         const arena = compiled.arena.allocator();
         const known = try arena.dupe(Known, compiled.known);
@@ -1909,6 +1940,7 @@ const Run = struct {
             .arena = &compiled.arena,
             .body = &compiled.body,
             .known = known,
+            .row_types = try self.rowTypes(arena),
             .parameter_count = compiled.parameter_count,
             .sql = sql,
         };
@@ -1917,9 +1949,22 @@ const Run = struct {
         try list.append(arena, .{
             .schema = version,
             .shapes = try arena.dupe(u32, shapes),
+            .table = try arena.dupe(u8, self.fired_table),
             .found = found,
         });
         return &list.items[list.items.len - 1].found;
+    }
+
+    /// The types of the records, those of NEW and OLD too.
+    fn rowTypes(self: *const Run, arena: Allocator) EngineError![]const ?*const Composite {
+        const own = self.compiled.row_types;
+        const first = self.compiled.given.trigger orelse return own;
+        const types = try arena.dupe(?*const Composite, own);
+        const fired = try rowTypeOf(self.db, self.fired_table);
+        for ([_]TriggerVariable{ .new, .old }) |variable| {
+            types[first + @backingInt(variable)] = fired;
+        }
+        return types;
     }
 
     /// Refuses an expression that names something which is not there. A statement has that check

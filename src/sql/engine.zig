@@ -39,6 +39,7 @@ const array_entries = @import("array_entries.zig");
 const ArrangeOp = arrange_mod.ArrangeOp;
 const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
+const Composite = @import("composite.zig").Composite;
 const cast_failure = @import("cast_failure.zig");
 const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
@@ -3078,6 +3079,10 @@ pub const Database = struct {
                 const text = "column \"{s}\" has pseudo-type record";
                 return self.refuse("42P16", "", text, .{name});
             }
+            if (from.type.modifier.composite) |row| if (row.is_of_table) {
+                const text = "columns with rows of table \"{s}\" are not supported yet";
+                return self.refuse("0A000", "", text, .{schema_mod.ownName(row.name)});
+            };
             const is_typed = from.type.column_type != .untyped;
             column.* = .{
                 .name = name,
@@ -8413,8 +8418,8 @@ pub const Database = struct {
                 return self.fail(EngineError.TypeMismatch, "", text, .{});
             },
             error.EnumsDiffer => {
-                const text = "a value of an enum cannot become a value of another enum";
-                return self.fail(EngineError.TypeMismatch, "", text, .{});
+                self.detail.rename(err, EngineError.TypeMismatch);
+                return EngineError.TypeMismatch;
             },
             error.NotComparable => {
                 const text = "cannot compare values of an enum with values of another type";
@@ -9200,7 +9205,7 @@ pub const Database = struct {
                 .getColumnType = @ptrCast(&catalogGetColumnType),
                 .tableExists = @ptrCast(&catalogTableExists),
                 .hasNoRows = @ptrCast(&catalogHasNoRows),
-                .hasRowTypes = @ptrCast(&catalogHasRowTypes),
+                .findRowType = @ptrCast(&catalogFindRowType),
                 .findFunction = @ptrCast(&catalogFindFunction),
             },
         };
@@ -9228,8 +9233,8 @@ pub const Database = struct {
         return null;
     }
 
-    fn catalogHasRowTypes(self: *Database) bool {
-        return self.catalog.hasEntries(.composite) catch false;
+    fn catalogFindRowType(self: *Database, name: []const u8) ?*const Composite {
+        return self.catalog.findRowType(name) catch null; // Whoever reads the table says why.
     }
 
     fn catalogHasNoRows(self: *Database, name: []const u8) bool {

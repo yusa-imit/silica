@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function takes and returns. `(home).city`, `(home).*`, `UPDATE people SET home.city = 'Bern'`,
   `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for
   each field. `INSERT INTO t (tags[1], tags[2])` works too.
+- **The rows of a table as a type**: `NULL::users`, `'(1,ann)'::users`, `users[]`, and functions that take a row, such
+  as `full_name(u users)`. **`json_populate_record`, `json_populate_recordset`** and those for JSONB make rows of a table
+  or of a composite type from JSON.
 - **`data['tags'][0]`** for a JSONB, and `UPDATE t SET data['tags'][0] = '"new"'`, also for variables in PL/pgSQL.
 - **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`. They know the
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.
@@ -438,6 +441,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EXISTS (SELECT 1 FROM p WHERE p.id = 5 AND p.user_id = u.id)` was the error "column does not exist" if `p.id` has
   an index.
 - `'5' & 3` was an error: `&`, `|`, `<<` and `>>` read a text of the statement as a number, as `+` does.
+- `ALTER TYPE ... RENAME TO` was an error if a function takes or gives the type, and so was `ALTER TABLE ... RENAME TO`
+  if one gives rows of the table. Now both go into the parameters and the results of functions.
+- `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
 - **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.

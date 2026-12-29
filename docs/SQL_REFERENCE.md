@@ -356,6 +356,8 @@ second one makes a type whose values are rows, see [Composite Types](#composite-
   same transaction.
 - `RENAME VALUE` writes the rows that have the label. Defaults, CHECKs and views follow. If a policy, a trigger
   or a function has the label, it is an error.
+- `RENAME TO` goes into the columns, defaults, CHECKs, views, and the parameters and results of functions. The body of
+  a function keeps the old name, as in PostgreSQL. If a policy or a trigger has it, it is an error.
 - `DROP TYPE` is an error as long as a column has the type, or an expression, a view or a function names it. The
   error says which. `CASCADE` drops all of them, the columns with their values. A label cannot be dropped.
 - The statements for fields change the values in all tables. `ALTER ATTRIBUTE` is an error if a column has the type.
@@ -820,6 +822,8 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 | `json_each(json)`, `json_each_text(json)` | The fields, as `key` and `value` |
 | `json_to_recordset(json) AS t (column type, ...)` | A row for each object of an array, with these columns |
 | `json_to_record(json) AS t (column type, ...)` | One row from an object |
+| `json_populate_recordset(row, json)` | A row for each object of an array, with the columns of `row` |
+| `json_populate_record(row, json)` | One row from an object, with the columns of `row` |
 | `regexp_matches(text, pattern [, flags])` | What the groups in the first match have, as an array, and for all matches with the flag `g` |
 
 Those for JSON are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
@@ -838,7 +842,18 @@ SELECT * FROM jsonb_to_recordset('[{"id": 1, "tag": "zig"}, {"id": 2}]') AS t (i
 ```
 
 A column of `json_to_recordset` whose name is no key of the object is NULL. An array in the document can
-become an array of the column, and an object stays JSON or becomes a text.
+become an array of the column, and an object stays JSON, or becomes a text or a value of a
+[composite type](#composite-types).
+
+`json_populate_record` and `json_populate_recordset` take the columns from their first argument, which is a row of a
+table or a value of a composite type. What the object does not have comes from there too, so `NULL::tags` gives NULLs,
+and a row of the table a changed copy of it:
+
+```sql
+INSERT INTO tags SELECT * FROM jsonb_populate_recordset(NULL::tags, '[{"id": 1, "tag": "zig"}, {"id": 2}]');
+
+SELECT jsonb_populate_record(t, '{"tag": "new"}') FROM tags t;     -- (1,new) and (2,new)
+```
 
 These functions can stand in a SELECT list too, apart from `json_to_record` and `json_to_recordset`. There
 they make several rows of one, and none where the set is empty. `(json_each(data)).key` is a column of a
@@ -996,6 +1011,20 @@ SELECT DISTINCT u FROM users u;
   for it. Without the FILTER above, a user without posts has `[null]`.
 - `ROW(u.*, 1)` and `VALUES (u.*)` take the columns one by one.
 - CHECK, generated columns and indexes take columns only, and not the row as a whole.
+
+The name of a table is the type of its rows, as if `CREATE TYPE` had made it with the columns that the table has now:
+
+```sql
+SELECT (3, 'eve')::users;
+SELECT (r).name FROM (SELECT u AS r FROM users u) AS q;
+
+CREATE FUNCTION full_name(u users) RETURNS TEXT LANGUAGE sql STABLE AS 'SELECT u.name || '' ('' || u.id || '')''';
+SELECT full_name(u) FROM users u;                        -- ann (1)
+```
+
+- `users[]` is an array of them, and `array_agg(u)` makes one. `unnest` gives a table again.
+- A row of another table does not fit, even if its columns are the same. `ROW(u.*)::people` makes one that does.
+- A column of a table, a field of a composite type and a domain cannot have such a type yet, and a view has none.
 
 ### Hidden Columns
 
@@ -1839,7 +1868,8 @@ SELECT city FROM unnest(ARRAY[ROW('b', 'Lyon', NULL)::address]);
 - `home IS NULL` is true if all fields are NULL, and `home IS NOT NULL` if none is, as the SQL standard has it.
 - A function can take and return values of the type. One that returns it, or `SETOF` it, has the fields as columns:
   `SELECT city FROM find_home(1)`. In PL/pgSQL a variable of the type has fields like a record: `h.city := 'Bern';`.
-- A field cannot be of a domain yet. A table is no type for a column.
+- A field cannot be of a domain yet.
+- Each table is also the type of its rows, see [Whole Rows](#whole-rows).
 - Clients of the server get and send these values as texts.
 
 ### Domains
@@ -2280,6 +2310,7 @@ These functions give rows. They stand in `FROM`:
 | `json_each(object)`, `json_each_text(object)` | `key`, `value` |
 | `json_array_elements(array)`, `json_array_elements_text(array)` | `value` |
 | `json_to_record(object)`, `json_to_recordset(array of objects)` | Those in `AS t (id INTEGER, name TEXT)` |
+| `json_populate_record(row, object)`, `json_populate_recordset(row, array of objects)` | Those of the row, which can be `NULL::users` |
 
 ```sql
 SELECT id, value FROM users, LATERAL jsonb_array_elements_text(profile->'tags') AS tag;
@@ -2807,7 +2838,9 @@ SELECT * FROM countdown(3);
   `FROM f() AS t (id INTEGER, name TEXT)`.
 - The function runs to its end, and keeps all of its rows until then. A condition outside of it uses no index inside,
   so give it what it needs as an argument.
-- `DROP TABLE users` is an error as long as a function gives rows of `users`. With CASCADE, the function goes too.
+- `DROP TABLE users` is an error as long as a function takes or gives rows of `users`. With CASCADE, the function goes
+  too.
+- `ALTER TABLE users RENAME TO accounts` changes the parameters and the result of the function too, but not its body.
 
 #### PL/pgSQL
 

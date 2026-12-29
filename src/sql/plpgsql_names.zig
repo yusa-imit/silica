@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const Target = cast.Target;
+const Composite = @import("composite.zig").Composite;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -63,6 +64,8 @@ pub const Finder = struct {
     body: *const tree.Body,
     /// By the places of the variables.
     known: []const Known,
+    /// The composite types of those that are records with one, by the places too.
+    row_types: []const ?*const Composite,
     /// How many of the first variables are parameters, which have a number too.
     parameter_count: usize,
     sql: *const tree.Sql,
@@ -229,7 +232,11 @@ pub const Finder = struct {
         columns: ?[]const typing.Column,
     ) Allocator.Error!void {
         const gpa = self.arena.allocator();
-        const whole: Use = .{ .variable = variable, .type = .{ .column_type = .record } };
+        const own: Target = .{
+            .column_type = .record,
+            .modifier = .{ .composite = self.row_types[variable] },
+        };
+        const whole: Use = .{ .variable = variable, .type = own };
         try self.add(label, name, whole);
         for (columns orelse &.{}, 0..) |*column, field| {
             try self.items.append(gpa, .{

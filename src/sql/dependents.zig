@@ -19,8 +19,10 @@ const Domain = @import("domain.zig").Domain;
 const hasInside = composite_mod.hasInside;
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
+const plpgsql = @import("plpgsql.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
+const schema = @import("schema.zig");
 const stored_text = @import("stored_text.zig");
 const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
@@ -251,20 +253,37 @@ pub const Dependents = struct {
             return Database.catalogError(err);
     }
 
+    /// `f(integer,text)`
+    fn signOf(self: *Dependents, name: []const u8) EngineError![]const u8 {
+        const gpa = self.arena.allocator();
+        const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(name)});
+        const function = self.db.catalog.getFunction(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else shown;
+        return plpgsql.signOf(gpa, shown, function.parameters);
+    }
+
     fn addTypedText(
         self: *Dependents,
         owner: stored_text.Owner,
         name: []const u8,
     ) EngineError!void {
-        const is_view = owner == .materialized_view;
-        if (is_view) for (self.texts.items) |*known| {
-            if (known.* != .materialized_view) continue;
+        for (self.texts.items) |*known| {
+            if (known.* != .materialized_view or owner != .materialized_view) continue;
             if (std.mem.eql(u8, known.materialized_view, owner.materialized_view)) return;
-        };
+        }
         const gpa = self.arena.allocator();
+        for (self.texts.items) |known| if (std.meta.eql(known, owner)) return;
         try self.texts.append(gpa, owner);
-        const reason = "{f} depends on type {s}";
-        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ owner, name }));
+        const reason = "{s} depends on type {f}";
+        if (owner != .function) {
+            const args = .{ try std.fmt.allocPrint(gpa, "{f}", .{owner}), schema.shown(name) };
+            return self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+        }
+        const sign = try self.signOf(owner.function);
+        const shown = try std.fmt.allocPrint(gpa, "function {s}", .{sign});
+        const args = .{ shown, schema.shown(name) };
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+        try self.addCallsOf(owner.function, sign);
     }
 
     /// A domain that needs the type with the name.
@@ -505,7 +524,7 @@ pub const Dependents = struct {
         }
     }
 
-    fn drop(self: *Dependents) EngineError!void {
+    pub fn drop(self: *Dependents) EngineError!void {
         const db = self.db;
         const gpa = self.arena.allocator();
         var working: std.ArrayList([]const u8) = .empty;

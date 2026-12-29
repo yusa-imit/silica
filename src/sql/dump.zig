@@ -52,6 +52,9 @@ pub const Dump = struct {
     column_sequences: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The views that nobody can read any more. An earlier version let the tables of a view go.
     broken_views: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The tables, and the functions with their rows, that are not in the text yet.
+    tables_left: std.StringArrayHashMapUnmanaged(void) = .empty,
+    functions_left: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The number of roles whose password is not in the text.
     passwords_left_out: u32 = 0,
 
@@ -105,12 +108,18 @@ pub const Dump = struct {
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
             .table => {
-                for (tables) |entry| try self.writeTable(entry.name);
+                const arena = self.arena.allocator();
+                for (tables) |entry| try self.tables_left.put(arena, entry.name, {});
+                for (try self.entries(.function)) |entry| {
+                    const has_rows = try self.neededBy(entry.name) == .table;
+                    if (has_rows) try self.functions_left.put(arena, entry.name, {});
+                }
+                for (tables) |entry| try self.writeTableInOrder(entry.name);
                 for (tables) |entry| try self.writeLateConstraints(entry.name);
                 for (try self.domains()) |domain| try self.writeNotValidChecks(domain);
                 for (sequences) |*lone| try self.writeOwner(lone);
                 for (try self.entries(.function)) |entry| {
-                    if (try self.neededBy(entry.name) == .table) try self.writeFunction(entry.name);
+                    try self.writeFunctionInOrder(entry.name);
                 }
             },
             .view => {
@@ -202,6 +211,61 @@ pub const Dump = struct {
     }
 
     // ── Tables ──
+
+    /// Writes a table that is not there yet. A default or a check can name the type of the rows of
+    /// another table, and call a function that takes or gives them. These come first.
+    fn writeTableInOrder(self: *Dump, name: []const u8) anyerror!void {
+        if (!self.tables_left.swapRemove(name)) return;
+        for (try stored_text.ofTable(&self.db.catalog, self.arena.allocator(), name)) |*text| {
+            try self.writeNeeded(text);
+        }
+        try self.writeTable(name);
+    }
+
+    fn writeFunctionInOrder(self: *Dump, name: []const u8) anyerror!void {
+        if (!self.functions_left.swapRemove(name)) return;
+        const function = try self.db.catalog.getFunction(name);
+        for (function.declared) |*parameter| {
+            try self.writeTableInOrder(parameter.type.modifier.typeName());
+            if (parameter.default_sql.len > 0) try self.writeNeeded(&.{
+                .sql = parameter.default_sql,
+                .is_expression = true,
+                .owner = .{ .function = name },
+            });
+        }
+        switch (function.result.kind) {
+            .row => |table| try self.writeTableInOrder(table),
+            .value => |target| try self.writeTableInOrder(target.modifier.typeName()),
+            .record, .nothing, .trigger => {},
+        }
+        try self.writeFunction(name);
+    }
+
+    fn writeNeeded(self: *Dump, text: *const stored_text.StoredText) anyerror!void {
+        const arena = self.arena.allocator();
+        var tree: ast.AstArena = .init(arena); // Goes with the arena.
+        const parsed = try stored_text.parse(&self.db.catalog, &tree, text) orelse return;
+        for (parsed.parts.types.items) |own| try self.writeTableInOrder(own.text);
+        if (parsed.root != .expr) return;
+        var names: std.ArrayList([]const u8) = .empty;
+        const called: Called = .{ .arena = arena, .names = &names };
+        if (rewrite.any(called, *const ast.Expr, parsed.root.expr)) return error.OutOfMemory;
+        for (names.items) |name| try self.writeFunctionInOrder(name);
+    }
+
+    /// Notes the functions that an expression calls. It holds only if there is no memory.
+    const Called = struct {
+        arena: Allocator,
+        names: *std.ArrayList([]const u8),
+
+        pub const enters_queries = false; // No default and no check has one.
+
+        pub fn holds(self: Called, expr: *const ast.Expr) ?bool {
+            if (expr.* != .function_call) return null;
+            self.names.append(self.arena, expr.function_call.name) catch return true;
+            return null;
+        }
+    };
 
     fn writeTable(self: *Dump, name: []const u8) anyerror!void {
         self.object = name;
@@ -1012,14 +1076,28 @@ pub const Dump = struct {
         try self.out.writeAll(";\n");
     }
 
-    /// The kind of the table whose rows a function gives. It has to be there first.
+    /// The kind of the table whose rows a function takes or gives. It has to be there first.
     fn neededBy(self: *Dump, name: []const u8) !?Catalog.EntryKind {
         self.object = name;
-        const kind = (try self.db.catalog.getFunction(name)).result.kind;
-        if (kind != .row) return null;
-        if (try self.db.catalog.hasEntry(.composite, kind.row)) return null;
-        const is_view = try self.db.catalog.hasEntry(.materialized_view, kind.row);
-        return if (is_view) .materialized_view else .table;
+        const function = try self.db.catalog.getFunction(name);
+        var needed: ?Catalog.EntryKind = null;
+        for (function.declared) |*parameter| {
+            const row = parameter.type.modifier.composite orelse continue;
+            if (!row.is_of_table) continue;
+            if (try self.isMaterialized(row.name)) return .materialized_view;
+            needed = .table;
+        }
+        const table = switch (function.result.kind) {
+            .row => |own| own,
+            .value => |own| if (own.modifier.composite) |row| row.name else return needed,
+            .record, .nothing, .trigger => return needed,
+        };
+        if (try self.db.catalog.hasEntry(.composite, table)) return needed;
+        return if (try self.isMaterialized(table)) .materialized_view else .table;
+    }
+
+    fn isMaterialized(self: *Dump, table: []const u8) !bool {
+        return self.db.catalog.hasEntry(.materialized_view, table);
     }
 
     /// An empty path is no name in a statement.
@@ -1984,6 +2062,22 @@ test "a dump makes functions that give rows, and those that name tables, again" 
         \\  BEGIN SELECT max(id) INTO last FROM a; RETURN last + 1; END$$;
         \\CREATE FUNCTION any_rows() RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2';
         \\CREATE VIEW v AS SELECT (last_a()).name;
+    );
+}
+
+test "a dump makes what takes and gives the rows of tables again" {
+    try expectRoundTrip(
+        \\CREATE TABLE zoo (id INTEGER PRIMARY KEY, name TEXT);
+        \\CREATE TABLE animals (id INTEGER, zoo INTEGER REFERENCES zoo (id));
+        \\CREATE FUNCTION label(z zoo) RETURNS TEXT LANGUAGE sql AS 'SELECT z.name || ''!''';
+        \\CREATE FUNCTION all_of(z zoo[], n INTEGER DEFAULT 1) RETURNS SETOF animals LANGUAGE sql
+        \\    AS 'SELECT a.* FROM animals a, unnest(z) u WHERE u.id = a.zoo';
+        \\CREATE VIEW labels AS SELECT label(z) AS label, NULL::animals AS animal FROM zoo z;
+        \\CREATE TABLE cages (id INTEGER, note TEXT CHECK (note <> label(ROW(1, 'x')::zoo)),
+        \\    first TEXT DEFAULT ((jsonb_populate_record(NULL::zoo, '{"name": "z"}')).name));
+        \\INSERT INTO zoo VALUES (1, 'a');
+        \\INSERT INTO animals VALUES (5, 1);
+        \\INSERT INTO cages (id, note) VALUES (1, 'n');
     );
 }
 

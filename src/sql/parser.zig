@@ -24,6 +24,7 @@ const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
+const json_fields = @import("json_fields.zig");
 const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
 const named_statement = @import("named_statement.zig");
@@ -1781,6 +1782,20 @@ pub const Parser = struct {
                 .column_names = alias.column_names,
             } });
         }
+        if (json_fields.Function.find(call.name) != null) {
+            // The columns are the fields of the row, as `unnest` has them.
+            const row = try self.alloc().dupe(*const ast.Expr, &.{
+                try self.callOf(call.name, call.args),
+            });
+            const list = try self.arena.create(ast.Expr, .{ .array_constructor = row });
+            return self.arena.create(ast.TableRef, .{ .table_function = .{
+                .name = "unnest",
+                .args = try self.alloc().dupe(*const ast.Expr, &.{list}),
+                .alias = alias.name orelse call.name,
+                .with_ordinality = with_ordinality,
+                .column_names = alias.column_names,
+            } });
+        }
         const table = alias.name orelse call.name;
         const names = try self.alloc().dupe([]const u8, &.{ table, "ordinality" });
         const given_count = @min(alias.column_names.len, names.len);
@@ -3202,7 +3217,9 @@ pub const Parser = struct {
         const a = self.alloc();
         const name = try self.expectIdentifier();
 
+        const start = self.peek();
         const type_name = try self.parseTypeName();
+        if (type_name) |*found| try self.checkStoredType(start, found);
         try storage_option.parseOfColumn(self);
         // A column can do without a type, but not with a name that is none.
         const has_name = self.check(.identifier) or self.check(.quoted_identifier);
@@ -3549,7 +3566,7 @@ pub const Parser = struct {
             return null;
         }
         self.names_own_type = true;
-        const name = if (schema) |given|
+        var name = if (schema) |given|
             try self.join(given, own)
         else
             try self.find(.type, token, own);
@@ -3563,7 +3580,19 @@ pub const Parser = struct {
                 error.StorageError => {
                     return self.refuse(token, "58030", "cannot read type \"{s}\"", .{name});
                 },
-            } orelse return null;
+            } orelse found: {
+                if (schema == null) name = try self.find(.relation, token, own);
+                const row = catalog.findRowType(name) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Whoever reads the table says what is wrong with it.
+                    else => return null,
+                };
+                const composite = row orelse return null;
+                break :found ast.TypeName{
+                    .data_type = .type_composite,
+                    .modifier = .{ .composite = composite },
+                };
+            };
             data_type = found.data_type;
             modifier.* = found.modifier;
         }
@@ -5046,7 +5075,9 @@ pub const Parser = struct {
     }
 
     fn parseNewType(self: *Parser) Error!ast.NewType {
+        const first = self.peek();
         const type_name = try self.expectTypeName();
+        try self.checkStoredType(first, &type_name);
         if (self.matchWord("collate")) try self.parseCollation();
         if (!self.match(.kw_using)) return .{ .type_name = type_name };
         const start = self.peek().start;
@@ -5203,8 +5234,17 @@ pub const Parser = struct {
             },
             else => {},
         }
+        try self.checkStoredType(start, &found);
         if (self.matchWord("collate")) try self.parseCollation();
         return found;
+    }
+
+    /// A stored row of a table would have to follow what ALTER TABLE does to that table.
+    fn checkStoredType(self: *Parser, start: Token, found: *const ast.TypeName) Error!void {
+        const composite = found.modifier.composite orelse return;
+        if (!composite.is_of_table) return;
+        const text = "columns with rows of table \"{s}\" are not supported yet";
+        return self.refuse(start, not_supported, text, .{schema_mod.ownName(composite.name)});
     }
 
     // ── CREATE DOMAIN / ALTER DOMAIN ──

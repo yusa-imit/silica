@@ -147,11 +147,11 @@ const ResultByte = enum(u8) { value, row, record, nothing, trigger };
 
 pub const WriteError = error{ OutOfMemory, DefinitionTooLarge };
 
-/// The record of what a statement makes. The caller owns it.
-pub fn write(gpa: Allocator, stmt: *const ast.CreateFunctionStmt) WriteError![]u8 {
+/// The record of a function. The caller owns it.
+pub fn write(gpa: Allocator, function: *const StoredFunction) WriteError![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    writeRecord(&out.writer, stmt) catch |err| return switch (err) {
+    writeRecord(&out.writer, function) catch |err| return switch (err) {
         // An Allocating writer can only fail for lack of memory.
         error.WriteFailed => error.OutOfMemory,
         error.DefinitionTooLarge => error.DefinitionTooLarge,
@@ -163,39 +163,39 @@ const Writer = std.Io.Writer;
 
 fn writeRecord(
     out: *Writer,
-    stmt: *const ast.CreateFunctionStmt,
+    function: *const StoredFunction,
 ) (Writer.Error || error{DefinitionTooLarge})!void {
     try out.writeInt(u16, mark, .little);
     const Volatility = @FieldType(Flags, "volatility");
     const flags: Flags = .{
-        .volatility = switch (stmt.volatility) {
+        .volatility = switch (function.volatility) {
             inline else => |volatility| @field(Volatility, @tagName(volatility)),
         },
-        .is_strict = stmt.is_strict,
-        .is_procedure = stmt.is_procedure,
-        .has_path = stmt.search_path != null,
+        .is_strict = function.is_strict,
+        .is_procedure = function.is_procedure,
+        .has_path = function.path != null,
     };
     try out.writeAll(&.{ version_now, @bitCast(flags) });
-    try writeText(out, stmt.language);
-    try writeText(out, stmt.body);
-    try out.writeInt(u16, try count16(stmt.parameters.len), .little);
-    for (stmt.parameters) |*parameter| {
+    try writeText(out, function.language_name);
+    try writeText(out, function.body);
+    try out.writeInt(u16, try count16(function.declared.len), .little);
+    for (function.declared) |*parameter| {
         try out.writeByte(@backingInt(parameter.mode));
         try writeText(out, parameter.name);
-        try writeType(out, .fromAst(parameter.type.data_type, parameter.type.modifier));
+        try writeType(out, parameter.type);
         try writeText(out, parameter.default_sql);
     }
-    try out.writeByte(@intFromBool(stmt.returns.is_set));
-    const kind: ResultByte = switch (stmt.returns.kind) {
+    try out.writeByte(@intFromBool(function.result.is_set));
+    const kind: ResultByte = switch (function.result.kind) {
         inline else => |_, tag| @field(ResultByte, @tagName(tag)),
     };
     try out.writeByte(@backingInt(kind));
-    switch (stmt.returns.kind) {
-        .value => |own| try writeType(out, .fromAst(own.data_type, own.modifier)),
+    switch (function.result.kind) {
+        .value => |target| try writeType(out, target),
         .row => |table| try writeText(out, table),
         .record, .nothing, .trigger => {},
     }
-    if (stmt.search_path) |text| try writeText(out, text);
+    if (function.path != null) try writeText(out, function.path_text);
 }
 
 fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
@@ -457,7 +457,7 @@ test "a record gives the function back" {
         .volatility = .stable,
         .is_strict = true,
     };
-    const record = try write(gpa, &stmt);
+    const record = try write(gpa, try ofStatement(arena, &stmt));
     defer gpa.free(record);
     const found = try read(arena, NoTypes{}, "pick", record);
     try testing.expectEqual(Language.plpgsql, found.language);
