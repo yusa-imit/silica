@@ -12,9 +12,11 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const OperatorChain = engine.OperatorChain;
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
 const ExecError = executor.ExecError;
 const ListedColumn = executor.ListedColumn;
 const RowIterator = executor.RowIterator;
+const Value = executor.Value;
 const Side = executor.JoinOp.Side;
 const index_lookup = @import("index_lookup.zig");
 const IndexInfo = @import("catalog.zig").IndexInfo;
@@ -31,6 +33,8 @@ pub const Hint = struct {
     /// Whether an index was used to find rows with the values, and about how many it has.
     is_used: bool = false,
     row_count: f64 = 0,
+    /// Whether the values are not known, for EXPLAIN. Then any will do.
+    is_sample: bool = false,
 
     /// What a hint and those behind it say about the columns of a table.
     pub fn columnsOf(
@@ -42,10 +46,19 @@ pub const Hint = struct {
         var columns: std.ArrayList(index_lookup.Condition.ListedColumn) = .empty;
         var next = hint;
         while (next) |own| : (next = own.next) {
-            for (own.listed) |*listed| try columns.append(arena, .{
-                .place = placeOf(listed, table, name) orelse continue,
-                .values = listed.values,
-            });
+            for (own.listed) |*listed| {
+                const place = placeOf(listed, table, name) orelse continue;
+                const column = &table.columns[place];
+                var values = listed.values;
+                if (own.is_sample) if (index_lookup.sampleOf(.ofColumn(column))) |sample| {
+                    values = try arena.dupe(Value, &.{sample});
+                };
+                try columns.append(arena, .{
+                    .place = place,
+                    .values = values,
+                    .other = listed.other,
+                });
+            }
         }
         return columns.items;
     }
@@ -94,6 +107,8 @@ pub const JoinSide = struct {
     hint: Hint = .{ .listed = &.{} },
     /// The operators of the last rows.
     own_ops: ?*OperatorChain = null,
+    /// What EXPLAIN shows of them.
+    explained: ?*explain.Found = null,
 
     pub fn find(context: *anyopaque, listed: []const ListedColumn) ExecError!?RowIterator {
         const self: *JoinSide = @ptrCast(@alignCast(context));
@@ -102,8 +117,14 @@ pub const JoinSide = struct {
         const ops = try gpa.create(OperatorChain);
         ops.* = self.ops.below();
         self.own_ops = ops;
-        self.hint = .{ .listed = listed, .next = self.outer_hint };
+        self.hint = .{
+            .listed = listed,
+            .next = self.outer_hint,
+            .is_sample = listed.len > 0 and listed[0].values.len == 0,
+        };
         ops.hint = &self.hint;
+        const scope = self.db.explainPart(if (self.explained) |found| &found.part else null);
+        defer self.db.leavePart(&scope);
         const rows = self.db.buildIterator(self.node, ops) catch |err|
             return Database.subqueryError(err);
         self.row_count += self.hint.row_count;
@@ -122,6 +143,39 @@ pub const JoinSide = struct {
         self.db.allocator.destroy(self);
     }
 };
+
+/// Finds out for EXPLAIN how a join is going to find the rows of one of its sides, before it has
+/// the values to look for.
+pub fn look(
+    explanation: *explain.Explanation,
+    side: *JoinSide,
+    join: *executor.JoinOp,
+) EngineError!?*explain.Found {
+    if (!explanation.isNew()) {
+        // The next node is that of the join.
+        const nodes = explanation.part.nodes.items;
+        return if (explanation.next_node < nodes.len) nodes[explanation.next_node].found else null;
+    }
+    const arena = explanation.arena;
+    const listed = try join.listedColumns(arena) orelse return null;
+    const found = try arena.create(explain.Found);
+    found.* = .{ .side = join.finder.?.side };
+    side.explained = found;
+    const was_looking = explanation.is_looking;
+    explanation.is_looking = true;
+    defer explanation.is_looking = was_looking;
+    const rows = JoinSide.find(side, listed) catch |err| return engine.rowError(err);
+    if (rows) |own| own.close();
+    side.closeOps();
+    side.row_count = 0;
+    if (rows == null) return null;
+    // For each row of the other side, about as many as for this one.
+    const nodes = explanation.open.items;
+    const other = nodes[if (found.side == .right) nodes.len - 2 else nodes.len - 1];
+    const row_count = @max(1, side.hint.row_count) * other.estimate.rows;
+    found.is_planned = row_count <= side.row_count_max;
+    return found;
+}
 
 /// Whether a row without a match on the other side is not in the result, so that it does not have
 /// to be read.

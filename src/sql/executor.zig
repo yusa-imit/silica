@@ -2795,90 +2795,6 @@ pub const RowIterator = struct {
     }
 };
 
-// ── Runtime Statistics (for EXPLAIN ANALYZE) ────────────────
-
-/// Runtime statistics for a single operator.
-pub const OperatorStats = struct {
-    /// Operator name (e.g., "Scan", "Filter", "Join")
-    name: []const u8,
-    /// Total execution time in microseconds
-    total_time_us: u64 = 0,
-    /// Number of rows produced by this operator
-    rows_produced: u64 = 0,
-    /// Number of next() calls that returned a row
-    next_calls: u64 = 0,
-
-    pub fn format(self: OperatorStats, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("{s}: {d} rows in {d}.{d:0>3} ms (avg {d}.{d:0>3} µs/row)", .{
-            self.name,
-            self.rows_produced,
-            self.total_time_us / 1000,
-            self.total_time_us % 1000,
-            if (self.rows_produced > 0) self.total_time_us / self.rows_produced else 0,
-            if (self.rows_produced > 0) (self.total_time_us % self.rows_produced) else 0,
-        });
-    }
-};
-
-/// Wraps a RowIterator and collects runtime statistics.
-pub const InstrumentedIterator = struct {
-    inner: RowIterator,
-    stats: *OperatorStats,
-    io: Io,
-
-    pub fn init(io: Io, inner: RowIterator, stats: *OperatorStats) InstrumentedIterator {
-        return .{
-            .inner = inner,
-            .stats = stats,
-            .io = io,
-        };
-    }
-
-    pub fn next(self: *InstrumentedIterator) ExecError!?Row {
-        const start = Io.Clock.awake.now(self.io);
-        const row = try self.inner.next();
-        const elapsed = start.untilNow(self.io, .awake);
-
-        self.stats.total_time_us += @intCast(elapsed.toMicroseconds());
-        self.stats.next_calls += 1;
-        if (row != null) {
-            self.stats.rows_produced += 1;
-        }
-
-        return row;
-    }
-
-    pub fn close(self: *InstrumentedIterator) void {
-        self.inner.close();
-    }
-
-    pub fn iterator(self: *InstrumentedIterator) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = nextErased,
-                .close = closeErased,
-                .columns = columnsErased,
-            },
-        };
-    }
-
-    fn columnsErased(ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8 {
-        const self: *InstrumentedIterator = @ptrCast(@alignCast(ptr));
-        return self.inner.columns(gpa);
-    }
-
-    fn nextErased(ptr: *anyopaque) ExecError!?Row {
-        const self: *InstrumentedIterator = @ptrCast(@alignCast(ptr));
-        return self.next();
-    }
-
-    fn closeErased(ptr: *anyopaque) void {
-        const self: *InstrumentedIterator = @ptrCast(@alignCast(ptr));
-        self.close();
-    }
-};
-
 const HiddenValues = [hidden_column.count]Value;
 
 fn hiddenValues(table: ?u32, key: []const u8, header: stored_row.RowHeader) ?HiddenValues {
@@ -4823,7 +4739,14 @@ fn toLowerMatch(name: []const u8, buf: []u8) []const u8 {
 
 /// A column that has to have one of these values, for a row to have a match on the other side of a
 /// join. Its name has the table: `table.column`.
-pub const ListedColumn = struct { name: []const u8, values: []const Value };
+pub const ListedColumn = struct {
+    name: []const u8,
+    values: []const Value,
+    /// Where the values are from.
+    other: Other,
+
+    pub const Other = union(enum) { column: []const u8, computed: *const ast.Expr };
+};
 
 /// Opens one side of a join with fewer rows than it has: only those that can have a match in some
 /// rows of the other side.
@@ -4970,7 +4893,9 @@ pub const JoinOp = struct {
         return self.join_type == .right or self.join_type == .full;
     }
 
-    fn start(self: *JoinOp) ExecError!void {
+    /// Finds out which values have to be equal. Whoever asks for rows does not have to.
+    pub fn findKeys(self: *JoinOp) ExecError!void {
+        if (self.names.len > 0) return;
         const gpa = self.allocator;
         const left = try self.left.columns(gpa);
         defer gpa.free(left);
@@ -4984,6 +4909,11 @@ pub const JoinOp = struct {
             const sides: join_key.Pair = .{ .names = self.names, .left_width = left.len };
             try join_key.addKeys(gpa, &self.keys, sides, condition, self.can_compute);
         };
+    }
+
+    fn start(self: *JoinOp) ExecError!void {
+        const gpa = self.allocator;
+        try self.findKeys();
         if (self.keys.items.len == 0) self.finder = null;
 
         if (self.finder == null or self.finder.?.side == .left) {
@@ -5018,10 +4948,32 @@ pub const JoinOp = struct {
                 value.* = try self.valueOf(arena, key.at(other)) orelse return null;
             }
             const name = self.names[key.at(finder.side).column];
-            try listed.append(arena, .{ .name = name, .values = values });
+            const from = self.sourceOf(key.at(other));
+            try listed.append(arena, .{ .name = name, .values = values, .other = from });
         }
         if (listed.items.len == 0) return null;
         return finder.find(finder.context, listed.items);
+    }
+
+    /// What the finder would look for, without the values. Null if it has nothing to do.
+    pub fn listedColumns(self: *JoinOp, arena: Allocator) Allocator.Error!?[]const ListedColumn {
+        const finder = self.finder orelse return null;
+        const other: Side = if (finder.side == .left) .right else .left;
+        var listed: std.ArrayList(ListedColumn) = .empty;
+        for (self.keys.items) |*key| {
+            if (key.at(finder.side) != .column) continue;
+            const name = self.names[key.at(finder.side).column];
+            const from = self.sourceOf(key.at(other));
+            try listed.append(arena, .{ .name = name, .values = &.{}, .other = from });
+        }
+        return if (listed.items.len == 0) null else listed.items;
+    }
+
+    fn sourceOf(self: *const JoinOp, operand: join_key.Operand) ListedColumn.Other {
+        return switch (operand) {
+            .column => |place| .{ .column = self.names[place] },
+            .computed => |expr| .{ .computed = expr },
+        };
     }
 
     /// Replaces `right_rows`.

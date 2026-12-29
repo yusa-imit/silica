@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const explain_plan = @import("explain_plan.zig");
 const Origin = @import("hidden_column.zig").Origin;
 const planner = @import("planner.zig");
 const select_plan = @import("select_plan.zig");
@@ -53,6 +54,8 @@ pub const ChangedRows = struct {
     taken: ?*Taken,
     /// Is `taken` if the caller has none.
     own_taken: Taken = .empty,
+    /// Count for EXPLAIN the rows that are read, and those that are changed. A join counts itself.
+    watches: ?explain_plan.TargetWatches = null,
 
     /// Where the rows come from.
     pub const Source = struct {
@@ -94,6 +97,10 @@ pub const ChangedRows = struct {
         const condition = target.onTable(self.predicate);
         const name = if (condition == null) "" else source.plan.filter.input.scan.name();
         try self.scan.initFor(db, &target.table, name, condition, target.scope);
+        if (is_joined) return;
+        if (db.explanation) |explanation| {
+            self.watches = try explain_plan.target(explanation, target, source.plan, condition);
+        }
     }
 
     pub fn deinit(self: *ChangedRows) void {
@@ -104,6 +111,13 @@ pub const ChangedRows = struct {
 
     /// The result is valid until the next call.
     pub fn next(self: *ChangedRows) EngineError!?Found {
+        if (self.watches) |*watches| watches.kept.begin();
+        const found = try self.findNext();
+        if (self.watches) |*watches| watches.kept.end(found != null);
+        return found;
+    }
+
+    fn findNext(self: *ChangedRows) EngineError!?Found {
         const db = self.db;
         if (self.join) |*join| {
             while (try join.next()) |key| {
@@ -114,7 +128,11 @@ pub const ChangedRows = struct {
             }
             return null;
         }
-        while (try self.scan.next()) |stored| {
+        while (true) {
+            if (self.watches) |*watches| watches.scanned.begin();
+            const found = try self.scan.next();
+            if (self.watches) |*watches| watches.scanned.end(found != null);
+            const stored = found orelse return null;
             const scratch = self.scan.scratch.allocator();
             const origin = stored.origin();
             const values = stored.values;
@@ -124,7 +142,6 @@ pub const ChangedRows = struct {
             const row = try db.namedRow(scratch, self.target, values, &origin);
             return .{ .stored = stored, .row = row };
         }
-        return null;
     }
 
     /// False if the statement changes the row already.

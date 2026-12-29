@@ -5751,7 +5751,7 @@ pub const Parser = struct {
 
     fn parseExplain(self: *Parser) Error!ast.ExplainStmt {
         _ = try self.expect(.kw_explain);
-        const analyze = try maintenance.parseExplained(self);
+        const options = try maintenance.parseExplained(self);
         const start = self.peek();
         const inner = try self.parseStatement() orelse {
             try self.addError(self.peek(), "expected statement after EXPLAIN");
@@ -5766,7 +5766,7 @@ pub const Parser = struct {
             else => {},
         }
         const stmt_ptr = self.arena.create(ast.Stmt, inner) catch return error.OutOfMemory;
-        return .{ .stmt = stmt_ptr, .analyze = analyze };
+        return .{ .stmt = stmt_ptr, .options = options };
     }
 
     // ── Configuration statements ────────────────────
@@ -8510,7 +8510,7 @@ test "parse EXPLAIN" {
     defer r.deinit();
     try std.testing.expect(r.stmt == .explain);
     try std.testing.expect(r.stmt.explain.stmt.* == .select);
-    try std.testing.expect(!r.stmt.explain.analyze);
+    try std.testing.expect(!r.stmt.explain.options.analyze);
 }
 
 test "parse EXPLAIN ANALYZE" {
@@ -8518,7 +8518,7 @@ test "parse EXPLAIN ANALYZE" {
     defer r.deinit();
     try std.testing.expect(r.stmt == .explain);
     try std.testing.expect(r.stmt.explain.stmt.* == .select);
-    try std.testing.expect(r.stmt.explain.analyze);
+    try std.testing.expect(r.stmt.explain.options.analyze);
 }
 
 test "parse EXPLAIN ANALYZE INSERT" {
@@ -8526,7 +8526,7 @@ test "parse EXPLAIN ANALYZE INSERT" {
     defer r.deinit();
     try std.testing.expect(r.stmt == .explain);
     try std.testing.expect(r.stmt.explain.stmt.* == .insert);
-    try std.testing.expect(r.stmt.explain.analyze);
+    try std.testing.expect(r.stmt.explain.options.analyze);
 }
 
 test "parse multiple statements" {

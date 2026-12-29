@@ -38,7 +38,11 @@ pub const Condition = struct {
     /// Whether the queries behind IN may run to have their rows looked for.
     runs_lists: bool = false,
 
-    pub const ListedColumn = struct { place: u16, values: []const Value };
+    pub const ListedColumn = struct {
+        place: u16,
+        values: []const Value,
+        other: executor.ListedColumn.Other,
+    };
 
     /// `condition` is null if all rows of the table are wanted.
     pub fn read(
@@ -96,7 +100,7 @@ pub const Condition = struct {
         else
             return;
         const target: cast.Target = .ofColumn(&self.table.columns[place]);
-        const constant = try self.valueOfConstant(other) orelse return;
+        const constant = try self.valueFor(target, other) orelse return;
         if (constant == .null_value) return;
         known[place] = valueToFind(target, constant) orelse return;
     }
@@ -107,6 +111,25 @@ pub const Condition = struct {
         if (inner.* != .column_ref) return null;
         const column = inner.column_ref;
         return if (isOfTable(column, self.name)) self.table.columnIndex(column.name) else null;
+    }
+
+    /// As `valueOfConstant`. For EXPLAIN, the answers of queries and the rows around the query stay
+    /// unknown. Then any value of the type is as good.
+    pub fn valueFor(
+        self: *const Condition,
+        target: cast.Target,
+        expr: *const Expr,
+    ) EngineError!?Value {
+        const explanation = self.db.explanation orelse return self.valueOfConstant(expr);
+        if (!explanation.isDry()) return self.valueOfConstant(expr);
+        const inner = rewrite.bare(expr);
+        if (inner.* == .subquery) {
+            return if (try self.unknownRow(inner.subquery) == null) null else sampleOf(target);
+        }
+        if (!rewrite.any(ReadsColumn{}, *const Expr, expr)) return self.valueOfConstant(expr);
+        if (rewrite.any(NeedsRow{ .condition = self }, *const Expr, expr)) return null;
+        if (try stability.changing(self.db, expr, .in_statement) != null) return null;
+        return sampleOf(target);
     }
 
     /// The value of an expression that is the same for all rows, or null.
@@ -128,11 +151,27 @@ pub const Condition = struct {
 
     /// The rows of the query that a column has to be IN, or null if they are not the same for all
     /// rows of the table. They stay as long as the operators around the table.
-    pub fn listOf(self: *const Condition, query: *const ast.SelectStmt) EngineError!?[]const Value {
+    pub fn listOf(
+        self: *const Condition,
+        target: cast.Target,
+        query: *const ast.SelectStmt,
+    ) EngineError!?[]const Value {
         if (!self.runs_lists) return null;
         const row = try self.unknownRow(query) orelse return null;
+        if (self.db.explanation) |explanation| if (explanation.isDry()) {
+            const sample = sampleOf(target) orelse return null;
+            return try self.arena.allocator().dupe(Value, &.{sample});
+        };
         const list = try self.db.listOnce(query, &row) orelse return null;
         return list.values.items;
+    }
+
+    /// Whether a part of the condition gives a column its value.
+    pub fn gives(self: *const Condition, part: *const Expr, place: u16) EngineError!bool {
+        const known = try self.arena.allocator().alloc(?Value, self.known.len);
+        @memset(known, null);
+        try self.learn(part, known);
+        return known[place] != null;
     }
 
     /// Whether a column has to be IN the rows of a query.
@@ -285,6 +324,14 @@ const ReadsUnknown = struct {
             .uuid, .inet, .cidr => false,
             else => true,
         };
+    }
+};
+
+const ReadsColumn = struct {
+    pub const enters_queries = true;
+
+    pub fn holds(_: ReadsColumn, expr: *const Expr) ?bool {
+        return if (expr.* == .column_ref) true else null;
     }
 };
 
@@ -450,6 +497,20 @@ fn literalValue(expr: *const Expr) ?Value {
     var no_memory: [0]u8 = .{};
     var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
     return cast.convert(no_allocator.allocator(), value, target, .explicit) catch null;
+}
+
+/// Some value of a type. Null for a type that has none here.
+pub fn sampleOf(target: cast.Target) ?Value {
+    const samples = [_]Value{
+        .{ .integer = 1 }, // Most tables begin to count there.
+        .{ .text = "" },
+        .{ .boolean = true },
+        .{ .text = "2000-01-01" },
+        .{ .text = "00:00" },
+        .{ .text = "00000000000000000000000000000000" },
+    };
+    for (samples) |sample| if (valueToFind(target, sample)) |value| return value;
+    return null;
 }
 
 /// The value to look for in an index of values of a type to find the rows that are equal to the

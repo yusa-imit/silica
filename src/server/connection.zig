@@ -702,9 +702,7 @@ pub const Connection = struct {
 
         var row_count: u64 = 0;
         try self.writeNotices(writer); // The description of the rows would forget them.
-        if (command == .explain) {
-            row_count = try writeExplanation(arena.allocator(), result.message, writer);
-        } else if (result.rows != null) {
+        if (result.rows != null) {
             const columns = described.columns orelse
                 (try self.db.describeResult(&arena, sql, &result)).columns;
             row_count = try self.writeTextRows(
@@ -1148,13 +1146,7 @@ pub const Connection = struct {
 
         var rows: Writer.Allocating = .init(arena);
         var row_ends: std.ArrayList(usize) = .empty;
-        if (command == .explain) {
-            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.message, "\n"), '\n');
-            while (lines.next()) |line| {
-                try (wire.DataRow{ .columns = &.{line} }).write(&rows.writer);
-                try row_ends.append(arena, rows.written().len);
-            }
-        } else if (result.rows != null) {
+        if (result.rows != null) {
             try self.encodeRows(portal, &result, &rows, &row_ends);
         }
         return .{
@@ -1433,16 +1425,4 @@ fn writeRowDescription(
         };
     }
     try (wire.RowDescription{ .fields = fields }).write(writer);
-}
-
-/// The plan of EXPLAIN, one row for each line.
-fn writeExplanation(arena: Allocator, plan: []const u8, writer: *Writer) !u64 {
-    const column: Column = .{ .name = "QUERY PLAN", .type = .{ .column_type = .text } };
-    try writeRowDescription(arena, writer, &.{column}, &.{});
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, plan, "\n"), '\n');
-    var count: u64 = 0;
-    while (lines.next()) |line| : (count += 1) {
-        try (wire.DataRow{ .columns = &.{line} }).write(writer);
-    }
-    return count;
 }

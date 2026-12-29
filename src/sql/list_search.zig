@@ -45,6 +45,11 @@ pub fn find(condition: *const Condition) EngineError!?Search {
     };
 }
 
+/// Whether an index knows more about the rows that a part of the condition is true for.
+pub fn isUsed(condition: *const Condition, part: *const Expr) EngineError!bool {
+    return try searchFor(condition, part) != null;
+}
+
 fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search {
     const part = rewrite.bare(expr);
     switch (part.*) {

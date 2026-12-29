@@ -1255,8 +1255,28 @@ pub const IsolationLevel = enum {
 /// EXPLAIN statement.
 pub const ExplainStmt = struct {
     stmt: *const Stmt,
-    /// If true, execute the query and show actual runtime statistics.
-    analyze: bool = false,
+    options: Options = .{},
+
+    pub const Format = enum { text, json, yaml, xml };
+
+    pub const Options = struct {
+        /// Whether to run the statement, and to tell what it did.
+        analyze: bool = false,
+        verbose: bool = false,
+        costs: bool = true,
+        /// Null for what ANALYZE says.
+        timing: ?bool = null,
+        summary: ?bool = null,
+        format: Format = .text,
+
+        pub fn isTimed(self: *const Options) bool {
+            return self.analyze and self.timing orelse true;
+        }
+
+        pub fn hasSummary(self: *const Options) bool {
+            return self.summary orelse self.analyze;
+        }
+    };
 };
 
 /// A table of VACUUM or ANALYZE. ANALYZE looks at all columns, whichever the statement names.
@@ -2498,10 +2518,10 @@ test "ExplainStmt basic explain" {
     const stmt = Stmt{ .select = select_stmt };
     const explain_stmt = ExplainStmt{
         .stmt = &stmt,
-        .analyze = false,
     };
 
-    try std.testing.expect(!explain_stmt.analyze);
+    try std.testing.expect(!explain_stmt.options.analyze);
+    try std.testing.expect(!explain_stmt.options.hasSummary());
 }
 
 test "ExplainStmt with analyze option" {
@@ -2512,10 +2532,11 @@ test "ExplainStmt with analyze option" {
     const stmt = Stmt{ .select = select_stmt };
     const explain_stmt = ExplainStmt{
         .stmt = &stmt,
-        .analyze = true,
+        .options = .{ .analyze = true, .timing = false },
     };
 
-    try std.testing.expect(explain_stmt.analyze);
+    try std.testing.expect(explain_stmt.options.hasSummary());
+    try std.testing.expect(!explain_stmt.options.isTimed());
 }
 
 test "EXISTS expression basic" {

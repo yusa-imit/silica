@@ -502,28 +502,32 @@ ORDER BY idx_scan DESC;
 **Analyze query execution plan:**
 
 ```sql
--- Show logical plan
+-- Which indexes the statement would use
 EXPLAIN SELECT * FROM users WHERE age > 25;
 
--- Show logical + physical plan with cost estimates
+-- Run it, and show the rows and the time of each step
 EXPLAIN ANALYZE SELECT * FROM users WHERE age > 25;
 ```
 
-**Output format:**
+**Output:**
 
-```
-QueryPlan
-├─ SeqScan (table=users, cost=0.00..10.50, rows=100)
-│  └─ Filter: (age > 25)
-└─ Limit: 1000
+```text
+Seq Scan on users  (cost=0.00..28.50 rows=333 width=40) (actual time=0.012..0.301 rows=480 loops=1)
+  Filter: (age > 25)
+  Rows Removed by Filter: 520
+Planning Time: 0.055 ms
+Execution Time: 0.330 ms
 ```
 
 **Key metrics:**
 
 - **cost**: Estimated execution cost (startup..total)
 - **rows**: Estimated row count
-- **actual time**: Real execution time (ANALYZE only)
+- **actual time**: Real time in milliseconds until the first and the last row (ANALYZE only)
 - **actual rows**: Actual row count (ANALYZE only)
+- **Rows Removed by Filter**: Rows that were read for nothing. If there are many, an index on the column helps
+
+The [SQL Reference](SQL_REFERENCE.md#explain) has all options, such as `FORMAT json` for tools.
 
 #### Slow Query Log
 

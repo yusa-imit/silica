@@ -1566,6 +1566,12 @@ test "EXECUTE has the tag and the rows of its statement" {
         \\D S
         \\S
         \\=> 1 ; t ; T QUERY PLAN:25 ; Z I
+        \\P ~EXPLAIN (FORMAT json) EXECUTE z~
+        \\D S
+        \\S
+        \\=> 1 ; t ; T QUERY PLAN:114 ; Z I
+        \\Q EXPLAIN (COSTS off) EXECUTE z
+        \\=> T QUERY PLAN:25 ; D Result ; C EXPLAIN ; Z I
         \\P ~CREATE TEMP TABLE tz AS EXECUTE q~
         \\B ~~~~
         \\D P

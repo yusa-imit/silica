@@ -34,6 +34,7 @@ const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
+const explain_statement = @import("explain_statement.zig");
 const extension = @import("extension.zig");
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
@@ -1115,7 +1116,13 @@ const Typing = struct {
             },
             .explain => |explain| {
                 _ = try self.statement(explain.stmt.*);
-                return try self.textColumns(&.{"QUERY PLAN"});
+                const columns = try self.arena.allocator().dupe(Column, &.{.{
+                    .name = explain_statement.column_name,
+                    .type = .{
+                        .column_type = if (explain.options.format == .json) .json else .text,
+                    },
+                }});
+                return columns;
             },
             .show => |show| {
                 const name = show.parameter orelse

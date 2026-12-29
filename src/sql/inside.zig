@@ -41,6 +41,9 @@ pub fn read(
     stmt: ast.Stmt,
     wanted: Wanted,
 ) EngineError!Rows {
+    // EXPLAIN tells nothing of what functions and triggers do.
+    const scope = db.explainPart(null);
+    defer db.leavePart(&scope);
     if (stmt != .select and !db.pages.is_writing) {
         const text = "a function cannot change rows where it is called here";
         return db.refuse("0A000", "", text, .{});
