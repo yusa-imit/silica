@@ -367,3 +367,11 @@ test "the units of extract, date_part and date_trunc" {
 test "the edges of a window and the windows that begin with another one" {
     try expectAnswers("window_frame");
 }
+
+test "columns with the names of objects" {
+    try expectAnswers("object_column");
+}
+
+test "the hidden columns of a table" {
+    try expectAnswers("hidden_column");
+}

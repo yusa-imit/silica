@@ -98,7 +98,8 @@ fn columnsOf(
     const own = (try db.describeStatement(arena, stmt, &.{})).columns orelse return &.{};
     const columns = try gpa.alloc(typing.Column, own.len);
     for (columns, own) |*to, *column| {
-        to.* = .{ .name = try gpa.dupe(u8, column.name), .type = column.type };
+        const name = try gpa.dupe(u8, column.name);
+        to.* = .{ .name = name, .type = typing.keptType(column.type) };
     }
     return columns;
 }

@@ -984,6 +984,46 @@ SELECT DISTINCT u FROM users u;
 - `ROW(u.*, 1)` and `VALUES (u.*)` take the columns one by one.
 - CHECK, generated columns and indexes take columns only, and not the row as a whole.
 
+### Hidden Columns
+
+Each table has a few columns that `*` does not show:
+
+| Column | Type | What it is |
+|---|---|---|
+| `ctid` | `tid` | The place of the row, such as `(0,1)`. An UPDATE does not change it |
+| `tableoid` | `oid` | The number of the table. `tableoid::regclass` is its name |
+| `xmin` | `xid` | The transaction that has written the row as it is now |
+| `xmax` | `xid` | Not 0 in the RETURNING of an INSERT for a row that ON CONFLICT has changed |
+| `cmin`, `cmax` | `cid` | The number of the statement in that transaction |
+
+With `ctid`, an UPDATE or a DELETE can take a few rows at a time, also of a table without a key. The rows are found
+by their places, without reading the table:
+
+```sql
+DELETE FROM events WHERE ctid IN (SELECT ctid FROM events WHERE kind = 'old' LIMIT 1000);
+
+-- Of the rows that are the same, one stays.
+DELETE FROM events a USING events b WHERE a.id = b.id AND a.ctid > b.ctid;
+```
+
+`xmin` is another one after each change of a row, so a program can see whether somebody else has changed what it has
+read:
+
+```sql
+UPDATE accounts SET balance = 10 WHERE id = 1 AND xmin = 1234;
+```
+
+And `xmax = 0` tells the new rows from the changed ones:
+
+```sql
+INSERT INTO users (id, name) VALUES (1, 'Alice')
+ON CONFLICT (id) DO UPDATE SET name = excluded.name
+RETURNING id, xmax = 0 AS is_new;
+```
+
+A place is only good for the statement or the transaction that has read it. Another row can have it once its own is
+deleted.
+
 ### Common Table Expressions (CTEs)
 
 ```text
@@ -3061,9 +3101,8 @@ sees its own changes there.
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
-Others, such as `pg_inherits` and `pg_rewrite`, are there and have no rows. The hidden columns `tableoid`,
-`ctid` and `xmin` are not there. The number of a table comes from its name, so it is another one after a
-RENAME.
+Others, such as `pg_inherits` and `pg_rewrite`, are there and have no rows. The number of a table comes from its
+name, so it is another one after a RENAME.
 
 The views of `information_schema` say much of the same in the words of the SQL standard, which other databases
 have too:

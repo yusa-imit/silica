@@ -243,9 +243,12 @@ pub fn starPlaces(arena: Allocator, node: *const PlanNode) Allocator.Error![]con
             return places.items;
         },
         else => {
-            const places = try arena.alloc(usize, (try planner_mod.planColumns(arena, node)).len);
-            for (places, 0..) |*place, i| place.* = i;
-            return places;
+            const columns = try planner_mod.planColumns(arena, node);
+            var places: std.ArrayList(usize) = try .initCapacity(arena, columns.len);
+            for (columns, 0..) |*column, i| {
+                if (!column.is_hidden) places.appendAssumeCapacity(i);
+            }
+            return places.items;
         },
     }
 }

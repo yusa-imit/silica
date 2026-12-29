@@ -34,6 +34,7 @@ const function_mod = @import("function.zig");
 const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
+const hidden_column = @import("hidden_column.zig");
 const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
@@ -2878,6 +2879,13 @@ pub const InstrumentedIterator = struct {
     }
 };
 
+const HiddenValues = [hidden_column.count]Value;
+
+fn hiddenValues(table: ?u32, key: []const u8, header: stored_row.RowHeader) ?HiddenValues {
+    const origin: hidden_column.Origin = .{ .key = key, .header = header };
+    return origin.values(table orelse return null);
+}
+
 /// The values of a stored row under the names of its columns. Columns that ALTER TABLE has added
 /// after the row was written have their default.
 fn readStored(
@@ -2887,6 +2895,8 @@ fn readStored(
     defaults: ?[]const Value,
     /// Which columns somebody reads. The others are NULL.
     needed: ?[]const bool,
+    /// What the row has in the hidden columns, if the last names are theirs.
+    hidden: ?HiddenValues,
     shared_names: *SharedNames,
 ) ExecError!Row {
     const stored = deserializeColumns(gpa, bytes, needed) catch return ExecError.InvalidRowData;
@@ -2895,11 +2905,13 @@ fn readStored(
         for (values.items) |value| value.free(gpa);
         values.deinit(gpa);
     }
+    const own_count = names.len - if (hidden == null) 0 else hidden_column.count;
     if (values.items.len < names.len) try values.ensureTotalCapacityPrecise(gpa, names.len);
-    while (values.items.len < names.len) {
+    while (values.items.len < own_count) {
         const value: Value = if (defaults) |known| known[values.items.len] else .null_value;
         values.appendAssumeCapacity(try value.dupe(gpa));
     }
+    if (hidden) |*last| values.appendSliceAssumeCapacity(last);
     const held_names = try shared_names.of(gpa, names);
     errdefer held_names.release();
     return .{
@@ -2922,6 +2934,8 @@ pub const ScanOp = struct {
     shared_names: SharedNames = .{},
     /// Which columns the query reads, or null if it needs all. The others are NULL.
     needed: ?[]const bool = null,
+    /// The number of the table if the last of `col_names` are the hidden columns.
+    hidden_table: ?u32 = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
     /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
@@ -3006,6 +3020,7 @@ pub const ScanOp = struct {
                 self.col_names,
                 self.col_defaults,
                 self.needed,
+                hiddenValues(self.hidden_table, entry.key, stored.header),
                 &self.shared_names,
             );
         }
@@ -3040,6 +3055,8 @@ pub const IndexScanOp = struct {
     shared_names: SharedNames = .{},
     /// Which columns the query reads, or null if it needs all. The others are NULL.
     needed: ?[]const bool = null,
+    /// The number of the table if the last of `col_names` are the hidden columns.
+    hidden_table: ?u32 = null,
     reader: stored_row.Reader = .{},
 
     pub fn init(
@@ -3093,6 +3110,7 @@ pub const IndexScanOp = struct {
             self.col_names,
             self.col_defaults,
             self.needed,
+            hiddenValues(self.hidden_table, key, stored.header),
             &self.shared_names,
         );
     }
@@ -3274,6 +3292,8 @@ pub const BitmapHeapScanOp = struct {
     /// Current position in row_key_set.items.
     row_key_set_cursor: usize = 0,
     col_defaults: ?[]const Value = null,
+    /// The number of the table if the last of `col_names` are the hidden columns.
+    hidden_table: ?u32 = null,
     shared_names: SharedNames = .{},
 
     pub fn init(
@@ -3311,6 +3331,7 @@ pub const BitmapHeapScanOp = struct {
             self.col_names,
             self.col_defaults,
             null,
+            hiddenValues(self.hidden_table, data_row_key, stored.header),
             &self.shared_names,
         );
     }
@@ -3458,7 +3479,7 @@ pub const IndexOnlyScanOp = struct {
     }
 };
 
-/// The rows of a table that its GIN indexes have found.
+/// The rows of a table that its GIN indexes have found, or that a condition on `ctid` names.
 pub const GinIndexScanOp = struct {
     allocator: Allocator,
     pages: *Pages,
@@ -3471,6 +3492,8 @@ pub const GinIndexScanOp = struct {
     cursor: usize = 0,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    /// The number of the table if the last of `col_names` are the hidden columns.
+    hidden_table: ?u32 = null,
     shared_names: SharedNames = .{},
     reader: stored_row.Reader = .{},
 
@@ -3495,6 +3518,7 @@ pub const GinIndexScanOp = struct {
         while (self.cursor < self.found.len) {
             const key = &self.found[self.cursor];
             self.cursor += 1;
+            try interrupt.goOn();
             const read = tree.get(self.allocator, key) catch return ExecError.StorageError;
             const row_data = read orelse continue;
             defer self.allocator.free(row_data);
@@ -3507,6 +3531,7 @@ pub const GinIndexScanOp = struct {
                 self.col_names,
                 self.col_defaults,
                 null,
+                hiddenValues(self.hidden_table, key, stored.header),
                 &self.shared_names,
             );
         }

@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const Origin = @import("hidden_column.zig").Origin;
 const planner = @import("planner.zig");
 const select_plan = @import("select_plan.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -115,10 +116,12 @@ pub const ChangedRows = struct {
         }
         while (try self.scan.next()) |stored| {
             const scratch = self.scan.scratch.allocator();
-            if (!try db.takesRow(scratch, self.target, self.predicate, stored.values)) continue;
+            const origin = stored.origin();
+            const values = stored.values;
+            if (!try db.takesRow(scratch, self.target, self.predicate, values, &origin)) continue;
             if (!try self.take(stored.key)) continue;
             try db.lockRow(&self.target.table, stored.key);
-            const row = try db.namedRow(scratch, self.target, stored.values);
+            const row = try db.namedRow(scratch, self.target, values, &origin);
             return .{ .stored = stored, .row = row };
         }
         return null;
@@ -132,10 +135,19 @@ pub const ChangedRows = struct {
     }
 
     /// What RETURNING reads for the row that `next` gave last. `values` are those of the target
-    /// after the statement. `gpa` owns the rest.
-    pub fn after(self: *ChangedRows, gpa: Allocator, values: []const Value) EngineError!Row {
-        if (self.join) |*join| return join.after(gpa, values);
-        return self.db.namedRow(gpa, self.target, values);
+    /// after the statement, and `origin` is the row that has them. `gpa` owns the rest.
+    pub fn after(
+        self: *ChangedRows,
+        gpa: Allocator,
+        values: []const Value,
+        origin: *const Origin,
+    ) EngineError!Row {
+        const join = if (self.join) |*join| join else {
+            return self.db.namedRow(gpa, self.target, values, origin);
+        };
+        const table = self.target.hidden_table orelse return join.after(gpa, values);
+        const all = try std.mem.concat(gpa, Value, &.{ values, &origin.values(table) });
+        return join.after(gpa, all);
     }
 };
 
@@ -172,7 +184,8 @@ const Join = struct {
         return row.values[keyPlace(&row)].blob;
     }
 
-    /// The scan of the target gives its columns, and the key behind them.
+    /// The scan of the target gives its columns, the hidden ones if they are asked for, and the
+    /// key behind them.
     fn keyPlace(row: *const Row) usize {
         for (row.columns, 0..) |column, i| {
             if (std.mem.eql(u8, executor.bareName(column), select_plan.row_key)) return i;
@@ -180,6 +193,7 @@ const Join = struct {
         unreachable; // SAFETY: `select_plan.planBeside` puts it there, and joins keep all columns.
     }
 
+    /// `new_values` has one for each column of the target, the hidden ones with them.
     fn after(self: *Join, gpa: Allocator, new_values: []const Value) Allocator.Error!Row {
         const row = &self.row.?;
         const names = self.names orelse names: {
@@ -204,6 +218,8 @@ pub const TargetScanOp = struct {
     db: *Database,
     table: TableInfo,
     names: []const []const u8,
+    /// The number of the table if the statement can name its hidden columns.
+    hidden_table: ?u32,
     arena: std.heap.ArenaAllocator,
     scan: RowScan,
 
@@ -223,18 +239,16 @@ pub const TargetScanOp = struct {
             .db = db,
             .table = table,
             .names = &.{},
+            .hidden_table = if (plan.shows_hidden) try db.numberOfTable(plan.table) else null,
             .arena = .init(gpa),
             .scan = undefined,
         };
         errdefer self.arena.deinit();
         const arena = self.arena.allocator();
-        const names = try arena.alloc([]const u8, table.columns.len + 1);
-        for (names[0..table.columns.len], table.columns) |*name, column| {
-            name.* = try executor.qualifiedName(arena, plan.name(), column.name);
+        const names = try arena.alloc([]const u8, plan.columns.len);
+        for (names, plan.columns) |*name, column| {
+            name.* = try executor.qualifiedName(arena, plan.name(), column.column);
         }
-        const key = select_plan.row_key;
-        names[table.columns.len] =
-            try executor.qualifiedName(arena, plan.name(), key);
         self.names = names;
         try self.scan.initFor(db, &self.table, plan.name(), condition, outer);
         return self;
@@ -266,6 +280,11 @@ pub const TargetScanOp = struct {
         for (stored.values) |value| {
             values[count] = try value.dupe(gpa);
             count += 1;
+        }
+        if (self.hidden_table) |number| {
+            const hidden = stored.origin().values(number);
+            @memcpy(values[count..][0..hidden.len], &hidden);
+            count += hidden.len;
         }
         values[count] = .{ .blob = try gpa.dupe(u8, stored.key) };
         count += 1;

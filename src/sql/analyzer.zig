@@ -17,6 +17,7 @@ const cast_failure = @import("cast_failure.zig");
 const catalog_mod = @import("catalog.zig");
 const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
+const hidden_column = @import("hidden_column.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
@@ -200,6 +201,8 @@ const ScopeTable = struct {
     /// The names of columns that USING has put into a table of their own. Only `alias.name` still
     /// means the one of this table.
     shared: []const []const u8 = &.{},
+    /// Whether it has the columns of `hidden_column.zig`.
+    has_hidden: bool = false,
 
     fn showsAlone(self: *const ScopeTable, column: []const u8) bool {
         for (self.shared) |name| if (std.ascii.eqlIgnoreCase(name, column)) return false;
@@ -358,6 +361,11 @@ pub const Analyzer = struct {
             .text => if (cast.Target.ofColumn(column).hasCharacters()) {
                 self.needs_types = true;
             },
+            // It is the number of an object or of a row, and a client reads and writes a name for
+            // it. A domain looks the same here.
+            .integer => if (column.flags.has_modifier) {
+                self.needs_types = true;
+            },
             else => {},
         };
         self.scope_tables.append(self.allocator, .{
@@ -403,7 +411,15 @@ pub const Analyzer = struct {
         };
         // A view does not say which of its texts are a CHAR.
         if (table_info.data_root_page_id == 0) self.needs_types = true;
-        return self.addToScope(visible_name, table_name, table_info.columns);
+        return self.addStoredToScope(visible_name, &table_info);
+    }
+
+    /// Adds a table with its hidden columns, or a view.
+    fn addStoredToScope(self: *Analyzer, alias: []const u8, table: *const TableInfo) bool {
+        if (!self.addToScope(alias, table.name, table.columns)) return false;
+        const added = &self.scope_tables.items[self.scope_tables.items.len - 1];
+        added.has_hidden = hidden_column.areIn(table);
+        return true;
     }
 
     fn noteMissingTable(self: *Analyzer, name: []const u8) void {
@@ -513,7 +529,11 @@ pub const Analyzer = struct {
             return null;
         }
         switch (found) {
-            .column => |column| return column,
+            .column => |column| {
+                // `typing.zig` reads and writes the places of rows.
+                if (hidden_column.Column.named(column.column) != null) self.needs_types = true;
+                return column;
+            },
             .ambiguous => {
                 const text = "column reference \"{s}\" is ambiguous";
                 self.addErrorAt(name.name, .ambiguous_column, text, .{name.name});
@@ -601,6 +621,26 @@ pub const Analyzer = struct {
                     .index = i,
                 } };
             }
+        }
+        if (result == .column) return result;
+        return hiddenColumnIn(tables, name) orelse result;
+    }
+
+    fn hiddenColumnIn(tables: []const ScopeTable, name: ast.Name) ?Lookup {
+        const column = hidden_column.Column.named(name.name) orelse return null;
+        var result: ?Lookup = null;
+        for (tables) |table| {
+            if (!table.has_hidden) continue;
+            if (name.prefix) |prefix| if (!std.mem.eql(u8, table.alias, prefix)) continue;
+            if (result != null) return .ambiguous;
+            const target = column.target();
+            result = .{ .column = .{
+                .table = table.alias,
+                .column = @tagName(column),
+                .column_type = target.column_type,
+                .modifier = target.modifier,
+                .index = table.columns.len + @backingInt(column),
+            } };
         }
         return result;
     }
@@ -1193,7 +1233,7 @@ pub const Analyzer = struct {
             if (columns.len > 0) self.checkValueCount(&table_info, stmt.columns, columns.len);
         }
         const name = stmt.alias orelse stmt.table;
-        if (!self.addToScope(name, stmt.table, table_info.columns)) return;
+        if (!self.addStoredToScope(name, &table_info)) return;
         if (stmt.on_conflict) |clause| self.analyzeOnConflict(stmt, &table_info, clause);
         self.analyzeReturning(stmt.returning);
     }
@@ -1211,7 +1251,7 @@ pub const Analyzer = struct {
         if (!self.addToScope("excluded", stmt.table, table.columns)) return;
         if (!self.openScope()) return;
         defer self.closeScope();
-        if (!self.addToScope(stmt.alias orelse stmt.table, stmt.table, table.columns)) return;
+        if (!self.addStoredToScope(stmt.alias orelse stmt.table, table)) return;
         self.analyzeAssignments(stmt.table, table, clause.assignments);
         if (clause.where) |where| self.analyzeCondition(where, "WHERE");
     }
@@ -1341,11 +1381,17 @@ pub const Analyzer = struct {
             const column = for (table.columns) |*column| {
                 if (std.ascii.eqlIgnoreCase(column.name, assignment.column)) break column;
             } else {
-                self.noteMissingColumn(table_name, assignment.column);
+                self.noteMissingTarget(table_name, assignment.column);
                 continue;
             };
             self.checkAssignable(table_name, column, assignment.value);
         }
+    }
+
+    fn noteMissingTarget(self: *Analyzer, table: []const u8, name: []const u8) void {
+        if (hidden_column.Column.named(name) == null) return self.noteMissingColumn(table, name);
+        const text = "cannot assign to system column \"{s}\"";
+        self.addErrorAt(name, .not_supported, text, .{name});
     }
 
     /// A value whose type is never one for the column is an error also if there are no rows.
@@ -1419,6 +1465,10 @@ pub const Analyzer = struct {
     fn analyzeCreateTable(self: *Analyzer, stmt: *const ast.CreateTableStmt) void {
         // Check for duplicate column names
         for (stmt.columns, 0..) |col, i| {
+            if (hidden_column.Column.named(col.name) != null) {
+                const text = "column name \"{s}\" conflicts with a system column name";
+                return self.addErrorAt(col.name, .duplicate_column, text, .{col.name});
+            }
             for (stmt.columns[i + 1 ..]) |other| {
                 if (std.ascii.eqlIgnoreCase(col.name, other.name)) {
                     return self.noteSecondColumn(other.name);
@@ -1470,7 +1520,8 @@ pub const Analyzer = struct {
             return;
         }
 
-        _ = self.addTableToScope(stmt.table, null);
+        const table = self.schema.getTable(self.allocator, stmt.table) orelse return;
+        _ = self.addToScope(stmt.table, stmt.table, table.columns);
 
         for (stmt.columns) |*column| self.analyzeExpr(column.expr);
         if (stmt.condition) |condition| self.analyzeExpr(condition.expr);
@@ -1622,7 +1673,10 @@ pub const Analyzer = struct {
         }
 
         // The conditions read a row of the table.
-        if (!self.addTableToScope(stmt.table_name, null)) return;
+        const table = self.schema.getTable(self.allocator, stmt.table_name) orelse {
+            return self.noteMissingTable(stmt.table_name);
+        };
+        if (!self.addToScope(stmt.table_name, stmt.table_name, table.columns)) return;
         if (stmt.using_expr) |*expr| self.analyzeCondition(expr, "POLICY");
         if (stmt.with_check_expr) |*expr| self.analyzeCondition(expr, "POLICY");
     }

@@ -105,6 +105,7 @@ pub const value_key = @import("sql/value_key.zig");
 pub const sql_function = @import("sql/sql_function.zig");
 pub const stack_depth = @import("sql/stack_depth.zig");
 pub const system_types = @import("sql/system_types.zig");
+pub const hidden_column = @import("sql/hidden_column.zig");
 pub const trigger = @import("sql/trigger.zig");
 pub const typing = @import("sql/typing.zig");
 pub const arithmetic = @import("sql/arithmetic.zig");

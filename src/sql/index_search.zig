@@ -14,12 +14,14 @@ const IndexInfo = catalog.IndexInfo;
 const deferrable_key = @import("deferrable_key.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const hidden_column = @import("hidden_column.zig");
 const Condition = @import("index_lookup.zig").Condition;
 const valueToFind = @import("index_lookup.zig").valueToFind;
 const Rule = @import("index_rule.zig").Rule;
 const Pages = @import("../storage/pages.zig").Pages;
 const rewrite = @import("rewrite.zig");
 const table_index = @import("table_index.zig");
+const RowKey = table_index.RowKey;
 const Bound = table_index.Bound;
 const Span = table_index.Span;
 const Value = @import("executor.zig").Value;
@@ -108,6 +110,36 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
             !deferrable_key.isIndex(condition.table, index),
         .is_exact = isExact(condition, index),
     };
+}
+
+/// The keys of the rows whose places a condition names, as in `ctid = '(0,1)'` and
+/// `ctid IN (SELECT ...)`. Null if it names none. The caller owns the result.
+pub fn findPlaces(gpa: Allocator, condition: *Condition) EngineError!?[]const RowKey {
+    const name = @tagName(hidden_column.Column.ctid);
+    if (condition.table.columnIndex(name) != null) return null;
+    const runs_lists = condition.runs_lists;
+    condition.runs_lists = true; // Nothing can be faster than the places.
+    defer condition.runs_lists = runs_lists;
+    const column: Expr = .{ .column_ref = .{ .name = name } };
+    const own: Indexed =
+        .{ .place = null, .expr = &column, .type = hidden_column.Column.ctid.target() };
+    const limits = try own.limits(condition);
+    const values = limits.values orelse return null;
+
+    var keys: std.ArrayList(u64) = .empty;
+    const arena = condition.arena.allocator();
+    for (values) |value| {
+        const place = hidden_column.Place.ofNumber(value.integer) orelse continue;
+        try keys.append(arena, place.key() orelse continue);
+    }
+    std.mem.sort(u64, keys.items, {}, std.sort.asc(u64));
+    var found: std.ArrayList(RowKey) = .empty;
+    errdefer found.deinit(gpa);
+    for (keys.items, 0..) |key, i| {
+        if (i > 0 and key == keys.items[i - 1]) continue;
+        std.mem.writeInt(u64, try found.addOne(gpa), key, .big);
+    }
+    return try found.toOwnedSlice(gpa);
 }
 
 /// The caller has to release it. Null if the index has all rows and columns alone.

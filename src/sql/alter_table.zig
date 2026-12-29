@@ -209,6 +209,7 @@ fn addColumn(
     definition: *const ast.ColumnDef,
     if_not_exists: bool,
 ) EngineError!void {
+    try db.checkColumnName(definition.name);
     if (table.columnIndex(definition.name) != null) {
         if (!if_not_exists) return db.columnExists(table.name, definition.name);
         const text = "column \"{s}\" of relation \"{s}\" already exists";
@@ -985,6 +986,7 @@ fn renameColumn(
     if (table.columnIndex(new_name)) |other| {
         if (other != renamed) return db.columnExists(table.name, new_name);
     }
+    try db.checkColumnName(new_name);
     try checkRules(db, arena, table.name, old_name, .all);
 
     const gpa = arena.allocator();

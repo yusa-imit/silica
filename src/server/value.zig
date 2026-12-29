@@ -11,6 +11,7 @@ const silica = @import("silica");
 const cast = silica.cast;
 const infinity = silica.infinity;
 const ObjectType = silica.catalog.ObjectType;
+const Place = silica.hidden_column.Place;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Network = silica.network.Network;
@@ -40,6 +41,9 @@ pub const oid = struct {
     pub const regproc = 24;
     pub const text = 25;
     pub const object_id = 26;
+    pub const tid = 27;
+    pub const xid = 28;
+    pub const cid = 29;
     pub const json = 114;
     pub const float4 = 700;
     pub const float8 = 701;
@@ -73,6 +77,9 @@ const arrays = [_]struct { array: i32, element: i32 }{
     .{ .array = 1003, .element = oid.name },
     .{ .array = 1009, .element = oid.text },
     .{ .array = 1028, .element = oid.object_id },
+    .{ .array = 1010, .element = oid.tid },
+    .{ .array = 1011, .element = oid.xid },
+    .{ .array = 1012, .element = oid.cid },
     .{ .array = 199, .element = oid.json },
     .{ .array = 1021, .element = oid.float4 },
     .{ .array = 1022, .element = oid.float8 },
@@ -98,6 +105,9 @@ pub fn oidOf(target: Target) i32 {
             0 => oid.int8,
             2 => oid.int2,
             4 => oid.int4,
+            @backingInt(ObjectType.tid) => oid.tid,
+            @backingInt(ObjectType.xid) => oid.xid,
+            @backingInt(ObjectType.cid) => oid.cid,
             else => oid.object_id,
         },
         .real => oid.float8,
@@ -107,6 +117,7 @@ pub fn oidOf(target: Target) i32 {
             TypeModifier.character => oid.bpchar,
             TypeModifier.name => oid.name,
             TypeModifier.code => oid.code,
+            TypeModifier.place => oid.tid,
             else => unreachable,
         },
         // The number of an enum is one that no client knows, and most read it as a text.
@@ -147,10 +158,10 @@ pub fn typeOf(type_oid: i32) Target {
     switch (type_oid) {
         oid.int2 => return .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
         oid.int4 => return .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
-        oid.object_id => return .{
-            .column_type = .integer,
-            .modifier = .{ .precision = @backingInt(ObjectType.oid) },
-        },
+        oid.object_id => return objectTarget(.oid),
+        oid.tid => return objectTarget(.tid),
+        oid.xid => return objectTarget(.xid),
+        oid.cid => return objectTarget(.cid),
         oid.name => return .{
             .column_type = .text,
             .modifier = .{ .precision = TypeModifier.name },
@@ -185,6 +196,10 @@ pub fn typeOf(type_oid: i32) Target {
     } };
 }
 
+fn objectTarget(object: ObjectType) Target {
+    return .{ .column_type = .integer, .modifier = .{ .precision = @backingInt(object) } };
+}
+
 /// The number that PostgreSQL has for the limits of a type, `pg_attribute.atttypmod`. -1 for none.
 pub fn modifierOf(target: Target) i32 {
     return silica.system_types.limitsOf(target);
@@ -195,7 +210,8 @@ pub fn sizeOf(type_oid: i32) i16 {
     return switch (type_oid) {
         oid.boolean, oid.code => 1,
         oid.int2 => 2,
-        oid.int4, oid.float4, oid.date, oid.object_id => 4,
+        oid.int4, oid.float4, oid.date, oid.object_id, oid.xid, oid.cid => 4,
+        oid.tid => 6,
         oid.int8, oid.float8, oid.time, oid.timestamp, oid.timestamptz => 8,
         oid.interval, oid.uuid => 16,
         else => -1,
@@ -277,7 +293,13 @@ fn writeBinary(
         },
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
-        .text, .citext, .json => |text| try writer.writeAll(text),
+        .text => |text| {
+            if (target.modifier.precision != TypeModifier.place) return writer.writeAll(text);
+            const place = Place.parse(text) orelse return error.InvalidBinaryValue;
+            try writer.writeInt(u32, place.block, .big);
+            try writer.writeInt(u16, place.offset, .big);
+        },
+        .citext, .json => |text| try writer.writeAll(text),
         .@"enum" => |label| try writer.writeAll(label.text),
         .jsonb, .jsonpath => |text| {
             try writer.writeByte(json_version);
@@ -433,12 +455,14 @@ fn writeRecord(
 /// The value of a parameter. `type_oid` is the type that the client gave it, or was told.
 /// `arena` owns the result.
 pub fn decode(arena: Allocator, bytes: []const u8, type_oid: i32, format: Format) Error!Value {
-    if (format == .binary) return readBinary(arena, bytes, type_oid);
     const target = typeOf(type_oid);
-    return switch (target.column_type) {
+    const value: Value = if (format == .binary)
+        try readBinary(arena, bytes, type_oid)
+    else switch (target.column_type) {
         .text, .untyped => .{ .text = try checkedText(bytes) },
-        else => cast.cast(arena, .{ .text = bytes }, target, .explicit),
+        else => try cast.cast(arena, .{ .text = bytes }, target, .explicit),
     };
+    return silica.hidden_column.placesAsTexts(arena, value, target);
 }
 
 fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
@@ -447,7 +471,9 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.int2 => .{ .integer = try readInt(i16, bytes) },
         oid.int4 => .{ .integer = try readInt(i32, bytes) },
         oid.int8 => .{ .integer = try readInt(i64, bytes) },
-        oid.object_id => .{ .integer = try readInt(u32, bytes) },
+        oid.object_id, oid.xid, oid.cid => .{ .integer = try readInt(u32, bytes) },
+        // The block, and the place in it.
+        oid.tid => .{ .integer = try readInt(u48, bytes) },
         oid.float4 => .{ .real = @as(f32, @bitCast(try readInt(u32, bytes))) },
         oid.float8 => .{ .real = @bitCast(try readInt(u64, bytes)) },
         oid.boolean => .{ .boolean = try readInt(u8, bytes) != 0 },

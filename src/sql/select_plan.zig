@@ -266,7 +266,12 @@ pub fn planBeside(
 ) PlanError!*const PlanNode {
     const table = targetRef(target.table, target.alias);
     var scan = (try planner.planTableRef(&table)).scan;
-    const key = [_]ColumnRef{.{ .table = target.table, .column = row_key, .col_type = .blob }};
+    const key = [_]ColumnRef{.{
+        .table = target.table,
+        .column = row_key,
+        .col_type = .blob,
+        .is_hidden = true,
+    }};
     const gpa = planner.arena.allocator();
     scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ scan.columns, &key });
     scan.command = command;
@@ -442,7 +447,7 @@ const SelectPlan = struct {
     }
 
     fn starTakes(star: ast.Name, column: ColumnRef) bool {
-        if (isSlot(column.column)) return false;
+        if (column.is_hidden or isSlot(column.column)) return false;
         return std.mem.eql(u8, star.prefix orelse return true, column.table);
     }
 

@@ -110,6 +110,8 @@ const policy_mod = @import("policy.zig");
 const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
 const btree_mod = @import("../storage/btree.zig");
+const hidden_column = @import("hidden_column.zig");
+const Origin = hidden_column.Origin;
 const gin_index_mod = @import("../storage/gin_index.zig");
 const page_mod = @import("../storage/page.zig");
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
@@ -1080,6 +1082,8 @@ const SystemScanOp = struct {
     /// Parts of `snapshot`.
     rows: []const []const Value,
     names: []const []const u8,
+    /// The number of the table if the last of `names` are the hidden columns.
+    hidden_table: ?u32 = null,
     place: usize = 0,
 
     pub fn next(self: *SystemScanOp) ExecError!?Row {
@@ -1090,9 +1094,16 @@ const SystemScanOp = struct {
             for (values[0..count]) |value| value.free(self.gpa);
             self.gpa.free(values);
         }
-        for (values, self.rows[self.place]) |*to, value| {
+        const own = self.rows[self.place];
+        for (values[0..own.len], own) |*to, value| {
             to.* = try value.dupe(self.gpa);
             count += 1;
+        }
+        if (self.hidden_table) |number| {
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key, self.place, .big);
+            const origin: Origin = .{ .key = &key, .header = .{ .transaction = 1, .command = 0 } };
+            @memcpy(values[own.len..], &origin.values(number));
         }
         self.place += 1;
         return .{
@@ -3041,8 +3052,8 @@ pub const Database = struct {
         query: ast_mod.Stmt,
         names: []const []const u8,
     ) EngineError![]const ColumnInfo {
-        const description = try self.describeStatement(arena, query, &.{});
-        const own = description.columns.?;
+        const own = typing.columnsOfQuery(arena, self.typeSource(), &query.select) catch |err|
+            return self.typingError(err);
         if (names.len > own.len) {
             return self.refuse("42601", "", "too many column names were specified", .{});
         }
@@ -3054,6 +3065,7 @@ pub const Database = struct {
                 const text = "column \"{s}\" specified more than once";
                 return self.refuse("42701", name, text, .{name});
             }
+            try self.checkColumnName(name);
             if (from.type.column_type == .record) {
                 const text = "column \"{s}\" has pseudo-type record";
                 return self.refuse("42P16", "", text, .{name});
@@ -3115,7 +3127,7 @@ pub const Database = struct {
         // The query sees what the statements before it in the transaction have done.
         try self.advanceStatement();
         const gpa = arena.allocator();
-        const typed = try self.withSharedTypes(arena, query, try self.needsTypes(query), &.{});
+        const typed = try self.typedQuery(arena, query);
         const ops = try self.allocator.create(OperatorChain);
         ops.* = .{};
         defer ops.deinit(self.allocator);
@@ -3500,16 +3512,8 @@ pub const Database = struct {
         const gpa = self.allocator;
         const op = try gpa.create(SystemScanOp);
         errdefer gpa.destroy(op);
-        const names = try gpa.alloc([]const u8, table.columns.len);
-        var count: usize = 0;
-        errdefer {
-            for (names[0..count]) |name| gpa.free(name);
-            gpa.free(names);
-        }
-        for (names, table.columns) |*name, *column| {
-            name.* = try scanColumn(gpa, scan, column.name);
-            count += 1;
-        }
+        const names = try self.scannedNames(scan, table.columns);
+        errdefer freeNames(gpa, names);
         const snapshot: *Snapshot = try .open(self);
         errdefer snapshot.release();
         op.* = .{
@@ -3517,6 +3521,7 @@ pub const Database = struct {
             .snapshot = snapshot,
             .rows = try snapshot.rowsOf(table.id),
             .names = names,
+            .hidden_table = if (scan.shows_hidden) table.number else null,
         };
         try ops.system_scans.append(gpa, op);
         return op.iterator();
@@ -3761,9 +3766,7 @@ pub const Database = struct {
         };
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
-        const query: ast_mod.Stmt = .{ .select = view_select };
-        const needs_types = try self.needsTypes(query);
-        const typed = try self.withSharedTypes(&view_arena, query, needs_types, &.{});
+        const typed = try self.typedQuery(&view_arena, .{ .select = view_select });
         const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
@@ -4048,21 +4051,15 @@ pub const Database = struct {
         // Build default values for columns (needed when old rows have fewer columns than schema)
         const col_defaults = try self.columnDefaults(table_info);
 
-        // Build column names for the scan
-        const col_names = self.allocator.alloc(
-            []const u8,
-            table_info.columns.len,
-        ) catch return EngineError.OutOfMemory;
-        for (table_info.columns, 0..) |col, i| {
-            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
-                return EngineError.OutOfMemory;
-        }
+        const col_names = try self.scannedNames(scan, table_info.columns);
+        const hidden_table = try self.hiddenTable(scan);
 
         const scan_op = self.allocator.create(ScanOp) catch return EngineError.OutOfMemory;
         const data_root = table_info.data_root_page_id;
         scan_op.* = ScanOp.init(self.allocator, self.pages, data_root, col_names);
         scan_op.col_defaults = col_defaults;
         scan_op.needed = try self.neededColumns(scan, table_info, ops);
+        scan_op.hidden_table = hidden_table;
         // TABLESAMPLE: configure probabilistic row sampling
         if (scan.tablesample) |ts| {
             scan_op.sample_pct = ts.percent;
@@ -4193,7 +4190,8 @@ pub const Database = struct {
     ) EngineError!?RowIterator {
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
-        if (table.indexes.len == 0 or table.is_filled == false) return null;
+        if (table.is_filled == false) return null;
+        if (table.indexes.len == 0 and !scan.shows_hidden) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var condition: index_lookup.Condition = try .read(
@@ -4204,6 +4202,9 @@ pub const Database = struct {
             predicate,
             ops.outer_row,
         );
+        if (try self.buildPlacedRows(scan, &table, &condition, ops)) |rows| {
+            return try self.filterRows(try self.insideOuterRow(rows, ops), predicate.?, ops);
+        }
         const name = scan.name();
         condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
         const search = try self.findRows(&condition);
@@ -4229,6 +4230,21 @@ pub const Database = struct {
         const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
         if (found.is_exact) return readable;
         return try self.filterRows(try self.insideOuterRow(readable, ops), predicate.?, ops);
+    }
+
+    /// The rows whose places a condition names, or null if it names none.
+    fn buildPlacedRows(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        condition: *index_lookup.Condition,
+        ops: *OperatorChain,
+    ) EngineError!?RowIterator {
+        if (!scan.shows_hidden) return null;
+        const found = try index_search.findPlaces(self.allocator, condition) orelse return null;
+        errdefer self.allocator.free(found);
+        const rows = try self.buildFoundRows(scan, table, found, ops);
+        return if (try self.hasPolicies(scan)) try self.readableRows(scan, rows, ops) else rows;
     }
 
     /// The best search for a condition. If it is not a good one, the queries behind IN run first:
@@ -4358,13 +4374,14 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const gpa = self.allocator;
-        const names = try self.scannedNames(scan, table);
+        const names = try self.scannedNames(scan, table.columns);
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
         if (try self.hasPolicies(scan)) ops.needed = null; // They can read other columns too.
         const needed = try self.neededColumns(scan, table, ops);
         errdefer if (needed) |columns| gpa.free(columns);
+        const hidden_table = try self.hiddenTable(scan);
         const rows = try gpa.create(IndexScanOp);
         errdefer gpa.destroy(rows);
         rows.* = try .init(
@@ -4378,6 +4395,7 @@ pub const Database = struct {
         // Rows can have fewer columns than the table has now.
         rows.col_defaults = defaults;
         rows.needed = needed;
+        rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
         ops.index_scan = rows;
         self.index_scan_count += 1;
@@ -4388,15 +4406,33 @@ pub const Database = struct {
     fn scannedNames(
         self: *Database,
         scan: PlanNode.Scan,
-        table: *const TableInfo,
+        columns: []const catalog_mod.ColumnInfo,
     ) EngineError![]const []const u8 {
-        const names = try self.allocator.alloc([]const u8, table.columns.len);
+        const own_count = columns.len;
+        const hidden: []const []const u8 = if (scan.shows_hidden) &hidden_column.names else &.{};
+        const names = try self.allocator.alloc([]const u8, own_count + hidden.len);
         @memset(names, "");
         errdefer freeNames(self.allocator, names);
-        for (names, table.columns) |*name, *column| {
+        for (names[0..own_count], columns) |*name, *column| {
             name.* = try scanColumn(self.allocator, scan, column.name);
         }
+        for (names[own_count..], hidden) |*name, column| {
+            name.* = try scanColumn(self.allocator, scan, column);
+        }
         return names;
+    }
+
+    /// The number of the table for the hidden columns of a scan. Null if it has none.
+    fn hiddenTable(self: *Database, scan: PlanNode.Scan) EngineError!?u32 {
+        return if (scan.shows_hidden) try self.numberOfTable(scan.table) else null;
+    }
+
+    /// The number that the catalog of PostgreSQL has for a table.
+    pub fn numberOfTable(self: *Database, name: []const u8) EngineError!u32 {
+        const snapshot: *Snapshot = try .open(self);
+        defer snapshot.release();
+        const found = snapshot.findRelation(name) orelse return EngineError.TableNotFound;
+        return found.number;
     }
 
     /// The rows that indexes find that list what is in the values, or null. They can be more than
@@ -4420,15 +4456,30 @@ pub const Database = struct {
             return null;
         }
 
-        const names = try self.scannedNames(scan, table);
+        const rows = try self.buildFoundRows(scan, table, found, ops);
+        ops.gin_index_scan.?.index_root_page_id = search.firstIndex();
+        return rows;
+    }
+
+    /// The rows of a table with some keys, which belong to the result.
+    fn buildFoundRows(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        found: []const table_index.RowKey,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        const names = try self.scannedNames(scan, table.columns);
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
+        const hidden_table = try self.hiddenTable(scan);
         const rows = try gpa.create(executor_mod.GinIndexScanOp);
         rows.* = .init(gpa, self.pages, table.data_root_page_id, found, names);
-        rows.index_root_page_id = search.firstIndex();
         // Rows can have fewer columns than the table has now.
         rows.col_defaults = defaults;
+        rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
         ops.gin_index_scan = rows;
         return rows.iterator();
@@ -4546,14 +4597,7 @@ pub const Database = struct {
         ops.bitmap_or_ops.append(self.allocator, or_op) catch return null;
 
         // Build column names for the scan
-        const col_names = self.allocator.alloc(
-            []const u8,
-            table_info.columns.len,
-        ) catch return null;
-        for (table_info.columns, 0..) |col, i| {
-            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
-                return null;
-        }
+        const col_names = self.scannedNames(scan, table_info.columns) catch return null;
 
         // Create BitmapHeapScanOp as the root operator
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
@@ -4565,6 +4609,7 @@ pub const Database = struct {
             col_names,
         );
         heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
+        heap_op.hidden_table = self.hiddenTable(scan) catch return null;
         heap_op.reader = self.rowReader();
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
@@ -4619,14 +4664,7 @@ pub const Database = struct {
         ops.bitmap_and_ops.append(self.allocator, and_op) catch return null;
 
         // Build column names for the scan
-        const col_names = self.allocator.alloc(
-            []const u8,
-            table_info.columns.len,
-        ) catch return null;
-        for (table_info.columns, 0..) |col, i| {
-            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
-                return null;
-        }
+        const col_names = self.scannedNames(scan, table_info.columns) catch return null;
 
         // Create BitmapHeapScanOp as the root operator
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
@@ -4638,6 +4676,7 @@ pub const Database = struct {
             col_names,
         );
         heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
+        heap_op.hidden_table = self.hiddenTable(scan) catch return null;
         heap_op.reader = self.rowReader();
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
@@ -4996,6 +5035,10 @@ pub const Database = struct {
         table: catalog_mod.TableInfo,
         /// The names of the columns of `table`.
         names: []const []const u8,
+        /// What a statement can read of a row: `names`, and the hidden columns if it names one.
+        shown_names: []const []const u8,
+        /// The number of the table if `shown_names` has the hidden columns.
+        hidden_table: ?u32 = null,
         /// The table or the view that the statement names.
         named: []const u8,
         /// The view that the statement names, or null if it names the table.
@@ -5019,6 +5062,14 @@ pub const Database = struct {
         overriding: ast_mod.Overriding = .nothing,
         /// Sees the rows that were there before the statement.
         reader: stored_row.Reader,
+
+        /// Lets the statement read the hidden columns. A view does not have them.
+        pub fn showHidden(self: *WriteTarget, db: *Database, arena: Allocator) EngineError!void {
+            if (self.view != null) return;
+            self.hidden_table = try db.numberOfTable(self.table.name);
+            const lists = [_][]const []const u8{ self.names, &hidden_column.names };
+            self.shown_names = try std.mem.concat(arena, []const u8, &lists);
+        }
 
         /// Whether a value that the statement has for a column counts.
         pub fn takesValueOf(self: *const WriteTarget, place: u16) bool {
@@ -5109,6 +5160,7 @@ pub const Database = struct {
         return .{
             .table = table,
             .names = names,
+            .shown_names = names,
             .named = name,
             .view = view,
             .columns = try targetColumns(arena.allocator(), &table, view),
@@ -5348,12 +5400,13 @@ pub const Database = struct {
         target: *const WriteTarget,
         predicate: ?*const ast_mod.Expr,
         values: []const Value,
+        origin: *const Origin,
     ) EngineError!bool {
         const table_row = borrowedRow(arena, target.names, values);
         for (target.conditions) |condition| {
             if (!try self.isTrue(arena, condition, &table_row)) return false;
         }
-        const row = try self.namedRow(arena, target, values);
+        const row = try self.namedRow(arena, target, values, origin);
         return self.isTrue(arena, predicate orelse return true, &row);
     }
 
@@ -5370,8 +5423,16 @@ pub const Database = struct {
         arena: Allocator,
         target: *const WriteTarget,
         values: []const Value,
+        /// Null for a row that is in no table.
+        origin: ?*const Origin,
     ) EngineError!Row {
         var table_row = borrowedRow(arena, target.names, values);
+        if (target.hidden_table) |number| {
+            const none: [hidden_column.count]Value = @splat(.null_value);
+            const hidden = if (origin) |known| known.values(number) else none;
+            const shown = try std.mem.concat(arena, Value, &.{ values, &hidden });
+            table_row = borrowedRow(arena, target.shown_names, shown);
+        }
         if (target.view == null) {
             table_row.outer = target.scope;
             return table_row;
@@ -6222,7 +6283,9 @@ pub const Database = struct {
         const old_row = readRow(gpa, table, old_data) catch return EngineError.StorageError;
         self.pages.source = outer;
         defer self.pages.source = now;
-        const both = try self.conflictRow(gpa, target, old_row.values, excluded);
+        const old_header = stored_row.split(old_data).header;
+        const origin: Origin = .{ .key = row_key, .header = old_header };
+        const both = try self.conflictRow(gpa, target, old_row.values, &origin, excluded);
         if (on_conflict.where) |condition| {
             if (!try self.isTrue(gpa, condition, &both)) return null;
         }
@@ -6263,10 +6326,11 @@ pub const Database = struct {
         arena: Allocator,
         target: *const WriteTarget,
         existing: []const Value,
+        origin: *const Origin,
         excluded: []const Value,
     ) EngineError!Row {
-        const old_row = try self.namedRow(arena, target, existing);
-        const new_row = try self.namedRow(arena, target, excluded);
+        const old_row = try self.namedRow(arena, target, existing, origin);
+        const new_row = try self.namedRow(arena, target, excluded, null);
         const names = try arena.alloc([]const u8, old_row.columns.len * 2);
         @memcpy(names[0..old_row.columns.len], old_row.columns);
         for (names[old_row.columns.len..], new_row.columns) |*name, column| {
@@ -6375,6 +6439,10 @@ pub const Database = struct {
             data: []const u8,
             /// One for each column.
             values: []const Value,
+
+            pub fn origin(self: *const StoredEntry) Origin {
+                return .{ .key = self.key, .header = stored_row.split(self.data).header };
+            }
 
             pub fn dupe(self: StoredEntry, gpa: Allocator) Allocator.Error!StoredEntry {
                 const values = try gpa.alloc(Value, self.values.len);
@@ -6490,6 +6558,19 @@ pub const Database = struct {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var parts: index_lookup.Condition = try .read(self, &arena, table, name, condition, outer);
+        if (try index_search.findPlaces(arena.allocator(), &parts)) |places| {
+            const keys = try self.allocator.alloc([]u8, places.len);
+            var count: usize = 0;
+            errdefer {
+                for (keys[0..count]) |key| self.allocator.free(key);
+                self.allocator.free(keys);
+            }
+            for (keys, places) |*key, *place| {
+                key.* = try self.allocator.dupe(u8, place);
+                count += 1;
+            }
+            return keys;
+        }
         const search = try self.findRows(&parts) orelse return null;
         if (!try self.isWorthIt(table, &search)) return null;
         return table_index.readRowKeys(
@@ -7400,6 +7481,13 @@ pub const Database = struct {
         return err;
     }
 
+    /// Refuses a name that every table has for a column already.
+    pub fn checkColumnName(self: *Database, name: []const u8) EngineError!void {
+        if (hidden_column.Column.named(name) == null) return;
+        const text = "column name \"{s}\" conflicts with a system column name";
+        return self.refuse("42701", name, text, .{name});
+    }
+
     pub fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" already exists";
         return self.refuse("42701", name, text, .{ name, schema_mod.ownName(table) });
@@ -8011,6 +8099,14 @@ pub const Database = struct {
         };
         const known: typing.Known = .{ .parameters = own };
         return typing.shareTypes(arena, self.typeSource(), stmt, known, needs_types) catch |err|
+            return self.typingError(err);
+    }
+
+    /// The query of a view or of a new table.
+    fn typedQuery(self: *Database, arena: *AstArena, query: ast_mod.Stmt) EngineError!ast_mod.Stmt {
+        const needs_types = try self.needsTypes(query);
+        const known: typing.Known = .{ .shows_names = false };
+        return typing.shareTypes(arena, self.typeSource(), query, known, needs_types) catch |err|
             return self.typingError(err);
     }
 
