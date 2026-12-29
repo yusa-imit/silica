@@ -61,6 +61,8 @@ fn placeOf(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!?Place {
             try schema.checkThere(db, name);
             return .{ .kind = .schema, .name = name };
         },
+        // A file has only one, and it has any name that a client connects with.
+        .database => return .{ .kind = .database, .name = privilege.own_name },
         .function, .procedure, .routine => {
             if (!try routine.isThere(db, stmt)) return null;
             return .{ .kind = .function, .name = name };

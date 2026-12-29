@@ -97,6 +97,7 @@ pub const Kind = union(enum) {
     trigger,
     function,
     function_arguments,
+    function_identity,
     function_result,
     is_visible,
     description,
@@ -295,7 +296,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_get_expr", call(.stored_text, &.{ plain_text, number_oid, boolean }, 2, plain_text) },
     .{ "pg_get_function_arg_default", absent },
     .{ "pg_get_function_arguments", definition(.function_arguments) },
-    .{ "pg_get_function_identity_arguments", definition(.function_arguments) },
+    .{ "pg_get_function_identity_arguments", definition(.function_identity) },
     .{ "pg_get_function_result", definition(.function_result) },
     .{ "pg_get_function_sqlbody", absent },
     .{ "pg_get_functiondef", definition(.function) },
@@ -390,6 +391,21 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
 pub fn find(name: []const u8) ?*const Function {
     const place = functions.getIndex(name) orelse return null;
     return &functions.kvs.values[place];
+}
+
+/// The function that finds the object with a name, for a type such as `regclass`.
+pub fn inputFunction(target: Target) ?[]const u8 {
+    if (target.column_type != .integer) return null;
+    return switch (target.objectType() orelse return null) {
+        .oid, .xid, .cid => null,
+        .tid => "tidin",
+        .regclass => "regclassin",
+        .regnamespace => "regnamespacein",
+        .regproc => "regprocin",
+        .regprocedure => "regprocedurein",
+        .regrole => "regrolein",
+        .regtype => "regtypein",
+    };
 }
 
 /// The function that gives the text of a value whose type has another one than its number, or null.
@@ -775,9 +791,13 @@ pub const Call = struct {
             .advisory, .session_number, .client, .ask, .sleep, .trigger_depth => unreachable,
             // The tables of the system have expressions as they are written.
             .stored_text => return self.arguments[0],
-            .constraint, .trigger, .function, .function_arguments, .function_result => {
-                return self.definitionOf(kind);
-            },
+            .constraint,
+            .trigger,
+            .function,
+            .function_arguments,
+            .function_identity,
+            .function_result,
+            => return self.definitionOf(kind),
             .index => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 if (found.kind != .index) return .null_value;
@@ -793,13 +813,16 @@ pub const Call = struct {
             .view => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 switch (found.kind) {
-                    .view => |view| try system_text.writeView(out, &view.info),
+                    .view => |view| try system_text.writeView(out, snapshot, &view.info),
                     .table => |table| {
                         const own = &self.db.catalog;
                         const name = table.name;
                         const query = own.getEntry(self.arena, .materialized_view, name) catch |err|
                             return evalError(self.db, Database.catalogError(err));
-                        try system_text.writeQuery(out, query orelse return .null_value);
+                        const names = try self.arena.alloc([]const u8, table.columns.len);
+                        for (names, table.columns) |*to, *column| to.* = column.name;
+                        const sql = query orelse return .null_value;
+                        try system_text.writeQuery(out, snapshot, sql, names);
                     },
                     .system_view => |view| try out.print(" {s};", .{view.query}),
                     else => return .null_value,
@@ -1088,9 +1111,12 @@ pub const Call = struct {
         const function = placed.info;
         switch (kind) {
             .function => try system_text.writeFunction(out, snapshot, placed),
-            .function_arguments => {
+            .function_arguments, .function_identity => {
                 const own_kind = system_text.kindOf(function);
-                try system_text.writeParameters(out, snapshot, function.declared, own_kind);
+                const defaults: system_text.Defaults =
+                    if (kind == .function_identity) .left_out else .written;
+                const all = function.declared;
+                try system_text.writeParameters(out, snapshot, all, own_kind, defaults);
             },
             .function_result => {
                 if (function.is_procedure) return .null_value;

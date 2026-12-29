@@ -238,6 +238,18 @@ pub fn findFunction(catalog: *Catalog, full: []const u8) !?*const Function {
     return if (name.isIn(schemaIn(entry))) place.function else null;
 }
 
+/// The schema of an extension that the database has, or null. The caller owns it.
+pub fn schemaNamed(catalog: *Catalog, gpa: Allocator, name: []const u8) !?[]const u8 {
+    const entry = try catalog.getEntry(catalog.allocator, .extension, name) orelse return null;
+    defer catalog.allocator.free(entry);
+    return try gpa.dupe(u8, schemaIn(entry));
+}
+
+/// The extension that has a function with this name.
+pub fn ofFunction(name: []const u8) ?*const Extension {
+    return (places.get(name) orelse return null).extension;
+}
+
 /// The type with this name in the catalog, if the database has its extension. A name without a
 /// schema finds it wherever it is, as an operator of an extension.
 pub fn findType(catalog: *Catalog, full: []const u8) !?ast.DataType {
@@ -415,8 +427,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has citext, pg_trgm, pgcrypto and uuid-ossp, and PL/pgSQL " ++
-            "without one.";
+        const others = "Silica has btree_gist, citext, pg_trgm, pgcrypto, unaccent and " ++
+            "uuid-ossp, and PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };

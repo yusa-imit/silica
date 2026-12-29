@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`pg_dump` works with the server**, and so do `pg_dumpall` and `pg_restore`: the first way to make a backup without
+  stopping the server. A dump that is loaded into a new file gives the same dump again, and PostgreSQL 16 loads it too.
+  All options work but `pg_dump -j`. See [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
+- **A sequence can be read** like a table: `SELECT last_value, is_called FROM orders_id_seq`.
+- `DEFAULT` as the value of a generated column, in INSERT, UPDATE, ON CONFLICT and MERGE.
+- `pg_authid`, `pg_shadow` and `pg_group`, and the rows of `pg_rewrite`, `pg_init_privs` and of `pg_depend` for what
+  views, defaults, checks, indexes, policies and functions read.
+- `ALTER DATABASE name OWNER TO role`.
 - **Privileges count**: a role that has logged in with a password may do what GRANT has given it, and everything with
   what it has made. Anything else is an error with the texts of PostgreSQL and the SQLSTATE 42501. `SET ROLE` and `SET
   SESSION AUTHORIZATION` take another role. The library, the shell and a server without `--auth` have the user `silica`,

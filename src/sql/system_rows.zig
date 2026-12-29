@@ -22,6 +22,8 @@ const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
 const Network = @import("network.zig").Network;
+const path_text = @import("path_text.zig");
+const Shown = path_text.Shown;
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
@@ -33,6 +35,7 @@ const Counter = system_catalog.Counter;
 const Relation = system_catalog.Relation;
 const Schema = system_catalog.Schema;
 const Snapshot = system_catalog.Snapshot;
+const system_dependency = @import("system_dependency.zig");
 const system_operators = @import("system_operators.zig");
 const system_tables = @import("system_tables.zig");
 const Id = system_tables.Id;
@@ -81,7 +84,10 @@ const Rows = struct {
             .pg_prepared_statements => try self.addPreparedStatements(),
             .pg_proc => try self.addFunctions(),
             .pg_range => try self.addRanges(),
-            .pg_roles => try self.addRoles(),
+            .pg_init_privs => try self.addFirstPrivileges(),
+            .pg_rewrite => try self.addRules(),
+            .pg_authid => try self.addRoles(.pg_authid),
+            .pg_roles => try self.addRoles(.pg_roles),
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
             .pg_stat_activity => try self.addSessions(),
@@ -99,25 +105,38 @@ const Rows = struct {
             .pg_trigger => try self.addTriggers(),
             .pg_type => try self.addTypes(),
             // There are no such objects here.
+            .pg_aggregate,
+            .pg_amop,
+            .pg_amproc,
             .pg_cast,
             .pg_conversion,
+            .pg_db_role_setting,
             .pg_event_trigger,
             .pg_foreign_data_wrapper,
             .pg_foreign_server,
             .pg_foreign_table,
             .pg_inherits,
+            .pg_largeobject,
+            .pg_largeobject_metadata,
             .pg_operator,
             .pg_partitioned_table,
             .pg_publication,
             .pg_publication_namespace,
             .pg_publication_rel,
-            .pg_rewrite,
+            .pg_seclabel,
+            .pg_shdepend,
             .pg_shdescription,
+            .pg_shseclabel,
             .pg_statistic_ext,
+            .pg_subscription,
+            .pg_subscription_rel,
+            .pg_transform,
             .pg_ts_config,
+            .pg_ts_config_map,
             .pg_ts_dict,
             .pg_ts_parser,
             .pg_ts_template,
+            .pg_user_mapping,
             => {},
         }
     }
@@ -503,7 +522,7 @@ const Rows = struct {
                 .indclass = classes,
                 .indoption = options,
                 .indexprs = if (index.expressions.len > 0)
-                    try std.mem.join(self.arena, ", ", index.expressions)
+                    try self.expressionsOf(index)
                 else
                     null,
                 .indpred = try self.conditionOf(index),
@@ -511,10 +530,19 @@ const Rows = struct {
         }
     }
 
+    fn expressionsOf(self: *Rows, index: *const catalog.IndexInfo) Allocator.Error![]const u8 {
+        const texts = try self.arena.dupe([]const u8, index.expressions);
+        for (texts) |*text| {
+            text.* = try path_text.of(self.snapshot, self.arena, text.*, .expression);
+        }
+        return std.mem.join(self.arena, ", ", texts);
+    }
+
     fn conditionOf(self: *Rows, index: *const catalog.IndexInfo) Allocator.Error!?[]const u8 {
         if (index.condition.len == 0) return null;
         var text: std.Io.Writer.Allocating = .init(self.arena);
-        system_text.writeCondition(&text.writer, index.condition) catch return error.OutOfMemory;
+        const shown: Shown = .{ .snapshot = self.snapshot, .sql = index.condition };
+        system_text.writeCondition(&text.writer, shown, false) catch return error.OutOfMemory;
         return text.written();
     }
 
@@ -736,6 +764,44 @@ const Rows = struct {
             },
             else => {},
         };
+        for (try system_dependency.list(self.snapshot, self.arena)) |*dependency| {
+            try self.add(.pg_depend, .{
+                .classid = numberOfTable(dependency.object.class),
+                .objid = dependency.object.number,
+                .objsubid = dependency.column,
+                .refclassid = numberOfTable(dependency.needs.class),
+                .refobjid = dependency.needs.number,
+                .refobjsubid = dependency.needs_column,
+                .deptype = switch (dependency.kind) {
+                    .normal => "n",
+                    .automatic => "a",
+                    .internal => "i",
+                    .extension => "e",
+                },
+            });
+        }
+    }
+
+    /// Each view has one rule, which is its query.
+    fn addRules(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            const is_view = switch (relation.kind) {
+                .view => true,
+                .table => |table| table.isView(),
+                else => false,
+            };
+            if (!is_view) continue;
+            try self.add(.pg_rewrite, .{
+                .oid = (try system_dependency.ruleOf(self.snapshot, relation.name)).number,
+                .rulename = "_RETURN",
+                .ev_class = relation.number,
+                .ev_type = "1",
+                .ev_enabled = "O",
+                .is_instead = true,
+                .ev_qual = "<>",
+                .ev_action = "<>",
+            });
+        }
     }
 
     // ── Comments ──
@@ -767,6 +833,11 @@ const Rows = struct {
             const table: Id, const number = try self.placeOf(&described) orelse continue;
             const text = try own_catalog.descriptionOf(self.arena, &described) orelse continue;
             try self.addDescription(table, number, 0, text);
+        }
+        const public: Catalog.Described = .{ .kind = .schema, .name = "public" };
+        if (try own_catalog.descriptionOf(self.arena, &public) == null) {
+            const text = "standard public schema";
+            try self.addDescription(.pg_namespace, @backingInt(Schema.public), 0, text);
         }
         for (&extension_mod.all) |*extension| {
             if (!try extension_mod.isThere(own_catalog, extension)) continue;
@@ -1254,21 +1325,24 @@ const Rows = struct {
                     },
                     .polpermissive = info.policy_type == .permissive,
                     .polroles = roles,
-                    .polqual = info.using_expr,
-                    .polwithcheck = info.with_check_expr,
+                    .polqual = try self.shownText(info.using_expr),
+                    .polwithcheck = try self.shownText(info.with_check_expr),
                 });
             }
         }
     }
 
-    fn copyOf(self: *Rows, text: ?[]const u8) Allocator.Error!?[]const u8 {
-        return if (text) |found| try self.arena.dupe(u8, found) else null;
+    fn shownText(self: *Rows, sql: ?[]const u8) Allocator.Error!?[]const u8 {
+        return try path_text.of(self.snapshot, self.arena, sql orelse return null, .expression);
     }
 
     // ── Roles ──
 
-    fn addRoles(self: *Rows) !void {
-        try self.add(.pg_roles, .{
+    /// `pg_authid` has the stored passwords, and only a superuser reads it.
+    fn addRoles(self: *Rows, comptime table: Id) !void {
+        const shows_passwords = table == .pg_authid;
+        const own_password = if (shows_passwords) try self.ownPassword() else "********";
+        try self.add(table, .{
             .rolname = system_catalog.own_name,
             .rolsuper = true,
             .rolinherit = true,
@@ -1277,12 +1351,12 @@ const Rows = struct {
             .rolcanlogin = true,
             .rolreplication = true,
             .rolconnlimit = -1,
-            .rolpassword = "********",
+            .rolpassword = own_password,
             .rolbypassrls = true,
             .oid = system_catalog.owner,
         });
         const roles = &self.snapshot.roles;
-        for (roles.keys(), roles.values()) |number, *role| try self.add(.pg_roles, .{
+        for (roles.keys(), roles.values()) |number, *role| try self.add(table, .{
             .rolname = role.name,
             .rolsuper = role.superuser,
             .rolinherit = role.inherit,
@@ -1291,11 +1365,18 @@ const Rows = struct {
             .rolcanlogin = role.login,
             .rolreplication = role.replication,
             .rolconnlimit = role.connection_limit,
-            .rolpassword = "********",
+            .rolpassword = if (shows_passwords) role.password else "********",
             .rolvaliduntil = try self.endOf(role),
             .rolbypassrls = role.bypassrls,
             .oid = number,
         });
+    }
+
+    fn ownPassword(self: *Rows) !?[]const u8 {
+        const own_catalog = &self.snapshot.catalog;
+        // It is there only for its password.
+        if (!try own_catalog.roleExists(system_catalog.own_name)) return null;
+        return (try own_catalog.getRole(system_catalog.own_name)).password;
     }
 
     /// The moment from which a password is not good any more.
@@ -1339,6 +1420,21 @@ const Rows = struct {
         });
     }
 
+    /// What the schemas allow in a new database. pg_dump writes only what differs from it.
+    fn addFirstPrivileges(self: *Rows) !void {
+        for ([_]Schema{ .pg_catalog, .public }) |schema| {
+            const place: privilege.Place = .{ .kind = .schema, .name = @tagName(schema) };
+            const list: privilege.List =
+                try .initialOf(self.arena, &place, privilege.own_name);
+            try self.add(.pg_init_privs, .{
+                .objoid = @backingInt(schema),
+                .classoid = numberOfTable(.pg_namespace),
+                .privtype = "i",
+                .initprivs = try list.texts(self.arena),
+            });
+        }
+    }
+
     fn addDefaultPrivileges(self: *Rows) !void {
         for (try default_privilege.all(self.snapshot.db, self.arena)) |*known| {
             const letter = try self.arena.dupe(u8, &.{default_privilege.letterOf(known.kind)});
@@ -1360,7 +1456,7 @@ const Rows = struct {
         try self.add(.pg_database, .{
             .oid = system_catalog.database_number,
             .datname = system_catalog.own_name,
-            .datdba = system_catalog.owner,
+            .datdba = try self.ownerOf(.database, system_catalog.own_name),
             .encoding = utf8,
             .datlocprovider = "c",
             .datallowconn = true,

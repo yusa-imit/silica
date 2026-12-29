@@ -158,9 +158,7 @@ sudo systemctl status silica
 ```
 /var/lib/silica/           # Data directory
 ├── silica.db              # Main database file
-├── silica.db-wal/         # Write-Ahead Log: belongs to silica.db, never delete it alone
-├── base/                  # Tablespaces (future)
-└── pg_wal/                # WAL archive (for PITR)
+└── silica.db-wal/         # Write-Ahead Log: belongs to silica.db, never delete it alone
 
 /etc/silica/
 └── silica.conf            # Configuration file
@@ -173,84 +171,73 @@ sudo systemctl status silica
 
 ## Backup & Restore
 
-### Backup Strategies
+There are three ways, and a file system copy of a running database is none of them: its last commits
+are in the log next to the file, so such a copy misses changes and can be damaged.
 
-#### 1. Logical Backup (SQL Dump)
+| | The server runs | The result | Read by |
+|---|---|---|---|
+| `pg_dump` | yes | SQL text, or an archive for `pg_restore` | every later version of Silica, and PostgreSQL |
+| `.dump` of the shell | no | SQL text | every later version of Silica |
+| `.backup` of the shell, `Database.backup` of the library | no | a database file | Silica |
 
-**Advantages:**
-- Human-readable SQL format
-- Cross-version compatible
-- Selective table backup
-- Portable across platforms
+### pg_dump: a Backup of a Running Server
 
-**Disadvantages:**
-- Slower for large databases
-- Requires more disk space (text format)
-- No point-in-time recovery
-
-**Perform logical backup:**
+The programs of PostgreSQL work with the server: `pg_dump`, `pg_dumpall` and `pg_restore`, tested with
+those of PostgreSQL 16. All rows are of the moment at which `pg_dump` begins, and nobody has to wait.
 
 ```bash
-# Full database dump
-silica-dump -h localhost -p 5433 mydb > backup.sql
+# The whole database as SQL text
+pg_dump -h localhost -p 5433 -U silica silica > backup.sql
 
-# Specific tables
-silica-dump -h localhost -p 5433 mydb -t users -t orders > partial.sql
+# Compressed, for pg_restore, which can take parts out of it
+pg_dump -h localhost -p 5433 -U silica -Fc -f backup.dump silica
 
-# Compressed backup
-silica-dump -h localhost -p 5433 mydb | gzip > backup.sql.gz
+# Some tables, or no rows
+pg_dump -h localhost -p 5433 -U silica -t users -t orders silica > partial.sql
+pg_dump -h localhost -p 5433 -U silica --schema-only silica > schema.sql
 ```
 
-**Restore from dump:**
+A file of Silica is one database, so its name does not matter. The roles are not part of a dump of a
+database. `pg_dumpall` writes them, with their passwords in the form in which the server stores them:
 
 ```bash
-# Restore to existing database
-psql -h localhost -p 5433 mydb < backup.sql
-
-# Create new database and restore
-createdb -h localhost -p 5433 mydb_restored
-psql -h localhost -p 5433 mydb_restored < backup.sql
-
-# From compressed backup
-gunzip < backup.sql.gz | psql -h localhost -p 5433 mydb
+pg_dumpall -h localhost -p 5433 -U silica --roles-only > roles.sql
 ```
 
-#### 2. Physical Backup (File Copy)
-
-**Advantages:**
-- Fastest backup method
-- Binary-level consistency
-- Minimal overhead
-- Supports point-in-time recovery
-
-**Disadvantages:**
-- Platform-specific
-- Requires downtime or careful coordination
-- Larger backup size (includes indexes)
-
-**Cold backup (database offline):**
+**Load it into an empty database**, with a server or without:
 
 ```bash
-# Stop database server
-sudo systemctl stop silica
+silica server --port 5434 restored.db &
+psql -h localhost -p 5434 -U silica -f roles.sql silica
+psql -h localhost -p 5434 -U silica -v ON_ERROR_STOP=1 -f backup.sql silica
 
-# Copy data directory
-sudo cp -r /var/lib/silica /backup/silica-$(date +%Y%m%d-%H%M%S)
+# Or the archive, with three connections
+pg_restore -h localhost -p 5434 -U silica -j 3 -d silica backup.dump
 
-# Restart database server
-sudo systemctl start silica
+# Or without a server
+cat roles.sql backup.sql | silica restored.db
 ```
 
-**Hot backup (database online):**
+The roles come first, because the dump gives them their tables and privileges. There is one error, which
+is right: `role "silica" already exists`.
 
-Do not copy the files of a running server with `cp` or `rsync`: the copy misses changes and can be
-damaged. A program that embeds Silica makes a copy with `Database.backup(path)`, and the shell with
-`.backup FILENAME`. The server has no command for this yet, and the shell cannot open the file while
-the server has it. Stop the server and use a cold backup.
+What to know:
 
-**SQL dump:**
+- With `--auth`, the role has to be `silica` or another superuser. Others may not read everything, and
+  `pg_dump` ends with an error when it meets a table that it may not read.
+- `ANALYZE` after loading: the numbers for the planner are not in a dump.
+- PostgreSQL 16 loads the files too. An operator of an extension in a view or in an index, such as `%`
+  of pg_trgm, has no schema in the text. Silica finds it, and PostgreSQL does not.
+- `pg_dump -j`, with several connections, is an error: the server cannot give its snapshot to another
+  connection. `pg_restore -j` works.
+- These are taken by Silica but not kept, so they are not in the dump: `FORCE ROW LEVEL SECURITY`,
+  `COLLATE` of a column, `WITH (fillfactor = ...)`, the `CACHE` of a sequence, and `UNLOGGED`.
+- To be sure of a backup, load it into a new file and look for other errors. There should be none.
 
-The shell writes a database as SQL text, which another version of Silica can load:
+### .dump and .backup: a Database Without a Server
+
+One process at a time can have the file, so stop the server first. Then the shell writes the database as
+SQL text:
 
 ```bash
 printf '.output backup.sql\n.dump\n' | silica my.db
@@ -262,101 +249,45 @@ an older version can have values of another type than their column, and a dump d
 `SELECT * FROM t WHERE typeof(a) <> 'integer'` finds them. Set the passwords of roles again after
 loading, because they are not in the dump.
 
+`.backup FILENAME` writes a new database file, which is faster. A program that embeds Silica makes such a
+copy with `Database.backup(path)` while it goes on.
+
+To copy the files themselves, stop the server and take both: `my.db` and the directory `my.db-wal`.
+
 To put a copy back, delete the `-wal` directory next to the old database together with the database.
 After a crash it is still there. Silica sets the log of another database aside, but do not rely on it.
 
-### Continuous Archiving & Point-in-Time Recovery (PITR)
+### What There Is Not
 
-**Configuration** (`silica.conf`):
+A backup is the database at one moment. The log cannot be kept to go back to any other moment
+(point-in-time recovery, `archive_command`), so what was written after the last backup is lost with the
+disk. Three servers keep the data on three machines, which helps against a broken disk and not against a
+wrong `DELETE`: make backups there too.
 
-```ini
-# Enable WAL archiving
-wal_level = replica
-archive_mode = on
-archive_command = 'cp %p /backup/wal_archive/%f'
-```
-
-**Recovery procedure:**
-
-1. **Restore base backup:**
-
-```bash
-# Stop database
-sudo systemctl stop silica
-
-# Remove current data directory
-sudo rm -rf /var/lib/silica/*
-
-# Restore base backup
-sudo cp -r /backup/silica-base/* /var/lib/silica/
-
-# Create recovery.conf
-cat > /var/lib/silica/recovery.conf << EOF
-restore_command = 'cp /backup/wal_archive/%f %p'
-recovery_target_time = '2026-03-25 10:30:00'
-EOF
-```
-
-2. **Start database in recovery mode:**
-
-```bash
-# Silica will apply WAL files until target time
-sudo systemctl start silica
-
-# Monitor recovery
-tail -f /var/log/silica/silica.log
-```
-
-3. **Promote to production:**
-
-```bash
-# Once recovery completes, database auto-promotes
-# Verify with:
-psql -h localhost -p 5433 -c "SELECT pg_is_in_recovery();"
-# Should return: f (false)
-```
-
-### Backup Schedule Recommendations
-
-| Database Size | Backup Type | Frequency | Retention |
-|---------------|-------------|-----------|-----------|
-| < 10 GB | Logical | Daily | 7 days |
-| 10-100 GB | Physical | Daily | 14 days |
-| 100+ GB | Physical + PITR | Hourly WAL archiving, daily base backup | 30 days |
-
-**Automated backup script:**
+### A Backup Every Night
 
 ```bash
 #!/bin/bash
 # /usr/local/bin/silica-backup.sh
+set -euo pipefail
 
-DATE=$(date +%Y%m%d-%H%M%S)
-BACKUP_DIR="/backup/silica"
-DB_HOST="localhost"
-DB_PORT="5433"
-DB_NAME="mydb"
+dir=/backup/silica
+name="$dir/silica-$(date +%Y%m%d-%H%M%S).dump"
 
-# Rotate old backups (keep last 7 days)
-find "$BACKUP_DIR" -type f -name "*.sql.gz" -mtime +7 -delete
+pg_dump -h localhost -p 5433 -U silica -Fc -f "$name.part" silica
+pg_restore --list "$name.part" > /dev/null
+mv "$name.part" "$name"
 
-# Perform backup
-silica-dump -h "$DB_HOST" -p "$DB_PORT" "$DB_NAME" | gzip > "$BACKUP_DIR/backup-$DATE.sql.gz"
-
-# Verify backup integrity
-if [ $? -eq 0 ]; then
-    echo "Backup completed: $BACKUP_DIR/backup-$DATE.sql.gz"
-else
-    echo "ERROR: Backup failed" >&2
-    exit 1
-fi
+# Keep the last 14 days. Only after a good backup: an error above ends the script.
+find "$dir" -type f -name 'silica-*.dump' -mtime +14 -delete
 ```
-
-**Cron schedule:**
 
 ```cron
-# Daily backup at 2 AM
-0 2 * * * /usr/local/bin/silica-backup.sh >> /var/log/silica/backup.log 2>&1
+# At 2 AM every day
+0 2 * * * /usr/local/bin/silica-backup.sh
 ```
+
+With a password, put it into `~/.pgpass` of the user who runs the script and not into the script.
 
 ---
 
@@ -812,7 +743,6 @@ autovacuum_vacuum_scale_factor = 0.2
 
 - After bulk DELETE or UPDATE operations
 - When query performance degrades
-- Before taking backups (reduce file size)
 - Automatically via auto-vacuum (recommended)
 
 **Monitoring:**
@@ -941,9 +871,10 @@ sudo chown -R silica:silica /var/lib/silica
 # Free disk space
 sudo silica VACUUM;  # If database is accessible
 
-# Repair corrupted database
-silica-recovery --data-dir /var/lib/silica
+# A damaged file: load the last backup into a new one
 ```
+
+See [Backup & Restore](#backup--restore).
 
 #### 2. High CPU Usage
 

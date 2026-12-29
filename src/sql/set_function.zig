@@ -96,7 +96,13 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_path_query_tz", json_path_function.query_function_tz },
     .{ "jsonb_to_record", Function.record },
     .{ "jsonb_to_recordset", Function.record },
+    .{ "pg_get_sequence_data", @import("sequence_view.zig").data_function },
     .{ "pg_listening_channels", channel.listening_function },
+    .{ "pg_options_to_table", Function{
+        .columns = &.{ "option_name", "option_value" },
+        .types = &.{ .{ .column_type = .text }, .{ .column_type = .text } },
+        .rows = splitOptions,
+    } },
     // No table has partitions here.
     .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
     .{ "regexp_matches", regexp_function.matches_function },
@@ -112,6 +118,31 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     } },
     .{ "unnest", Function{} },
 });
+
+/// The parts of `{"fillfactor=70","fastupdate"}`, as the options of a table are written.
+fn splitOptions(
+    db: *Database,
+    arena: Allocator,
+    arguments: []const Value,
+) EvalError![]const []const Value {
+    _ = db;
+    const options = switch (arguments[0]) {
+        .null_value => return &.{},
+        .array => |options| options,
+        else => return error.TypeError,
+    };
+    var rows: std.ArrayList([]const Value) = .empty;
+    for (options) |option| {
+        if (option != .text) return error.TypeError;
+        const name, const value = std.mem.cutScalar(u8, option.text, '=') orelse
+            .{ option.text, null };
+        try rows.append(arena, try arena.dupe(Value, &.{
+            .{ .text = name },
+            if (value) |text| .{ .text = text } else .null_value,
+        }));
+    }
+    return rows.items;
+}
 
 /// `array_name` is a function of `json_fields.zig`.
 fn rowsOfType(array_name: []const u8) Function {

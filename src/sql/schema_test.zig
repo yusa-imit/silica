@@ -255,7 +255,8 @@ test "CREATE, ALTER and DROP SCHEMA" {
     defer session.deinit();
     const schemas = "SELECT nspname, obj_description(oid, 'pg_namespace') FROM pg_namespace " ++
         "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' ORDER BY 1";
-    try session.expect(schemas, "app|NULL;kim|NULL;public|NULL;void|nothing");
+    const comments = "app|NULL;kim|NULL;public|standard public schema;void|nothing";
+    try session.expect(schemas, comments);
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "CREATE SCHEMA app", "42P06", "schema \"app\" already exists" },
         .{ "CREATE SCHEMA pg_own", "42939", "unacceptable schema name \"pg_own\"" },
@@ -281,7 +282,7 @@ test "CREATE, ALTER and DROP SCHEMA" {
     for (cases) |case| try expectFailure(&session, case[0], case[1], case[2]);
     try session.run("DROP SCHEMA void, kim");
     try session.run("DROP SCHEMA IF EXISTS void");
-    try session.expect(schemas, "app|NULL;public|NULL");
+    try session.expect(schemas, "app|NULL;public|standard public schema");
 }
 
 test "DROP SCHEMA refuses to take something with it, and CASCADE takes all" {

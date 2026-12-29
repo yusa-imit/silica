@@ -121,9 +121,13 @@ pub fn find(name: []const u8) ?*const Table {
 }
 
 pub const Id = enum {
+    pg_aggregate,
     pg_am,
+    pg_amop,
+    pg_amproc,
     pg_attrdef,
     pg_attribute,
+    pg_authid,
     pg_auth_members,
     pg_cast,
     pg_class,
@@ -131,6 +135,7 @@ pub const Id = enum {
     pg_constraint,
     pg_conversion,
     pg_database,
+    pg_db_role_setting,
     pg_default_acl,
     pg_depend,
     pg_description,
@@ -142,7 +147,10 @@ pub const Id = enum {
     pg_foreign_table,
     pg_index,
     pg_inherits,
+    pg_init_privs,
     pg_language,
+    pg_largeobject,
+    pg_largeobject_metadata,
     pg_namespace,
     pg_opclass,
     pg_operator,
@@ -155,16 +163,24 @@ pub const Id = enum {
     pg_publication_rel,
     pg_range,
     pg_rewrite,
+    pg_seclabel,
     pg_sequence,
+    pg_shdepend,
     pg_shdescription,
+    pg_shseclabel,
     pg_statistic_ext,
+    pg_subscription,
+    pg_subscription_rel,
     pg_tablespace,
+    pg_transform,
     pg_trigger,
     pg_ts_config,
+    pg_ts_config_map,
     pg_ts_dict,
     pg_ts_parser,
     pg_ts_template,
     pg_type,
+    pg_user_mapping,
     pg_locks,
     pg_cursors,
     pg_prepared_statements,
@@ -178,8 +194,24 @@ pub const Id = enum {
 /// In the order of `Id`. A tree of an expression is a TEXT here, a list of privileges is a TEXT[],
 /// and the number of a transaction is an OID.
 pub const tables = [_]Table{
+    .of(.pg_aggregate, 2600,
+        \\aggfnoid regproc, aggkind char, aggnumdirectargs int2, aggtransfn regproc,
+        \\aggfinalfn regproc, aggcombinefn regproc, aggserialfn regproc,
+        \\aggdeserialfn regproc, aggmtransfn regproc, aggminvtransfn regproc,
+        \\aggmfinalfn regproc, aggfinalextra bool, aggmfinalextra bool, aggfinalmodify char,
+        \\aggmfinalmodify char, aggsortop oid, aggtranstype oid, aggtransspace int4,
+        \\aggmtranstype oid, aggmtransspace int4, agginitval text?, aggminitval text?
+    ),
     .of(.pg_am, 2601,
         \\oid oid, amname name, amhandler regproc, amtype char
+    ),
+    .of(.pg_amop, 2602,
+        \\oid oid, amopfamily oid, amoplefttype oid, amoprighttype oid, amopstrategy int2,
+        \\amoppurpose char, amopopr oid, amopmethod oid, amopsortfamily oid
+    ),
+    .of(.pg_amproc, 2603,
+        \\oid oid, amprocfamily oid, amproclefttype oid, amprocrighttype oid, amprocnum int2,
+        \\amproc regproc
     ),
     .of(.pg_attrdef, 2604,
         \\oid oid, adrelid oid, adnum int2, adbin text
@@ -191,6 +223,11 @@ pub const tables = [_]Table{
         \\attidentity char, attgenerated char, attisdropped bool, attislocal bool,
         \\attinhcount int2, attstattarget int2, attcollation oid, attacl text[]?,
         \\attoptions text[]?, attfdwoptions text[]?, attmissingval text?
+    ),
+    .of(.pg_authid, 1260,
+        \\oid oid, rolname name, rolsuper bool, rolinherit bool, rolcreaterole bool,
+        \\rolcreatedb bool, rolcanlogin bool, rolreplication bool, rolbypassrls bool,
+        \\rolconnlimit int4, rolpassword text?, rolvaliduntil timestamptz?
     ),
     .of(.pg_auth_members, 1261,
         \\oid oid, roleid oid, member oid, grantor oid, admin_option bool, inherit_option bool,
@@ -232,6 +269,9 @@ pub const tables = [_]Table{
         \\datistemplate bool, datallowconn bool, datconnlimit int4, datfrozenxid oid,
         \\datminmxid oid, dattablespace oid, datcollate text, datctype text, daticulocale text?,
         \\daticurules text?, datcollversion text?, datacl text[]?
+    ),
+    .of(.pg_db_role_setting, 2964,
+        \\setdatabase oid, setrole oid, setconfig text[]?
     ),
     .of(.pg_default_acl, 826,
         \\oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype char, defaclacl text[]
@@ -275,9 +315,18 @@ pub const tables = [_]Table{
     .of(.pg_inherits, 2611,
         \\inhrelid oid, inhparent oid, inhseqno int4, inhdetachpending bool
     ),
+    .of(.pg_init_privs, 3394,
+        \\objoid oid, classoid oid, objsubid int4, privtype char, initprivs text[]
+    ),
     .of(.pg_language, 2612,
         \\oid oid, lanname name, lanowner oid, lanispl bool, lanpltrusted bool,
         \\lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl text[]?
+    ),
+    .of(.pg_largeobject, 2613,
+        \\loid oid, pageno int4, data bytea
+    ),
+    .of(.pg_largeobject_metadata, 2995,
+        \\oid oid, lomowner oid, lomacl text[]?
     ),
     .of(.pg_namespace, 2615,
         \\oid oid, nspname name, nspowner oid, nspacl text[]?
@@ -329,19 +378,41 @@ pub const tables = [_]Table{
         \\oid oid, rulename name, ev_class oid, ev_type char, ev_enabled char, is_instead bool,
         \\ev_qual text, ev_action text
     ),
+    .of(.pg_seclabel, 3596,
+        \\objoid oid, classoid oid, objsubid int4, provider text, label text
+    ),
     .of(.pg_sequence, 2224,
         \\seqrelid oid, seqtypid oid, seqstart int8, seqincrement int8, seqmax int8,
         \\seqmin int8, seqcache int8, seqcycle bool
     ),
+    .of(.pg_shdepend, 1214,
+        \\dbid oid, classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid,
+        \\deptype char
+    ),
     .of(.pg_shdescription, 2396,
         \\objoid oid, classoid oid, description text
+    ),
+    .of(.pg_shseclabel, 3592,
+        \\objoid oid, classoid oid, provider text, label text
     ),
     .of(.pg_statistic_ext, 3381,
         \\oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid,
         \\stxstattarget int4, stxkeys int2vector, stxkind char[], stxexprs text?
     ),
+    .of(.pg_subscription, 6100,
+        \\oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled bool,
+        \\subbinary bool, substream char, subtwophasestate char, subdisableonerr bool,
+        \\subpasswordrequired bool, subrunasowner bool, subconninfo text, subslotname name?,
+        \\subsynccommit text, subpublications text[], suborigin text?
+    ),
+    .of(.pg_subscription_rel, 6102,
+        \\srsubid oid, srrelid oid, srsubstate char, srsublsn text?
+    ),
     .of(.pg_tablespace, 1213,
         \\oid oid, spcname name, spcowner oid, spcacl text[]?, spcoptions text[]?
+    ),
+    .of(.pg_transform, 3576,
+        \\oid oid, trftype oid, trflang oid, trffromsql regproc, trftosql regproc
     ),
     .of(.pg_trigger, 2620,
         \\oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype int2,
@@ -351,6 +422,9 @@ pub const tables = [_]Table{
     ),
     .of(.pg_ts_config, 3602,
         \\oid oid, cfgname name, cfgnamespace oid, cfgowner oid, cfgparser oid
+    ),
+    .of(.pg_ts_config_map, 3603,
+        \\mapcfg oid, maptokentype int4, mapseqno int4, mapdict oid
     ),
     .of(.pg_ts_dict, 3600,
         \\oid oid, dictname name, dictnamespace oid, dictowner oid, dicttemplate oid,
@@ -371,6 +445,9 @@ pub const tables = [_]Table{
         \\typmodout regproc, typanalyze regproc, typalign char, typstorage char,
         \\typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, typcollation oid,
         \\typdefaultbin text?, typdefault text?, typacl text[]?
+    ),
+    .of(.pg_user_mapping, 1418,
+        \\oid oid, umuser oid, umserver oid, umoptions text[]?
     ),
     .of(.pg_locks, 12073,
         \\locktype text?, database oid?, relation oid?, page int4?, tuple int8?, virtualxid text?,

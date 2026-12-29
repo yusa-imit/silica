@@ -155,6 +155,7 @@ pub const index_entry = @import("sql/index_entry.zig");
 pub const bitmap = @import("sql/bitmap.zig");
 // Fixed: Tests now use unique DB paths instead of shared :memory: (Session 58)
 pub const conformance_test = @import("sql/conformance_test.zig");
+pub const backup_test = @import("sql/backup_test.zig");
 pub const alter_table = @import("sql/alter_table.zig");
 pub const array_entries = @import("sql/array_entries.zig");
 pub const domain = @import("sql/domain.zig");

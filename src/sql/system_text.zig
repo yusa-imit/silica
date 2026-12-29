@@ -14,12 +14,15 @@ const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
+const path_text = @import("path_text.zig");
+const Shown = path_text.Shown;
 const schema_mod = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const sequence_text = @import("sequence_text.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
+const view_names = @import("view_names.zig");
 const view_text = @import("view_text.zig");
 const system_catalog = @import("system_catalog.zig");
 const Relation = system_catalog.Relation;
@@ -108,7 +111,7 @@ pub fn writeObject(
 
 /// The name of a relation, a type or a function, with its schema if a statement would not find it
 /// without.
-fn writePlaced(
+pub fn writePlaced(
     out: *Writer,
     snapshot: *const Snapshot,
     kind: Snapshot.Kind,
@@ -259,7 +262,9 @@ pub fn defaultOf(
 ) !?[]const u8 {
     if (!hasDefault(column)) return null;
     const arena = snapshot.arena.allocator();
-    if (column.flags.is_generated) return column.generated_expr;
+    if (column.flags.is_generated) {
+        return try path_text.of(snapshot, arena, column.generated_expr, .expression);
+    }
     if (column.isSerial()) {
         const found = try sequence.peek(snapshot.db, arena, table, column);
         var name: Writer.Allocating = .init(arena);
@@ -282,7 +287,8 @@ const SequenceNames = struct {
 /// The text of a DEFAULT for a value of a type. The snapshot owns it.
 pub fn defaultText(snapshot: *Snapshot, stored: []const u8, wanted: cast.Target) ![]const u8 {
     const arena = snapshot.arena.allocator();
-    const sql = try sequence_text.shown(arena, stored, SequenceNames{ .snapshot = snapshot });
+    const numbered = try sequence_text.shown(arena, stored, SequenceNames{ .snapshot = snapshot });
+    const sql = try path_text.of(snapshot, arena, numbered, .expression);
     var tokens: tokenizer.Tokenizer = .init(sql);
     const first = tokens.next();
     if (tokens.next().type != .eof) return sql;
@@ -332,8 +338,10 @@ pub fn writeConstraint(
             try out.writeAll(")");
         },
         .check => |sql| {
-            const before, const after = if (is_pretty) .{ "(", ")" } else .{ "((", "))" };
-            try out.print("CHECK {s}{s}{s}", .{ before, sql, after });
+            const shown: Shown = .{ .snapshot = snapshot, .sql = sql };
+            try out.writeAll("CHECK (");
+            try writeCondition(out, shown, is_pretty);
+            try out.writeAll(")");
         },
         .foreign_key => |*key| {
             try out.writeAll("FOREIGN KEY (");
@@ -346,7 +354,9 @@ pub fn writeConstraint(
             try writeAction(out, " ON UPDATE ", key.on_update);
             try writeAction(out, " ON DELETE ", key.on_delete);
         },
-        .exclusion => |signs| try writeExclusion(out, table.?, constraint.name, signs, is_pretty),
+        .exclusion => |signs| {
+            try writeExclusion(out, snapshot, table.?, constraint.name, signs, is_pretty);
+        },
     }
     const flags = constraint.flags;
     if (flags.is_deferrable) try out.writeAll(" DEFERRABLE");
@@ -356,6 +366,7 @@ pub fn writeConstraint(
 
 fn writeExclusion(
     out: *Writer,
+    snapshot: *const Snapshot,
     table: *const TableInfo,
     name: []const u8,
     signs: []const []const u8,
@@ -366,10 +377,11 @@ fn writeExclusion(
     } else return;
     try out.print("EXCLUDE USING {s} (", .{@tagName(info.index_type)});
     const index: Relation.Index = .{ .info = info, .table = table, .table_number = 0 };
-    try writeParts(out, index, signs, is_pretty);
+    try writeParts(out, snapshot, index, signs, is_pretty);
     if (info.condition.len == 0) return;
     try out.writeAll(" WHERE (");
-    if (is_pretty) try out.writeAll(info.condition) else try writeCondition(out, info.condition);
+    const shown: Shown = .{ .snapshot = snapshot, .sql = info.condition };
+    try writeCondition(out, shown, is_pretty);
     try out.writeAll(")");
 }
 
@@ -399,7 +411,7 @@ pub fn writeIndex(
     const info = index.info;
     const key_count = info.columnCount();
     if (number > 0) {
-        if (number <= key_count) return writePart(out, index, number - 1, true);
+        if (number <= key_count) return writePart(out, snapshot, index, number - 1, true);
         const place = number - key_count - 1;
         if (place < info.included_columns.len) try writeName(out, info.included_columns[place]);
         return;
@@ -415,16 +427,17 @@ pub fn writeIndex(
         try writeName(out, table.own);
     }
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
-    try writeParts(out, index, null, is_pretty);
+    try writeParts(out, snapshot, index, null, is_pretty);
     if (info.condition.len == 0) return;
     try out.writeAll(" WHERE ");
-    if (is_pretty) return out.writeAll(info.condition);
-    try writeCondition(out, info.condition);
+    const shown: Shown = .{ .snapshot = snapshot, .sql = info.condition };
+    try writeCondition(out, shown, is_pretty);
 }
 
 /// The columns of an index. `signs` are the operators of an EXCLUDE.
 fn writeParts(
     out: *Writer,
+    snapshot: *const Snapshot,
     index: Relation.Index,
     signs: ?[]const []const u8,
     is_pretty: bool,
@@ -432,8 +445,11 @@ fn writeParts(
     const info = index.info;
     for (0..info.columnCount()) |i| {
         if (i > 0) try out.writeAll(", ");
-        try writePart(out, index, i, is_pretty);
-        if (info.classAt(i)) |class| try out.print(" {s}", .{class});
+        try writePart(out, snapshot, index, i, is_pretty);
+        if (info.classAt(i)) |class| {
+            try out.writeAll(" ");
+            try path_text.writeClass(out, snapshot, class);
+        }
         try out.print("{f}", .{info.orderAt(i)});
         if (signs) |texts| try out.print(" WITH {s}", .{texts[i]});
     }
@@ -444,35 +460,123 @@ fn writeParts(
     try out.writeAll(")");
 }
 
-/// The condition of an index with parentheses, which only the name of a column does without.
-pub fn writeCondition(out: *Writer, sql: []const u8) Writer.Error!void {
-    var tokens: tokenizer.Tokenizer = .init(sql);
-    _ = tokens.next();
-    const is_name = tokens.next().type == .eof;
-    const before, const after = if (is_name) .{ "", "" } else .{ "(", ")" };
-    try out.print("{s}{s}{s}", .{ before, sql, after });
+/// A condition in parentheses, but for the name of a column and the call of a function. Those that
+/// the statement had around it count as the same, so that no dump adds a pair to the one before.
+pub fn writeCondition(out: *Writer, condition: Shown, is_pretty: bool) Writer.Error!void {
+    var shown = condition;
+    while (true) switch (Shape.of(shown.sql)) {
+        .enclosed => |inner| shown.sql = inner,
+        .single => return shown.format(out),
+        .other => return if (is_pretty) shown.format(out) else out.print("({f})", .{shown}),
+    };
 }
 
-fn writePart(out: *Writer, index: Relation.Index, i: usize, is_pretty: bool) Writer.Error!void {
+/// How an expression looks from outside.
+const Shape = union(enum) {
+    /// This is in a pair of parentheses.
+    enclosed: []const u8,
+    /// A name or the call of a function.
+    single,
+    other,
+
+    fn of(sql: []const u8) Shape {
+        var tokens: tokenizer.Tokenizer = .init(sql);
+        const first = tokens.next();
+        if (first.type == .left_paren) {
+            const end = endOfPair(&tokens) orelse return .other;
+            if (tokens.next().type != .eof) return .other;
+            const start = first.start + first.len;
+            if (end < start) return .other; // `()`
+            return .{ .enclosed = std.mem.trimStart(u8, sql[start..end], " \t\r\n") };
+        }
+        switch (first.type) {
+            .eof, .kw_not, .kw_exists => return .other,
+            else => {},
+        }
+        switch (sql[first.start]) {
+            'a'...'z', 'A'...'Z', '_', '"', 0x80...0xff => {},
+            else => return .other, // `-(a)`
+        }
+        while (true) switch (tokens.next().type) {
+            .eof => return .single,
+            .dot => _ = tokens.next(),
+            .left_paren => {
+                _ = endOfPair(&tokens) orelse return .other;
+                return if (tokens.next().type == .eof) .single else .other;
+            },
+            else => return .other,
+        };
+    }
+
+    /// Reads up to the parenthesis that closes an open one. The result is where the last token
+    /// before it ends, so without a comment behind that.
+    fn endOfPair(tokens: *tokenizer.Tokenizer) ?usize {
+        var depth: usize = 1;
+        var end: usize = 0;
+        while (true) {
+            const token = tokens.next();
+            switch (token.type) {
+                .eof => return null,
+                .left_paren => depth += 1,
+                .right_paren => depth -= 1,
+                else => {},
+            }
+            if (depth == 0) return end;
+            end = token.start + token.len;
+        }
+    }
+};
+
+fn writePart(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    index: Relation.Index,
+    i: usize,
+    is_pretty: bool,
+) Writer.Error!void {
     switch (index.info.partAt(i)) {
         .column => |place| try writeName(out, index.table.columns[place].name),
-        // Its own parentheses are in the text.
-        .expression => |sql| if (is_pretty or sql[0] != '(')
-            try out.writeAll(sql)
-        else
-            try out.print("({s})", .{sql}),
+        .expression => |sql| {
+            var shown: Shown = .{ .snapshot = snapshot, .sql = sql };
+            while (true) switch (Shape.of(shown.sql)) {
+                .enclosed => |inner| shown.sql = inner,
+                .single => return shown.format(out),
+                .other => return if (is_pretty)
+                    out.print("({f})", .{shown})
+                else
+                    out.print("(({f}))", .{shown}),
+            };
+        },
     }
 }
 
 // ── Views and functions ──
 
-pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Error!void {
-    try writeQuery(out, view_text.queryOf(info.sql, info.check_option));
+pub fn writeView(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    info: *const catalog.Catalog.ViewInfo,
+) Writer.Error!void {
+    const query = view_text.queryOf(info.sql, info.check_option);
+    try writeQuery(out, snapshot, query, info.column_names);
 }
 
 /// The query of a view, as `pg_get_viewdef` gives it.
-pub fn writeQuery(out: *Writer, sql: []const u8) Writer.Error!void {
-    try out.print(" {s};", .{std.mem.trim(u8, sql, " \t\r\n")});
+pub fn writeQuery(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    sql: []const u8,
+    /// Those of the view, or none if it has those of the query.
+    names: []const []const u8,
+) Writer.Error!void {
+    const db = snapshot.db;
+    var arena_state: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const query = std.mem.trim(u8, sql, " \t\r\n");
+    const text = view_names.named(&db.catalog, arena, query, names) catch
+        return error.WriteFailed;
+    try out.print(" {f};", .{Shown{ .snapshot = snapshot, .sql = text, .kind = .query }});
 }
 
 /// Which parameters to write.
@@ -484,6 +588,8 @@ const ParameterKind = enum {
     of_procedure,
 };
 
+pub const Defaults = enum { written, left_out };
+
 pub fn kindOf(function: *const StoredFunction) ParameterKind {
     return if (function.is_procedure) .of_procedure else .others;
 }
@@ -493,6 +599,7 @@ pub fn writeParameters(
     snapshot: *const Snapshot,
     parameters: []const stored_function.Parameter,
     kind: ParameterKind,
+    defaults: Defaults,
 ) Writer.Error!void {
     var is_first = true;
     for (parameters) |*parameter| {
@@ -511,7 +618,9 @@ pub fn writeParameters(
             try out.writeAll(" ");
         }
         try writeTarget(out, snapshot, parameter.type);
-        if (parameter.default_sql.len > 0) try out.print(" DEFAULT {s}", .{parameter.default_sql});
+        if (defaults == .left_out or parameter.default_sql.len == 0) continue;
+        const shown: path_text.Shown = .{ .snapshot = snapshot, .sql = parameter.default_sql };
+        try out.print(" DEFAULT {f}", .{shown});
     }
 }
 
@@ -522,7 +631,7 @@ pub fn writeResult(
 ) Writer.Error!void {
     if (function.hasTable()) {
         try out.writeAll("TABLE(");
-        try writeParameters(out, snapshot, function.outputs, .table);
+        try writeParameters(out, snapshot, function.outputs, .table, .left_out);
         return out.writeAll(")");
     }
     if (function.result.is_set) try out.writeAll("SETOF ");
@@ -549,7 +658,7 @@ pub fn writeFunction(
     try writeSchema(out, snapshot, placed.schema);
     try writeName(out, placed.own);
     try out.writeAll("(");
-    try writeParameters(out, snapshot, function.declared, kindOf(function));
+    try writeParameters(out, snapshot, function.declared, kindOf(function), .written);
     try out.writeAll(")");
     if (!function.is_procedure) {
         try out.writeAll("\n RETURNS ");
@@ -581,7 +690,20 @@ pub fn writeTrigger(
     out: *Writer,
     trigger: *const StoredTrigger,
 ) !void {
+    const arena = snapshot.arena.allocator();
+    var shown = trigger.*;
+    shown.when_sql = try path_text.of(snapshot, arena, trigger.when_sql, .expression);
+    const function = switch (trigger.action) {
+        .function => |*call| name: {
+            const number = try snapshot.numberFor("function", call.name, "");
+            const found = snapshot.functions.getPtr(number) orelse break :name call.name;
+            var text: Writer.Allocating = .init(arena);
+            try writePlaced(&text.writer, snapshot, .function, found);
+            break :name text.written();
+        },
+        .statements => "",
+    };
     var dump: Dump = .init(snapshot.db, out);
     defer dump.deinit();
-    try dump.writeTriggerStatement(trigger, .all);
+    try dump.writeTriggerStatement(&shown, function);
 }

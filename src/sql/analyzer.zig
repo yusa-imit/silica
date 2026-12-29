@@ -132,7 +132,7 @@ pub const SchemaProvider = struct {
         getTable: *const fn (ptr: *anyopaque, allocator: Allocator, name: []const u8) ?TableInfo,
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
         findRowType: *const fn (ptr: *anyopaque, name: []const u8) ?*const Composite,
-        hasNoRows: *const fn (ptr: *anyopaque, name: []const u8) bool,
+        findOther: *const fn (ptr: *anyopaque, name: []const u8) Other,
         findFunction: *const fn (ptr: *anyopaque, name: []const u8, args_count: usize) Found,
         hasFunctionOfRow: *const fn (ptr: *anyopaque, name: []const u8) bool,
         /// The type of a column of a table with all that the catalog knows about it. The names are
@@ -158,9 +158,17 @@ pub const SchemaProvider = struct {
         return self.vtable.findRowType(self.ptr, name);
     }
 
-    /// Whether an index or a composite type has the name. No query can read these.
-    pub fn hasNoRows(self: SchemaProvider, name: []const u8) bool {
-        return self.vtable.hasNoRows(self.ptr, name);
+    /// What has the name of a table and is none.
+    pub const Other = enum {
+        nothing,
+        /// An index or a composite type. No query can read these.
+        no_rows,
+        /// A query can read it, but no statement changes it as a table.
+        sequence,
+    };
+
+    pub fn findOther(self: SchemaProvider, name: []const u8) Other {
+        return self.vtable.findOther(self.ptr, name);
     }
 
     /// What there is for a call of a function that CREATE FUNCTION or an extension has made.
@@ -417,13 +425,16 @@ pub const Analyzer = struct {
             const text = "permission denied: \"{s}\" is a system catalog";
             return self.addErrorAt(name, .system_table, text, .{name});
         }
-        if (self.schema.hasNoRows(name)) {
-            const own = schema_mod.ownName(name);
-            return self.addErrorAt(own, .no_rows, "cannot open relation \"{s}\"", .{own});
+        const own = schema_mod.ownName(name);
+        switch (self.schema.findOther(name)) {
+            .no_rows => self.addErrorAt(own, .no_rows, "cannot open relation \"{s}\"", .{own}),
+            .sequence => self.addErrorAt(own, .no_rows, "cannot change sequence \"{s}\"", .{own}),
+            .nothing => {
+                const text = "relation \"{s}\" does not exist";
+                const asked = schema_mod.asked(name);
+                self.addErrorAt(asked, .table_not_found, text, .{asked});
+            },
         }
-        const text = "relation \"{s}\" does not exist";
-        const own = schema_mod.asked(name);
-        self.addErrorAt(own, .table_not_found, text, .{own});
     }
 
     fn noteSecondColumn(self: *Analyzer, name: []const u8) void {
@@ -1524,7 +1535,9 @@ pub const Analyzer = struct {
                 own_count += @intFromBool(!fills_itself);
                 if (fills_itself) plain_count = @min(plain_count, place);
             }
-            if (count == own_count or count <= plain_count) return;
+            // More than that are for the columns in their order again.
+            const is_enough = count >= own_count and count < wanted;
+            if (is_enough or count <= plain_count) return;
         }
         const text = if (count > wanted)
             "INSERT has more expressions than target columns"
@@ -2687,7 +2700,7 @@ pub const MemorySchema = struct {
             .vtable = &.{
                 .getTable = memoryGetTable,
                 .getColumnType = memoryGetColumnType,
-                .hasNoRows = memoryHasNoRows,
+                .findOther = memoryFindOther,
                 .findRowType = memoryFindRowType,
                 .tableExists = memoryTableExists,
                 .findFunction = memoryFindFunction,
@@ -2713,8 +2726,8 @@ pub const MemorySchema = struct {
         return false;
     }
 
-    fn memoryHasNoRows(_: *anyopaque, _: []const u8) bool {
-        return false;
+    fn memoryFindOther(_: *anyopaque, _: []const u8) SchemaProvider.Other {
+        return .nothing;
     }
 
     fn memoryFindRowType(_: *anyopaque, _: []const u8) ?*const Composite {

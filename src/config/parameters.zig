@@ -303,6 +303,12 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "synchronize_seqscans",
+        .kind = .boolean,
+        .default = "on",
+        .description = "No effect: a table is always read from its beginning",
+    },
+    .{
         .name = "synchronous_commit",
         .kind = .{ .choice = &.{
             &.{ "on", "true", "yes", "1" },

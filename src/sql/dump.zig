@@ -1321,7 +1321,7 @@ pub const Dump = struct {
                 try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
                 continue;
             }
-            try self.writeTriggerStatement(trigger, .others);
+            try self.writeTriggerStatement(trigger, null);
             try self.out.writeAll(";\n");
             if (trigger.is_enabled) continue;
             try self.out.writeAll("ALTER TABLE ");
@@ -1332,12 +1332,12 @@ pub const Dump = struct {
         }
     }
 
-    /// `schema` stands before the name of the table.
     pub fn writeTriggerStatement(
         self: *Dump,
         trigger: *const StoredTrigger,
-        /// Whether to write also the schema `public`.
-        schemas: enum { others, all },
+        /// For somebody with another `search_path`: how to name the function. The table has its
+        /// schema then, also `public`.
+        shown_function: ?[]const u8,
     ) !void {
         try self.out.writeAll("CREATE TRIGGER ");
         try self.writeName(trigger.name);
@@ -1359,10 +1359,10 @@ pub const Dump = struct {
             };
         }
         try self.out.writeAll(" ON ");
-        switch (schemas) {
-            .others => try self.writeFullName(trigger.table),
-            .all => try self.out.print("{f}", .{schema_mod.split(trigger.table)}),
-        }
+        if (shown_function == null)
+            try self.writeFullName(trigger.table)
+        else
+            try self.out.print("{f}", .{schema_mod.split(trigger.table)});
         try self.out.writeAll(" FOR EACH ");
         try writeUpper(self.out, @tagName(trigger.level));
         try self.writeExpression(" WHEN (", trigger.when_sql, ")");
@@ -1373,7 +1373,10 @@ pub const Dump = struct {
             },
             .function => |*call| {
                 try self.out.writeAll(" EXECUTE FUNCTION ");
-                try self.writeFullName(call.name);
+                if (shown_function) |name|
+                    try self.out.writeAll(name)
+                else
+                    try self.writeFullName(call.name);
                 try self.out.writeAll("(");
                 for (call.arguments, 0..) |argument, i| {
                     if (i > 0) try self.out.writeAll(", ");

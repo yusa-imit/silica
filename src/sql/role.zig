@@ -418,6 +418,14 @@ fn prepareOwn(db: *Database, arena: Allocator, options: *const Options) EngineEr
     var others = options.*;
     others.password = null;
     others.has_no_password = false;
+    // `pg_dumpall` writes all that it has.
+    inline for (.{
+        "login",   "superuser",   "createdb",  "createrole",
+        "inherit", "replication", "bypassrls",
+    }) |name| {
+        if (@field(others, name) == true) @field(others, name) = null;
+    }
+    if (others.connection_limit == -1) others.connection_limit = null;
     if (!std.meta.eql(others, .{})) {
         const text = "of the user that every session has, only the password can change";
         return db.refuse("0A000", privilege.own_name, text, .{});

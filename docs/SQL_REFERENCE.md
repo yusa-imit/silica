@@ -321,7 +321,12 @@ index can have the same name. The options:
 
 A number stays taken if the statement that took it fails or its transaction is rolled back, so there can be gaps.
 Only one session at a time takes numbers, as with all other changes: a transaction that has taken one makes the
-others wait. `DROP SEQUENCE` is an error if a column has it for its DEFAULT, unless `CASCADE` drops that too.
+others wait. `DROP SEQUENCE` is an error if a column has it for its DEFAULT or a view reads it, unless `CASCADE`
+drops these too.
+
+A sequence can be read like a table with one row: `last_value`, the last number or the one that comes first,
+`log_cnt`, which is always 0, and `is_called`, false as long as it has given none. INSERT, UPDATE and DELETE cannot
+change it.
 
 **Examples:**
 ```sql
@@ -332,6 +337,7 @@ CREATE TABLE invoices (
 );
 INSERT INTO invoices (total) VALUES (12.50) RETURNING number;  -- 1000
 ALTER SEQUENCE invoice_numbers RESTART WITH 2000;
+SELECT last_value, is_called FROM invoice_numbers;             -- 2000, false
 ```
 
 ### DROP TABLE
@@ -489,6 +495,10 @@ The comment stays with the object when that gets another name, and goes with it.
   inherits from another one.
 - `SET` of the settings that it begins with. One of them leaves the search path empty until the end of the
   connection, as in PostgreSQL, so `users` is only found as `public.users` there.
+- `ALTER DATABASE name OWNER TO role`, with any name. A file is one database, so `CREATE DATABASE` is an error.
+
+`pg_dump`, `pg_dumpall` and `pg_restore` work with a server of Silica too, see
+[Backup & Restore](OPERATIONS_GUIDE.md#backup--restore).
 
 ### CREATE INDEX
 
@@ -516,7 +526,7 @@ in its place, or name the others.
 
 A column that is `GENERATED ALWAYS AS IDENTITY` takes no value but `DEFAULT`, unless the statement says
 `OVERRIDING SYSTEM VALUE`. `OVERRIDING USER VALUE` puts the next number in the place of each value for an
-identity column.
+identity column. A generated column takes no value but `DEFAULT` either, in INSERT and in UPDATE.
 
 The query of `INSERT ... SELECT` runs to its end before the first row is written, so it can read the
 same table. If one of the rows cannot be written, none is.
@@ -3451,7 +3461,7 @@ table orders`, with the SQLSTATE 42501.
   tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
   password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
 - `ALTER ROLE silica PASSWORD '...'` gives one to the user that every database has. Nothing else about that user can
-  change.
+  change. The options that it has can be named, as `pg_dumpall` does.
 - The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
 - A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
   belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
@@ -3525,11 +3535,13 @@ sees its own changes there.
 |---|---|
 | `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_description` | Tables, views, indexes, sequences, their columns, and what COMMENT says about them |
 | `pg_index`, `pg_indexes`, `pg_am`, `pg_opclass`, `pg_opfamily` | Indexes |
-| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy`, `pg_policies` | Constraints, what belongs to what, triggers and policies |
+| `pg_constraint`, `pg_trigger`, `pg_policy`, `pg_policies` | Constraints, triggers and policies |
+| `pg_depend`, `pg_rewrite` | What needs what: a view its tables, a default its sequence, a CHECK its functions |
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_settings`, `pg_tablespace` | Schemas, the database and settings |
-| `pg_roles`, `pg_user`, `pg_auth_members`, `pg_default_acl` | [Roles and privileges](#roles-and-privileges) |
+| `pg_roles`, `pg_user`, `pg_group`, `pg_auth_members`, `pg_default_acl`, `pg_init_privs` | [Roles and privileges](#roles-and-privileges) |
+| `pg_authid`, `pg_shadow` | Roles with their stored passwords, only for a superuser |
 | `pg_extension`, `pg_available_extensions` | [Extensions](#extensions) |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
 | `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
@@ -3537,7 +3549,7 @@ sees its own changes there.
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
-Others, such as `pg_inherits` and `pg_rewrite`, are there and have no rows. The number of a table comes from its
+Others, such as `pg_inherits` and `pg_publication`, are there and have no rows. The number of a table comes from its
 name, so it is another one after a RENAME.
 
 The views of `information_schema` say much of the same in the words of the SQL standard, which other databases
@@ -3574,6 +3586,9 @@ and no error if there is no such thing.
 | `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
 | `pg_size_bytes(text)` | A size such as `1.5 GB` as a number of bytes |
+
+The texts of these functions, the `pg_get_...`, name what the search path of the session does not find with its
+schema: `users` is `public.users` after `SET search_path TO ''`, which is how `pg_dump` asks.
 
 The shell has `.tables`, `.schema` and `.indexes` too.
 

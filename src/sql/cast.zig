@@ -171,6 +171,10 @@ pub const Target = struct {
             target.modifier.scale == TypeModifier.vector;
     }
 
+    pub fn isName(target: Target) bool {
+        return target.column_type == .text and target.modifier.precision == TypeModifier.name;
+    }
+
     fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
             .untyped => null,

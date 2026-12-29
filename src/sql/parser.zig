@@ -3049,6 +3049,7 @@ pub const Parser = struct {
         }
         if (self.matchWord("schema")) return .{ .schema = try schema_mod.parseCreate(self) };
         if (self.matchWord("sequence")) return self.parseCreateSequence();
+        if (self.matchWord("database")) return self.failDatabase(.create);
         if (self.matchWord("extension")) return .{ .extension = try extension.parseCreate(self) };
 
         try self.addError(
@@ -4299,12 +4300,31 @@ pub const Parser = struct {
         if (self.matchWord("schema")) {
             return .{ .schema = .{ .drop = try self.parseDropped(.other) } };
         }
+        if (self.matchWord("database")) return self.failDatabase(.drop);
         try self.addError(
             self.peek(),
             "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
                 "SCHEMA, EXTENSION or POLICY after DROP",
         );
         return error.ParseFailed;
+    }
+
+    /// Behind CREATE DATABASE or DROP DATABASE. A file has one database from the start.
+    fn failDatabase(self: *Parser, what: enum { create, drop }) Error {
+        if (what == .drop) _ = try self.matchIfExists();
+        const token = self.peek();
+        const name = try self.expectIdentifier();
+        const is_own = std.mem.eql(u8, name, privilege.own_name);
+        return switch (what) {
+            .create => if (is_own)
+                self.refuse(token, "42P04", "database \"{s}\" already exists", .{name})
+            else
+                self.refuse(token, "0A000", "a file has only one database", .{}),
+            .drop => if (is_own)
+                self.refuse(token, "55006", "cannot drop the currently open database", .{})
+            else
+                self.refuse(token, "3D000", "database \"{s}\" does not exist", .{name}),
+        };
     }
 
     fn parseTruncate(self: *Parser) Error!ast.TruncateStmt {
@@ -4384,6 +4404,7 @@ pub const Parser = struct {
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseAlterSchema();
+        if (self.matchWord("database")) return self.parseNewOwner(.database);
         if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
         if (self.match(.kw_policy)) return .{ .alter_policy = try policy_mod.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
@@ -4447,7 +4468,7 @@ pub const Parser = struct {
     fn parseNewOwner(self: *Parser, kind: ast.AlterOwnerStmt.Kind) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
         const name = switch (kind) {
-            .schema => try self.expectIdentifier(),
+            .schema, .database => try self.expectIdentifier(),
             .function, .procedure, .routine => try self.expectName(.routine),
             .type, .domain => try self.expectName(.type),
             .table, .view, .materialized_view, .index, .sequence => try self.expectRelation(),

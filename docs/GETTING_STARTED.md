@@ -358,7 +358,9 @@ silica mydb.db < mydb.sql
 ```
 
 Functions, procedures and triggers in PL/pgSQL come along. What Silica does not have is an error, and the
-rest goes on: a type with several fields, for example. Look at the errors before you trust the copy.
+rest goes on: a table with partitions, for example. Look at the errors before you trust the copy.
+
+It goes the other way too: `pg_dump` reads a server of Silica, and PostgreSQL 16 loads the file.
 
 ## Copies of a Database
 
@@ -369,8 +371,16 @@ Silica and not with `cp`:
 - `.dump` writes the statements that make the database again. Newer versions of Silica can read them,
   also when they cannot read the file. `.output backup.sql` before it writes them to a file.
 
-The server has no command for it, and a process that is killed leaves the log there. Stop the server,
-open the database in the shell and use `.backup`.
+A server that runs has the file for itself. Take a backup of it with `pg_dump`, or with `pg_dump -Fc` for
+`pg_restore`:
+
+```bash
+pg_dump -h localhost -p 5433 -U silica silica > backup.sql
+silica restored.db < backup.sql
+```
+
+See [Backup & Restore](OPERATIONS_GUIDE.md#backup--restore) for the roles, what a dump leaves out, and a
+script for every night.
 
 ## When Something Fails
 
