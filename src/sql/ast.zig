@@ -640,6 +640,42 @@ pub const BinaryOp = enum {
 
     // Full-text search
     ts_match, // @@
+
+    /// How a statement writes it.
+    pub fn sign(self: BinaryOp) []const u8 {
+        return switch (self) {
+            .add => "+",
+            .subtract => "-",
+            .multiply => "*",
+            .divide => "/",
+            .modulo => "%",
+            .equal => "=",
+            .not_equal => "<>",
+            .less_than => "<",
+            .greater_than => ">",
+            .less_than_or_equal => "<=",
+            .greater_than_or_equal => ">=",
+            .@"and" => "AND",
+            .@"or" => "OR",
+            .concat => "||",
+            .bitwise_and => "&",
+            .bitwise_or => "|",
+            .bitwise_xor => "#",
+            .left_shift => "<<",
+            .right_shift => ">>",
+            .json_extract => "->",
+            .json_extract_text => "->>",
+            .json_contains => "@>",
+            .json_contained_by => "<@",
+            .json_key_exists => "?",
+            .json_any_key_exists => "?|",
+            .json_all_keys_exist => "?&",
+            .json_path_extract => "#>",
+            .json_path_extract_text => "#>>",
+            .json_delete_path => "#-",
+            .ts_match => "@@",
+        };
+    }
 };
 
 /// Window frame mode: ROWS, RANGE, or GROUPS.

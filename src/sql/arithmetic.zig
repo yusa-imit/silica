@@ -10,6 +10,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
+const reason = @import("reason.zig");
 const numeric = @import("numeric.zig");
 const time_zone = @import("time_zone.zig");
 const Value = @import("executor.zig").Value;
@@ -18,11 +20,56 @@ const ColumnType = @FieldType(cast.Target, "column_type");
 
 pub const Error = cast.Error || numeric.Error;
 
-pub const Operator = enum { add, subtract, multiply, divide, remainder };
+pub const Operator = enum {
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+
+    pub fn sign(operator: Operator) []const u8 {
+        return switch (operator) {
+            .add => "+",
+            .subtract => "-",
+            .multiply => "*",
+            .divide => "/",
+            .remainder => "%",
+        };
+    }
+};
 
 /// `left operator right`. None of the two is NULL.
 pub fn apply(operator: Operator, left: Value, right: Value) Error!Value {
     assert(left != .null_value and right != .null_value);
+    return compute(operator, left, right) catch |err| switch (err) {
+        error.ValueOutOfRange => tooLarge(err, left, right),
+        error.TypeError => cast_failure.missingOperator(err, left, operator.sign(), right),
+        else => |other| other,
+    };
+}
+
+fn tooLarge(err: Error, left: Value, right: Value) Error {
+    if (left == .integer and right == .integer) {
+        return reason.give(err, "22003", "bigint out of range", .{});
+    }
+    if (isNumber(left) and isNumber(right)) {
+        const is_real = left == .real or right == .real;
+        const text: []const u8 = if (is_real)
+            "value out of range: overflow"
+        else
+            "value overflows numeric format";
+        return reason.give(err, "22003", "{s}", .{text});
+    }
+    const moment = if (left == .interval or isNumber(left)) right else left;
+    const name = switch (moment) {
+        .date => if (left == .integer or right == .integer) "date" else "timestamp",
+        .timestamp, .timestamptz => "timestamp",
+        else => "interval",
+    };
+    return reason.give(err, "22008", "{s} out of range", .{name});
+}
+
+fn compute(operator: Operator, left: Value, right: Value) Error!Value {
     if (isNumber(left) and isNumber(right)) return ofNumbers(operator, left, right);
     return switch (operator) {
         .add => try sum(left, right) orelse try sum(right, left) orelse error.TypeError,

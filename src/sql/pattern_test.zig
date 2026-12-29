@@ -27,7 +27,7 @@ test "WHERE finds and DELETE deletes the rows that a pattern means" {
     inline for (cases) |case| {
         try session.expect("SELECT id FROM t WHERE " ++ case[0] ++ " ORDER BY id", case[1]);
     }
-    try session.expectError(error.TypeError, "SELECT id FROM t WHERE id LIKE '1%'");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE id LIKE '1%'");
     try session.expectError(error.InvalidPattern, "DELETE FROM t WHERE name LIKE 'a\\'");
     try session.expectError(error.InvalidPattern, "DELETE FROM t WHERE regexp_like(name, '(')");
     try session.run("DELETE FROM t WHERE name SIMILAR TO 'cat|dog' OR name LIKE '10\\%'");
@@ -516,8 +516,8 @@ test "LIKE counts characters and knows the backslash" {
         .{ "'abc' LIKE 'abc%_'", "f" },
         .{ "'abc' LIKE '%_%_%_%'", "t" },
         .{ "'ab' LIKE '%_%_%_%'", "f" },
-        .{ "5 LIKE '5'", error.TypeError },
-        .{ "'5' LIKE 5", error.TypeError },
+        .{ "5 LIKE '5'", error.AnalysisError },
+        .{ "'5' LIKE 5", error.AnalysisError },
         .{ "NULL LIKE 'a'", "NULL" },
         .{ "'a' LIKE NULL", "NULL" },
         .{ "'a' NOT LIKE 'b'", "t" },

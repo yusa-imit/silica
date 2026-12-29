@@ -445,7 +445,7 @@ fn literalValue(expr: *const Expr) ?Value {
     }
     var no_memory: [0]u8 = .{};
     var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
-    return cast.cast(no_allocator.allocator(), value, target, .explicit) catch null;
+    return cast.convert(no_allocator.allocator(), value, target, .explicit) catch null;
 }
 
 /// The value to look for in an index of values of a type to find the rows that are equal to the
@@ -469,8 +469,8 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
     var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
     const gpa = no_allocator.allocator();
     const any: cast.Target = .{ .column_type = target.column_type };
-    const exact = cast.cast(gpa, constant, any, .assignment) catch return null;
-    const value = cast.cast(gpa, exact, target, .assignment) catch return null;
+    const exact = cast.convert(gpa, constant, any, .assignment) catch return null;
+    const value = cast.convert(gpa, exact, target, .assignment) catch return null;
     // A number that the column cannot hold, such as 1.5 for an INTEGER, was rounded.
     const is_same = value.eql(exact) and (constant == .text or value.eql(constant));
     return if (is_same) value else null;

@@ -288,7 +288,7 @@ test "the types of FROM reach the values" {
             "RETURNING t.d, t.n",
         "2024-05-06|3.00",
     );
-    try session.expectError(error.TypeMismatch, "UPDATE t SET d = u.r FROM u");
+    try session.expectError(error.AnalysisError, "UPDATE t SET d = u.r FROM u");
     try session.expectError(error.TypeMismatch, "UPDATE t SET (id, d) = (SELECT 1, 2)");
 }
 

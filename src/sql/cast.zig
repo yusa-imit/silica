@@ -12,8 +12,10 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
+const cast_failure = @import("cast_failure.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
+const reason = @import("reason.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
@@ -164,8 +166,18 @@ pub const Target = struct {
     }
 };
 
-/// The value as a value of the type. The caller owns the result.
+/// The value as a value of the type. The caller owns the result. If there is none, the statement
+/// says why.
 pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Error!Value {
+    const reasons = reason.total();
+    return convert(gpa, value, target, context) catch |err| {
+        const is_told = reason.total() != reasons;
+        return if (is_told) err else cast_failure.tell(value, target, err);
+    };
+}
+
+/// As `cast`, for a try that can fail.
+pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) Error!Value {
     if (value == .null_value) return .null_value;
     if (value == .jsonb and context == .explicit) {
         if (try scalarOfJsonb(value.jsonb, target)) |scalar| return scalar;
@@ -197,7 +209,7 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         } },
         .cidr => .{ .cidr = switch (value) {
             .inet, .cidr => |network| network.masked(),
-            .text => |text| Network.parseCidr(text) catch return Error.InvalidValue,
+            .text => |text| Network.parseCidr(text) catch |err| return refuseCidr(text, err),
             else => return Error.TypeError,
         } },
         .array => .{ .array = try toArray(gpa, value, target.element(), context) },
@@ -262,7 +274,7 @@ pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemo
     if (value == .text and target.column_type == .blob) {
         return .{ .blob = try gpa.dupe(u8, value.text) }; // A \\ in it is two characters.
     }
-    const result = cast(gpa, value, target, .explicit) catch |err| switch (err) {
+    const result = convert(gpa, value, target, .explicit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -270,7 +282,7 @@ pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemo
     const is_kept = if (value == .text)
         keepsText(value.text, result)
     else is_kept: {
-        const back = cast(gpa, result, .ofValue(value), .explicit) catch |err| switch (err) {
+        const back = convert(gpa, result, .ofValue(value), .explicit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :is_kept false,
         };
@@ -430,6 +442,14 @@ pub fn toReal(value: Value) Error!f64 {
         },
         else => return Error.TypeError,
     }
+}
+
+fn refuseCidr(text: []const u8, err: network_mod.Error) Error {
+    if (err != error.BitsBehindMask) return Error.InvalidValue;
+    const why = "invalid cidr value: \"{s}\"";
+    const refused = reason.give(Error.InvalidValue, "22P02", why, .{text});
+    reason.explain("Value has bits set to right of mask.", .{});
+    return refused;
 }
 
 /// The nearest number to the decimal.
@@ -669,7 +689,16 @@ fn parseBytes(gpa: Allocator, text: []const u8) Error![]u8 {
 
 /// The bytes of pairs of hexadecimal digits.
 pub fn parseHex(gpa: Allocator, digits: []const u8) Error![]u8 {
-    if (digits.len % 2 != 0) return Error.InvalidValue;
+    for (digits, 0..) |digit, i| if (!std.ascii.isHex(digit)) {
+        const length = std.unicode.utf8ByteSequenceLength(digit) catch 1;
+        const text = digits[i..@min(i + length, digits.len)];
+        const format_text = "invalid hexadecimal digit: \"{s}\"";
+        return reason.give(Error.InvalidValue, "22023", format_text, .{text});
+    };
+    if (digits.len % 2 != 0) {
+        const text = "invalid hexadecimal data: odd number of digits";
+        return reason.give(Error.InvalidValue, "22023", text, .{});
+    }
     const bytes = try gpa.alloc(u8, digits.len / 2);
     errdefer gpa.free(bytes);
     _ = std.fmt.hexToBytes(bytes, digits) catch return Error.InvalidValue;
@@ -877,8 +906,15 @@ fn parseDateTime(text: []const u8) Error!DateTime {
     return .{ .days = days, .micros = micros, .offset_s = switch (zone) {
         .none => null,
         .offset_s => |offset_s| offset_s,
-        .name => |name| time_zone.offsetOf(name, local_s) orelse return Error.InvalidValue,
+        .name => |name| time_zone.offsetOf(name, local_s) orelse return unknownZone(name),
     } };
+}
+
+fn unknownZone(name: []const u8) Error {
+    const shown = name[0..@min(name.len, 64)];
+    var buffer: [64]u8 = undefined;
+    const lower = std.ascii.lowerString(&buffer, shown);
+    return reason.give(Error.InvalidValue, "22023", "time zone \"{s}\" not recognized", .{lower});
 }
 
 /// The time zone in a text: hours to the east, or the name of a place or of a clock.
@@ -888,7 +924,7 @@ fn parseTime(text: []const u8) Error!i64 {
     var scanner: Scanner = .{ .text = trimmed(text) };
     const micros = try scanner.timeOfDay();
     const zone = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
-    if (zone == .name and time_zone.offsetOf(zone.name, 0) == null) return Error.InvalidValue;
+    if (zone == .name and time_zone.offsetOf(zone.name, 0) == null) return unknownZone(zone.name);
     if (!scanner.isAtEnd()) return Error.InvalidValue;
     return micros;
 }
@@ -1308,11 +1344,14 @@ fn parseElements(gpa: Allocator, scanner: *Scanner, target: Target) Error![]Valu
 }
 
 // The two that hold an array, with names so that no function has one of them alone.
-const array_start = '{';
-const array_end = '}';
+pub const array_start = '{';
+pub const array_end = '}';
 
 fn parseElement(gpa: Allocator, scanner: *Scanner, target: Target) Error!Value {
-    if (scanner.peek() == array_start) return Error.TypeError; // No arrays of more dimensions yet.
+    if (scanner.peek() == array_start) {
+        const text = "arrays of more than one dimension are not supported";
+        return reason.give(Error.TypeError, "0A000", text, .{});
+    }
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     const has_quotes = scanner.take('"');

@@ -1423,9 +1423,9 @@ is not possible, the statement fails and changes nothing.
 CREATE TABLE t (id INTEGER, price NUMERIC(6, 2), day DATE, name VARCHAR(3));
 
 INSERT INTO t VALUES ('1', 9.999, '2024-01-31', 'abc');  -- 1, 10.00, 2024-01-31, abc
-INSERT INTO t (id) VALUES ('one');                       -- error: "one" is no integer
-INSERT INTO t (price) VALUES (12345);                    -- error: "12345" is too big
-INSERT INTO t (day) VALUES (5);                          -- error: day is a date, and 5 an integer
+INSERT INTO t (id) VALUES ('one');     -- error: invalid input syntax for type integer: "one"
+INSERT INTO t (price) VALUES (12345);  -- error: numeric field overflow
+INSERT INTO t (day) VALUES (5);        -- error: day is a date, and 5 an integer
 ```
 
 A text in a statement also takes the type of what it is compared with: `day < '2024-02-01'` compares
