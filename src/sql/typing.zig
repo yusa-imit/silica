@@ -17,6 +17,8 @@ const caseless = @import("caseless.zig");
 const cast = @import("cast.zig");
 const TypeName = @import("cast_failure.zig").TypeName;
 const catalog = @import("catalog.zig");
+const composite_mod = @import("composite.zig");
+const UnnestColumn = composite_mod.UnnestColumn;
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
 const Enumeration = @import("enumeration.zig").Enumeration;
@@ -26,6 +28,7 @@ const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
 const network_function = @import("network_function.zig");
+const part_change = @import("part_change.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
@@ -87,6 +90,11 @@ pub const Uses = struct {
     naturals: std.ArrayList(Natural) = .empty,
     /// Those that `FROM t AS q (a, b)` gives other names, by their places.
     counted: std.ArrayList(Origin) = .empty,
+    /// The fields of composite types.
+    fields: std.ArrayList(Field) = .empty,
+
+    /// A `.name` behind a row. The name is the one in the expression.
+    pub const Field = struct { of: []const u8, name: []const u8 };
 
     /// The name of a column in an expression.
     pub const Name = struct {
@@ -106,6 +114,8 @@ pub const Uses = struct {
         items: []const ast.ResultColumn,
         place: usize,
         columns: []const Column,
+        /// What `(home).*` stands for: the column or the expression with the row.
+        row: ?*const Expr = null,
         /// Whether the names of the columns need their tables before them.
         needs_prefix: bool,
     };
@@ -142,7 +152,6 @@ fn typeOfNumber(number: i64) Target {
 }
 
 pub const Error = Allocator.Error || error{
-    /// SHOW of a setting that does not exist.
     /// Views read views too deep.
     TooManyViews,
     /// Values that share a place have types that have nothing in common, such as a date and a
@@ -315,7 +324,8 @@ pub fn shareTypesIn(
 ) Error!*const Expr {
     const needs_types = for (columns) |*column| {
         if (column.type.column_type == .timestamptz) break true;
-        if (column.type.modifier.enumeration != null) break true;
+        const modifier = &column.type.modifier;
+        if (modifier.enumeration != null or modifier.composite != null) break true;
         if (column.type.hasCharacters() or column.type.isCaseless()) break true;
     } else false;
     if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr) and
@@ -460,33 +470,21 @@ pub fn noteZonesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!v
     _ = try typing.statement(stmt);
 }
 
-/// The functions of the operators of extensions in an expression. They live as long as the arena.
-pub fn operatorsIn(
+/// Goes through an expression for what `source` notes, such as `operators` and `uses`.
+pub fn noteIn(
     arena: *ast.AstArena,
     source: Source,
     expr: *const Expr,
     columns: []const Column,
-) Error![]const []const u8 {
-    var list: std.ArrayList([]const u8) = .empty;
-    var own = source;
-    own.operators = &list;
-    var typing: Typing = .{ .arena = arena, .source = own, .parameters = &.{} };
+) Error!void {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
     _ = try typing.typeOf(expr, &.{ .columns = columns });
-    return list.items;
 }
 
-/// As `operatorsIn`, for a statement.
-pub fn operatorsOf(
-    arena: *ast.AstArena,
-    source: Source,
-    stmt: ast.Stmt,
-) Error![]const []const u8 {
-    var list: std.ArrayList([]const u8) = .empty;
-    var own = source;
-    own.operators = &list;
-    var typing: Typing = .{ .arena = arena, .source = own, .parameters = &.{} };
+/// As `noteIn`, for a statement.
+pub fn noteOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!void {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
     _ = try typing.statement(stmt);
-    return list.items;
 }
 
 /// Notes what a query reads, and gives its columns.
@@ -535,9 +533,11 @@ const SharedPlaces = struct {
 
     pub fn holds(_: SharedPlaces, expr: *const Expr) ?bool {
         switch (expr.*) {
-            .case_expr, .array_constructor => return true,
+            .case_expr, .array_constructor, .field => return true,
+            .column_ref => |name| if (name.is_field) return true,
             .cast => |conversion| {
-                if (conversion.modifier.enumeration != null) return true;
+                const modifier = &conversion.modifier;
+                if (modifier.enumeration != null or modifier.composite != null) return true;
                 if (conversion.target_type == .type_char) return true;
                 if (conversion.modifier.element == .type_char) return true;
                 if (conversion.target_type == .type_object) return true;
@@ -615,8 +615,8 @@ const Shared = struct {
     type_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The elements of an `int2vector` and an `oidvector`, which begin at 0.
     subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
-    /// The changes in a part of a JSONB.
-    json_changes: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// What the changes in a part of a value have to know of its type, for each step.
+    part_changes: std.AutoHashMapUnmanaged(*const Expr, []const PartKind) = .empty,
     /// The calls that give the places of such elements.
     places: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The names of tables that stand for a row, and the row.
@@ -627,6 +627,8 @@ const Shared = struct {
     caseless: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The `IN` whose query has a CITEXT in some columns, where a text is compared with it.
     text_lists: std.AutoHashMapUnmanaged(*const Expr, []const bool) = .empty,
+    /// The fields for the stars behind rows, by their items in the list of a query.
+    row_stars: std.AutoHashMapUnmanaged(*const ast.ResultColumn, []const *const Expr) = .empty,
     /// The tables that need a column to tell whether they have a row, see `row_mark`.
     marked: std.AutoHashMapUnmanaged(*const ast.TableRef, void) = .empty,
     /// The tables with a name for two columns whose rows somebody wants as a whole, with all names.
@@ -634,6 +636,15 @@ const Shared = struct {
     wholes: std.AutoHashMapUnmanaged(*const ast.TableRef, []const u8) = .empty,
     /// The fields of such a row, by what stands for it.
     whole_fields: std.AutoHashMapUnmanaged(*const Expr, []const *const Expr) = .empty,
+    /// The calls of `unnest` that give the fields of rows.
+    unnested: std.AutoHashMapUnmanaged(*const ast.TableRef, []const UnnestColumn) = .empty,
+
+    const PartKind = union(enum) {
+        elements,
+        keys,
+        /// The names of all fields.
+        field: []const u8,
+    };
 
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
@@ -742,7 +753,7 @@ const Shared = struct {
     /// Whether a value of a type has to change to become one of the other.
     fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
-        if (from.isOtherEnum(target)) return error.EnumsDiffer;
+        if (from.isOtherOwn(target)) return error.EnumsDiffer;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             return differs(from.element(), target.element());
@@ -838,10 +849,19 @@ const Shared = struct {
             return call;
         }
         if (self.subscripts.contains(from)) return self.fromOne(copy);
-        if (self.json_changes.contains(from)) {
+        if (self.part_changes.get(from)) |kinds| {
+            const steps = try self.arena.dupe(ast.PartStep, copy.part_change.steps);
+            for (steps, kinds) |*step, kind| switch (kind) {
+                .elements => {},
+                .keys => {
+                    const places = step.elements;
+                    step.* = .{ .keys = places };
+                },
+                .field => |names| step.field.names = names,
+            };
             const change = try self.arena.create(Expr);
             change.* = copy.*;
-            change.array_change.is_json = true;
+            change.part_change.steps = steps;
             return change;
         }
         if (self.places.contains(from)) return self.moved(.subtract, copy);
@@ -952,8 +972,10 @@ const Shared = struct {
     pub fn tableRef(
         self: *Shared,
         from: *const ast.TableRef,
-        copy: *const ast.TableRef,
+        mapped: *const ast.TableRef,
     ) Shared.Error!*const ast.TableRef {
+        const known = self.unnested.get(from);
+        const copy = if (known) |columns| try self.withFields(mapped, columns) else mapped;
         const whole = self.wholes.get(from);
         if (whole == null and !self.marked.contains(from)) return copy;
         const alias = switch (from.*) {
@@ -1020,6 +1042,49 @@ const Shared = struct {
         return values;
     }
 
+    /// `(SELECT (q.c1).city AS city, ... FROM unnest(...) AS q (c1, ...)) AS q`
+    fn withFields(
+        self: *Shared,
+        ref: *const ast.TableRef,
+        columns: []const UnnestColumn,
+    ) Shared.Error!*const ast.TableRef {
+        const arena = self.arena;
+        var call = ref.table_function;
+        const alias = call.alias orelse call.name;
+        const count = call.args.len + @intFromBool(call.with_ordinality);
+        const names = try arena.alloc([]const u8, count);
+        const values = try arena.alloc(*const Expr, count);
+        for (names, values, 1..) |*name, *to, place| {
+            name.* = try std.fmt.allocPrint(arena, "column{d}", .{place});
+            const value = try arena.create(Expr);
+            value.* = .{ .column_ref = .{ .prefix = alias, .name = name.* } };
+            to.* = value;
+        }
+        const has_number = call.with_ordinality;
+        const items = try arena.alloc(ast.ResultColumn, columns.len + @intFromBool(has_number));
+        for (items[0..columns.len], columns) |*item, *column| {
+            const value = values[column.argument];
+            const field = try arena.create(Expr);
+            if (column.field) |name| field.* = .{ .field = .{ .row = value, .name = name } };
+            const own = if (column.field == null) value else field;
+            item.* = .{ .expr = .{ .value = own, .alias = column.name } };
+        }
+        const given = call.column_names;
+        if (has_number) items[columns.len] = .{ .expr = .{
+            .value = values[count - 1],
+            .alias = if (given.len > columns.len) given[columns.len] else "ordinality",
+        } };
+        call.alias = alias;
+        call.column_names = names;
+        const inner = try arena.create(ast.TableRef);
+        inner.* = .{ .table_function = call };
+        const select = try arena.create(ast.SelectStmt);
+        select.* = .{ .columns = items, .from = inner };
+        const result = try arena.create(ast.TableRef);
+        result.* = .{ .subquery = .{ .select = select, .alias = alias, .is_lateral = true } };
+        return result;
+    }
+
     /// The elements of a row, where `u.*` stands for each of its columns.
     pub fn rowOfValues(
         self: *Shared,
@@ -1055,6 +1120,26 @@ const Shared = struct {
             .case_expr => |choice| choice.else_expr.?.record.values,
             else => self.whole_fields.get(row).?,
         };
+    }
+
+    /// The list with the fields of a row in the place of `(home).*`.
+    pub fn resultColumns(
+        self: *Shared,
+        items: []const ast.ResultColumn,
+    ) Shared.Error!?[]const ast.ResultColumn {
+        if (self.row_stars.count() == 0) return null;
+        var list: std.ArrayList(ast.ResultColumn) = .empty;
+        for (items) |*item| {
+            if (self.row_stars.get(item)) |fields| {
+                for (fields) |field| {
+                    try list.append(self.arena, .{ .expr = .{ .value = try self.expr(field) } });
+                }
+            } else try list.append(
+                self.arena,
+                try rewrite.map(self.arena, self, ast.ResultColumn, item.*),
+            );
+        }
+        return list.items;
     }
 
     /// A result has the name of what the statement says, and not of the functions in its place.
@@ -1162,6 +1247,12 @@ const Typing = struct {
     variables: ?*Variables = null,
     /// The types of the values of each `ROW(...)` that has got its type.
     row_types: std.AutoHashMapUnmanaged(*const Expr, []const Target) = .empty,
+    /// The columns of a new row that get only parts of their values, by the NULL that they are so
+    /// far.
+    new_values: std.AutoHashMapUnmanaged(*const Expr, Target) = .empty,
+    new_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The type of the last row that something has asked for a field of, if it has a name.
+    composite_name: ?[]const u8 = null,
 
     const Cte = struct { name: []const u8, columns: []const Column };
 
@@ -1250,14 +1341,19 @@ const Typing = struct {
         const columns = try self.tableColumns(insert.table, insert.alias);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
+            try self.noteInserted(columns, insert.columns, i, value);
             const own = try self.typeOf(value, &.{});
             try self.put(value, own, insertedType(columns, insert.columns, i));
         };
         if (insert.query) |stmt| {
+            for (stmt.columns, 0..) |item, i| {
+                if (item != .expr) continue;
+                try self.noteInserted(columns, insert.columns, i, item.expr.value);
+            }
             const given = try self.query(stmt, &self.outer);
             for (given, 0..) |*column, i| {
                 const target = insertedType(columns, insert.columns, i);
-                if (column.type.isOtherEnum(target)) return error.EnumsDiffer;
+                if (column.type.isOtherOwn(target)) return error.EnumsDiffer;
             }
             for (stmt.columns, 0..) |item, i| {
                 if (item != .expr) break; // The place of those behind a star is not known here.
@@ -1289,6 +1385,19 @@ const Typing = struct {
         return std.mem.concat(self.arena.allocator(), Column, &.{ own, others });
     }
 
+    fn noteInserted(
+        self: *Typing,
+        columns: []const Column,
+        names: ?[]const []const u8,
+        i: usize,
+        value: *const Expr,
+    ) Error!void {
+        // Only a statement that names its columns can have a part of one.
+        const own_names = names orelse return;
+        if (i >= own_names.len) return;
+        try self.noteNewValue(value, own_names[i], insertedType(columns, names, i));
+    }
+
     /// The type of the column that gets the value in place `i` of a new row.
     fn insertedType(columns: []const Column, names: ?[]const []const u8, i: usize) Target {
         const own_names = names orelse return if (i < columns.len) columns[i].type else untyped;
@@ -1310,6 +1419,7 @@ const Typing = struct {
                 .delete, .nothing => {},
                 .update => |update| try self.assign(update.assignments, &both),
                 .insert => |insert| for (insert.values, 0..) |value, i| {
+                    try self.noteInserted(target, insert.columns, i, value);
                     const own = try self.typeOf(value, &both);
                     try self.put(value, own, insertedType(target, insert.columns, i));
                 },
@@ -1336,7 +1446,10 @@ const Typing = struct {
         // There is no query around the statement, so the values themselves change to texts.
         const shown = try self.arena.allocator().dupe(Column, columns);
         var place: usize = 0;
-        for (items) |item| switch (item) {
+        for (items) |item| if (try self.starRow(item, scope)) |row| {
+            const fields = try self.fieldsOfRow(row, "*", scope) orelse &[_]Column{};
+            place += fields.len;
+        } else switch (item) {
             .expr => |output| {
                 const own = &shown[place].type;
                 if (self.shared) |shared| try shared.addName(output.value, own.*);
@@ -1548,7 +1661,9 @@ const Typing = struct {
         const arena = self.arena.allocator();
         var columns: std.ArrayList(Column) = .empty;
         if (self.source.uses) |uses| try self.noteStars(uses, items, scope);
-        for (items) |item| switch (item) {
+        for (items, 0..) |item, place| if (try self.starRow(item, scope)) |row| {
+            try columns.appendSlice(arena, try self.fieldsOfStar(items, place, row, scope));
+        } else switch (item) {
             .all_columns => for (scope.columns) |column| {
                 if (column.is_shared) continue;
                 try columns.append(arena, .{
@@ -1571,13 +1686,61 @@ const Typing = struct {
                     .name = output.alias orelse ast.outputName(output.value),
                     .type = target,
                     .fields = if (target.column_type == .record)
-                        try self.fieldsOf(output.value, scope)
+                        try self.fieldsOfType(target) orelse
+                            try self.fieldsOf(output.value, scope)
                     else
                         null,
                 });
             },
         };
         return columns.items;
+    }
+
+    /// What has the row of `(home).*`, if that is no table.
+    fn starRow(self: *Typing, item: ast.ResultColumn, scope: *const Scope) Error!?*const Expr {
+        switch (item) {
+            .all_columns => return null,
+            .table_all_columns => |name| {
+                if (scope.columnsOf(name).len > 0) return null;
+                if (scope.columnNamed(.{ .name = name }) == null) return null;
+                return try self.arena.create(Expr, .{ .column_ref = .{ .name = name } });
+            },
+            .expr => return if (ast.isRowStar(item)) item.expr.value.field.row else null,
+        }
+    }
+
+    /// The columns that `(home).*` stands for.
+    fn fieldsOfStar(
+        self: *Typing,
+        items: []const ast.ResultColumn,
+        place: usize,
+        row: *const Expr,
+        scope: *const Scope,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        const fields = try self.fieldsOfRow(row, "*", scope) orelse {
+            const text = "record type has not been registered";
+            return reason.give(error.InvalidValue, "42809", text, .{});
+        };
+        const columns = try arena.alloc(Column, fields.len);
+        for (columns, fields) |*to, *field| {
+            to.* = .{ .name = field.name, .type = field.type, .fields = field.fields };
+        }
+        if (self.source.uses) |uses| try uses.stars.append(arena, .{
+            .items = items,
+            .place = place,
+            .columns = columns,
+            .row = row,
+            .needs_prefix = false,
+        });
+        const shared = self.shared orelse return columns;
+        const values = try shared.arena.alloc(*const Expr, columns.len);
+        for (values, columns) |*value, *column| {
+            const field: Expr = .{ .field = .{ .row = row, .name = column.name } };
+            value.* = try self.arena.create(Expr, field);
+        }
+        try shared.row_stars.put(shared.arena, &items[place], values);
+        return columns;
     }
 
     fn noteStars(
@@ -1588,6 +1751,7 @@ const Typing = struct {
     ) Error!void {
         const arena = self.arena.allocator();
         for (items, 0..) |item, place| {
+            if (try self.starRow(item, scope) != null) continue;
             var columns: std.ArrayList(Column) = .empty;
             for (scope.columns) |column| switch (item) {
                 .all_columns => if (!column.is_shared) try columns.append(arena, column),
@@ -1765,6 +1929,9 @@ const Typing = struct {
                     _ = try self.ownFunctionType(function.name, function.args, scope);
                 }
                 const arguments = try self.typesOfSet(function.name, function.args, scope);
+                if (std.ascii.eqlIgnoreCase(function.name, "unnest")) {
+                    if (try self.unnestedRows(ref, arguments)) |columns| return columns;
+                }
                 return self.functionColumns(.{
                     .function_name = function.name,
                     .args = function.args,
@@ -1984,6 +2151,32 @@ const Typing = struct {
         }
     }
 
+    /// The columns of `unnest` for arrays of rows. Null if there are none.
+    fn unnestedRows(
+        self: *Typing,
+        ref: *const ast.TableRef,
+        arrays: []const Target,
+    ) Error!?[]const Column {
+        const arena = self.arena.allocator();
+        const call = ref.table_function;
+        const known = try composite_mod.unnestColumns(arena, arrays, call.column_names) orelse
+            return null;
+        const has_number = call.with_ordinality;
+        const table = call.alias orelse call.name;
+        const columns = try arena.alloc(Column, known.len + @intFromBool(has_number));
+        for (columns[0..known.len], known) |*column, *own| {
+            column.* = .{ .table = table, .name = own.name, .type = own.type };
+        }
+        const names = call.column_names;
+        if (has_number) columns[known.len] = .{
+            .table = table,
+            .name = if (names.len > known.len) names[known.len] else "ordinality",
+            .type = plain(.integer),
+        };
+        if (self.shared) |shared| try shared.unnested.put(shared.arena, ref, known);
+        return columns;
+    }
+
     fn functionColumns(
         self: *Typing,
         scan: PlanNode.TableFunctionScan,
@@ -2026,7 +2219,12 @@ const Typing = struct {
         }
         return switch (function.result.kind) {
             .value => |target| target,
-            .row, .record => plain(.record),
+            .row => |table| row: {
+                const composite = self.source.catalog.findComposite(table) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else plain(.record);
+                break :row if (composite) |own| own.target() else plain(.record);
+            },
+            .record => plain(.record),
             .nothing, .trigger => untyped,
         };
     }
@@ -2151,7 +2349,7 @@ const Typing = struct {
 
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
     fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
-        if (own.isOtherEnum(column)) return error.EnumsDiffer;
+        if (own.isOtherOwn(column)) return error.EnumsDiffer;
         try self.checkLabel(expr, column);
         try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
@@ -2424,12 +2622,49 @@ const Typing = struct {
         name: []const u8,
         scope: *const Scope,
     ) Error!Target {
-        _ = try self.typeOf(row, scope);
-        for (try self.fieldsOf(row, scope) orelse return untyped) |*field| {
-            if (std.mem.eql(u8, field.name, name)) return field.type;
+        const fields = try self.fieldsOfRow(row, name, scope) orelse return untyped;
+        for (fields) |*field| if (std.mem.eql(u8, field.name, name)) {
+            if (self.source.uses) |uses| if (self.composite_name) |of| {
+                try uses.fields.append(self.arena.allocator(), .{ .of = of, .name = name });
+            };
+            return field.type;
+        };
+        if (self.composite_name) |type_name| {
+            const text = "column \"{s}\" not found in data type {s}";
+            return reason.give(error.InvalidValue, "42703", text, .{ name, type_name });
         }
         self.source.wrong_label.* = .{ .text = name, .type_name = "" };
         return error.NoField;
+    }
+
+    /// The columns of the row before `.name`. Null if nobody knows them.
+    fn fieldsOfRow(
+        self: *Typing,
+        row: *const Expr,
+        name: []const u8,
+        scope: *const Scope,
+    ) Error!?[]const Column {
+        const own = try self.typeOf(row, scope);
+        self.composite_name = null;
+        if (own.column_type != .record and isTyped(own)) {
+            const text = "column notation .{s} applied to type {f}, which is not a composite type";
+            const type_name: TypeName = .{ .target = own };
+            return reason.give(error.InvalidValue, "42809", text, .{ name, type_name });
+        }
+        const fields = try self.fieldsOfType(own) orelse return self.fieldsOf(row, scope);
+        self.composite_name = own.modifier.composite.?.name;
+        return fields;
+    }
+
+    /// The columns of a row whose type has a name.
+    fn fieldsOfType(self: *Typing, target: Target) Allocator.Error!?[]const Column {
+        const composite = target.modifier.composite orelse return null;
+        if (target.column_type != .record) return null;
+        const columns = try self.arena.allocator().alloc(Column, composite.fields.len);
+        for (columns, composite.fields) |*column, *field| {
+            column.* = .{ .name = field.name, .type = field.type };
+        }
+        return columns;
     }
 
     /// The columns of a row, if the expression says which it has.
@@ -2575,7 +2810,12 @@ const Typing = struct {
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
                 const own = try self.typeOf(conversion.expr, scope);
-                if (own.isOtherEnum(target)) return error.EnumsDiffer;
+                if (own.isOtherOwn(target)) {
+                    const text = "cannot cast type {f} to {f}";
+                    const from: TypeName = .{ .target = own };
+                    const to: TypeName = .{ .target = target };
+                    return reason.give(error.InvalidValue, "42846", text, .{ from, to });
+                }
                 try self.checkText(conversion.expr, target);
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
@@ -2648,23 +2888,11 @@ const Typing = struct {
                 };
                 return if (has_slice) withoutLimits(array) else elementOf(array);
             },
-            .array_change => |change| {
-                const array = try self.typeOf(change.array, scope);
-                const is_json = array.column_type == .jsonb;
-                if (is_json) {
-                    try self.typeSteps(change.places, scope);
-                    if (self.shared) |shared| {
-                        try shared.json_changes.put(shared.arena, expr, {});
-                    }
-                } else try checkArray(array);
-                const has_slice = !is_json and try self.typePlaces(change.places, scope);
-                const is_whole = is_json or !isTyped(array) or has_slice;
-                const wanted = if (is_whole) array else array.element();
-                const own = try self.typeOf(change.value, scope);
-                try checkPart(change.array, own, wanted);
-                try self.checkText(change.value, wanted);
-                try self.put(change.value, own, wanted);
-                return array;
+            .part_change => {
+                const whole = &expr.part_change.whole.*;
+                const is_new = whole.* == .null_literal;
+                const known = if (is_new) self.new_values.get(whole) else null;
+                return self.changeType(expr, known orelse try self.typeOf(whole, scope), scope);
             },
             .row_constructor => |values| {
                 const types = try self.typesOf(values, scope);
@@ -2681,6 +2909,71 @@ const Typing = struct {
                 return plain(.boolean);
             },
         }
+    }
+
+    /// The type of a value with a change in a part of it. `whole` is the one of the value.
+    fn changeType(
+        self: *Typing,
+        expr: *const Expr,
+        whole: Target,
+        scope: *const Scope,
+    ) Error!Target {
+        const change = &expr.part_change;
+        var column = self.changedColumn(expr);
+        var holder: part_change.Holder = .{ .column = column };
+        var target = whole;
+        const kinds = try self.arena.allocator().alloc(Shared.PartKind, change.steps.len);
+        for (kinds, change.steps) |*kind, step| switch (step) {
+            .field => |*field| {
+                const own = try part_change.fieldType(target, field.name, column);
+                const composite = target.modifier.composite;
+                kind.* = .{ .field = if (composite) |of| of.names else "" };
+                holder = .{ .field = field.name };
+                column = field.name;
+                target = own;
+            },
+            .elements, .keys => |places| if (target.column_type == .jsonb) {
+                kind.* = .keys;
+                try self.typeSteps(places, scope);
+            } else {
+                kind.* = .elements;
+                try checkArray(target);
+                const has_slice = try self.typePlaces(places, scope);
+                holder = .{ .column = column };
+                if (isTyped(target) and !has_slice) target = target.element();
+            },
+        };
+        if (self.shared) |shared| try shared.part_changes.put(shared.arena, expr, kinds);
+        const own = try self.typeOf(change.value, scope);
+        try part_change.check(holder, own, target);
+        try self.checkText(change.value, target);
+        try self.put(change.value, own, target);
+        return whole;
+    }
+
+    /// The name of the column that a change is in.
+    fn changedColumn(self: *const Typing, expr: *const Expr) []const u8 {
+        var whole = expr;
+        while (whole.* == .part_change) whole = whole.part_change.whole;
+        return switch (whole.*) {
+            .column_ref => |name| name.name,
+            else => self.new_names.get(whole) orelse "",
+        };
+    }
+
+    /// The type and the name of the column that gets a value in a new row, for a change in a part
+    /// of it.
+    fn noteNewValue(
+        self: *Typing,
+        value: *const Expr,
+        name: []const u8,
+        target: Target,
+    ) Error!void {
+        if (value.* != .part_change) return;
+        var whole = value;
+        while (whole.* == .part_change) whole = whole.part_change.whole;
+        try self.new_values.put(self.arena.allocator(), whole, target);
+        try self.new_names.put(self.arena.allocator(), whole, name);
     }
 
     /// What the expressions inside a condition are.
@@ -3415,23 +3708,6 @@ fn checkArray(array: Target) Error!void {
     return reason.give(error.InvalidValue, "42804", text, .{name});
 }
 
-/// Refuse a value of the type `own` that cannot go into a part of the array.
-fn checkPart(array: *const Expr, own: Target, wanted: Target) Error!void {
-    // The text of another column can be the text of a number.
-    const is_text = own.column_type == .text or own.column_type == .citext;
-    if (is_text and wanted.column_type != .jsonb) return;
-    if (cast.isAssignable(own, wanted)) return;
-    var column = array;
-    while (column.* == .array_change) column = column.array_change.array;
-    const text = "subscripted assignment to \"{s}\" requires type {f} but expression is of " ++
-        "type {f}";
-    const wanted_name: TypeName = .{ .target = wanted };
-    const own_name: TypeName = .{ .target = own };
-    return reason.give(error.InvalidValue, "42804", text, .{
-        column.column_ref.name, wanted_name, own_name,
-    });
-}
-
 /// An array of arrays has the type of these: it is one with more dimensions.
 fn arrayOf(element: Target) Target {
     const inner = withoutLimits(element);
@@ -3441,6 +3717,7 @@ fn arrayOf(element: Target) Target {
         .length = inner.modifier.length,
         .precision = inner.modifier.precision,
         .enumeration = inner.modifier.enumeration,
+        .composite = inner.modifier.composite,
     } };
 }
 
@@ -3454,6 +3731,7 @@ fn withoutLimits(target: Target) Target {
             .length = if (target.hasCharacters()) target.modifier.length else 0,
             .precision = if (target.hasNamedPrecision()) target.modifier.precision else 0,
             .enumeration = target.modifier.enumeration,
+            .composite = target.modifier.composite,
         },
     };
 }

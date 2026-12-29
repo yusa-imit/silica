@@ -60,15 +60,27 @@ pub fn expanded(
     return whole;
 }
 
-/// A table, or a view with the columns of its query.
+/// A table, a view with the columns of its query, or a composite type.
 const Source = struct {
     table: TableInfo,
-    is_view: bool,
+    is_own: bool,
 
     fn open(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!Source {
         const kind = try relation.kindOf(db, name) orelse .table;
         const has_rows = kind == .table or kind == .@"materialized view";
-        if (has_rows) return .{ .table = try db.openTable(name), .is_view = false };
+        if (has_rows) return .{ .table = try db.openTable(name), .is_own = true };
+        const composite = db.catalog.findComposite(name) catch |err|
+            return Database.catalogError(err);
+        if (composite) |found| {
+            const columns = try arena.allocator().alloc(catalog.ColumnInfo, found.fields.len);
+            for (columns, found.fields) |*column, *field| column.* = .{
+                .name = field.name,
+                .column_type = field.type.column_type,
+                .flags = .{ .has_modifier = !std.meta.eql(field.type.modifier, .{}) },
+                .modifier = field.type.modifier,
+            };
+            return .ofColumns(name, columns);
+        }
         if (kind != .view) {
             const text = "relation \"{s}\" is invalid in LIKE clause";
             const err = db.refuse("42809", name, text, .{name});
@@ -80,12 +92,16 @@ const Source = struct {
         const star = try arena.allocator().dupe(ast.ResultColumn, &.{.all_columns});
         const query: ast.Stmt = .{ .select = .{ .columns = star, .from = view } };
         const columns = try db.columnsOfQuery(arena, query, &.{});
+        return .ofColumns(name, columns);
+    }
+
+    fn ofColumns(name: []const u8, columns: []const catalog.ColumnInfo) Source {
         const table: TableInfo = .{ .name = name, .columns = columns, .constraints = &.{} };
-        return .{ .table = table, .is_view = true };
+        return .{ .table = table, .is_own = false };
     }
 
     fn close(self: *const Source, db: *Database) void {
-        if (!self.is_view) self.table.deinit(db.allocator);
+        if (self.is_own) self.table.deinit(db.allocator);
     }
 };
 

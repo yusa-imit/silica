@@ -338,11 +338,19 @@ TRUNCATE users, posts RESTART IDENTITY;
 CREATE TYPE name AS ENUM ('label' [, ...]);
 ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER} 'other label'];
 ALTER TYPE name RENAME VALUE 'label' TO 'new label';
+
+CREATE TYPE name AS (field type [, ...]);
+ALTER TYPE name ADD ATTRIBUTE field type [, ...];
+ALTER TYPE name DROP ATTRIBUTE [IF EXISTS] field [CASCADE];
+ALTER TYPE name ALTER ATTRIBUTE field TYPE type;
+ALTER TYPE name RENAME ATTRIBUTE field TO new_field;
+
 ALTER TYPE name RENAME TO new_name;
 DROP TYPE [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-Makes a type for columns whose values are one of the labels. See [Enum Types](#enum-types).
+The first form makes a type for columns whose values are one of the labels, see [Enum Types](#enum-types). The
+second one makes a type whose values are rows, see [Composite Types](#composite-types).
 
 - `ADD VALUE` takes as long for a large table as for a small one. The new label can be used at once, also in the
   same transaction.
@@ -350,6 +358,8 @@ Makes a type for columns whose values are one of the labels. See [Enum Types](#e
   or a function has the label, it is an error.
 - `DROP TYPE` is an error as long as a column has the type, or an expression, a view or a function names it. The
   error says which. `CASCADE` drops all of them, the columns with their values. A label cannot be dropped.
+- The statements for fields change the values in all tables. `ALTER ATTRIBUTE` is an error if a column has the type.
+  `DROP ATTRIBUTE` with `CASCADE` drops the views, indexes and CHECKs that read the field.
 
 A type cannot have the name of a table or a view, and the other way round.
 
@@ -1795,6 +1805,41 @@ SELECT enum_range(NULL::status);  -- {open,running,failed,done}
   also when no row needs it. Spaces and the case of the letters count.
 - An enum cannot be compared with a column of type TEXT or with another enum. `state::text` is the label as a text,
   and `name::status` makes a value of a text. INSERT and UPDATE do that by themselves.
+- Clients of the server get and send these values as texts.
+
+### Composite Types
+
+`CREATE TYPE ... AS (...)` makes a type whose values are rows with these fields.
+
+```sql
+CREATE TYPE place AS (lat DOUBLE PRECISION, lon DOUBLE PRECISION);
+CREATE TYPE address AS (street TEXT, city TEXT, at place);
+CREATE TABLE people (id INTEGER PRIMARY KEY, home address, others address[]);
+
+INSERT INTO people VALUES
+    (1, ROW('Main 1', 'Bern', ROW(46.9, 7.4)), NULL),
+    (2, '("Side 2",Rome,)', ARRAY[ROW('a', 'Oslo', NULL)::address]);
+INSERT INTO people (id, home.city) VALUES (3, 'Paris');
+
+SELECT id, (home).city FROM people WHERE (home).at.lat > 40;    -- 1, Bern
+SELECT (home).* FROM people WHERE id = 1;                       -- three columns
+SELECT (others[1]).city FROM people WHERE id = 2;               -- Oslo
+UPDATE people SET home.city = 'Roma', home.at.lat = 41.9 WHERE id = 2;
+UPDATE people SET others[1].city = 'Bergen' WHERE id = 2;
+CREATE INDEX people_city ON people (((home).city));
+
+SELECT city FROM unnest(ARRAY[ROW('b', 'Lyon', NULL)::address]);
+```
+
+- A name before the point stands for a table, so a field of a column needs the parentheses: `(home).city`, or
+  `(people.home).city`. The name of a column behind SET has none.
+- `ROW(...)` and the text `'(a,b)'` become a value of the type in INSERT, UPDATE and beside `::`. A text with a comma,
+  a parenthesis or a space at an end has quotes around it, and nothing at all is NULL.
+- Two values are compared field by field, and can be in a UNIQUE or PRIMARY KEY, in `ORDER BY` and in `GROUP BY`.
+- `home IS NULL` is true if all fields are NULL, and `home IS NOT NULL` if none is, as the SQL standard has it.
+- A function can take and return values of the type. One that returns it, or `SETOF` it, has the fields as columns:
+  `SELECT city FROM find_home(1)`. In PL/pgSQL a variable of the type has fields like a record: `h.city := 'Bern';`.
+- A field cannot be of a domain yet. A table is no type for a column.
 - Clients of the server get and send these values as texts.
 
 ### Domains

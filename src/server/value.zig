@@ -139,7 +139,8 @@ pub fn oidOf(target: Target) i32 {
         .jsonpath => oid.jsonpath,
         .tsvector => oid.tsvector,
         .tsquery => oid.tsquery,
-        .record => oid.record,
+        // So is that of a type for rows that has a name.
+        .record => if (target.modifier.composite == null) oid.record else oid.text,
         .array => {
             const element = oidOf(target.element());
             for (arrays) |pair| if (pair.element == element) return pair.array;
@@ -334,7 +335,12 @@ fn writeBinary(
         .uuid => |bytes| try writer.writeAll(&bytes),
         .inet, .cidr => |network| try writeNetwork(writer, network, value == .cidr),
         .array => |elements| try writeArray(arena, writer, elements, target),
-        .record => |record| try writeRecord(arena, writer, record.values),
+        .record => |record| {
+            if (target.modifier.composite == null) {
+                return writeRecord(arena, writer, record.values);
+            }
+            try writer.writeAll(try textOf(arena, value));
+        },
         .tsvector, .tsquery => return error.UnsupportedBinaryType,
     }
 }

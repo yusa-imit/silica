@@ -1101,6 +1101,10 @@ pub const Call = struct {
                 if (place == 0 or place > own_kind.columns.len) return .null_value;
                 break :own own_kind.columns[place - 1].name;
             },
+            .composite => |composite| own: {
+                if (place == 0 or place > composite.fields.len) return .null_value;
+                break :own composite.fields[place - 1].name;
+            },
             else => return .null_value,
         };
         return self.comment(self.numberAt(0), name);
@@ -1123,7 +1127,7 @@ pub const Call = struct {
             .index => |index| if (part != .indexes) {
                 count = try executor.countLeafPages(self.arena, pages, index.info.root_page_id);
             },
-            .view, .sequence, .system, .system_view => {},
+            .view, .sequence, .composite, .system, .system_view => {},
         }
         return .{ .integer = count * pages.filePageSize() };
     }

@@ -1,10 +1,11 @@
 //! A row as one value: `ROW(1, 'a')`, `NEW` in a trigger, or the `u` of `SELECT to_jsonb(u) FROM
-//! users u`. No column can hold one.
+//! users u`. A column can hold one if CREATE TYPE has made its type, see `composite.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const cast = @import("cast.zig");
+const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 
 /// Behind the name of each field.
@@ -111,6 +112,100 @@ fn appendField(gpa: Allocator, text: *std.ArrayList(u8), field: []const u8) Allo
         try text.append(gpa, byte);
     }
     try text.append(gpa, '"');
+}
+
+/// Reads what `format` writes. Adds the texts of the `count` fields, with null for NULL. The caller
+/// owns them, also after an error.
+pub fn parse(
+    gpa: Allocator,
+    text: []const u8,
+    count: usize,
+    fields: *std.ArrayList(?[]const u8),
+) cast.Error!void {
+    const blank = " \t\n\r\x0b\x0c";
+    var rest = std.mem.trimStart(u8, text, blank);
+    rest = std.mem.cutPrefix(u8, rest, "(") orelse
+        return malformed(text, "Missing left parenthesis.");
+    for (0..count) |i| {
+        if (i > 0) rest = std.mem.cutPrefix(u8, rest, ",") orelse
+            return malformed(text, "Too few columns.");
+        try fields.ensureUnusedCapacity(gpa, 1);
+        const is_null = rest.len > 0 and (rest[0] == ',' or rest[0] == ')');
+        const field = if (is_null) null else try takeField(gpa, text, &rest);
+        fields.appendAssumeCapacity(field);
+    }
+    rest = std.mem.cutPrefix(u8, rest, ")") orelse return malformed(text, "Too many columns.");
+    if (std.mem.trimStart(u8, rest, blank).len > 0) {
+        return malformed(text, "Junk after right parenthesis.");
+    }
+}
+
+fn takeField(gpa: Allocator, whole: []const u8, rest: *[]const u8) cast.Error![]const u8 {
+    var field: std.ArrayList(u8) = .empty;
+    errdefer field.deinit(gpa);
+    var is_quoted = false;
+    while (rest.len > 0) {
+        const byte = rest.*[0];
+        if (!is_quoted and (byte == ',' or byte == ')')) return field.toOwnedSlice(gpa);
+        rest.* = rest.*[1..];
+        if (byte == '"') {
+            const is_double = is_quoted and rest.len > 0 and rest.*[0] == '"';
+            if (!is_double) {
+                is_quoted = !is_quoted;
+                continue;
+            }
+            rest.* = rest.*[1..];
+        } else if (byte == '\\') {
+            if (rest.len == 0) break;
+            try field.append(gpa, rest.*[0]);
+            rest.* = rest.*[1..];
+            continue;
+        }
+        try field.append(gpa, byte);
+    }
+    return malformed(whole, "Unexpected end of input.");
+}
+
+fn malformed(text: []const u8, comptime detail: []const u8) cast.Error {
+    const refused =
+        reason.give(error.InvalidValue, "22P02", "malformed record literal: \"{s}\"", .{text});
+    reason.explain(detail, .{});
+    return refused;
+}
+
+test "the text of a record is read as it is written" {
+    const gpa = std.testing.allocator;
+    const Case = struct { []const u8, []const ?[]const u8 };
+    for ([_]Case{
+        .{ "(1,,\"\",\"a b\",\"q\"\"\\\\\",t)", &.{ "1", null, "", "a b", "q\"\\", "t" } },
+        .{ " ( a b,c\\,d) ", &.{ " a b", "c,d" } },
+        .{ "(\"(1,2)\"x)", &.{"(1,2)x"} },
+        .{ "()", &.{null} },
+        .{ "()", &.{} },
+    }) |case| {
+        var fields: std.ArrayList(?[]const u8) = .empty;
+        defer {
+            for (fields.items) |own| if (own) |text| gpa.free(text);
+            fields.deinit(gpa);
+        }
+        try parse(gpa, case[0], case[1].len, &fields);
+        for (case[1], fields.items) |wanted, found| {
+            if (wanted) |text| {
+                try std.testing.expectEqualStrings(text, found.?);
+            } else try std.testing.expectEqual(null, found);
+        }
+    }
+    const wrong = [_][]const u8{
+        "", "1,2", "(1)", "(1,2,3)", "(1,2", "(1,2) x", "(1,\"2)", "(1,\\",
+    };
+    for (wrong) |text| {
+        var fields: std.ArrayList(?[]const u8) = .empty;
+        defer {
+            for (fields.items) |own| if (own) |field| gpa.free(field);
+            fields.deinit(gpa);
+        }
+        try std.testing.expectError(error.InvalidValue, parse(gpa, text, 2, &fields));
+    }
 }
 
 test "the text of a record has quotes where they are needed" {

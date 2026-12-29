@@ -21,6 +21,7 @@ const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
 const Domain = @import("domain.zig").Domain;
 const extension = @import("extension.zig");
+const Composite = @import("composite.zig").Composite;
 const Enumeration = enumeration.Enumeration;
 const grant = @import("grant.zig");
 const own_function = @import("own_function.zig");
@@ -83,6 +84,8 @@ pub const Relation = struct {
         index: Index,
         view: *const View,
         sequence: *const Counter,
+        /// A type of rows without a table.
+        composite: *const Composite,
         /// One of the tables of the system.
         system: *const system_tables.Table,
         system_view: *const system_views.View,
@@ -111,6 +114,8 @@ pub const OwnType = struct {
         domain: *const Domain,
         /// The number of the table or the view.
         row_of: u32,
+        /// The number of the relation that has its fields.
+        composite: u32,
         /// The type CITEXT of the extension with this name.
         caseless,
     },
@@ -324,6 +329,7 @@ pub const Snapshot = struct {
         const arena = self.arena.allocator();
         for (try self.entriesOf(.type)) |entry| try self.addType(entry.name);
         for (try self.entriesOf(.domain)) |entry| try self.addType(entry.name);
+        for (try self.entriesOf(.composite)) |entry| try self.addComposite(entry.name);
         try self.addCaseless();
         for (try self.entriesOf(.table)) |entry| try self.addTable(entry.name);
         for (try self.entriesOf(.sequence)) |entry| {
@@ -394,15 +400,33 @@ pub const Snapshot = struct {
                 .kind = .{ .row_of = number },
             });
         }
+        if (kind == .composite) relation.row_type = try self.numberFor("type", name, "");
         try self.addRelation(relation);
         return number;
     }
 
     fn addType(self: *Snapshot, name: []const u8) !void {
+        const labels = try self.catalog.findEnumeration(name);
+        return self.addOwnType(name, if (labels) |found|
+            .{ .enumeration = found }
+        else
+            .{ .domain = (try self.catalog.findDomain(name)).? });
+    }
+
+    fn addComposite(self: *Snapshot, name: []const u8) !void {
+        const composite = try self.catalog.findComposite(name) orelse return;
+        const number = try self.addNamed(composite.name, .{ .composite = composite });
+        try self.addOwnType(composite.name, .{ .composite = number });
+    }
+
+    fn addOwnType(
+        self: *Snapshot,
+        name: []const u8,
+        kind: @FieldType(OwnType, "kind"),
+    ) Allocator.Error!void {
         const arena = self.arena.allocator();
         const number = try self.numberFor("type", name, "");
         const array = try self.numberFor("type", name, "[]");
-        const labels = try self.catalog.findEnumeration(name);
         const place = self.placeOf(name);
         try self.types.put(arena, number, .{
             .number = number,
@@ -410,10 +434,7 @@ pub const Snapshot = struct {
             .name = name,
             .own = place.own,
             .schema = place.schema,
-            .kind = if (labels) |found|
-                .{ .enumeration = found }
-            else
-                .{ .domain = (try self.catalog.findDomain(name)).? },
+            .kind = kind,
         });
         try self.type_numbers.put(arena, name, number);
     }
@@ -583,13 +604,12 @@ pub const Snapshot = struct {
     /// The number of a type, or 0 for none.
     pub fn typeNumber(self: *const Snapshot, target: cast.Target) u32 {
         if (target.modifier.domain) |domain| return self.type_numbers.get(domain.name) orelse 0;
-        if (system_types.numberOf(target)) |number| return number;
+        const is_row = target.modifier.composite != null;
+        if (!is_row) if (system_types.numberOf(target)) |number| return number;
         const number = if (target.isCaseless())
             self.caseless_type
-        else if (target.modifier.enumeration) |found|
-            self.type_numbers.get(found.name) orelse 0
         else
-            0;
+            self.type_numbers.get(target.modifier.typeName()) orelse 0;
         if (number == 0) return 0;
         return if (target.column_type == .array) self.types.get(number).?.array else number;
     }

@@ -31,6 +31,8 @@ const with_query = @import("with_query.zig");
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
 const TableInfo = catalog_mod.TableInfo;
+const composite_mod = @import("composite.zig");
+const Composite = composite_mod.Composite;
 const Target = cast.Target;
 const TypeName = cast_failure.TypeName;
 
@@ -77,6 +79,7 @@ pub const ErrorKind = enum {
     not_supported,
     /// A statement would change a table of the system.
     system_table,
+    no_rows,
 
     pub fn sqlstate(self: ErrorKind) *const [5:0]u8 {
         return switch (self) {
@@ -94,6 +97,7 @@ pub const ErrorKind = enum {
             .column_count_mismatch, .invalid_expression, .star_not_allowed => "42601",
             .not_supported => "0A000",
             .system_table => "42501",
+            .no_rows => "42809",
         };
     }
 };
@@ -126,6 +130,8 @@ pub const SchemaProvider = struct {
     const VTable = struct {
         getTable: *const fn (ptr: *anyopaque, allocator: Allocator, name: []const u8) ?TableInfo,
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
+        hasRowTypes: *const fn (ptr: *anyopaque) bool,
+        hasNoRows: *const fn (ptr: *anyopaque, name: []const u8) bool,
         findFunction: *const fn (ptr: *anyopaque, name: []const u8, args_count: usize) Found,
         /// The type of a column of a table with all that the catalog knows about it. The names are
         /// of such a column.
@@ -143,6 +149,16 @@ pub const SchemaProvider = struct {
 
     pub fn tableExists(self: SchemaProvider, name: []const u8) bool {
         return self.vtable.tableExists(self.ptr, name);
+    }
+
+    /// Whether CREATE TYPE has made the type of a row.
+    pub fn hasRowTypes(self: SchemaProvider) bool {
+        return self.vtable.hasRowTypes(self.ptr);
+    }
+
+    /// Whether an index or a composite type has the name. No query can read these.
+    pub fn hasNoRows(self: SchemaProvider, name: []const u8) bool {
+        return self.vtable.hasNoRows(self.ptr, name);
     }
 
     /// What there is for a call of a function that CREATE FUNCTION or an extension has made.
@@ -168,6 +184,8 @@ const ScopeTable = struct {
     shared: []const []const u8 = &.{},
     /// Whether it has the columns of `hidden_column.zig`.
     has_hidden: bool = false,
+    /// Whether only `typing.zig` knows all columns.
+    is_open: bool = false,
 
     fn showsAlone(self: *const ScopeTable, column: []const u8) bool {
         for (self.shared) |name| if (std.ascii.eqlIgnoreCase(name, column)) return false;
@@ -318,7 +336,7 @@ pub const Analyzer = struct {
         }
         for (columns) |*column| switch (column.column_type) {
             // The columns of `SchemaProvider` do not say what the elements of an array are.
-            .@"enum", .array, .untyped => self.needs_types = true,
+            .@"enum", .array, .record, .untyped => self.needs_types = true,
             // Few operators and functions take these.
             .tsvector, .tsquery => self.needs_types = true,
             // Another text beside one of these changes how the two are compared.
@@ -392,6 +410,10 @@ pub const Analyzer = struct {
             const text = "permission denied: \"{s}\" is a system catalog";
             return self.addErrorAt(name, .system_table, text, .{name});
         }
+        if (self.schema.hasNoRows(name)) {
+            const own = schema_mod.ownName(name);
+            return self.addErrorAt(own, .no_rows, "cannot open relation \"{s}\"", .{own});
+        }
         const text = "relation \"{s}\" does not exist";
         const own = schema_mod.asked(name);
         self.addErrorAt(own, .table_not_found, text, .{own});
@@ -428,7 +450,54 @@ pub const Analyzer = struct {
         if (!function.takes(call.args.len) and !is_unnest) {
             return self.noteWrongCall(.{ .name = call.name, .args = call.args });
         }
+        if (is_unnest) {
+            const is_done = self.addUnnestColumns(&call) catch return self.noteOutOfMemory();
+            if (is_done) return;
+        }
+        const is_open = is_unnest and for (call.args) |arg| {
+            if (self.canHaveRows(arg)) break true;
+        } else false;
         self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
+        if (!is_open or self.scope_tables.items.len == 0) return;
+        const added = &self.scope_tables.items[self.scope_tables.items.len - 1];
+        added.is_open = self.schema.hasRowTypes();
+    }
+
+    /// Whether it is an array of which nobody knows here that its elements are no rows.
+    fn canHaveRows(self: *Analyzer, array: *const ast.Expr) bool {
+        return switch (rewrite.bare(array).*) {
+            .array_constructor, .cast, .string_literal, .null_literal => false,
+            else => self.shownTarget(array).modifier.element == .untyped,
+        };
+    }
+
+    /// The fields of rows as columns. False if no array is known to have rows.
+    fn addUnnestColumns(
+        self: *Analyzer,
+        call: *const @FieldType(ast.TableRef, "table_function"),
+    ) Allocator.Error!bool {
+        const arena = self.arena.allocator();
+        const arrays = try arena.alloc(Target, call.args.len);
+        for (arrays, call.args) |*array, arg| array.* = self.shownTarget(arg);
+        const known = try composite_mod.unnestColumns(arena, arrays, call.column_names) orelse
+            return false;
+        const has_number = call.with_ordinality;
+        const columns = try arena.alloc(ColumnInfo, known.len + @intFromBool(has_number));
+        for (columns[0..known.len], known) |*column, *own| column.* = .{
+            .name = own.name,
+            .column_type = own.type.column_type,
+            .flags = .{ .has_modifier = !std.meta.eql(own.type.modifier, .{}) },
+            .modifier = own.type.modifier,
+        };
+        const names = call.column_names;
+        if (has_number) columns[known.len] = .{
+            .name = if (names.len > known.len) names[known.len] else "ordinality",
+            .column_type = .integer,
+            .flags = .{},
+        };
+        self.needs_types = true;
+        _ = self.addToScope(call.alias orelse call.name, call.name, columns);
+        return true;
     }
 
     fn addTableFunctionColumns(
@@ -495,6 +564,10 @@ pub const Analyzer = struct {
             self.needs_types = true; // `typing.zig` puts the columns in its place.
             return null;
         }
+        if ((found == .no_column or found == .no_table) and self.isOpen(name.prefix)) {
+            self.needs_types = true;
+            return null;
+        }
         switch (found) {
             .column => |column| {
                 // `typing.zig` reads and writes the places of rows.
@@ -554,7 +627,16 @@ pub const Analyzer = struct {
         const is_star = std.mem.eql(u8, name.name, "*");
         const table = if (is_star) name.prefix else if (name.prefix == null) name.name else null;
         const wanted = table orelse return false;
-        if (!self.has_rows) return false;
+        return self.has_rows and self.findTable(wanted, false) != null;
+    }
+
+    /// Whether the table, or without a name any table, can have columns that are not known here.
+    fn isOpen(self: *const Analyzer, table: ?[]const u8) bool {
+        return self.findTable(table, true) != null;
+    }
+
+    /// A table that can be read here.
+    fn findTable(self: *const Analyzer, alias: ?[]const u8, is_open: bool) ?*const ScopeTable {
         var end = self.scope_tables.items.len;
         var i = self.scopes_len;
         while (i > 0) {
@@ -562,11 +644,12 @@ pub const Analyzer = struct {
             const scope = self.scopes[i];
             defer end = scope.start;
             if (scope.is_hidden) continue;
-            for (self.scope_tables.items[scope.start..end]) |own| {
-                if (std.mem.eql(u8, own.alias, wanted)) return true;
+            for (self.scope_tables.items[scope.start..end]) |*own| {
+                if (is_open and !own.is_open) continue;
+                if (alias == null or std.mem.eql(u8, own.alias, alias.?)) return own;
             }
         }
-        return false;
+        return null;
     }
 
     /// Look for a column in the current query, and then in the queries around it.
@@ -910,7 +993,7 @@ pub const Analyzer = struct {
                             break;
                         }
                     }
-                    if (!found) self.noteMissingEntry(tbl);
+                    if (!found and !self.isRowStar(col)) self.noteMissingEntry(tbl);
                 },
                 .expr => |e| {
                     self.analyzeExpr(e.value);
@@ -1066,6 +1149,15 @@ pub const Analyzer = struct {
         const arena = self.arena.allocator();
         var columns = std.ArrayListUnmanaged(ColumnInfo).empty;
         for (items) |item| {
+            if (self.fieldsOfStar(item)) |fields| {
+                for (fields) |*field| columns.append(arena, .{
+                    .name = field.name,
+                    .column_type = field.type.column_type,
+                    .modifier = field.type.modifier,
+                    .flags = .{},
+                }) catch return &.{};
+                continue;
+            }
             switch (item) {
                 .all_columns => for (self.currentTables()) |table| for (table.columns) |column| {
                     if (!table.showsAlone(column.name)) continue;
@@ -1086,6 +1178,43 @@ pub const Analyzer = struct {
         return columns.items;
     }
 
+    /// The fields that `(p.home).*` stands for, or `(home).*` where no table has the name.
+    fn fieldsOfStar(self: *Analyzer, item: ast.ResultColumn) ?[]const Composite.Field {
+        const target = switch (item) {
+            .all_columns => return null,
+            .table_all_columns => |name| target: {
+                for (self.currentTables()) |table| {
+                    if (std.mem.eql(u8, table.alias, name)) return null;
+                }
+                break :target self.shownTarget(&.{ .column_ref = .{ .name = name } });
+            },
+            .expr => |output| target: {
+                const is_star = output.value.* == .field and
+                    std.mem.eql(u8, output.value.field.name, "*");
+                if (!is_star) return null;
+                break :target self.shownTarget(output.value.field.row);
+            },
+        };
+        const composite = target.modifier.composite orelse return null;
+        return if (target.column_type == .record) composite.fields else null;
+    }
+
+    /// Whether the name before the star is that of a column whose values are rows.
+    fn isRowStar(self: *Analyzer, item: ast.ResultColumn) bool {
+        if (self.fieldsOfStar(item) == null) return false;
+        self.needs_types = true;
+        return true;
+    }
+
+    /// The type of `(row).name`, if the type of the row says it.
+    fn fieldTarget(self: *Analyzer, row: *const ast.Expr, name: []const u8) Target {
+        const unknown: Target = .{ .column_type = .untyped };
+        const target = self.shownTarget(row);
+        const composite = target.modifier.composite orelse return unknown;
+        if (target.column_type != .record) return unknown;
+        return composite.fields[composite.indexOf(name) orelse return unknown].type;
+    }
+
     /// The type of an expression, and `.untyped` if only its value tells.
     fn typeOf(self: *Analyzer, expr: *const ast.Expr) ColumnType {
         return self.targetOf(expr).column_type;
@@ -1096,13 +1225,39 @@ pub const Analyzer = struct {
         return switch (expr.*) {
             .column_ref => |name| switch (self.findColumn(name)) {
                 .column => |column| column.target(),
-                else => .{ .column_type = if (self.isRow(name)) .record else .untyped },
+                .no_table => if (name.is_field)
+                    self.fieldTarget(&.{ .column_ref = .{ .name = name.prefix.? } }, name.name)
+                else
+                    self.rowTarget(name),
+                else => self.rowTarget(name),
+            },
+            .field => |field| self.fieldTarget(field.row, field.name),
+            .array_subscript => |part| target: {
+                const array = self.shownTarget(part.array);
+                const is_known = array.column_type == .array and array.modifier.composite != null;
+                break :target if (is_known) array.element() else .{ .column_type = .untyped };
             },
             .integer_literal => |number| cast_failure.typeOf(.{ .integer = number }),
             .cast => |conversion| .fromAst(conversion.target_type, conversion.modifier),
+            .array_constructor => |elements| target: {
+                if (elements.len == 0) break :target .{ .column_type = .array };
+                const element = self.shownTarget(elements[0]);
+                const is_known = switch (element.column_type) {
+                    .untyped, .array => false,
+                    else => element.modifier.domain == null,
+                };
+                if (!is_known) break :target .{ .column_type = .array };
+                var modifier = element.modifier;
+                modifier.element = element.column_type;
+                break :target .{ .column_type = .array, .modifier = modifier };
+            },
             .paren => |inner| self.targetOf(inner),
             else => .{ .column_type = self.plainTypeOf(expr) },
         };
+    }
+
+    fn rowTarget(self: *const Analyzer, name: ast.Name) Target {
+        return .{ .column_type = if (self.isRow(name)) .record else .untyped };
     }
 
     /// The type of an expression for a message. It asks the catalog what tells a REAL from a
@@ -1340,9 +1495,7 @@ pub const Analyzer = struct {
             .table_all_columns => |name| {
                 for (self.currentTables()) |table| {
                     if (std.mem.eql(u8, table.alias, name)) break;
-                } else {
-                    self.noteMissingEntry(name);
-                }
+                } else if (!self.isRowStar(column)) self.noteMissingEntry(name);
             },
             .expr => |e| self.analyzeExpr(e.value),
         };
@@ -1388,10 +1541,14 @@ pub const Analyzer = struct {
                 const column = assignment.column;
                 self.addErrorAt(column, .invalid_expression, text, .{column});
             }
-            self.analyzeExpr(assignment.value);
-            const column = for (table.columns) |*column| {
+            const found = for (table.columns) |*column| {
                 if (std.ascii.eqlIgnoreCase(column.name, assignment.column)) break column;
-            } else {
+            } else null;
+            const value = assignment.value;
+            // A part of a column that is not there would be one more error.
+            const is_part = found == null and value.* == .part_change;
+            self.analyzeExpr(if (is_part) value.part_change.value else value);
+            const column = found orelse {
                 self.noteMissingTarget(table_name, assignment.column);
                 continue;
             };
@@ -1412,17 +1569,17 @@ pub const Analyzer = struct {
         column: *const ColumnInfo,
         value: *const ast.Expr,
     ) void {
-        if (value.* == .array_change) return; // `typing.zig` knows more about the elements.
-        const from = self.targetOf(value);
+        if (value.* == .part_change) return; // `typing.zig` knows more about the parts.
+        const from = self.shownTarget(value);
         // The text of another column can be the text of a number.
         const is_text = from.column_type == .text or from.column_type == .citext;
-        if (is_text or cast.isAssignable(from, .ofColumn(column))) return;
         const wanted = if (column.flags.has_modifier)
             self.schema.getColumnType(table, column.name) orelse Target.ofColumn(column)
         else
             Target.ofColumn(column);
+        if (is_text or cast.isAssignable(from, wanted)) return;
         const wanted_name: TypeName = .{ .target = wanted };
-        const own_name: TypeName = .{ .target = self.shownTarget(value) };
+        const own_name: TypeName = .{ .target = from };
         const part = rewrite.nameIn(value) orelse column.name;
         self.addErrorAt(part, .type_mismatch, cast_failure.wrong_column_text, .{
             column.name, wanted_name, own_name,
@@ -2202,10 +2359,13 @@ pub const Analyzer = struct {
                 self.analyzeExpr(sub.array);
                 self.analyzePlaces(sub.places);
             },
-            .array_change => |change| {
+            .part_change => |change| {
                 self.needs_types = true; // A JSONB changes in another way.
-                self.analyzeExpr(change.array);
-                self.analyzePlaces(change.places);
+                self.analyzeExpr(change.whole);
+                for (change.steps) |step| switch (step) {
+                    .field => {},
+                    .elements, .keys => |places| self.analyzePlaces(places),
+                };
                 self.analyzeExpr(change.value);
             },
             .any => |any| self.analyzeQuantified(any.expr, any.op, any.array),
@@ -2477,6 +2637,8 @@ pub const MemorySchema = struct {
             .vtable = &.{
                 .getTable = memoryGetTable,
                 .getColumnType = memoryGetColumnType,
+                .hasNoRows = memoryHasNoRows,
+                .hasRowTypes = memoryHasRowTypes,
                 .tableExists = memoryTableExists,
                 .findFunction = memoryFindFunction,
             },
@@ -2494,6 +2656,14 @@ pub const MemorySchema = struct {
 
     fn memoryFindFunction(_: *anyopaque, _: []const u8, _: usize) SchemaProvider.Found {
         return .nothing;
+    }
+
+    fn memoryHasNoRows(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+
+    fn memoryHasRowTypes(_: *anyopaque) bool {
+        return false;
     }
 
     fn memoryTableExists(ptr: *anyopaque, name: []const u8) bool {

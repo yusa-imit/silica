@@ -311,6 +311,9 @@ fn relationPlace(db: *Database, name: []const u8, is_sequence: bool) EngineError
     switch (kind) {
         .index => return db.refuse("42809", name, "\"{s}\" is an index", .{own}),
         .sequence => return .{ .kind = .sequence, .name = name },
+        .@"composite type" => {
+            return db.refuse("42809", name, "\"{s}\" is a composite type", .{own});
+        },
         .table, .view, .@"materialized view" => {
             if (is_sequence) return db.refuse("42809", name, "\"{s}\" is not a sequence", .{own});
             return .{ .kind = .table, .name = name };

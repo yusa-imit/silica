@@ -335,6 +335,54 @@ pub const views = [_]View.Entry{
     View.standard("role_routine_grants", routine_grants, granted_routines),
     View.standard("usage_privileges", usage_grants, granted_usages),
     View.standard("role_usage_grants", usage_grants, granted_usages),
+    View.standard("user_defined_types",
+        \\user_defined_type_catalog: current_database()
+        \\user_defined_type_schema: n.nspname
+        \\user_defined_type_name: c.relname
+        \\user_defined_type_category: 'STRUCTURED'
+        \\is_instantiable: 'YES'
+        \\is_final, ordering_form, ordering_category, ordering_routine_catalog: NULL
+        \\ordering_routine_schema, ordering_routine_name, reference_type, data_type: NULL
+        \\character_maximum_length, character_octet_length: NULL::integer
+        \\character_set_catalog, character_set_schema, character_set_name: NULL
+        \\collation_catalog, collation_schema, collation_name: NULL
+        \\numeric_precision, numeric_precision_radix, numeric_scale: NULL::integer
+        \\datetime_precision: NULL::integer
+        \\interval_type: NULL
+        \\interval_precision: NULL::integer
+        \\source_dtd_identifier, ref_dtd_identifier: NULL
+    ,
+        \\FROM pg_class c
+        \\JOIN pg_namespace n ON n.oid = c.relnamespace
+        \\WHERE c.relkind = 'c'
+    ),
+    View.standard("attributes",
+        \\udt_catalog: current_database()
+        \\udt_schema: n.nspname
+        \\udt_name: c.relname
+        \\attribute_name: a.attname
+        \\ordinal_position: a.attnum
+        \\attribute_default: NULL
+        \\is_nullable: 'YES'
+        \\
+    ++ data_type ++ character_limits ++ collation ++ number_limits ++
+        \\attribute_udt_catalog: current_database()
+        \\attribute_udt_schema: tn.nspname
+        \\attribute_udt_name: t.typname
+        \\
+    ++ no_scope ++
+        \\dtd_identifier: a.attnum::text
+        \\is_derived_reference_attribute: 'NO'
+    ,
+        \\FROM pg_attribute a
+        \\JOIN pg_class c ON c.oid = a.attrelid
+        \\JOIN pg_namespace n ON n.oid = c.relnamespace
+        \\JOIN pg_type t ON t.oid = a.atttypid
+        \\JOIN pg_namespace tn ON tn.oid = t.typnamespace
+        \\CROSS JOIN LATERAL (SELECT a.atttypid, a.atttypmod) AS v (type, modifier)
+        \\LEFT JOIN pg_collation l ON l.oid = a.attcollation AND l.collname <> 'default'
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind = 'c'
+    ),
     View.standard("domains", domain_name ++ data_type ++ character_limits ++ collation ++
         number_limits ++ "domain_default: o.typdefault\n" ++ type_name ++ no_scope ++
         "dtd_identifier: '1'", domains ++

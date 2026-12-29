@@ -199,9 +199,12 @@ pub const Printer = struct {
                 if (!is_name) try out.writeAll(")");
                 try self.arrayPlaces(subscript.places);
             },
-            .array_change => |change| {
-                try self.write(change.array);
-                try self.arrayPlaces(change.places);
+            .part_change => |change| {
+                try self.write(change.whole);
+                for (change.steps) |step| switch (step) {
+                    .field => |*field| try out.print(".{s}", .{field.name}),
+                    .elements, .keys => |places| try self.arrayPlaces(places),
+                };
                 try out.writeAll(" := ");
                 try self.write(change.value);
             },

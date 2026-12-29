@@ -12,12 +12,17 @@ const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const domain_type = @import("domain_type.zig");
+const Composite = composite_mod.Composite;
+const composite_mod = @import("composite.zig");
+const composite_type = @import("composite_type.zig");
 const Domain = @import("domain.zig").Domain;
+const hasInside = composite_mod.hasInside;
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
+const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
 const system_operators = @import("system_operators.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -38,7 +43,7 @@ pub const UsingColumn = struct {
 const Part = enum {
     /// It was made with the name of the type.
     name,
-    /// Its values are labels of the enumeration, also by way of a domain.
+    /// Its values are some of the type, or have some inside, also by way of a domain.
     values,
 };
 
@@ -60,9 +65,10 @@ pub fn columnsOf(
         for (table.columns) |*column| {
             const own = switch (part) {
                 .name => typeNameOf(.ofColumn(column)),
-                .values => if (column.modifier.enumeration) |found| found.name else "",
+                .values => "",
             };
-            if (!std.mem.eql(u8, own, name)) continue;
+            const has_values = part == .values and hasInside(.ofColumn(column), name);
+            if (!has_values and !std.mem.eql(u8, own, name)) continue;
             try columns.append(arena, .{
                 .table = table_name,
                 .name = try arena.dupe(u8, column.name),
@@ -118,6 +124,30 @@ pub fn domainsOf(
     return domains.items;
 }
 
+/// The composite types with a field of the type with the name.
+pub fn compositesOf(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+) EngineError![]const *const Composite {
+    var found: std.ArrayList(*const Composite) = .empty;
+    const entries = db.catalog.listEntries(arena, .composite) catch |err|
+        return Database.catalogError(err);
+    for (entries) |entry| {
+        const own = db.catalog.findComposite(entry.name) catch |err| switch (err) {
+            error.InvalidSchemaData => continue,
+            else => return Database.catalogError(err),
+        };
+        const composite = own orelse continue;
+        for (composite.fields) |*field| {
+            if (!std.mem.eql(u8, typeNameOf(field.type), name)) continue;
+            try found.append(arena, composite);
+            break;
+        }
+    }
+    return found.items;
+}
+
 pub fn allTexts(db: *Database, arena: Allocator) EngineError![]const StoredText {
     return stored_text.all(&db.catalog, arena) catch |err| Database.catalogError(err);
 }
@@ -129,8 +159,12 @@ pub const Dependents = struct {
     /// The types themselves, and the domains that are made of them.
     types: std.ArrayList([]const u8) = .empty,
     columns: std.ArrayList(UsingColumn) = .empty,
+    /// Fields of composite types.
+    fields: std.ArrayList(Field) = .empty,
     texts: std.ArrayList(stored_text.Owner) = .empty,
     reasons: std.ArrayList([]const u8) = .empty,
+
+    pub const Field = struct { of: []const u8, name: []const u8 };
 
     pub fn isEmpty(self: *const Dependents) bool {
         return self.reasons.items.len == 0;
@@ -152,6 +186,9 @@ pub const Dependents = struct {
             try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, text, args));
             for (column.readers) |reader| try self.addReader(&column, reader);
         }
+        for (try compositesOf(self.db, gpa, name)) |composite| {
+            if (!hasName(self.types.items, composite.name)) try self.addFields(composite, name);
+        }
         for (try allTexts(self.db, gpa)) |*text| {
             const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
                 continue;
@@ -165,6 +202,23 @@ pub const Dependents = struct {
             }
             if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
             try self.addTypedText(text.owner, name);
+        }
+    }
+
+    /// The fields of a composite type that are of the type with the name.
+    fn addFields(
+        self: *Dependents,
+        composite: *const Composite,
+        name: []const u8,
+    ) Allocator.Error!void {
+        const gpa = self.arena.allocator();
+        for (composite.fields) |*field| {
+            if (!std.mem.eql(u8, typeNameOf(field.type), name)) continue;
+            try self.fields.append(gpa, .{ .of = composite.name, .name = field.name });
+            const text = "column {s} of composite type {s} depends on type {s}{s}";
+            const suffix = if (field.type.column_type == .array) "[]" else "";
+            const args = .{ field.name, composite.name, name, suffix };
+            try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, text, args));
         }
     }
 
@@ -276,7 +330,11 @@ pub const Dependents = struct {
             if (std.mem.findAny(u8, text.sql, "%<") == null) continue;
             const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
                 continue;
-            for (try self.operatorsIn(text, &parsed)) |name| {
+            var operators: std.ArrayList([]const u8) = .empty;
+            var source = self.db.typeSource();
+            source.operators = &operators;
+            try read(self.db, self.arena, text, &parsed, source);
+            for (operators.items) |name| {
                 const sign = trigram_function.signOf(name).?;
                 const reason = "{f} depends on operator {s}(text,text)";
                 try self.texts.append(gpa, text.owner);
@@ -287,35 +345,80 @@ pub const Dependents = struct {
         }
     }
 
-    /// The functions of the operators in a text, as far as somebody can still read it.
-    fn operatorsIn(
-        self: *Dependents,
+    /// The texts that read a field of a composite type.
+    pub fn addUsesOf(self: *Dependents, composite: []const u8, name: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try allTexts(self.db, gpa)) |*text| {
+            const reading = try fieldsIn(self.db, self.arena, text, name) orelse continue;
+            for (reading.fields) |*field| {
+                if (!std.mem.eql(u8, field.of, composite)) continue;
+                if (!std.mem.eql(u8, field.name, name)) continue;
+                try self.texts.append(gpa, text.owner);
+                const reason = "{f} depends on column {s} of composite type {s}";
+                const args = .{ text.owner, name, composite };
+                try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+                break;
+            }
+        }
+    }
+
+    pub const FieldReading = struct {
+        parsed: stored_text.Parsed,
+        fields: []const typing.Uses.Field,
+    };
+
+    /// The fields that a text reads. Null if nothing in it can be the one with the name.
+    pub fn fieldsIn(
+        db: *Database,
+        arena: *ast.AstArena,
+        text: *const StoredText,
+        name: []const u8,
+    ) EngineError!?FieldReading {
+        // As in PostgreSQL, nobody looks into the statements of a function.
+        if (text.owner == .function and !text.is_expression) return null;
+        const parsed = try stored_text.parse(&db.catalog, arena, text) orelse return null;
+        const is_there = for (parsed.parts.columns.items) |*part| {
+            if (std.mem.eql(u8, part.text, name)) break true;
+        } else false;
+        if (!is_there) return null;
+        var uses: typing.Uses = .{};
+        var source = db.typeSource();
+        source.uses = &uses;
+        try read(db, arena, text, &parsed, source);
+        return .{ .parsed = parsed, .fields = uses.fields.items };
+    }
+
+    /// Goes through the types of a text for what `source` notes, as far as somebody can still read
+    /// it.
+    fn read(
+        db: *Database,
+        arena: *ast.AstArena,
         text: *const StoredText,
         parsed: *const stored_text.Parsed,
-    ) EngineError![]const []const u8 {
-        const db = self.db;
+        source: typing.Source,
+    ) EngineError!void {
         const found = switch (parsed.root) {
             .expr => |expr| found: {
                 const place = placeOf(text.owner);
                 const table = if (place) |own| try db.openTable(own.table) else null;
                 defer if (table) |*own| own.deinit(db.allocator);
                 const columns = if (table) |*own|
-                    try db.rowColumns(self.arena.allocator(), own, place.?.row_names)
+                    try db.rowColumns(arena.allocator(), own, place.?.row_names)
                 else
-                    try self.valueOf(text.owner);
-                break :found typing.operatorsIn(self.arena, db.typeSource(), expr, columns);
+                    try valueOf(db, arena, text.owner);
+                break :found typing.noteIn(arena, source, expr, columns);
             },
             .stmts => |stmts| found: {
-                if (stmts.len != 1) return &.{};
+                if (stmts.len != 1) return;
                 const query: ast.Stmt = switch (stmts[0]) {
                     .create_view => |*view| .{ .select = view.select },
                     .select => stmts[0],
-                    else => return &.{},
+                    else => return,
                 };
-                break :found typing.operatorsOf(self.arena, db.typeSource(), query);
+                break :found typing.noteOf(arena, source, query);
             },
         };
-        return found catch |err| if (err == error.OutOfMemory) error.OutOfMemory else &.{};
+        found catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     }
 
     /// The table that an expression can read, if there is one.
@@ -331,13 +434,17 @@ pub const Dependents = struct {
     }
 
     /// What the condition of a domain reads.
-    fn valueOf(self: *Dependents, owner: stored_text.Owner) EngineError![]const typing.Column {
+    fn valueOf(
+        db: *Database,
+        arena: *ast.AstArena,
+        owner: stored_text.Owner,
+    ) EngineError![]const typing.Column {
         if (owner != .domain_check) return &.{};
-        const found = self.db.catalog.findDomain(owner.domain_check.domain) catch |err|
+        const found = db.catalog.findDomain(owner.domain_check.domain) catch |err|
             return Database.catalogError(err);
         const column = domain_type.valueColumn((found orelse return &.{}).base);
         const table = domain_type.tableOf(&.{column});
-        return self.db.rowColumns(self.arena.allocator(), &table, &.{});
+        return db.rowColumns(arena.allocator(), &table, &.{});
     }
 
     /// The indexes with an operator class of an extension.
@@ -420,6 +527,10 @@ pub const Dependents = struct {
             try self.dropColumn(column.table, column.name);
         };
 
+        for (self.fields.items) |*field| {
+            try composite_type.dropField(db, self.arena, field.of, field.name);
+        }
+
         // The views that read one of the columns.
         gone.clearRetainingCapacity();
         for (working.items) |view| {
@@ -474,3 +585,23 @@ pub const Dependents = struct {
         }
     }
 };
+
+/// Changes parts of a text that the catalog keeps.
+pub fn replaceParts(
+    db: *Database,
+    arena: Allocator,
+    text: *const StoredText,
+    changes: []Change,
+) EngineError!void {
+    if (changes.len == 0) return;
+    switch (text.owner) {
+        .policy, .trigger, .function => {
+            const why = "{f} has the old name in its text, so it has to be dropped first";
+            return db.refuse("2BP01", "", why, .{text.owner});
+        },
+        else => {},
+    }
+    const sql = try stored_text.changed(arena, text.sql, changes);
+    stored_text.replace(&db.catalog, arena, text.owner, sql) catch |err|
+        return Database.catalogError(err);
+}

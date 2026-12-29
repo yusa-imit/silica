@@ -156,7 +156,7 @@ test "a query as an array" {
         "NULL|f|t",
     );
     try session.expect("SELECT 5 = ANY ('{1,5}'), 1 = ANY ((SELECT 1))", "t|t");
-    try session.expectError(error.TypeError, "SELECT 2 = ANY ((SELECT ARRAY[1, 2]))");
+    try session.expectError(error.AnalysisError, "SELECT 2 = ANY ((SELECT ARRAY[1, 2]))");
     try session.expectError(error.AnalysisError, "SELECT ARRAY(SELECT 1, 2)");
     try session.expectError(error.AnalysisError, "SELECT (1, 2) IN (SELECT 1)");
     try session.expectError(error.AnalysisError, "SELECT 1 < ANY (SELECT 1, 2)");

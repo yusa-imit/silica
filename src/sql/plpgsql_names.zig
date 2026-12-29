@@ -205,30 +205,44 @@ pub const Finder = struct {
                         });
                     },
                     .record => |columns| {
-                        const target: Target = .{ .column_type = .record };
-                        const whole: Use = .{ .variable = own.variable, .type = target };
-                        try self.add(scope.label, own.name, whole);
-                        for (columns orelse &.{}, 0..) |*column, field| {
-                            try self.items.append(gpa, .{
-                                .qualifier = own.name,
-                                .name = column.name,
-                                .is_field = true,
-                                .type = column.type,
-                            });
-                            try self.uses.append(gpa, .{
-                                .variable = own.variable,
-                                .field = @intCast(field),
-                                .type = column.type,
-                            });
-                        }
+                        try self.addRecord(scope.label, own.name, own.variable, columns);
                     },
                 }
             }
         }
         for (0..self.parameter_count) |i| {
-            if (self.known[i] != .plain) continue;
-            const use: Use = .{ .variable = @intCast(i), .type = self.known[i].plain };
-            try self.add("", try numberName(gpa, i), use);
+            const name = try numberName(gpa, i);
+            switch (self.known[i]) {
+                .plain => |target| {
+                    try self.add("", name, .{ .variable = @intCast(i), .type = target });
+                },
+                .record => |columns| try self.addRecord("", name, @intCast(i), columns),
+            }
+        }
+    }
+
+    fn addRecord(
+        self: *Finder,
+        label: []const u8,
+        name: []const u8,
+        variable: u32,
+        columns: ?[]const typing.Column,
+    ) Allocator.Error!void {
+        const gpa = self.arena.allocator();
+        const whole: Use = .{ .variable = variable, .type = .{ .column_type = .record } };
+        try self.add(label, name, whole);
+        for (columns orelse &.{}, 0..) |*column, field| {
+            try self.items.append(gpa, .{
+                .qualifier = name,
+                .name = column.name,
+                .is_field = true,
+                .type = column.type,
+            });
+            try self.uses.append(gpa, .{
+                .variable = variable,
+                .field = @intCast(field),
+                .type = column.type,
+            });
         }
     }
 
@@ -298,6 +312,18 @@ pub const Finder = struct {
                 }
                 to.* = .{ .column_ref = .{ .name = try numberName(gpa, i) } };
                 return to;
+            },
+            // `($1).city`
+            .field => |field| if (field.row.* == .bind_parameter) {
+                const i = field.row.bind_parameter;
+                if (i < self.parameter_count and self.known[i] == .record) {
+                    to.* = .{ .column_ref = .{
+                        .prefix = try numberName(gpa, i),
+                        .name = field.name,
+                        .is_field = true,
+                    } };
+                    return to;
+                }
             },
             .row_constructor => |fields| if (try self.rowOfValues(fields)) |all| {
                 to.* = .{ .row_constructor = all };

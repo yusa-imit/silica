@@ -107,12 +107,12 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
 
 /// The bytes for the types that are a `ColumnType` and something more. The others are the number of
 /// their `ColumnType`.
-const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14, character = 0x15 };
+const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14, character = 0x15, record = 0x1A };
 
 comptime {
     for (@typeInfo(TypeByte).@"enum".field_values) |byte| {
         const other = std.enums.fromInt(ColumnType, byte) orelse continue;
-        std.debug.assert(other == .record); // No column can have it.
+        std.debug.assert(other == .record); // It has a byte of its own.
     }
 }
 
@@ -127,6 +127,7 @@ fn typeByte(column: *const ColumnInfo) u8 {
     if (is_text and column.modifier.precision == TypeModifier.character) {
         return @backingInt(TypeByte.character);
     }
+    if (column.column_type == .record) return @backingInt(TypeByte.record);
     return @backingInt(column.column_type);
 }
 
@@ -404,11 +405,16 @@ const Record = struct {
     fn takeType(self: *Record, column: *ColumnInfo) Error!void {
         const byte = try self.in.takeByte();
         if (std.enums.fromInt(TypeByte, byte)) |found| {
-            column.column_type = if (found == .character) .text else .integer;
+            column.column_type = switch (found) {
+                .integer, .smallint => .integer,
+                .character => .text,
+                .record => .record,
+            };
             column.modifier.precision = switch (found) {
                 .integer => 4,
                 .smallint => 2,
                 .character => TypeModifier.character,
+                .record => 0,
             };
         } else {
             column.column_type = std.enums.fromInt(ColumnType, byte) orelse

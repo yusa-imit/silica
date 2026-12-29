@@ -237,6 +237,18 @@ const Rows = struct {
                 .relispopulated = true,
                 .relacl = try self.privilegesOf(.sequence, "", relation.name),
             }),
+            .composite => |composite| try self.add(.pg_class, .{
+                .oid = relation.number,
+                .relname = relation.own,
+                .relnamespace = relation.schema,
+                .reltype = relation.row_type,
+                .relowner = system_catalog.owner,
+                .relkind = "c",
+                .relpersistence = "p",
+                .relreplident = "n",
+                .relnatts = composite.fields.len,
+                .relispopulated = true,
+            }),
             .system_view => |view| try self.add(.pg_class, .{
                 .oid = relation.number,
                 .relname = relation.own,
@@ -321,6 +333,9 @@ const Rows = struct {
                     .generated = if (column.flags.is_generated) "s" else "",
                     .privileges = try self.privilegesOf(.column, table.name, column.name),
                 });
+            },
+            .composite => |composite| for (composite.fields, 1..) |*field, number| {
+                try self.addAttribute(relation.number, number, field.name, field.type, .{});
             },
             .index => |index| {
                 const info = index.info;
@@ -718,6 +733,7 @@ const Rows = struct {
             switch (relation.kind) {
                 .table => |table| try self.addColumnComments(relation, table.columns),
                 .view => |view| try self.addColumnComments(relation, view.columns),
+                .composite => |composite| try self.addColumnComments(relation, composite.fields),
                 else => {},
             }
         }
@@ -839,7 +855,7 @@ const Rows = struct {
     fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
         if (own.kind == .domain) return self.addDomain(own, own.kind.domain);
         if (own.kind == .caseless) return self.addCaseless(own);
-        const is_row = own.kind == .row_of;
+        const is_row = own.kind == .row_of or own.kind == .composite;
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
         try self.add(.pg_type, .{
             .oid = own.number,
@@ -852,7 +868,10 @@ const Rows = struct {
             .typcategory = if (is_row) "C" else "E",
             .typisdefined = true,
             .typdelim = ",",
-            .typrelid = if (is_row) own.kind.row_of else 0,
+            .typrelid = switch (own.kind) {
+                .row_of, .composite => |number| number,
+                else => 0,
+            },
             .typarray = own.array,
             .typinput = functions,
             .typoutput = functions + 1,
@@ -862,10 +881,13 @@ const Rows = struct {
             .typstorage = if (is_row) "x" else "p",
             .typtypmod = -1,
             // GRANT does not know the type of the rows of a table.
-            .typacl = if (is_row) null else try self.privilegesOf(.type, "", own.name),
+            .typacl = if (own.kind == .row_of)
+                null
+            else
+                try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
-        try self.addArrayType(own.array, name, own.schema, own.number);
+        try self.addArray(own.array, name, own.schema, own.number, is_row);
     }
 
     /// The type CITEXT, which is stored and read as a text.
@@ -953,6 +975,17 @@ const Rows = struct {
         schema: u32,
         element: u32,
     ) !void {
+        return self.addArray(number, name, schema, element, false);
+    }
+
+    fn addArray(
+        self: *Rows,
+        number: u32,
+        name: []const u8,
+        schema: u32,
+        element: u32,
+        has_rows: bool,
+    ) !void {
         const functions = system_text.ownFunctionNumber("array");
         const is_caseless = element != 0 and element == self.snapshot.caseless_type;
         const collation = Shape.of(if (is_caseless) system_types.text else element).collation;
@@ -971,7 +1004,7 @@ const Rows = struct {
             .typoutput = functions + 1,
             .typreceive = functions + 2,
             .typsend = functions + 3,
-            .typalign = "i",
+            .typalign = if (has_rows) "d" else "i",
             .typstorage = "x",
             .typtypmod = -1,
             .typcollation = collation,
@@ -1063,7 +1096,9 @@ const Rows = struct {
             .pronargdefaults = default_count,
             .prorettype = switch (info.result.kind) {
                 .value => |target| self.snapshot.typeNumber(target),
-                .row => |table| if (self.snapshot.findRelation(table)) |relation|
+                .row => |table| if (self.snapshot.type_numbers.get(table)) |number|
+                    number
+                else if (self.snapshot.findRelation(table)) |relation|
                     relation.row_type
                 else
                     system_types.record,
@@ -1546,8 +1581,18 @@ const Shape = struct {
         const number = snapshot.typeNumber(target.withoutDomain());
         // An array of a type that somebody has made is like an array of numbers.
         const is_array = target.column_type == .array and system_types.find(number) == null;
+        if (target.modifier.composite != null) return row;
         return .of(if (is_array) system_types.integer_array else number);
     }
+
+    /// Of a composite type and an array of them.
+    const row: Shape = .{
+        .size = -1,
+        .alignment = "d",
+        .collation = 0,
+        .storage = "x",
+        .is_by_value = false,
+    };
 
     fn of(type_number: u32) Shape {
         const found = system_types.find(type_number) orelse return .{

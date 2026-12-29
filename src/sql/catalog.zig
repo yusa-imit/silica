@@ -11,6 +11,8 @@ const gin_index = @import("../storage/gin_index.zig");
 const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
+const composite_mod = @import("composite.zig");
+const Composite = composite_mod.Composite;
 const enumeration_mod = @import("enumeration.zig");
 const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
@@ -119,9 +121,9 @@ pub const ColumnType = enum(u8) {
     timestamptz = 0x11,
     /// One that CREATE TYPE has made, see `TypeModifier.enumeration`.
     @"enum" = 0x12,
-    /// A row as one value, which no column can have.
+    /// A row as one value. In a column, it is one of `TypeModifier.composite`.
     record = 0x13,
-    // The records of tables have 0x14 and 0x15 for others, see `table_record.TypeByte`.
+    // The records of tables have 0x13, 0x14 and 0x15 for others, see `table_record.TypeByte`.
     inet = 0x16,
     cidr = 0x17,
     /// A text that is equal to another one if only the case of their letters differs.
@@ -184,6 +186,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_tsvector => .tsvector,
         .type_tsquery => .tsquery,
         .type_enum => .@"enum",
+        .type_composite => .record,
     };
 }
 
@@ -245,6 +248,9 @@ pub const TypeModifier = struct {
     /// The domain that a column has. The rest is the type of its values. The catalog owns it, as
     /// the enumeration.
     domain: ?*const Domain = null,
+    /// The type of a row that CREATE TYPE has made, or of the elements of an array of them. The
+    /// catalog owns it, as the enumeration.
+    composite: ?*const Composite = null,
 
     pub const varchar = 1;
     pub const character = 2;
@@ -258,7 +264,7 @@ pub const TypeModifier = struct {
     /// spaces between the elements.
     pub const vector = 1;
 
-    /// The name of the enumeration or the domain stands behind them.
+    /// The name of the enumeration, the domain or the composite type stands behind them.
     pub const size = 7;
 
     pub fn fromAst(data_type: ?ast.DataType, modifier: ast.TypeModifier) TypeModifier {
@@ -278,13 +284,22 @@ pub const TypeModifier = struct {
             .scale = modifier.scale,
             .enumeration = modifier.enumeration,
             .domain = modifier.domain,
+            .composite = modifier.composite,
         };
     }
 
     /// The name of the type if CREATE TYPE or CREATE DOMAIN has made it, or an empty text.
     pub fn typeName(modifier: TypeModifier) []const u8 {
         if (modifier.domain) |domain| return domain.name;
+        if (modifier.composite) |composite| return composite.name;
         return if (modifier.enumeration) |enumeration| enumeration.name else "";
+    }
+
+    /// Takes the type that somebody has made from another modifier.
+    pub fn setOwn(modifier: *TypeModifier, from: *const TypeModifier) void {
+        modifier.enumeration = from.enumeration;
+        modifier.domain = from.domain;
+        modifier.composite = from.composite;
     }
 
     /// Whether the catalog has to keep the modifier of a column. The record of the table has the
@@ -303,7 +318,7 @@ pub const TypeModifier = struct {
         return bytes;
     }
 
-    /// All but the enumeration and the domain.
+    /// All but the enumeration, the domain and the composite type.
     pub fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
         if (bytes.len < size) return error.InvalidSchemaData;
         const length = std.mem.readInt(u32, bytes[0..4], .little);
@@ -773,10 +788,13 @@ pub const Catalog = struct {
     /// As `enumerations`.
     domains: std.StringHashMapUnmanaged(KnownDomain) = .empty,
     /// As `enumerations`.
+    composites: std.StringHashMapUnmanaged(KnownComposite) = .empty,
+    /// As `enumerations`.
     functions: std.StringHashMapUnmanaged(KnownFunction) = .empty,
 
     const KnownType = struct { record: []const u8, enumeration: *const Enumeration };
     const KnownDomain = struct { record: []const u8, domain: *const Domain };
+    const KnownComposite = struct { record: []const u8, composite: *const Composite };
     const KnownFunction = struct { record: []const u8, function: *const StoredFunction };
 
     /// The catalog of a database that has one, if only an empty one.
@@ -792,6 +810,7 @@ pub const Catalog = struct {
     pub fn close(self: *Catalog) void {
         self.enumerations.deinit(self.allocator);
         self.domains.deinit(self.allocator);
+        self.composites.deinit(self.allocator);
         self.functions.deinit(self.allocator);
         self.types_arena.deinit();
     }
@@ -1392,6 +1411,10 @@ pub const Catalog = struct {
             modifier.enumeration = enumeration;
             return;
         }
+        if (try self.findComposite(name)) |composite| {
+            modifier.composite = composite;
+            return;
+        }
         const domain = try self.findDomain(name) orelse return error.InvalidSchemaData;
         modifier.* = domain.target().modifier;
     }
@@ -1463,6 +1486,7 @@ pub const Catalog = struct {
         extension,
         type,
         domain,
+        composite,
         role,
         role_member,
         sequence,
@@ -1493,6 +1517,7 @@ pub const Catalog = struct {
                 .extension => "extension:",
                 .type => "type:",
                 .domain => "domain:",
+                .composite => "composite:",
                 .role => "role:",
                 .role_member => "rolemember:",
                 .sequence => "sequence:",
@@ -1680,12 +1705,12 @@ pub const Catalog = struct {
         const names = view.column_names;
         try self.createView(new_name, view.sql, false, false, names, view.check_option);
         try self.removeEntry(.view, old_name);
-        try self.moveViewComments(old_name, new_name);
+        try self.moveColumnComments(old_name, new_name);
         try self.movePrivilegesOf(old_name, new_name);
     }
 
-    /// Moves the comments of a view and its columns, or drops them.
-    fn moveViewComments(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+    /// Moves the comments of a view or a composite type and its columns, or drops them.
+    pub fn moveColumnComments(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
@@ -1706,7 +1731,7 @@ pub const Catalog = struct {
         if (!try self.viewExists(name)) return CatalogError.ViewNotFound;
         // Another view with this name must not take over anything.
         try self.dropTriggersOf(name);
-        try self.moveViewComments(name, null);
+        try self.moveColumnComments(name, null);
         try self.movePrivilegesOf(name, null);
         try self.removeEntry(.view, name);
     }
@@ -1933,9 +1958,13 @@ pub const Catalog = struct {
 
     /// Whether CREATE TYPE has made a type.
     pub fn hasEnumTypes(self: *Catalog) !bool {
+        return self.hasEntries(.type);
+    }
+
+    pub fn hasEntries(self: *Catalog, kind: EntryKind) !bool {
         var cursor: Cursor = .init(self.allocator, &self.tree);
         defer cursor.deinit();
-        const prefix = EntryKind.type.prefix();
+        const prefix = kind.prefix();
         try cursor.seek(prefix);
         const entry = try cursor.next() orelse return false;
         defer self.allocator.free(entry.key);
@@ -2031,6 +2060,55 @@ pub const Catalog = struct {
         const record = try self.getEntry(self.allocator, .domain, name) orelse return false;
         self.allocator.free(record);
         return true;
+    }
+
+    pub fn storeComposite(
+        self: *Catalog,
+        name: []const u8,
+        fields: []const Composite.Field,
+    ) !void {
+        const record = try composite_mod.write(self.allocator, fields);
+        defer self.allocator.free(record);
+        try self.setEntry(.composite, name, record);
+    }
+
+    /// Null if there is no such type. The result is valid until `close`.
+    pub fn findComposite(self: *Catalog, name: []const u8) anyerror!?*const Composite {
+        const record = try self.getEntry(self.allocator, .composite, name) orelse return null;
+        defer self.allocator.free(record);
+        const known = self.composites.getPtr(name);
+        const arena = self.types_arena.allocator();
+        const own_name = if (known) |found| found.composite.name else try arena.dupe(u8, name);
+        if (known) |found| if (std.mem.eql(u8, found.record, record)) {
+            // The types of its fields can be others now.
+            const is_same = for (found.composite.fields) |*field| {
+                if (!try self.isCurrent(&field.type.modifier)) break false;
+            } else true;
+            if (is_same) return found.composite;
+        };
+        const stored = try composite_mod.read(arena, record);
+        const fields = try arena.alloc(Composite.Field, stored.len);
+        for (fields, stored) |*field, *own| {
+            field.* = .{ .name = own.name, .type = own.type };
+            try self.addOwnType(&field.type.modifier, own.type_name);
+        }
+        const new = try arena.create(Composite);
+        new.* = .{
+            .name = own_name,
+            .fields = fields,
+            .names = try composite_mod.namesOf(arena, fields),
+        };
+        try self.composites.put(self.allocator, own_name, .{
+            .record = try arena.dupe(u8, record),
+            .composite = new,
+        });
+        return new;
+    }
+
+    pub fn dropComposite(self: *Catalog, name: []const u8) !void {
+        try self.forget(&.{ .kind = .type, .name = name });
+        try self.moveColumnComments(name, null);
+        try self.removeEntry(.composite, name);
     }
 
     // ── Stored Functions ───────────────────────

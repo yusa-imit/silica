@@ -37,6 +37,8 @@ pub fn create(
 
     const is_taken = system_catalog.has(name) or try sequence.exists(db, name);
     if (is_taken) return db.tableExists(name);
+    const is_composite = try relation.kindOf(db, name) == .@"composite type";
+    if (is_composite and stmt.or_replace) return relation.checkNamed(db, name, .view);
     try enum_type.checkTableName(db, name);
     if (stmt.becomes_temporary) {
         const told = "view \"{s}\" will be a temporary view";

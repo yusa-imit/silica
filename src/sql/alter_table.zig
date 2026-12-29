@@ -17,8 +17,6 @@ const domain_type = @import("domain_type.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
-const Enumeration = @import("enumeration.zig").Enumeration;
-const Label = @import("enumeration.zig").Label;
 const dump = @import("dump.zig");
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
@@ -38,6 +36,7 @@ const table_rules = @import("table_rules.zig");
 const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
 const trigger = @import("trigger.zig");
+const TypeChange = @import("type_change.zig").TypeChange;
 const Value = executor.Value;
 const view = @import("view.zig");
 const view_text = @import("view_text.zig");
@@ -53,7 +52,12 @@ pub fn execute(
         return schema.tellMissing(db, "relation", stmt.table_name);
     }
     switch (stmt.kind) {
-        .table => {},
+        .table => if (kind == .@"composite type") {
+            relation.checkNamed(db, stmt.table_name, .table) catch |err| {
+                db.detail.suggest("Use ALTER TYPE instead.", .{});
+                return err;
+            };
+        },
         .view => try relation.checkNamed(db, stmt.table_name, .view),
         .materialized_view => {
             try relation.checkNamed(db, stmt.table_name, .@"materialized view");
@@ -399,8 +403,7 @@ const RowChange = struct {
     /// What the new rows have to fulfil. The old ones may not.
     checks: []const Database.Check = &.{},
     not_null: []const u16 = &.{},
-    /// The enum whose labels change.
-    relabeled: ?Relabeled = null,
+    changed_type: ?*const TypeChange = null,
 
     /// A column with another type than in the old table.
     const Converted = struct {
@@ -410,40 +413,18 @@ const RowChange = struct {
     };
 };
 
-/// The labels of an enum before and after a change that keeps their number and their order.
-pub const Relabeled = struct {
-    old: *const Enumeration,
-    new: []const Label,
-
-    /// A value of the enum, or an array of them, with the new labels.
-    pub fn value(self: *const Relabeled, gpa: Allocator, from: Value) Allocator.Error!Value {
-        switch (from) {
-            .@"enum" => |label| {
-                const index = self.old.indexOf(label.text) orelse return from;
-                return .{ .@"enum" = self.new[index] };
-            },
-            .array => |elements| {
-                const values = try gpa.alloc(Value, elements.len);
-                for (values, elements) |*to, element| to.* = try self.value(gpa, element);
-                return .{ .array = values };
-            },
-            else => return from,
-        }
-    }
-};
-
-/// Gives the values of an enum in all rows of a table their new labels.
-pub fn relabel(
+/// Gives the values of a type in all rows of a table what ALTER TYPE makes of them.
+pub fn changeOwnType(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
-    relabeled: Relabeled,
+    change: *const TypeChange,
 ) EngineError!void {
     const sources = try arena.allocator().alloc(?u16, table.columns.len);
     for (sources, 0..) |*source, i| source.* = @intCast(i);
     return rewriteTable(db, arena, table, table.*, .{
         .sources = sources,
-        .relabeled = relabeled,
+        .changed_type = change,
     });
 }
 
@@ -523,11 +504,10 @@ const TableRewrite = struct {
         for (values, self.change.sources) |*value, source| {
             value.* = if (source) |index| old_values[index] else .null_value;
         }
-        if (self.change.relabeled) |*relabeled| {
+        if (self.change.changed_type) |changed| {
             for (values, self.new.columns) |*value, *column| {
-                const own = column.modifier.enumeration orelse continue;
-                if (!std.mem.eql(u8, own.name, relabeled.old.name)) continue;
-                value.* = try relabeled.value(gpa, value.*);
+                const target: cast.Target = .ofColumn(column);
+                if (changed.changes(target)) value.* = try changed.value(gpa, target, value.*);
             }
         }
         const old_row = Database.borrowedRow(gpa, self.old_names, old_values);
