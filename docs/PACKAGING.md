@@ -158,12 +158,10 @@ cat /etc/silica/silica.conf
 ### Homebrew Formula (macOS)
 
 #### 1. Publish Release
-First, create a GitHub release (this is required for Homebrew):
-```bash
-git tag -a v0.3.0 -m "Release v0.3.0: Phase 3 complete"
-git push origin v0.3.0
-gh release create v0.3.0 --title "v0.3.0: WAL & Basic Transactions" --notes "Release notes..."
-```
+Homebrew needs a release on GitHub. The workflow `Publish` makes it: open
+[its page](https://github.com/yusa-imit/silica/actions/workflows/publish.yml) and press **Run workflow**. It takes the
+newest version of `CHANGELOG.md`, puts the tag on the commit that gave `build.zig.zon` this version, builds the programs
+for six platforms and writes the page. It leaves a tag and a page alone that are there already.
 
 #### 2. Calculate SHA256
 ```bash
@@ -410,7 +408,8 @@ brew install yusa-imit/silica/silica
 
 ### GitHub Actions Workflow
 
-Add to `.github/workflows/release.yml`:
+Silica has no such workflow yet. It could be `.github/workflows/packages.yml`. GitHub does not start it for a release
+that `Publish` has made, so it would have to be a job of `publish.yml`, or start by hand:
 
 ```yaml
 name: Release Packages
