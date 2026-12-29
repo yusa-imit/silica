@@ -5323,6 +5323,7 @@ pub const Database = struct {
         const op = self.allocator.create(JoinOp) catch return EngineError.OutOfMemory;
         op.* = JoinOp.init(self.io, self.allocator, left, right, join.join_type, condition);
         op.is_hashed = true;
+        op.has_order = has_order;
         if (condition) |expr| op.can_compute = try join_key.canCompute(self, expr);
         op.catalog = &self.catalog;
         op.outer_row = ops.outer_row;

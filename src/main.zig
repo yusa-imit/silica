@@ -229,6 +229,7 @@ pub const insert_select_test = @import("sql/insert_select_test.zig");
 pub const interrupt_test = @import("sql/interrupt_test.zig");
 pub const row_lock_test = @import("sql/row_lock_test.zig");
 pub const join_test = @import("sql/join_test.zig");
+pub const join_side_test = @import("sql/join_side_test.zig");
 pub const json_function_test = @import("sql/json_function_test.zig");
 pub const shared_type_test = @import("sql/shared_type_test.zig");
 pub const pattern_test = @import("sql/pattern_test.zig");

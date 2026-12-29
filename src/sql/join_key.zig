@@ -13,7 +13,14 @@ const Value = executor.Value;
 const rewrite = @import("rewrite.zig");
 const stability = @import("stability.zig");
 
-pub const Side = enum { left, right };
+pub const Side = enum {
+    left,
+    right,
+
+    pub fn other(side: Side) Side {
+        return if (side == .left) .right else .left;
+    }
+};
 
 /// The columns of a pair of rows, first those of the left side.
 pub const Pair = struct {

@@ -591,3 +591,7 @@ test "what pg_depend and pg_rewrite say about what needs what" {
 test "what ANALYZE finds out, in pg_stats and the views beside it" {
     try expectAnswers("statistics");
 }
+
+test "joins of sides with many and few rows" {
+    try expectAnswers("join_side");
+}
