@@ -10,11 +10,6 @@
 name: Publish
 
 on:
-  # Only for the pull request that adds this file: it never publishes there.
-  pull_request:
-    paths:
-      - '.github/publish.sh'
-      - '.github/workflows/publish.yml'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -45,8 +40,9 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       has_page: ${{ steps.plan.outputs.has_page }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          ref: main
           fetch-depth: 0
       - name: Find the version and its commit
         id: plan
@@ -68,7 +64,7 @@ jobs:
           - x86_64-windows-msvc
           - aarch64-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.plan.outputs.commit }}
 
@@ -106,8 +102,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          ref: main
           fetch-depth: 0
 
       - uses: actions/download-artifact@v4
