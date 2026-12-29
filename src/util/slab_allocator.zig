@@ -54,6 +54,10 @@ fn classOf(size: usize, alignment: Alignment) usize {
     return @max(bits, @backingInt(alignment), class_min) - class_min;
 }
 
+fn sizeOf(class: usize) usize {
+    return @as(usize, 1) << @intCast(class + class_min);
+}
+
 pub const SlabAllocator = struct {
     shards: []Shard,
     /// How many slabs have been mapped. They are never given back.
@@ -85,7 +89,7 @@ pub const SlabAllocator = struct {
         if (shard.free_addresses[class] == 0) {
             const next = shard.next_addresses[class];
             if (next % slab_size != 0) {
-                shard.next_addresses[class] = next + (@as(usize, 1) << @intCast(class + class_min));
+                shard.next_addresses[class] = next + sizeOf(class);
                 return @ptrFromInt(next);
             }
             shard.free_addresses[class] = self.takeFromOthers(shard, class);
@@ -115,7 +119,7 @@ pub const SlabAllocator = struct {
         // The address of a slab is a multiple of its size, which shows where it ends.
         const slab = PageAllocator.map(slab_size, .fromByteUnits(slab_size)) orelse return null;
         _ = self.slab_count.fetchAdd(1, .monotonic);
-        shard.next_addresses[class] = @intFromPtr(slab) + (@as(usize, 1) << @intCast(class + class_min));
+        shard.next_addresses[class] = @intFromPtr(slab) + sizeOf(class);
         return slab;
     }
 
@@ -178,7 +182,8 @@ test "SlabAllocator: pieces do not overlap" {
         try testing.expect(std.mem.allEqual(u8, old, @truncate(slot)));
         gpa.free(old);
         pieces[slot] = &.{};
-        const size_max = @as(usize, 1) << random.intRangeAtMost(u6, 0, if (i % 100 == 0) 18 else 11);
+        const bits_max: u6 = if (i % 100 == 0) 18 else 11;
+        const size_max = @as(usize, 1) << random.uintAtMost(u6, bits_max);
         pieces[slot] = try gpa.alloc(u8, random.intRangeAtMost(usize, 1, size_max));
         @memset(pieces[slot], @truncate(slot));
     }
