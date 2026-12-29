@@ -3283,10 +3283,8 @@ pub const ScanOp = struct {
 
         while (true) {
             try interrupt.goOn();
-            const found = self.cursor.?.next() catch return ExecError.StorageError;
+            const found = self.cursor.?.read() catch return ExecError.StorageError;
             const entry = found orelse return null;
-            defer self.allocator.free(entry.key);
-            defer self.allocator.free(entry.value);
 
             // TABLESAMPLE: probabilistically skip rows using xorshift64 PRNG.
             if (self.sample_pct < 100.0 and !sampleAccept(&self.sample_state, self.sample_pct)) {
@@ -3726,15 +3724,10 @@ pub const IndexOnlyScanOp = struct {
 
         while (true) {
             try interrupt.goOn();
-            const entry = self.cursor.?.next() catch return ExecError.StorageError;
-            if (entry == null) return null;
-            defer self.allocator.free(entry.?.key);
-
-            const decoded = index_entry_mod.decodeIndexEntry(self.allocator, entry.?.value) catch {
-                self.allocator.free(entry.?.value);
+            const found = self.cursor.?.read() catch return ExecError.StorageError;
+            const entry = found orelse return null;
+            const decoded = index_entry_mod.decodeIndexEntry(self.allocator, entry.value) catch
                 return ExecError.InvalidRowData;
-            };
-            self.allocator.free(entry.?.value);
             defer self.allocator.free(decoded.row_key);
             defer {
                 for (decoded.values) |v| v.free(self.allocator);

@@ -694,9 +694,7 @@ pub const AggregateOp = struct {
             const keys = try evaluator.evalAll(self.group_by, &row);
             defer sort_key.freeValues(gpa, keys);
             for (groupings) |*grouping| {
-                const hash = grouping.hashOf(keys);
-                const group = grouping.find(hash, keys) orelse
-                    try self.addGroup(arena, grouping, hash, keys);
+                const group = try self.groupOf(arena, grouping, keys);
                 for (group.calls, self.aggregates) |*call, *expr| {
                     if (expr.func != .grouping) try call.add(evaluator, arena, expr, &row);
                 }
@@ -727,6 +725,17 @@ pub const AggregateOp = struct {
             _ = try self.addGroup(arena, grouping, grouping.hashOf(keys), keys);
         }
         return groupings;
+    }
+
+    fn groupOf(
+        self: *const AggregateOp,
+        arena: Allocator,
+        grouping: *Grouping,
+        keys: []const Value,
+    ) Allocator.Error!*Group {
+        if (grouping.set.len == 0) return grouping.groups.items[0];
+        const hash = grouping.hashOf(keys);
+        return grouping.find(hash, keys) orelse self.addGroup(arena, grouping, hash, keys);
     }
 
     fn addGroup(
