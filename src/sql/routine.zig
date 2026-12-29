@@ -420,8 +420,8 @@ pub fn checkNamed(
     if (!try wanted.isThere(db, arena)) return wanted.refuse(db, arena);
 }
 
-/// See `relation.checkOwned`.
-pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!void {
+/// Whether ALTER ... OWNER TO names something that is there.
+pub fn isThere(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!bool {
     const kind: ast.RoutineKind = switch (stmt.kind) {
         .function => .function,
         .procedure => .procedure,
@@ -433,7 +433,7 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
         error.TypeNotFound => false,
         else => return Database.catalogError(err),
     };
-    if (is_there or stmt.if_exists) return;
+    if (is_there or stmt.if_exists) return is_there;
     const err = EngineError.TableNotFound;
     const text = "{t} \"{s}\" does not exist";
     return db.failAs("42883", err, stmt.name, text, .{ kind, schema.asked(stmt.name) });

@@ -465,7 +465,7 @@ What else to know:
 - `FROM users, app.users` needs an alias for one of them, because both are called `users`.
 - The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
   new.
-- `CREATE SCHEMA ... AUTHORIZATION role` is taken. Nothing has an owner.
+- `CREATE SCHEMA ... AUTHORIZATION role` gives it another [owner](#roles-and-privileges).
 
 ### COMMENT ON
 
@@ -484,8 +484,7 @@ The comment stays with the object when that gets another name, and goes with it.
 
 `pg_dump` writes some statements that mean nothing here. They are taken, and change nothing:
 
-- `ALTER TABLE users OWNER TO someone`, and the same for a view, an index, a sequence, a function, a type, a
-  domain and a schema. The object has to be there, and the role does not. Nothing has an owner.
+- `OWNER TO someone` if there is no such role. The object keeps its owner, and a notice says so.
 - `ONLY` before the name of a table, as in `ALTER TABLE ONLY users` and `SELECT * FROM ONLY users`: no table
   inherits from another one.
 - `SET` of the settings that it begins with. One of them leaves the search path empty until the end of the
@@ -3387,9 +3386,11 @@ DROP POLICY [IF EXISTS] policy_name ON table_name;
 
 ## Roles and Privileges
 
-**No statement is refused because of a privilege.** Every session has the same user, `silica`, who may do
-everything. Silica keeps what the statements below say, and shows it, so that the migrations of other programs work
-and a dump has all of it.
+**No statement is refused because of a privilege.** Silica keeps what the statements below say, and shows it, so that
+the migrations of other programs work and a dump has all of it.
+
+`current_user` is the role that has logged in to a server with `--auth scram-sha-256`. Every other session has the
+user `silica`. Whatever a session makes belongs to its user.
 
 ```text
 CREATE {ROLE | USER | GROUP} name [WITH] [option ...];
@@ -3405,6 +3406,10 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...];
 
 ALTER DEFAULT PRIVILEGES [FOR ROLE role] [IN SCHEMA schema]
     {GRANT ... ON kind TO ... | REVOKE ... ON kind FROM ...};
+
+ALTER {TABLE | VIEW | SEQUENCE | FUNCTION | TYPE | SCHEMA | ...} name OWNER TO role;
+REASSIGN OWNED BY role [, ...] TO role;
+DROP OWNED BY role [, ...] [CASCADE];
 ```
 
 ```sql
@@ -3427,10 +3432,11 @@ SELECT has_table_privilege('app', 'orders', 'SELECT');
   not over, and as many at once as `CONNECTION LIMIT` says. The file has no password, but a text from which one can
   tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
   password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
-- `ALTER ROLE silica PASSWORD '...'` gives one to the user that every session has. Nothing else about that user can
-  change, and it is the answer of `current_user` in every session, whoever has logged in.
-- A role that something still names cannot be dropped. `DROP OWNED BY role` takes all that GRANT has given it.
-  Nothing has an owner, so `REASSIGN OWNED` changes nothing.
+- `ALTER ROLE silica PASSWORD '...'` gives one to the user that every database has. Nothing else about that user can
+  change.
+- The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
+- A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
+  belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
 - `SET ROLE NONE` and `SET SESSION AUTHORIZATION DEFAULT` work. Another role is an error, since the statements after it
   could still do everything.
 
@@ -3441,6 +3447,7 @@ SELECT has_table_privilege('app', 'orders', 'SELECT');
 | `pg_has_role([role,] role, 'MEMBER')` | Whether a role belongs to another one |
 | `aclexplode(relacl)`, in FROM | A row for each privilege in a list of `pg_class` and its like |
 | `acldefault('r', relowner)` | The list that an object has without a GRANT |
+| `pg_get_userbyid(relowner)`, `relowner::regrole` | The name of an owner |
 
 ## System Catalog
 

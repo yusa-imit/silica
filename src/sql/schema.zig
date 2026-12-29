@@ -13,6 +13,9 @@ const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Database = @import("engine.zig").Database;
 const default_privilege = @import("default_privilege.zig");
+const ownership = @import("ownership.zig");
+const privilege = @import("privilege.zig");
+const role = @import("role.zig");
 const domain_type = @import("domain_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
@@ -456,14 +459,15 @@ pub fn reached(
 /// Behind `CREATE SCHEMA`.
 pub fn parseCreate(parser: *Parser) Parser.Error!ast.SchemaStmt {
     const if_not_exists = try parser.matchIfNotExists();
-    // Everybody can do everything here, so an owner would mean nothing.
-    if (parser.matchWord("authorization")) {
-        const name = try parser.expectIdentifier();
-        return .{ .create = .{ .name = name, .if_not_exists = if_not_exists } };
-    }
-    const name = try parser.expectIdentifier();
-    if (parser.matchWord("authorization")) try parser.expectOwner();
-    return .{ .create = .{ .name = name, .if_not_exists = if_not_exists } };
+    const has_name = !parser.checkWord("authorization");
+    const name: ?[]const u8 = if (has_name) try parser.expectIdentifier() else null;
+    const has_owner = parser.matchWord("authorization");
+    const owner: ?[]const u8 = if (has_owner) try role.parseName(parser) else null;
+    return .{ .create = .{
+        .name = name orelse owner.?,
+        .if_not_exists = if_not_exists,
+        .owner = owner,
+    } };
 }
 
 pub fn execute(
@@ -474,7 +478,17 @@ pub fn execute(
     try db.checkWriteAllowed();
     switch (stmt.*) {
         .create => |own_stmt| {
-            try create(db, arena.allocator(), own_stmt.name, own_stmt.if_not_exists);
+            if (own_stmt.owner) |owner| try role.checkThere(db, owner);
+            const is_new = try create(
+                db,
+                arena.allocator(),
+                own_stmt.name,
+                own_stmt.if_not_exists,
+            );
+            if (is_new) if (own_stmt.owner) |owner| {
+                const place: privilege.Place = .{ .kind = .schema, .name = own_stmt.name };
+                try ownership.change(db, arena.allocator(), &place, owner);
+            };
             return "CREATE SCHEMA";
         },
         .rename => |*names| {
@@ -516,20 +530,23 @@ pub fn tellMissing(db: *Database, kind: []const u8, full: []const u8) EngineErro
     return notice.skip(db, "00000", "{s} \"{s}\" does not exist", .{ kind, name.own });
 }
 
+/// Whether there is a new one.
 fn create(
     db: *Database,
     arena: Allocator,
     name: []const u8,
     if_not_exists: bool,
-) EngineError!void {
+) EngineError!bool {
     try checkNewName(db, arena, name);
     if (try exists(db, name)) {
         const why = "schema \"{s}\" already exists";
         if (!if_not_exists) return db.refuse("42P06", name, why, .{name});
-        return notice.skip(db, "42P06", why, .{name});
+        try notice.skip(db, "42P06", why, .{name});
+        return false;
     }
     db.catalog.createSchema(name) catch |err| return Database.catalogError(err);
     try default_privilege.apply(db, &.{ .kind = .schema, .name = name });
+    return true;
 }
 
 fn checkNewName(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
@@ -660,7 +677,7 @@ const Members = struct {
     }
 };
 
-fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
+pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
     const gpa = arena.allocator();
     for (stmt.names, 0..) |name, i| {
         const is_again = for (stmt.names[0..i]) |before| {

@@ -55,6 +55,67 @@ test "GRANT ON DATABASE takes any name" {
     try session.expect("SELECT has_database_privilege('reader', 'my_app', 'CONNECT')", "t");
 }
 
+test "the owner that a dump of PostgreSQL names" {
+    var session: Session = try .init(&.{ "CREATE TABLE t (id INTEGER)", "CREATE SCHEMA app" });
+    defer session.deinit();
+    // It does not have to be a role here.
+    try session.run("ALTER TABLE t OWNER TO postgres");
+    try session.run("ALTER SCHEMA app OWNER TO postgres");
+    try session.expect("SELECT tableowner FROM pg_tables WHERE tablename = 't'", "silica");
+}
+
+test "what a role makes belongs to it" {
+    var first: Session = try .init(&.{
+        "CREATE ROLE app",
+        "CREATE ROLE reader",
+        "CREATE TABLE old (id INTEGER)",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE app GRANT SELECT ON TABLES TO reader",
+    });
+    defer first.deinit();
+    var session: Session = .{ .db = try first.db.openSession(testing.allocator, .{}) };
+    defer session.deinit();
+    // As a server does when somebody has logged in.
+    try session.db.config.setUser("app");
+    try session.expect("SELECT current_user, session_user, current_role", "app|app|app");
+    try session.run("CREATE TABLE t (id SERIAL PRIMARY KEY)");
+    try session.run("CREATE VIEW v AS SELECT * FROM t");
+    try session.run("CREATE TABLE copy AS SELECT * FROM t");
+    try session.run("CREATE TYPE mood AS ENUM ('a')");
+    try session.run("CREATE SCHEMA own");
+    try session.run("CREATE FUNCTION f() RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'");
+    // One that is there keeps its owner.
+    try first.run("CREATE OR REPLACE VIEW v AS SELECT * FROM t");
+    try first.run("CREATE OR REPLACE FUNCTION f() RETURNS INTEGER LANGUAGE sql AS 'SELECT 2'");
+    for ([_]*Session{ &first, &session }) |each| {
+        try each.expect(
+            "SELECT relname, relowner::regrole, relacl FROM pg_class " ++
+                "WHERE relnamespace = 'public'::regnamespace ORDER BY relname",
+            "copy|app|{app=arwdDxt/app,reader=r/app};old|silica|NULL;" ++
+                "t|app|{app=arwdDxt/app,reader=r/app};t_id_seq|app|NULL;t_pkey|app|NULL;" ++
+                "v|app|{app=arwdDxt/app,reader=r/app}",
+        );
+        try each.expect(
+            "SELECT (SELECT typowner::regrole FROM pg_type WHERE typname = 'mood'), " ++
+                "(SELECT proowner::regrole FROM pg_proc WHERE proname = 'f'), " ++
+                "(SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'own')",
+            "app|app|app",
+        );
+    }
+    try session.run("ALTER TABLE old OWNER TO CURRENT_USER");
+    try session.expect("SELECT tableowner FROM pg_tables WHERE tablename = 'old'", "app");
+    try first.run("ALTER TABLE t ADD COLUMN k SERIAL");
+    const counter = "SELECT sequenceowner FROM pg_sequences WHERE sequencename = 't_k_seq'";
+    try first.expect(counter, "app");
+    // An option of a client or a line of a file cannot say who somebody is.
+    const config = &session.db.config;
+    for ([_][]const u8{ "role", "session_authorization" }) |name| {
+        try testing.expectError(error.FixedParameter, config.setInitial(name, "silica"));
+    }
+    const unenforced = "cannot become role \"silica\", because privileges are not enforced";
+    try expectRefused(&session, unenforced, "SET ROLE silica");
+    try expectRefused(&session, unenforced, "SET SESSION AUTHORIZATION silica");
+}
+
 fn dumpOf(session: *Session) ![]u8 {
     var text: std.Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();

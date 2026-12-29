@@ -15,6 +15,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const grant = @import("grant.zig");
 const notice = @import("notice.zig");
+const ownership = @import("ownership.zig");
 const Parser = @import("parser.zig").Parser;
 const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
@@ -28,7 +29,10 @@ const own_words = [_][]const u8{ "current_user", "current_role", "session_user" 
 
 /// The name of a role, or one of the words for the own one. PUBLIC is `privilege.everybody`.
 pub fn parseGrantee(parser: *Parser) Error![]const u8 {
-    for (own_words) |word| if (parser.matchWord(word)) return privilege.own_name;
+    if (parser.matchWord("current_user") or parser.matchWord("current_role")) {
+        return parser.user.current;
+    }
+    if (parser.matchWord("session_user")) return parser.user.session;
     const token = parser.peek();
     const name = try parser.expectIdentifier();
     if (std.mem.eql(u8, name, "none")) return isReserved(parser, token, name);
@@ -466,16 +470,24 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
     }
 }
 
-/// DROP OWNED BY takes everything that GRANT has given a role. Nothing belongs to one.
-pub fn owned(db: *Database, arena: Allocator, stmt: *const ast.OwnedStmt) EngineError!void {
+/// REASSIGN OWNED BY gives what belongs to some roles to another one. DROP OWNED BY drops it, and
+/// takes everything that GRANT has given them.
+pub fn owned(db: *Database, tree: *ast.AstArena, stmt: *const ast.OwnedStmt) EngineError!void {
+    const arena = tree.allocator();
     for (stmt.roles) |name| try checkThere(db, name);
-    if (stmt.new_role) |name| return checkThere(db, name);
+    if (stmt.new_role) |name| try checkThere(db, name);
     for (stmt.roles) |name| {
         if (std.mem.eql(u8, name, privilege.own_name)) {
-            const text = "cannot drop objects owned by role {s} because they are required by " ++
+            const verb = if (stmt.new_role == null) "drop" else "reassign ownership of";
+            const text = "cannot {s} objects owned by role {s} because they are required by " ++
                 "the database system";
-            return db.refuse("2BP01", name, text, .{name});
+            return db.refuse("2BP01", name, text, .{ verb, name });
         }
+        if (stmt.new_role) |new_owner| {
+            try ownership.reassign(db, arena, name, new_owner);
+            continue;
+        }
+        try ownership.drop(db, tree, name, stmt.cascade);
         try grant.dropRole(db, arena, name);
         try default_privilege.dropRole(db, arena, name);
     }
@@ -524,7 +536,9 @@ pub fn checkSetting(db: *Database, setting: []const u8, value: []const u8) Engin
     const is_role = std.ascii.eqlIgnoreCase(setting, "role");
     if (!is_role and !std.ascii.eqlIgnoreCase(setting, "session_authorization")) return;
     if (is_role and std.mem.eql(u8, value, "none")) return;
-    if (std.mem.eql(u8, value, privilege.own_name)) return;
+    // Who has logged in.
+    const user = db.config.find("session_authorization").?.initial;
+    if (std.mem.eql(u8, value, user)) return;
     if (!try exists(db, value)) {
         return db.refuse("22023", value, "role \"{s}\" does not exist", .{value});
     }

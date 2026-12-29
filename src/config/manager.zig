@@ -41,6 +41,8 @@ pub const Definition = struct {
     description: []const u8,
     /// SHOW prints it, but nobody can change it.
     is_fixed: bool = false,
+    /// It says who the session is, so no file and no option of a client can set it.
+    is_user: bool = false,
     /// The server tells its clients about each change.
     is_reported: bool = false,
 };
@@ -205,10 +207,23 @@ pub const ConfigManager = struct {
 
     /// Sets what RESET goes back to, and the value itself. Not for use in a transaction.
     pub fn setInitial(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
-        assert(!self.in_transaction);
         const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const definition = self.settings.items[index].definition;
+        if (definition.is_fixed or definition.is_user) return error.FixedParameter;
+        try self.start(index, text);
+    }
+
+    /// `setInitial` for the user of the session, after somebody has looked whether it may be this
+    /// one.
+    pub fn setUser(self: *ConfigManager, name: []const u8) ConfigError!void {
+        const index = self.indexOf("session_authorization").?;
+        assert(self.settings.items[index].definition.is_user);
+        try self.start(index, name);
+    }
+
+    fn start(self: *ConfigManager, index: usize, text: []const u8) ConfigError!void {
+        assert(!self.in_transaction);
         const setting = &self.settings.items[index];
-        if (setting.definition.is_fixed) return error.FixedParameter;
         const initial = try canonical(self.allocator, setting.definition, text);
         errdefer self.allocator.free(initial);
         const session = try self.allocator.dupe(u8, initial);

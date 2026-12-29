@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Passwords for the server**: with `silica server --auth scram-sha-256`, a client has to know the password of a role
   with `LOGIN`, as in PostgreSQL. `VALID UNTIL` and `CONNECTION LIMIT` count too. Without `--auth`, everybody can log in
   as before. Until now only that a role has a password was stored, so set the passwords again with ALTER ROLE.
+- **Owners**: what a role makes after it has logged in belongs to it. `OWNER TO`, `CREATE SCHEMA ... AUTHORIZATION`,
+  `REASSIGN OWNED`, `DROP OWNED`, `current_user`, and the owners in the system tables and in a dump. Everything
+  belonged to `silica`, and `OWNER TO` changed nothing.
 - **`TIMESTAMPTZ`**, or `TIMESTAMP WITH TIME ZONE`, for columns, casts and all functions of times. It keeps a
   moment: `'2024-03-25 14:30:00+09'` is `2024-03-25 05:30:00+00` in UTC.
 - **Time zones**: `SET TIME ZONE 'Asia/Seoul'`, `TimeZone` when a program connects, `AT TIME ZONE`, zones in texts

@@ -87,6 +87,8 @@ const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const default_privilege = @import("default_privilege.zig");
+const ownership = @import("ownership.zig");
+const privilege = @import("privilege.zig");
 const extension = @import("extension.zig");
 const grant_mod = @import("grant.zig");
 const role = @import("role.zig");
@@ -1420,6 +1422,10 @@ pub const Database = struct {
     detail: failure_mod.Detail = .{},
     /// For `currval` and `lastval`.
     sequences: SequenceSession = .{},
+    /// The names that `Catalog.user` has had.
+    user_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// The owner of the function that runs, if it is one with SECURITY DEFINER.
+    definer: ?[]const u8 = null,
     /// The statements that PREPARE and the extended protocol have given a name.
     named: named_statement.Store = .{},
 
@@ -1577,6 +1583,9 @@ pub const Database = struct {
         self.sequences.deinit(self.allocator);
         self.named.deinit(self.allocator);
         self.catalog.close();
+        var user_names = self.user_names.keyIterator();
+        while (user_names.next()) |name| self.allocator.free(name.*);
+        self.user_names.deinit(self.allocator);
         self.config.deinit();
         self.path_arena.deinit();
         self.pages.deinit();
@@ -2896,6 +2905,7 @@ pub const Database = struct {
         if (scope.outer_statement == null) self.scope = scope;
         if (access != .none) try interrupt.look();
         self.applySettings();
+        try self.usePath();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
         if (scope.access != .none and scope.access != .read) try self.checkNotReadOnly();
@@ -7707,17 +7717,38 @@ pub const Database = struct {
     /// Reads `search_path` again if it has changed.
     pub fn usePath(self: *Database) EngineError!void {
         if (self.path_revision == self.config.revision) return;
+        try self.useUser();
         self.path_revision = self.config.revision;
         const text = self.config.get("search_path").?;
-        const setting = std.hash.Wyhash.hash(0, text);
+        // `$user` stands for a name in it.
+        const user = self.catalog.user.current;
+        const setting = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, user), text);
         if (setting == self.path_setting) return;
         // A function that runs gives the one before it back.
         if (self.path_users == 0) _ = self.path_arena.reset(.retain_capacity);
-        const user = system_catalog.own_name;
         const path = try schema_mod.Path.parse(self.path_arena.allocator(), text, user);
         // SAFETY: the setting takes nothing else.
         self.setPath(path orelse unreachable);
         self.path_setting = setting;
+    }
+
+    fn useUser(self: *Database) Allocator.Error!void {
+        const session = try self.keepUser(self.config.get("session_authorization").?);
+        const chosen = self.config.get("role").?;
+        const has_role = !std.mem.eql(u8, chosen, "none");
+        const current = if (has_role) try self.keepUser(chosen) else session;
+        self.catalog.user = .{ .session = session, .current = self.definer orelse current };
+    }
+
+    /// The names stay until the end of the session, whoever still knows one.
+    fn keepUser(self: *Database, name: []const u8) Allocator.Error![]const u8 {
+        if (std.mem.eql(u8, name, privilege.own_name)) return privilege.own_name;
+        const entry = try self.user_names.getOrPut(self.allocator, name);
+        if (!entry.found_existing) {
+            errdefer _ = self.user_names.remove(name);
+            entry.key_ptr.* = try self.allocator.dupe(u8, name);
+        }
+        return entry.key_ptr.*;
     }
 
     fn setPath(self: *Database, path: schema_mod.Path) void {
@@ -8053,6 +8084,7 @@ pub const Database = struct {
         defer p.deinit();
         try self.usePath();
         p.path = self.catalog.path;
+        p.user = self.catalog.user;
 
         var stmt = try self.parseText(&p);
         if (self.isTransactionFailed() and stmt != .transaction) {
@@ -8235,7 +8267,7 @@ pub const Database = struct {
                 return .{ .message = "ALTER DEFAULT PRIVILEGES" };
             },
             .owned => |*owned| {
-                try role.owned(self, arena.?.allocator(), owned);
+                try role.owned(self, arena.?, owned);
                 const is_drop = owned.new_role == null;
                 return .{ .message = if (is_drop) "DROP OWNED" else "REASSIGN OWNED" };
             },
@@ -8295,7 +8327,7 @@ pub const Database = struct {
                 return .{ .message = "ALTER INDEX" };
             },
             .alter_owner => |ao| {
-                try relation.checkOwned(self, &ao);
+                try ownership.execute(self, arena.?.allocator(), &ao);
                 return .{ .message = switch (ao.kind) {
                     .table => "ALTER TABLE",
                     .view => "ALTER VIEW",

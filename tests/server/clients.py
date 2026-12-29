@@ -1313,6 +1313,9 @@ def check_passwords(silica_exe, directory):
             client.query("ALTER ROLE silica PASSWORD 'own'")
             seen = "SELECT usename FROM pg_stat_activity WHERE pid = pg_backend_pid()"
             expect(client.query(seen), [("app",)])
+            client.query("CREATE TABLE own_table (id INTEGER)")
+            who = "SELECT current_user, session_user, tableowner FROM pg_tables"
+            expect(client.query(who + " WHERE tablename = 'own_table'"), [("app",) * 3])
         wrong = 'password authentication failed for user "{}"'
         for user in ["app", "blank", "nobody", "tester"]:
             expect_no_login(server, user, "secret", wrong.format(user))

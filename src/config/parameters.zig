@@ -277,7 +277,8 @@ pub const all = [_]Definition{
         .name = "role",
         .kind = .text,
         .default = "none",
-        .description = "The role whose privileges count, which is always the one of the session",
+        .description = "The role whose privileges count, or none for the user of the session",
+        .is_user = true,
     },
     .{
         .name = "search_path",
@@ -289,7 +290,8 @@ pub const all = [_]Definition{
         .name = "session_authorization",
         .kind = .text,
         .default = "silica",
-        .description = "The user of the session, which is the same in every one",
+        .description = "The user of the session",
+        .is_user = true,
         .is_reported = true,
     },
     .{

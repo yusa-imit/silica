@@ -793,6 +793,8 @@ pub const Catalog = struct {
     subquery_evaluator: ?*anyopaque = null,
     /// Where names without a schema are. Set by `Database`.
     path: schema_mod.Path = .{},
+    /// Set by `Database`.
+    user: privilege.User = .{},
     /// The schema of what is temporary in the session.
     temporary: temporary_mod.Own = .{},
     /// What the functions and triggers that are running have taken of the stack.
@@ -1034,6 +1036,7 @@ pub const Catalog = struct {
     /// schema are in `search_path`.
     pub fn useSessionNames(self: *Catalog, parser: *Parser) !void {
         parser.path = self.path;
+        parser.user = self.user;
         return self.restoreNames(parser);
     }
 

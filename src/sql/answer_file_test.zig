@@ -539,3 +539,7 @@ test "cursors, and changes of the row that one is on" {
 test "cursors of functions" {
     try expectAnswers("plpgsql_cursor");
 }
+
+test "owners" {
+    try expectAnswers("owner");
+}

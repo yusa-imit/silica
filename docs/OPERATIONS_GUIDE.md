@@ -1101,8 +1101,7 @@ A disk that has to be encrypted needs that from the system, such as LUKS.
 ### 4. Roles and Privileges
 
 CREATE ROLE, GRANT and REVOKE keep what they say, and the system tables and a dump show it. That makes the
-migrations of other programs work, but **no statement is refused because of a privilege**. Every session has the
-same user. See "Roles and Privileges" in the SQL reference.
+migrations of other programs work, but **no statement is refused because of a privilege**. See "Roles and Privileges" in the SQL reference.
 
 ### 5. Row-Level Security
 

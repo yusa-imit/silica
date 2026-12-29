@@ -28,6 +28,7 @@ const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
 const catalog_mod = @import("catalog.zig");
 const part_change = @import("part_change.zig");
+const privilege = @import("privilege.zig");
 const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
@@ -2616,8 +2617,13 @@ fn systemFunction(
     return switch (function) {
         .current_setting, .set_config => unreachable,
         .version => .{ .text = try allocator.dupe(u8, version_text) },
-        .current_catalog, .current_database, .current_role, .current_user, .session_user => .{
-            .text = try allocator.dupe(u8, "silica"),
+        .current_catalog, .current_database => .{
+            .text = try allocator.dupe(u8, privilege.own_name),
+        },
+        .current_role, .current_user, .session_user => {
+            const user: privilege.User = if (catalog) |own| own.user else .{};
+            const name = if (function == .session_user) user.session else user.current;
+            return .{ .text = try allocator.dupe(u8, name) };
         },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         .statement_timestamp => .{

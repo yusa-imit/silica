@@ -58,7 +58,7 @@ pub const Question = enum {
 pub fn answer(call: *Call, question: Question) EvalError!Value {
     var values = call.arguments[0..call.count];
     const has_role = values.len > question.argumentCount();
-    const asking = if (has_role) try roleOf(call, values[0]) else privilege.own_name;
+    const asking = if (has_role) try roleOf(call, values[0]) else call.db.catalog.user.current;
     if (has_role) values = values[1..];
     const wanted = values[values.len - 1];
     if (wanted != .text) return error.TypeError;
@@ -311,7 +311,7 @@ const Asker = struct {
         const arena = self.call.arena;
         const known = self.call.snapshot.privilegesOf(place) catch |err|
             return evalError(self.call.db, err);
-        const list = known orelse try List.initialOf(arena, place);
+        const list = known orelse try List.initialOf(arena, place, privilege.own_name);
         for (list.items.items) |*item| {
             const own = if (is_option) &item.options else &item.privileges;
             if (!own.contains(wanted)) continue;
@@ -327,7 +327,7 @@ const Asker = struct {
 pub fn hasRole(call: *Call) EvalError!Value {
     const values = call.arguments[0..call.count];
     const has_member = values.len > 2;
-    const member = if (has_member) try roleOf(call, values[0]) else privilege.own_name;
+    const member = if (has_member) try roleOf(call, values[0]) else call.db.catalog.user.current;
     const wanted = try roleOf(call, values[values.len - 2]);
     if (values[values.len - 1] != .text) return error.TypeError;
     const all = role.memberships(call.db, call.arena) catch |err| return evalError(call.db, err);
