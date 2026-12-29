@@ -106,7 +106,8 @@ pub fn rowsOf(
         error.TableNotFound => error.TableNotFound,
         else => Database.catalogError(err),
     };
-    const columns = known orelse try givenColumns(arena, scan.columns);
+    const columns = known orelse
+        if (scan.columns.len > 0) try givenColumns(arena, scan.columns) else null;
     var rows: Rows = .{
         .db = db,
         .gpa = gpa,
@@ -135,11 +136,10 @@ pub fn rowsOf(
 }
 
 /// The columns that the statement gives a function: `AS t (id INTEGER, name TEXT)`.
-fn givenColumns(
+pub fn givenColumns(
     arena: Allocator,
     given: []const ast.FunctionParam,
-) Allocator.Error!?[]const typing.Column {
-    if (given.len == 0) return null;
+) Allocator.Error![]const typing.Column {
     const columns = try arena.alloc(typing.Column, given.len);
     for (columns, given) |*to, *from| to.* = .{
         .name = from.name,

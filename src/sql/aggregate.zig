@@ -445,8 +445,28 @@ const Call = struct {
         try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThan);
         if (expr.func == .mode) return modeOf(entries).dupe(gpa);
 
-        if (self.fraction == .null_value) return .null_value;
-        const fraction = try realOf(self.fraction);
+        if (self.fraction != .array) return valueAt(gpa, expr, entries, self.fraction);
+        const values = try gpa.alloc(Value, self.fraction.array.len);
+        @memset(values, .null_value);
+        errdefer {
+            for (values) |value| value.free(gpa);
+            gpa.free(values);
+        }
+        for (values, self.fraction.array) |*value, fraction| {
+            value.* = try valueAt(gpa, expr, entries, fraction);
+        }
+        return .{ .array = values };
+    }
+
+    /// The value that a part of the sorted ones is not above.
+    fn valueAt(
+        gpa: Allocator,
+        expr: *const AggregateExpr,
+        entries: []const Entry,
+        given: Value,
+    ) Error!Value {
+        if (given == .null_value) return .null_value;
+        const fraction = try realOf(given);
         if (!(fraction >= 0 and fraction <= 1)) return error.ValueOutOfRange;
         if (expr.func == .percentile_cont) return .{ .real = try interpolated(entries, fraction) };
         const count: f64 = @floatFromInt(entries.len);

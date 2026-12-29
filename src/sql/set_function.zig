@@ -22,7 +22,12 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const PlanNode = @import("planner.zig").PlanNode;
 const privilege_function = @import("privilege_function.zig");
+const json_record = @import("json_record.zig");
+const record_mod = @import("record.zig");
+const regexp_function = @import("regexp_function.zig");
 const Target = @import("cast.zig").Target;
+const typing = @import("typing.zig");
+const TableFunction = @import("json_function.zig").TableFunction;
 
 pub const Function = struct {
     args_min: usize = 1,
@@ -32,6 +37,8 @@ pub const Function = struct {
     /// The types of these columns, if `rows` gives the rows.
     types: []const Target = &.{},
     rows: ?Rows = null,
+    /// Whether the statement says which columns it has: `AS t (id INTEGER, name TEXT)`.
+    needs_columns: bool = false,
     stands_for: StandsFor = .itself,
 
     /// Gets the arguments, and an arena for the values.
@@ -39,6 +46,7 @@ pub const Function = struct {
 
     const pairs: Function = .{ .columns = &.{ "key", "value" } };
     const elements: Function = .{ .columns = &.{"value"} };
+    const record: Function = .{ .needs_columns = true };
 
     const StandsFor = union(enum) {
         itself,
@@ -68,13 +76,18 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "json_each", Function.pairs },
     .{ "json_each_text", Function.pairs },
     .{ "json_object_keys", Function{} },
+    .{ "json_to_record", Function.record },
+    .{ "json_to_recordset", Function.record },
     .{ "jsonb_array_elements", Function.elements },
     .{ "jsonb_array_elements_text", Function.elements },
     .{ "jsonb_each", Function.pairs },
     .{ "jsonb_each_text", Function.pairs },
     .{ "jsonb_object_keys", Function{} },
+    .{ "jsonb_to_record", Function.record },
+    .{ "jsonb_to_recordset", Function.record },
     // No table has partitions here.
     .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
+    .{ "regexp_matches", regexp_function.matches_function },
     .{ "regexp_split_to_table", Function{
         .args_min = 2,
         .args_max = 3,
@@ -90,6 +103,37 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
 
 pub fn find(name: []const u8) ?Function {
     return functions.get(name);
+}
+
+/// The type of the argument of a function that reads a JSON document.
+pub fn documentType(name: []const u8) ?Target {
+    const is_jsonb = if (json_record.Function.find(name)) |function|
+        function.is_jsonb
+    else if (TableFunction.find(name)) |function|
+        function.is_jsonb
+    else
+        return null;
+    return .{ .column_type = if (is_jsonb) .jsonb else .json };
+}
+
+/// The type of a column if it does not depend on the arguments.
+pub fn columnType(name: []const u8, column: usize) ?Target {
+    const function = find(name) orelse return null;
+    if (function.types.len > 0) return function.types[column];
+    const of_json = TableFunction.find(name) orelse return null;
+    return .{ .column_type = of_json.columnType(column) };
+}
+
+/// The fields of the rows of a function with several columns. In a SELECT list, such a row is one
+/// value.
+pub fn fieldsOf(arena: Allocator, name: []const u8) Allocator.Error!?[]const typing.Column {
+    const function = find(name) orelse return null;
+    if (function.columns.len < 2) return null;
+    const fields = try arena.alloc(typing.Column, function.columns.len);
+    for (fields, function.columns, 0..) |*field, column, i| {
+        field.* = .{ .name = column, .type = columnType(name, i).? };
+    }
+    return fields;
 }
 
 /// Whether a call gives a set of rows.
@@ -251,17 +295,24 @@ pub const UnfoldOp = struct {
     fn step(self: *UnfoldOp) ExecError!bool {
         self.freeSetValues();
         var has_row = false;
-        for (self.sets, self.setValues()) |*set, *value| {
+        for (self.sets, self.setValues(), self.unfold.calls) |*set, *value, *call| {
             if (set.has_ended) continue;
             const row = try set.rows.next() orelse {
                 set.has_ended = true;
                 continue;
             };
-            assert(row.values.len == 1);
-            value.* = row.values[0];
-            row.allocator.free(row.values);
-            row.freeNames();
+            defer row.freeNames();
             has_row = true;
+            if (row.values.len == 1) {
+                value.* = row.values[0];
+                row.allocator.free(row.values);
+                continue;
+            }
+            errdefer engine.freeValues(self.db.allocator, row.values);
+            const names = find(call.function_name).?.columns;
+            assert(row.values.len == names.len);
+            const joined = try record_mod.joinNames(self.db.allocator, names);
+            value.* = .{ .record = .{ .names = joined, .values = row.values } };
         }
         return has_row;
     }

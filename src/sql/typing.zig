@@ -1531,7 +1531,7 @@ const Typing = struct {
                 if (function.columns.len > 0) {
                     _ = try self.ownFunctionType(function.name, function.args, scope);
                 }
-                const arguments = try self.typesOf(function.args, scope);
+                const arguments = try self.typesOfSet(function.name, function.args, scope);
                 return self.functionColumns(.{
                     .function_name = function.name,
                     .args = function.args,
@@ -1710,6 +1710,19 @@ const Typing = struct {
             };
         }
         return columns;
+    }
+
+    /// The types of the arguments of a function that gives a set of rows.
+    fn typesOfSet(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error![]const Target {
+        const types = try self.typesOf(args, scope);
+        if (args.len == 0) return types;
+        if (set_function.documentType(name)) |document| self.giveParameter(args[0], document);
+        return types;
     }
 
     fn functionColumns(
@@ -2016,6 +2029,7 @@ const Typing = struct {
                 return fields.items;
             },
             .function_call => |call| {
+                if (try set_function.fieldsOf(arena, call.name)) |fields| return fields;
                 const functions = self.source.catalog;
                 const function = functions.getFunction(call.name) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory else null;
@@ -2165,13 +2179,16 @@ const Typing = struct {
             },
             .ordered_set_agg => |call| {
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
-                _ = try self.typesOf(call.args, scope);
+                const types = try self.typesOf(call.args, scope);
                 const key = if (call.order_by.len > 0)
                     try self.typeOf(call.order_by[0].expr, scope)
                 else
                     untyped;
                 const is_between = std.ascii.eqlIgnoreCase(call.name, "percentile_cont");
-                return if (is_between) plain(.real) else key;
+                const result = if (is_between) plain(.real) else key;
+                // A list of parts gives a list of values.
+                const has_list = types.len > 0 and types[0].column_type == .array;
+                return if (has_list) arrayOf(result) else result;
             },
             .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
             .array_subscript => |subscript| {
@@ -2639,8 +2656,10 @@ const Typing = struct {
     ) Error!Target {
         var buffer: [32]u8 = undefined;
         const lower = if (name.len <= buffer.len) std.ascii.lowerString(&buffer, name) else name;
-        if (set_function.find(lower) != null) {
-            return rowFunctionType(lower, 0, try self.typesOf(args, scope));
+        if (set_function.find(lower)) |function| {
+            const types = try self.typesOfSet(lower, args, scope);
+            if (function.columns.len > 1) return plain(.record);
+            return rowFunctionType(lower, 0, types);
         }
         if (system_function.find(lower)) |function| return self.catalogType(function, args, scope);
         const of_extension = extension.findFunction(self.source.catalog, name) catch |err|
@@ -2714,8 +2733,9 @@ const Typing = struct {
 /// Whether a function with a TIMESTAMPTZ has the same value in all time zones.
 fn keepsMoments(name: []const u8, types: []const Target) bool {
     const always = [_][]const u8{
-        "clock_timestamp", "current_timestamp", "isfinite", "now",
-        "num_nonnulls",    "num_nulls",         "timezone",
+        "clock_timestamp",       "current_timestamp", "isfinite", "now",
+        "num_nonnulls",          "num_nulls",         "timezone", "statement_timestamp",
+        "transaction_timestamp",
     };
     for (always) |known| if (std.mem.eql(u8, name, known)) return true;
     if (std.mem.eql(u8, name, "to_timestamp")) return types.len == 1;
@@ -2970,9 +2990,7 @@ fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) T
         return if (element.column_type == .array) untyped else element;
     }
     if (is(name, "generate_series")) return seriesType(arguments);
-    if (set_function.find(name)) |own| if (own.types.len > 0) return own.types[column];
-    const function = TableFunction.find(name) orelse return untyped;
-    return plain(function.columnType(column));
+    return set_function.columnType(name, column) orelse untyped;
 }
 
 const Result = union(enum) {
@@ -3153,7 +3171,10 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "md5", gives(.text) },
     .{ "octet_length", gives_integer },
     .{ "overlay", gives(.text) },
+    .{ "parse_ident", .text_array },
+    .{ "pg_size_bytes", gives_bigint },
     .{ "quote_ident", gives(.text) },
+    .{ "unistr", gives(.text) },
     .{ "quote_literal", gives(.text) },
     .{ "quote_nullable", gives(.text) },
     .{ "regexp_count", gives_integer },
@@ -3205,6 +3226,9 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "make_time", gives(.time) },
     .{ "make_timestamp", gives(.timestamp) },
     .{ "now", gives(.timestamptz) },
+    .{ "overlaps", gives(.boolean) },
+    .{ "statement_timestamp", gives(.timestamptz) },
+    .{ "transaction_timestamp", gives(.timestamptz) },
     .{ "timezone", .in_zone },
     .{ "to_date", gives(.date) },
     .{ "to_timestamp", gives(.timestamptz) },
@@ -3257,6 +3281,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "jsonb_object", gives(.jsonb) },
     .{ "jsonb_pretty", gives(.text) },
     .{ "jsonb_set", gives(.jsonb) },
+    .{ "jsonb_set_lax", gives(.jsonb) },
     .{ "jsonb_strip_nulls", gives(.jsonb) },
     .{ "jsonb_typeof", gives(.text) },
     .{ "row_to_json", gives(.json) },

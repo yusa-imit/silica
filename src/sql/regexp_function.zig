@@ -7,12 +7,14 @@ const Allocator = std.mem.Allocator;
 const Characters = @import("characters.zig").Characters;
 const function_mod = @import("function.zig");
 const Argument = function_mod.Argument;
+const Database = @import("engine.zig").Database;
 const Entry = function_mod.Entry;
 const Error = function_mod.Error;
 const Function = function_mod.Function;
 const Match = regex.Match;
 const regex = @import("../util/regex.zig");
 const Regex = regex.Regex;
+const set_function = @import("set_function.zig");
 const Value = @import("executor.zig").Value;
 
 /// A longer text is an error, as in PostgreSQL.
@@ -180,6 +182,42 @@ fn firstMatch(gpa: Allocator, arguments: []const Value) Error!Value {
     var matches: Matches =
         try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .needed);
     const match = try matches.next() orelse return .null_value;
+    return groupTexts(gpa, arena, &matches, match);
+}
+
+/// `regexp_matches`: what `regexp_match` gives, for each match with the option `g`.
+pub const matches_function: set_function.Function = .{
+    .args_min = 2,
+    .args_max = 3,
+    .types = &.{.{ .column_type = .array, .modifier = .{ .element = .text } }},
+    .rows = allMatches,
+};
+
+fn allMatches(
+    _: *Database,
+    arena: Allocator,
+    arguments: []const Value,
+) Error![]const []const Value {
+    for (arguments) |argument| switch (argument) {
+        .null_value => return &.{},
+        .text => {},
+        else => return error.TypeError,
+    };
+    const flags: Flags = try .parse(textAt(arguments, 2));
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .needed);
+    var rows: std.ArrayList([]const Value) = .empty;
+    while (try matches.next()) |match| {
+        const row = try arena.alloc(Value, 1);
+        row[0] = try groupTexts(arena, arena, &matches, match);
+        try rows.append(arena, row);
+        if (!flags.is_global) break;
+    }
+    return rows.items;
+}
+
+/// The texts of the groups in a match, or the match itself if there are no groups.
+fn groupTexts(gpa: Allocator, arena: Allocator, matches: *Matches, match: Match) Error!Value {
     const groups = try matches.groupsOf(arena, match);
     const parts = if (groups.len > 0) groups else &[_]?Match{match};
     const values = try gpa.alloc(Value, parts.len);

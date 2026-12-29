@@ -66,6 +66,12 @@ pub const functions = [_]Entry{
     .{ "jsonb_object_keys", .{ .arguments = &.{.jsonb}, .required = 1, .call = objectKeys } },
     .{ "jsonb_pretty", .{ .arguments = &.{.jsonb}, .required = 1, .call = pretty } },
     .{ "jsonb_set", inserter(setPath) },
+    .{ "jsonb_set_lax", .{
+        .arguments = &.{ .jsonb, .texts, .new_jsonb, .boolean, .text },
+        .required = 3,
+        .takes_null = true,
+        .call = setPathLax,
+    } },
     .{ "jsonb_strip_nulls", .{ .arguments = &.{.jsonb}, .required = 1, .call = stripNulls } },
     .{ "jsonb_typeof", .{ .arguments = &.{.jsonb}, .required = 1, .call = typeName } },
     .{ "row_to_json", rowMaker(.json) },
@@ -127,7 +133,7 @@ fn inserter(
 // ── Values and documents ──
 
 /// The text of a JSON value, or a text that holds one. It belongs to the value.
-fn documentOf(value: Value) Error![]const u8 {
+pub fn documentOf(value: Value) Error![]const u8 {
     switch (value) {
         .json, .jsonb => |text| return text,
         .text => |text| {
@@ -441,6 +447,29 @@ const Change = enum { delete, replace, create, insert_before, insert_after };
 fn setPath(gpa: Allocator, args: []const Value) Error!Value {
     const creates = args.len < 4 or args[3].boolean;
     return changePath(gpa, args[0], args[1], args[2], if (creates) .create else .replace);
+}
+
+/// `jsonb_set` with another meaning of a NULL as the new value, which the last argument tells.
+fn setPathLax(gpa: Allocator, args: []const Value) Error!Value {
+    for (args, 0..) |arg, i| if (i != 2 and arg == .null_value) {
+        return if (i < 4) .null_value else error.InvalidArgument;
+    };
+    if (args[2] != .null_value) return setPath(gpa, args[0..@min(args.len, 4)]);
+    const Use = enum { use_json_null, delete_key, return_target, raise_exception };
+    const use = if (args.len < 5)
+        .use_json_null
+    else
+        std.meta.stringToEnum(Use, args[4].text) orelse return error.InvalidArgument;
+    return switch (use) {
+        .use_json_null => {
+            const creates = args.len < 4 or args[3].boolean;
+            const change: Change = if (creates) .create else .replace;
+            return changePath(gpa, args[0], args[1], .{ .jsonb = "null" }, change);
+        },
+        .delete_key => changePath(gpa, args[0], args[1], .null_value, .delete),
+        .return_target => args[0].dupe(gpa),
+        .raise_exception => error.InvalidArgument,
+    };
 }
 
 fn insertPath(gpa: Allocator, args: []const Value) Error!Value {
@@ -813,9 +842,9 @@ pub const TableFunction = struct {
     }
 };
 
-/// The document that the rows come from, as the type that the function reads. NULL stays NULL.
-pub fn documentFor(gpa: Allocator, table_function: TableFunction, argument: Value) Error!Value {
-    const target: catalog.ColumnType = if (table_function.is_jsonb) .jsonb else .json;
+/// The document that rows come from, as the type that the function reads. NULL stays NULL.
+pub fn documentAs(gpa: Allocator, argument: Value, is_jsonb: bool) Error!Value {
+    const target: catalog.ColumnType = if (is_jsonb) .jsonb else .json;
     return switch (argument) {
         .null_value => .null_value,
         .text, .json, .jsonb => cast.cast(gpa, argument, .{ .column_type = target }, .explicit),

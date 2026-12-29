@@ -18,6 +18,10 @@ const StoredFunction = @import("stored_function.zig").StoredFunction;
 const Token = @import("tokenizer.zig").Token;
 const typing = @import("typing.zig");
 
+pub const needs_columns_text = "a column definition list is required for functions returning " ++
+    "\"record\"";
+const known_columns_text = "a column definition list is redundant for a function with OUT " ++
+    "parameters";
 pub const no_columns_text = "a column definition list is only allowed for functions returning " ++
     "\"record\"";
 
@@ -116,6 +120,8 @@ fn withType(
 pub fn columnsOf(
     parser: *Parser,
     start: Token,
+    name: []const u8,
+    /// The one with this name.
     found: ?*const StoredFunction,
     alias: ?[]const u8,
     /// Those in the statement: `AS t (id INTEGER, name TEXT)`.
@@ -124,6 +130,9 @@ pub fn columnsOf(
     const function = found orelse {
         const is_unknown = parser.catalog == null and parser.names_own_type;
         if (given.len == 0 or is_unknown) return &.{};
+        if (set_function.find(name)) |function| if (function.columns.len > 1) {
+            return parser.refuse(start, "42601", known_columns_text, .{});
+        };
         return parser.refuse(start, "42601", no_columns_text, .{});
     };
     const arena = parser.arena.allocator();
@@ -138,11 +147,10 @@ pub fn columnsOf(
         };
     const columns = known orelse {
         if (function.result.kind != .record or given.len > 0) return given;
-        const text = "a column definition list is required for functions returning \"record\"";
-        return parser.refuse(start, "42601", text, .{});
+        return parser.refuse(start, "42601", needs_columns_text, .{});
     };
     if (given.len > 0) return parser.refuse(start, "42601", "{s}", .{switch (function.result.kind) {
-        .record => "a column definition list is redundant for a function with OUT parameters",
+        .record => known_columns_text,
         .row => "a column definition list is redundant for a function returning a named " ++
             "composite type",
         else => no_columns_text,
@@ -174,11 +182,10 @@ pub fn checkField(
         return parser.refuse(start, "0A000", text, .{});
     }
     for (columns orelse return) |*column| if (std.mem.eql(u8, column.name, name)) return;
-    const function = (try find(parser, row.function_call.name)).?;
-    if (function.result.kind == .row) {
+    if (try find(parser, row.function_call.name)) |function| if (function.result.kind == .row) {
         const text = "column \"{s}\" not found in data type {s}";
         return parser.refuse(start, "42703", text, .{ name, function.result.kind.row });
-    }
+    };
     const text = "could not identify column \"{s}\" in record data type";
     return parser.refuse(start, "42703", text, .{name});
 }
@@ -199,7 +206,9 @@ pub fn addFields(
 
 fn fieldsOf(parser: *Parser, row: *const Expr) Parser.Error!?[]const typing.Column {
     if (row.* != .function_call) return null;
-    const function = try find(parser, row.function_call.name) orelse return null;
+    const name = row.function_call.name;
+    if (try set_function.fieldsOf(parser.arena.allocator(), name)) |fields| return fields;
+    const function = try find(parser, name) orelse return null;
     if (!function.givesRows()) return null;
     // SAFETY: `find` has found the function there.
     const catalog = parser.catalog.?;

@@ -705,6 +705,8 @@ pub const Catalog = struct {
     transaction: u64 = 0,
     /// When the transaction began, in microseconds since 1970, for now(). Set by `Database`.
     transaction_time: ?i64 = null,
+    /// The same for the statement that the client has sent.
+    statement_time: ?i64 = null,
     /// How often a table has changed its columns or its indexes, or could have.
     table_version: u64 = 0,
     /// What the views and functions do that have been named since `Database` has cleared this.

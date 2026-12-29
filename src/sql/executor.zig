@@ -2159,6 +2159,7 @@ const clock_functions = std.StaticStringMapWithEql(
     .{ "current_timestamp", .timestamptz },
     .{ "localtimestamp", .timestamp },
     .{ "now", .timestamptz },
+    .{ "transaction_timestamp", .timestamptz },
 });
 
 /// The functions that tell about the server and the session.
@@ -2172,6 +2173,7 @@ const SystemFunction = enum {
     pg_is_in_recovery,
     session_user,
     set_config,
+    statement_timestamp,
     txid_current,
     version,
 };
@@ -2204,6 +2206,12 @@ fn systemFunction(
             .text = try allocator.dupe(u8, "silica"),
         },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
+        .statement_timestamp => .{
+            .timestamptz = if (catalog) |cat|
+                cat.statement_time orelse transactionTime(io, cat)
+            else
+                transactionTime(io, null),
+        },
         // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
         .pg_is_in_recovery => {
             const evaluator = SubqueryEvaluator.of(catalog) catch return .{ .boolean = false };
@@ -2348,10 +2356,11 @@ noinline fn catalogFunction(
 /// The functions that `evalBuiltin` calls itself, beside those of `function.zig`.
 const special_functions = names: {
     const names = [_][]const u8{
-        "coalesce",          "nullif",       "greatest",        "least",
-        "typeof",            "current_date", "current_time",    "now",
-        "current_timestamp", "num_nulls",    "num_nonnulls",    "setseed",
-        "pg_database_size",  "random",       "gen_random_uuid", "localtimestamp",
+        "coalesce",              "nullif",       "greatest",        "least",
+        "typeof",                "current_date", "current_time",    "now",
+        "current_timestamp",     "num_nulls",    "num_nonnulls",    "setseed",
+        "pg_database_size",      "random",       "gen_random_uuid", "localtimestamp",
+        "transaction_timestamp",
     };
     var pairs: [names.len]struct { []const u8 } = undefined;
     for (&pairs, names) |*pair, name| pair.* = .{name};
