@@ -11,6 +11,8 @@ const catalog = @import("catalog.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
+const infinity = @import("infinity.zig");
+const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
 const cast_failure = @import("cast_failure.zig");
 const json_path = @import("json_path.zig");
@@ -191,6 +193,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
     if (value == .jsonb and context == .explicit) {
         if (try scalarOfJsonb(value.jsonb, target)) |scalar| return scalar;
     }
+    if (target.column_type == .time and infinity.isValue(value)) return .null_value;
     return switch (target.column_type) {
         .untyped => try value.dupe(gpa),
         .integer => .{ .integer = try inBytes(try toInteger(value, context), target.modifier) },
@@ -315,10 +318,11 @@ pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemo
 fn keepsText(text: []const u8, value: Value) bool {
     switch (value) {
         .date => |days| {
+            const start = midnight(days) catch return false;
             const micros = toTimestamp(.{ .text = text }) catch return false;
-            return micros == @as(i128, days) * micros_per_day and !hasTimeZone(text);
+            return micros == start and !hasTimeZone(text) and !namesToday(text);
         },
-        .time, .timestamp => return !hasTimeZone(text),
+        .time, .timestamp => return !hasTimeZone(text) and !namesToday(text),
         .integer, .numeric => return !startsWithZeros(text),
         .real => |real| {
             if (startsWithZeros(text)) return false;
@@ -828,15 +832,23 @@ pub fn momentText(gpa: Allocator, text: []const u8) Error![]u8 {
     return formatTimestamp(gpa, try toInstant(.{ .text = text }), "+00");
 }
 
+/// Whether a text of a time says `now`, or a day such as `tomorrow`. It is another one every day.
+pub fn namesToday(text: []const u8) bool {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    const word = scanner.word();
+    return std.ascii.eqlIgnoreCase(word, "now") or distanceOf(word) != null;
+}
+
 /// Whether a text says in which time zone it is. No if it is no time.
 pub fn namesZone(text: []const u8) bool {
     const parsed = parseDateTime(text) catch return false;
     return parsed.offset_s != null;
 }
 
-/// A TIMESTAMP cannot be before the first DATE.
+/// A TIMESTAMP of the calendar cannot be before the first DATE, and the last number is `infinity`.
 pub fn inRange(micros: i64) error{ValueOutOfRange}!i64 {
-    return if (micros < day_first * micros_per_day) error.ValueOutOfRange else micros;
+    const is_in_range = micros >= day_first * micros_per_day and !infinity.is(micros);
+    return if (is_in_range) micros else error.ValueOutOfRange;
 }
 
 fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
@@ -865,6 +877,7 @@ pub const second_digits_max = 6;
 
 /// As in PostgreSQL, where the time is counted from the year 2000, a half goes away from that.
 fn roundedMoment(micros: i64, modifier: TypeModifier) Error!i64 {
+    if (infinity.is(micros)) return micros;
     const start = @as(i128, dateToDays(2000, 1, 1)) * micros_per_day;
     return std.math.cast(i64, roundedMicros(micros - start, modifier) + start) orelse
         Error.ValueOutOfRange;
@@ -877,11 +890,13 @@ pub const year_last = 5_874_897;
 
 /// The TIMESTAMP at the beginning of a day. After the year 294246 there is none.
 pub fn midnight(days: i32) error{ValueOutOfRange}!i64 {
+    if (infinity.is(days)) return infinity.as(i64, days);
     return std.math.mul(i64, days, micros_per_day) catch error.ValueOutOfRange;
 }
 
 /// The day of a timestamp, as days since 1970-01-01.
 pub fn daysOf(micros: i64) i32 {
+    if (infinity.is(micros)) return infinity.as(i32, micros);
     // An i64 of microseconds has about 107 million days on each side.
     return @intCast(@divFloor(micros, micros_per_day));
 }
@@ -893,14 +908,46 @@ const DateTime = struct {
     offset_s: ?i32,
 
     fn timestamp(self: DateTime) Error!i64 {
-        return std.math.add(i64, try midnight(self.days), self.micros) catch
-            Error.ValueOutOfRange;
+        const start = try midnight(self.days);
+        if (infinity.is(start)) return start;
+        return inRange(std.math.add(i64, start, self.micros) catch return Error.ValueOutOfRange);
+    }
+
+    /// The words that say all of a moment.
+    fn named(name: []const u8) Error!?DateTime {
+        if (infinity.read(name)) |days| return .{ .days = days, .micros = 0, .offset_s = null };
+        if (std.ascii.eqlIgnoreCase(name, "epoch")) {
+            return .{ .days = 0, .micros = 0, .offset_s = 0 };
+        }
+        return if (std.ascii.eqlIgnoreCase(name, "now")) try now() else null;
+    }
+
+    /// When the transaction has begun, as now() has it.
+    fn now() Error!DateTime {
+        const instant = interrupt.transactionTime() orelse return Error.InvalidValue;
+        const clock = time_zone.session.clockAt(@divFloor(instant, micros_per_second));
+        const local = instant + clock.offset();
+        return .{
+            .days = daysOf(local),
+            .micros = @mod(local, micros_per_day),
+            .offset_s = clock.offset_s,
+        };
     }
 };
 
+/// How many days the day that a word names is away from today.
+fn distanceOf(name: []const u8) ?i32 {
+    for ([_][]const u8{ "yesterday", "today", "tomorrow" }, 0..) |day, i| {
+        if (std.ascii.eqlIgnoreCase(name, day)) return @as(i32, @intCast(i)) - 1;
+    }
+    return null;
+}
+
 /// `YYYY-MM-DD`, with or without a time and a time zone. AD or BC can be behind each of the three.
+/// There are also words for some days, and for moments.
 fn parseDateTime(text: []const u8) Error!DateTime {
     var scanner: Scanner = .{ .text = trimmed(text) };
+    if (try DateTime.named(scanner.text)) |moment| return moment;
     var date = try scanner.date();
     if (date.year == 0) return Error.ValueOutOfRange;
     var era = scanner.era();
@@ -928,6 +975,17 @@ fn parseDateTime(text: []const u8) Error!DateTime {
     } };
 }
 
+/// Whether a text names a day of the calendar that is too far away for a DATE or a TIMESTAMP.
+pub fn isTooFar(text: []const u8) bool {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    const date = scanner.date() catch return false;
+    if (date.year == 0 or date.month < 1 or date.month > 12) return false;
+    const year = if (scanner.era() == .bc) 1 - date.year else date.year;
+    if (date.day < 1 or date.day > daysInMonth(@intCast(date.month), @intCast(year))) return false;
+    const days = dayOf(year, date.month, date.day) catch return true;
+    return if (midnight(days)) |_| false else |_| true;
+}
+
 fn unknownZone(name: []const u8) Error {
     const shown = name[0..@min(name.len, 64)];
     var buffer: [64]u8 = undefined;
@@ -940,6 +998,8 @@ const ZoneText = union(enum) { none, offset_s: i32, name: []const u8 };
 
 fn parseTime(text: []const u8) Error!i64 {
     var scanner: Scanner = .{ .text = trimmed(text) };
+    if (std.ascii.eqlIgnoreCase(scanner.text, "now")) return (try DateTime.now()).micros;
+    if (std.ascii.eqlIgnoreCase(scanner.text, "allballs")) return 0; // 00:00:00, all zeros.
     const micros = try scanner.timeOfDay();
     const zone = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
     if (zone == .name and time_zone.offsetOf(zone.name, 0) == null) return unknownZone(zone.name);
@@ -1188,6 +1248,12 @@ const Scanner = struct {
     }
 
     fn date(scanner: *Scanner) Error!struct { year: i64, month: i64, day: i64 } {
+        const name = scanner.word();
+        if (name.len > 0) {
+            const distance = distanceOf(name) orelse return Error.InvalidValue;
+            const day = daysToDate((try DateTime.now()).days + distance);
+            return .{ .year = day.year, .month = day.month, .day = day.day };
+        }
         const year = scanner.digits(4, 7) orelse return Error.InvalidValue;
         if (!scanner.take('-')) return Error.InvalidValue;
         const month = scanner.digits(1, 2) orelse return Error.InvalidValue;
@@ -1458,6 +1524,7 @@ fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
 }
 
 pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {
+    if (infinity.is(days)) return gpa.dupe(u8, infinity.textOf(days));
     return formatDay(gpa, days, "", "");
 }
 
@@ -1501,6 +1568,7 @@ pub fn formatTime(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
 
 /// The zone comes before the BC of a year before the year 1.
 fn formatTimestamp(gpa: Allocator, micros: i64, zone: []const u8) error{OutOfMemory}![]u8 {
+    if (infinity.is(micros)) return gpa.dupe(u8, infinity.textOf(micros));
     const time = try formatTime(gpa, @mod(micros, micros_per_day));
     defer gpa.free(time);
     const with_zone = try std.mem.concat(gpa, u8, &.{ time, zone });
@@ -1514,6 +1582,7 @@ pub fn formatInstant(
     instant: i64,
     form: time_zone.OffsetForm,
 ) error{OutOfMemory}![]u8 {
+    if (infinity.is(instant)) return formatTimestamp(gpa, instant, "");
     const clock = time_zone.session.clockAt(@divFloor(instant, micros_per_second));
     var buffer: [time_zone.offset_text_max]u8 = undefined;
     const local = std.math.add(i64, instant, clock.offset()) catch

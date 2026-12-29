@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const abbreviations = @import("time_zone_abbreviations.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
+const infinity = @import("infinity.zig");
 
 const micros_per_second = calendar.micros_per_second;
 const seconds_per_day = 24 * 60 * 60;
@@ -103,12 +104,16 @@ pub const Zone = struct {
 
     /// A moment, in microseconds since 1970, as clocks in the zone show it.
     pub fn localOf(zone: *const Zone, instant: i64) error{ValueOutOfRange}!i64 {
+        if (infinity.is(instant)) return instant;
         const clock = zone.clockAt(@divFloor(instant, micros_per_second));
-        return std.math.add(i64, instant, clock.offset()) catch error.ValueOutOfRange;
+        const local = std.math.add(i64, instant, clock.offset()) catch
+            return error.ValueOutOfRange;
+        return if (infinity.is(local)) error.ValueOutOfRange else local;
     }
 
     /// The moment when clocks in the zone show a time.
     pub fn instantOf(zone: *const Zone, local: i64) error{ValueOutOfRange}!i64 {
+        if (infinity.is(local)) return local;
         const clock = zone.clockOfLocal(@divFloor(local, micros_per_second));
         return cast.inRange(std.math.sub(i64, local, clock.offset()) catch
             return error.ValueOutOfRange);

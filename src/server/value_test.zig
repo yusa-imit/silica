@@ -37,14 +37,19 @@ const cases = [_]Case{
     .{ .date, .untyped, "2024-02-29", "00002279" },
     .{ .date, .untyped, "0001-01-01", "fff4dbf9" },
     .{ .date, .untyped, "9999-12-31", "002c95d3" },
+    .{ .date, .untyped, "infinity", "7fffffff" },
+    .{ .date, .untyped, "-infinity", "80000000" },
     .{ .time, .untyped, "00:00:00", "0000000000000000" },
     .{ .time, .untyped, "13:14:15.123456", "0000000b18777a00" },
     .{ .time, .untyped, "23:59:59.999999", "000000141dd75fff" },
     .{ .timestamp, .untyped, "2000-01-01 00:00:00", "0000000000000000" },
     .{ .timestamp, .untyped, "1969-12-31 23:59:59.999999", "fffca2fec4c81fff" },
     .{ .timestamp, .untyped, "2024-02-29 13:14:15.5", "0002b583ce0998e0" },
+    .{ .timestamp, .untyped, "infinity", "7fffffffffffffff" },
+    .{ .timestamp, .untyped, "-infinity", "8000000000000000" },
     .{ .timestamptz, .untyped, "2000-01-01 00:00:00+00", "0000000000000000" },
     .{ .timestamptz, .untyped, "2024-02-29 13:14:15.5+00", "0002b583ce0998e0" },
+    .{ .timestamptz, .untyped, "infinity", "7fffffffffffffff" },
     .{ .interval, .untyped, "00:00:00", "00000000000000000000000000000000" },
     .{ .interval, .untyped, "1 mon 2 days 03:04:05.6", "00000002925e7b000000000200000001" },
     .{
@@ -212,7 +217,7 @@ test "bytes that are no value of their type are an error" {
         .{ error.InvalidBinaryValue, "\x02{}", oid.jsonb, .binary },
         .{ error.InvalidBinaryValue, "\x00\x01\x00\x00\x00\x00\x00\x00", oid.numeric, .binary },
         .{ error.ValueOutOfRange, "\x00\x00\x00\x00\xc0\x00\x00\x00", oid.numeric, .binary }, // NaN
-        .{ error.ValueOutOfRange, "\x7f\xff\xff\xff", oid.date, .binary }, // infinity
+        .{ error.ValueOutOfRange, "\x7f\xff\xff\xfe", oid.date, .binary }, // A year after 5874897.
         .{ error.InvalidEncoding, "a\x00b", oid.text, .binary },
         .{ error.InvalidEncoding, "\xff", oid.text, .text },
         .{ error.InvalidBinaryValue, "\x02\x20\x00\x04\x7f\x00\x00", oid.inet, .binary },

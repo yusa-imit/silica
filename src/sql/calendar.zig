@@ -70,7 +70,8 @@ pub const Parts = struct {
 
     pub fn toTimestamp(self: Parts) Error!i64 {
         const midnight = try cast.midnight(try self.date());
-        return std.math.add(i64, midnight, self.time()) catch error.ValueOutOfRange;
+        return cast.inRange(std.math.add(i64, midnight, self.time()) catch
+            return error.ValueOutOfRange);
     }
 };
 

@@ -180,10 +180,13 @@ pub const Source = struct {
 
 /// What an expression has to do with the time zone of the session.
 pub const ZoneUse = struct {
-    /// The texts of the statement that become a TIMESTAMPTZ.
-    moments: std.ArrayList([]const u8) = .empty,
+    /// The texts of the statement that become a TIMESTAMPTZ, or another time that begins with a
+    /// word such as `now`.
+    moments: std.ArrayList(Moment) = .empty,
     /// Whether the same row has another value in another zone.
     changes_value: bool = false,
+
+    pub const Moment = struct { text: []const u8, column_type: ColumnType };
 };
 
 pub const WrongLabel = struct { text: []const u8, type_name: []const u8 };
@@ -1913,14 +1916,23 @@ const Typing = struct {
     }
 
     /// As in PostgreSQL, a text of the statement is a moment as soon as something says that it is a
-    /// TIMESTAMPTZ. The time zone that the session has later does not move it.
+    /// TIMESTAMPTZ. The time zone that the session has later does not move it. And `today` is the
+    /// day of the statement.
     fn noteMoment(self: *Typing, expr: *const Expr, target: Target) Allocator.Error!void {
-        if (target.column_type != .timestamptz) return;
+        const has_zone = target.column_type == .timestamptz;
+        const has_words = switch (target.column_type) {
+            .date, .time, .timestamp => self.source.zone_use != null,
+            else => false,
+        };
+        if (!has_zone and !has_words) return;
         const literal = rewrite.bare(expr);
         if (literal.* != .string_literal) return;
-        if (self.source.zone_use) |use| {
-            try use.moments.append(self.arena.allocator(), literal.string_literal);
-        }
+        const text = literal.string_literal;
+        if (self.source.zone_use) |use| if (has_zone or cast.namesToday(text)) {
+            const moment: ZoneUse.Moment = .{ .text = text, .column_type = target.column_type };
+            try use.moments.append(self.arena.allocator(), moment);
+        };
+        if (!has_zone) return;
         if (self.shared) |shared| try shared.addMoment(literal);
     }
 

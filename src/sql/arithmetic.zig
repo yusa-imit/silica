@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
+const infinity = @import("infinity.zig");
 const reason = @import("reason.zig");
 const numeric = @import("numeric.zig");
 const time_zone = @import("time_zone.zig");
@@ -59,6 +60,10 @@ fn tooLarge(err: Error, left: Value, right: Value) Error {
         else
             "value overflows numeric format";
         return reason.give(err, "22003", "{s}", .{text});
+    }
+    if (infinity.isValue(left) or infinity.isValue(right)) {
+        const name = if (left == .date and right == .date) "dates" else "timestamps";
+        return reason.give(err, "22008", "cannot subtract infinite {s}", .{name});
     }
     const moment = if (left == .interval or isNumber(left)) right else left;
     const name = switch (moment) {
@@ -174,7 +179,7 @@ const micros_per_day: i64 = seconds_per_day * micros_per_second;
 fn sum(a: Value, b: Value) Error!?Value {
     switch (a) {
         .date => |days| switch (b) {
-            .integer => |count| return try dateOf(@as(i128, days) + count),
+            .integer => |count| return try dayAfter(days, count),
             .time, .interval => return .{
                 .timestamp = try moved(try cast.midnight(days), asInterval(b).?),
             },
@@ -198,8 +203,11 @@ fn sum(a: Value, b: Value) Error!?Value {
 
 fn difference(a: Value, b: Value) Error!Value {
     if (a == .date) switch (b) {
-        .date => |days| return .{ .integer = @as(i64, a.date) - days },
-        .integer => |count| return dateOf(@as(i128, a.date) - count),
+        .date => |days| {
+            if (infinity.is(a.date) or infinity.is(days)) return error.ValueOutOfRange;
+            return .{ .integer = @as(i64, a.date) - days };
+        },
+        .integer => |count| return dayAfter(a.date, -@as(i128, count)),
         else => return difference(.{ .timestamp = try cast.midnight(a.date) }, b),
     };
     switch (b) {
@@ -229,7 +237,9 @@ fn asInterval(value: Value) ?Interval {
     };
 }
 
-fn dateOf(days: i128) Error!Value {
+fn dayAfter(day: i32, count: i128) Error!Value {
+    if (infinity.is(day)) return .{ .date = day };
+    const days = day + count;
     if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
     return .{ .date = @intCast(days) };
 }
@@ -241,14 +251,14 @@ fn timeOf(micros: i64, moved_by: i64) Value {
 
 /// First the months, which keep the day where they can, then the days, then the time.
 fn moved(micros: i64, by: Interval) Error!i64 {
+    if (infinity.is(micros)) return micros;
     var days: i64 = cast.daysOf(micros);
     const time = @mod(micros, micros_per_day);
     if (by.months != 0) days = try addMonths(@intCast(days), by.months);
     days += by.days;
     if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
     const result = @as(i128, days) * micros_per_day + time + by.micros;
-    if (result < cast.day_first * micros_per_day) return error.ValueOutOfRange;
-    return std.math.cast(i64, result) orelse error.ValueOutOfRange;
+    return cast.inRange(std.math.cast(i64, result) orelse return error.ValueOutOfRange);
 }
 
 /// The months and the days are those of clocks in the zone: a day that has 23 hours there still
@@ -278,6 +288,7 @@ fn addMonths(days: i32, count: i32) Error!i32 {
 }
 
 fn between(a: i64, b: i64) Error!Interval {
+    if (infinity.is(a) or infinity.is(b)) return error.ValueOutOfRange;
     const micros = @as(i128, a) - b;
     return .{
         .months = 0,

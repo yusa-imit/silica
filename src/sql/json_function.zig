@@ -190,8 +190,11 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         else => false,
     };
     if (is_bare) return writer.writeAll(text);
+    // `infinity` has no time.
     const is_instant = value == .timestamp or value == .timestamptz;
-    if (is_instant) text[std.mem.findScalar(u8, text, ' ').?] = 'T';
+    if (is_instant) if (std.mem.findScalar(u8, text, ' ')) |place| {
+        text[place] = 'T';
+    };
     try json.writeString(writer, text);
 }
 

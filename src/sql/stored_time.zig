@@ -2,7 +2,9 @@
 //!
 //! `DEFAULT '2024-01-01 09:00'` of a TIMESTAMPTZ does not say its time zone. As in PostgreSQL, the
 //! session that writes it says which moment it is, so the catalog gets the moment in UTC. Otherwise
-//! a CHECK, the condition of an index or a view would mean something else in each session.
+//! a CHECK, the condition of an index or a view would mean something else in each session. In the
+//! same way, `DEFAULT 'today'` is the day when it is written. DEFAULT current_date is a new one
+//! every day.
 //!
 //! No text helps where the value of an expression itself depends on the time zone. An index has to
 //! find the same rows for all sessions, so it cannot have such an expression.
@@ -147,6 +149,12 @@ fn parse(
     });
 }
 
+fn momentText(gpa: Allocator, noted: *const typing.ZoneUse.Moment) cast.Error![]const u8 {
+    if (noted.column_type == .timestamptz) return cast.momentText(gpa, noted.text);
+    const target: cast.Target = .{ .column_type = noted.column_type };
+    return cast.format(gpa, try cast.convert(gpa, .{ .text = noted.text }, target, .explicit));
+}
+
 fn settled(
     gpa: Allocator,
     sql: []const u8,
@@ -154,9 +162,10 @@ fn settled(
     use: *const typing.ZoneUse,
 ) Allocator.Error![]const u8 {
     var changes: std.ArrayList(stored_text.Change) = .empty;
-    for (use.moments.items) |text| {
-        if (cast.namesZone(text)) continue;
-        const moment = cast.momentText(gpa, text) catch |err| switch (err) {
+    for (use.moments.items) |noted| {
+        const text = noted.text;
+        if (cast.namesZone(text) and !cast.namesToday(text)) continue;
+        const moment = momentText(gpa, &noted) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue, // It is an error as soon as somebody needs it.
         };
