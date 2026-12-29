@@ -22,6 +22,7 @@ const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const cursor = @import("cursor.zig");
 const default_privilege = @import("default_privilege.zig");
+const privilege = @import("privilege.zig");
 const extension = @import("extension.zig");
 const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
@@ -116,6 +117,8 @@ pub const Parser = struct {
     /// Where names without a schema are. A text of the catalog has all names of other schemas than
     /// `public` with theirs.
     path: schema_mod.Path = .{},
+    /// Whom CURRENT_USER and SESSION_USER mean.
+    user: privilege.User = .{},
     /// The WITH queries that the FROM of the part that is being read can name.
     with_names: std.ArrayListUnmanaged([]const u8) = .empty,
     /// The names that `path` has found somewhere else than in `public`, by the start of their
@@ -4285,8 +4288,7 @@ pub const Parser = struct {
         if (role.matchKind(self) != null) return .{ .drop_role = try role.parseDrop(self) };
         if (self.matchWords(&.{ "owned", "by" })) {
             const roles = try role.parseNames(self, role.parseName);
-            _ = self.matchCascade();
-            return .{ .owned = .{ .roles = roles } };
+            return .{ .owned = .{ .roles = roles, .cascade = self.matchCascade() } };
         }
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
         if (self.matchWord("sequence")) return self.parseDropSequence();
@@ -4392,9 +4394,12 @@ pub const Parser = struct {
         const if_exists = try self.matchIfExists();
         const name = try self.expectRelationOf(.index);
         if (self.matchOwner()) {
-            try self.expectOwner();
-            const kind: ast.AlterOwnerStmt.Kind = .index;
-            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+            return .{ .alter_owner = .{
+                .kind = .index,
+                .name = name,
+                .if_exists = if_exists,
+                .owner = try role.parseName(self),
+            } };
         }
         if (try storage_option.parseAction(self, .index) != null) {
             return .{ .alter_index = .{ .name = name, .if_exists = if_exists } };
@@ -4451,8 +4456,12 @@ pub const Parser = struct {
             try self.addError(self.peek(), "expected OWNER TO");
             return error.ParseFailed;
         }
-        try self.expectOwner();
-        return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+        return .{ .alter_owner = .{
+            .kind = kind,
+            .name = name,
+            .if_exists = if_exists,
+            .owner = try role.parseName(self),
+        } };
     }
 
     fn parseAlterType(self: *Parser) Error!ast.Stmt {
@@ -4543,15 +4552,6 @@ pub const Parser = struct {
         return self.matchWords(&.{ "owner", "to" });
     }
 
-    /// The name of a role, or CURRENT_USER and its like. It does not have to be there, because
-    /// nothing is done with it.
-    pub fn expectOwner(self: *Parser) Error!void {
-        for ([_][]const u8{ "current_user", "current_role", "session_user" }) |word| {
-            if (self.matchWord(word)) return;
-        }
-        _ = try self.expectIdentifier();
-    }
-
     /// From one parenthesis to the one that closes it.
     fn skipParentheses(self: *Parser) Error!void {
         _ = try self.expect(.left_paren);
@@ -4639,9 +4639,12 @@ pub const Parser = struct {
             } };
         }
         if (self.matchOwner()) {
-            try self.expectOwner();
-            const kind: ast.AlterOwnerStmt.Kind = .sequence;
-            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+            return .{ .alter_owner = .{
+                .kind = .sequence,
+                .name = name,
+                .if_exists = if_exists,
+                .owner = try role.parseName(self),
+            } };
         }
         if (try self.matchNewSchema(name)) |new_name| {
             const change: @FieldType(ast.AlterSequenceStmt, "change") = .{ .move_to = new_name };
@@ -4960,6 +4963,7 @@ pub const Parser = struct {
                 },
                 .name = table_name,
                 .if_exists = if_exists,
+                .owner = actions.items[0].owner,
             } };
         }
         return .{ .alter_table = .{
@@ -5011,10 +5015,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_constraint);
             return .{ .validate_constraint = try self.expectIdentifier() };
         }
-        if (self.matchOwner()) {
-            try self.expectOwner();
-            return .owner;
-        }
+        if (self.matchOwner()) return .{ .owner = try role.parseName(self) };
         if (try self.matchNewSchema(table)) |name| return .{ .set_schema = name };
         const storage: storage_option.Kind = if (kind == .view) .view else .table;
         if (try storage_option.parseAction(self, storage)) |action| return action;

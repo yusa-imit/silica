@@ -769,6 +769,7 @@ pub const Connection = struct {
         if (statement.* != .status and self.db.current_txn != null) {
             return error.TransactionInProgress;
         }
+        if (statement.* != .status) try self.db.checkSuperuser("change the group");
         return raft_statement.run(arena, group, statement);
     }
 

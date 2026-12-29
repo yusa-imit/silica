@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
@@ -807,6 +808,7 @@ const Run = struct {
     /// What the statement reads that calls the function.
     outer: Pages.Source,
     outer_path: ?Database.OuterPath = null,
+    outer_acting: ?[]const u8,
 
     fn init(
         self: *Run,
@@ -816,6 +818,7 @@ const Run = struct {
     ) EngineError!void {
         const outer_path = try db.enterPath(function.path);
         errdefer db.leavePath(outer_path);
+        try access.checkExecute(db, function);
         const compiled = db.functions.get(db, function, false) catch |err|
             return asFailure(db, err);
         try self.begin(db, compiled, .{ .can_write = function.canWrite() });
@@ -839,7 +842,11 @@ const Run = struct {
             .slots = undefined,
             // A function that is not VOLATILE sees what the statement sees.
             .outer = if (rights.can_write) try inside.enterNow(db) else db.pages.source,
+            .outer_acting = db.acting,
         };
+        // Also in a view, a function has the privileges of the one who asks.
+        db.acting = null;
+        errdefer db.acting = self.outer_acting;
         errdefer db.pages.source = self.outer;
         self.gpa = self.arena_state.allocator();
         errdefer self.arena_state.deinit();
@@ -853,6 +860,7 @@ const Run = struct {
 
     fn deinit(self: *Run) void {
         if (self.outer_path) |outer| self.db.leavePath(outer);
+        self.db.acting = self.outer_acting;
         self.db.catalog.stack_depth.leave();
         const pages = self.db.pages;
         // Its own COMMIT has begun another transaction.

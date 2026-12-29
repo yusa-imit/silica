@@ -20,6 +20,7 @@ const cast_failure = @import("cast_failure.zig");
 const TypeName = cast_failure.TypeName;
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
+const cursor = @import("cursor.zig");
 const Composite = composite_mod.Composite;
 const UnnestColumn = composite_mod.UnnestColumn;
 const Catalog = catalog.Catalog;
@@ -134,6 +135,34 @@ pub const Uses = struct {
     };
 };
 
+/// The columns that a statement reads, for `access.zig`. The names are those of the catalog.
+pub const Reads = struct {
+    arena: Allocator,
+    /// Without a column, the statement only wants to know how many rows there are.
+    tables: std.StringArrayHashMapUnmanaged(Columns) = .empty,
+    /// The tables whose rows FOR UPDATE and the like lock.
+    locked: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Those of a user that it calls.
+    functions: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    pub const Columns = std.StringArrayHashMapUnmanaged(void);
+
+    fn noteTable(self: *Reads, table: []const u8) Allocator.Error!*Columns {
+        const entry = try self.tables.getOrPutValue(self.arena, table, .empty);
+        return entry.value_ptr;
+    }
+
+    fn note(self: *Reads, column: *const Column) Allocator.Error!void {
+        const origin = column.origin orelse return;
+        const columns = try self.noteTable(origin.table);
+        try columns.put(self.arena, origin.column, {});
+    }
+
+    fn noteAll(self: *Reads, columns: []const Column) Allocator.Error!void {
+        for (columns) |*column| try self.note(column);
+    }
+};
+
 pub const Description = struct {
     /// Null if the statement gives no rows.
     columns: ?[]const Column,
@@ -218,6 +247,8 @@ pub const Source = struct {
     zone_use: ?*ZoneUse = null,
     /// Gets what the statement reads, if somebody wants to know it.
     uses: ?*Uses = null,
+    /// The same, for somebody who looks whether the user may read it.
+    reads: ?*Reads = null,
     /// Gets the functions of the operators that an extension has, if somebody wants to know them.
     operators: ?*std.ArrayList([]const u8) = null,
     /// Gets the types of some expressions, if somebody wants to know them.
@@ -1393,7 +1424,7 @@ const Typing = struct {
     }
 
     fn insertRows(self: *Typing, insert: *const ast.InsertStmt) Error!?[]const Column {
-        const columns = try self.tableColumns(insert.table, insert.alias);
+        const columns = try self.targetColumns(insert.table, insert.alias);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
             try self.noteInserted(columns, insert.columns, i, value);
@@ -1418,7 +1449,10 @@ const Typing = struct {
         }
         if (insert.on_conflict) |clause| {
             const arena = self.arena.allocator();
-            const excluded = try self.tableColumns(insert.table, "excluded");
+            // The user has the values of the new row already.
+            const excluded = try self.withoutOrigin(
+                try self.targetColumns(insert.table, "excluded"),
+            );
             const both: Scope = .{
                 .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
             };
@@ -1436,7 +1470,7 @@ const Typing = struct {
         alias: ?[]const u8,
         beside: ?ast.JoinedTables,
     ) Error![]const Column {
-        const own = try self.tableColumns(table, alias);
+        const own = try self.targetColumns(table, alias);
         const others = try self.joinedColumns(beside orelse return own, &.{}, &.{});
         return std.mem.concat(self.arena.allocator(), Column, &.{ own, others });
     }
@@ -1465,8 +1499,28 @@ const Typing = struct {
         return .{ .name = own_names[i], .type = scope.find(.{ .name = own_names[i] }) };
     }
 
+    /// Those of a table that the statement changes. It reads only the ones that it names.
+    fn targetColumns(
+        self: *Typing,
+        name: []const u8,
+        alias: ?[]const u8,
+    ) Error![]const Column {
+        const reads = self.source.reads orelse return self.tableColumns(name, alias);
+        const is_read = reads.tables.contains(name);
+        const columns = try self.tableColumns(name, alias);
+        if (!is_read) _ = reads.tables.orderedRemove(name);
+        return columns;
+    }
+
+    fn withoutOrigin(self: *Typing, columns: []const Column) Error![]const Column {
+        if (self.source.reads == null) return columns;
+        const own = try self.arena.allocator().dupe(Column, columns);
+        for (own) |*column| column.origin = null;
+        return own;
+    }
+
     fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
-        const target = try self.tableColumns(merge.target, merge.target_alias);
+        const target = try self.targetColumns(merge.target, merge.target_alias);
         const source = try self.fromColumns(merge.source, &.{}, &.{});
         const both: Scope = .{
             .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
@@ -1528,6 +1582,20 @@ const Typing = struct {
 
     // ── Queries ──
 
+    fn noteLocked(
+        reads: *Reads,
+        clauses: []const ast.LockingClause,
+        columns: []const Column,
+    ) Allocator.Error!void {
+        for (clauses) |*clause| for (columns) |*column| {
+            const origin = column.origin orelse continue;
+            const is_meant = clause.tables.len == 0 or for (clause.tables) |table| {
+                if (std.ascii.eqlIgnoreCase(table, column.table)) break true;
+            } else false;
+            if (is_meant) try reads.locked.put(reads.arena, origin.table, {});
+        };
+    }
+
     fn query(self: *Typing, stmt: *const ast.SelectStmt, outer: *const Scope) Error![]const Column {
         const arena = self.arena.allocator();
         const cte_count = self.ctes.items.len;
@@ -1542,6 +1610,7 @@ const Typing = struct {
             .outer = outer,
         };
 
+        if (self.source.reads) |reads| try noteLocked(reads, stmt.locking_clauses, scope.columns);
         const windows = self.windows;
         defer self.windows = windows;
         self.windows = stmt.window_defs;
@@ -1725,6 +1794,7 @@ const Typing = struct {
         } else switch (item) {
             .all_columns => for (scope.columns) |column| {
                 if (column.is_shared) continue;
+                if (self.source.reads) |reads| try reads.note(&column);
                 try columns.append(arena, .{
                     .name = column.name,
                     .type = column.type,
@@ -1733,6 +1803,7 @@ const Typing = struct {
             },
             .table_all_columns => |table| for (scope.columns) |column| {
                 if (!std.mem.eql(u8, table, column.table)) continue;
+                if (self.source.reads) |reads| try reads.note(&column);
                 try columns.append(arena, .{
                     .name = column.name,
                     .type = column.type,
@@ -1740,6 +1811,12 @@ const Typing = struct {
                 });
             },
             .expr => |output| {
+                // The user has not asked for the place of a row.
+                const reads = self.source.reads;
+                defer self.source.reads = reads;
+                if (output.alias) |alias| if (std.mem.eql(u8, alias, cursor.place_name)) {
+                    self.source.reads = null;
+                };
                 const target = try self.typeOf(output.value, scope);
                 try columns.append(arena, .{
                     .name = output.alias orelse ast.outputName(output.value),
@@ -1932,6 +2009,9 @@ const Typing = struct {
                 try uses.shared.append(self.arena.allocator(), origin);
             }
         }
+        if (self.source.reads) |reads| for ([_]*const Column{ left, right }) |column| {
+            try reads.note(column);
+        };
         left.is_shared = true;
         right.is_shared = true;
         return shared;
@@ -2017,6 +2097,7 @@ const Typing = struct {
                 const source: Scope = .{
                     .columns = try self.fromColumns(match.source, scope, query_outer),
                 };
+                if (self.source.reads) |reads| try reads.noteAll(source.columns);
                 return self.plannedColumns(ref, &source);
             },
             .joined => |joined| return self.joinedColumns(joined, scope, query_outer),
@@ -2097,9 +2178,11 @@ const Typing = struct {
 
     /// Notes that the statement reads the table or the view.
     fn withOrigin(self: *Typing, columns: []const Column, table: []const u8) Error![]const Column {
-        const uses = self.source.uses orelse return columns;
         const arena = self.arena.allocator();
-        try uses.tables.append(arena, table);
+        if (self.source.uses) |uses| {
+            try uses.tables.append(arena, table);
+        } else if (self.source.reads == null) return columns;
+        if (self.source.reads) |reads| _ = try reads.noteTable(table);
         const result = try arena.dupe(Column, columns);
         for (result) |*column| column.origin = .{ .table = table, .column = column.name };
         return result;
@@ -2127,6 +2210,7 @@ const Typing = struct {
         // A view sees neither the WITH queries nor the parameters of the statement.
         var own_source = self.source;
         own_source.uses = null;
+        own_source.reads = null; // The view reads them for its owner.
         var inside: Typing = .{
             .arena = self.arena,
             .source = own_source,
@@ -2291,6 +2375,7 @@ const Typing = struct {
         const given = try self.typesOf(args, scope);
         const function = self.source.catalog.getFunction(name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else untyped;
+        if (self.source.reads) |reads| try reads.functions.put(reads.arena, function.name, {});
         const count = @min(args.len, function.parameters.len);
         for (args[0..count], given[0..count], function.parameters[0..count]) |arg, own, *wanted| {
             if (own.isOtherOwn(wanted.type)) {
@@ -2641,6 +2726,7 @@ const Typing = struct {
     ) Error!Target {
         const column = scope.lookUp(name);
         if (self.source.uses) |uses| try self.noteName(uses, expr, name, scope);
+        if (self.source.reads) |reads| try noteRead(reads, name, scope);
         const variables = self.variables orelse
             return column orelse self.rowType(expr, name, scope);
         const place = variables.find(name) orelse
@@ -2655,6 +2741,21 @@ const Typing = struct {
         };
         try variables.uses.put(variables.arena, expr, place);
         return variables.items[place].type;
+    }
+
+    fn noteRead(reads: *Reads, name: ast.Name, scope: *const Scope) Allocator.Error!void {
+        const found = scope.columnNamed(name);
+        if (found) |column| if (column.origin != null) return reads.note(column);
+        // A list cannot name a column such as `ctid`, so all of the table has to be allowed.
+        const is_hidden = found != null and hidden_column.Column.named(name.name) != null;
+        if (found != null and !is_hidden) return;
+        // The others can be the whole row of a table.
+        const table = name.prefix orelse if (is_hidden) null else name.name;
+        var next: ?*const Scope = scope;
+        while (next) |inner| : (next = inner.outer) for (inner.columns) |*column| {
+            const is_meant = std.mem.eql(u8, table orelse column.table, column.table);
+            if (is_meant and (column.has_hidden or !is_hidden)) try reads.note(column);
+        };
     }
 
     fn noteName(

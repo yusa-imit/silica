@@ -69,6 +69,10 @@ pub fn ask(
         try refuse(out, "28000", try std.fmt.allocPrint(arena, text, .{name}));
         return error.Refused;
     }
+    if (!known.?.can_connect) {
+        try refuse(out, "42501", "permission denied for database \"silica\"");
+        return error.Refused;
+    }
     return known.?;
 }
 

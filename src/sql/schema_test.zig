@@ -246,6 +246,7 @@ test "CREATE, ALTER and DROP SCHEMA" {
     var session: Session = try .init(&.{
         "CREATE SCHEMA app",
         "CREATE SCHEMA IF NOT EXISTS app",
+        "CREATE ROLE kim",
         "CREATE SCHEMA AUTHORIZATION kim",
         "CREATE SCHEMA empty",
         "COMMENT ON SCHEMA empty IS 'nothing'",

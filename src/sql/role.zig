@@ -1,11 +1,12 @@
-//! CREATE ROLE and its like, and who belongs to whom. Every session has the same user here, so a
-//! role is only a name that GRANT can give something, and that `pg_roles` shows. A server that asks
-//! for passwords takes only clients that know the one of a role, see `Login`.
+//! CREATE ROLE and its like, and who belongs to whom. Without a login, every session has the same
+//! user, who may do everything. A server that asks for passwords takes only clients that know the
+//! one of a role, see `Login`. What such a role may do, `access.zig` knows.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -15,6 +16,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const grant = @import("grant.zig");
 const notice = @import("notice.zig");
+const ownership = @import("ownership.zig");
 const Parser = @import("parser.zig").Parser;
 const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
@@ -28,7 +30,10 @@ const own_words = [_][]const u8{ "current_user", "current_role", "session_user" 
 
 /// The name of a role, or one of the words for the own one. PUBLIC is `privilege.everybody`.
 pub fn parseGrantee(parser: *Parser) Error![]const u8 {
-    for (own_words) |word| if (parser.matchWord(word)) return privilege.own_name;
+    if (parser.matchWord("current_user") or parser.matchWord("current_role")) {
+        return parser.user.current;
+    }
+    if (parser.matchWord("session_user")) return parser.user.session;
     const token = parser.peek();
     const name = try parser.expectIdentifier();
     if (std.mem.eql(u8, name, "none")) return isReserved(parser, token, name);
@@ -121,7 +126,7 @@ pub fn parseAlter(parser: *Parser) Error!ast.Stmt {
     const has_database = parser.matchWord("in");
     if (has_database) try parser.expectWord("database");
     if (has_database or token.type == .kw_set or token.type == .kw_reset) {
-        const text = "a role cannot have settings, because every session has the same user";
+        const text = "a role cannot have settings of its own";
         return parser.refuse(token, "0A000", text, .{});
     }
     _ = parser.match(.kw_with);
@@ -268,6 +273,10 @@ pub fn create(
             .{ .is_grant = true, .roles = own, .members = members, .admin = true };
         try change(db, arena, &wanted);
     }
+    // Without the ADMIN OPTION, the one who has made the role could not change it.
+    const user = db.catalog.user.current;
+    if (try access.Asker.ofRole(db, user) == null) return;
+    db.catalog.grantRole(stmt.name, user, true) catch |err| return Database.catalogError(err);
 }
 
 /// The options as the file has them.
@@ -315,6 +324,8 @@ pub const Login = struct {
     /// Null if nobody can know the password: there is none, or it is no good any more.
     secret: ?Secret,
     is_allowed: bool,
+    /// Whether it has CONNECT for the database.
+    can_connect: bool,
     is_superuser: bool,
     /// How many sessions it can have at once, or -1.
     connection_limit: i32,
@@ -327,6 +338,7 @@ pub fn loginOf(db: *Database, arena: Allocator, name: []const u8) EngineError!?L
     if (!is_stored) return if (is_own) .{
         .secret = null,
         .is_allowed = true,
+        .can_connect = true,
         .is_superuser = true,
         .connection_limit = -1,
     } else null;
@@ -336,9 +348,16 @@ pub fn loginOf(db: *Database, arena: Allocator, name: []const u8) EngineError!?L
     return .{
         .secret = try Secret.parse(arena, password),
         .is_allowed = info.login,
+        .can_connect = try mayConnect(db, arena, name),
         .is_superuser = info.superuser,
         .connection_limit = info.connection_limit,
     };
+}
+
+fn mayConnect(db: *Database, arena: Allocator, name: []const u8) EngineError!bool {
+    const asker = try access.Asker.ofRole(db, name) orelse return true;
+    const place: privilege.Place = .{ .kind = .database, .name = privilege.own_name };
+    return asker.has(db, arena, &place, .connect);
 }
 
 /// Whether there is a role that a server which asks for passwords would let in.
@@ -380,7 +399,12 @@ pub fn alter(
     try checkThere(db, stmt.name);
     const is_own = std.mem.eql(u8, stmt.name, privilege.own_name);
     if (stmt.new_name) |new_name| {
-        if (is_own) return db.refuse("0A000", stmt.name, "session user cannot be renamed", .{});
+        const is_current = std.mem.eql(u8, stmt.name, db.catalog.user.current);
+        const is_of_session = is_own or std.mem.eql(u8, stmt.name, db.catalog.user.session);
+        if (is_current or is_of_session) {
+            const which = if (is_of_session) "session" else "current";
+            return db.refuse("0A000", stmt.name, "{s} user cannot be renamed", .{which});
+        }
         return rename(db, arena, stmt.name, new_name);
     }
     if (is_own) try prepareOwn(db, arena, &stmt.options);
@@ -441,8 +465,11 @@ fn rename(
 
 pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) EngineError!void {
     for (stmt.names) |name| {
-        if (std.mem.eql(u8, name, privilege.own_name)) {
-            return db.refuse("55006", name, "current user cannot be dropped", .{});
+        const is_current = std.mem.eql(u8, name, privilege.own_name) or
+            std.mem.eql(u8, name, db.catalog.user.current);
+        if (is_current or std.mem.eql(u8, name, db.catalog.user.session)) {
+            const which = if (is_current) "current" else "session";
+            return db.refuse("55006", name, "{s} user cannot be dropped", .{which});
         }
         if (!try exists(db, name)) {
             if (!stmt.if_exists) return db.noObject("42704", "role", name);
@@ -466,30 +493,38 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
     }
 }
 
-/// DROP OWNED BY takes everything that GRANT has given a role. Nothing belongs to one.
-pub fn owned(db: *Database, arena: Allocator, stmt: *const ast.OwnedStmt) EngineError!void {
+/// REASSIGN OWNED BY gives what belongs to some roles to another one. DROP OWNED BY drops it, and
+/// takes everything that GRANT has given them.
+pub fn owned(db: *Database, tree: *ast.AstArena, stmt: *const ast.OwnedStmt) EngineError!void {
+    const arena = tree.allocator();
     for (stmt.roles) |name| try checkThere(db, name);
-    if (stmt.new_role) |name| return checkThere(db, name);
+    if (stmt.new_role) |name| try checkThere(db, name);
     for (stmt.roles) |name| {
         if (std.mem.eql(u8, name, privilege.own_name)) {
-            const text = "cannot drop objects owned by role {s} because they are required by " ++
+            const verb = if (stmt.new_role == null) "drop" else "reassign ownership of";
+            const text = "cannot {s} objects owned by role {s} because they are required by " ++
                 "the database system";
-            return db.refuse("2BP01", name, text, .{name});
+            return db.refuse("2BP01", name, text, .{ verb, name });
         }
+        if (stmt.new_role) |new_owner| {
+            try ownership.reassign(db, arena, name, new_owner);
+            continue;
+        }
+        try ownership.drop(db, tree, name, stmt.cascade);
         try grant.dropRole(db, arena, name);
         try default_privilege.dropRole(db, arena, name);
     }
 }
 
-/// The roles of a policy. It is for every session, so only PUBLIC and the user of the session can
-/// stand there.
+/// The roles of a policy. It is for every session, so PUBLIC or the user that has all rights has to
+/// be one of them.
 pub fn parsePolicyRoles(parser: *Parser) Error!void {
     const token = parser.peek();
     const is_for_all = for (try parseNames(parser, parseGrantee)) |name| {
         if (name.len == 0 or std.mem.eql(u8, name, privilege.own_name)) break true;
     } else false;
     if (is_for_all) return;
-    const text = "a policy for a role is not supported, because every session has the same user";
+    const text = "a policy for some roles is not supported";
     return parser.refuse(token, "0A000", text, .{});
 }
 
@@ -519,17 +554,29 @@ pub fn parseSetting(parser: *Parser, is_local: bool) Error!?ast.SetStmt {
     };
 }
 
-/// A statement can do the same as another role only if that role is not kept from anything.
+/// Whether the user of the session may take the role, or the one who has logged in may be another
+/// user.
 pub fn checkSetting(db: *Database, setting: []const u8, value: []const u8) EngineError!void {
     const is_role = std.ascii.eqlIgnoreCase(setting, "role");
     if (!is_role and !std.ascii.eqlIgnoreCase(setting, "session_authorization")) return;
     if (is_role and std.mem.eql(u8, value, "none")) return;
-    if (std.mem.eql(u8, value, privilege.own_name)) return;
+    const user = if (is_role)
+        db.catalog.user.session
+    else
+        db.config.find("session_authorization").?.initial;
+    if (std.mem.eql(u8, value, user)) return;
     if (!try exists(db, value)) {
         return db.refuse("22023", value, "role \"{s}\" does not exist", .{value});
     }
-    const text = "cannot become role \"{s}\", because privileges are not enforced";
-    return db.refuse("0A000", value, text, .{value});
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const may_be_it = if (is_role)
+        try isReached(db, arena.allocator(), user, value)
+    else
+        try access.Asker.ofRole(db, user) == null;
+    if (may_be_it) return;
+    const what = if (is_role) "role" else "session authorization";
+    return access.refuse(db, value, "permission denied to set {s} \"{s}\"", .{ what, value });
 }
 
 // ── Who belongs to whom ──
@@ -565,21 +612,72 @@ pub fn isIn(
     member: []const u8,
     role: []const u8,
 ) Allocator.Error!bool {
-    var reached: std.ArrayList([]const u8) = .empty;
-    try reached.append(arena, member);
-    var next: usize = 0;
-    while (next < reached.items.len) : (next += 1) {
-        const name = reached.items[next];
-        if (std.mem.eql(u8, name, role)) return true;
-        for (all) |*membership| {
-            if (!std.mem.eql(u8, membership.member, name)) continue;
-            const is_known = for (reached.items) |known| {
-                if (std.mem.eql(u8, known, membership.role)) break true;
-            } else false;
-            if (!is_known) try reached.append(arena, membership.role);
+    return hasName(try reached(all, &.{}, arena, member), role);
+}
+
+pub fn hasName(names: []const []const u8, name: []const u8) bool {
+    return for (names) |own| {
+        if (std.mem.eql(u8, own, name)) break true;
+    } else false;
+}
+
+/// With `.inherited`, only the roles whose privileges somebody has: one with NOINHERIT gets them
+/// by SET ROLE.
+pub const Reach = enum { inherited, all };
+
+/// The role itself, and those that it belongs to.
+pub fn reachedBy(
+    db: *Database,
+    arena: Allocator,
+    member: []const u8,
+    reach: Reach,
+) EngineError![]const []const u8 {
+    var closed: std.ArrayList([]const u8) = .empty;
+    if (reach == .inherited) {
+        const roles = db.catalog.listEntries(arena, .role) catch |err|
+            return Database.catalogError(err);
+        for (roles) |*entry| {
+            const info = db.catalog.getRole(entry.name) catch |err|
+                return Database.catalogError(err);
+            defer info.deinit();
+            if (!info.inherit) try closed.append(arena, entry.name);
         }
     }
-    return false;
+    return reached(try memberships(db, arena), closed.items, arena, member);
+}
+
+/// Whether somebody can become a role with SET ROLE.
+pub fn isReached(
+    db: *Database,
+    arena: Allocator,
+    user: []const u8,
+    name: []const u8,
+) EngineError!bool {
+    if (try access.Asker.ofRole(db, user) == null) return true;
+    return hasName(try reachedBy(db, arena, user, .all), name);
+}
+
+/// `closed` has the roles from which nothing leads on.
+fn reached(
+    all: []const Membership,
+    closed: []const []const u8,
+    arena: Allocator,
+    member: []const u8,
+) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.append(arena, member);
+    var next: usize = 0;
+    while (next < names.items.len) : (next += 1) {
+        const name = names.items[next];
+        if (hasName(closed, name)) continue;
+        for (all) |*membership| {
+            if (!std.mem.eql(u8, membership.member, name)) continue;
+            if (!hasName(names.items, membership.role)) {
+                try names.append(arena, membership.role);
+            }
+        }
+    }
+    return names.items;
 }
 
 /// GRANT and REVOKE of a role.

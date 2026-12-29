@@ -8,9 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Privileges count**: a role that has logged in with a password may do what GRANT has given it, and everything with
+  what it has made. Anything else is an error with the texts of PostgreSQL and the SQLSTATE 42501. `SET ROLE` and `SET
+  SESSION AUTHORIZATION` take another role. The library, the shell and a server without `--auth` have the user `silica`,
+  who may do everything, so nothing changes there. A role needs `GRANT CREATE ON SCHEMA public` to make a table, as
+  since PostgreSQL 15.
 - **Passwords for the server**: with `silica server --auth scram-sha-256`, a client has to know the password of a role
   with `LOGIN`, as in PostgreSQL. `VALID UNTIL` and `CONNECTION LIMIT` count too. Without `--auth`, everybody can log in
   as before. Until now only that a role has a password was stored, so set the passwords again with ALTER ROLE.
+- **Owners**: what a role makes after it has logged in belongs to it. `OWNER TO`, `CREATE SCHEMA ... AUTHORIZATION`,
+  `REASSIGN OWNED`, `DROP OWNED`, `current_user`, and the owners in the system tables and in a dump. Everything
+  belonged to `silica`, and `OWNER TO` changed nothing.
 - **`TIMESTAMPTZ`**, or `TIMESTAMP WITH TIME ZONE`, for columns, casts and all functions of times. It keeps a
   moment: `'2024-03-25 14:30:00+09'` is `2024-03-25 05:30:00+00` in UTC.
 - **Time zones**: `SET TIME ZONE 'Asia/Seoul'`, `TimeZone` when a program connects, `AT TIME ZONE`, zones in texts
@@ -120,8 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **All of GRANT and REVOKE**: for sequences, functions, types, schemas, columns, the database and `ALL TABLES IN
   SCHEMA`, for several objects and roles, `PUBLIC` and `GRANTED BY`. `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED`,
   `DROP OWNED`. `relacl` and its like, `pg_default_acl`, `aclexplode`, `has_table_privilege` and its like and the views
-  of the information schema tell what was given, and a dump has it. **No statement is refused because of a privilege,
-  as before.**
+  of the information schema tell what was given, and a dump has it.
 - `CREATE USER` and `CREATE GROUP`, and for a role `CONNECTION LIMIT`, `REPLICATION`, `BYPASSRLS`, `IN ROLE`, `ROLE`,
   `ADMIN`, `ENCRYPTED PASSWORD` and `RENAME TO`. `SET ROLE NONE`, `RESET ROLE` and `CREATE POLICY ... TO PUBLIC`.
 - **What tools write to choose how a table is stored**: `WITH (fillfactor = 70)`, `TABLESPACE pg_default`,
@@ -502,7 +509,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DROP FUNCTION f(INTEGER)` leaves an `f` with other parameters alone. It dropped it.
 - v2.0.0 cannot read the functions and triggers that a later version has made, nor write a dump with what its GRANT
   has given. This one reads the old ones.
-- A role from `CREATE ROLE` cannot log in unless the statement says `LOGIN`, as in PostgreSQL. Nothing depends on it.
+- A role from `CREATE ROLE` cannot log in unless the statement says `LOGIN`, as in PostgreSQL.
 - GRANT for a table or a role that is not there is an error. It was taken.
 - The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
   `100000000000000000000`.

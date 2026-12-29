@@ -15,6 +15,7 @@ const Privilege = privilege.Privilege;
 const Set = privilege.Set;
 const relation = @import("relation.zig");
 const role = @import("role.zig");
+const sequence = @import("sequence.zig");
 const temporary = @import("temporary.zig");
 
 pub fn writeRole(dump: *Dump, name: []const u8) !void {
@@ -94,7 +95,34 @@ pub fn writeLists(dump: *Dump) !void {
             .kind = own_place.kind,
             .target = .{ .object = .{ .word = word, .place = &own_place } },
         };
-        try writer.write(&known.list, &try .initialOf(arena, &own_place));
+        const owner = known.list.owner;
+        try writer.write(&known.list, &try .initialOf(arena, &own_place, owner));
+    }
+}
+
+/// The objects that belong to somebody else than the one who reads the dump.
+pub fn writeOwners(dump: *Dump) !void {
+    for (try grant.all(dump.db, dump.arena.allocator())) |*known| {
+        const place = &known.place;
+        const owner = known.list.owner;
+        const is_own = std.mem.eql(u8, owner, privilege.own_name);
+        if (is_own or place.kind == .column or temporary.isName(place.name)) continue;
+        dump.object = place.name;
+        if (place.kind == .table and dump.broken_views.contains(place.name)) continue;
+        const word = try wordOf(dump, place) orelse continue;
+        // The sequence of a column goes with its table.
+        const is_linked = place.kind == .table and
+            try sequence.tableOf(dump.db, dump.arena.allocator(), place.name) != null;
+        if (is_linked) continue;
+        const out = dump.out;
+        try out.print("ALTER {s} ", .{word});
+        switch (place.kind) {
+            .table, .sequence, .function, .type => try dump.writeFullName(place.name),
+            else => try dump.writeName(place.name),
+        }
+        try out.writeAll(" OWNER TO ");
+        try dump.writeName(owner);
+        try out.writeAll(";\n");
     }
 }
 

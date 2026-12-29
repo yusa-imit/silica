@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const activity = @import("../tx/activity.zig");
 const Facts = activity.Facts;
 const ast = @import("ast.zig");
@@ -184,7 +185,14 @@ const Rows = struct {
     ) !?[]const []const u8 {
         const place: privilege.Place = .{ .kind = kind, .owner = owner, .name = name };
         const list = try self.snapshot.privilegesOf(&place) orelse return null;
-        return try list.texts(self.arena);
+        return if (list.untouched == null) try list.texts(self.arena) else null;
+    }
+
+    /// The number of the owner of an object.
+    fn ownerOf(self: *Rows, kind: privilege.Kind, name: []const u8) !u32 {
+        const list = try self.snapshot.privilegesOf(&.{ .kind = kind, .name = name });
+        const known = list orelse return system_catalog.owner;
+        return system_text.roleNamed(self.snapshot, known.owner) orelse system_catalog.owner;
     }
 
     // ── Relations ──
@@ -196,7 +204,7 @@ const Rows = struct {
                 .oid = relation.number,
                 .relname = relation.own,
                 .relnamespace = relation.schema,
-                .relowner = system_catalog.owner,
+                .relowner = try self.ownerOf(.table, index.table.name),
                 .relam = methodNumber(index.info),
                 .relfilenode = index.info.root_page_id,
                 .relkind = "i",
@@ -210,7 +218,7 @@ const Rows = struct {
                 .relname = relation.own,
                 .relnamespace = relation.schema,
                 .reltype = relation.row_type,
-                .relowner = system_catalog.owner,
+                .relowner = try self.ownerOf(.table, relation.name),
                 .relkind = "v",
                 .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
@@ -230,7 +238,7 @@ const Rows = struct {
                 .oid = relation.number,
                 .relname = relation.own,
                 .relnamespace = relation.schema,
-                .relowner = system_catalog.owner,
+                .relowner = try self.ownerOf(.sequence, relation.name),
                 .relkind = "S",
                 .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
@@ -244,7 +252,7 @@ const Rows = struct {
                 .relname = relation.own,
                 .relnamespace = relation.schema,
                 .reltype = relation.row_type,
-                .relowner = system_catalog.owner,
+                .relowner = try self.ownerOf(.type, relation.name),
                 .relkind = "c",
                 .relpersistence = "p",
                 .relreplident = "n",
@@ -298,7 +306,7 @@ const Rows = struct {
             .relname = relation.own,
             .relnamespace = relation.schema,
             .reltype = relation.row_type,
-            .relowner = system_catalog.owner,
+            .relowner = try self.ownerOf(.table, table.name),
             .relam = heap,
             .relfilenode = table.data_root_page_id,
             .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
@@ -867,8 +875,12 @@ const Rows = struct {
         for (&system_types.types) |*each| {
             if (each.array == 0) continue;
             const name = try std.mem.concat(self.arena, u8, &.{ "_", each.name });
-            const schema = @backingInt(Schema.pg_catalog);
-            try self.addArrayType(each.array, name, schema, each.number);
+            try self.addArray(&.{
+                .number = each.array,
+                .name = name,
+                .schema = @backingInt(Schema.pg_catalog),
+                .element = each.number,
+            });
         }
         for (self.snapshot.types.values()) |*own| try self.addOwnType(own);
     }
@@ -890,12 +902,13 @@ const Rows = struct {
         if (own.kind == .domain) return self.addDomain(own, own.kind.domain);
         if (own.kind == .caseless) return self.addCaseless(own);
         const is_row = own.kind == .row_of or own.kind == .composite;
+        const owner = try self.ownerOf(if (own.kind == .row_of) .table else .type, own.name);
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
         try self.add(.pg_type, .{
             .oid = own.number,
             .typname = own.own,
             .typnamespace = own.schema,
-            .typowner = system_catalog.owner,
+            .typowner = owner,
             .typlen = @as(i32, if (is_row) -1 else 4),
             .typbyval = !is_row,
             .typtype = if (is_row) "c" else "e",
@@ -921,7 +934,14 @@ const Rows = struct {
                 try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
-        try self.addArray(own.array, name, own.schema, own.number, is_row);
+        try self.addArray(&.{
+            .number = own.array,
+            .name = name,
+            .schema = own.schema,
+            .element = own.number,
+            .owner = owner,
+            .has_rows = is_row,
+        });
     }
 
     /// The type CITEXT, which is stored and read as a text.
@@ -950,10 +970,16 @@ const Rows = struct {
             .typacl = try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
-        try self.addArrayType(own.array, name, own.schema, own.number);
+        try self.addArray(&.{
+            .number = own.array,
+            .name = name,
+            .schema = own.schema,
+            .element = own.number,
+        });
     }
 
     fn addDomain(self: *Rows, own: *const system_catalog.OwnType, domain: *const Domain) !void {
+        const owner = try self.ownerOf(.type, own.name);
         const values = domain.base.withoutDomain();
         const shape: Shape = .ofValues(self.snapshot, values);
         const functions = system_text.ownFunctionNumber("domain");
@@ -975,7 +1001,7 @@ const Rows = struct {
             .oid = own.number,
             .typname = own.own,
             .typnamespace = own.schema,
-            .typowner = system_catalog.owner,
+            .typowner = owner,
             .typlen = shape.size,
             .typbyval = shape.is_by_value,
             .typtype = "d",
@@ -999,35 +1025,34 @@ const Rows = struct {
             .typacl = try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
-        try self.addArrayType(own.array, name, own.schema, own.number);
+        try self.addArray(&.{
+            .number = own.array,
+            .name = name,
+            .schema = own.schema,
+            .element = own.number,
+            .owner = owner,
+        });
     }
 
-    fn addArrayType(
-        self: *Rows,
+    const Array = struct {
         number: u32,
         name: []const u8,
         schema: u32,
         element: u32,
-    ) !void {
-        return self.addArray(number, name, schema, element, false);
-    }
+        owner: u32 = system_catalog.owner,
+        has_rows: bool = false,
+    };
 
-    fn addArray(
-        self: *Rows,
-        number: u32,
-        name: []const u8,
-        schema: u32,
-        element: u32,
-        has_rows: bool,
-    ) !void {
+    fn addArray(self: *Rows, array: *const Array) !void {
+        const element = array.element;
         const functions = system_text.ownFunctionNumber("array");
         const is_caseless = element != 0 and element == self.snapshot.caseless_type;
         const collation = Shape.of(if (is_caseless) system_types.text else element).collation;
         try self.add(.pg_type, .{
-            .oid = number,
-            .typname = name,
-            .typnamespace = schema,
-            .typowner = system_catalog.owner,
+            .oid = array.number,
+            .typname = array.name,
+            .typnamespace = array.schema,
+            .typowner = array.owner,
             .typlen = -1,
             .typtype = if (element == system_types.record) "p" else "b",
             .typcategory = "A",
@@ -1038,7 +1063,7 @@ const Rows = struct {
             .typoutput = functions + 1,
             .typreceive = functions + 2,
             .typsend = functions + 3,
-            .typalign = if (has_rows) "d" else "i",
+            .typalign = if (array.has_rows) "d" else "i",
             .typstorage = "x",
             .typtypmod = -1,
             .typcollation = collation,
@@ -1114,7 +1139,7 @@ const Rows = struct {
             .oid = function.number,
             .proname = function.own,
             .pronamespace = function.schema,
-            .proowner = system_catalog.owner,
+            .proowner = try self.ownerOf(.function, info.name),
             .prolang = @as(u32, if (info.language == .plpgsql) plpgsql_language else sql_language),
             .procost = 100.0,
             .prorows = @as(f64, if (has_rows) 1000 else 0),
@@ -1280,7 +1305,10 @@ const Rows = struct {
                 .member = member,
                 .grantor = system_catalog.owner,
                 .admin_option = membership.is_admin,
-                .inherit_option = true,
+                .inherit_option = if (self.snapshot.roles.getPtr(member)) |own|
+                    own.inherit
+                else
+                    true,
                 .set_option = true,
             });
         }
@@ -1293,7 +1321,7 @@ const Rows = struct {
         for (schemas.keys(), schemas.values()) |number, name| try self.add(.pg_namespace, .{
             .oid = number,
             .nspname = name,
-            .nspowner = system_catalog.owner,
+            .nspowner = try self.ownerOf(.schema, name),
             .nspacl = try self.privilegesOf(.schema, "", name),
         });
     }
@@ -1497,6 +1525,18 @@ const Rows = struct {
             const facts = &doing.facts;
             const is_own = facts.kind == .server;
             const user = if (facts.kind == .client) facts.user.slice() else system_catalog.own_name;
+            if (!try access.isRole(db, user)) {
+                try self.add(.pg_stat_activity, .{
+                    .datid = system_catalog.database_number,
+                    .datname = system_catalog.own_name,
+                    .pid = doing.session,
+                    .usesysid = if (is_own) null else system_text.roleNamed(self.snapshot, user),
+                    .usename = if (is_own) null else user,
+                    .application_name = facts.application.slice(),
+                    .query = "<insufficient privilege>",
+                });
+                continue;
+            }
             // -1 is for a client that has not come over the network.
             const port: ?i32 = switch (facts.kind) {
                 .program => -1,

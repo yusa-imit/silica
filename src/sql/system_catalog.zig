@@ -237,7 +237,7 @@ pub const Snapshot = struct {
         return rows;
     }
 
-    /// Null for an object for which there was no GRANT and no REVOKE.
+    /// Null for an object of the first user for which there was no GRANT and no REVOKE.
     pub fn privilegesOf(
         self: *Snapshot,
         place: *const privilege.Place,
@@ -252,7 +252,7 @@ pub const Snapshot = struct {
         }
         const known = self.privileges.?.get(try place.text(arena));
         if (known != null or !privilege.List.isShown(place)) return known;
-        return try .initialOf(arena, place);
+        return try .initialOf(arena, place, privilege.own_name);
     }
 
     // ── Numbers ──

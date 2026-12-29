@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const access_object = @import("access_object.zig");
 const ast = @import("ast.zig");
 const GrantStmt = ast.GrantStmt;
 const Target = ast.GrantTarget;
@@ -200,7 +201,7 @@ fn parseWholeSchema(parser: *Parser) Error!Target {
 pub fn execute(db: *Database, arena: Allocator, stmt: *const GrantStmt) EngineError!void {
     if (stmt.granted_by) |name| {
         try role.checkThere(db, name);
-        if (!std.mem.eql(u8, name, privilege.own_name)) {
+        if (!std.mem.eql(u8, name, db.catalog.user.current)) {
             return db.refuse("0A000", name, "grantor must be current user", .{});
         }
     }
@@ -389,7 +390,11 @@ fn changePlace(
     };
 }
 
-fn columnNames(db: *Database, arena: Allocator, name: []const u8) EngineError![]const []const u8 {
+pub fn columnNames(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+) EngineError![]const []const u8 {
     if (try relation.kindOf(db, name) == .view) {
         var tree: ast.AstArena = .init(arena); // Goes with the arena.
         const columns = typing.columnsOfView(&tree, db.typeSource(), name) catch |err|
@@ -432,6 +437,23 @@ pub fn listOf(db: *Database, arena: Allocator, place: *const Place) EngineError!
     return db.catalog.privilegesOf(arena, place) catch |err| return Database.catalogError(err);
 }
 
+/// The columns of a table that have a list of their own.
+pub fn columnsWithLists(
+    db: *Database,
+    arena: Allocator,
+    table: []const u8,
+) EngineError![]const []const u8 {
+    return db.catalog.columnsWithPrivileges(arena, table) catch |err|
+        return Database.catalogError(err);
+}
+
+/// Whom an object belongs to. A column belongs to the owner of its table.
+pub fn ownerOf(db: *Database, arena: Allocator, place: *const Place) EngineError![]const u8 {
+    const table: Place = .{ .kind = .table, .name = place.owner };
+    const list = try listOf(db, arena, if (place.kind == .column) &table else place);
+    return if (list) |known| known.owner else privilege.own_name;
+}
+
 pub fn store(db: *Database, place: *const Place, list: ?*const List) EngineError!void {
     db.catalog.setPrivileges(place, list) catch |err| return Database.catalogError(err);
 }
@@ -444,8 +466,11 @@ fn changeList(
     wanted: privilege.Set,
 ) EngineError!void {
     var list = try listOf(db, arena, place) orelse
-        try List.initialOf(arena, place);
-    try changeFor(db, arena, stmt, &list, wanted);
+        try List.initialOf(arena, place, try ownerOf(db, arena, place));
+    const allowed = try access_object.mayGive(db, arena, stmt, place, &list, wanted);
+    if (allowed.count() == 0) return;
+    list.untouched = null;
+    try changeFor(db, arena, stmt, &list, allowed);
     // As in PostgreSQL, a column has no empty list.
     const is_empty = place.kind == .column and list.items.items.len == 0;
     try store(db, place, if (is_empty) null else &list);
@@ -500,24 +525,30 @@ pub fn renameRole(
     old_name: []const u8,
     new_name: []const u8,
 ) EngineError!void {
-    for (try all(db, arena)) |*known| {
-        const item = known.list.find(old_name) orelse continue;
-        item.grantee = new_name;
-        try store(db, &known.place, &known.list);
+    for (try all(db, arena)) |known| {
+        var list = known.list;
+        const is_owner = std.mem.eql(u8, list.owner, old_name);
+        const item = list.find(old_name);
+        if (!is_owner and item == null) continue;
+        if (item) |found| found.grantee = new_name;
+        if (is_owner) list.owner = new_name;
+        try store(db, &known.place, &list);
     }
 }
 
+/// Takes what a role has got of others. What belongs to it stays.
 pub fn dropRole(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
     for (try all(db, arena)) |known| {
         var list = known.list;
-        if (list.find(name) == null) continue;
+        const is_owner = std.mem.eql(u8, list.owner, name);
+        if (is_owner or list.find(name) == null) continue;
         list.take(name, .full, false);
         const is_empty = known.place.kind == .column and list.items.items.len == 0;
         try store(db, &known.place, if (is_empty) null else &list);
     }
 }
 
-/// A line for each object that a role has a privilege for.
+/// A line for each object that belongs to a role or gives it a privilege.
 pub fn addUsesOf(
     db: *Database,
     arena: Allocator,
@@ -525,9 +556,13 @@ pub fn addUsesOf(
     uses: *std.ArrayList([]const u8),
 ) EngineError!void {
     for (try all(db, arena)) |*known| {
-        if (known.list.find(name) == null) continue;
+        const is_owner = std.mem.eql(u8, known.list.owner, name);
+        if (!is_owner and known.list.find(name) == null) continue;
+        // A column goes with its table.
+        if (is_owner and known.place.kind == .column) continue;
         const what = try describe(db, arena, &known.place);
-        try uses.append(arena, try std.mem.concat(arena, u8, &.{ "privileges for ", what }));
+        const start = if (is_owner) "owner of " else "privileges for ";
+        try uses.append(arena, try std.mem.concat(arena, u8, &.{ start, what }));
     }
 }
 
@@ -536,7 +571,7 @@ fn describeRelation(db: *Database, arena: Allocator, name: []const u8) EngineErr
     return std.fmt.allocPrint(arena, "{t} {s}", .{ kind, name });
 }
 
-fn describe(db: *Database, arena: Allocator, place: *const Place) EngineError![]const u8 {
+pub fn describe(db: *Database, arena: Allocator, place: *const Place) EngineError![]const u8 {
     const name = place.name;
     return switch (place.kind) {
         .table, .sequence => describeRelation(db, arena, name),

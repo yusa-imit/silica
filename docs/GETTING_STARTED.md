@@ -234,7 +234,12 @@ Give the roles that may connect a password, in the shell or through the server a
 
 ```sql
 CREATE ROLE app LOGIN PASSWORD 'something long';
+GRANT CREATE ON SCHEMA public TO app;
 ```
+
+A role may do what it has a [privilege](SQL_REFERENCE.md#roles-and-privileges) for, and everything with the tables that
+it has made. `app` can make some because of the GRANT. For the tables that are there already, it needs others, such as
+`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app`.
 
 Then start the server so that it asks for them:
 
@@ -245,7 +250,8 @@ psql -h localhost -p 5433 -U app -d mydb
 
 This is SCRAM-SHA-256, the way of PostgreSQL to log in, and all its drivers know it. The password does not
 go over the network, and the file does not have it. But the statements and their rows do go over the network
-as they are. Every role that is logged in can do everything, whatever GRANT says.
+as they are. The user `silica`, who may do everything, can log in too once it has a password:
+`ALTER ROLE silica PASSWORD '...'`.
 
 ### psql
 

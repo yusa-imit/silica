@@ -1300,6 +1300,8 @@ def check_passwords(silica_exe, directory):
                 "CREATE ROLE one LOGIN PASSWORD '비밀번호' CONNECTION LIMIT 1",
                 "CREATE ROLE closed PASSWORD 'secret'",
                 "CREATE ROLE blank LOGIN",
+                "ALTER ROLE silica PASSWORD 'own'",
+                "GRANT CREATE ON SCHEMA public TO app",
             ]:
                 client.query(sql)
     finally:
@@ -1308,11 +1310,18 @@ def check_passwords(silica_exe, directory):
     server = Server(silica_exe, path, "--auth", "scram-sha-256")
     try:
         with server.connect("app", "secret") as client:
-            expect(client.query("SELECT 1"), [("1",)])
+            # A first statement that fails makes nobody else of the client.
+            with expect_error("42P01"):
+                client.query("SELECT * FROM missing")
+            expect(client.query("SELECT current_user"), [("app",)])
             client.query("ALTER ROLE app PASSWORD 'new'")
-            client.query("ALTER ROLE silica PASSWORD 'own'")
+            with expect_error("42501"):
+                client.query("ALTER ROLE silica PASSWORD 'mine'")
             seen = "SELECT usename FROM pg_stat_activity WHERE pid = pg_backend_pid()"
             expect(client.query(seen), [("app",)])
+            client.query("CREATE TABLE own_table (id INTEGER)")
+            who = "SELECT current_user, session_user, tableowner FROM pg_tables"
+            expect(client.query(who + " WHERE tablename = 'own_table'"), [("app",) * 3])
         wrong = 'password authentication failed for user "{}"'
         for user in ["app", "blank", "nobody", "tester"]:
             expect_no_login(server, user, "secret", wrong.format(user))
@@ -1331,8 +1340,81 @@ def check_passwords(silica_exe, directory):
                 if time.monotonic() > deadline:
                     raise
                 time.sleep(0.01)
+        check_privileges(server)
     finally:
         server.stop()
+
+
+def check_privileges(server):
+    """What a role may do that has logged in, in both protocols and with COPY."""
+    with server.connect("silica", "own") as owner, server.connect("app", "new") as client:
+        owner.query("CREATE TABLE secrets (id INTEGER PRIMARY KEY, name TEXT, amount INTEGER)")
+        owner.query("INSERT INTO secrets VALUES (1, 'a', 10), (2, 'b', 20)")
+        body = "'SELECT sum(amount) FROM secrets'"
+        owner.query(f"CREATE FUNCTION total() RETURNS bigint LANGUAGE sql AS {body}")
+        owner.query("CREATE VIEW names AS SELECT id, name FROM secrets")
+        denied = [
+            "SELECT * FROM secrets",
+            "SELECT count(*) FROM secrets",
+            "UPDATE secrets SET amount = 0",
+            "DELETE FROM secrets",
+            "DROP TABLE secrets",
+            "ALTER TABLE secrets ADD COLUMN x INTEGER",
+            "GRANT ALL ON secrets TO app",
+            "SELECT total()",
+            "SELECT * FROM names",
+            "SET ROLE silica",
+            "SET SESSION AUTHORIZATION silica",
+            "COPY secrets TO '/tmp/secrets'",
+            "CREATE ROLE another SUPERUSER",
+        ]
+        for sql in denied:
+            with expect_error("42501"):
+                client.query(sql)
+        for sql in denied[:4]:
+            with expect_error("42501"):
+                client.prepare("", sql)
+                client.execute("")
+        with expect_error("42501"):
+            client.copy_out("COPY secrets TO STDOUT")
+        with expect_error("42501"):
+            client.copy_in("COPY secrets FROM STDIN", [b"3\tc\t30\n"])
+        with expect_error("42501"):
+            client.query("SELECT pg_terminate_backend($1)", owner.number)
+        with expect_error("42501"):
+            client.query("SELECT pg_cancel_backend($1)", owner.number)
+        seen = "SELECT query, state, client_port FROM pg_stat_activity WHERE pid = $1"
+        hidden = [("<insufficient privilege>", None, None)]
+        expect(client.query(seen, owner.number), hidden)
+        expect(owner.query(seen, client.number)[0][1], "idle")
+
+        # What was prepared before looks again when it runs.
+        owner.query("GRANT SELECT (id, name), INSERT ON secrets TO app")
+        client.prepare("some", "SELECT name FROM secrets WHERE id = $1")
+        expect(client.execute("some", 2), [("b",)])
+        client.copy_in("COPY secrets FROM STDIN", [b"3\tc\t30\n"])
+        expect(client.copy_out("COPY secrets (name) TO STDOUT"), b"a\nb\nc\n")
+        with expect_error("42501"):
+            client.copy_out("COPY secrets TO STDOUT")
+        owner.query("GRANT SELECT ON names TO app")
+        expect(client.query("SELECT count(*) FROM names"), [("3",)])
+        with expect_error("42501"):
+            client.query("SELECT total()")
+        owner.query("REVOKE SELECT (id, name) ON secrets FROM app")
+        with expect_error("42501"):
+            client.execute("some", 2)
+
+        # Another role, until the transaction ends.
+        owner.query("SET ROLE app")
+        with expect_error("42501"):
+            owner.query("SELECT * FROM secrets")
+        owner.query("RESET ROLE")
+        expect(owner.query("SELECT count(*) FROM secrets"), [("3",)])
+
+        owner.query("REVOKE CONNECT ON DATABASE test FROM PUBLIC")
+        expect_no_login(server, "app", "new", 'permission denied for database "silica"')
+        owner.query("GRANT CONNECT ON DATABASE test TO app")
+        server.connect("app", "new").close()
 
 
 class Server:

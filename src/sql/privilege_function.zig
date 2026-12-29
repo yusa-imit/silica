@@ -58,7 +58,7 @@ pub const Question = enum {
 pub fn answer(call: *Call, question: Question) EvalError!Value {
     var values = call.arguments[0..call.count];
     const has_role = values.len > question.argumentCount();
-    const asking = if (has_role) try roleOf(call, values[0]) else privilege.own_name;
+    const asking = if (has_role) try roleOf(call, values[0]) else call.db.catalog.user.current;
     if (has_role) values = values[1..];
     const wanted = values[values.len - 1];
     if (wanted != .text) return error.TypeError;
@@ -66,7 +66,7 @@ pub fn answer(call: *Call, question: Question) EvalError!Value {
     var asker: Asker = .{
         .call = call,
         .role = asking,
-        .all = role.memberships(call.db, call.arena) catch |err| return evalError(call.db, err),
+        .reached = try reachedBy(call, asking, .inherited),
     };
     if (question != .column) {
         return .{ .boolean = try asker.hasAny(question, &place, null, wanted.text) };
@@ -242,10 +242,20 @@ fn numberOfRole(db: *Database, snapshot: *const Snapshot, name: []const u8) Eval
         refuse(db, "42704", "role \"{s}\" does not exist", .{name});
 }
 
+fn reachedBy(
+    call: *Call,
+    member: []const u8,
+    reach: role.Reach,
+) EvalError![]const []const u8 {
+    return role.reachedBy(call.db, call.arena, member, reach) catch |err|
+        return evalError(call.db, err);
+}
+
 const Asker = struct {
     call: *Call,
     role: []const u8,
-    all: []const role.Membership,
+    /// Those whose privileges it has.
+    reached: []const []const u8,
 
     /// `words` can name several privileges, of which one is enough.
     fn hasAny(
@@ -311,13 +321,12 @@ const Asker = struct {
         const arena = self.call.arena;
         const known = self.call.snapshot.privilegesOf(place) catch |err|
             return evalError(self.call.db, err);
-        const list = known orelse try List.initialOf(arena, place);
+        const list = known orelse try List.initialOf(arena, place, privilege.own_name);
         for (list.items.items) |*item| {
             const own = if (is_option) &item.options else &item.privileges;
             if (!own.contains(wanted)) continue;
             if (item.grantee.len == 0) return true;
-            if (self.role.len == 0) continue;
-            if (try role.isIn(self.all, arena, self.role, item.grantee)) return true;
+            if (role.hasName(self.reached, item.grantee)) return true;
         }
         return false;
     }
@@ -327,10 +336,12 @@ const Asker = struct {
 pub fn hasRole(call: *Call) EvalError!Value {
     const values = call.arguments[0..call.count];
     const has_member = values.len > 2;
-    const member = if (has_member) try roleOf(call, values[0]) else privilege.own_name;
+    const member = if (has_member) try roleOf(call, values[0]) else call.db.catalog.user.current;
     const wanted = try roleOf(call, values[values.len - 2]);
     if (values[values.len - 1] != .text) return error.TypeError;
     const all = role.memberships(call.db, call.arena) catch |err| return evalError(call.db, err);
+    const reached = try reachedBy(call, member, .all);
+    const inherited = try reachedBy(call, member, .inherited);
     var is_allowed = false;
     var parts = std.mem.splitScalar(u8, values[values.len - 1].text, ',');
     while (parts.next()) |part| {
@@ -338,19 +349,20 @@ pub fn hasRole(call: *Call) EvalError!Value {
         const needs_admin = std.ascii.endsWithIgnoreCase(word, " with admin option") or
             std.ascii.endsWithIgnoreCase(word, " with grant option");
         const name = word[0 .. std.mem.findScalar(u8, word, ' ') orelse word.len];
-        const is_known = std.ascii.eqlIgnoreCase(name, "usage") or
+        const is_usage = std.ascii.eqlIgnoreCase(name, "usage");
+        const is_known = is_usage or
             std.ascii.eqlIgnoreCase(name, "member") or std.ascii.eqlIgnoreCase(name, "set");
         if (!is_known) {
             return refuse(call.db, "22023", "unrecognized privilege type: \"{s}\"", .{word});
         }
-        const asker: Asker = .{ .call = call, .role = member, .all = all };
+        const asker: Asker = .{ .call = call, .role = member, .reached = reached };
         if (try asker.isSuperuser()) {
             is_allowed = true;
         } else if (!needs_admin) {
-            if (try role.isIn(all, call.arena, member, wanted)) is_allowed = true;
+            if (role.hasName(if (is_usage) inherited else reached, wanted)) is_allowed = true;
         } else for (all) |*membership| {
             if (!membership.is_admin or !std.mem.eql(u8, membership.role, wanted)) continue;
-            if (try role.isIn(all, call.arena, member, membership.member)) is_allowed = true;
+            if (role.hasName(reached, membership.member)) is_allowed = true;
         }
     }
     return .{ .boolean = is_allowed };

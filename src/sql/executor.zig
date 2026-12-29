@@ -28,6 +28,7 @@ const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
 const catalog_mod = @import("catalog.zig");
 const part_change = @import("part_change.zig");
+const privilege = @import("privilege.zig");
 const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
@@ -1194,6 +1195,8 @@ pub const EvalError = cast.Error || function_mod.Error || interrupt.Error || err
     FunctionFailed,
     /// A subquery reads a materialized view that has no rows yet.
     ViewNotFilled,
+    /// Nobody has allowed the user of the session what the statement does.
+    PermissionDenied,
     /// Functions that call each other would take the whole stack.
     StackTooDeep,
 };
@@ -1276,11 +1279,11 @@ pub const SubqueryEvaluator = struct {
     ) EvalError!Value,
 
     /// How many rows a query that stands for one value can have.
-    pub const Rows = enum {
+    pub const Rows = union(enum) {
         /// More than one row is an error.
         at_most_one,
-        /// Only the first row counts, as for a function.
-        any_number,
+        /// It is the body of a function, where only the first row counts.
+        of_function: *const StoredFunction,
     };
 
     /// The evaluator of the database that has the catalog.
@@ -2616,8 +2619,13 @@ fn systemFunction(
     return switch (function) {
         .current_setting, .set_config => unreachable,
         .version => .{ .text = try allocator.dupe(u8, version_text) },
-        .current_catalog, .current_database, .current_role, .current_user, .session_user => .{
-            .text = try allocator.dupe(u8, "silica"),
+        .current_catalog, .current_database => .{
+            .text = try allocator.dupe(u8, privilege.own_name),
+        },
+        .current_role, .current_user, .session_user => {
+            const user: privilege.User = if (catalog) |own| own.user else .{};
+            const name = if (function == .session_user) user.session else user.current;
+            return .{ .text = try allocator.dupe(u8, name) };
         },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         .statement_timestamp => .{

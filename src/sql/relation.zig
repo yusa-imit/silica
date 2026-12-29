@@ -652,36 +652,6 @@ pub fn checkIndexOf(
     return db.refuse("42809", name, text, .{name});
 }
 
-/// ALTER ... OWNER TO. Everybody can do everything here, so an owner would mean nothing. The
-/// statement only has to name something that is there, so that a dump of PostgreSQL can be read.
-pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!void {
-    const name = stmt.name;
-    const wanted: Kind = switch (stmt.kind) {
-        .table => .table,
-        .view => .view,
-        .materialized_view => .@"materialized view",
-        .index => .index,
-        .sequence => .sequence,
-        .schema => return schema.checkThere(db, name),
-        .function, .procedure, .routine => return routine.checkOwned(db, stmt),
-        .type, .domain => {
-            const is_there = switch (stmt.kind) {
-                .domain => db.catalog.domainExists(name) catch |err|
-                    return Database.catalogError(err),
-                else => try enum_type.exists(db, name),
-            };
-            if (is_there or stmt.if_exists) return;
-            const err = EngineError.TableNotFound;
-            return db.failAs("42704", err, name, "type \"{s}\" does not exist", .{name});
-        },
-    };
-    const found = try kindOf(db, name);
-    if (found == null and stmt.if_exists) return;
-    // ALTER TABLE is for all of them.
-    const is_any = wanted == .table and found != .@"composite type";
-    try checkNamed(db, name, if (is_any) found orelse .table else wanted);
-}
-
 // ── COMMENT ON ──
 
 pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {

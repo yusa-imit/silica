@@ -144,8 +144,18 @@ pub const Place = struct {
 /// Whose privileges stand under an empty name.
 pub const everybody = "";
 
-/// There are no owners, so everything belongs to the user that every session has.
+/// The user that every database has, who can do everything. Without a login it is the one of every
+/// session.
 pub const own_name = "silica";
+
+/// Who runs the statements of a session.
+pub const User = struct {
+    /// Who has logged in, or the one of SET SESSION AUTHORIZATION.
+    session: []const u8 = own_name,
+    /// Whose privileges count: the same one, unless SET ROLE or a function that runs with those of
+    /// its owner says otherwise.
+    current: []const u8 = own_name,
+};
 
 pub const Item = struct {
     grantee: []const u8,
@@ -158,6 +168,9 @@ pub const List = struct {
     /// Everything comes from the owner of the object.
     owner: []const u8,
     items: std.ArrayList(Item) = .empty,
+    /// The kind of an object for which there was no GRANT and no REVOKE, so that the list only
+    /// tells the owner. PostgreSQL shows no list then.
+    untouched: ?Kind = null,
 
     /// The list of an object for which there was no GRANT and no REVOKE.
     pub fn initial(arena: Allocator, kind: Kind, owner: []const u8) Allocator.Error!List {
@@ -169,20 +182,26 @@ pub const List = struct {
         return self;
     }
 
-    /// As `initial`, for an object of the user that every session has.
-    pub fn initialOf(arena: Allocator, place: *const Place) Allocator.Error!List {
-        var self: List = try .initial(arena, place.kind, own_name);
-        if (openTo(place)) |privileges| try self.give(arena, everybody, privileges, false);
+    /// As `initial`, for an object that is there.
+    pub fn initialOf(
+        arena: Allocator,
+        place: *const Place,
+        owner: []const u8,
+    ) Allocator.Error!List {
+        var self: List = try .initial(arena, place.kind, owner);
+        if (openTo(place)) |privileges| {
+            try self.give(arena, everybody, privileges, false);
+        } else self.untouched = place.kind;
         return self;
     }
 
     /// What everybody may do with a schema that is there from the start.
     fn openTo(place: *const Place) ?Set {
         if (place.kind != .schema) return null;
-        if (std.mem.eql(u8, place.name, "public")) return Kind.schema.all();
-        const is_of_system = std.mem.eql(u8, place.name, "pg_catalog") or
-            std.mem.eql(u8, place.name, "information_schema");
-        return if (is_of_system) .initOne(.usage) else null;
+        const is_open = for ([_][]const u8{ "public", "pg_catalog", "information_schema" }) |name| {
+            if (std.mem.eql(u8, place.name, name)) break true;
+        } else false;
+        return if (is_open) .initOne(.usage) else null;
     }
 
     /// Whether an object shows a list though there was no GRANT and no REVOKE.
@@ -215,6 +234,20 @@ pub const List = struct {
         });
     }
 
+    /// Gives the object another owner, who gets what the old one had.
+    pub fn moveTo(self: *List, arena: Allocator, owner: []const u8) Allocator.Error!void {
+        const old: ?Item = if (self.find(self.owner)) |item| item.* else null;
+        self.owner = owner;
+        const had = old orelse return;
+        if (self.find(owner) == null) {
+            self.find(had.grantee).?.grantee = owner;
+            return;
+        }
+        self.take(had.grantee, .full, false);
+        try self.give(arena, owner, had.privileges, false);
+        self.find(owner).?.options.setUnion(had.options);
+    }
+
     /// `only_options` leaves the privileges and takes the right to give them.
     pub fn take(self: *List, grantee: []const u8, privileges: Set, only_options: bool) void {
         const item = self.find(grantee) orelse return;
@@ -245,6 +278,8 @@ pub const List = struct {
     // ── In the file ──
 
     const format: u8 = 1;
+    /// Of one that is `untouched`: only the letter of the kind, and the owner.
+    const format_untouched: u8 = 2;
 
     pub fn write(self: *const List, arena: Allocator) Allocator.Error![]const u8 {
         var out: Writer.Allocating = .init(arena);
@@ -253,6 +288,10 @@ pub const List = struct {
     }
 
     fn writeTo(self: *const List, out: *Writer) Writer.Error!void {
+        if (self.untouched) |kind| {
+            try out.writeAll(&.{ format_untouched, kind.letter() });
+            return writeName(out, self.owner);
+        }
         try out.writeByte(format);
         try writeName(out, self.owner);
         for (self.items.items) |*item| {
@@ -282,7 +321,16 @@ pub const List = struct {
     }
 
     fn readFrom(arena: Allocator, in: *std.Io.Reader) !List {
-        if (try in.takeByte() != format) return error.InvalidSchemaData;
+        const own_format = try in.takeByte();
+        if (own_format == format_untouched) {
+            const kind = Kind.ofLetter(try in.takeByte()) orelse return error.InvalidSchemaData;
+            const owner = try readName(in);
+            if (owner.len == 0) return error.InvalidSchemaData;
+            var untouched: List = try .initial(arena, kind, owner);
+            untouched.untouched = kind;
+            return untouched;
+        }
+        if (own_format != format) return error.InvalidSchemaData;
         var self: List = .{ .owner = try readName(in) };
         while (in.bufferedLen() > 0) try self.items.append(arena, .{
             .grantee = try readName(in),
@@ -450,6 +498,21 @@ test "a list keeps everything in the file" {
     }
     try testing.expectError(error.InvalidSchemaData, List.read(gpa, ""));
     try testing.expectError(error.InvalidSchemaData, List.read(gpa, "\x02"));
+}
+
+test "a list that only tells the owner" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const list: List = try .initialOf(gpa, &.{ .kind = .sequence, .name = "s" }, "ann");
+    const record = try list.write(gpa);
+    try testing.expectEqualStrings("\x02s\x03\x00ann", record);
+    const again: List = try .read(gpa, record);
+    try testing.expectEqual(Kind.sequence, again.untouched);
+    try expectTexts(&.{"ann=rwU/ann"}, &again);
+    for (0..record.len) |len| {
+        try testing.expectError(error.InvalidSchemaData, List.read(gpa, record[0..len]));
+    }
 }
 
 test "the place of a list" {

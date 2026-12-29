@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const access_object = @import("access_object.zig");
 const ast = @import("ast.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -125,15 +126,29 @@ pub fn parseCluster(parser: *Parser) Error!ast.ClusterStmt {
 /// is nothing to clean up.
 pub fn vacuum(db: *Database, stmt: *const ast.VacuumStmt) EngineError!void {
     try checkAlone(db, "VACUUM");
-    if (stmt.analyzes) return analyze(db, stmt.tables);
-    for (stmt.tables) |*table| try checkTable(db, table);
+    if (stmt.analyzes) return analyze(db, stmt.tables, "vacuum");
+    for (stmt.tables) |*table| {
+        try checkTable(db, table);
+        _ = try access_object.mayMaintain(db, table.name, "vacuum");
+    }
+    if (stmt.tables.len > 0) return;
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const tables = db.catalog.listEntries(arena.allocator(), .table) catch |err|
+        return Database.catalogError(err);
+    for (tables) |*table| _ = try access_object.mayMaintain(db, table.name, "vacuum");
 }
 
-/// Without tables, all of them.
-pub fn analyze(db: *Database, tables: []const ast.MaintainedTable) EngineError!void {
-    if (tables.len == 0) return db.analyzeAll();
+/// Without tables, all of them. `verb` is what a user who may not do it is told.
+pub fn analyze(
+    db: *Database,
+    tables: []const ast.MaintainedTable,
+    comptime verb: []const u8,
+) EngineError!void {
+    if (tables.len == 0) return db.analyzeAll(verb);
     for (tables) |*table| {
         try checkTable(db, table);
+        if (!try access_object.mayMaintain(db, table.name, verb)) continue;
         try db.analyzeTable(table.name);
     }
 }
@@ -311,7 +326,10 @@ pub fn lock(db: *Database, stmt: *const ast.LockStmt, is_inside: bool) EngineErr
         return db.refuse("25P01", "", text, .{});
     }
     for (stmt.tables) |name| switch (try relation.kindOf(db, name) orelse .table) {
-        .table, .view => try relation.checkRelation(db, name),
+        .table, .view => {
+            try relation.checkRelation(db, name);
+            try access_object.checkLock(db, name, stmt.mode);
+        },
         else => {
             const text = "cannot lock relation \"{s}\"";
             return db.refuse("42809", name, text, .{schema.ownName(name)});

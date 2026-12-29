@@ -319,6 +319,7 @@ fn describeStatement(err: anyerror) ?Failure {
         error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
         error.FunctionFailed => .{ .sqlstate = "P0001", .message = "a function has failed" },
         error.ViewNotFilled => .{ .sqlstate = "55000", .message = "the view has no rows yet" },
+        error.PermissionDenied => .{ .sqlstate = "42501", .message = "permission denied" },
         error.Stopped => .{ .sqlstate = "57014", .message = "the statement had to stop" },
         error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
         error.InvalidCsv => .{

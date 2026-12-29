@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
@@ -415,7 +416,10 @@ pub const Reference = struct {
         const key = try keyText(gpa, self.child, self.key.columns, row);
         db.detail.about(.{ .table = self.child.name, .constraint = self.name });
         const parent = schema.ownName(self.parent.name);
-        db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, parent });
+        if (try access.mayShow(db, self.child, .{ .columns = self.key.columns }))
+            db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, parent })
+        else
+            db.detail.explain("Key is not present in table \"{s}\".", .{parent});
         return err;
     }
 
@@ -433,7 +437,10 @@ pub const Reference = struct {
         const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
         const key = try keyText(gpa, self.parent, self.key.parent_columns, row);
         db.detail.about(.{ .table = self.child.name, .constraint = self.name });
-        db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child });
+        if (try access.mayShow(db, self.parent, .{ .columns = self.key.parent_columns }))
+            db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child })
+        else
+            db.detail.explain("Key is still referenced from table \"{s}\".", .{child});
         return err;
     }
 

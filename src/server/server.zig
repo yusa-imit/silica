@@ -688,6 +688,8 @@ pub const Server = struct {
                 try login_mod.refuse(out, "53300", message);
                 return error.Refused;
             }
+            try session.config.setUser(name);
+            try session.config.setFixed("is_superuser", if (known.is_superuser) "on" else "off");
         }
         try (wire.Authentication{ .kind = .ok }).write(out);
         try out.flush();

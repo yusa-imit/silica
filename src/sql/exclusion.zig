@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const btree = @import("../storage/btree.zig");
 const cast = @import("cast.zig");
@@ -423,6 +424,13 @@ pub fn isBroken(
         ),
     };
     db.detail.about(.{ .table = table.name, .constraint = name });
+    if (!try access.mayShow(db, table, .{ .index = index })) {
+        db.detail.explain("{s}", .{switch (when) {
+            .writing_row => "Key conflicts with existing key.",
+            .making_index => "Key conflicts exist.",
+        }});
+        return err;
+    }
     const gpa = arena.allocator();
     const own = Database.keyText(gpa, table, index, values) catch return EngineError.OutOfMemory;
     const others = Database.keyText(gpa, table, index, other.values) catch

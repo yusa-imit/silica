@@ -13,6 +13,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
@@ -20,6 +21,9 @@ const Catalog = catalog_mod.Catalog;
 const ColumnInfo = catalog_mod.ColumnInfo;
 const constraint_mod = @import("constraint.zig");
 const default_privilege = @import("default_privilege.zig");
+const grant = @import("grant.zig");
+const ownership = @import("ownership.zig");
+const privilege = @import("privilege.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -483,18 +487,26 @@ pub fn create(
     arena: Allocator,
     stmt: *const ast.CreateSequenceStmt,
 ) EngineError!void {
-    _ = arena;
     if (try constraint_mod.isRelation(db, stmt.name)) {
         return db.checkTaken(stmt.name, stmt.if_not_exists);
     }
     var sequence: Sequence = .{ .id = newId(db) };
     try apply(db, &sequence, &stmt.options, true);
-    if (stmt.options.owner) |owner| try setOwner(db, &sequence, owner);
+    if (stmt.options.owner) |owner| {
+        try setOwner(db, arena, &sequence, owner, db.catalog.user.current);
+    }
     try storeAltered(db, stmt.name, &sequence);
     try default_privilege.apply(db, &.{ .kind = .sequence, .name = stmt.name });
 }
 
-fn setOwner(db: *Database, sequence: *Sequence, owner: Options.Owner) EngineError!void {
+/// `role` is the one that the sequence belongs to.
+fn setOwner(
+    db: *Database,
+    arena: Allocator,
+    sequence: *Sequence,
+    owner: Options.Owner,
+    role: []const u8,
+) EngineError!void {
     if (owner == .none) {
         sequence.owner = null;
         return;
@@ -503,6 +515,11 @@ fn setOwner(db: *Database, sequence: *Sequence, owner: Options.Owner) EngineErro
     const table = try db.openTable(names.table);
     defer table.deinit(db.allocator);
     if (table.columnIndex(names.column) == null) return db.noColumn(names.table, names.column);
+    const place: privilege.Place = .{ .kind = .table, .name = names.table };
+    if (!std.mem.eql(u8, try grant.ownerOf(db, arena, &place), role)) {
+        const text = "sequence must have same owner as table it is linked to";
+        return db.refuse("55000", names.table, text, .{});
+    }
     sequence.owner = names;
 }
 
@@ -532,7 +549,9 @@ pub fn alter(
         .options => |*options| {
             if (options.owner) |owner| {
                 try checkOwnerCanChange(db, arena, &found);
-                try setOwner(db, &found.sequence, owner);
+                const place: privilege.Place = .{ .kind = .sequence, .name = found.name };
+                const role = try grant.ownerOf(db, arena, &place);
+                try setOwner(db, arena, &found.sequence, owner, role);
             }
             try apply(db, &found.sequence, options, false);
             try storeAltered(db, found.name, &found.sequence);
@@ -793,8 +812,30 @@ pub fn addToColumn(
     };
     try apply(db, &sequence, &options, true);
     try storeAltered(db, name, &sequence);
-    try default_privilege.apply(db, &.{ .kind = .sequence, .name = name });
+    const place: privilege.Place = .{ .kind = .sequence, .name = name };
+    try default_privilege.apply(db, &place);
+    // The one who alters a table does not have to be the one that it belongs to.
+    if (db.catalog.tableExists(table) catch |err| return Database.catalogError(err)) {
+        const own: privilege.Place = .{ .kind = .table, .name = table };
+        try ownership.change(db, arena, &place, try grant.ownerOf(db, arena, &own));
+    }
     return .{ .identity = if (identity) |own| own.kind else null, .sequence = name };
+}
+
+/// The table that a sequence goes with, if there is one.
+pub fn tableOf(db: *Database, arena: Allocator, name: []const u8) EngineError!?[]const u8 {
+    const found = try find(db, arena, name) orelse return null;
+    return if (found.sequence.owner) |owner| owner.table else null;
+}
+
+/// Those that go with a table.
+pub fn namesOf(db: *Database, arena: Allocator, table: []const u8) EngineError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (try list(db, arena)) |*found| {
+        const owner = found.sequence.owner orelse continue;
+        if (std.mem.eql(u8, owner.table, table)) try names.append(arena, found.name);
+    }
+    return names.items;
 }
 
 /// Drops the sequences that go with some tables, or with a column of one.
@@ -1008,6 +1049,11 @@ pub fn numberFor(
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     var found = try ofColumn(db, arena.allocator(), table, column);
+    // As in PostgreSQL, an identity column needs no privilege for its sequence.
+    if (column.isSerial()) {
+        const any: privilege.Set = .initMany(&.{ .usage, .update });
+        try access.checkSequence(db, arena.allocator(), found.name, any);
+    }
     return .{ .integer = try take(db, &found) };
 }
 
@@ -1098,6 +1144,7 @@ pub fn call(
     return answer(db, arena.allocator(), gpa, function, arguments) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidArgument => error.InvalidArgument,
+        error.PermissionDenied => error.PermissionDenied,
         else => {
             // An expression has no error of its own for a name that is not there.
             db.detail.rename(err, error.InvalidArgument);
@@ -1122,6 +1169,11 @@ fn answer(
     }
     var found = try findNamed(db, arena, arguments[0].text);
     if (db.sequences.is_trial) return .{ .integer = found.sequence.last };
+    try access.checkSequence(db, arena, found.name, switch (function) {
+        .nextval => .initMany(&.{ .usage, .update }),
+        .setval => .initOne(.update),
+        else => .initMany(&.{ .usage, .select }),
+    });
     switch (function) {
         .lastval, .pg_get_serial_sequence => unreachable, // SAFETY: Both have returned.
         .currval => return .{ .integer = db.sequences.last(found.sequence.id) orelse {

@@ -185,7 +185,7 @@ pub fn execute(
         const text = "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS";
         return db.refuse("0LP01", "", text, .{});
     }
-    const own: []const []const u8 = &.{privilege.own_name};
+    const own: []const []const u8 = &.{db.catalog.user.current};
     for (if (stmt.roles.len > 0) stmt.roles else own) |owner| {
         try role.checkThere(db, owner);
         const everywhere: []const []const u8 = &.{""};
@@ -199,24 +199,26 @@ pub fn execute(
     }
 }
 
-/// Gives a new object what the rules say.
+/// Gives a new object its owner, and what the rules say.
 pub fn apply(db: *Database, place: *const Place) EngineError!void {
     var arena_state: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const kind = place.kind;
-    const own = privilege.own_name;
+    const own = db.catalog.user.current;
     const everywhere = try find(db, arena, &.{ .owner = own, .schema = "", .kind = kind });
     const in_schema = if (kind == .schema) null else try find(db, arena, &.{
         .owner = own,
         .schema = schema.split(place.name).schema,
         .kind = kind,
     });
-    if (everywhere == null and in_schema == null) return;
-    const initial: List = try .initial(arena, kind, own);
+    const is_first = std.mem.eql(u8, own, privilege.own_name);
+    if (is_first and everywhere == null and in_schema == null) return;
+    const initial: List = try .initialOf(arena, place, own);
     var list = everywhere orelse try List.initial(arena, kind, own);
     if (in_schema) |*more| try list.addAll(arena, more);
-    if (!list.isSame(&initial)) try grant.store(db, place, &list);
+    if (!list.isSame(&initial)) return grant.store(db, place, &list);
+    if (!is_first) try grant.store(db, place, &initial);
 }
 
 // ── What goes with a role or a schema ──

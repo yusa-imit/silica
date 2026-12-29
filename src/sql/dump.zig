@@ -135,6 +135,7 @@ pub const Dump = struct {
                 }
             },
             .permission => {
+                try privilege_dump.writeOwners(self);
                 try privilege_dump.writeLists(self);
                 try privilege_dump.writeDefaults(self);
             },
@@ -2075,7 +2076,7 @@ test "a dump makes roles and privileges again" {
         \\REVOKE USAGE ON TYPE mood FROM PUBLIC;
         \\GRANT USAGE ON DOMAIN whole TO reader;
         \\GRANT USAGE ON SCHEMA app TO reader;
-        \\REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        \\GRANT CREATE ON SCHEMA public TO PUBLIC;
         \\REVOKE CONNECT ON DATABASE silica FROM PUBLIC;
         \\GRANT CREATE, TEMP ON DATABASE silica TO reader;
         \\REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;
@@ -2084,6 +2085,41 @@ test "a dump makes roles and privileges again" {
         \\ALTER DEFAULT PRIVILEGES FOR ROLE "g odd" IN SCHEMA app GRANT ALL ON SEQUENCES
         \\  TO reader WITH GRANT OPTION;
         \\ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    );
+}
+
+test "a dump gives everything its owner again" {
+    try expectRoundTrip(
+        \\CREATE ROLE ann;
+        \\CREATE ROLE "b b";
+        \\CREATE TABLE t (id SERIAL PRIMARY KEY, n INTEGER, z INTEGER);
+        \\CREATE SEQUENCE a_seq OWNED BY t.n;
+        \\CREATE SEQUENCE lone;
+        \\CREATE VIEW v AS SELECT id FROM t;
+        \\CREATE MATERIALIZED VIEW m AS SELECT id FROM t;
+        \\CREATE SCHEMA app AUTHORIZATION ann;
+        \\CREATE TABLE app."T x" (id INTEGER);
+        \\CREATE TYPE mood AS ENUM ('a');
+        \\CREATE TYPE pair AS (a INTEGER);
+        \\CREATE DOMAIN app.small AS INTEGER;
+        \\CREATE FUNCTION f(INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1';
+        \\CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';
+        \\ALTER TABLE t OWNER TO ann;
+        \\ALTER TABLE lone OWNER TO ann;
+        \\ALTER VIEW v OWNER TO "b b";
+        \\ALTER MATERIALIZED VIEW m OWNER TO ann;
+        \\ALTER TABLE app."T x" OWNER TO "b b";
+        \\ALTER TYPE mood OWNER TO ann;
+        \\ALTER TYPE pair OWNER TO "b b";
+        \\ALTER DOMAIN app.small OWNER TO ann;
+        \\ALTER FUNCTION f OWNER TO ann;
+        \\ALTER PROCEDURE p OWNER TO "b b";
+        \\ALTER SCHEMA public OWNER TO ann;
+        \\GRANT SELECT ON t TO "b b";
+        \\REVOKE DELETE ON t FROM ann;
+        \\GRANT UPDATE (id) ON t TO "b b" WITH GRANT OPTION;
+        \\GRANT ALL ON FUNCTION f TO "b b";
+        \\
     );
 }
 

@@ -465,7 +465,7 @@ What else to know:
 - `FROM users, app.users` needs an alias for one of them, because both are called `users`.
 - The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
   new.
-- `CREATE SCHEMA ... AUTHORIZATION role` is taken. Nothing has an owner.
+- `CREATE SCHEMA ... AUTHORIZATION role` gives it another [owner](#roles-and-privileges).
 
 ### COMMENT ON
 
@@ -484,8 +484,7 @@ The comment stays with the object when that gets another name, and goes with it.
 
 `pg_dump` writes some statements that mean nothing here. They are taken, and change nothing:
 
-- `ALTER TABLE users OWNER TO someone`, and the same for a view, an index, a sequence, a function, a type, a
-  domain and a schema. The object has to be there, and the role does not. Nothing has an owner.
+- `OWNER TO someone` if there is no such role. The object keeps its owner, and a notice says so.
 - `ONLY` before the name of a table, as in `ALTER TABLE ONLY users` and `SELECT * FROM ONLY users`: no table
   inherits from another one.
 - `SET` of the settings that it begins with. One of them leaves the search path empty until the end of the
@@ -3364,8 +3363,9 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
-- The policies hold for everybody, also for whoever made the table. So `FORCE ROW LEVEL SECURITY` and
-  `NO FORCE` change nothing, and `TO` before USING takes only PUBLIC and CURRENT_USER.
+- The policies hold for everybody, also for the owner of the table and for a superuser, whom PostgreSQL lets see all
+  rows. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing, and `TO` before USING takes only PUBLIC and
+  CURRENT_USER.
 
 A policy often asks for whom the connection works, which the application says in a
 [setting](CONFIGURATION.md#the-statements) with a dot in its name:
@@ -3387,9 +3387,10 @@ DROP POLICY [IF EXISTS] policy_name ON table_name;
 
 ## Roles and Privileges
 
-**No statement is refused because of a privilege.** Every session has the same user, `silica`, who may do
-everything. Silica keeps what the statements below say, and shows it, so that the migrations of other programs work
-and a dump has all of it.
+A role may do what somebody has given it, and everything with what it has made. `current_user` is the role that has
+logged in to a server with `--auth scram-sha-256`, or the one of `SET ROLE`. Every other session, so each one of the
+library, of the shell and of a server without `--auth`, has the user `silica`, who is a superuser: **nothing is refused
+there.**
 
 ```text
 CREATE {ROLE | USER | GROUP} name [WITH] [option ...];
@@ -3405,6 +3406,10 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...];
 
 ALTER DEFAULT PRIVILEGES [FOR ROLE role] [IN SCHEMA schema]
     {GRANT ... ON kind TO ... | REVOKE ... ON kind FROM ...};
+
+ALTER {TABLE | VIEW | SEQUENCE | FUNCTION | TYPE | SCHEMA | ...} name OWNER TO role;
+REASSIGN OWNED BY role [, ...] TO role;
+DROP OWNED BY role [, ...] [CASCADE];
 ```
 
 ```sql
@@ -3415,7 +3420,13 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader;
 GRANT UPDATE (status) ON orders TO app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reader;
 SELECT has_table_privilege('app', 'orders', 'SELECT');
+SET ROLE app;
+UPDATE orders SET status = 'paid' WHERE id = 1;
+RESET ROLE;
 ```
+
+A statement without the privilege is the error of PostgreSQL, `permission denied for table orders` or `must be owner of
+table orders`, with the SQLSTATE 42501.
 
 - An object is a table or a view with or without `TABLE`, `SEQUENCE`, `FUNCTION`, `PROCEDURE`, `ROUTINE`, `TYPE`,
   `DOMAIN`, `SCHEMA`, `DATABASE`, `LANGUAGE`, `TABLESPACE`, or `ALL TABLES IN SCHEMA` and the same for sequences and
@@ -3427,12 +3438,44 @@ SELECT has_table_privilege('app', 'orders', 'SELECT');
   not over, and as many at once as `CONNECTION LIMIT` says. The file has no password, but a text from which one can
   tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
   password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
-- `ALTER ROLE silica PASSWORD '...'` gives one to the user that every session has. Nothing else about that user can
-  change, and it is the answer of `current_user` in every session, whoever has logged in.
-- A role that something still names cannot be dropped. `DROP OWNED BY role` takes all that GRANT has given it.
-  Nothing has an owner, so `REASSIGN OWNED` changes nothing.
-- `SET ROLE NONE` and `SET SESSION AUTHORIZATION DEFAULT` work. Another role is an error, since the statements after it
-  could still do everything.
+- `ALTER ROLE silica PASSWORD '...'` gives one to the user that every database has. Nothing else about that user can
+  change.
+- The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
+- A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
+  belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
+- `SET ROLE` takes a role that the user of the session belongs to, and a superuser any. `RESET ROLE` and `SET ROLE NONE`
+  go back. Only a superuser can take another user with `SET SESSION AUTHORIZATION`.
+
+**What needs what:**
+
+| To | A role needs |
+|---|---|
+| Read a table, a view or some of its columns | `SELECT` on it, or on all columns that the statement names, wherever it does. `count(*)` needs it for one column |
+| Write rows | `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`, and `SELECT` for what WHERE, RETURNING or an expression reads. `FOR UPDATE` needs `UPDATE`, `ON CONFLICT DO UPDATE` too |
+| Name something in a schema | `USAGE` on the schema |
+| Make something | `CREATE` on the schema. **Nobody has it for `public` without a GRANT**, as since PostgreSQL 15. `CREATE SCHEMA` needs `CREATE` on the database |
+| Change or drop something, COMMENT, CREATE INDEX | To be its owner, or a member of the owner. A policy and a trigger belong to their table, which needs `TRIGGER` for a new trigger, and a foreign key `REFERENCES` on the other table |
+| Call a function | `EXECUTE`, which everybody has until somebody takes it from `PUBLIC` |
+| `nextval`, `currval`, `setval` | `USAGE`, `SELECT` or `UPDATE` on the sequence. A `SERIAL` column needs it too, `GENERATED AS IDENTITY` does not |
+| Make and change roles | `CREATEROLE`, and `ADMIN` on the other role. Only a superuser makes superusers |
+| COPY with a file on the server, `RAFT ADD` and `RAFT REMOVE`, some extensions | To be a superuser |
+| Stop another session, or see its query | To belong to its role |
+| Connect | `CONNECT` on the database, which everybody has at first |
+
+- A view reads its tables with the privileges of its owner, and a function works with those of whoever calls it. So a
+  view can show some columns and rows of a table that the user cannot read.
+- A foreign key looks at the other table and changes its rows whatever the user may do there. The function of a trigger
+  works with the privileges of whoever writes the row.
+- An error does not show the values of a row that the user could not read.
+
+What differs from PostgreSQL:
+
+- `SECURITY DEFINER` is not supported.
+- Nobody notes who has given a privilege. So only the owner and a superuser can revoke one, and not somebody who has it
+  `WITH GRANT OPTION`. In a list, all come from the owner.
+- Whoever makes a role is a full member of it, and not only somebody who can hand it on.
+- A query of WITH that nobody reads needs its privileges too.
+- The views of `information_schema` have all tables, not only those that the user has a privilege for.
 
 | Function | What it gives |
 |---|---|
@@ -3441,6 +3484,7 @@ SELECT has_table_privilege('app', 'orders', 'SELECT');
 | `pg_has_role([role,] role, 'MEMBER')` | Whether a role belongs to another one |
 | `aclexplode(relacl)`, in FROM | A row for each privilege in a list of `pg_class` and its like |
 | `acldefault('r', relowner)` | The list that an object has without a GRANT |
+| `pg_get_userbyid(relowner)`, `relowner::regrole` | The name of an owner |
 
 ## System Catalog
 

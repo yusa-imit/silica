@@ -157,6 +157,14 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "is_superuser",
+        .kind = .boolean,
+        .default = "on",
+        .description = "Whether the user of the session may do everything",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
         .name = "password_encryption",
         .kind = .{ .choice = &.{&.{"scram-sha-256"}} },
         .default = "scram-sha-256",
@@ -277,7 +285,8 @@ pub const all = [_]Definition{
         .name = "role",
         .kind = .text,
         .default = "none",
-        .description = "The role whose privileges count, which is always the one of the session",
+        .description = "The role whose privileges count, or none for the user of the session",
+        .is_user = true,
     },
     .{
         .name = "search_path",
@@ -289,7 +298,8 @@ pub const all = [_]Definition{
         .name = "session_authorization",
         .kind = .text,
         .default = "silica",
-        .description = "The user of the session, which is the same in every one",
+        .description = "The user of the session",
+        .is_user = true,
         .is_reported = true,
     },
     .{

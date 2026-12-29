@@ -1458,11 +1458,12 @@ pub const AlterIndexStmt = struct {
     new_name: ?[]const u8 = null,
 };
 
-/// ALTER ... OWNER TO. Nothing has an owner, so it only looks whether the object is there.
+/// ALTER ... OWNER TO.
 pub const AlterOwnerStmt = struct {
     kind: Kind,
     name: []const u8,
     if_exists: bool = false,
+    owner: []const u8,
 
     pub const Kind = enum {
         table,
@@ -1531,7 +1532,12 @@ pub const ExtensionStmt = union(enum) {
 
 /// CREATE, ALTER and DROP SCHEMA.
 pub const SchemaStmt = union(enum) {
-    create: struct { name: []const u8, if_not_exists: bool },
+    create: struct {
+        name: []const u8,
+        if_not_exists: bool,
+        /// Null for the one who makes it.
+        owner: ?[]const u8 = null,
+    },
     rename: NewName,
     drop: DropStmt,
 };
@@ -1895,6 +1901,8 @@ pub const DefaultPrivilegesStmt = struct {
 pub const OwnedStmt = struct {
     roles: []const []const u8,
     new_role: ?[]const u8 = null,
+    /// What needs the dropped objects goes too.
+    cascade: bool = false,
 };
 
 /// Policy command type for CREATE POLICY
@@ -2042,8 +2050,8 @@ pub const AlterTableAction = union(enum) {
     },
     row_security: RowSecurity,
     trigger: TriggerSwitch,
-    /// OWNER TO, which changes nothing.
-    owner,
+    /// OWNER TO
+    owner: []const u8,
     /// It says only how PostgreSQL stores the rows (`storage_option.zig`).
     no_change,
     /// The index that PostgreSQL shall use for its storage has to be there.
