@@ -24,6 +24,7 @@ const changing = system_function.changing;
 const fixed = system_function.fixed;
 const Function = system_function.Function;
 const Target = @import("cast.zig").Target;
+const trigram = @import("trigram_function.zig");
 const uuid = @import("uuid_function.zig");
 
 pub const Extension = struct {
@@ -64,6 +65,60 @@ pub const all = [_]Extension{
         },
     },
     .{
+        .name = "pg_trgm",
+        .version = "1.6",
+        .description = "text similarity measurement and index searching based on trigrams",
+        .functions = &.{
+            .{ "set_limit", changing(trigram.setLimit, &.{real}, 1, real) },
+            .{ "show_limit", changing(trigram.showLimit, &.{}, 0, real) },
+            .{ "show_trgm", fixed(trigram.show, &.{text}, text_list) },
+            .{ "similarity", fixed(trigram.similarity(.similarity), &.{ text, text }, real) },
+            .{ "similarity_dist", fixed(
+                trigram.distance(.similarity, .left),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "similarity_op", comparing(.similarity, .left) },
+            .{ "strict_word_similarity", fixed(
+                trigram.similarity(.strict_word_similarity),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "strict_word_similarity_commutator_op", comparing(
+                .strict_word_similarity,
+                .right,
+            ) },
+            .{ "strict_word_similarity_dist_commutator_op", fixed(
+                trigram.distance(.strict_word_similarity, .right),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "strict_word_similarity_dist_op", fixed(
+                trigram.distance(.strict_word_similarity, .left),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "strict_word_similarity_op", comparing(.strict_word_similarity, .left) },
+            .{ "word_similarity", fixed(
+                trigram.similarity(.word_similarity),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "word_similarity_commutator_op", comparing(.word_similarity, .right) },
+            .{ "word_similarity_dist_commutator_op", fixed(
+                trigram.distance(.word_similarity, .right),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "word_similarity_dist_op", fixed(
+                trigram.distance(.word_similarity, .left),
+                &.{ text, text },
+                real,
+            ) },
+            .{ "word_similarity_op", comparing(.word_similarity, .left) },
+        },
+    },
+    .{
         .name = "plpgsql",
         .version = "1.0",
         .description = "PL/pgSQL procedural language",
@@ -97,10 +152,18 @@ pub const all = [_]Extension{
 
 const text: Target = .{ .column_type = .text };
 const bytes: Target = .{ .column_type = .blob };
+const boolean: Target = .{ .column_type = .boolean };
+const real: Target = .{ .column_type = .real, .modifier = .{ .precision = 4 } };
+const text_list: Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
 const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
 const uuid_target: Target = .{ .column_type = .uuid };
 /// There are two functions with this name, and a text that says nothing about its type is a text.
 const text_or_bytes: Target = .{ .column_type = .untyped };
+
+/// An operator of `pg_trgm` that depends on a setting.
+fn comparing(comptime measure: trigram.Measure, comptime words: trigram.Words) Function {
+    return changing(trigram.isSimilar(measure, words), &.{ text, text }, 2, boolean);
+}
 
 pub fn find(name: []const u8) ?*const Extension {
     return for (&all) |*extension| {
@@ -304,7 +367,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        db.detail.explain("Silica has uuid-ossp and pgcrypto, and PL/pgSQL without one.", .{});
+        const others = "Silica has pg_trgm, pgcrypto and uuid-ossp, and PL/pgSQL without one.";
+        db.detail.explain(others, .{});
         return err;
     };
     const is_there = isThere(&db.catalog, extension) catch |err|
@@ -361,6 +425,8 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
     }
     var others: Dependents = .{ .db = db, .arena = arena };
     for (going.items) |extension| {
+        try others.addIndexesOf(extension.name);
+        if (std.mem.eql(u8, extension.name, "pg_trgm")) try others.addOperatorsOf();
         try addDependents(&others, gpa, extension, try schemaOf(db, gpa, extension));
     }
     try others.dropOrRefuse("extension", names.items, stmt.cascade);
@@ -369,6 +435,14 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
             return Database.catalogError(err);
         db.catalog.removeEntry(.extension, name) catch |err| return Database.catalogError(err);
     }
+}
+
+/// The function for an operator, with its schema, if the database has the extension that it comes
+/// with.
+pub fn operatorFunction(catalog: *Catalog, arena: Allocator, own_name: []const u8) !?[]const u8 {
+    const place = places.get(own_name) orelse return null;
+    const entry = try catalog.getEntry(arena, .extension, place.extension.name) orelse return null;
+    return try schema.join(arena, schemaIn(entry), own_name);
 }
 
 /// `digest(text,text)`

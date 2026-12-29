@@ -20,6 +20,7 @@ pub const Kind = union(enum) {
     /// `on` or `off`. Also true, false, yes, no, 1 and 0.
     boolean,
     integer: Range,
+    real: struct { min: f64, max: f64 },
     /// An amount of memory. A number without a unit counts kilobytes.
     kilobytes: Range,
     /// A length of time. A number without a unit counts milliseconds.
@@ -186,6 +187,13 @@ pub const ConfigManager = struct {
         assert(setting.definition.kind == .milliseconds);
         // SAFETY: `canonical` has written the value with one of the units.
         return parseAmount(setting.value(), &time_units) catch unreachable;
+    }
+
+    pub fn real(self: *const ConfigManager, name: []const u8) f64 {
+        const setting = self.find(name).?;
+        assert(setting.definition.kind == .real);
+        // SAFETY: `canonical` has written the value.
+        return std.fmt.parseFloat(f64, setting.value()) catch unreachable;
     }
 
     /// Sets what RESET goes back to, and the value itself. Not for use in a transaction.
@@ -372,6 +380,12 @@ pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8
             if (number < range.min or number > range.max) return error.InvalidParameterValue;
             return std.fmt.allocPrint(gpa, "{d}", .{number});
         },
+        .real => |range| {
+            const number = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " ")) catch
+                return error.InvalidParameterValue;
+            if (!(number >= range.min and number <= range.max)) return error.InvalidParameterValue;
+            return std.fmt.allocPrint(gpa, "{d}", .{number});
+        },
         .kilobytes => |range| formatAmount(gpa, text, &memory_units, range),
         .milliseconds => |range| formatAmount(gpa, text, &time_units, range),
         .choice => |groups| for (groups) |group| {
@@ -434,6 +448,7 @@ const samples = [_]Definition{
     sample("TimeZone", .time_zone, "UTC", .{}),
     sample("force", .boolean, "off", .{}),
     sample("digits", .{ .integer = .{ .min = -15, .max = 3 } }, "1", .{}),
+    sample("part", .{ .real = .{ .min = 0, .max = 1 } }, "0.5", .{}),
     sample("wait", .{ .milliseconds = .{ .min = 0 } }, "5000", .{}),
     sample("memory", .{ .kilobytes = .{ .min = 64 } }, "4MB", .{}),
     sample("version", .text, "1", .{ .is_fixed = true }),
@@ -478,6 +493,9 @@ test "SHOW prints a value the same way however it was written" {
         .{ "FORCE", "TRUE", "on" },
         .{ "force", "0", "off" },
         .{ "digits", " -3 ", "-3" },
+        .{ "part", "1", "1" },
+        .{ "part", "1e-1", "0.1" },
+        .{ "part", " .250 ", "0.25" },
         .{ "wait", "0", "0" },
         .{ "wait", "1500", "1500ms" },
         .{ "wait", "1.5s", "1500ms" },
@@ -493,6 +511,7 @@ test "SHOW prints a value the same way however it was written" {
     }
     try testing.expectEqual(7 * 24 * 60 * 60 * 1000, config.milliseconds("wait"));
     try testing.expect(!config.isOn("force"));
+    try testing.expectEqual(0.25, config.real("part"));
 }
 
 test "a value that a setting does not have changes nothing" {
@@ -504,6 +523,9 @@ test "a value that a setting does not have changes nothing" {
         .{ "version", "2", error.FixedParameter },
         .{ "TimeZone", "Asia/Nowhere", error.InvalidParameterValue },
         .{ "TimeZone", "KST", error.InvalidParameterValue },
+        .{ "part", "1.01", error.InvalidParameterValue },
+        .{ "part", "nan", error.InvalidParameterValue },
+        .{ "part", "half", error.InvalidParameterValue },
         .{ "TimeZone", "", error.InvalidParameterValue },
         .{ "TimeZone", "200", error.InvalidParameterValue },
         .{ "force", "maybe", error.InvalidParameterValue },

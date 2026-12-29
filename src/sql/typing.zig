@@ -31,6 +31,7 @@ const extension = @import("extension.zig");
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
+const trigram_function = @import("trigram_function.zig");
 const system_types = @import("system_types.zig");
 const Target = cast.Target;
 const with_query = @import("with_query.zig");
@@ -140,6 +141,8 @@ pub const Error = Allocator.Error || error{
     NotComparable,
     /// The operator does not take the types of its sides, such as `tsvector @@ tsvector`.
     NoOperator,
+    /// The database has no operator with this sign for the types, see `WrongLabel`.
+    MissingOperator,
     /// A text of the statement is no `tsvector` or `tsquery`.
     InvalidSearchText,
     /// `enum_range(1)` and its like.
@@ -162,6 +165,8 @@ pub const Source = struct {
     zone_use: ?*ZoneUse = null,
     /// Gets what the statement reads, if somebody wants to know it.
     uses: ?*Uses = null,
+    /// Gets the functions of the operators that an extension has, if somebody wants to know them.
+    operators: ?*std.ArrayList([]const u8) = null,
 };
 
 /// What an expression has to do with the time zone of the session.
@@ -376,6 +381,35 @@ pub fn noteZonesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!v
     _ = try typing.statement(stmt);
 }
 
+/// The functions of the operators of extensions in an expression. They live as long as the arena.
+pub fn operatorsIn(
+    arena: *ast.AstArena,
+    source: Source,
+    expr: *const Expr,
+    columns: []const Column,
+) Error![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var own = source;
+    own.operators = &list;
+    var typing: Typing = .{ .arena = arena, .source = own, .parameters = &.{} };
+    _ = try typing.typeOf(expr, &.{ .columns = columns });
+    return list.items;
+}
+
+/// As `operatorsIn`, for a statement.
+pub fn operatorsOf(
+    arena: *ast.AstArena,
+    source: Source,
+    stmt: ast.Stmt,
+) Error![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var own = source;
+    own.operators = &list;
+    var typing: Typing = .{ .arena = arena, .source = own, .parameters = &.{} };
+    _ = try typing.statement(stmt);
+    return list.items;
+}
+
 /// Notes what a query reads, and gives its columns.
 pub fn usesOf(
     arena: *ast.AstArena,
@@ -432,13 +466,14 @@ const SharedPlaces = struct {
                 if (conversion.target_type == .type_timestamptz) return true;
             },
             .binary_op => |binary| switch (binary.op) {
-                .concat, .left_shift, .right_shift => return true,
+                .concat, .left_shift, .right_shift, .modulo => return true,
                 else => {},
             },
             .function_call => |call| {
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
                 if (system_function.find(call.name) != null) return true;
+                if (call.is_operator and trigramFunction(call.name) != null) return true;
             },
             .window_function => |call| {
                 if (takesDefault(call.name) or isSum(call.name)) return true;
@@ -483,7 +518,8 @@ const Shared = struct {
     arena: Allocator,
     exprs: std.AutoHashMapUnmanaged(*const Expr, ast.TypeName) = .empty,
     /// The function for an operator that depends on the types beside it: a `||` with an array,
-    /// where a NULL is an element or an array, and a `<<` or `>>` of less than eight bytes.
+    /// where a NULL is an element or an array, a `<<` or `>>` of less than eight bytes, and those
+    /// of `pg_trgm`.
     operators: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
     /// The calls of `enum_range` and its like. Their arguments can be NULL and only have a type.
@@ -678,9 +714,11 @@ const Shared = struct {
         copy: *const Expr,
     ) Allocator.Error!*const Expr {
         if (self.operators.get(from)) |name| {
-            const sides = [_]*const Expr{ copy.binary_op.left, copy.binary_op.right };
             const call = try self.arena.create(Expr);
-            const arguments = try self.arena.dupe(*const Expr, &sides);
+            const arguments = if (copy.* == .function_call)
+                copy.function_call.args
+            else
+                try self.arena.dupe(*const Expr, &.{ copy.binary_op.left, copy.binary_op.right });
             call.* = .{ .function_call = .{
                 .name = name,
                 .args = arguments,
@@ -2076,6 +2114,8 @@ const Typing = struct {
                 return switch (binary.op) {
                     .concat => self.joinType(expr, scope),
                     .left_shift, .right_shift => self.shiftType(expr, scope),
+                    .modulo => try self.trigramType(expr, scope) orelse
+                        self.operatorType(binary.op, binary.left, binary.right, scope),
                     else => self.operatorType(binary.op, binary.left, binary.right, scope),
                 };
             },
@@ -2111,6 +2151,7 @@ const Typing = struct {
                 return arrayOf(if (columns.len > 0) columns[0].type else untyped);
             },
             .function_call => |call| {
+                if (try self.trigramType(expr, scope)) |target| return target;
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
@@ -2253,6 +2294,51 @@ const Typing = struct {
         self.giveParameter(left, plain(joined));
         self.giveParameter(right, plain(joined));
         return plain(joined);
+    }
+
+    /// The type of an operator of `pg_trgm`, or null if `expr` is none. `%` and `<->` are such ones
+    /// between texts only.
+    fn trigramType(self: *Typing, expr: *const Expr, scope: *const Scope) Error!?Target {
+        const left, const right, const name = switch (expr.*) {
+            .binary_op => |binary| .{ binary.left, binary.right, "similarity_op" },
+            .function_call => |call| call: {
+                if (!call.is_operator) return null;
+                const name = trigramFunction(call.name) orelse return null;
+                break :call .{ call.args[0], call.args[1], name };
+            },
+            else => unreachable, // SAFETY: the callers have looked.
+        };
+        const a = try self.typeOf(left, scope);
+        const b = try self.typeOf(right, scope);
+        const has_other_meaning = expr.* == .binary_op or std.mem.eql(u8, name, "similarity_dist");
+        const are_texts = isTextOrOpen(a) and isTextOrOpen(b);
+        if (has_other_meaning and !are_texts) return null;
+        const arena = self.arena.allocator();
+        const own = extension.operatorFunction(self.source.catalog, arena, name) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else null;
+        if (own == null or !are_texts) {
+            if (has_other_meaning and !isTyped(a) and !isTyped(b)) return null;
+            return self.missingOperator(a, trigram_function.signOf(name).?, b);
+        }
+        self.giveParameter(left, plain(.text));
+        self.giveParameter(right, plain(.text));
+        if (self.source.operators) |list| try list.append(arena, name);
+        if (self.shared) |shared| {
+            try shared.operators.put(shared.arena, expr, try shared.arena.dupe(u8, own.?));
+        }
+        return trigram_function.resultOf(name);
+    }
+
+    fn missingOperator(self: *Typing, a: Target, sign: []const u8, b: Target) Error {
+        const gpa = self.arena.allocator();
+        var text: std.Io.Writer.Allocating = .init(gpa);
+        for ([_]Target{ a, b }, 0..) |target, i| {
+            if (i > 0) text.writer.print(" {s} ", .{sign}) catch return error.OutOfMemory;
+            const number = system_types.numberOf(target) orelse system_types.unknown;
+            _ = system_types.write(&text.writer, number, null) catch return error.OutOfMemory;
+        }
+        self.source.wrong_label.* = .{ .text = text.written(), .type_name = "" };
+        return error.MissingOperator;
     }
 
     /// The type of `left << right` or `left >> right`, which is the one of the left side. It says
@@ -2797,6 +2883,17 @@ fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
         },
         else => untyped,
     };
+}
+
+/// The function of `pg_trgm` that an operator has, if it can have one. The name is the one that
+/// the parser gives the operator.
+fn trigramFunction(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "tsquery_phrase")) return "similarity_dist";
+    return if (trigram_function.signOf(name) != null) name else null;
+}
+
+fn isTextOrOpen(target: Target) bool {
+    return !isTyped(target) or target.column_type == .text;
 }
 
 /// The type of a parameter beside a value of a type, as in PostgreSQL. Null for a date plus

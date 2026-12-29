@@ -89,6 +89,7 @@ fn isWanted(words: []const []const u8, wanted: Wanted) bool {
         .any => |parts| return for (parts) |part| {
             if (isWanted(words, part)) break true;
         } else false,
+        .some => unreachable, // SAFETY: only trigrams have it.
     }
 }
 

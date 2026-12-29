@@ -15,7 +15,7 @@ test "a setting with a dot in its name" {
     try session.run("SET a.b.c = -1.5");
     try session.expect("SHOW a.b.c", "-1.5");
     // The list has those that silica knows.
-    try session.expect("SELECT count(*) FROM pg_settings WHERE name LIKE '%.%'", "0");
+    try session.expect("SELECT count(*) FROM pg_settings WHERE name IN ('app.name', 'a.b.c')", "0");
 
     try session.expect("SELECT set_config('app.x', '1', false), current_setting('app.x')", "1|1");
     try session.expect("SELECT set_config('app.x', NULL, false) = ''", "t");

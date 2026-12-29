@@ -1,0 +1,174 @@
+//! What a condition wants of the indexes that list what is in the values of a column
+//! (`storage/gin_index.zig`): the elements of arrays, the parts of JSON documents, the words of a
+//! TSVECTOR and the trigrams of texts.
+//!
+//! What such an index finds can be more than the condition wants, so somebody has to ask it again
+//! for each row.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const GinOpClass = catalog.GinOpClass;
+const IndexInfo = catalog.IndexInfo;
+const engine = @import("engine.zig");
+const EngineError = engine.EngineError;
+const executor = @import("executor.zig");
+const Value = executor.Value;
+const gin_index = @import("../storage/gin_index.zig");
+const Search = gin_index.Search;
+const Wanted = gin_index.Wanted;
+const Condition = @import("index_lookup.zig").Condition;
+const regex = @import("../util/regex.zig");
+const rewrite = @import("rewrite.zig");
+const trigram = @import("trigram.zig");
+const trigram_function = @import("trigram_function.zig");
+
+/// Null if no index knows more about the rows than that each of them can be one. Lives as long as
+/// the arena of the condition.
+pub fn find(condition: *const Condition) EngineError!?Search {
+    const gpa = condition.arena.allocator();
+    var searches: std.ArrayList(Search) = .empty;
+    for (condition.parts) |part| {
+        try searches.append(gpa, try searchFor(condition, part) orelse continue);
+    }
+    return switch (searches.items.len) {
+        0 => null,
+        1 => searches.items[0],
+        else => .{ .all = searches.items },
+    };
+}
+
+fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search {
+    const part = rewrite.bare(expr);
+    switch (part.*) {
+        .binary_op => |operation| {
+            const left = operation.left;
+            const right = operation.right;
+            return switch (operation.op) {
+                .@"and" => both(condition, left, right),
+                .@"or" => either(condition, left, right),
+                .json_contains => try contained(condition, .array_ops, left, right) orelse
+                    contained(condition, .jsonb_ops, left, right),
+                .ts_match => try contained(condition, .tsvector_ops, left, right) orelse
+                    contained(condition, .tsvector_ops, right, left),
+                .equal => try textLike(condition, left, right, .equal) orelse
+                    textLike(condition, right, left, .equal),
+                else => null,
+            };
+        },
+        .like => |like| {
+            if (like.negated or like.similar) return null;
+            return textLike(condition, like.expr, like.pattern, .like);
+        },
+        .function_call => |call| {
+            if (std.ascii.eqlIgnoreCase(call.name, "regexp_like")) {
+                return matching(condition, call.args);
+            }
+            const operator = trigram_function.operatorOf(&call) orelse return null;
+            const limit = operator.limitIn(condition.db);
+            const left, const right = .{ call.args[0], call.args[1] };
+            return switch (operator.column) {
+                .left => textLike(condition, left, right, .{ .similar = limit }),
+                .right => textLike(condition, right, left, .{ .similar = limit }),
+                .any => try textLike(condition, left, right, .{ .similar = limit }) orelse
+                    textLike(condition, right, left, .{ .similar = limit }),
+            };
+        },
+        else => return null,
+    }
+}
+
+fn both(condition: *const Condition, left: *const Expr, right: *const Expr) EngineError!?Search {
+    const a = try searchFor(condition, left) orelse return searchFor(condition, right);
+    const b = try searchFor(condition, right) orelse return a;
+    return .{ .all = try condition.arena.allocator().dupe(Search, &.{ a, b }) };
+}
+
+fn either(condition: *const Condition, left: *const Expr, right: *const Expr) EngineError!?Search {
+    const a = try searchFor(condition, left) orelse return null;
+    const b = try searchFor(condition, right) orelse return null;
+    return .{ .any = try condition.arena.allocator().dupe(Search, &.{ a, b }) };
+}
+
+/// `values @> wanted` and `values @@ wanted`
+fn contained(
+    condition: *const Condition,
+    class: GinOpClass,
+    values: *const Expr,
+    wanted: *const Expr,
+) EngineError!?Search {
+    const place = try findIndex(condition, class, values) orelse return null;
+    const given = try condition.valueOfConstant(wanted) orelse return null;
+    if (given == .null_value) return null;
+    // The keys of the index are those of the type of the column: 1.0 is no key in INTEGER[].
+    const target: cast.Target = if (class == .tsvector_ops)
+        .{ .column_type = .tsquery }
+    else
+        place.type;
+    const gpa = condition.arena.allocator();
+    const query = cast.cast(gpa, given, target, .assignment) catch return null;
+    const bytes = try executor.serializeValueBytes(gpa, query);
+    const parts = engine.ginOpClassImpl(class).wantedBy(gpa, bytes) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return searchIn(place.index, parts);
+}
+
+/// A condition for a text that an index has the trigrams of.
+fn textLike(
+    condition: *const Condition,
+    texts: *const Expr,
+    wanted: *const Expr,
+    use: trigram.Use,
+) EngineError!?Search {
+    const place = try findIndex(condition, .trgm_ops, texts) orelse return null;
+    const given = try condition.valueOfConstant(wanted) orelse return null;
+    if (given != .text) return null;
+    const parts = try trigram.wantedFor(condition.arena.allocator(), use, given.text);
+    return searchIn(place.index, parts);
+}
+
+/// `regexp_like(texts, pattern [, flags])`, which `texts ~ pattern` is too.
+fn matching(condition: *const Condition, args: []const *const Expr) EngineError!?Search {
+    if (args.len < 2 or args.len > 3) return null;
+    const place = try findIndex(condition, .trgm_ops, args[0]) orelse return null;
+    const pattern = try condition.valueOfConstant(args[1]) orelse return null;
+    const letters = if (args.len == 3) try condition.valueOfConstant(args[2]) else null;
+    if (pattern != .text or (args.len == 3 and (letters orelse return null) != .text)) return null;
+    var options: regex.Options = .{};
+    if (letters) |flags| for (flags.text) |letter| options.set(letter) catch return null;
+    const gpa = condition.arena.allocator();
+    return searchIn(place.index, try trigram.wantedForRegex(gpa, pattern.text, options));
+}
+
+fn searchIn(index: *const IndexInfo, wanted: ?Wanted) ?Search {
+    return .{ .index = .{
+        .root_page_id = index.root_page_id,
+        .wanted = wanted orelse return null,
+    } };
+}
+
+const Place = struct {
+    index: *const IndexInfo,
+    /// The type of the values that it has lists of.
+    type: cast.Target,
+};
+
+fn findIndex(
+    condition: *const Condition,
+    class: GinOpClass,
+    values: *const Expr,
+) EngineError!?Place {
+    for (condition.table.indexes) |*index| {
+        if (index.state != .valid or index.gin_opclass != class) continue;
+        const target = try condition.listedType(index, values) orelse continue;
+        // The first change of the table makes a new one of it.
+        const is_old = gin_index.isOld(condition.db.pages, index.root_page_id) catch
+            return error.StorageError;
+        if (!is_old) return .{ .index = index, .type = target };
+    }
+    return null;
+}

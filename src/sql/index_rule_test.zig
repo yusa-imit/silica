@@ -240,7 +240,7 @@ fn usedIndex(session: *Session, sql: []const u8) !?[]const u8 {
     const root = if (operators.index_scan) |scan|
         scan.entries.tree.root_page_id
     else if (operators.gin_index_scan) |scan|
-        scan.gin_root_page_id
+        scan.index_root_page_id
     else
         return null;
     const table = try session.db.catalog.getTable("t");

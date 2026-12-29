@@ -13,6 +13,7 @@ const Kind = manager.Kind;
 pub const server_version = "14.0";
 
 const on_only: Kind = .{ .choice = &.{&.{ "on", "true", "yes", "1" }} };
+const part: Kind = .{ .real = .{ .min = 0, .max = 1 } };
 const milliseconds: Kind = .{ .milliseconds = .{ .min = 0, .max = 2147483647 } };
 pub const isolation_levels: Kind = .{ .choice = &.{
     &.{ "read committed", "read uncommitted" },
@@ -86,6 +87,26 @@ pub const all = [_]Definition{
         .kind = milliseconds,
         .default = "0",
         .description = "How long a statement may take, 0 for no limit",
+    },
+
+    // Of the extension `pg_trgm`.
+    .{
+        .name = "pg_trgm.similarity_threshold",
+        .kind = part,
+        .default = "0.3",
+        .description = "How similar two texts are at least for the operator %",
+    },
+    .{
+        .name = "pg_trgm.strict_word_similarity_threshold",
+        .kind = part,
+        .default = "0.5",
+        .description = "The same for the operators <<% and %>>",
+    },
+    .{
+        .name = "pg_trgm.word_similarity_threshold",
+        .kind = part,
+        .default = "0.6",
+        .description = "The same for the operators <% and %>",
     },
 
     // What silica does anyway.

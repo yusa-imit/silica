@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A client can give settings in `options`, such as `options=-c search_path=app`.
 - **`CREATE EXTENSION "uuid-ossp"` and `pgcrypto`**, with `uuid_generate_v4()`, `crypt`, `gen_salt`, `digest`, `hmac`,
   `encrypt` and the others. Passwords with DES and the PGP functions are missing. `pg_available_extensions`.
+- **`CREATE EXTENSION pg_trgm`**: `similarity`, `word_similarity`, `%`, `<->` and the others, and indexes with
+  `gin_trgm_ops` or `gist_trgm_ops`. They find `LIKE '%word%'`, ILIKE, `~` and `~*` without reading the whole table.
+- A condition with OR can use the GIN indexes of both sides.
 - `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.

@@ -1350,6 +1350,15 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
     };
 }
 
+/// A REAL of 4 bytes as one of 8. It has the digits that PostgreSQL shows: 0.1 stays 0.1.
+pub fn ofShortReal(value: f32) f64 {
+    var buffer: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{e}", .{value}) catch
+        unreachable; // SAFETY: a sign, nine digits and an exponent have room there.
+    return std.fmt.parseFloat(f64, text) catch
+        unreachable; // SAFETY: the text is a number.
+}
+
 /// The fewest digits that give the number back, with an exponent where PostgreSQL has one: `1e+15`
 /// and `1e-05`, but `123456789012345` and `0.0001`.
 fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {

@@ -51,6 +51,7 @@ const function_rows = @import("function_rows.zig");
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const search_entries = @import("search_entries.zig");
+const trigram = @import("trigram.zig");
 const select_plan = @import("select_plan.zig");
 const json_function = @import("json_function.zig");
 const sequence = @import("sequence.zig");
@@ -87,6 +88,7 @@ const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
+const list_search = @import("list_search.zig");
 const index_join = @import("index_join.zig");
 const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const query_once = @import("query_once.zig");
@@ -206,6 +208,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .array_ops => array_entries.class,
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => search_entries.class,
+        .trgm_ops => trigram.class,
         .none => unreachable,
     };
 }
@@ -838,7 +841,6 @@ pub const OperatorChain = struct {
                 for (defaults) |val| val.free(allocator);
                 allocator.free(defaults);
             }
-            allocator.free(gs.query_value);
             allocator.destroy(gs);
         }
         // Clean up bitmap index scan leaf operators
@@ -2370,8 +2372,30 @@ pub const Database = struct {
                     "identifiers separated by dots.", .{});
                 return failed;
             },
+            error.InvalidParameterValue => return self.wrongSetting(name, text),
             else => return settingError(err),
         };
+    }
+
+    fn wrongSetting(self: *Database, name: []const u8, given: []const u8) EngineError {
+        const err = EngineError.InvalidParameterValue;
+        const definition = self.config.find(name).?.definition;
+        const own_name = definition.name;
+        if (definition.kind == .boolean) {
+            const text = "parameter \"{s}\" requires a Boolean value";
+            return self.failAs("22023", err, given, text, .{own_name});
+        }
+        const limits: ?[2]f64 = switch (definition.kind) {
+            .integer => |range| .{ @floatFromInt(range.min), @floatFromInt(range.max) },
+            .real => |range| .{ range.min, range.max },
+            else => null,
+        };
+        if (limits) |both| if (std.fmt.parseFloat(f64, given)) |number| {
+            const text = "{d} is outside the valid range for parameter \"{s}\" ({d} .. {d})";
+            return self.failAs("22023", err, given, text, .{ number, own_name, both[0], both[1] });
+        } else |_| {};
+        const text = "invalid value for parameter \"{s}\": \"{s}\"";
+        return self.failAs("22023", err, given, text, .{ own_name, given });
     }
 
     fn unknownSetting(self: *Database, name: []const u8) EngineError {
@@ -4294,10 +4318,8 @@ pub const Database = struct {
         return names;
     }
 
-    /// The rows that a native GIN index finds, or null. They can be more than the condition wants.
-    ///
-    /// The operators are those that the condition can ask again of a row: jsonb_ops `@>`,
-    /// array_ops `@>`, and tsvector_ops `@@`.
+    /// The rows that indexes find that list what is in the values, or null. They can be more than
+    /// the condition wants.
     fn buildGinIndexScan(
         self: *Database,
         scan: PlanNode.Scan,
@@ -4305,34 +4327,15 @@ pub const Database = struct {
         condition: *const index_lookup.Condition,
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
-        const lookup = try condition.findList() orelse return null;
-        // The first change of the table makes a new one of it.
-        const is_old = gin_index_mod.isOld(self.pages, lookup.index.root_page_id) catch
-            return EngineError.StorageError;
-        if (is_old) return null;
-        const class = lookup.index.gin_opclass;
-        const op: ast_mod.BinaryOp = if (class == .tsvector_ops) .ts_match else .json_contains;
-        if (lookup.op != op) return null;
-
-        // RHS must evaluate as a constant (no column references) to serve as a search key.
-        const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        const given = evalExpr(self.io, self.allocator, lookup.wanted, &empty_row, null) catch
-            return null;
-        defer given.free(self.allocator);
-        if (given == .null_value) return null;
-        // The keys of the index are those of the type of the column: 1.0 is no key in INTEGER[].
-        const target: cast.Target = if (class == .tsvector_ops)
-            .{ .column_type = .tsquery }
-        else
-            lookup.type;
-        const wanted = cast.cast(self.allocator, given, target, .assignment) catch return null;
-        defer wanted.free(self.allocator);
+        const search = try list_search.find(condition) orelse return null;
         const gpa = self.allocator;
-        const query_value = try executor_mod.serializeValueBytes(gpa, wanted);
-        errdefer gpa.free(query_value);
-        const implementation = ginOpClassImpl(class);
-        if (!hasGinKeys(gpa, implementation, query_value)) {
-            gpa.free(query_value);
+        const found = gin_index_mod.findRows(gpa, self.pages, search) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        errdefer gpa.free(found);
+        // Three letters can be in half of the texts. Then it is faster to read all rows.
+        const found_count: f64 = @floatFromInt(found.len);
+        if (found.len > 100 and found_count * index_cost > try self.guessRowCount(table)) {
+            gpa.free(found);
             return null;
         }
 
@@ -4341,28 +4344,13 @@ pub const Database = struct {
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
         const rows = try gpa.create(executor_mod.GinIndexScanOp);
-        rows.* = .init(
-            gpa,
-            self.pages,
-            table.data_root_page_id,
-            lookup.index.root_page_id,
-            implementation,
-            query_value,
-            names,
-        );
+        rows.* = .init(gpa, self.pages, table.data_root_page_id, found, names);
+        rows.index_root_page_id = search.firstIndex();
         // Rows can have fewer columns than the table has now.
         rows.col_defaults = defaults;
         rows.reader = self.rowReader();
         ops.gin_index_scan = rows;
         return rows.iterator();
-    }
-
-    /// Whether an index can find the rows for a query. All of them can contain `{}`, and none has a
-    /// key for it.
-    fn hasGinKeys(gpa: Allocator, class: gin_index_mod.OpClass, query_value: []const u8) bool {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        return (class.wantedBy(arena.allocator(), query_value) catch null) != null;
     }
 
     /// Try to use bitmap index scan for an AND/OR predicate on a scan.
@@ -7959,6 +7947,13 @@ pub const Database = struct {
                 const text = "the operator does not take values of these types";
                 return self.refuse("42883", "", text, .{});
             },
+            error.MissingOperator => {
+                const text = "operator does not exist: {s}";
+                const failed = self.refuse("42883", "", text, .{self.wrong_label.?.text});
+                self.detail.suggest("CREATE EXTENSION pg_trgm brings the operators that compare " ++
+                    "texts by their trigrams.", .{});
+                return failed;
+            },
             error.AmbiguousVariable => unreachable, // SAFETY: only `plpgsql` asks for variables.
             error.EnumNeeded => {
                 const text = "enum_first, enum_last and enum_range need a value of an enum, " ++
@@ -8153,13 +8148,18 @@ pub const Database = struct {
         for (stmt.included_columns) |name| {
             if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
         }
-        const gin_opclass: catalog_mod.GinOpClass = if (index_type == .gin)
-            .of(definition.first_type.column_type)
-        else
-            .none;
+        const gin_opclass: catalog_mod.GinOpClass =
+            .ofIndex(index_type, definition.first_type.column_type, definition.index.classes);
         // It lists what is in the values, and does not know the values themselves.
         const is_list = gin_opclass != .none;
-        if (is_list and (stmt.unique or stmt.columns.len > 1)) return EngineError.ExecutionError;
+        if (is_list and stmt.unique) {
+            const text = "access method \"gin\" does not support unique indexes";
+            return self.refuse("0A000", "", text, .{});
+        }
+        if (is_list and stmt.columns.len > 1) {
+            const text = "a GIN index of more than one column is not supported";
+            return self.refuse("0A000", "", text, .{});
+        }
 
         var index = definition.index;
         index.index_name = stmt.name;
@@ -40287,6 +40287,16 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
 // Tests verify: basic single/multiple matches, no-match cases, MVCC visibility filtering and
 // orphaned entry skipping.
 
+fn foundByList(
+    db: *Database,
+    root_page_id: u32,
+    class: gin_index_mod.OpClass,
+    query: []const u8,
+) ![]gin_index_mod.RowKey {
+    var index: gin_index_mod.GIN = .init(testing.allocator, db.pages, root_page_id, class);
+    return index.search(query);
+}
+
 test "GinIndexScanOp basic single match — returns matching row" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
@@ -40348,9 +40358,7 @@ test "GinIndexScanOp basic single match — returns matching row" {
         allocator,
         db.pages,
         data_root,
-        idx.root_page_id,
-        array_entries.class,
-        &query_buf,
+        try foundByList(&db, idx.root_page_id, array_entries.class, &query_buf),
         &col_names,
     );
     defer gin_scan.close();
@@ -40417,9 +40425,7 @@ test "GinIndexScanOp multiple matches — returns all matching rows" {
         allocator,
         db.pages,
         data_root,
-        idx.root_page_id,
-        array_entries.class,
-        &query_buf,
+        try foundByList(&db, idx.root_page_id, array_entries.class, &query_buf),
         &col_names,
     );
     defer gin_scan.close();
@@ -40482,9 +40488,7 @@ test "GinIndexScanOp no match — returns null immediately" {
         allocator,
         db.pages,
         data_root,
-        idx.root_page_id,
-        array_entries.class,
-        &query_buf,
+        try foundByList(&db, idx.root_page_id, array_entries.class, &query_buf),
         &col_names,
     );
     defer gin_scan.close();
@@ -40535,9 +40539,7 @@ test "GinIndexScanOp skips rows of the running statement" {
         allocator,
         db.pages,
         data_root,
-        idx.root_page_id,
-        array_entries.class,
-        &query_buf,
+        try foundByList(&db, idx.root_page_id, array_entries.class, &query_buf),
         &col_names,
     );
     // As the statement that has written the row. It is the first one with a transaction ID.
@@ -40601,9 +40603,7 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
         allocator,
         db.pages,
         data_root,
-        idx.root_page_id,
-        array_entries.class,
-        &query_buf,
+        try foundByList(&db, idx.root_page_id, array_entries.class, &query_buf),
         &col_names,
     );
     defer gin_scan.close();

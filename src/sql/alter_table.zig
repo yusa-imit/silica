@@ -792,15 +792,20 @@ fn checkIndex(
         const stmt = try index_rule.statementOf(db, arena, table, index);
         const method = index.index_type;
         const now = (try index_rule.define(db, arena, table, &stmt, method)).first_type.column_type;
-        if (index.gin_opclass == .none or catalog.GinOpClass.of(now) == index.gin_opclass) return;
+        if (index.gin_opclass == .none or isListed(index, now)) return;
         const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
         return db.refuse("42704", names[0], text, .{ index.index_name, now });
     }
     if (index.gin_opclass == .none or !column_names.has(names, index.column_name)) return;
     const column = &table.columns[index.column_index];
-    if (catalog.GinOpClass.of(column.column_type) == index.gin_opclass) return;
+    if (isListed(index, column.column_type)) return;
     const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
     return db.refuse("42704", column.name, text, .{ index.index_name, column.column_type });
+}
+
+fn isListed(index: *const IndexInfo, column_type: catalog.ColumnType) bool {
+    if (index.gin_opclass == .trgm_ops) return column_type == .text;
+    return catalog.GinOpClass.of(column_type) == index.gin_opclass;
 }
 
 // ── Other changes of a column ──

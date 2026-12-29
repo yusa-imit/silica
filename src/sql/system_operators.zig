@@ -3,7 +3,7 @@
 //!
 //! All indexes here compare the bytes of keys, so another class than the usual one changes nothing.
 //! CREATE INDEX takes them, because Django makes an index with `varchar_pattern_ops` for each
-//! unique text.
+//! unique text. The one exception are the classes of `pg_trgm`, which make an index of trigrams.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,6 +22,8 @@ pub const Class = struct {
     of_type: u32,
     /// The type of the keys, if it is another one.
     key_type: u32,
+    /// The extension that it comes with.
+    extension: ?[]const u8 = null,
 
     fn of(
         method: IndexType,
@@ -43,9 +45,15 @@ pub const Class = struct {
         };
     }
 
+    fn with(self: Class, extension: []const u8) Class {
+        var result = self;
+        result.extension = extension;
+        return result;
+    }
+
     /// Whether an index has it if nobody names one.
     pub fn isDefault(self: *const Class) bool {
-        return !std.mem.eql(u8, self.name, "varchar_ops") and
+        return self.extension == null and !std.mem.eql(u8, self.name, "varchar_ops") and
             !std.mem.endsWith(u8, self.name, "_pattern_ops") and
             !std.mem.endsWith(u8, self.name, "_path_ops");
     }
@@ -126,6 +134,10 @@ pub const classes = [_]Class{
     .of(.gin, "tsvector_ops", 10073, "tsvector_ops", 3659, 3614, 25),
     .of(.gin, "jsonb_ops", 10090, "jsonb_ops", 4036, 3802, 25),
     .of(.gin, "jsonb_path_ops", 10091, "jsonb_path_ops", 4037, 3802, 23),
+    // PostgreSQL gives numbers from 16384 on to what comes with an extension, but here these are
+    // for the objects of a user.
+    Class.of(.gin, "gin_trgm_ops", 13_610, "gin_trgm_ops", 13_611, 25, 23).with("pg_trgm"),
+    Class.of(.gist, "gist_trgm_ops", 13_612, "gist_trgm_ops", 13_613, 25, 0).with("pg_trgm"),
 };
 
 const any_array = 2277;
@@ -135,7 +147,8 @@ const any_enum = 3500;
 pub fn numberFor(method: IndexType, type_number: u32) u32 {
     const wanted = standardType(type_number);
     return for (&classes) |*class| {
-        if (class.method == method and class.of_type == wanted) break class.number;
+        if (class.method != method or class.of_type != wanted) continue;
+        if (class.extension == null) break class.number;
     } else 0;
 }
 
@@ -165,4 +178,5 @@ test numberFor {
     try expect(10037, numberFor(.hash, system_types.text));
     try expect(10090, numberFor(.gin, system_types.jsonb));
     try expect(0, numberFor(.gin, system_types.int4));
+    try expect(0, numberFor(.gin, system_types.text));
 }

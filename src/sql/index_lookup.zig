@@ -19,15 +19,6 @@ const rewrite = @import("rewrite.zig");
 const time_zone = @import("time_zone.zig");
 const stability = @import("stability.zig");
 
-/// `column <op> wanted` for an index that lists what is in the values.
-pub const ListLookup = struct {
-    index: *const IndexInfo,
-    op: ast.BinaryOp,
-    wanted: *const Expr,
-    /// The type of the values that the index has lists of.
-    type: cast.Target,
-};
-
 /// A condition for the rows of a table, taken apart.
 pub const Condition = struct {
     db: *Database,
@@ -175,28 +166,9 @@ pub const Condition = struct {
         return .{ .columns = names, .values = values, .allocator = gpa, .outer = outer };
     }
 
-    /// The index that lists what the condition wants to be in the values.
-    pub fn findList(self: *const Condition) EngineError!?ListLookup {
-        for (self.parts) |part| {
-            if (part.* != .binary_op) continue;
-            const operation = part.binary_op;
-            if (operation.op != .json_contains and operation.op != .ts_match) continue;
-            for (self.table.indexes) |*index| {
-                if (index.state != .valid or index.hasRowEntries()) continue;
-                return .{
-                    .index = index,
-                    .op = operation.op,
-                    .wanted = operation.right,
-                    .type = try self.listedType(index, operation.left) orelse continue,
-                };
-            }
-        }
-        return null;
-    }
-
     /// The type of `expr` if the index has lists of its values for all rows that the condition
     /// wants.
-    fn listedType(
+    pub fn listedType(
         self: *const Condition,
         index: *const IndexInfo,
         expr: *const Expr,

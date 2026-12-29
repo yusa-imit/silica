@@ -19,6 +19,7 @@ const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const default_privilege = @import("default_privilege.zig");
 const extension = @import("extension.zig");
+const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
@@ -6398,6 +6399,7 @@ pub const Parser = struct {
                 .power => "power",
                 .overlaps => "arrayoverlap",
                 .followed_by => "tsquery_phrase",
+                .trigram_operator => trigram_function.functionOf(self.lexeme(self.peek())),
                 else => null,
             };
             if (function) |name| {
@@ -7642,6 +7644,7 @@ pub const Parser = struct {
                 *const ast.Expr,
                 arguments[0..if (is_any_case) 3 else 2],
             ),
+            .is_operator = true,
         } });
         if (operator == .bitwise_not or operator == .regex_match_any_case) return call;
         return self.arena.create(ast.Expr, .{ .unary_op = .{ .op = .not, .operand = call } });
@@ -7706,7 +7709,7 @@ pub const Parser = struct {
             .ts_match => precedence.other,
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
-            .overlaps, .followed_by => precedence.other,
+            .overlaps, .followed_by, .trigram_operator => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0)) precedence.zone else 0,
         };

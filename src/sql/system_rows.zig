@@ -1239,13 +1239,21 @@ const Rows = struct {
             .oid = class.number,
             .opcmethod = numberOfMethod(class.method),
             .opcname = class.name,
-            .opcnamespace = Schema.pg_catalog,
+            .opcnamespace = try self.schemaOfClass(class) orelse continue,
             .opcowner = system_catalog.owner,
             .opcfamily = class.family_number,
             .opcintype = class.of_type,
             .opcdefault = class.isDefault(),
             .opckeytype = class.key_type,
         });
+    }
+
+    /// The number of the schema that an operator class is in, or null if the database has not its
+    /// extension.
+    fn schemaOfClass(self: *Rows, class: *const system_operators.Class) !?u32 {
+        const extension = class.extension orelse return @backingInt(Schema.pg_catalog);
+        const entry = try self.snapshot.catalog.getEntry(self.arena, .extension, extension);
+        return self.snapshot.findSchema(extension_mod.schemaIn(entry orelse return null));
     }
 
     fn addOperatorFamilies(self: *Rows) !void {
@@ -1255,7 +1263,7 @@ const Rows = struct {
                 .oid = class.family_number,
                 .opfmethod = numberOfMethod(class.method),
                 .opfname = class.family,
-                .opfnamespace = Schema.pg_catalog,
+                .opfnamespace = try self.schemaOfClass(class) orelse continue,
                 .opfowner = system_catalog.owner,
             });
         }
