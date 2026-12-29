@@ -14,7 +14,7 @@ test "the functions of an extension are there as long as the extension" {
     const nothing = "00000000-0000-0000-0000-000000000000";
     const installed = "SELECT extname, extversion, extnamespace::REGNAMESPACE FROM pg_extension";
     try session.expect(installed, "plpgsql|1.0|pg_catalog");
-    try expectFailure(&session, nil, "42883", "function uuid_nil does not exist");
+    try expectFailure(&session, nil, "42883", "function uuid_nil() does not exist");
 
     try session.run("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public");
     try session.run("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"");

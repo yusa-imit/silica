@@ -1640,12 +1640,12 @@ test "a column that has no single value in its group is an error" {
     try session.expectError(error.PlanError, "SELECT x, count(*) FROM a GROUP BY 3");
     try session.expectError(error.PlanError, "SELECT x FROM a GROUP BY sum(x)");
     try session.expectError(error.PlanError, "SELECT x, count(*) FROM a GROUP BY 'a', x");
-    try session.expectError(error.PlanError, "SELECT sum(x) FROM a WHERE sum(x) > 1");
-    try session.expectError(error.PlanError, "SELECT sum(sum(x)) FROM a");
+    try session.expectError(error.AnalysisError, "SELECT sum(x) FROM a WHERE sum(x) > 1");
+    try session.expectError(error.AnalysisError, "SELECT sum(sum(x)) FROM a");
     try session.expectError(error.PlanError, "SELECT grouping(x), count(*) FROM a GROUP BY g");
-    try session.expectError(error.PlanError, "SELECT max(x, id) FROM a");
-    try session.expectError(error.PlanError, "SELECT sum() FROM a");
-    try session.expectError(error.PlanError, "SELECT count() FROM a");
+    try session.expectError(error.AnalysisError, "SELECT max(x, id) FROM a");
+    try session.expectError(error.AnalysisError, "SELECT sum() FROM a");
+    try session.expectError(error.AnalysisError, "SELECT count() FROM a");
     try session.expectError(error.TypeError, "SELECT sum(g) FROM a");
     try session.expectError(error.TypeError, "SELECT sum(d) FROM a");
     try session.expectError(error.DivisionByZero, "SELECT sum(x / 0) FROM a");
@@ -1807,21 +1807,21 @@ test "window functions" {
     );
     try session.expect("SELECT id, row_number() OVER () FROM a WHERE id > 100", "");
     try session.expectError(
-        error.PlanError,
+        error.AnalysisError,
         "SELECT id FROM a WHERE row_number() OVER (ORDER BY id) = 1",
     );
     try session.expectError(
-        error.PlanError,
+        error.AnalysisError,
         "SELECT row_number() OVER (ORDER BY row_number() OVER ()) FROM a",
     );
-    try session.expectError(error.PlanError, "SELECT sum(row_number() OVER ()) FROM a");
+    try session.expectError(error.AnalysisError, "SELECT sum(row_number() OVER ()) FROM a");
     try session.expectError(error.PlanError, "SELECT id, row_number() OVER nowhere FROM a");
     try session.expectError(error.PlanError, "SELECT id, count(DISTINCT x) OVER () FROM a");
     try session.expectError(
         error.AnalysisError,
         "SELECT id, row_number() OVER (ORDER BY typo) FROM a",
     );
-    try session.expectError(error.PlanError, "SELECT id, foo() OVER () FROM a");
+    try session.expectError(error.AnalysisError, "SELECT id, foo() OVER () FROM a");
     try session.expectError(
         error.DivisionByZero,
         "SELECT row_number() OVER (ORDER BY x / 0) FROM a",

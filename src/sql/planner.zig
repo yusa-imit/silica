@@ -202,6 +202,16 @@ pub const AggFunc = enum {
             else => 1,
         };
     }
+
+    /// How many arguments an ordered-set aggregate takes, beside the one in WITHIN GROUP. Null for
+    /// the other functions.
+    pub fn directArgsLen(self: AggFunc) ?usize {
+        return switch (self) {
+            .mode => 0,
+            .percentile_cont, .percentile_disc => 1,
+            else => null,
+        };
+    }
 };
 
 /// Functions that need OVER. All aggregates can have it too.

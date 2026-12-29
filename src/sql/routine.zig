@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const WrongCall = @import("analyzer.zig").WrongCall;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const default_privilege = @import("default_privilege.zig");
@@ -350,7 +351,7 @@ pub fn call(
     arena: Allocator,
     stmt: *const ast.CallStmt,
 ) EngineError!engine.QueryResult {
-    const procedure = try procedureCalled(db, stmt.name);
+    const procedure = try procedureCalled(db, stmt);
     const values = try readArguments(db, arena, procedure, stmt.args);
     const outputs = try plpgsql.callProcedure(db, arena, procedure, values, .of(db));
     if (outputs.len == 0) return .{ .message = "CALL" };
@@ -367,16 +368,24 @@ pub fn call(
     return table.toResult("CALL");
 }
 
-pub fn procedureCalled(db: *Database, name: []const u8) EngineError!*const StoredFunction {
+pub fn procedureCalled(
+    db: *Database,
+    stmt: *const ast.CallStmt,
+) EngineError!*const StoredFunction {
+    const name = stmt.name;
     const function = db.catalog.getFunction(name) catch |err| switch (err) {
-        error.TypeNotFound => {
-            const own = schema.asked(name);
-            return db.refuse("42883", name, "procedure {s} does not exist", .{own});
-        },
+        error.TypeNotFound => return refuseCall(db, stmt),
         else => return Database.catalogError(err),
     };
-    if (function.is_procedure) return function;
-    return db.refuse("42809", name, "{s} is not a procedure: use SELECT", .{name});
+    if (!function.is_procedure) {
+        return db.refuse("42809", name, "{s} is not a procedure: use SELECT", .{name});
+    }
+    return if (function.takesCount(stmt.args.len)) function else refuseCall(db, stmt);
+}
+
+fn refuseCall(db: *Database, stmt: *const ast.CallStmt) EngineError {
+    const wrong: WrongCall = .{ .is_procedure = true, .name = stmt.name, .args = stmt.args };
+    return db.refuseCall(&wrong, stmt.name, .{ .stmt = .{ .call = stmt.* } });
 }
 
 /// The values of the arguments that the procedure reads. The others are only OUT.

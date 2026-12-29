@@ -12,6 +12,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
+const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor_mod = @import("executor.zig");
@@ -181,7 +182,7 @@ pub fn readArguments(
         const value = try executor_mod.evalExpr(io, arena, arguments[i], row, catalog);
         const operand: executor_mod.Operand = .{ .value = value, .expr = arguments[i] };
         if (!operand.isUntyped() and !isAccepted(value, parameter.type.column_type)) {
-            return error.TypeError;
+            return noFunction(io, arena, function, arguments, row, catalog);
         }
         to.* = try cast.cast(arena, value, parameter.type, .assignment);
         if (parameter.type.modifier.domain) |domain| {
@@ -189,6 +190,23 @@ pub fn readArguments(
         }
     }
     return values;
+}
+
+/// Says which types the arguments have.
+fn noFunction(
+    io: Io,
+    arena: Allocator,
+    function: *const StoredFunction,
+    arguments: []const *const ast.Expr,
+    row: *const Row,
+    catalog: *Catalog,
+) EvalError {
+    const values = try arena.alloc(Value, arguments.len);
+    for (values, arguments) |*value, argument| {
+        value.* = try executor_mod.evalExpr(io, arena, argument, row, catalog);
+    }
+    const err: EvalError = error.TypeError;
+    return call_failure.tellOf(err, arena, function.name, arguments, values);
 }
 
 /// The arguments as a row. Each has the name of its parameter, `f.x`, and its number, `$1`.

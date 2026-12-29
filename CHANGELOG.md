@@ -417,6 +417,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLSTATE: `invalid input syntax for type integer: "abc"`, `date/time field value out of range: "2024-13-01"`,
   `operator does not exist: text = integer`. It was "invalid text for the type" or "the value has the wrong type".
   psql shows the place in the statement, and an error in a parameter says which one it is.
+- **A call that no function takes says so with the types of its arguments**: `function lower(integer) does not exist`, as
+  in PostgreSQL. It was "the value has the wrong type" or "function lower does not take 2 arguments". The errors about
+  aggregates, window functions, sets of rows and subqueries in places where they cannot be, about GROUP BY, DISTINCT,
+  LIMIT and the number of columns or values have the texts and the SQLSTATEs of PostgreSQL too.
+- `lower(name) FILTER (WHERE ...)`, `lower(DISTINCT name)` and `lower(name ORDER BY id)` are errors, because only an
+  aggregate function reads several rows. What stood there had no effect. A CHECK with a function that gives a set of
+  rows and a window function in RETURNING are errors too, and one in LIMIT or UPDATE says why it is one.
 - The functions for JSON say why they fail, such as `cannot set path in scalar` or `null value not allowed for object
   key`, with the hints and the SQLSTATEs of PostgreSQL. All of them said `the function has no value for this argument`.
 - `UPDATE t SET amount = true` was no error for a table without rows.

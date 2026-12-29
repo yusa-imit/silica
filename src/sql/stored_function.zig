@@ -69,6 +69,12 @@ pub const StoredFunction = struct {
         return parameters.len > 0 and parameters[parameters.len - 1].mode == .variadic;
     }
 
+    /// Whether a call can have this many arguments. The parser has put those of a VARIADIC
+    /// parameter into one array.
+    pub fn takesCount(self: *const StoredFunction, count: usize) bool {
+        return count >= self.requiredCount() and count <= self.arguments().len;
+    }
+
     /// Whether a call can change rows, and sees what the statement around it has done so far.
     pub fn canWrite(self: *const StoredFunction) bool {
         return self.language != .unknown and self.volatility == .vol;

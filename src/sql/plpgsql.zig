@@ -349,7 +349,7 @@ fn checkCalls(db: *Database, arena: *ast.AstArena, body: *const tree.Body) Engin
         const sql = statement.action.run.sql;
         if (!Run.isCall(sql)) continue;
         const stmt = try inside.parse(db, arena, sql.text);
-        const procedure = try routine.procedureCalled(db, stmt.call.name);
+        const procedure = try routine.procedureCalled(db, &stmt.call);
         if (procedure.outputs.len > 0) return db.refuse("0A000", "", no_outputs_in_sql, .{});
     }
 }
@@ -2045,7 +2045,7 @@ const Run = struct {
         self.sql = sql.text;
         const found = (try self.ready(sql)).*;
         const stmt = try self.statementOf(sql);
-        const procedure = try routine.procedureCalled(self.db, stmt.call.name);
+        const procedure = try routine.procedureCalled(self.db, &stmt.call);
         const scratch = self.scratch.allocator();
         var places: std.ArrayList(u32) = .empty;
         const named = found.code.statement.call.args;
@@ -2251,7 +2251,7 @@ const Run = struct {
     ) EngineError!void {
         const db = self.db;
         const scratch = self.scratch.allocator();
-        const procedure = try routine.procedureCalled(db, stmt.name);
+        const procedure = try routine.procedureCalled(db, stmt);
         const values = try routine.readArguments(db, scratch, procedure, stmt.args);
         const outputs = try callProcedure(db, scratch, procedure, values, .never);
         self.sql = "";

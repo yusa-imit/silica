@@ -737,7 +737,7 @@ fn usingFor(
         db.detail.explain("Column \"{s}\" is a generated column.", .{name});
         return err;
     }
-    const using = try table_rules.usingExpr(db, arena, table, sql);
+    const using = try table_rules.usingExpr(db, arena, table, sql, .transform);
     if (isUnknown(using.expr) or cast.isAssignable(using.type, to)) return using.expr;
     const type_text = try dump.typeText(arena.allocator(), to);
     const text = "result of USING clause for column \"{s}\" cannot be cast automatically " ++

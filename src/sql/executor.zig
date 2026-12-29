@@ -22,6 +22,7 @@ const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
+const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
@@ -2341,6 +2342,7 @@ fn evalFunctionCall(
 fn evalNamed(
     io: Io,
     gpa: Allocator,
+    name: []const u8,
     named: Function,
     args: []const *const ast.Expr,
     row: *const Row,
@@ -2376,12 +2378,19 @@ fn evalNamed(
                 operand.value.free(gpa);
                 operand.value = typed;
             }
-            if (!argument.takes(cast.typeOf(operand.value))) return EvalError.TypeError;
+            if (!argument.takes(cast.typeOf(operand.value))) {
+                const err: EvalError = EvalError.TypeError;
+                return call_failure.tell(err, gpa, name, operands);
+            }
         }
         value.* = operand.value;
     }
     if (has_null and !function.takes_null) return .null_value;
-    return function.call(gpa, values);
+    const reasons = reason.total();
+    return function.call(gpa, values) catch |err| {
+        if (err != error.TypeError or reason.total() != reasons) return err;
+        return call_failure.tell(err, gpa, name, operands);
+    };
 }
 
 /// The form of a function that takes these arguments.
@@ -2597,6 +2606,7 @@ fn sequenceFunction(
 noinline fn catalogFunction(
     io: Io,
     allocator: Allocator,
+    name: []const u8,
     function: *const system_function.Function,
     args: []const *const ast.Expr,
     row: *const Row,
@@ -2611,22 +2621,39 @@ noinline fn catalogFunction(
         count += 1;
     }
     const evaluator = try SubqueryEvaluator.of(catalog);
-    return evaluator.catalog_fn(evaluator.ptr, allocator, function, values[0..count]);
+    const reasons = reason.total();
+    return evaluator.catalog_fn(evaluator.ptr, allocator, function, values[0..count]) catch |err| {
+        if (err != error.TypeError or reason.total() != reasons) return err;
+        return call_failure.tellOf(err, allocator, name, args, values[0..count]);
+    };
 }
 
 /// The functions that `evalBuiltin` calls itself, beside those of `function.zig`.
-const special_functions = names: {
-    const names = [_][]const u8{
-        "coalesce",              "nullif",       "greatest",        "least",
-        "typeof",                "current_date", "current_time",    "now",
-        "current_timestamp",     "num_nulls",    "num_nonnulls",    "setseed",
-        "pg_database_size",      "random",       "gen_random_uuid", "localtimestamp",
-        "transaction_timestamp",
-    };
-    var pairs: [names.len]struct { []const u8 } = undefined;
-    for (&pairs, names) |*pair, name| pair.* = .{name};
-    break :names std.StaticStringMapWithEql(void, std.ascii.eqlIgnoreCase).initComptime(pairs);
-};
+/// Each has the least and the greatest number of arguments.
+const special_functions = std.StaticStringMapWithEql(
+    struct { usize, usize },
+    std.ascii.eqlIgnoreCase,
+).initComptime(.{
+    .{ "coalesce", .{ 1, any_count } },
+    .{ "current_date", .{ 0, 0 } },
+    .{ "current_time", .{ 0, 1 } },
+    .{ "current_timestamp", .{ 0, 1 } },
+    .{ "gen_random_uuid", .{ 0, 0 } },
+    .{ "greatest", .{ 1, any_count } },
+    .{ "least", .{ 1, any_count } },
+    .{ "localtimestamp", .{ 0, 1 } },
+    .{ "now", .{ 0, 0 } },
+    .{ "nullif", .{ 2, 2 } },
+    .{ "num_nonnulls", .{ 1, any_count } },
+    .{ "num_nulls", .{ 1, any_count } },
+    .{ "pg_database_size", .{ 1, 1 } },
+    .{ "random", .{ 0, 0 } },
+    .{ "setseed", .{ 1, 1 } },
+    .{ "transaction_timestamp", .{ 0, 0 } },
+    .{ "typeof", .{ 1, 1 } },
+});
+
+const any_count = std.math.maxInt(usize);
 
 /// Whether the name is one of a function that tells about the server, the session or a sequence.
 pub fn isAboutSystem(name: []const u8) bool {
@@ -2640,6 +2667,46 @@ pub fn isBuiltin(name: []const u8) bool {
         system_function.find(name) != null;
 }
 
+/// Whether a function that every database has takes this many arguments. Null if there is none with
+/// the name.
+pub fn takesArguments(name: []const u8, count: usize) ?bool {
+    if (function_mod.find(name)) |function| {
+        const is_until_today = count == 1 and std.ascii.eqlIgnoreCase(name, "age");
+        return function.takesCount(count) or is_until_today;
+    }
+    if (system_function.find(name)) |function| return function.takesCount(count);
+    const least: usize, const most: usize = if (system_functions.get(name)) |function|
+        switch (function) {
+            .current_setting => .{ 1, 2 },
+            .set_config => .{ 3, 3 },
+            else => .{ 0, 0 },
+        }
+    else if (sequence_functions.get(name)) |function|
+        switch (function) {
+            .nextval, .currval => .{ 1, 1 },
+            .lastval => .{ 0, 0 },
+            .setval => .{ 2, 3 },
+            .pg_get_serial_sequence => .{ 2, 2 },
+        }
+    else
+        special_functions.get(name) orelse return null;
+    return count >= least and count <= most;
+}
+
+/// Says which type the only argument of `age` has, without today.
+noinline fn noAge(
+    io: Io,
+    gpa: Allocator,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError {
+    const value = try evalExpr(io, gpa, args[0], row, catalog);
+    defer value.free(gpa);
+    const err: EvalError = error.TypeError;
+    return call_failure.tellOf(err, gpa, "age", args, &.{value});
+}
+
 fn evalBuiltin(
     io: Io,
     allocator: Allocator,
@@ -2650,15 +2717,17 @@ fn evalBuiltin(
     if (function_mod.find(fc.name)) |function| {
         if (fc.args.len == 1 and std.ascii.eqlIgnoreCase(fc.name, "age")) {
             const today: ast.Expr = .{ .function_call = .{ .name = "current_date", .args = &.{} } };
-            return evalNamed(io, allocator, function, &.{ &today, fc.args[0] }, row, catalog);
+            const args = [_]*const ast.Expr{ &today, fc.args[0] };
+            return evalNamed(io, allocator, fc.name, function, &args, row, catalog) catch |err|
+                if (err == error.TypeError) noAge(io, allocator, fc.args, row, catalog) else err;
         }
-        return evalNamed(io, allocator, function, fc.args, row, catalog);
+        return evalNamed(io, allocator, fc.name, function, fc.args, row, catalog);
     }
     if (system_functions.get(fc.name)) |function| {
         return systemFunction(io, allocator, function, fc.args, row, catalog);
     }
     if (system_function.find(fc.name)) |function| {
-        return catalogFunction(io, allocator, function, fc.args, row, catalog);
+        return catalogFunction(io, allocator, fc.name, function, fc.args, row, catalog);
     }
     if (sequence_functions.get(fc.name)) |function| {
         return sequenceFunction(io, allocator, function, fc.args, row, catalog);
@@ -2669,7 +2738,7 @@ fn evalBuiltin(
         const found = extension.findFunction(own, fc.name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
         const function = found orelse return error.UnknownFunction;
-        return catalogFunction(io, allocator, function, fc.args, row, catalog);
+        return catalogFunction(io, allocator, fc.name, function, fc.args, row, catalog);
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "coalesce")) {
         for (fc.args) |arg| {
