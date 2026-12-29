@@ -1712,10 +1712,12 @@ pub fn evalExpr(
             if (op.op == .@"and" or op.op == .@"or") {
                 return evalAndOr(io, allocator, expr, row, catalog);
             }
-            const left = try evalExpr(io, allocator, op.left, row, catalog);
-            defer left.free(allocator);
-            const right = try evalExpr(io, allocator, op.right, row, catalog);
-            defer right.free(allocator);
+            const lent_left = lentValue(row, op.left);
+            const left = lent_left orelse try evalExpr(io, allocator, op.left, row, catalog);
+            defer if (lent_left == null) left.free(allocator);
+            const lent_right = lentValue(row, op.right);
+            const right = lent_right orelse try evalExpr(io, allocator, op.right, row, catalog);
+            defer if (lent_right == null) right.free(allocator);
             return evalOperands(
                 allocator,
                 op.op,
@@ -1725,8 +1727,9 @@ pub fn evalExpr(
         },
 
         .is_null => |is| {
-            const val = try evalExpr(io, allocator, is.expr, row, catalog);
-            defer val.free(allocator);
+            const lent = lentValue(row, is.expr);
+            const val = lent orelse try evalExpr(io, allocator, is.expr, row, catalog);
+            defer if (lent == null) val.free(allocator);
             if (val == .record) {
                 return .{ .boolean = val.record.hasOnly(if (is.negated) .values else .nulls) };
             }
@@ -1812,8 +1815,10 @@ pub fn evalExpr(
         },
 
         .array_subscript => |subscript| {
-            const array = try evalExpr(io, allocator, subscript.array, row, catalog);
-            defer array.free(allocator);
+            const lent = lentValue(row, subscript.array);
+            const array = lent orelse
+                try evalExpr(io, allocator, subscript.array, row, catalog);
+            defer if (lent == null) array.free(allocator);
             return evalSubscript(io, allocator, array, subscript.places, row, catalog);
         },
         .array_change => {
@@ -1987,6 +1992,14 @@ fn evalAndOr(
     const right = try evalCondition(io, gpa, operation.right, row, catalog);
     const is_and = operation.op == .@"and";
     return truthValue(if (is_and) truthAnd(left, right) else truthOr(left, right));
+}
+
+/// The value of an expression that is only the name of a column. It belongs to the row, so that an
+/// operator does not have to copy a long text to look at it. Null for any other expression.
+fn lentValue(row: *const Row, expr: *const ast.Expr) ?Value {
+    var bare = expr;
+    while (bare.* == .paren) bare = bare.paren;
+    return if (bare.* == .column_ref) row.get(bare.column_ref) else null;
 }
 
 /// `array[1]`, `array[1][2]` or `array[2:3]`.
