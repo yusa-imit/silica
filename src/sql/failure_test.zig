@@ -139,7 +139,12 @@ test "a view is told from a table that does not exist" {
     try expectFailures(&.{
         .{ "TRUNCATE v", "42809", no_table, "v" },
         .{ "DROP TABLE v", "42809", "\"v\" is not a table", "v" },
-        .{ "ALTER TABLE v ADD COLUMN c INTEGER", "42809", no_table, "v ADD COLUMN c INTEGER" },
+        .{
+            "ALTER TABLE v ADD COLUMN c INTEGER",
+            "42809",
+            "ALTER action ADD COLUMN cannot be performed on relation \"v\"",
+            "v ADD COLUMN c INTEGER",
+        },
         .{ "CREATE INDEX i ON v (id)", "42809", no_table, "v (id)" },
         .{
             "CREATE TRIGGER x AFTER INSERT ON v FOR EACH ROW AS 'SELECT 1'",

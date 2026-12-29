@@ -216,15 +216,15 @@ their order in the statement: first what goes, then new types, new columns, NOT 
 other constraints and defaults. So a constraint can be about a column that comes behind it.
 
 `ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
-column that a foreign key names can be dropped only with `CASCADE`, and the foreign key goes with it. If a
-column of a foreign key itself goes, so does the foreign key.
+column that a foreign key names or a view reads can be dropped only with `CASCADE`, and the foreign key or the
+view goes with it. If a column of a foreign key itself goes, so does the foreign key.
 
 `TYPE` makes the values as an INSERT into the new column would: an INTEGER becomes a NUMERIC or a TEXT.
 A TEXT does not become an INTEGER by itself, so that needs `USING column_name::INTEGER`. The expression
 can read all columns of the row, as they were before the statement. The indexes, constraints and foreign
 keys of the column have to fit its new values. A DEFAULT gets the new type too, and has to be dropped
-first if its value cannot. The column of a policy, of the condition of a trigger or of a generated column
-keeps its type.
+first if its value cannot. The column of a policy, of the condition of a trigger, of a generated column or of a
+[view](#create-view) keeps its type.
 
 `ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY`
 makes its columns NOT NULL. A CHECK or a foreign key that is `NOT VALID` holds for new and changed rows,
@@ -391,8 +391,8 @@ What else to know:
 
 - `DROP SCHEMA` is an error as long as something is in the schema. `CASCADE` drops all of it, with what needs it in
   other schemas.
-- `SET SCHEMA` takes the indexes of a table and the sequences of its columns with it. A table cannot move while a
-  view reads it, or while it has a trigger or a policy.
+- `SET SCHEMA` takes the indexes of a table and the sequences of its columns with it. A table cannot move while it
+  has a trigger or a policy.
 - Only an empty schema can get another name.
 - `FROM users, app.users` needs an alias for one of them, because both are called `users`.
 - The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
@@ -403,7 +403,7 @@ What else to know:
 
 ```text
 COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE | TYPE | DOMAIN | SCHEMA } name IS { 'text' | NULL };
-COMMENT ON COLUMN table_name.column_name IS { 'text' | NULL };
+COMMENT ON COLUMN table_or_view_name.column_name IS { 'text' | NULL };
 COMMENT ON { FUNCTION | PROCEDURE | ROUTINE } name [(type, ...)] IS { 'text' | NULL };
 COMMENT ON { CONSTRAINT | TRIGGER | POLICY } name ON table_name IS { 'text' | NULL };
 COMMENT ON CONSTRAINT name ON DOMAIN domain_name IS { 'text' | NULL };
@@ -2229,8 +2229,10 @@ REINDEX TABLE table_name;
 ### CREATE VIEW
 
 ```text
-CREATE [OR REPLACE] VIEW view_name AS
-SELECT ...;
+CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] AS query [WITH [LOCAL | CASCADED] CHECK OPTION];
+ALTER VIEW [IF EXISTS] view_name RENAME TO new_name;
+ALTER VIEW [IF EXISTS] view_name RENAME [COLUMN] old_name TO new_name;
+ALTER VIEW [IF EXISTS] view_name SET SCHEMA schema_name;
 ```
 
 **Example:**
@@ -2239,7 +2241,16 @@ CREATE VIEW active_users AS
 SELECT id, username, email
 FROM users
 WHERE last_login > current_timestamp - INTERVAL '1 day';
+ALTER VIEW active_users RENAME COLUMN username TO login;
 ```
+
+- As in PostgreSQL, a view keeps what its query has found when it was made. `SELECT *` stands for the columns that the
+  tables had then, and `pg_views` has their names. A column that comes later is not in the view.
+- If a table, a column or another view in the query gets another name, the view follows, and its own columns keep
+  their names.
+- A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
+- `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
+- A trigger, a policy and the body of a function do not follow. A view with a trigger keeps its name.
 
 ### DROP VIEW
 
@@ -2248,8 +2259,6 @@ DROP VIEW [IF EXISTS] view_name [, ...] [CASCADE | RESTRICT];
 ```
 
 It is an error if another view reads this one, unless the statement names that too. `CASCADE` drops both.
-A view keeps the text of its query: if a table or a column in it gets another name, the view is an error
-until it is made again.
 
 ### Materialized Views
 
@@ -2289,8 +2298,7 @@ CREATE TRIGGER refresh_posts_per_user AFTER INSERT OR UPDATE OR DELETE ON posts
 FOR EACH STATEMENT EXECUTE FUNCTION refresh_posts_per_user();
 ```
 
-- If a column of a table that `SELECT *` reads comes or goes, REFRESH is an error until the view is made again. In
-  PostgreSQL, the view keeps the columns that it had.
+- Its query keeps what it has found, like that of a [view](#create-view).
 - `.dump` and `pg_dump` write the query and not the rows. REFRESH fills the view when the dump is loaded.
 
 ---

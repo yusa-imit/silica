@@ -207,3 +207,23 @@ test "tables with the rows of a query" {
 test "materialized views" {
     try expectAnswers("materialized_view");
 }
+
+test "what a view keeps" {
+    try expectAnswers("view");
+}
+
+test "views follow new names" {
+    try expectAnswers("view_rename");
+}
+
+test "the columns of views" {
+    try expectAnswers("view_columns");
+}
+
+test "views follow new names in expressions" {
+    try expectAnswers("view_expression");
+}
+
+test "views follow new names that clash" {
+    try expectAnswers("view_clash");
+}

@@ -171,6 +171,7 @@ const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
 const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
+const view_mod = @import("view.zig");
 const UnfoldOp = @import("set_function.zig").UnfoldOp;
 const upgrade = @import("upgrade.zig");
 const CommonScanOp = with_query.CommonScanOp;
@@ -7428,38 +7429,10 @@ pub const Database = struct {
                     },
                 }
             },
-            .create_view => |cv| {
-                const check_opt: u8 = switch (cv.check_option) {
-                    .none => 0,
-                    .local => 1,
-                    .cascaded => 2,
-                };
-                const is_taken = system_catalog.has(cv.name) or
-                    try sequence.exists(self, cv.name);
-                if (is_taken) return self.tableExists(cv.name);
-                try enum_type.checkTableName(self, cv.name);
-                if (cv.becomes_temporary) {
-                    const own_name = schema_mod.ownName(cv.name);
-                    const told = "view \"{s}\" will be a temporary view";
-                    try notice_mod.tell(self, told, .{own_name});
-                }
+            .create_view => |*own| {
                 // The parser has read the statement, so only room for the text can be missing.
                 const text = p.wholeText() catch return EngineError.OutOfMemory;
-                self.catalog.createView(
-                    cv.name,
-                    try stored_time.settledView(self, arena.?, text),
-                    cv.or_replace,
-                    cv.if_not_exists,
-                    cv.column_names,
-                    check_opt,
-                ) catch |err| {
-                    return switch (err) {
-                        error.ViewAlreadyExists, error.TableAlreadyExists => {
-                            return self.tableExists(cv.name);
-                        },
-                        else => catalogError(err),
-                    };
-                };
+                try view_mod.create(self, arena.?, own, text);
                 return .{ .message = "CREATE VIEW" };
             },
             .drop_view => |dv| {
@@ -7611,7 +7584,11 @@ pub const Database = struct {
                 };
 
                 try alter_table.execute(self, arena.?, &at);
-                const answer = if (at.is_of_view) "ALTER MATERIALIZED VIEW" else "ALTER TABLE";
+                const answer = switch (at.kind) {
+                    .table => "ALTER TABLE",
+                    .view => "ALTER VIEW",
+                    .materialized_view => "ALTER MATERIALIZED VIEW",
+                };
                 return .{ .message = answer };
             },
             .create_index => |ci| {

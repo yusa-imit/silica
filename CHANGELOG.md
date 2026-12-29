@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
 - **`CREATE MATERIALIZED VIEW`** and `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, with indexes, `WITH NO DATA`,
   `pg_matviews`, and the ones in the files of `pg_dump`. A trigger can call REFRESH.
+- `ALTER VIEW ... RENAME TO`, `RENAME COLUMN` and `SET SCHEMA`, and `COMMENT ON COLUMN` for a view.
 - `WITH w AS MATERIALIZED (...)` and `NOT MATERIALIZED`. Both keep the rows of `w`, as WITH does without a word.
 - **`VALUES (1, 'a'), (2, 'b')` is a query**: a statement, a subquery, a part of UNION or a query of WITH.
   `LATERAL (VALUES (t.a), (t.b))` reads the tables before it. `TABLE t` is `SELECT * FROM t`.
@@ -229,6 +230,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those too.
 - `DROP TABLE` and `DROP VIEW` take what GRANT has given along, and `RENAME TO` moves it. `.dump` wrote a GRANT for a
   table that was not there, so the dump could not be loaded.
+- **A view with `SELECT *` showed the columns that its table got later**, also one that was meant to be seen by
+  nobody. It has the columns now that were there when it was made, as in PostgreSQL. A view of an older database
+  keeps those that it shows today. NATURAL JOIN in a view stays with its columns too.
+- **A new name for a table or a column broke the views that read it.** They follow now, and their own columns keep
+  their names. A table that a view reads can move into another schema.
+- `CREATE VIEW` took a table or a column that is not there, and the view failed when somebody read it.
 - A function in the body of another one that is not there any more is named, instead of "the expression is not
   supported here".
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
@@ -356,6 +363,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropped, as in PostgreSQL.
 - **`DROP TABLE` of a table that a view reads is an error**, as in PostgreSQL, and so is DROP VIEW of a view that
   another one reads. The view was left behind, and failed when somebody read it. CASCADE drops it too.
+- **`DROP COLUMN` of a column that a view reads needs CASCADE**, which drops the view, and such a column cannot get
+  another type. `CREATE OR REPLACE VIEW` can only add columns. All three are as in PostgreSQL. `.dump` writes a view
+  that is broken already as a comment.
 - **The number that an INSERT takes for a SERIAL column stays taken** if the statement fails or its transaction is
   rolled back, as in PostgreSQL. The next row got the same number before.
 - **A name without quotes is one in small letters**, as in PostgreSQL: `CREATE TABLE Users` makes `users`, which

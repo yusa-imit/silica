@@ -28,7 +28,9 @@ const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const stored_text = @import("stored_text.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
+const view_text = @import("view_text.zig");
 const tokenizer = @import("tokenizer.zig");
+const typing = @import("typing.zig");
 const Value = @import("executor.zig").Value;
 
 const Catalog = catalog.Catalog;
@@ -46,6 +48,8 @@ pub const Dump = struct {
     object: []const u8 = "",
     /// The sequences that columns number their rows with. They come with their tables.
     column_sequences: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The views that nobody can read any more. An earlier version let the tables of a view go.
+    broken_views: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The number of roles whose password is not in the text.
     passwords_left_out: u32 = 0,
 
@@ -104,7 +108,9 @@ pub const Dump = struct {
                 }
             },
             .view => {
-                for (views) |*view| if (view.kind == .view)
+                for (views) |*view| if (!try self.isReadable(view.name))
+                    try self.writeBrokenView(view)
+                else if (view.kind == .view)
                     try self.writeView(view.name)
                 else
                     try self.writeMaterializedView(view.name);
@@ -121,7 +127,8 @@ pub const Dump = struct {
             .comment => try self.writeComments(),
             // Only now, as a view can call a function that reads any of the tables.
             .materialized_view => for (views) |*view| {
-                if (view.kind != .view) try self.writeRefresh(view.name);
+                const is_there = !self.broken_views.contains(view.name);
+                if (view.kind != .view and is_there) try self.writeRefresh(view.name);
             },
             // The table writes them.
             .column_default,
@@ -454,12 +461,21 @@ pub const Dump = struct {
 
     fn writeComments(self: *Dump) anyerror!void {
         for (try self.entries(.table)) |entry| {
+            if (self.broken_views.contains(entry.name)) continue;
             self.object = entry.name;
             const table = try self.db.catalog.getTable(entry.name);
             defer table.deinit(self.db.allocator);
             try self.writeCommentsOf(&table);
         }
-        for (try self.entries(.view)) |entry| try self.writeComment("VIEW", entry.name, "");
+        for (try self.entries(.view)) |entry| {
+            if (self.broken_views.contains(entry.name)) continue;
+            self.object = entry.name;
+            try self.writeComment("VIEW", entry.name, "");
+            var arena: ast.AstArena = .init(self.db.allocator);
+            defer arena.deinit();
+            const columns = try typing.columnsOfView(&arena, self.db.typeSource(), entry.name);
+            for (columns) |*column| try self.writeComment("COLUMN", entry.name, column.name);
+        }
         for (try self.entries(.sequence)) |entry| {
             try self.writeComment("SEQUENCE", entry.name, "");
         }
@@ -1057,16 +1073,50 @@ pub const Dump = struct {
         try self.out.writeAll(")");
     }
 
-    /// The catalog has the statement that made the view.
+    fn isReadable(self: *Dump, name: []const u8) !bool {
+        var arena: ast.AstArena = .init(self.db.allocator);
+        defer arena.deinit();
+        const query = try self.db.catalog.viewQuery(&arena, name) orelse return false;
+        self.db.checkStatement(.{ .select = query.* }) catch |err|
+            return if (err == error.OutOfMemory) err else false;
+        return true;
+    }
+
+    /// CREATE VIEW would refuse it, so it becomes a comment.
+    fn writeBrokenView(self: *Dump, view: *const relation.View) !void {
+        self.object = view.name;
+        const gpa = self.arena.allocator();
+        try self.broken_views.put(gpa, view.name, {});
+        const kind = if (view.kind == .view) "view" else "materialized view";
+        try self.out.print("\n-- Left out the {s} {f}, which cannot be read any more:\n", .{
+            kind,
+            schema_mod.shown(view.name),
+        });
+        const sql = try view_text.textOf(&self.db.catalog, gpa, view);
+        var lines = std.mem.splitScalar(u8, sql, '\n');
+        while (lines.next()) |line| try self.out.print("-- {s}\n", .{line});
+    }
+
     fn writeView(self: *Dump, name: []const u8) !void {
         self.object = name;
         const info = try self.db.catalog.getView(name);
         defer info.deinit();
-        const sql = std.mem.trimEnd(u8, try self.withQuotes(info.sql), " \t\r\n;");
-        try self.out.writeAll("\n");
-        try self.out.writeAll(sql);
-        // The statement can end with a comment.
-        try self.out.writeAll(if (std.mem.find(u8, sql, "--") == null) ";\n" else "\n;\n");
+        try self.out.writeAll("\nCREATE VIEW ");
+        try self.writeFullName(name);
+        if (info.column_names.len > 0) {
+            try self.out.writeAll(" ");
+            try self.writeNames(info.column_names);
+        }
+        try self.out.writeAll(" AS ");
+        const query = try self.withQuotes(view_text.queryOf(info.sql, info.check_option));
+        try self.out.writeAll(query);
+        // The query can end with a comment.
+        if (std.mem.find(u8, query, "--") != null) try self.out.writeAll("\n");
+        try self.out.writeAll(switch (info.check_option) {
+            0 => ";\n",
+            1 => " WITH LOCAL CHECK OPTION;\n",
+            else => " WITH CASCADED CHECK OPTION;\n",
+        });
     }
 
     /// Without its rows: `writeRefresh` is for these.
@@ -1107,7 +1157,7 @@ pub const Dump = struct {
         if (!std.mem.eql(u8, kind, "t")) return error.InvalidSchemaData;
         if (entry.value.len != 2) return error.InvalidSchemaData;
         const table, const grantee = try splitName(names);
-        if (temporary.isName(table)) return;
+        if (temporary.isName(table) or self.broken_views.contains(table)) return;
         const privileges = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "ALL" };
         const bits: std.bit_set.IntegerBitSet(8) = .{ .mask = entry.value[0] };
         try self.out.writeAll("GRANT ");
@@ -1160,7 +1210,7 @@ pub const Dump = struct {
             try self.out.writeAll("\n");
             const has_target = try self.db.catalog.tableExists(trigger.table) or
                 try self.db.catalog.viewExists(trigger.table);
-            if (!has_target) {
+            if (!has_target or self.broken_views.contains(trigger.table)) {
                 // DROP TABLE of an earlier version kept them.
                 try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
                 continue;
@@ -1815,9 +1865,9 @@ test "a dump makes everything beside the tables again" {
         \\CREATE TABLE seen (what TEXT);
         \\CREATE TABLE guarded (id INTEGER, owner TEXT);
         \\INSERT INTO guarded VALUES (1, 'me'), (2, 'you');
-        \\CREATE VIEW a_view AS SELECT * FROM z_view;
         \\CREATE VIEW z_view (n, m) AS SELECT id, owner FROM guarded WHERE id > 0 -- the end
         \\;
+        \\CREATE VIEW a_view AS SELECT * FROM z_view;
         \\CREATE POLICY mine ON guarded FOR SELECT USING (owner = 'me');
         \\CREATE POLICY no_you ON guarded AS RESTRICTIVE FOR INSERT WITH CHECK (owner <> 'you');
         \\ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;

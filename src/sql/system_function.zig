@@ -1045,10 +1045,14 @@ const Call = struct {
     fn columnComment(self: *Call) EvalError!Value {
         const found = self.snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
         const place = self.numberAt(1);
-        if (found.kind != .table) return .null_value;
-        const columns = found.kind.table.columns;
-        if (place == 0 or place > columns.len) return .null_value;
-        return self.comment(self.numberAt(0), columns[place - 1].name);
+        const name = switch (found.kind) {
+            inline .table, .view => |own_kind| own: {
+                if (place == 0 or place > own_kind.columns.len) return .null_value;
+                break :own own_kind.columns[place - 1].name;
+            },
+            else => return .null_value,
+        };
+        return self.comment(self.numberAt(0), name);
     }
 
     fn size(self: *Call, part: @FieldType(Kind, "size")) EvalError!Value {

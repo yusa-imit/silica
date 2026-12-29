@@ -120,17 +120,14 @@ test "a REFRESH that fails leaves the rows as they were" {
     var session: Session = try .init(&.{
         "CREATE TABLE t (id INTEGER, n INTEGER)",
         "INSERT INTO t VALUES (1, 10)",
-        "CREATE MATERIALIZED VIEW named AS SELECT id, n FROM t",
-        "CREATE MATERIALIZED VIEW whole AS SELECT * FROM t",
-        "INSERT INTO t VALUES (2, 20)",
-        "ALTER TABLE t ADD COLUMN z INTEGER",
+        "CREATE MATERIALIZED VIEW m AS SELECT id, 100 / n AS part FROM t",
+        "INSERT INTO t VALUES (2, 20), (3, 0)",
     });
     defer session.deinit();
-    try session.expectError(error.AnalysisError, "REFRESH MATERIALIZED VIEW whole");
-    try session.expect("SELECT * FROM whole", "1|10");
-    try session.run("ALTER TABLE t DROP COLUMN n");
-    try session.expectError(error.AnalysisError, "REFRESH MATERIALIZED VIEW named");
-    try session.run("ALTER TABLE t RENAME TO gone");
-    try session.expectError(error.AnalysisError, "REFRESH MATERIALIZED VIEW named");
-    try session.expect("SELECT * FROM named", "1|10");
+    const failure = try session.failureOf("REFRESH MATERIALIZED VIEW m");
+    try testing.expectEqualStrings("22012", failure.sqlstate);
+    try session.expect("SELECT * FROM m", "1|10");
+    try session.run("DELETE FROM t WHERE n = 0");
+    try session.run("REFRESH MATERIALIZED VIEW m");
+    try session.expect("SELECT * FROM m ORDER BY id", "1|10;2|5");
 }

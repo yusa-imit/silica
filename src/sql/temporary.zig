@@ -199,6 +199,12 @@ pub fn leave(db: *Database) void {
     result.close(db.allocator);
 }
 
+/// Refuses SET SCHEMA into a temporary schema or out of one.
+pub fn checkMove(db: *Database, old_name: []const u8, new_name: []const u8) EngineError!void {
+    if (!isName(old_name) and !isName(new_name)) return;
+    return db.refuse("0A000", "", "cannot move objects into or out of temporary schemas", .{});
+}
+
 // ── ON COMMIT ──
 
 /// Notes what CREATE TABLE says about the end of the transactions.

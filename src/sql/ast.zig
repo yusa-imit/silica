@@ -270,6 +270,8 @@ pub const TableRef = union(enum) {
         column_names: []const []const u8 = &.{},
         /// Whether there has to be a name for each column: `SET (a, b) = (SELECT ...)`.
         names_all: bool = false,
+        /// Whether it is nothing but a table with other names: `FROM t AS q (a, b)`.
+        is_table: bool = false,
     },
     /// Table function call: func(args...) with optional alias. As in PostgreSQL, the arguments can
     /// read the tables before it, with and without the word LATERAL.
@@ -1748,10 +1750,11 @@ pub const RefreshStmt = struct {
     has_data: bool = true,
 };
 
+/// ALTER TABLE, which is for views too, ALTER VIEW and ALTER MATERIALIZED VIEW.
 pub const AlterTableStmt = struct {
     table_name: []const u8,
-    /// Whether it says MATERIALIZED VIEW.
-    is_of_view: bool = false,
+    /// What the statement calls it.
+    kind: enum { table, view, materialized_view } = .table,
     if_exists: bool = false,
     actions: []const AlterTableAction,
 };

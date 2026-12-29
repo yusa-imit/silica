@@ -37,6 +37,8 @@ const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
 const trigger = @import("trigger.zig");
 const Value = executor.Value;
+const view = @import("view.zig");
+const view_text = @import("view_text.zig");
 
 /// All actions are done, or none.
 pub fn execute(
@@ -44,14 +46,18 @@ pub fn execute(
     arena: *ast.AstArena,
     stmt: *const ast.AlterTableStmt,
 ) EngineError!void {
-    if (stmt.if_exists) {
-        const is_there = db.catalog.tableExists(stmt.table_name) catch |err|
-            return Database.catalogError(err);
-        if (!is_there) return schema.tellMissing(db, "relation", stmt.table_name);
+    const kind = try relation.kindOf(db, stmt.table_name);
+    if (stmt.if_exists and kind == null) {
+        return schema.tellMissing(db, "relation", stmt.table_name);
     }
-    if (stmt.is_of_view) {
-        try relation.checkNamed(db, stmt.table_name, .@"materialized view");
+    switch (stmt.kind) {
+        .table => {},
+        .view => try relation.checkNamed(db, stmt.table_name, .view),
+        .materialized_view => {
+            try relation.checkNamed(db, stmt.table_name, .@"materialized view");
+        },
     }
+    if (kind == .view) return view.alter(db, arena, stmt);
     try db.current_txn.?.deferred.checkTable(db, stmt.table_name);
     const actions = try arena.allocator().dupe(ast.AlterTableAction, stmt.actions);
     std.mem.sort(ast.AlterTableAction, actions, stmt, comesBefore);
@@ -59,7 +65,9 @@ pub fn execute(
     while (rest.len > 0) {
         const table = try db.openTable(stmt.table_name);
         defer table.deinit(db.allocator);
-        if (table.isView()) try materialized_view.checkAction(db, &table, &rest[0]);
+        if (table.isView()) {
+            try materialized_view.checkAction(db, table.name, .@"materialized view", &rest[0]);
+        }
         // The rows that the action before this one wrote are there too.
         try db.advanceStatement();
         const count = countOfNewTypes(rest);
@@ -160,7 +168,7 @@ fn alterTable(
         .rename_constraint => |*names| constraint_mod.rename(db, gpa, table, names),
         .drop_column => |*dropped| dropColumn(db, arena, table, dropped),
         .rename_column => |*names| renameColumn(db, arena, table, names),
-        .rename_to => |name| renameTable(db, gpa, table, name),
+        .rename_to => |name| renameTable(db, arena, table, name),
         .set_schema => |name| moveTable(db, arena, table, name),
         .alter_column => |*alter| alterColumn(db, arena, table, alter.col_name, alter.action),
         .row_security => |change| setRowSecurity(db, table.name, change),
@@ -199,6 +207,7 @@ fn addColumn(
         return if (!if_not_exists) db.columnExists(table.name, definition.name);
     }
     const gpa = arena.allocator();
+    try view_text.settleReaders(db, arena, table.name);
     try sequence.checkColumn(db, table.name, definition);
     const index: u16 = @intCast(table.columns.len);
     const columns =
@@ -293,11 +302,8 @@ pub fn dropColumn(
     }
     const gpa = arena.allocator();
     const naming = try foreign_key.namingOf(db, gpa, table, name);
+    try relation.dropUsersOf(db, arena, table.name, name, naming, part.cascade);
     if (naming.len > 0) {
-        const args = .{ name, table.name };
-        const column = try std.fmt.allocPrint(gpa, "column {s} of table {s}", args);
-        if (!part.cascade) return relation.refusePart(db, gpa, name, column, column, naming);
-        try constraint_mod.dropAll(db, gpa, naming);
         const again = try db.openTable(table.name);
         defer again.deinit(db.allocator);
         return dropColumn(db, arena, &again, part);
@@ -666,6 +672,15 @@ fn setType(
         return err;
     }
     try checkRules(db, arena, table.name, name, .conditions);
+    const readers = try view_text.readersOf(db, arena, table.name, name, .its_values);
+    if (readers.len > 0) {
+        const text = "cannot alter type of a column used by a view or rule";
+        const err = db.refuse("0A000", name, text, .{});
+        const detail = "rule _RETURN on {t} {f} depends on column \"{s}\"";
+        const reader = &readers[0];
+        db.detail.explain(detail, .{ reader.kind, schema.shown(reader.name), name });
+        return err;
+    }
 
     const type_text = try dump.typeText(gpa, to);
     var using: ?*const ast.Expr = null;
@@ -895,14 +910,16 @@ fn renameColumn(
 ) EngineError!void {
     const old_name = names.old_name;
     const new_name = names.new_name;
-    const renamed = table.columnIndex(old_name) orelse
-        return db.noColumn(table.name, old_name);
+    const renamed = table.columnIndex(old_name) orelse return noColumnToRename(db, old_name);
     if (table.columnIndex(new_name)) |other| {
         if (other != renamed) return db.columnExists(table.name, new_name);
     }
     try checkRules(db, arena, table.name, old_name, .all);
 
     const gpa = arena.allocator();
+    const own_names = try namesOf(gpa, table.columns);
+    const texts: view_text.Renaming =
+        try .ofColumn(db, arena, table.name, table.columns[renamed].name, new_name, own_names);
     const columns = try gpa.dupe(ColumnInfo, table.columns);
     columns[renamed].name = new_name;
     for (columns) |*column| {
@@ -946,6 +963,12 @@ fn renameColumn(
         .{ .table = table.name, .column = new_name },
     );
     try foreign_key.renameColumn(db, gpa, table, old_name, new_name);
+    try texts.finish();
+}
+
+/// PostgreSQL does not name the table here.
+pub fn noColumnToRename(db: *Database, name: []const u8) EngineError {
+    return db.fail(EngineError.ColumnNotFound, name, "column \"{s}\" does not exist", .{name});
 }
 
 fn storeRenamedColumn(
@@ -966,17 +989,10 @@ fn moveTable(
     table: *const TableInfo,
     new_name: []const u8,
 ) EngineError!void {
-    if (temporary.isName(table.name) or temporary.isName(new_name)) {
-        const text = "cannot move objects into or out of temporary schemas";
-        return db.refuse("0A000", "", text, .{});
-    }
+    try temporary.checkMove(db, table.name, new_name);
     if (std.mem.eql(u8, table.name, new_name)) return;
     const gpa = arena.allocator();
     if (try constraint_mod.isRelation(db, new_name)) return schema.isTaken(db, new_name);
-    if (try relation.readerOf(db, arena, table.name)) |view| {
-        const text = "the view \"{s}\" reads \"{s}\", drop it first";
-        return db.refuse("0A000", "", text, .{ view, table.name });
-    }
     const indexes = try gpa.dupe(catalog.IndexInfo, table.indexes);
     for (indexes) |*index| {
         const own = schema.ownName(index.index_name);
@@ -988,7 +1004,7 @@ fn moveTable(
     for (table.columns) |*column| {
         if (column.flags.autoincrement) _ = try sequence.nameOf(db, gpa, table, column);
     }
-    try renameTable(db, gpa, table, new_name);
+    try renameTable(db, arena, table, new_name);
     var moved = try db.openTable(new_name);
     defer moved.deinit(db.allocator);
     for (table.indexes, indexes) |*old, *new| {
@@ -1003,25 +1019,21 @@ fn moveTable(
 
 fn renameTable(
     db: *Database,
-    gpa: Allocator,
+    arena: *ast.AstArena,
     table: *const TableInfo,
     new_name: []const u8,
 ) EngineError!void {
+    const gpa = arena.allocator();
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
     try enum_type.checkTableName(db, new_name);
-    // Triggers and policies name their table. Without them, the table would lose its rules.
-    const has_rules = db.catalog.hasRules(gpa, table.name) catch |err|
-        return Database.catalogError(err);
-    if (has_rules) {
-        const text = "\"{s}\" has a trigger or a policy, drop them first";
-        return db.refuse("2BP01", "", text, .{table.name});
-    }
+    try relation.checkRules(db, gpa, table.name);
     const functions = try relation.functionsOf(db, gpa, table.name);
     if (functions.len > 0) {
         const text = "the function \"{s}\" gives rows of \"{s}\", drop it first";
         return db.refuse("2BP01", "", text, .{ functions[0], table.name });
     }
 
+    const texts: view_text.Renaming = try .ofTable(db, arena, table.name, new_name);
     db.catalog.renameTable(table.name, new_name) catch |err| return Database.catalogError(err);
     try sequence.renameOwner(
         db,
@@ -1030,4 +1042,5 @@ fn renameTable(
         .{ .table = new_name, .column = "" },
     );
     try foreign_key.renameTable(db, gpa, table, new_name);
+    try texts.finish();
 }

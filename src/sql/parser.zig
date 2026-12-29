@@ -115,13 +115,57 @@ pub const Parser = struct {
     /// The name of a sequence with its schema, in place of the text at `start`.
     placed_text: ?struct { start: u32, text: []const u8 } = null,
 
-    /// Where a text has the names of types that CREATE TYPE has made, and its string literals. The
-    /// parser can read a part of the text twice.
+    /// Where a text has the names of types that CREATE TYPE has made, its string literals, and the
+    /// names of tables and columns. The parser can read a part of the text twice.
     pub const Parts = struct {
         gpa: Allocator,
         types: std.ArrayList(Part) = .empty,
         literals: std.ArrayList(Part) = .empty,
+        /// The names of columns in expressions, without the table before them.
+        columns: std.ArrayList(Part) = .empty,
+        tables: std.ArrayList(TablePart) = .empty,
+        stars: std.ArrayList(StarPart) = .empty,
+        outputs: std.ArrayList(OutputPart) = .empty,
+        naturals: std.ArrayList(NaturalPart) = .empty,
     };
+
+    /// A table in FROM.
+    pub const TablePart = struct {
+        /// The name in `ast.TableRef`, which has the same slice.
+        name: []const u8,
+        /// The name, with the schema before it.
+        token: Token,
+        /// Where the alias ends, with the names that it gives to the columns. The same as `token`
+        /// if there is none.
+        last: Token,
+        /// How many of the columns the alias gives another name.
+        named_count: usize,
+
+        pub fn hasAlias(self: *const TablePart) bool {
+            return self.last.start != self.token.start;
+        }
+    };
+
+    /// The star of `*`, `t.*`, or TABLE itself in `TABLE t`.
+    pub const StarPart = struct {
+        /// The list of the query, and which of its items it is.
+        items: []const ast.ResultColumn,
+        place: usize,
+        token: Token,
+        is_table: bool = false,
+    };
+
+    /// NATURAL JOIN.
+    pub const NaturalPart = struct {
+        /// The table behind it, and its last token.
+        table: *const ast.TableRef,
+        end: Token,
+        /// NATURAL, up to the next word.
+        word: Token,
+    };
+
+    /// A column of a query without AS, by the last token of its expression.
+    pub const OutputPart = struct { value: *const ast.Expr, token: Token };
 
     pub const Part = struct {
         /// The name, or what the literal stands for. An expression has the same slice.
@@ -972,13 +1016,23 @@ pub const Parser = struct {
             .values_table = .{ .rows = try self.parseRows(), .alias = values_name },
         }));
         if (self.match(.kw_table)) {
+            const word = self.tokens[self.pos - 1];
+            const start = self.peek();
             const is_in_schema = self.checkAhead(.dot, 1);
             const table = try self.expectReadable();
-            return self.rowsOf(try self.arena.create(ast.TableRef, .{ .table_name = .{
+            try self.noteTable(table.name, start, self.tokens[self.pos - 1], &.{});
+            const ref = try self.arena.create(ast.TableRef, .{ .table_name = .{
                 .is_in_schema = is_in_schema,
                 .name = table.name,
                 .alias = table.alias,
-            } }));
+            } });
+            const stmt = try self.rowsOf(ref);
+            if (self.parts) |parts| {
+                const star: StarPart =
+                    .{ .items = stmt.columns, .place = 0, .token = word, .is_table = true };
+                try parts.stars.append(parts.gpa, star);
+            }
+            return stmt;
         }
         return self.parseSelectBody(.{});
     }
@@ -1005,6 +1059,11 @@ pub const Parser = struct {
             stmt.order_by.len == 0 and stmt.limit == null and stmt.offset == null and
             stmt.locking_clauses.len == 0;
         return if (is_plain) stmt else self.asRows(stmt);
+    }
+
+    /// Whether the name is one of `unnamed`, which no statement can say.
+    pub fn isUnnamed(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "unnamed_subquery");
     }
 
     /// A name for a query in FROM that has none. The first one is as in PostgreSQL.
@@ -1464,8 +1523,10 @@ pub const Parser = struct {
     fn parseResultColumns(self: *Parser) Error![]const ast.ResultColumn {
         const a = self.alloc();
         var cols = std.ArrayListUnmanaged(ast.ResultColumn).empty;
+        const stars_start = if (self.parts) |parts| parts.stars.items.len else 0;
         while (true) {
             const column = try self.parseResultColumn();
+            try self.noteOutput(&column, cols.items.len);
             if (column == .expr and column.expr.value.* == .field and
                 std.mem.eql(u8, column.expr.value.field.name, "*"))
             {
@@ -1473,7 +1534,47 @@ pub const Parser = struct {
             } else cols.append(a, column) catch return error.OutOfMemory;
             if (!self.match(.comma)) break;
         }
-        return cols.toOwnedSlice(a) catch return error.OutOfMemory;
+        const items = cols.toOwnedSlice(a) catch return error.OutOfMemory;
+        // Those of queries inside of this list have theirs already.
+        if (self.parts) |parts| for (parts.stars.items[stars_start..]) |*star| {
+            if (star.items.len == 0) star.items = items;
+        };
+        return items;
+    }
+
+    /// `column` ends before the next token, and gets the place in its list.
+    fn noteOutput(self: *Parser, column: *const ast.ResultColumn, place: usize) Error!void {
+        const parts = self.parts orelse return;
+        const token = self.tokens[self.pos - 1];
+        switch (column.*) {
+            .all_columns, .table_all_columns => {
+                const star: StarPart = .{ .items = &.{}, .place = place, .token = token };
+                try parts.stars.append(parts.gpa, star);
+            },
+            .expr => |*own| if (own.alias == null) {
+                try parts.outputs.append(parts.gpa, .{ .value = own.value, .token = token });
+            },
+        }
+    }
+
+    /// `start` is the first token of the name.
+    fn noteTable(
+        self: *Parser,
+        name: []const u8,
+        start: Token,
+        end: Token,
+        alias: *const TableAlias,
+    ) Error!void {
+        const parts = self.parts orelse return;
+        var token = start;
+        token.len = end.start + end.len - start.start;
+        const last = self.tokens[self.pos - 1];
+        try parts.tables.append(parts.gpa, .{
+            .name = name,
+            .token = token,
+            .last = if (last.start != end.start) last else token,
+            .named_count = alias.column_names.len,
+        });
     }
 
     fn parseResultColumn(self: *Parser) Error!ast.ResultColumn {
@@ -1730,7 +1831,9 @@ pub const Parser = struct {
             return func_ref;
         }
 
+        const end = self.tokens[self.pos - 1];
         const alias = try self.parseTableAlias();
+        try self.noteTable(table.name, start, end, &alias);
 
         var tablesample: ?ast.TableSample = null;
         if (self.match(.kw_tablesample)) {
@@ -1750,6 +1853,7 @@ pub const Parser = struct {
                 .select = try self.arena.create(ast.SelectStmt, try self.rowsOf(table_ref)),
                 .alias = alias.name.?,
                 .column_names = alias.column_names,
+                .is_table = true,
             } });
         }
 
@@ -2135,7 +2239,9 @@ pub const Parser = struct {
 
     fn parseJoin(self: *Parser) Error!ast.JoinClause {
         var join_type: ast.JoinType = .inner;
+        var word = self.peek();
         const is_natural = self.match(.kw_natural);
+        word.len = self.peek().start - word.start;
 
         if (self.match(.kw_inner)) {
             join_type = .inner;
@@ -2159,6 +2265,10 @@ pub const Parser = struct {
         var using: ?ast.Using = null;
         if (is_natural) {
             using = .{ .columns = null };
+            if (self.parts) |parts| {
+                const end = self.tokens[self.pos - 1];
+                try parts.naturals.append(parts.gpa, .{ .table = table, .end = end, .word = word });
+            }
         } else if (self.match(.kw_on)) {
             on_condition = try self.parseExpr(0);
         } else if (join_type != .cross) {
@@ -3865,14 +3975,14 @@ pub const Parser = struct {
         _ = try self.expect(.kw_alter);
         if (self.check(.kw_trigger)) return .{ .alter_trigger = try self.parseAlterTrigger() };
         if (self.check(.kw_role)) return .{ .alter_role = try self.parseAlterRole() };
-        if (self.match(.kw_table)) return self.parseAlterTable(false);
+        if (self.match(.kw_table)) return self.parseAlterTable(.table);
         if (self.match(.kw_materialized)) {
             _ = try self.expect(.kw_view);
-            return self.parseAlterTable(true);
+            return self.parseAlterTable(.materialized_view);
         }
         if (self.matchWord("sequence")) return self.parseAlterSequence();
         if (self.match(.kw_index)) return self.parseAlterIndex();
-        if (self.match(.kw_view)) return self.parseNewOwner(.view);
+        if (self.match(.kw_view)) return self.parseAlterTable(.view);
         if (self.match(.kw_function)) return self.parseNewOwner(.function);
         if (self.matchWord("procedure")) return self.parseNewOwner(.procedure);
         if (self.matchWord("routine")) return self.parseNewOwner(.routine);
@@ -4699,7 +4809,10 @@ pub const Parser = struct {
     }
 
     /// Behind ALTER TABLE or ALTER MATERIALIZED VIEW.
-    fn parseAlterTable(self: *Parser, is_of_view: bool) Error!ast.Stmt {
+    fn parseAlterTable(
+        self: *Parser,
+        kind: @FieldType(ast.AlterTableStmt, "kind"),
+    ) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
         const table_name = try self.expectOnly();
         self.row_table = table_name;
@@ -4712,13 +4825,17 @@ pub const Parser = struct {
         }
         // That can be a view or a sequence.
         if (actions.items.len == 1 and actions.items[0] == .owner) {
-            const kind: ast.AlterOwnerStmt.Kind = if (is_of_view) .materialized_view else .table;
-            const name = table_name;
-            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+            return .{ .alter_owner = .{
+                .kind = switch (kind) {
+                    inline else => |own| @field(ast.AlterOwnerStmt.Kind, @tagName(own)),
+                },
+                .name = table_name,
+                .if_exists = if_exists,
+            } };
         }
         return .{ .alter_table = .{
             .table_name = table_name,
-            .is_of_view = is_of_view,
+            .kind = kind,
             .if_exists = if_exists,
             .actions = actions.items,
         } };
@@ -6969,6 +7086,7 @@ pub const Parser = struct {
         const inner = rewrite.bare(row);
         const start = self.advance();
         const name = try self.expectMember();
+        try self.noteColumn(name);
         if (inner.* == .column_ref and inner.column_ref.prefix == null) {
             return self.arena.create(ast.Expr, .{ .column_ref = .{
                 .prefix = inner.column_ref.name,
@@ -6995,7 +7113,15 @@ pub const Parser = struct {
                 return self.arena.create(ast.Expr, call);
             }
         }
+        try self.noteColumn(column.name);
         return self.arena.create(ast.Expr, .{ .column_ref = column });
+    }
+
+    /// The name has just been read.
+    fn noteColumn(self: *Parser, name: []const u8) Error!void {
+        const parts = self.parts orelse return;
+        const token = self.tokens[self.pos - 1];
+        try parts.columns.append(parts.gpa, .{ .text = name, .token = token });
     }
 
     /// What comes behind the point in `table.column` and `table.*`.
