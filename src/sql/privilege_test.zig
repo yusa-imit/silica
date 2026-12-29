@@ -266,6 +266,34 @@ test "the sessions of others" {
     try first.db.checkSuperuser("change the group");
 }
 
+test "a function with SECURITY DEFINER stays the one of its owner" {
+    var session: Session = try .init(&.{
+        "CREATE ROLE owner",
+        "CREATE ROLE app",
+        "CREATE FUNCTION own(q TEXT) RETURNS TEXT LANGUAGE plpgsql SECURITY DEFINER AS " ++
+            "'BEGIN EXECUTE q; RETURN current_user || '' '' || session_user; END'",
+        "ALTER FUNCTION own OWNER TO owner",
+        "CREATE FUNCTION become() RETURNS INTEGER LANGUAGE plpgsql AS " ++
+            "'BEGIN SET ROLE app; RETURN 1; END'",
+        "CREATE MATERIALIZED VIEW other AS SELECT become() AS n WITH NO DATA",
+        "SET ROLE app",
+    });
+    defer session.deinit();
+    try session.expect("SELECT own('SELECT 1'), current_user", "owner silica|app");
+    const within = "cannot set parameter \"role\" within security-";
+    const taken = within ++ "definer function";
+    try expectDenied(&session, taken, "", "SELECT own('SET ROLE app')");
+    try expectDenied(&session, taken, "", "SELECT own('RESET ROLE')");
+    try expectDenied(&session, taken, "", "SELECT own('SET LOCAL ROLE none')");
+    const user = "cannot set parameter \"session_authorization\" within security-definer function";
+    try expectDenied(&session, user, "", "SELECT own('RESET SESSION AUTHORIZATION')");
+    try session.expect("SELECT current_user", "app");
+    try session.run("RESET ROLE");
+    const refresh = "REFRESH MATERIALIZED VIEW other";
+    try expectDenied(&session, within ++ "restricted operation", "", refresh);
+    try session.expect("SELECT current_user", "silica");
+}
+
 test "what differs from PostgreSQL when privileges are checked" {
     var session: Session = try .init(&.{
         "CREATE ROLE app CREATEROLE",

@@ -5537,6 +5537,7 @@ pub const Parser = struct {
             .volatility = options.volatility orelse .vol,
             .is_strict = options.is_strict orelse false,
             .search_path = options.search_path,
+            .is_definer = options.is_definer orelse false,
             .or_replace = is_replacing,
             .is_procedure = is_procedure,
         };
@@ -5810,6 +5811,7 @@ pub const Parser = struct {
         volatility: ?ast.FunctionVolatility = null,
         is_strict: ?bool = null,
         search_path: ?[]const u8 = null,
+        is_definer: ?bool = null,
     };
 
     /// One of what can stand behind RETURNS in any order. Returns whether there was one.
@@ -5855,6 +5857,13 @@ pub const Parser = struct {
             if (!self.match(.kw_to)) _ = try self.expect(.equals);
             const path = try self.parseNameValues();
             if (path) |text| try self.setOption(start, &options.search_path, text);
+        } else if (self.checkWord("security") or self.checkWord("external")) {
+            _ = self.matchWord("external");
+            if (!self.matchWord("security")) return self.failWith("expected SECURITY");
+            const is_definer = self.matchWord("definer");
+            if (!is_definer and !self.matchWord("invoker"))
+                return self.failWith("expected INVOKER or DEFINER");
+            try self.setOption(start, &options.is_definer, is_definer);
         } else return self.parseFunctionHint();
         return true;
     }
@@ -5872,7 +5881,6 @@ pub const Parser = struct {
 
     /// What a function says about how it runs, and which changes nothing here.
     fn parseFunctionHint(self: *Parser) Error!bool {
-        const start = self.peek();
         if (self.matchWord("cost") or self.matchWord("rows")) {
             _ = try self.parseExpr(0);
         } else if (self.matchWord("parallel")) {
@@ -5881,13 +5889,6 @@ pub const Parser = struct {
             if (!is_known) return self.failWith("expected SAFE, UNSAFE or RESTRICTED");
         } else if (self.matchWord("leakproof") or self.matchWords(&.{ "not", "leakproof" })) {
             // Nothing asks for it.
-        } else if (self.checkWord("security") or self.checkWord("external")) {
-            _ = self.matchWord("external");
-            if (!self.matchWord("security")) return self.failWith("expected SECURITY");
-            if (self.matchWord("definer")) {
-                return self.refuse(start, not_supported, "SECURITY DEFINER is not supported", .{});
-            }
-            if (!self.matchWord("invoker")) return self.failWith("expected INVOKER or DEFINER");
         } else return false;
         return true;
     }

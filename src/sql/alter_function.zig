@@ -67,6 +67,7 @@ pub fn parseAction(
     _ = parser.match(.kw_restrict);
     change.volatility = options.volatility;
     change.is_strict = options.is_strict;
+    change.is_definer = options.is_definer;
     return .{ .change = change };
 }
 
@@ -92,6 +93,7 @@ pub fn execute(
             var changed = function.*;
             if (change.volatility) |volatility| changed.volatility = volatility;
             if (change.is_strict) |is_strict| changed.is_strict = is_strict;
+            if (change.is_definer) |is_definer| changed.is_definer = is_definer;
             switch (change.path) {
                 .same => {},
                 .none => changed.path = null,

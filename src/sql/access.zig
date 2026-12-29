@@ -41,7 +41,7 @@ pub const Access = struct {
     statement: std.heap.ArenaAllocator,
     /// By their names. Null for one that may do everything.
     askers: std.StringHashMapUnmanaged(?Asker) = .empty,
-    /// The functions that the user of the session may call.
+    /// The functions that a role may call: `role \x00 function`.
     functions: std.StringHashMapUnmanaged(void) = .empty,
     /// Owns `approved`.
     arena: std.heap.ArenaAllocator,
@@ -72,14 +72,25 @@ pub const Access = struct {
 
     fn approve(self: *Access, name: []const u8, table: []const u8) Allocator.Error!void {
         const arena = self.arena.allocator();
-        const key = try std.mem.concat(arena, u8, &.{ name, "\x00", table });
-        try self.approved.put(arena, key, {});
+        try self.approved.put(arena, try keyFor(arena, name, table), {});
     }
 
     fn isApproved(self: *const Access, name: []const u8, table: []const u8) bool {
+        return has(&self.approved, name, table);
+    }
+
+    fn keyFor(arena: Allocator, name: []const u8, thing: []const u8) Allocator.Error![]const u8 {
+        return std.mem.concat(arena, u8, &.{ name, "\x00", thing });
+    }
+
+    fn has(
+        known: *const std.StringHashMapUnmanaged(void),
+        name: []const u8,
+        thing: []const u8,
+    ) bool {
         var buffer: [1024]u8 = undefined;
-        const key = std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ name, table }) catch return false;
-        return self.approved.contains(key);
+        const key = std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ name, thing }) catch return false;
+        return known.contains(key);
     }
 };
 
@@ -313,13 +324,14 @@ pub fn mayShow(
 /// one who reads it.
 pub fn checkExecute(db: *Database, function: *const StoredFunction) EngineError!void {
     const asker = try Asker.ofRole(db, db.catalog.user.current) orelse return;
-    if (db.access.functions.contains(function.name)) return;
+    if (Access.has(&db.access.functions, asker.name, function.name)) return;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     const place: Place = .{ .kind = .function, .name = function.name };
     if (!try asker.has(db, arena.allocator(), &place, .execute)) return denied(db, &place);
     const statement = db.access.statement.allocator();
-    try db.access.functions.put(statement, try statement.dupe(u8, function.name), {});
+    const key = try Access.keyFor(statement, asker.name, function.name);
+    try db.access.functions.put(statement, key, {});
 }
 
 /// Whether the user of the session may use a sequence for one of `any`.

@@ -26,6 +26,7 @@ const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
 const settings = @import("../config/parameters.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const Counter = system_catalog.Counter;
@@ -1144,6 +1145,7 @@ const Rows = struct {
             .procost = 100.0,
             .prorows = @as(f64, if (has_rows) 1000 else 0),
             .prokind = if (info.is_procedure) "p" else "f",
+            .prosecdef = info.is_definer,
             .proisstrict = info.is_strict,
             .proretset = has_rows,
             .provolatile = switch (info.volatility) {
@@ -1175,8 +1177,16 @@ const Rows = struct {
             .proargmodes = if (has_modes) @as(?[]const []const u8, modes) else null,
             .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
             .prosrc = info.body,
+            .proconfig = if (info.path == null) null else try self.settingsOf(info),
             .proacl = try self.privilegesOf(.function, "", info.name),
         });
+    }
+
+    /// The settings of its own that a function has.
+    fn settingsOf(self: *Rows, function: *const StoredFunction) ![]const []const u8 {
+        const gpa = self.arena;
+        const setting = try std.mem.concat(gpa, u8, &.{ "search_path=", function.path_text });
+        return gpa.dupe([]const u8, &.{setting});
     }
 
     fn addTriggers(self: *Rows) !void {

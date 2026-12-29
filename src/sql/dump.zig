@@ -1155,6 +1155,7 @@ pub const Dump = struct {
             .vol => " VOLATILE",
         });
         if (function.is_strict) try self.out.writeAll(" STRICT");
+        if (function.is_definer) try self.out.writeAll(" SECURITY DEFINER");
         if (function.path != null) try self.writePath(function.path_text);
         try self.out.writeAll(" AS ");
         // The names in the text of another language are not those of a statement.
@@ -2204,7 +2205,8 @@ test "a dump makes schemas and what is in them again" {
         \\CREATE FUNCTION app.same(x app.mood) RETURNS app.mood LANGUAGE sql AS 'SELECT x';
         \\CREATE FUNCTION app.everyone() RETURNS SETOF app.users LANGUAGE sql
         \\  AS 'SELECT * FROM app.users';
-        \\CREATE FUNCTION app.note() RETURNS trigger LANGUAGE plpgsql SET search_path TO app, public
+        \\CREATE FUNCTION app.note() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+        \\  SET search_path TO app, public
         \\  AS $$BEGIN RETURN new; END$$;
         \\CREATE TRIGGER note BEFORE INSERT ON app.users FOR EACH ROW EXECUTE FUNCTION app.note();
         \\CREATE POLICY some ON app.posts USING (n > 0);

@@ -93,6 +93,8 @@ fn fill(
     const found = db.catalog.viewQuery(arena, table.name) catch |err|
         return Database.catalogError(err);
     const query = found orelse return EngineError.StorageError;
+    const outer = try db.enterOwner(table.name);
+    defer db.leaveCall(outer);
     // Its tables can have changed since then.
     try db.checkStatement(.{ .select = query.* });
     const rows = if (has_data)

@@ -2950,6 +2950,8 @@ CREATE [OR REPLACE] FUNCTION function_name(
 [LANGUAGE {sql | plpgsql}]
 [IMMUTABLE | STABLE | VOLATILE]
 [STRICT]
+[SECURITY {INVOKER | DEFINER}]
+[SET search_path = schema_name, ...]
 AS 'body';
 ```
 
@@ -2967,7 +2969,9 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - A type can be `table.column%TYPE`, and behind RETURNS the name of a table, for a row of it. `record` is a row
   of any kind.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
-- `SECURITY DEFINER` and several functions with one name are not supported yet.
+- `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
+  it. `SET search_path` gives it a path of its own.
+- Several functions with one name are not supported yet.
 
 #### In SQL
 
@@ -3132,15 +3136,15 @@ COMMIT and ROLLBACK can stand in the block, as in a procedure.
 ```text
 ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
     RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name |
-    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT]
+    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT] [SECURITY {INVOKER | DEFINER}]
     [SET search_path = schema_name, ... | RESET search_path | RESET ALL]
 };
 ```
 
 - A view, a DEFAULT, a CHECK, an index and a trigger go on calling a function with another name or schema. The body of
   another function has only the text that somebody wrote, so it asks for the old name.
-- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. `SECURITY DEFINER`, settings other
-  than `search_path` and `DEPENDS ON EXTENSION` are errors.
+- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. Settings other than
+  `search_path` and `DEPENDS ON EXTENSION` are errors.
 
 ### DROP FUNCTION
 
@@ -3463,14 +3467,17 @@ table orders`, with the SQLSTATE 42501.
 | Connect | `CONNECT` on the database, which everybody has at first |
 
 - A view reads its tables with the privileges of its owner, and a function works with those of whoever calls it. So a
-  view can show some columns and rows of a table that the user cannot read.
+  view can show some columns and rows of a table that the user cannot read. A function can do more than whoever calls it
+  if it has `SECURITY DEFINER`: then it works with the privileges of its owner, who is the `current_user` in it.
+  Take `EXECUTE` from `PUBLIC` if not everybody may call it, and give it a `SET search_path` of its own.
+- The functions in a materialized view and in an index work with the privileges of the owner of the table, whoever says
+  REFRESH or REINDEX.
 - A foreign key looks at the other table and changes its rows whatever the user may do there. The function of a trigger
   works with the privileges of whoever writes the row.
 - An error does not show the values of a row that the user could not read.
 
 What differs from PostgreSQL:
 
-- `SECURITY DEFINER` is not supported.
 - Nobody notes who has given a privilege. So only the owner and a superuser can revoke one, and not somebody who has it
   `WITH GRANT OPTION`. In a list, all come from the owner.
 - Whoever makes a role is a full member of it, and not only somebody who can hand it on.

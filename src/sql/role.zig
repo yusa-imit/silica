@@ -559,6 +559,12 @@ pub fn parseSetting(parser: *Parser, is_local: bool) Error!?ast.SetStmt {
 pub fn checkSetting(db: *Database, setting: []const u8, value: []const u8) EngineError!void {
     const is_role = std.ascii.eqlIgnoreCase(setting, "role");
     if (!is_role and !std.ascii.eqlIgnoreCase(setting, "session_authorization")) return;
+    if (db.definer) |definer| {
+        const name = if (is_role) "role" else "session_authorization";
+        const where = if (definer.is_function) "definer function" else "restricted operation";
+        const text = "cannot set parameter \"{s}\" within security-{s}";
+        return access.refuse(db, name, text, .{ name, where });
+    }
     if (is_role and std.mem.eql(u8, value, "none")) return;
     const user = if (is_role)
         db.catalog.user.session

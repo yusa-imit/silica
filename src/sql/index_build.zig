@@ -51,6 +51,9 @@ pub fn fill(
     defer cursor.deinit();
     cursor.seekFirst() catch return EngineError.StorageError;
 
+    const has_functions = index.expressions.len > 0 or index.condition.len > 0;
+    const outer = if (has_functions) try db.enterOwner(table.name) else null;
+    defer if (outer) |own| db.leaveCall(own);
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     while (cursor.next() catch return EngineError.StorageError) |entry| {

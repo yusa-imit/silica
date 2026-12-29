@@ -1679,6 +1679,8 @@ pub const CreateFunctionStmt = struct {
     is_strict: bool = false,
     /// `SET search_path = ...`, for the time of a call.
     search_path: ?[]const u8 = null,
+    /// SECURITY DEFINER.
+    is_definer: bool = false,
     or_replace: bool = false,
     /// CREATE PROCEDURE. `returns` is a record if it has OUT parameters, and nothing otherwise.
     is_procedure: bool = false,
@@ -1728,6 +1730,7 @@ pub const AlterFunctionStmt = struct {
         volatility: ?FunctionVolatility = null,
         is_strict: ?bool = null,
         path: union(enum) { same, none, text: []const u8 } = .same,
+        is_definer: ?bool = null,
     };
 };
 

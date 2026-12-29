@@ -563,3 +563,7 @@ test "a view, a function and a trigger, and whose privileges count in them" {
 test "privileges for the tables of a policy, of subqueries and of other statements" {
     try expectAnswers("access_query");
 }
+
+test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {
+    try expectAnswers("definer");
+}
