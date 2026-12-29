@@ -114,8 +114,9 @@ def new_postgres():
     """The command that reaches a PostgreSQL with nothing in it."""
     with tempfile.TemporaryDirectory() as directory:
         data = os.path.join(directory, "data")
-        # As in Silica, texts have the order of their bytes, and `upper` changes ASCII letters only.
-        create = ["--auth=trust", "--username=silica", "--encoding=UTF8", "--locale=C", "--no-sync"]
+        # As in Silica, texts have the order of their bytes, and all letters have their other case.
+        create = ["--auth=trust", "--username=silica", "--encoding=UTF8", "--no-sync"]
+        create += ["--locale=C", "--lc-ctype=C.UTF-8"]
         run = lambda *command: subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
         run(program("initdb"), "-D", data, *create)
         options = f"-k {directory} -c listen_addresses='' -c fsync=off"

@@ -1872,7 +1872,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 |----------|-------------|---------|
 | `length(str)` | Number of characters | `length('가나다')` → 3 |
 | `octet_length(str)` | Number of bytes | `octet_length('가나다')` → 9 |
-| `lower(str)`, `upper(str)` | Change the case of ASCII letters | `upper('hello')` → 'HELLO' |
+| `lower(str)`, `upper(str)` | Change the case of the letters | `upper('été')` → 'ÉTÉ' |
 | `initcap(str)` | Capitalize each word | `initcap('hello world')` → 'Hello World' |
 | `trim(str, chars)` | Remove characters (spaces) on both sides, also as `trim(BOTH chars FROM str)` with BOTH, LEADING or TRAILING | `trim('xaxx', 'x')` → 'a' |
 | `ltrim(str, chars)` | Remove characters on the left | `ltrim('  hello')` → 'hello' |
@@ -1934,7 +1934,7 @@ Expressions have the syntax and the rules of PostgreSQL's advanced regular expre
 - In a new text, `\1` is what the first group matched and `\&` the whole match.
 - An expression that is not valid is an error. So is `\1` in an expression, which is not supported.
   A search always takes a time in proportion to the length of the text.
-- Only the letters A to Z have another case, as in `upper` and `lower`.
+- With `i`, a letter fits its small and its capital form, as `lower` and `upper` give them.
 
 ### Math Functions
 

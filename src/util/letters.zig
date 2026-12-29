@@ -31,14 +31,35 @@ fn isWithin(list: []const [2]u21, character: u21) bool {
 /// The small letter for a capital one, or the character itself.
 pub fn small(character: u21) u21 {
     if (character <= 0x7f) return std.ascii.toLower(@intCast(character));
+    return inOtherCase(&capitals, character);
+}
+
+/// The capital letter for a small one, or the character itself. There is always one character for
+/// one, so `ß` has no capital letter.
+pub fn capital(character: u21) u21 {
+    if (character <= 0x7f) return std.ascii.toUpper(@intCast(character));
+    return inOtherCase(&smalls, character);
+}
+
+/// Letters with another case: the first and the last one, how far they are from each other, and how
+/// far each is from the letter in the other case.
+pub const CaseRange = struct { u21, u21, u8, i32 };
+
+/// The place of the first range that ends at the character or behind it.
+pub fn caseRangeAt(list: []const CaseRange, character: u21) usize {
     var low: usize = 0;
-    var high: usize = capitals.len;
+    var high: usize = list.len;
     while (low < high) {
         const middle = low + (high - low) / 2;
-        if (capitals[middle][1] < character) low = middle + 1 else high = middle;
+        if (list[middle][1] < character) low = middle + 1 else high = middle;
     }
-    if (low == capitals.len) return character;
-    const first, _, const step, const distance = capitals[low];
+    return low;
+}
+
+fn inOtherCase(list: []const CaseRange, character: u21) u21 {
+    const place = caseRangeAt(list, character);
+    if (place == list.len) return character;
+    const first, _, const step, const distance = list[place];
     if (character < first or (character - first) % step != 0) return character;
     return @intCast(@as(i32, character) + distance);
 }
@@ -49,25 +70,63 @@ pub fn appendSmall(
     list: *std.ArrayList(u8),
     text: []const u8,
 ) std.mem.Allocator.Error!void {
-    try list.ensureUnusedCapacity(gpa, text.len);
-    var rest = text;
-    while (rest.len > 0) {
-        const length = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
-        const character = if (length > rest.len or (length == 1 and rest[0] > 0x7f))
-            null
-        else
-            std.unicode.utf8Decode(rest[0..length]) catch null;
-        if (character) |code| {
-            var buffer: [4]u8 = undefined;
-            const small_length = std.unicode.utf8Encode(small(code), &buffer) catch
-                unreachable; // SAFETY: The table has characters only.
-            try list.appendSlice(gpa, buffer[0..small_length]);
-            rest = rest[length..];
-        } else {
-            try list.append(gpa, rest[0]);
-            rest = rest[1..];
+    return append(gpa, list, text, small);
+}
+
+/// Appends the text in capital letters. Bytes that are no UTF-8 stay as they are.
+pub fn appendCapital(
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(u8),
+    text: []const u8,
+) std.mem.Allocator.Error!void {
+    return append(gpa, list, text, capital);
+}
+
+fn append(
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(u8),
+    text: []const u8,
+    comptime inCase: fn (u21) u21,
+) std.mem.Allocator.Error!void {
+    const start = list.items.len;
+    try list.appendSlice(gpa, text);
+    var at = asciiInCase(list.items[start..], inCase);
+    if (at == text.len) return;
+    list.shrinkRetainingCapacity(start + at);
+    while (at < text.len) {
+        if (text[at] <= 0x7f) {
+            try list.append(gpa, @intCast(inCase(text[at])));
+            at += 1;
+            continue;
         }
+        const code = wideAt(text[at..]) orelse {
+            try list.append(gpa, text[at]);
+            at += 1;
+            continue;
+        };
+        var buffer: [4]u8 = undefined;
+        // SAFETY: The tables have characters only.
+        const new_length = std.unicode.utf8Encode(inCase(code), &buffer) catch unreachable;
+        try list.appendSlice(gpa, buffer[0..new_length]);
+        // SAFETY: It comes from as many bytes.
+        at += std.unicode.utf8CodepointSequenceLength(code) catch unreachable;
     }
+}
+
+/// The character beyond ASCII that a text begins with, or null if it begins with another byte.
+fn wideAt(text: []const u8) ?u21 {
+    const length = std.unicode.utf8ByteSequenceLength(text[0]) catch return null;
+    if (length == 1 or length > text.len) return null;
+    return std.unicode.utf8Decode(text[0..length]) catch null;
+}
+
+/// Changes what is before the first byte beyond ASCII. Returns how many bytes that are.
+fn asciiInCase(text: []u8, comptime inCase: fn (u21) u21) usize {
+    for (text, 0..) |*byte, at| {
+        if (byte.* > 0x7f) return at;
+        byte.* = @intCast(inCase(byte.*));
+    }
+    return text.len;
 }
 
 /// The first and the last of each range, in order.
@@ -361,9 +420,8 @@ const marks = [_][2]u21{
     .{ 0x1e944, 0x1e94a }, .{ 0xe0001, 0xe0001 }, .{ 0xe0020, 0xe007f }, .{ 0xe0100, 0xe01ef },
 };
 
-/// Capital letters beyond ASCII: the first and the last one, how far they are from each other, and
-/// how far each is from its small letter.
-const capitals = [_]struct { u21, u21, u8, i32 }{
+/// Capital letters beyond ASCII with a small one.
+pub const capitals = [_]CaseRange{
     .{ 0xc0, 0xd6, 1, 32 },         .{ 0xd8, 0xde, 1, 32 },         .{ 0x100, 0x12e, 2, 1 },
     .{ 0x130, 0x130, 1, -199 },     .{ 0x132, 0x136, 2, 1 },        .{ 0x139, 0x147, 2, 1 },
     .{ 0x14a, 0x176, 2, 1 },        .{ 0x178, 0x178, 1, -121 },     .{ 0x179, 0x17d, 2, 1 },
@@ -427,6 +485,130 @@ const capitals = [_]struct { u21, u21, u8, i32 }{
     .{ 0x1e900, 0x1e921, 1, 34 },
 };
 
+/// Small letters beyond ASCII with a capital one.
+pub const smalls = [_]CaseRange{
+    .{ 0xb5, 0xb5, 1, 743 },       .{ 0xe0, 0xf6, 1, -32 },        .{ 0xf8, 0xfe, 1, -32 },
+    .{ 0xff, 0xff, 1, 121 },       .{ 0x101, 0x12f, 2, -1 },       .{ 0x131, 0x131, 1, -232 },
+    .{ 0x133, 0x137, 2, -1 },      .{ 0x13a, 0x148, 2, -1 },       .{ 0x14b, 0x177, 2, -1 },
+    .{ 0x17a, 0x17e, 2, -1 },      .{ 0x17f, 0x17f, 1, -300 },     .{ 0x180, 0x180, 1, 195 },
+    .{ 0x183, 0x185, 2, -1 },      .{ 0x188, 0x188, 1, -1 },       .{ 0x18c, 0x18c, 1, -1 },
+    .{ 0x192, 0x192, 1, -1 },      .{ 0x195, 0x195, 1, 97 },       .{ 0x199, 0x199, 1, -1 },
+    .{ 0x19a, 0x19a, 1, 163 },     .{ 0x19e, 0x19e, 1, 130 },      .{ 0x1a1, 0x1a5, 2, -1 },
+    .{ 0x1a8, 0x1a8, 1, -1 },      .{ 0x1ad, 0x1ad, 1, -1 },       .{ 0x1b0, 0x1b0, 1, -1 },
+    .{ 0x1b4, 0x1b6, 2, -1 },      .{ 0x1b9, 0x1b9, 1, -1 },       .{ 0x1bd, 0x1bd, 1, -1 },
+    .{ 0x1bf, 0x1bf, 1, 56 },      .{ 0x1c5, 0x1c5, 1, -1 },       .{ 0x1c6, 0x1c6, 1, -2 },
+    .{ 0x1c8, 0x1c8, 1, -1 },      .{ 0x1c9, 0x1c9, 1, -2 },       .{ 0x1cb, 0x1cb, 1, -1 },
+    .{ 0x1cc, 0x1cc, 1, -2 },      .{ 0x1ce, 0x1dc, 2, -1 },       .{ 0x1dd, 0x1dd, 1, -79 },
+    .{ 0x1df, 0x1ef, 2, -1 },      .{ 0x1f2, 0x1f2, 1, -1 },       .{ 0x1f3, 0x1f3, 1, -2 },
+    .{ 0x1f5, 0x1f5, 1, -1 },      .{ 0x1f9, 0x21f, 2, -1 },       .{ 0x223, 0x233, 2, -1 },
+    .{ 0x23c, 0x23c, 1, -1 },      .{ 0x23f, 0x240, 1, 10815 },    .{ 0x242, 0x242, 1, -1 },
+    .{ 0x247, 0x24f, 2, -1 },      .{ 0x250, 0x250, 1, 10783 },    .{ 0x251, 0x251, 1, 10780 },
+    .{ 0x252, 0x252, 1, 10782 },   .{ 0x253, 0x253, 1, -210 },     .{ 0x254, 0x254, 1, -206 },
+    .{ 0x256, 0x257, 1, -205 },    .{ 0x259, 0x259, 1, -202 },     .{ 0x25b, 0x25b, 1, -203 },
+    .{ 0x25c, 0x25c, 1, 42319 },   .{ 0x260, 0x260, 1, -205 },     .{ 0x261, 0x261, 1, 42315 },
+    .{ 0x263, 0x263, 1, -207 },    .{ 0x265, 0x265, 1, 42280 },    .{ 0x266, 0x266, 1, 42308 },
+    .{ 0x268, 0x268, 1, -209 },    .{ 0x269, 0x269, 1, -211 },     .{ 0x26a, 0x26a, 1, 42308 },
+    .{ 0x26b, 0x26b, 1, 10743 },   .{ 0x26c, 0x26c, 1, 42305 },    .{ 0x26f, 0x26f, 1, -211 },
+    .{ 0x271, 0x271, 1, 10749 },   .{ 0x272, 0x272, 1, -213 },     .{ 0x275, 0x275, 1, -214 },
+    .{ 0x27d, 0x27d, 1, 10727 },   .{ 0x280, 0x280, 1, -218 },     .{ 0x282, 0x282, 1, 42307 },
+    .{ 0x283, 0x283, 1, -218 },    .{ 0x287, 0x287, 1, 42282 },    .{ 0x288, 0x288, 1, -218 },
+    .{ 0x289, 0x289, 1, -69 },     .{ 0x28a, 0x28b, 1, -217 },     .{ 0x28c, 0x28c, 1, -71 },
+    .{ 0x292, 0x292, 1, -219 },    .{ 0x29d, 0x29d, 1, 42261 },    .{ 0x29e, 0x29e, 1, 42258 },
+    .{ 0x345, 0x345, 1, 84 },      .{ 0x371, 0x373, 2, -1 },       .{ 0x377, 0x377, 1, -1 },
+    .{ 0x37b, 0x37d, 1, 130 },     .{ 0x3ac, 0x3ac, 1, -38 },      .{ 0x3ad, 0x3af, 1, -37 },
+    .{ 0x3b1, 0x3c1, 1, -32 },     .{ 0x3c2, 0x3c2, 1, -31 },      .{ 0x3c3, 0x3cb, 1, -32 },
+    .{ 0x3cc, 0x3cc, 1, -64 },     .{ 0x3cd, 0x3ce, 1, -63 },      .{ 0x3d0, 0x3d0, 1, -62 },
+    .{ 0x3d1, 0x3d1, 1, -57 },     .{ 0x3d5, 0x3d5, 1, -47 },      .{ 0x3d6, 0x3d6, 1, -54 },
+    .{ 0x3d7, 0x3d7, 1, -8 },      .{ 0x3d9, 0x3ef, 2, -1 },       .{ 0x3f0, 0x3f0, 1, -86 },
+    .{ 0x3f1, 0x3f1, 1, -80 },     .{ 0x3f2, 0x3f2, 1, 7 },        .{ 0x3f3, 0x3f3, 1, -116 },
+    .{ 0x3f5, 0x3f5, 1, -96 },     .{ 0x3f8, 0x3f8, 1, -1 },       .{ 0x3fb, 0x3fb, 1, -1 },
+    .{ 0x430, 0x44f, 1, -32 },     .{ 0x450, 0x45f, 1, -80 },      .{ 0x461, 0x481, 2, -1 },
+    .{ 0x48b, 0x4bf, 2, -1 },      .{ 0x4c2, 0x4ce, 2, -1 },       .{ 0x4cf, 0x4cf, 1, -15 },
+    .{ 0x4d1, 0x52f, 2, -1 },      .{ 0x561, 0x586, 1, -48 },      .{ 0x10d0, 0x10fa, 1, 3008 },
+    .{ 0x10fd, 0x10ff, 1, 3008 },  .{ 0x13f8, 0x13fd, 1, -8 },     .{ 0x1c80, 0x1c80, 1, -6254 },
+    .{ 0x1c81, 0x1c81, 1, -6253 }, .{ 0x1c82, 0x1c82, 1, -6244 },  .{ 0x1c83, 0x1c84, 1, -6242 },
+    .{ 0x1c85, 0x1c85, 1, -6243 }, .{ 0x1c86, 0x1c86, 1, -6236 },  .{ 0x1c87, 0x1c87, 1, -6181 },
+    .{ 0x1c88, 0x1c88, 1, 35266 }, .{ 0x1d79, 0x1d79, 1, 35332 },  .{ 0x1d7d, 0x1d7d, 1, 3814 },
+    .{ 0x1d8e, 0x1d8e, 1, 35384 }, .{ 0x1e01, 0x1e95, 2, -1 },     .{ 0x1e9b, 0x1e9b, 1, -59 },
+    .{ 0x1ea1, 0x1eff, 2, -1 },    .{ 0x1f00, 0x1f07, 1, 8 },      .{ 0x1f10, 0x1f15, 1, 8 },
+    .{ 0x1f20, 0x1f27, 1, 8 },     .{ 0x1f30, 0x1f37, 1, 8 },      .{ 0x1f40, 0x1f45, 1, 8 },
+    .{ 0x1f51, 0x1f57, 2, 8 },     .{ 0x1f60, 0x1f67, 1, 8 },      .{ 0x1f70, 0x1f71, 1, 74 },
+    .{ 0x1f72, 0x1f75, 1, 86 },    .{ 0x1f76, 0x1f77, 1, 100 },    .{ 0x1f78, 0x1f79, 1, 128 },
+    .{ 0x1f7a, 0x1f7b, 1, 112 },   .{ 0x1f7c, 0x1f7d, 1, 126 },    .{ 0x1f80, 0x1f87, 1, 8 },
+    .{ 0x1f90, 0x1f97, 1, 8 },     .{ 0x1fa0, 0x1fa7, 1, 8 },      .{ 0x1fb0, 0x1fb1, 1, 8 },
+    .{ 0x1fb3, 0x1fb3, 1, 9 },     .{ 0x1fbe, 0x1fbe, 1, -7205 },  .{ 0x1fc3, 0x1fc3, 1, 9 },
+    .{ 0x1fd0, 0x1fd1, 1, 8 },     .{ 0x1fe0, 0x1fe1, 1, 8 },      .{ 0x1fe5, 0x1fe5, 1, 7 },
+    .{ 0x1ff3, 0x1ff3, 1, 9 },     .{ 0x214e, 0x214e, 1, -28 },    .{ 0x2170, 0x217f, 1, -16 },
+    .{ 0x2184, 0x2184, 1, -1 },    .{ 0x24d0, 0x24e9, 1, -26 },    .{ 0x2c30, 0x2c5f, 1, -48 },
+    .{ 0x2c61, 0x2c61, 1, -1 },    .{ 0x2c65, 0x2c65, 1, -10795 }, .{ 0x2c66, 0x2c66, 1, -10792 },
+    .{ 0x2c68, 0x2c6c, 2, -1 },    .{ 0x2c73, 0x2c73, 1, -1 },     .{ 0x2c76, 0x2c76, 1, -1 },
+    .{ 0x2c81, 0x2ce3, 2, -1 },    .{ 0x2cec, 0x2cee, 2, -1 },     .{ 0x2cf3, 0x2cf3, 1, -1 },
+    .{ 0x2d00, 0x2d25, 1, -7264 }, .{ 0x2d27, 0x2d27, 1, -7264 },  .{ 0x2d2d, 0x2d2d, 1, -7264 },
+    .{ 0xa641, 0xa66d, 2, -1 },    .{ 0xa681, 0xa69b, 2, -1 },     .{ 0xa723, 0xa72f, 2, -1 },
+    .{ 0xa733, 0xa76f, 2, -1 },    .{ 0xa77a, 0xa77c, 2, -1 },     .{ 0xa77f, 0xa787, 2, -1 },
+    .{ 0xa78c, 0xa78c, 1, -1 },    .{ 0xa791, 0xa793, 2, -1 },     .{ 0xa794, 0xa794, 1, 48 },
+    .{ 0xa797, 0xa7a9, 2, -1 },    .{ 0xa7b5, 0xa7c3, 2, -1 },     .{ 0xa7c8, 0xa7ca, 2, -1 },
+    .{ 0xa7d1, 0xa7d1, 1, -1 },    .{ 0xa7d7, 0xa7d9, 2, -1 },     .{ 0xa7f6, 0xa7f6, 1, -1 },
+    .{ 0xab53, 0xab53, 1, -928 },  .{ 0xab70, 0xabbf, 1, -38864 }, .{ 0xff41, 0xff5a, 1, -32 },
+    .{ 0x10428, 0x1044f, 1, -40 }, .{ 0x104d8, 0x104fb, 1, -40 },  .{ 0x10597, 0x105a1, 1, -39 },
+    .{ 0x105a3, 0x105b1, 1, -39 }, .{ 0x105b3, 0x105b9, 1, -39 },  .{ 0x105bb, 0x105bc, 1, -39 },
+    .{ 0x10cc0, 0x10cf2, 1, -64 }, .{ 0x118c0, 0x118df, 1, -32 },  .{ 0x16e60, 0x16e7f, 1, -32 },
+    .{ 0x1e922, 0x1e943, 1, -34 },
+};
+
+/// The other capital letters beyond ASCII, such as those of mathematics.
+pub const capitals_alone = [_][2]u21{
+    .{ 0x3d2, 0x3d4 },     .{ 0x2102, 0x2102 },   .{ 0x2107, 0x2107 },   .{ 0x210b, 0x210d },
+    .{ 0x2110, 0x2112 },   .{ 0x2115, 0x2115 },   .{ 0x2119, 0x211d },   .{ 0x2124, 0x2124 },
+    .{ 0x2128, 0x2128 },   .{ 0x212c, 0x212d },   .{ 0x2130, 0x2131 },   .{ 0x2133, 0x2133 },
+    .{ 0x213e, 0x213f },   .{ 0x2145, 0x2145 },   .{ 0x1d400, 0x1d419 }, .{ 0x1d434, 0x1d44d },
+    .{ 0x1d468, 0x1d481 }, .{ 0x1d49c, 0x1d49c }, .{ 0x1d49e, 0x1d49f }, .{ 0x1d4a2, 0x1d4a2 },
+    .{ 0x1d4a5, 0x1d4a6 }, .{ 0x1d4a9, 0x1d4ac }, .{ 0x1d4ae, 0x1d4b5 }, .{ 0x1d4d0, 0x1d4e9 },
+    .{ 0x1d504, 0x1d505 }, .{ 0x1d507, 0x1d50a }, .{ 0x1d50d, 0x1d514 }, .{ 0x1d516, 0x1d51c },
+    .{ 0x1d538, 0x1d539 }, .{ 0x1d53b, 0x1d53e }, .{ 0x1d540, 0x1d544 }, .{ 0x1d546, 0x1d546 },
+    .{ 0x1d54a, 0x1d550 }, .{ 0x1d56c, 0x1d585 }, .{ 0x1d5a0, 0x1d5b9 }, .{ 0x1d5d4, 0x1d5ed },
+    .{ 0x1d608, 0x1d621 }, .{ 0x1d63c, 0x1d655 }, .{ 0x1d670, 0x1d689 }, .{ 0x1d6a8, 0x1d6c0 },
+    .{ 0x1d6e2, 0x1d6fa }, .{ 0x1d71c, 0x1d734 }, .{ 0x1d756, 0x1d76e }, .{ 0x1d790, 0x1d7a8 },
+    .{ 0x1d7ca, 0x1d7ca }, .{ 0x1f130, 0x1f149 }, .{ 0x1f150, 0x1f169 }, .{ 0x1f170, 0x1f189 },
+};
+
+/// The other small letters beyond ASCII.
+pub const smalls_alone = [_][2]u21{
+    .{ 0xaa, 0xaa },       .{ 0xba, 0xba },       .{ 0xdf, 0xdf },       .{ 0x138, 0x138 },
+    .{ 0x149, 0x149 },     .{ 0x18d, 0x18d },     .{ 0x19b, 0x19b },     .{ 0x1aa, 0x1ab },
+    .{ 0x1ba, 0x1ba },     .{ 0x1be, 0x1be },     .{ 0x1f0, 0x1f0 },     .{ 0x221, 0x221 },
+    .{ 0x234, 0x239 },     .{ 0x255, 0x255 },     .{ 0x258, 0x258 },     .{ 0x25a, 0x25a },
+    .{ 0x25d, 0x25f },     .{ 0x262, 0x262 },     .{ 0x264, 0x264 },     .{ 0x267, 0x267 },
+    .{ 0x26d, 0x26e },     .{ 0x270, 0x270 },     .{ 0x273, 0x274 },     .{ 0x276, 0x27c },
+    .{ 0x27e, 0x27f },     .{ 0x281, 0x281 },     .{ 0x284, 0x286 },     .{ 0x28d, 0x291 },
+    .{ 0x293, 0x293 },     .{ 0x295, 0x29c },     .{ 0x29f, 0x2b8 },     .{ 0x2c0, 0x2c1 },
+    .{ 0x2e0, 0x2e4 },     .{ 0x37a, 0x37a },     .{ 0x390, 0x390 },     .{ 0x3b0, 0x3b0 },
+    .{ 0x3fc, 0x3fc },     .{ 0x560, 0x560 },     .{ 0x587, 0x588 },     .{ 0x10fc, 0x10fc },
+    .{ 0x1d00, 0x1d78 },   .{ 0x1d7a, 0x1d7c },   .{ 0x1d7e, 0x1d8d },   .{ 0x1d8f, 0x1dbf },
+    .{ 0x1e96, 0x1e9a },   .{ 0x1e9c, 0x1e9d },   .{ 0x1e9f, 0x1e9f },   .{ 0x1f50, 0x1f50 },
+    .{ 0x1f52, 0x1f52 },   .{ 0x1f54, 0x1f54 },   .{ 0x1f56, 0x1f56 },   .{ 0x1fb2, 0x1fb2 },
+    .{ 0x1fb4, 0x1fb4 },   .{ 0x1fb6, 0x1fb7 },   .{ 0x1fc2, 0x1fc2 },   .{ 0x1fc4, 0x1fc4 },
+    .{ 0x1fc6, 0x1fc7 },   .{ 0x1fd2, 0x1fd3 },   .{ 0x1fd6, 0x1fd7 },   .{ 0x1fe2, 0x1fe4 },
+    .{ 0x1fe6, 0x1fe7 },   .{ 0x1ff2, 0x1ff2 },   .{ 0x1ff4, 0x1ff4 },   .{ 0x1ff6, 0x1ff7 },
+    .{ 0x2071, 0x2071 },   .{ 0x207f, 0x207f },   .{ 0x2090, 0x209c },   .{ 0x210a, 0x210a },
+    .{ 0x210e, 0x210f },   .{ 0x2113, 0x2113 },   .{ 0x212f, 0x212f },   .{ 0x2134, 0x2134 },
+    .{ 0x2139, 0x2139 },   .{ 0x213c, 0x213d },   .{ 0x2146, 0x2149 },   .{ 0x2c71, 0x2c71 },
+    .{ 0x2c74, 0x2c74 },   .{ 0x2c77, 0x2c7d },   .{ 0x2ce4, 0x2ce4 },   .{ 0xa69c, 0xa69d },
+    .{ 0xa730, 0xa731 },   .{ 0xa770, 0xa778 },   .{ 0xa78e, 0xa78e },   .{ 0xa795, 0xa795 },
+    .{ 0xa7af, 0xa7af },   .{ 0xa7d3, 0xa7d3 },   .{ 0xa7d5, 0xa7d5 },   .{ 0xa7f2, 0xa7f4 },
+    .{ 0xa7f8, 0xa7fa },   .{ 0xab30, 0xab52 },   .{ 0xab54, 0xab5a },   .{ 0xab5c, 0xab69 },
+    .{ 0xfb00, 0xfb06 },   .{ 0xfb13, 0xfb17 },   .{ 0x10780, 0x10780 }, .{ 0x10783, 0x10785 },
+    .{ 0x10787, 0x107b0 }, .{ 0x107b2, 0x107ba }, .{ 0x1d41a, 0x1d433 }, .{ 0x1d44e, 0x1d454 },
+    .{ 0x1d456, 0x1d467 }, .{ 0x1d482, 0x1d49b }, .{ 0x1d4b6, 0x1d4b9 }, .{ 0x1d4bb, 0x1d4bb },
+    .{ 0x1d4bd, 0x1d4c3 }, .{ 0x1d4c5, 0x1d4cf }, .{ 0x1d4ea, 0x1d503 }, .{ 0x1d51e, 0x1d537 },
+    .{ 0x1d552, 0x1d56b }, .{ 0x1d586, 0x1d59f }, .{ 0x1d5ba, 0x1d5d3 }, .{ 0x1d5ee, 0x1d607 },
+    .{ 0x1d622, 0x1d63b }, .{ 0x1d656, 0x1d66f }, .{ 0x1d68a, 0x1d6a5 }, .{ 0x1d6c2, 0x1d6da },
+    .{ 0x1d6dc, 0x1d6e1 }, .{ 0x1d6fc, 0x1d714 }, .{ 0x1d716, 0x1d71b }, .{ 0x1d736, 0x1d74e },
+    .{ 0x1d750, 0x1d755 }, .{ 0x1d770, 0x1d788 }, .{ 0x1d78a, 0x1d78f }, .{ 0x1d7aa, 0x1d7c2 },
+    .{ 0x1d7c4, 0x1d7c9 }, .{ 0x1d7cb, 0x1d7cb }, .{ 0x1df00, 0x1df09 }, .{ 0x1df0b, 0x1df1e },
+    .{ 0x1df25, 0x1df2a }, .{ 0x1e030, 0x1e06d },
+};
+
 test isLetterOrDigit {
     for ([_]u21{ 'é', 'ß', 'Ω', 'Ж', '가', '漢', '٣', 0x10400 }) |character| {
         try std.testing.expect(isLetterOrDigit(character));
@@ -465,8 +647,30 @@ test small {
         .{ 'ẞ', 'ß' },
         .{ 0x10400, 0x10428 },
     }) |pair| try std.testing.expectEqual(pair[1], small(pair[0]));
-    for (capitals[1..], capitals[0 .. capitals.len - 1]) |range, before| {
-        try std.testing.expect(before[1] < range[0]);
+}
+
+test capital {
+    for ([_][2]u21{
+        .{ 'a', 'A' },
+        .{ 'A', 'A' },
+        .{ 'é', 'É' },
+        .{ 'É', 'É' },
+        .{ 'ß', 'ß' },
+        .{ 'ς', 'Σ' },
+        .{ 'ÿ', 'Ÿ' },
+        .{ 'ı', 'I' },
+        .{ 'ǅ', 'Ǆ' },
+        .{ '가', '가' },
+        .{ 0x10428, 0x10400 },
+    }) |pair| try std.testing.expectEqual(pair[1], capital(pair[0]));
+}
+
+test "the tables of the cases are in order" {
+    for ([_][]const CaseRange{ &capitals, &smalls }) |list| {
+        for (list[1..], list[0 .. list.len - 1]) |range, before| {
+            try std.testing.expect(before[1] < range[0]);
+            try std.testing.expectEqual(0, (range[1] - range[0]) % range[2]);
+        }
     }
 }
 
@@ -475,4 +679,7 @@ test appendSmall {
     defer list.deinit(std.testing.allocator);
     try appendSmall(std.testing.allocator, &list, "ÉCOLE \xffA\xe2 가 İ");
     try std.testing.expectEqualStrings("école \xffa\xe2 가 i", list.items);
+    list.clearRetainingCapacity();
+    try appendCapital(std.testing.allocator, &list, "école \xffa\xe2 가 ı");
+    try std.testing.expectEqualStrings("ÉCOLE \xffA\xe2 가 I", list.items);
 }

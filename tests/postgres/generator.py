@@ -336,8 +336,7 @@ RULES = {
         ("split_part({0}, {1}, {2})", ["text", "text", "position"]),
         ("concat({0}, {1}, {2})", ["text", "integer", "text"]),
         ("concat_ws({0}, {1}, {2})", ["text", "text", "text"]),
-        # With the locale C, a word of PostgreSQL ends at any letter that is not in ASCII.
-        ("initcap(regexp_replace({0}, '[^ -~]', '', 'g'))", ["text"]),
+        ("initcap({0})", ["text"]),
         ("translate({0}, {1}, {2})", ["text", "text", "text"]),
         ("CAST({0} AS TEXT)", ["integer"]),
         ("{0}::TEXT", ["integer"]),

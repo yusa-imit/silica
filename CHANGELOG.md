@@ -355,6 +355,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `set_config(name, value, true)` had no effect there on the rest of the statement.
 - **CREATE INDEX on a few million rows failed** with "reading or writing the database file failed", and so did other
   large statements: their log had more files than a process may have open. The table stayed as it was.
+- **`lower`, `upper`, `initcap`, ILIKE and `~*` know the case of all letters**: `upper('été')` is `ÉTÉ`, and
+  `name ILIKE '%юрий%'` finds `ЮРИЙ`. Only A to Z had another case. `[[:upper:]]` and `[[:lower:]]` have the other
+  letters too.
 - An error for a setting that does not exist says its name.
 - **An error in a value says which value it is, and what is wrong with it**, in the words of PostgreSQL and with its
   SQLSTATE: `invalid input syntax for type integer: "abc"`, `date/time field value out of range: "2024-13-01"`,

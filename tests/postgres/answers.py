@@ -86,7 +86,9 @@ def answer_of(output):
 
 def fill(path):
     pieces, rest = pieces_of(path.read_text())
-    psql("postgres", f"DROP DATABASE IF EXISTS {DATABASE}; CREATE DATABASE {DATABASE};")
+    # As in Silica, texts have the order of their bytes, and all letters have their other case.
+    locale = "TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C.UTF-8'"
+    psql("postgres", f"DROP DATABASE IF EXISTS {DATABASE}; CREATE DATABASE {DATABASE} {locale};")
     script = "\\set VERBOSITY verbose\n\\set SHOW_CONTEXT never\nSET lc_messages = 'C';\n"
     script += "".join(f"\\echo {MARK}\n{piece}" for piece in pieces)
     outputs = psql(DATABASE, script).split(MARK + "\n")[1:]

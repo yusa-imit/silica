@@ -12,8 +12,8 @@ const ascii_max = 0x7f;
 
 /// The classes with a name: `[[:alpha:]]`. `\d`, `\s` and `\w` are digit, space and word.
 ///
-/// Digits are 0 to 9 only, and only A to Z are upper case letters. Beyond ASCII, `punct` has all
-/// that is no letter, digit, space or control character.
+/// Digits are 0 to 9 only. Beyond ASCII, `punct` has all that is no letter, digit, space or control
+/// character.
 pub const Name = enum {
     alnum,
     alpha,
@@ -54,7 +54,15 @@ pub const Name = enum {
             if (self.hasAscii(@intCast(byte))) try builder.add(@intCast(byte), @intCast(byte));
         }
         switch (self) {
-            .ascii, .blank, .digit, .lower, .upper, .xdigit => {},
+            .ascii, .blank, .digit, .xdigit => {},
+            .lower => {
+                try builder.addCase(&letters.smalls);
+                try builder.addAll(&letters.smalls_alone);
+            },
+            .upper => {
+                try builder.addCase(&letters.capitals);
+                try builder.addAll(&letters.capitals_alone);
+            },
             .alnum, .alpha, .word => try builder.addAll(&letters.ranges),
             .cntrl => try builder.add(control_first, control_last),
             .space => try builder.addAll(&spaces),
@@ -147,7 +155,19 @@ pub const Builder = struct {
         try self.addAll(named.ranges.items);
     }
 
-    /// Adds the other form of each letter from A to Z.
+    fn addCase(self: *Builder, list: []const letters.CaseRange) Allocator.Error!void {
+        for (list) |range| {
+            const first, const last, const step, _ = range;
+            if (step == 1) {
+                try self.add(first, last);
+                continue;
+            }
+            var character = first;
+            while (character <= last) : (character += step) try self.add(character, character);
+        }
+    }
+
+    /// Adds the other forms of each letter.
     pub fn ignoreCase(self: *Builder) Allocator.Error!void {
         const count = self.ranges.items.len;
         for (0..count) |index| {
@@ -156,6 +176,36 @@ pub const Builder = struct {
                 const from = @max(first, form[0]);
                 const to = @min(last, form[1]);
                 if (from <= to) try self.add(from - form[0] + form[2], to - form[0] + form[2]);
+            }
+            if (last <= ascii_max) continue;
+            for ([_][]const letters.CaseRange{ &letters.capitals, &letters.smalls }) |list| {
+                try self.addOtherCase(list, first, last);
+            }
+        }
+    }
+
+    /// Adds the other case of the letters of `list` that are between `first` and `last`.
+    fn addOtherCase(
+        self: *Builder,
+        list: []const letters.CaseRange,
+        first: u21,
+        last: u21,
+    ) Allocator.Error!void {
+        for (list[letters.caseRangeAt(list, first)..]) |range| {
+            const range_first, const range_last, const step, const distance = range;
+            if (range_first > last) return;
+            const skipped = if (first > range_first) first - range_first else 0;
+            const from = range_first + (skipped + step - 1) / step * step;
+            const to = @min(last, range_last);
+            if (from > to) continue;
+            const other_first: u21 = @intCast(@as(i32, from) + distance);
+            if (step == 1) {
+                try self.add(other_first, other_first + (to - from));
+                continue;
+            }
+            var character = other_first;
+            while (character <= other_first + (to - from)) : (character += step) {
+                try self.add(character, character);
             }
         }
     }
@@ -244,6 +294,30 @@ test "negate and remove" {
     try std.testing.expect((try builder.finish()).contains(character_max));
 }
 
+test "the other case of what is in a set" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { [2]u21, []const u21 }{
+        .{ .{ 'k', 'k' }, &.{ 'k', 'K' } },
+        .{ .{ 'é', 'é' }, &.{ 'é', 'É' } },
+        .{ .{ 'É', 'É' }, &.{ 'é', 'É' } },
+        .{ .{ 'ß', 'ß' }, &.{'ß'} },
+        .{ .{ 'Ā', 'Ā' }, &.{ 'Ā', 'ā' } },
+        // Between the two are letters in the other case.
+        .{ .{ 'ā', 'Ă' }, &.{ 'Ā', 'ā', 'Ă', 'ă' } },
+        .{ .{ 'z', 'à' }, &.{ 'Z', 'z', 0x80, 'µ', 'Μ', 'À', 'ß', 'à' } },
+        .{ .{ 'ǅ', 'ǅ' }, &.{ 'Ǆ', 'ǅ', 'ǆ' } },
+    }) |case| {
+        var builder: Builder = .{ .arena = arena.allocator() };
+        try builder.add(case[0][0], case[0][1]);
+        try builder.ignoreCase();
+        const class = try builder.finish();
+        for (case[1]) |character| try std.testing.expect(class.contains(character));
+        const others = [_]u21{ 'y', 'Y', 'Ą', 'ą', 'ş', 'ж' };
+        for (others) |character| try std.testing.expect(!class.contains(character));
+    }
+}
+
 test "what beyond ASCII is in the classes" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -257,6 +331,7 @@ test "what beyond ASCII is in the classes" {
         .{ .digit, "" },
         .{ .word, "가é" },
         .{ .upper, "" },
+        .{ .lower, "é" },
     };
     for (expected) |case| {
         var builder: Builder = .{ .arena = arena.allocator() };

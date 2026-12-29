@@ -6,12 +6,12 @@ const Allocator = std.mem.Allocator;
 
 const characters_mod = @import("characters.zig");
 const Characters = characters_mod.Characters;
+const letters = @import("../util/letters.zig");
 const regex = @import("../util/regex.zig");
 
 const escape = '\\';
 
 pub const LikeOptions = struct {
-    /// Only the letters A to Z have another case.
     ignore_case: bool = false,
 };
 
@@ -53,8 +53,13 @@ pub fn isLike(
 }
 
 fn isSame(a: []const u8, b: []const u8, options: LikeOptions) bool {
-    if (options.ignore_case) return std.ascii.eqlIgnoreCase(a, b);
-    return std.mem.eql(u8, a, b);
+    if (std.mem.eql(u8, a, b)) return true;
+    if (!options.ignore_case) return false;
+    if (a.len == 1 and b.len == 1) return std.ascii.toLower(a[0]) == std.ascii.toLower(b[0]);
+    // Bytes that are no character are only the same as themselves.
+    const left = std.unicode.utf8Decode(a) catch return false;
+    const right = std.unicode.utf8Decode(b) catch return false;
+    return letters.small(left) == letters.small(right);
 }
 
 fn endsInEscape(pattern: []const u8) bool {
