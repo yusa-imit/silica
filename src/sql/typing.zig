@@ -40,6 +40,7 @@ const system_text = @import("system_text.zig");
 const trigram_function = @import("trigram_function.zig");
 const system_types = @import("system_types.zig");
 const Target = cast.Target;
+const window_name = @import("window_name.zig");
 const with_query = @import("with_query.zig");
 
 pub const Column = struct {
@@ -1010,6 +1011,8 @@ const Typing = struct {
     parameters: []Target,
     /// The WITH queries that can be read, the inner ones last.
     ctes: std.ArrayList(Cte) = .empty,
+    /// The windows of the query that have names.
+    windows: []const ast.WindowDef = &.{},
     view_depth: u8 = 0,
     /// Gets the values that need another type. Null if only the types are asked for.
     shared: ?*Shared = null,
@@ -1221,6 +1224,9 @@ const Typing = struct {
             .outer = outer,
         };
 
+        const windows = self.windows;
+        defer self.windows = windows;
+        self.windows = stmt.window_defs;
         const columns = try self.outputs(stmt.columns, &scope);
         for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
             try self.want(condition orelse continue, &scope, plain(.boolean));
@@ -1235,9 +1241,12 @@ const Typing = struct {
                 _ = try self.typesOf(keys, &scope);
             },
         };
-        for (stmt.window_defs) |window| {
+        for (stmt.window_defs, 0..) |window, i| {
             _ = try self.typesOf(window.partition_by, &scope);
             for (window.order_by) |item| _ = try self.typeOf(item.expr, &scope);
+            const frame = window.frame orelse continue;
+            const order_by = window_name.ofDefinition(stmt.window_defs, i).window.order_by;
+            try self.frameTypes(frame, order_by, &scope);
         }
         for (stmt.order_by) |item| {
             if (try self.noteOutput(item.expr, stmt.columns)) continue;
@@ -1876,6 +1885,71 @@ const Typing = struct {
         self.giveParameter(expr, wanted);
     }
 
+    /// The distances of a frame from the row. For ROWS and GROUPS they are numbers. For RANGE they
+    /// are what can be added to a value of the only key.
+    fn frameTypes(
+        self: *Typing,
+        frame: *const ast.WindowFrameSpec,
+        order_by: []const ast.OrderByItem,
+        scope: *const Scope,
+    ) Error!void {
+        for ([_]ast.WindowFrameBound{ frame.start, frame.end }) |bound| {
+            const offset = bound.offset() orelse continue;
+            const own = try self.typeOf(offset, scope);
+            const offset_type: TypeName = .{ .target = own };
+            if (frame.mode != .range) {
+                if (isTyped(own) and !isNumber(own.column_type)) {
+                    const mode = if (frame.mode == .rows) "ROWS" else "GROUPS";
+                    const text = "argument of {s} must be type bigint, not type {f}";
+                    return reason.give(error.InvalidValue, "42804", text, .{ mode, offset_type });
+                }
+                try self.giveOffset(offset, own, bigint);
+                continue;
+            }
+            if (order_by.len != 1) continue; // The planner refuses it.
+            const key = try self.typeOf(order_by[0].expr, scope);
+            if (!isTyped(key)) continue;
+            const key_type: TypeName = .{ .target = key };
+            const text = "RANGE with offset PRECEDING/FOLLOWING is not supported for column " ++
+                "type {f}";
+            const wanted = distanceOf(key) orelse
+                return reason.give(error.InvalidValue, "0A000", text, .{key_type});
+            if (isTyped(own) and !isDistance(own, key)) {
+                const both = text ++ " and offset type {f}";
+                const refused =
+                    reason.give(error.InvalidValue, "0A000", both, .{ key_type, offset_type });
+                reason.suggest("Cast the offset value to an appropriate type.", .{});
+                return refused;
+            }
+            try self.giveOffset(offset, own, wanted);
+        }
+    }
+
+    fn giveOffset(self: *Typing, offset: *const Expr, own: Target, wanted: Target) Error!void {
+        try self.give(offset, wanted);
+        if (isTyped(own)) return;
+        const shared = self.shared orelse return;
+        try shared.exprs.put(shared.arena, offset, withoutLength(wanted).toAst().?);
+    }
+
+    /// The type of the distance between two values, for a text or a parameter.
+    fn distanceOf(key: Target) ?Target {
+        return switch (key.column_type) {
+            .integer, .real, .numeric => key,
+            .date, .time, .timestamp, .timestamptz, .interval => plain(.interval),
+            else => null,
+        };
+    }
+
+    fn isDistance(own: Target, key: Target) bool {
+        return switch (own.column_type) {
+            .integer => isNumber(key.column_type) or key.column_type == .date,
+            .real, .numeric => isNumber(key.column_type),
+            .interval, .time => !isNumber(key.column_type),
+            else => false,
+        };
+    }
+
     /// The type of an expression whose type was `own`, once it stands where a place wants another
     /// one. That is the type of a parameter which had none. To ask `typeOf` twice would double the
     /// time for each level of an expression.
@@ -2327,6 +2401,10 @@ const Typing = struct {
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 _ = try self.typesOf(call.partition_by, scope);
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
+                if (call.frame) |frame| {
+                    const found, _ = window_name.ofCall(self.windows, &call);
+                    try self.frameTypes(frame, found.window.order_by, scope);
+                }
                 return self.callType(expr, call.name, call.args, scope);
             },
             .ordered_set_agg => |call| {

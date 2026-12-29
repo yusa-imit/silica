@@ -997,6 +997,8 @@ pub const Planner = struct {
         /// The part of the statement that is wrong. Empty if it is not one part.
         part: []const u8,
         message: []const u8,
+        /// What the user can do. Empty if nobody can tell.
+        hint: []const u8 = "",
     };
 
     pub fn init(arena: *ast.AstArena, schema: SchemaProvider) Planner {

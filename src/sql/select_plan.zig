@@ -18,6 +18,7 @@ const ColumnRef = planner_mod.ColumnRef;
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
 const using = @import("using.zig");
+const window_name = @import("window_name.zig");
 
 /// The first byte of the names of slots. `SELECT *` leaves these columns out.
 pub const slot_mark = 0;
@@ -348,6 +349,15 @@ const HasColumn = struct {
     pub const enters_queries = true;
 
     pub fn holds(_: HasColumn, expr: *const ast.Expr) ?bool {
+        return if (expr.* == .column_ref) true else null;
+    }
+};
+
+/// As `HasColumn`, but not those that belong to a query in the expression.
+const HasOwnColumn = struct {
+    pub const enters_queries = false;
+
+    pub fn holds(_: HasOwnColumn, expr: *const ast.Expr) ?bool {
         return if (expr.* == .column_ref) true else null;
     }
 };
@@ -971,17 +981,67 @@ const SelectPlan = struct {
         self: *SelectPlan,
         call: ast.WindowFunctionExpr,
     ) PlanError!ast.WindowFunctionExpr {
-        const name = call.window_name orelse return call;
-        for (self.stmt.window_defs) |definition| {
-            if (!std.ascii.eqlIgnoreCase(definition.name, name)) continue;
-            var merged = call;
-            merged.window_name = null;
-            merged.partition_by = definition.partition_by;
-            merged.order_by = definition.order_by;
-            merged.frame = definition.frame;
-            return merged;
+        const found, const problem = window_name.ofCall(self.stmt.window_defs, &call);
+        if (problem) |err| return self.refuseName(err, found.name);
+        var merged = call;
+        merged.window_name = null;
+        merged.base = null;
+        merged.partition_by = found.window.partition_by;
+        merged.order_by = found.window.order_by;
+        merged.frame = found.window.frame;
+        try self.checkFrame(&found.window);
+        return merged;
+    }
+
+    fn refuseName(self: *SelectPlan, err: window_name.Error, name: []const u8) PlanError {
+        const planner = self.planner;
+        return switch (err) {
+            error.UnknownWindow => {
+                return planner.refuse("42704", name, "window \"{s}\" does not exist", .{name});
+            },
+            error.OverridesPartition => {
+                const text = "cannot override PARTITION BY clause of window \"{s}\"";
+                return planner.refuse("42P20", name, text, .{name});
+            },
+            error.OverridesOrder => {
+                const text = "cannot override ORDER BY clause of window \"{s}\"";
+                return planner.refuse("42P20", name, text, .{name});
+            },
+            error.CopiesFrame, error.ReplacesFrame => {
+                const text = "cannot copy window \"{s}\" because it has a frame clause";
+                const refused = planner.refuse("42P20", name, text, .{name});
+                if (err == error.CopiesFrame) if (planner.mistake) |*mistake| {
+                    mistake.hint = "Omit the parentheses in this OVER clause.";
+                };
+                return refused;
+            },
+        };
+    }
+
+    /// A frame needs an order for all that is not a number of rows, and no edge depends on the row.
+    fn checkFrame(self: *SelectPlan, window: *const ast.WindowDef) PlanError!void {
+        const frame = window.frame orelse return;
+        if (frame.mode == .groups and window.order_by.len == 0) {
+            const text = "GROUPS mode requires an ORDER BY clause";
+            return self.planner.refuse("42P20", null, text, .{});
         }
-        return self.planner.refuse("42704", name, "window \"{s}\" does not exist", .{name});
+        for ([_]ast.WindowFrameBound{ frame.start, frame.end }) |bound| {
+            const offset = bound.offset() orelse continue;
+            if (frame.mode == .range and window.order_by.len != 1) {
+                const text = "RANGE with offset PRECEDING/FOLLOWING requires exactly one " ++
+                    "ORDER BY column";
+                return self.planner.refuse("42P20", null, text, .{});
+            }
+            if (!rewrite.any(HasOwnColumn{}, *const Expr, offset)) continue;
+            const text = "argument of {s} must not contain variables";
+            return self.planner.refuse("42P10", rewrite.nameIn(offset), text, .{
+                switch (frame.mode) {
+                    .rows => "ROWS",
+                    .range => "RANGE",
+                    .groups => "GROUPS",
+                },
+            });
+        }
     }
 
     fn checkWindowCall(self: *const SelectPlan, call: ast.WindowFunctionExpr) PlanError!void {

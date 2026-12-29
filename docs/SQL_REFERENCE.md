@@ -1132,12 +1132,14 @@ there, and no expressions. Parentheses change both: `a EXCEPT (b UNION c)`.
 ```text
 SELECT
     column,
-    window_function() OVER (
+    window_function() OVER {window_name | (
+        [window_name]
         [PARTITION BY partition_expr]
         [ORDER BY order_expr]
         [frame_clause]
-    )
-FROM table;
+    )}
+FROM table
+[WINDOW window_name AS ([window_name] ...), ...];
 ```
 
 **Window functions:**
@@ -1156,6 +1158,13 @@ FROM table;
 `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`. `EXCLUDE CURRENT ROW`,
 `EXCLUDE GROUP` or `EXCLUDE TIES` can follow. Without a frame, a window with ORDER BY has the rows
 from the start of the partition to the current row and the ones that are equal to it.
+
+The `n` of ROWS is a number of rows, and that of GROUPS one of groups of equal rows. That of RANGE is a distance from
+the value of the row, and what follows ORDER BY is one expression then: `ORDER BY day RANGE '7 days' PRECEDING` has the
+rows of a week, and `ORDER BY price RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING` those that cost about the same.
+
+`OVER (w ROWS 1 PRECEDING)` begins with the window `w` of the WINDOW clause, and adds an ORDER BY if `w` has none, and
+a frame. `OVER w` has all of `w`.
 
 **Examples:**
 ```sql
@@ -1176,6 +1185,10 @@ FROM stock_prices;
 -- Moving average (frame spec)
 SELECT date, value,
        AVG(value) OVER (ORDER BY date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) as moving_avg
+FROM metrics;
+
+-- The same by the calendar, if days are missing
+SELECT date, value, AVG(value) OVER (ORDER BY date RANGE '6 days' PRECEDING) as moving_avg
 FROM metrics;
 ```
 

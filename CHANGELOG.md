@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A prepared statement whose columns are not those any more that the client knows, because a table has changed, is the
   error of PostgreSQL, `cached plan must not change result type`. pgjdbc, Rails, pgx and asyncpg know it and prepare the
   statement again. It was one of several other errors, so a program failed after a migration until it connected again.
+- **`OVER (w ROWS 1 PRECEDING)`** and `WINDOW v AS (w ORDER BY id)`: a window can begin with another one.
 - **`'infinity'` and `'-infinity'`** as a DATE, a TIMESTAMP or a TIMESTAMPTZ, for what never ends: `until DATE DEFAULT
   'infinity'`. They were an error, also in what a driver sent. The words `'now'`, `'today'`, `'tomorrow'`, `'yesterday'`
   and `'epoch'` are times too.
@@ -271,6 +272,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A chain of `<<`, `>>`, `%` or `<->`, such as `1 << 1 << 1 ...`, took twice the time for each operator, so 40 of them
   kept the server busy for hours, and nobody could stop the statement. `~~~1` and `(ROW(1, (ROW ...).f2)).f2` did too.
+- `ORDER BY day RANGE BETWEEN '7 days' PRECEDING AND CURRENT ROW` was an error, as was a parameter in this place. Only
+  `INTERVAL '7 days'` worked. The errors of frames have the texts and the SQLSTATEs of PostgreSQL.
+- **A window over a TIME went around midnight**: at 01:00, `RANGE BETWEEN INTERVAL '2 hours' PRECEDING AND CURRENT ROW`
+  began at 23:00, so the frame had no row at all.
 - **A server of a group could say that an UPDATE had failed that it had committed.** When another server came to
   lead right after the commit of a statement with RETURNING, the client got the SQLSTATE 25006, and might do it
   all again. The same could happen, with 40001, to a commit whose outcome a server had missed, once it got the

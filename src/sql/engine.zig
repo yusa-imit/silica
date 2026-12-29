@@ -7241,7 +7241,9 @@ pub const Database = struct {
         if (self.has_too_many_views) return self.tooManyViews();
         const code = EngineError.PlanError;
         const why = planner.mistake orelse return code;
-        return self.failAs(why.sqlstate, code, why.part, "{s}", .{why.message});
+        const failed = self.failAs(why.sqlstate, code, why.part, "{s}", .{why.message});
+        if (why.hint.len > 0) self.detail.suggest("{s}", .{why.hint});
+        return failed;
     }
 
     // ── Failures ──────────────────────

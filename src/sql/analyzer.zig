@@ -49,7 +49,6 @@ pub const ErrorKind = enum {
     ambiguous_column,
     duplicate_alias,
     duplicate_column,
-    window_not_found,
     duplicate_window,
     /// No operator for the types of its sides.
     operator_not_found,
@@ -73,7 +72,6 @@ pub const ErrorKind = enum {
             .ambiguous_column => "42702",
             .duplicate_alias => "42712",
             .duplicate_column => "42701",
-            .window_not_found => "42704",
             .duplicate_window => "42P20",
             .operator_not_found, .function_not_found => "42883",
             .grouping => "42803",
@@ -912,32 +910,6 @@ pub const Analyzer = struct {
             for (def.partition_by) |pb| self.analyzeExpr(pb);
             for (def.order_by) |ob| self.analyzeExpr(ob.expr);
             self.analyzeFrame(def.frame);
-        }
-
-        // Validate window function references to named windows
-        if (stmt.window_defs.len > 0) {
-            for (stmt.columns) |col| {
-                switch (col) {
-                    .expr => |e| {
-                        if (e.value.* == .window_function) {
-                            if (e.value.window_function.window_name) |win_name| {
-                                var found = false;
-                                for (stmt.window_defs) |def| {
-                                    if (std.mem.eql(u8, def.name, win_name)) {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                if (!found) {
-                                    const text = "window \"{s}\" does not exist";
-                                    self.addErrorAt(win_name, .window_not_found, text, .{win_name});
-                                }
-                            }
-                        }
-                    },
-                    else => {},
-                }
-            }
         }
     }
 
@@ -2278,10 +2250,11 @@ pub const Analyzer = struct {
 
     fn analyzeFrame(self: *Analyzer, frame: ?*const ast.WindowFrameSpec) void {
         const spec = frame orelse return;
-        for ([_]ast.WindowFrameBound{ spec.start, spec.end }) |bound| switch (bound) {
-            .expr_preceding, .expr_following => |expr| self.analyzeExpr(expr),
-            else => {},
-        };
+        for ([_]ast.WindowFrameBound{ spec.start, spec.end }) |bound| {
+            const offset = bound.offset() orelse continue;
+            self.needs_types = true; // '1 day' has the type that the order asks for.
+            self.analyzeExpr(offset);
+        }
     }
 
     // ── Helpers ──────────────────────────
