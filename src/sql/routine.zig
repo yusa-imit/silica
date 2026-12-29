@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const alter_function = @import("alter_function.zig");
 const WrongCall = @import("analyzer.zig").WrongCall;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
@@ -49,6 +50,14 @@ pub fn execute(
                 .routine => "DROP ROUTINE",
             } };
         },
+        .alter_function => |*alter| {
+            try alter_function.execute(db, arena, alter);
+            return .{ .message = switch (alter.kind) {
+                .function => "ALTER FUNCTION",
+                .procedure => "ALTER PROCEDURE",
+                .routine => "ALTER ROUTINE",
+            } };
+        },
         .create_trigger => |*create| {
             try createTrigger(db, arena, create);
             return .{ .message = "CREATE TRIGGER" };
@@ -61,7 +70,7 @@ pub fn execute(
             try alterTrigger(db, arena.allocator(), alter);
             return .{ .message = "ALTER TRIGGER" };
         },
-        else => unreachable, // SAFETY: `Database` calls this for these five.
+        else => unreachable, // SAFETY: `Database` calls this for these six.
     }
 }
 
@@ -607,7 +616,5 @@ fn setEnabled(db: *Database, found: *const StoredTrigger, is_enabled: bool) Engi
     if (found.is_enabled == is_enabled) return;
     var changed = found.*;
     changed.is_enabled = is_enabled;
-    const catalog = &db.catalog;
-    catalog.dropTrigger(found) catch |err| return Database.catalogError(err);
-    catalog.putTrigger(&changed) catch |err| return Database.catalogError(err);
+    db.catalog.changeTrigger(found, &changed) catch |err| return Database.catalogError(err);
 }

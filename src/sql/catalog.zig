@@ -2170,6 +2170,19 @@ pub const Catalog = struct {
         try self.setEntry(.function, function.name, record);
     }
 
+    pub fn renameFunction(self: *Catalog, function: *const StoredFunction, name: []const u8) !void {
+        var renamed = function.*;
+        renamed.name = name;
+        try self.storeFunction(&renamed);
+        const old: privilege.Place = .{ .kind = .function, .name = function.name };
+        try self.movePrivileges(&old, &.{ .kind = .function, .name = name });
+        try self.moveDescription(
+            &.{ .kind = .function, .name = function.name },
+            &.{ .kind = .function, .name = name },
+        );
+        try self.removeEntry(.function, function.name);
+    }
+
     /// The result is valid until `close`.
     pub fn getFunction(self: *Catalog, name: []const u8) anyerror!*const StoredFunction {
         const record = try self.getEntry(self.allocator, .function, name) orelse
@@ -2338,6 +2351,16 @@ pub const Catalog = struct {
         const record = try stored_trigger.write(self.allocator, trigger);
         defer self.allocator.free(record);
         try self.setEntry(.trigger, name, record);
+    }
+
+    /// Stores a trigger in the place of what it was. Its name and its table are the same.
+    pub fn changeTrigger(
+        self: *Catalog,
+        old: *const StoredTrigger,
+        new: *const StoredTrigger,
+    ) !void {
+        try self.removeEntry(.trigger, old.record_name);
+        try self.putTrigger(new);
     }
 
     pub fn dropTrigger(self: *Catalog, trigger: *const StoredTrigger) !void {
