@@ -91,6 +91,7 @@ const grant_mod = @import("grant.zig");
 const role = @import("role.zig");
 const schema_mod = @import("schema.zig");
 const UuidMaker = @import("uuid_function.zig").Maker;
+const exclusion = @import("exclusion.zig");
 const executor_mod = @import("executor.zig");
 const explain = @import("explain.zig");
 const Explanation = explain.Explanation;
@@ -3037,6 +3038,7 @@ pub const Database = struct {
         }
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        try exclusion.addAll(self, arena, stmt.name, stmt.table_constraints);
         try default_privilege.apply(self, &.{ .kind = .table, .name = stmt.name });
         try sequence.addToTable(self, arena.allocator(), stmt.name, stmt.columns);
         if (foreign_keys.len > 0) {
@@ -6118,7 +6120,13 @@ pub const Database = struct {
         defer arena.deinit();
         const gpa = arena.allocator();
         const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
-        if (try self.hasValues(idx, values)) {
+        if (exclusion.signsOf(table_info, idx) != null) {
+            if (!deferrable_key.isIndex(table_info, idx)) {
+                if (try exclusion.find(self, gpa, table_info, idx, values)) |other| {
+                    return exclusion.isBroken(self, table_info, idx, values, other, .writing_row);
+                }
+            }
+        } else if (try self.hasValues(idx, values)) {
             // The end of the statement looks at a DEFERRABLE one.
             if (!deferrable_key.isIndex(table_info, idx)) {
                 return self.duplicateKey(table_info, idx, values, .writing_row);
@@ -6211,6 +6219,10 @@ pub const Database = struct {
             if (!try self.isTarget(&arena, table_info, idx, conflict_target)) continue;
             const gpa = arena.allocator();
             const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse continue;
+            if (!idx.allowsOne()) {
+                const found = try exclusion.find(self, gpa, table_info, idx, values);
+                return try self.allocator.dupe(u8, &(found orelse continue).key);
+            }
             if (try self.findEqualRow(idx, values)) |row_key| return row_key;
         }
         return null;
@@ -6223,9 +6235,11 @@ pub const Database = struct {
         index: *const catalog_mod.IndexInfo,
         conflict_target: ?ast_mod.ConflictTarget,
     ) EngineError!bool {
-        if (!index.allowsOne()) return false;
+        const is_exclusion = exclusion.signsOf(table, index) != null;
+        if (!index.allowsOne() and !is_exclusion) return false;
         return switch (conflict_target orelse return true) {
-            .index => |*wanted| index_lookup.isMeant(self, arena, table, index, wanted),
+            .index => |*wanted| !is_exclusion and
+                try index_lookup.isMeant(self, arena, table, index, wanted),
             .constraint => |name| table.isNamedLike(index, name),
         };
     }
@@ -6246,7 +6260,7 @@ pub const Database = struct {
                 const text = "constraint \"{s}\" for table \"{s}\" does not exist";
                 return self.refuse("42704", name, text, .{ name, table_info.name });
             };
-            if (constraint.keyColumns() != null) {
+            if (constraint.hasIndex()) {
                 return if (constraint.flags.is_deferrable) self.noArbiter() else {};
             }
             const text = "constraint in ON CONFLICT clause has no associated index";
@@ -7821,6 +7835,21 @@ pub const Database = struct {
         return self.fail(EngineError.ColumnNotFound, name, text, args);
     }
 
+    /// What an error calls the values of the columns of an index.
+    pub fn keyText(
+        arena: Allocator,
+        table: *const TableInfo,
+        index: *const catalog_mod.IndexInfo,
+        values: []const Value,
+    ) Allocator.Error!KeyText {
+        const names = try arena.alloc([]const u8, values.len);
+        for (names, 0..) |*name, i| name.* = switch (index.partAt(i)) {
+            .column => |place| try column_names.quoted(arena, table.columns[place].name),
+            .expression => |sql| sql,
+        };
+        return .init(arena, names, values);
+    }
+
     pub fn duplicateKey(
         self: *Database,
         table: *const TableInfo,
@@ -7831,13 +7860,7 @@ pub const Database = struct {
     ) EngineError {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const names = try arena.allocator().alloc([]const u8, values.len);
-        const gpa = arena.allocator();
-        for (names, 0..) |*name, i| name.* = switch (index.partAt(i)) {
-            .column => |place| try column_names.quoted(gpa, table.columns[place].name),
-            .expression => |sql| sql,
-        };
-        const key: KeyText = try .init(arena.allocator(), names, values);
+        const key = try keyText(arena.allocator(), table, index, values);
         const name = schema_mod.ownName(index.index_name);
         const violation = EngineError.UniqueConstraintViolation;
         const err = switch (when) {
@@ -8666,10 +8689,7 @@ pub const Database = struct {
             return .{ .message = message };
         }
         const index_type = if (stmt.index_type) |name|
-            indexTypeFromName(name) orelse {
-                const text = "access method \"{s}\" does not exist";
-                return self.refuse("42704", name, text, .{name});
-            }
+            try index_rule.methodNamed(self, name)
         else
             .btree;
         try self.checkIndexWidth(stmt.columns.len);
@@ -8704,13 +8724,6 @@ pub const Database = struct {
         if (column_count <= max) return;
         const text = "an index has room for {d} columns, not {d}";
         return self.refuse("54011", "", text, .{ max, column_count });
-    }
-
-    fn indexTypeFromName(name: []const u8) ?catalog_mod.IndexType {
-        for (std.enums.values(catalog_mod.IndexType)) |index_type| {
-            if (std.ascii.eqlIgnoreCase(name, @tagName(index_type))) return index_type;
-        }
-        return null;
     }
 
     const NamedIndex = struct { table: catalog_mod.TableInfo, place: usize };

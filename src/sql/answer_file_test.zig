@@ -523,3 +523,7 @@ test "ranges without an end, in other forms and in order" {
 test "indexes over ranges" {
     try expectAnswers("range_index");
 }
+
+test "rows that exclude each other" {
+    try expectAnswers("exclusion");
+}

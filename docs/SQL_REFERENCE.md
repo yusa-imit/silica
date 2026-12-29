@@ -60,14 +60,16 @@ CREATE TABLE table_name (
 - `CHECK (expression)` — Table-level check
 - `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
   same for several columns together
+- `EXCLUDE [USING method] (column WITH operator, ...) [WHERE (condition)]` — No two rows for which all of the
+  operators are true, see "Rows that exclude each other"
 
 **Names of constraints:**
 
 Each constraint but NOT NULL can have a name: `CONSTRAINT price_is_positive CHECK (price > 0)`. Without
 one it gets the name that PostgreSQL would give it, with the table and the columns in it: `users_pkey`,
 `users_email_key`, `users_age_check`, `posts_user_id_fkey`. The errors say it, `ON CONFLICT ON CONSTRAINT`
-and `ALTER TABLE` use it, and a client gets it in a field of its own. The index of a PRIMARY KEY or
-UNIQUE has the same name. A table that gets another name keeps the names of its constraints.
+and `ALTER TABLE` use it, and a client gets it in a field of its own. The index of a PRIMARY KEY,
+UNIQUE or EXCLUDE has the same name. A table that gets another name keeps the names of its constraints.
 
 **Foreign keys:**
 
@@ -118,11 +120,31 @@ An action looks for the rows that name a row. Make an index on the columns of a 
 table is large: there is none by itself, and without one, each deleted row costs a look at the whole
 table.
 
+**Rows that exclude each other:**
+
+`EXCLUDE` is a UNIQUE with other operators than `=`. With this one, a room has one booking at a time, whoever asks
+first, and one that is cancelled does not count:
+
+```sql
+CREATE TABLE stays (
+  room INTEGER,
+  during TSTZRANGE,
+  cancelled BOOLEAN NOT NULL DEFAULT false,
+  EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT cancelled)
+);
+INSERT INTO stays VALUES (7, '[2024-03-01 15:00+00,2024-03-03 11:00+00)') ON CONFLICT DO NOTHING;
+```
+
+The operators are `=`, `<>`, and for [ranges](#range-types) `&&` and `-|-`. All but `=` need `USING gist`. A row with
+NULL or an empty range in one of the columns is in nobody's way. The error has the SQLSTATE 23P01. `ON CONFLICT DO
+NOTHING` leaves such a row out, and `DO UPDATE` is not possible. `DEFERRABLE` works as for a UNIQUE. An UPDATE of
+several rows looks at them when all are written, so that they can move together.
+
 **The columns of another table:**
 
 `LIKE other_table` stands for the columns of a table or a view, with their types and NOT NULL. What else
 comes with them is a choice: `INCLUDING DEFAULTS`, `GENERATED`, `IDENTITY`, `CONSTRAINTS`, which are the
-CHECKs, `INDEXES`, which are the PRIMARY KEY and UNIQUE too, `COMMENTS`, or `ALL` of them.
+CHECKs, `INDEXES`, which are the PRIMARY KEY, UNIQUE and EXCLUDE too, `COMMENTS`, or `ALL` of them.
 `INCLUDING ALL EXCLUDING INDEXES` leaves some out. Foreign keys never come with it. The two tables have
 nothing to do with each other after that, but for the numbers of a SERIAL column: with its DEFAULT, both
 take them from the same sequence. An identity column gets a sequence of its own.
@@ -231,7 +253,8 @@ ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | 
 ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
 ALTER [COLUMN] column_name DROP EXPRESSION [IF EXISTS]
 ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
-    | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... } [NOT VALID]
+    | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ...
+    | EXCLUDE [USING method] (column_name WITH operator, ...) ... } [NOT VALID]
 ADD [CONSTRAINT name] {PRIMARY KEY | UNIQUE} USING INDEX index_name
 DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
 VALIDATE CONSTRAINT name
@@ -1784,7 +1807,8 @@ it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` t
 | `range_agg(r)`, `range_intersect_agg(r)` | Aggregates: all ranges as a multirange, and what all have in common |
 
 An index [`USING gist`](#create-index-1) finds the ranges for `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-` and `=`
-without reading the whole table. `r @> 'empty'` is true for all. `EXCLUDE` and `CREATE TYPE ... AS RANGE` are missing.
+without reading the whole table. `r @> 'empty'` is true for all. `EXCLUDE` keeps the ranges of a column apart, see
+[CREATE TABLE](#create-table). `CREATE TYPE ... AS RANGE` is missing.
 
 ### JSON Types
 

@@ -3965,7 +3965,7 @@ pub const Parser = struct {
         return references;
     }
 
-    const ConstraintKind = enum { key, check, foreign_key };
+    const ConstraintKind = enum { key, check, foreign_key, exclusion };
 
     /// `[NOT] DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` and `NOT VALID`, in any
     /// order.
@@ -4003,6 +4003,10 @@ pub const Parser = struct {
         }
         if (is_not_valid and kind == .key) {
             const text = "a PRIMARY KEY or a UNIQUE cannot be NOT VALID";
+            return self.refuse(first, not_supported, text, .{});
+        }
+        if (is_not_valid and kind == .exclusion) {
+            const text = "EXCLUDE constraints cannot be marked NOT VALID";
             return self.refuse(first, not_supported, text, .{});
         }
         return .{
@@ -4046,6 +4050,9 @@ pub const Parser = struct {
     fn peekIsTableConstraint(self: *const Parser) bool {
         return switch (self.peek().type) {
             .kw_constraint, .kw_primary, .kw_unique, .kw_check, .kw_foreign => true,
+            // Without one of these behind it, it is the name of a column.
+            .kw_exclude => self.peekAhead(1).type == .kw_using or
+                self.peekAhead(1).type == .left_paren,
             else => false,
         };
     }
@@ -4057,6 +4064,7 @@ pub const Parser = struct {
             .primary_key, .unique => .key,
             .check => .check,
             .foreign_key => .foreign_key,
+            .exclusion => .exclusion,
         };
         return .{ .name = name, .rule = rule, .flags = try self.parseConstraintFlags(kind, true) };
     }
@@ -4079,8 +4087,38 @@ pub const Parser = struct {
 
         if (self.match(.kw_foreign)) return .{ .foreign_key = try self.parseForeignKey() };
 
+        if (self.match(.kw_exclude)) return .{ .exclusion = try self.parseExclusion() };
+
         try self.addError(self.peek(), "expected table constraint");
         return error.ParseFailed;
+    }
+
+    fn parseExclusion(self: *Parser) Error!ast.Exclusion {
+        const method = try self.parseIndexMethod();
+        _ = try self.expect(.left_paren);
+        var items: std.ArrayList(ast.IndexItem) = .empty;
+        var signs: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try items.append(self.alloc(), try self.parseIndexItem());
+            _ = try self.expect(.kw_with);
+            const sign = self.advance();
+            // Its two signs stand for the same.
+            const text = if (sign.type == .not_equals) "<>" else self.lexeme(sign);
+            try signs.append(self.alloc(), text);
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        const included = if (self.match(.kw_include)) try self.parseIncluded(items.items) else &.{};
+        try storage_option.parseOfKey(self);
+        const condition = if (self.match(.kw_where)) try self.parseCheck() else null;
+        return .{ .signs = signs.items, .index = .{
+            .name = "",
+            .table = self.row_table,
+            .columns = items.items,
+            .included_columns = included,
+            .index_type = method,
+            .condition = condition,
+        } };
     }
 
     fn parseCreateIndex(self: *Parser, unique: bool) Error!ast.CreateIndexStmt {

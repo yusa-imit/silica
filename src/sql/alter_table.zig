@@ -112,7 +112,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
         .drop_column => |*dropped| if (isSource(stmt, dropped.name)) .drop_source else .drop,
         .add_column => .add_column,
         .add_constraint => |*constraint| switch (constraint.rule) {
-            .primary_key, .unique => .add_key,
+            .primary_key, .unique, .exclusion => .add_key,
             .check, .foreign_key => .add_constraint,
         },
         .alter_column => |*alter| switch (alter.action) {
@@ -360,6 +360,8 @@ fn constraintsWithout(
             .primary_key, .unique => |names| column_names.has(names, column),
             .check => |sql| column_names.isIn(sql, column),
             .foreign_key => |*key| column_names.has(key.columns, column),
+            // It goes with its index.
+            .exclusion => false,
         };
         if (!needs_it) try rest.append(gpa, constraint);
     }
@@ -997,6 +999,7 @@ fn renameColumn(
         .foreign_key => |*key| {
             key.columns = try column_names.renamed(gpa, key.columns, old_name, new_name);
         },
+        .exclusion => {},
     };
     const indexes = try gpa.dupe(IndexInfo, table.indexes);
     for (indexes) |*index| {

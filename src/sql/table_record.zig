@@ -40,7 +40,13 @@ const versioned_mark = 0xffff;
 const version_now = 5;
 const version_of_view = 6;
 
-const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
+const ConstraintTag = enum(u8) {
+    primary_key = 1,
+    unique = 2,
+    check = 3,
+    foreign_key = 4,
+    exclusion = 5,
+};
 
 pub const ReadError = error{ OutOfMemory, InvalidSchemaData };
 
@@ -77,7 +83,7 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
     }
     try writeCount(out, table.constraints.len);
     for (table.constraints) |constraint| switch (constraint.rule) {
-        inline .primary_key, .unique => |names, tag| {
+        inline .primary_key, .unique, .exclusion => |names, tag| {
             try out.writeByte(@backingInt(@field(ConstraintTag, @tagName(tag))));
             try writeNames(out, names);
         },
@@ -257,6 +263,7 @@ const Record = struct {
                     .unique => .{ .unique = try self.names() },
                     .check => .{ .check = try self.text() },
                     .foreign_key => .{ .foreign_key = try self.foreignKey() },
+                    .exclusion => .{ .exclusion = try self.names() },
                 },
             });
         }

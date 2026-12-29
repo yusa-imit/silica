@@ -483,6 +483,7 @@ const Rows = struct {
                 .indnkeyatts = key_count,
                 .indisunique = index.is_unique,
                 .indisprimary = if (constraint) |found| found.rule == .primary_key else false,
+                .indisexclusion = if (constraint) |found| found.rule == .exclusion else false,
                 .indimmediate = !is_deferrable,
                 .indisvalid = index.state == .valid,
                 .indisready = index.state == .valid,
@@ -558,24 +559,27 @@ const Rows = struct {
         const number = try constraintNumber(snapshot, table.name, constraint.name);
         const flags = constraint.flags;
         switch (constraint.rule) {
-            .primary_key, .unique => |names| {
+            .primary_key, .unique, .exclusion => {
                 const index = for (table.indexes) |*index| {
-                    if (!table.isNamedLike(index, constraint.name)) continue;
-                    break snapshot.findRelation(index.index_name);
-                } else null;
+                    if (table.isNamedLike(index, constraint.name)) break index;
+                } else return;
                 try self.add(.pg_constraint, .{
                     .oid = number,
                     .conname = constraint.name,
                     .connamespace = relation.schema,
-                    .contype = if (constraint.rule == .primary_key) "p" else "u",
+                    .contype = switch (constraint.rule) {
+                        .primary_key => "p",
+                        .unique => "u",
+                        else => "x",
+                    },
                     .condeferrable = flags.is_deferrable,
                     .condeferred = flags.is_deferred,
                     .convalidated = true,
                     .conrelid = relation.number,
-                    .conindid = if (index) |found| found.number else 0,
+                    .conindid = snapshot.findRelation(index.index_name).?.number,
                     .conislocal = true,
                     .connoinherit = true,
-                    .conkey = try self.placesOf(table, names),
+                    .conkey = try self.placesIn(index),
                 });
             },
             .check => |sql| try self.add(.pg_constraint, .{
@@ -624,6 +628,16 @@ const Rows = struct {
     ) Allocator.Error![]const u16 {
         const places = try self.arena.alloc(u16, names.len);
         for (places, names) |*place, name| place.* = (table.columnIndex(name) orelse 0) + 1;
+        return places;
+    }
+
+    /// Those of an index, with 0 for an expression.
+    fn placesIn(self: *Rows, index: *const catalog.IndexInfo) Allocator.Error![]const u16 {
+        const places = try self.arena.alloc(u16, index.columnCount());
+        for (places, 0..) |*place, i| place.* = switch (index.partAt(i)) {
+            .column => |column| column + 1,
+            .expression => 0,
+        };
         return places;
     }
 

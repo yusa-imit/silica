@@ -551,13 +551,7 @@ pub fn nameForIndex(
     arena: Allocator,
     stmt: *const ast.CreateIndexStmt,
 ) EngineError![]const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
-    for (stmt.columns) |*item| {
-        const name = ast.indexedName(item.expr);
-        try names.append(arena, try index_rule.uniqueName(arena, names.items, name));
-    }
-    try names.appendSlice(arena, stmt.included_columns);
-    return madeIndexName(db, arena, stmt.table, names.items);
+    return madeIndexName(db, arena, stmt.table, try index_rule.namesOf(arena, stmt));
 }
 
 /// The name that PostgreSQL makes for an index of these columns, such as `orders_day_idx`, with the

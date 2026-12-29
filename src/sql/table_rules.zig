@@ -52,6 +52,7 @@ pub fn checkTable(
         .unique => |key| try checkKey(db, &table, key.columns),
         .check => |check| try checkCondition(db, arena, &table, check.sql),
         .foreign_key => {}, // See `foreign_key.zig`.
+        .exclusion => {}, // See `exclusion.zig`.
     };
     if (primary_key_count > 1) return hasPrimaryKey(db, stmt.name);
     try checkNames(db, arena.allocator(), &table, stmt);
@@ -79,7 +80,10 @@ fn checkNames(
     }
     for (stmt.table_constraints) |constraint| {
         const name = constraint.name orelse continue;
-        const is_key = constraint.rule == .primary_key or constraint.rule == .unique;
+        const is_key = switch (constraint.rule) {
+            .primary_key, .unique, .exclusion => true,
+            .check, .foreign_key => false,
+        };
         try constraint_mod.checkName(db, table, name, is_key);
         try names.append(gpa, name);
     }

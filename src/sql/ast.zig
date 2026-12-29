@@ -226,6 +226,13 @@ pub const TableRule = union(enum) {
     },
     check: Check,
     foreign_key: ForeignKey,
+    exclusion: Exclusion,
+};
+
+/// EXCLUDE: an index that has no name and no table yet, and the operator of each of its columns.
+pub const Exclusion = struct {
+    index: CreateIndexStmt,
+    signs: []const []const u8,
 };
 
 /// ORDER BY direction.

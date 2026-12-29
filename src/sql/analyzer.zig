@@ -1717,6 +1717,7 @@ pub const Analyzer = struct {
                 },
                 .check => {}, // See `table_rules.zig`.
                 .foreign_key => {}, // See `foreign_key.zig`.
+                .exclusion => {}, // See `exclusion.zig`.
             }
         }
 

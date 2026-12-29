@@ -283,7 +283,10 @@ pub const Dump = struct {
     /// Whether the constraint comes behind all rows of all tables: a row can name one that comes
     /// after it, or be older than a constraint that is NOT VALID.
     fn isLate(constraint: *const Constraint) bool {
-        return constraint.rule == .foreign_key or constraint.flags.is_not_valid;
+        return switch (constraint.rule) {
+            .foreign_key, .exclusion => true,
+            .primary_key, .unique, .check => constraint.flags.is_not_valid,
+        };
     }
 
     /// Whether the DEFAULT comes behind all tables, because it takes numbers from a sequence that
@@ -401,6 +404,7 @@ pub const Dump = struct {
             .unique => try self.out.writeAll(" UNIQUE "),
             .check => |sql| try self.writeExpression(" CHECK (", sql, ")"),
             .foreign_key => |*key| try self.writeForeignKey(key),
+            .exclusion => |signs| try self.writeExclusion(table, constraint, signs),
         }
         if (constraint.keyColumns()) |names| try self.writeNames(names);
         try self.writeFlags(constraint.flags);
@@ -436,7 +440,7 @@ pub const Dump = struct {
         const only = switch (constraints[0].rule) {
             .primary_key, .unique => |names| if (names.len == 1) names[0] else return false,
             .check => |sql| constraint_mod.onlyColumn(table, sql),
-            .foreign_key => return false,
+            .foreign_key, .exclusion => return false,
         };
         return std.ascii.eqlIgnoreCase(only, column.name);
     }
@@ -516,24 +520,50 @@ pub const Dump = struct {
                 try writeUpper(self.out, @tagName(index.index_type));
             }
             try self.out.writeAll(" ");
-            try self.out.writeAll("(");
-            for (0..index.columnCount()) |i| {
-                if (i > 0) try self.out.writeAll(", ");
-                switch (index.partAt(i)) {
-                    .column => |place| try self.writeName(table.columns[place].name),
-                    .expression => |sql| try self.writeExpression("", sql, ""),
-                }
-                if (index.classAt(i)) |class| try self.out.print(" {s}", .{class});
-                try self.out.print("{f}", .{index.orderAt(i)});
-            }
-            try self.out.writeAll(")");
-            if (index.included_columns.len > 0) {
-                try self.out.writeAll(" INCLUDE ");
-                try self.writeNames(index.included_columns);
-            }
+            try self.writeIndexParts(table, &index, null);
             try self.writeExpression(" WHERE ", index.condition, "");
             try self.out.writeAll(";\n");
         }
+    }
+
+    /// `signs` are the operators of an EXCLUDE.
+    fn writeIndexParts(
+        self: *Dump,
+        table: *const TableInfo,
+        index: *const catalog.IndexInfo,
+        signs: ?[]const []const u8,
+    ) !void {
+        try self.out.writeAll("(");
+        for (0..index.columnCount()) |i| {
+            if (i > 0) try self.out.writeAll(", ");
+            switch (index.partAt(i)) {
+                .column => |place| try self.writeName(table.columns[place].name),
+                .expression => |sql| try self.writeExpression("", sql, ""),
+            }
+            if (index.classAt(i)) |class| try self.out.print(" {s}", .{class});
+            try self.out.print("{f}", .{index.orderAt(i)});
+            if (signs) |texts| try self.out.print(" WITH {s}", .{texts[i]});
+        }
+        try self.out.writeAll(")");
+        if (index.included_columns.len == 0) return;
+        try self.out.writeAll(" INCLUDE ");
+        try self.writeNames(index.included_columns);
+    }
+
+    fn writeExclusion(
+        self: *Dump,
+        table: *const TableInfo,
+        constraint: *const Constraint,
+        signs: []const []const u8,
+    ) !void {
+        const index = for (table.indexes) |*index| {
+            if (table.isNamedLike(index, constraint.name)) break index;
+        } else return error.InvalidSchemaData;
+        try self.out.writeAll(" EXCLUDE USING ");
+        try writeUpper(self.out, @tagName(index.index_type));
+        try self.out.writeAll(" ");
+        try self.writeIndexParts(table, index, signs);
+        try self.writeExpression(" WHERE (", index.condition, ")");
     }
 
     // ── Comments ──
@@ -1653,6 +1683,18 @@ test "a dump has the ranges of columns, domains and functions" {
         \\  AS 'SELECT upper(r) - lower(r)';
         \\CREATE VIEW v AS
         \\  SELECT id, open * '[10,20)'::INT4RANGE AS late FROM t WHERE open -|- '[17,18)';
+    );
+}
+
+test "a dump makes the constraints that keep ranges apart again" {
+    try expectRoundTrip(
+        \\CREATE TABLE stays (
+        \\  id INTEGER PRIMARY KEY, room INTEGER, during TSRANGE, cancelled BOOLEAN,
+        \\  EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT cancelled),
+        \\  CONSTRAINT "one Name" EXCLUDE (lower(room::text) WITH =) DEFERRABLE INITIALLY DEFERRED,
+        \\  EXCLUDE USING gist (id WITH =, room WITH <>) INCLUDE (cancelled)
+        \\);
+        \\INSERT INTO stays VALUES (1, 1, '[2024-01-01,2024-01-03)'), (2, 2, NULL);
     );
 }
 

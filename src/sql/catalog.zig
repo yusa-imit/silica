@@ -669,15 +669,15 @@ pub const TableInfo = struct {
         return null;
     }
 
-    /// Whether the index belongs to a PRIMARY KEY or a UNIQUE, and not to a CREATE INDEX.
+    /// Whether the index belongs to a constraint, and not to a CREATE INDEX.
     pub fn isOfConstraint(self: *const TableInfo, index: *const IndexInfo) bool {
         return self.constraintOf(index) != null;
     }
 
-    /// The PRIMARY KEY or the UNIQUE that an index belongs to.
+    /// The PRIMARY KEY, UNIQUE or EXCLUDE that an index belongs to.
     pub fn constraintOf(self: *const TableInfo, index: *const IndexInfo) ?*const Constraint {
         for (self.constraints) |*constraint| {
-            if (constraint.keyColumns() == null) continue;
+            if (!constraint.hasIndex()) continue;
             if (self.isNamedLike(index, constraint.name)) return constraint;
         }
         return null;

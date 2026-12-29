@@ -120,16 +120,16 @@ fn searchRanges(condition: *const Condition, index: *const IndexInfo) EngineErro
     const arena = condition.arena.allocator();
     const pages = condition.db.pages;
     const column_count = index.columnCount();
-    const range_place = try range_entries.placeIn(condition.db, condition.table, index);
+    const layout: range_entries.Layout = try .of(condition.db, condition.table, index);
     var groups: []const []const u8 = &.{""};
-    for (0..column_count) |i| if (i != range_place) {
+    for (0..column_count) |i| if (layout.isInGroup(i)) {
         const limits = try Indexed.of(condition, index, rule, i).limits(condition);
         const values = limits.values orelse return null;
         if (groups.len * values.len > group_count_max) return null;
         groups = try longerGroups(arena, pages, groups, values, column_count);
     };
     var best: ?Search = null;
-    const indexed: Indexed = .of(condition, index, rule, range_place);
+    const indexed: Indexed = .of(condition, index, rule, layout.place);
     for (condition.parts) |part| {
         const found = try findRange(condition, &indexed, part) orelse continue;
         const all = try range_search.spansOf(arena, groups, found) orelse continue;

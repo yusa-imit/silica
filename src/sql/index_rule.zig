@@ -193,6 +193,7 @@ pub const Definition = struct {
     index: IndexInfo,
     /// The types of its columns.
     types: []const catalog.ColumnType,
+    targets: []const cast.Target,
 };
 
 /// `arena` owns the result.
@@ -209,6 +210,7 @@ pub fn define(
     const classes = try gpa.alloc([]const u8, places.len);
     var expressions: std.ArrayList([]const u8) = .empty;
     const types = try gpa.alloc(catalog.ColumnType, places.len);
+    const targets = try gpa.alloc(cast.Target, places.len);
     for (stmt.columns, places, orders, classes, 0..) |*item, *place, *order, *class, i| {
         order.* = .of(item);
         const target: cast.Target = if (item.column()) |name| column: {
@@ -229,6 +231,7 @@ pub fn define(
             break :expression (try checkedExpr(db, arena, table, item.sql, .expression)).type;
         };
         types[i] = target.column_type;
+        targets[i] = target;
         class.* = try className(db, method, item.class orelse "", target);
     }
     var condition: []const u8 = "";
@@ -241,7 +244,7 @@ pub fn define(
         if (class.len > 0) break true;
     } else false;
     const is_column = places[0] != IndexInfo.expression_place;
-    return .{ .types = types, .index = .{
+    return .{ .types = types, .targets = targets, .index = .{
         .column_name = if (is_column) table.columns[places[0]].name else "",
         .column_index = places[0],
         .other_columns = places[1..],
@@ -251,6 +254,25 @@ pub fn define(
         .classes = if (has_classes) classes else &.{},
         .root_page_id = 0,
     } };
+}
+
+/// The kind of index with a name such as `gist`.
+pub fn methodNamed(db: *Database, name: []const u8) EngineError!IndexType {
+    for (std.enums.values(IndexType)) |method| {
+        if (std.ascii.eqlIgnoreCase(name, @tagName(method))) return method;
+    }
+    return db.refuse("42704", name, "access method \"{s}\" does not exist", .{name});
+}
+
+/// What the columns of an index are called in the name of one that has none, each only once.
+pub fn namesOf(arena: Allocator, stmt: *const ast.CreateIndexStmt) Allocator.Error![][]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stmt.columns) |*item| {
+        const name = ast.indexedName(item.expr);
+        try names.append(arena, try uniqueName(arena, names.items, name));
+    }
+    try names.appendSlice(arena, stmt.included_columns);
+    return names.items;
 }
 
 /// An index of what is in the values does not know the values themselves.
@@ -374,26 +396,32 @@ pub fn statementOf(
     table: *const TableInfo,
     index: *const IndexInfo,
 ) EngineError!ast.CreateIndexStmt {
-    const items = try arena.allocator().alloc(ast.IndexItem, index.columnCount());
+    const gpa = arena.allocator();
+    const items = try gpa.alloc(ast.IndexItem, index.columnCount());
     for (items, 0..) |*item, i| {
         item.* = switch (index.partAt(i)) {
-            .column => |place| try .ofColumn(arena, table.columns[place].name),
-            .expression => |sql| .{ .expr = try db.parseStoredExpr(arena, sql), .sql = sql },
+            .column => |place| try .ofColumn(arena, try gpa.dupe(u8, table.columns[place].name)),
+            .expression => |text| expression: {
+                const sql = try gpa.dupe(u8, text);
+                break :expression .{ .expr = try db.parseStoredExpr(arena, sql), .sql = sql };
+            },
         };
         const order = index.orderAt(i);
         item.direction = if (order.is_descending) .desc else .asc;
         // Only an order that is not the usual one is worth words.
         const is_usual = order.has_nulls_first == order.is_descending;
         item.nulls = if (is_usual) null else if (order.has_nulls_first) .first else .last;
-        item.class = index.classAt(i);
+        item.class = if (index.classAt(i)) |class| try gpa.dupe(u8, class) else null;
     }
-    const sql = index.condition;
+    const included = try gpa.alloc([]const u8, index.included_columns.len);
+    for (included, index.included_columns) |*to, name| to.* = try gpa.dupe(u8, name);
+    const sql = try gpa.dupe(u8, index.condition);
     return .{
         .name = "",
         .table = table.name,
         .unique = index.is_unique,
         .columns = items,
-        .included_columns = index.included_columns,
+        .included_columns = included,
         .index_type = @tagName(index.index_type),
         .condition = if (sql.len == 0)
             null

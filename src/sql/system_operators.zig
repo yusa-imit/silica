@@ -194,6 +194,12 @@ pub fn numberFor(method: IndexType, type_number: u32) u32 {
     } else 0;
 }
 
+pub fn findNumber(number: u32) ?*const Class {
+    return for (&classes) |*class| {
+        if (class.number == number) break class;
+    } else null;
+}
+
 pub fn find(method: IndexType, name: []const u8) ?*const Class {
     return for (&classes) |*class| {
         if (class.method == method and std.mem.eql(u8, class.name, name)) break class;
