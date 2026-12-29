@@ -209,11 +209,10 @@ fn addOfTable(
         const place: Owner.OfIndex = .{ .table = name, .name = own, .expression = null };
         try add(arena, texts, index.condition, .{ .index = place });
     }
-    for (try catalog.listPoliciesForTable(arena, name)) |policy_name| {
-        const policy = catalog.getPolicy(name, policy_name) catch |err|
-            if (isDamage(err)) continue else return err;
-        defer policy.deinit();
-        const owner: Owner = .{ .policy = .{ .table = name, .name = policy_name } };
+    const policies = catalog.policiesOf(arena, name) catch |err|
+        if (isDamage(err)) return else return err;
+    for (policies) |*policy| {
+        const owner: Owner = .{ .policy = .{ .table = name, .name = policy.policy_name } };
         try add(arena, texts, policy.using_expr orelse "", owner);
         try add(arena, texts, policy.with_check_expr orelse "", owner);
     }

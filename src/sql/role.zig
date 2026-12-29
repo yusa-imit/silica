@@ -17,6 +17,7 @@ const EngineError = engine.EngineError;
 const grant = @import("grant.zig");
 const notice = @import("notice.zig");
 const ownership = @import("ownership.zig");
+const policy = @import("policy.zig");
 const Parser = @import("parser.zig").Parser;
 const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
@@ -460,6 +461,7 @@ fn rename(
     }
     try grant.renameRole(db, arena, old_name, new_name);
     try default_privilege.renameRole(db, arena, old_name, new_name);
+    try policy.renameRole(db, arena, old_name, new_name);
     db.catalog.dropRole(old_name, false) catch |err| return Database.catalogError(err);
 }
 
@@ -479,6 +481,7 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
         var uses: std.ArrayList([]const u8) = .empty;
         try grant.addUsesOf(db, arena, name, &uses);
         try default_privilege.addUsesOf(db, arena, name, &uses);
+        try policy.addUsesOf(db, arena, name, &uses);
         if (uses.items.len > 0) {
             const text = "role \"{s}\" cannot be dropped because some objects depend on it";
             const err = db.refuse("2BP01", name, text, .{name});
@@ -513,19 +516,13 @@ pub fn owned(db: *Database, tree: *ast.AstArena, stmt: *const ast.OwnedStmt) Eng
         try ownership.drop(db, tree, name, stmt.cascade);
         try grant.dropRole(db, arena, name);
         try default_privilege.dropRole(db, arena, name);
+        try policy.dropRole(db, arena, name);
     }
 }
 
-/// The roles of a policy. It is for every session, so PUBLIC or the user that has all rights has to
-/// be one of them.
-pub fn parsePolicyRoles(parser: *Parser) Error!void {
-    const token = parser.peek();
-    const is_for_all = for (try parseNames(parser, parseGrantee)) |name| {
-        if (name.len == 0 or std.mem.eql(u8, name, privilege.own_name)) break true;
-    } else false;
-    if (is_for_all) return;
-    const text = "a policy for some roles is not supported";
-    return parser.refuse(token, "0A000", text, .{});
+/// The names behind TO, of which the empty one is PUBLIC.
+pub fn parsePolicyRoles(parser: *Parser) Error![]const []const u8 {
+    return parseNames(parser, parseGrantee);
 }
 
 // ── The role of a session ──

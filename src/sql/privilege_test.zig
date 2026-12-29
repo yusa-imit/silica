@@ -61,13 +61,6 @@ test "SET ROLE" {
     const settings = "a role cannot have settings of its own";
     try expectRefused(&session, settings, "ALTER ROLE reader SET search_path = app");
     try expectRefused(&session, settings, "ALTER ROLE reader IN DATABASE x RESET ALL");
-    try expectRefused(
-        &session,
-        "a policy for some roles is not supported",
-        "CREATE POLICY mine ON t FOR SELECT TO reader USING (id = 1)",
-    );
-    try session.run("CREATE POLICY mine ON t FOR SELECT TO reader, PUBLIC USING (id = 1)");
-    try session.run("CREATE POLICY own ON t TO CURRENT_USER USING (id = 2)");
 }
 
 test "GRANT ON DATABASE takes any name" {

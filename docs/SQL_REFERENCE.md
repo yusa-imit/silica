@@ -3354,8 +3354,13 @@ ALTER TABLE table_name ENABLE ROW LEVEL SECURITY;
 CREATE POLICY policy_name ON table_name
     [AS {PERMISSIVE | RESTRICTIVE}]
     [FOR {ALL | SELECT | INSERT | UPDATE | DELETE}]
+    [TO {role_name | PUBLIC | CURRENT_USER} [, ...]]
     [USING (condition)]
     [WITH CHECK (condition)];
+
+ALTER POLICY policy_name ON table_name RENAME TO new_name;
+ALTER POLICY policy_name ON table_name
+    [TO ...] [USING (condition)] [WITH CHECK (condition)];
 ```
 
 USING says which rows a statement can see, change and delete. WITH CHECK says which rows it can
@@ -3367,9 +3372,12 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
-- The policies hold for everybody, also for the owner of the table and for a superuser, whom PostgreSQL lets see all
-  rows. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing, and `TO` before USING takes only PUBLIC and
-  CURRENT_USER.
+- `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
+  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
+- **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a
+  superuser, those of all roles count. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing.
+- After `SET row_security = off`, a superuser sees and writes all rows. Another role gets an error instead of a part of
+  the rows. A role with `BYPASSRLS` always sees all.
 
 A policy often asks for whom the connection works, which the application says in a
 [setting](CONFIGURATION.md#the-statements) with a dot in its name:
@@ -3517,7 +3525,7 @@ sees its own changes there.
 |---|---|
 | `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_description` | Tables, views, indexes, sequences, their columns, and what COMMENT says about them |
 | `pg_index`, `pg_indexes`, `pg_am`, `pg_opclass`, `pg_opfamily` | Indexes |
-| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy` | Constraints, what belongs to what, triggers and policies |
+| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy`, `pg_policies` | Constraints, what belongs to what, triggers and policies |
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_settings`, `pg_tablespace` | Schemas, the database and settings |

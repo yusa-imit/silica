@@ -1935,6 +1935,15 @@ pub const CreatePolicyStmt = struct {
     with_check_expr: ?Expr = null, // WITH CHECK clause (for INSERT, UPDATE)
     using_expr_sql: ?[]const u8 = null, // Serialized SQL text of USING expression
     with_check_expr_sql: ?[]const u8 = null, // Serialized SQL text of WITH CHECK expression
+    /// Empty without TO. The empty name is PUBLIC.
+    roles: []const []const u8 = &.{},
+};
+
+/// ALTER POLICY name ON table {RENAME TO new_name | [TO ...] [USING (...)] [WITH CHECK (...)]}
+pub const AlterPolicyStmt = struct {
+    /// What is not there stays as it is. The command and the type are those of the policy.
+    change: CreatePolicyStmt,
+    new_name: ?[]const u8 = null,
 };
 
 /// DROP POLICY statement: DROP POLICY [IF EXISTS] name ON table
@@ -2223,6 +2232,7 @@ pub const Stmt = union(enum) {
     default_privileges: DefaultPrivilegesStmt,
     owned: OwnedStmt,
     create_policy: CreatePolicyStmt,
+    alter_policy: AlterPolicyStmt,
     drop_policy: DropPolicyStmt,
     alter_table: AlterTableStmt,
     set: SetStmt,

@@ -24,6 +24,8 @@ const temporary_mod = @import("temporary.zig");
 const count16 = table_record.count16;
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
+const stored_policy = @import("stored_policy.zig");
+const StoredPolicy = stored_policy.StoredPolicy;
 const stored_trigger = @import("stored_trigger.zig");
 const StoredTrigger = stored_trigger.StoredTrigger;
 
@@ -927,17 +929,16 @@ pub const Catalog = struct {
     /// Whether there are triggers or row security policies for a table.
     pub fn hasRules(self: *Catalog, arena: Allocator, table_name: []const u8) !bool {
         if (try self.isRLSEnabled(table_name)) return true;
-        if ((try self.listPoliciesForTable(arena, table_name)).len > 0) return true;
+        if ((try self.policiesOf(arena, table_name)).len > 0) return true;
         return (try self.triggersOf(arena, table_name)).len > 0;
     }
 
     fn dropPoliciesOf(self: *Catalog, table_name: []const u8) !void {
-        const names = try self.listPoliciesForTable(self.allocator, table_name);
-        defer {
-            for (names) |name| self.allocator.free(name);
-            self.allocator.free(names);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        for (try self.policiesOf(arena.allocator(), table_name)) |*policy| {
+            try self.dropPolicy(table_name, policy.policy_name, true);
         }
-        for (names) |name| try self.dropPolicy(table_name, name, true);
     }
 
     fn dropTriggersOf(self: *Catalog, table_name: []const u8) !void {
@@ -2455,197 +2456,63 @@ pub const Catalog = struct {
 
     // ── Row-Level Security Policy Management ────────────────
 
-    /// RLS policy metadata stored in catalog.
-    pub const PolicyInfo = struct {
-        policy_name: []const u8,
-        table_name: []const u8,
-        policy_type: ast.PolicyType,
-        command: ast.PolicyCommand,
-        using_expr: ?[]const u8, // Serialized USING expression (optional)
-        with_check_expr: ?[]const u8, // Serialized WITH CHECK expression (optional)
-        allocator: Allocator,
-
-        pub fn deinit(self: PolicyInfo) void {
-            self.allocator.free(self.policy_name);
-            self.allocator.free(self.table_name);
-            if (self.using_expr) |expr| {
-                self.allocator.free(expr);
-            }
-            if (self.with_check_expr) |expr| {
-                self.allocator.free(expr);
-            }
-        }
-    };
-
     fn makePolicyKey(self: *Catalog, table_name: []const u8, policy_name: []const u8) ![]u8 {
-        const prefix = "policy:";
-        // Key format: "policy:<table_name>:<policy_name>"
-        const key = try self.allocator.alloc(u8, prefix.len + table_name.len + 1 + policy_name.len);
-        @memcpy(key[0..prefix.len], prefix);
-        @memcpy(key[prefix.len..][0..table_name.len], table_name);
-        key[prefix.len + table_name.len] = ':';
-        @memcpy(key[prefix.len + table_name.len + 1 ..], policy_name);
-        return key;
+        return std.mem.concat(self.allocator, u8, &.{ "policy:", table_name, ":", policy_name });
     }
 
-    /// Create a new RLS policy.
-    pub fn createPolicy(
-        self: *Catalog,
-        stmt: ast.CreatePolicyStmt,
-    ) !void {
-        const key = try self.makePolicyKey(stmt.table_name, stmt.policy_name);
+    /// Writes a policy in the place of one with the same name, if there is one.
+    pub fn putPolicy(self: *Catalog, policy: *const StoredPolicy) !void {
+        const key = try self.makePolicyKey(policy.table_name, policy.policy_name);
         defer self.allocator.free(key);
-
-        // Check if policy already exists
-        const existing = try self.readKey(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
-        }
-
-        // Serialize policy metadata:
-        // [table_name_len: u16][table_name_bytes...]
-        // [policy_type: u8]
-        // [command: u8]
-        // [has_using: u8]
-        // if has_using:
-        //   [using_len: u32][using_bytes...]
-        // [has_with_check: u8]
-        // if has_with_check:
-        //   [with_check_len: u32][with_check_bytes...]
-
-        var total_size: usize = 0;
-
-        // Table name
-        total_size += 2 + stmt.table_name.len;
-
-        // Policy type
-        total_size += 1;
-
-        // Command
-        total_size += 1;
-
-        // USING expression
-        total_size += 1; // has_using flag
-        if (stmt.using_expr_sql) |sql| {
-            total_size += 4 + sql.len;
-        }
-
-        // WITH CHECK expression
-        total_size += 1; // has_with_check flag
-        if (stmt.with_check_expr_sql) |sql| {
-            total_size += 4 + sql.len;
-        }
-
-        const value_buf = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(value_buf);
-
-        var offset: usize = 0;
-
-        // Table name
-        std.mem.writeInt(u16, value_buf[offset..][0..2], try count16(stmt.table_name.len), .little);
-        offset += 2;
-        @memcpy(value_buf[offset..][0..stmt.table_name.len], stmt.table_name);
-        offset += stmt.table_name.len;
-
-        // Policy type
-        value_buf[offset] = @backingInt(stmt.policy_type);
-        offset += 1;
-
-        // Command
-        value_buf[offset] = @backingInt(stmt.command);
-        offset += 1;
-
-        // USING expression
-        if (stmt.using_expr_sql) |sql| {
-            value_buf[offset] = 1;
-            offset += 1;
-            std.mem.writeInt(u32, value_buf[offset..][0..4], @intCast(sql.len), .little);
-            offset += 4;
-            @memcpy(value_buf[offset..][0..sql.len], sql);
-            offset += sql.len;
-        } else {
-            value_buf[offset] = 0;
-            offset += 1;
-        }
-
-        // WITH CHECK expression
-        if (stmt.with_check_expr_sql) |sql| {
-            value_buf[offset] = 1;
-            offset += 1;
-            std.mem.writeInt(u32, value_buf[offset..][0..4], @intCast(sql.len), .little);
-            offset += 4;
-            @memcpy(value_buf[offset..][0..sql.len], sql);
-            offset += sql.len;
-        } else {
-            value_buf[offset] = 0;
-            offset += 1;
-        }
-
-        try self.tree.insert(key, value_buf);
+        const record = try stored_policy.write(self.allocator, policy);
+        defer self.allocator.free(record);
+        try self.deleteEntry(key);
+        try self.tree.insert(key, record);
     }
 
-    /// Retrieve an RLS policy by table and policy name.
-    pub fn getPolicy(self: *Catalog, table_name: []const u8, policy_name: []const u8) !PolicyInfo {
+    /// `arena` owns the result.
+    pub fn findPolicy(
+        self: *Catalog,
+        arena: Allocator,
+        table_name: []const u8,
+        policy_name: []const u8,
+    ) !?StoredPolicy {
         const key = try self.makePolicyKey(table_name, policy_name);
         defer self.allocator.free(key);
+        const record = try self.readKey(arena, key) orelse return null;
+        return try stored_policy.read(arena, policy_name, record);
+    }
 
-        const value = try self.readKey(self.allocator, key);
-        if (value == null) return CatalogError.TypeNotFound; // Reuse error
-
-        defer self.allocator.free(value.?);
-
-        var offset: usize = 0;
-
-        // Table name
-        const table_name_len = std.mem.readInt(u16, value.?[offset..][0..2], .little);
-        offset += 2;
-        const table_name_stored = value.?[offset..][0..table_name_len];
-        offset += table_name_len;
-
-        // Policy type
-        const policy_type: ast.PolicyType = @fromBackingInt(@intCast(value.?[offset]));
-        offset += 1;
-
-        // Command
-        const command: ast.PolicyCommand = @fromBackingInt(@intCast(value.?[offset]));
-        offset += 1;
-
-        // USING expression
-        var using_expr: ?[]const u8 = null;
-        const has_using = value.?[offset];
-        offset += 1;
-        if (has_using == 1) {
-            const using_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-            offset += 4;
-            if (using_len > 0) {
-                using_expr = try self.allocator.dupe(u8, value.?[offset..][0..using_len]);
-                offset += using_len;
-            }
+    /// The policies of a table, in the order of their names. `arena` owns the result.
+    pub fn policiesOf(
+        self: *Catalog,
+        arena: Allocator,
+        table_name: []const u8,
+    ) ![]const StoredPolicy {
+        const prefix = try self.makePolicyKey(table_name, "");
+        defer self.allocator.free(prefix);
+        var cursor = Cursor.init(arena, &self.tree);
+        defer cursor.deinit();
+        try cursor.seek(prefix);
+        var policies: std.ArrayList(StoredPolicy) = .empty;
+        while (try cursor.next()) |entry| {
+            const name = std.mem.cutPrefix(u8, entry.key, prefix) orelse break;
+            try policies.append(arena, try stored_policy.read(arena, name, entry.value));
         }
+        return policies.items;
+    }
 
-        // WITH CHECK expression
-        var with_check_expr: ?[]const u8 = null;
-        const has_with_check = value.?[offset];
-        offset += 1;
-        if (has_with_check == 1) {
-            const with_check_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-            offset += 4;
-            if (with_check_len > 0) {
-                with_check_expr = try self.allocator.dupe(u8, value.?[offset..][0..with_check_len]);
-                offset += with_check_len;
-            }
+    /// Those of all tables. `arena` owns the result.
+    pub fn listPolicies(self: *Catalog, arena: Allocator) ![]const StoredPolicy {
+        const entries = try self.listEntries(arena, .policy);
+        const policies = try arena.alloc(StoredPolicy, entries.len);
+        for (policies, entries) |*policy, entry| {
+            policy.* = try stored_policy.read(arena, "", entry.value);
+            const place = policy.table_name.len + 1;
+            if (entry.name.len < place) return error.InvalidSchemaData;
+            policy.policy_name = entry.name[place..];
         }
-
-        return PolicyInfo{
-            .policy_name = try self.allocator.dupe(u8, policy_name),
-            .table_name = try self.allocator.dupe(u8, table_name_stored),
-            .policy_type = policy_type,
-            .command = command,
-            .using_expr = using_expr,
-            .with_check_expr = with_check_expr,
-            .allocator = self.allocator,
-        };
+        return policies;
     }
 
     /// Drop an RLS policy.
@@ -2671,64 +2538,6 @@ pub const Catalog = struct {
         } else {
             if (!if_exists) return CatalogError.TypeNotFound;
         }
-    }
-
-    /// Check if an RLS policy exists.
-    pub fn policyExists(self: *Catalog, table_name: []const u8, policy_name: []const u8) !bool {
-        const key = try self.makePolicyKey(table_name, policy_name);
-        defer self.allocator.free(key);
-
-        const value = try self.readKey(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
-    }
-
-    /// List all RLS policies for a specific table.
-    pub fn listPoliciesForTable(
-        self: *Catalog,
-        allocator: Allocator,
-        table_name: []const u8,
-    ) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
-
-        const policy_prefix = "policy:";
-        const table_prefix_len = policy_prefix.len + table_name.len + 1; // "policy:<table>:"
-
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            if (entry.key.len > table_prefix_len and
-                std.mem.eql(u8, entry.key[0..policy_prefix.len], policy_prefix))
-            {
-                // Check if key starts with "policy:<table>:"
-                const key_table_start = policy_prefix.len;
-                const key_table_end = key_table_start + table_name.len;
-                if (entry.key.len > key_table_end and
-                    std.mem.eql(u8, entry.key[key_table_start..key_table_end], table_name) and
-                    entry.key[key_table_end] == ':')
-                {
-                    const policy_name = entry.key[key_table_end + 1 ..];
-                    const name_copy = try allocator.dupe(u8, policy_name);
-                    errdefer allocator.free(name_copy);
-                    try names.append(allocator, name_copy);
-                }
-            }
-        }
-
-        return names.toOwnedSlice(allocator);
     }
 
     /// Enable RLS for a specific table.
@@ -4933,420 +4742,61 @@ test "a trigger belongs to its table, and two tables can have the same name for 
     try std.testing.expect(try catalog.findTrigger(arena.allocator(), "t1", "b") != null);
 }
 
-// ── RLS Policy Catalog Tests ─────────────────────
+// ── Policies ─────────────────────────
 
-test "Catalog createPolicy — basic SELECT policy" {
+test "the policies of a table" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
 
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "user_select_policy",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = null,
-        .with_check_expr = null,
+    const all = [_]StoredPolicy{
+        .{ .policy_name = "a", .table_name = "posts", .command = .update },
+        .{ .policy_name = "a", .table_name = "users2" },
+        .{ .policy_name = "all", .table_name = "users" },
+        .{ .policy_name = "delete", .table_name = "users", .command = .delete },
+        .{
+            .policy_name = "insert",
+            .table_name = "users",
+            .policy_type = .restrictive,
+            .command = .insert,
+            .with_check_expr = "active = true",
+        },
+        .{
+            .policy_name = "select",
+            .table_name = "users",
+            .command = .select,
+            .using_expr = "user_id = 1",
+            .roles = &.{ "reader", "kim" },
+        },
+        .{
+            .policy_name = "update",
+            .table_name = "users",
+            .command = .update,
+            .using_expr = "id > 0",
+            .with_check_expr = "id > 1",
+        },
     };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("users", "user_select_policy");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("user_select_policy", info.policy_name);
-    try std.testing.expectEqualStrings("users", info.table_name);
-    try std.testing.expectEqual(ast.PolicyType.permissive, info.policy_type);
-    try std.testing.expectEqual(ast.PolicyCommand.select, info.command);
-    try std.testing.expect(info.using_expr == null);
-    try std.testing.expect(info.with_check_expr == null);
-}
-
-test "Catalog createPolicy — restrictive INSERT policy with WITH CHECK" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const with_check_expr = ast.Expr{
-        .boolean_literal = true,
-    };
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "restrict_insert",
-        .table_name = "documents",
-        .policy_type = .restrictive,
-        .command = .insert,
-        .using_expr = null,
-        .with_check_expr = with_check_expr,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("documents", "restrict_insert");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("restrict_insert", info.policy_name);
-    try std.testing.expectEqualStrings("documents", info.table_name);
-    try std.testing.expectEqual(ast.PolicyType.restrictive, info.policy_type);
-    try std.testing.expectEqual(ast.PolicyCommand.insert, info.command);
-    try std.testing.expect(info.using_expr == null);
-    // WITH CHECK expression serialized as empty for now
-    try std.testing.expect(info.with_check_expr == null);
-}
-
-test "Catalog createPolicy — UPDATE policy with USING and WITH CHECK" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const using_expr = ast.Expr{
-        .boolean_literal = true,
-    };
-
-    const with_check_expr = ast.Expr{
-        .boolean_literal = false,
-    };
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "update_own_rows",
-        .table_name = "posts",
-        .policy_type = .permissive,
-        .command = .update,
-        .using_expr = using_expr,
-        .with_check_expr = with_check_expr,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("posts", "update_own_rows");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("update_own_rows", info.policy_name);
-    try std.testing.expectEqualStrings("posts", info.table_name);
-    try std.testing.expectEqual(ast.PolicyType.permissive, info.policy_type);
-    try std.testing.expectEqual(ast.PolicyCommand.update, info.command);
-    // Expressions serialized as empty for now
-    try std.testing.expect(info.using_expr == null);
-    try std.testing.expect(info.with_check_expr == null);
-}
-
-test "Catalog createPolicy — all commands policy" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "admin_policy",
-        .table_name = "secure_data",
-        .policy_type = .permissive,
-        .command = .all,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("secure_data", "admin_policy");
-    defer info.deinit();
-
-    try std.testing.expectEqual(ast.PolicyCommand.all, info.command);
-}
-
-test "Catalog dropPolicy — existing policy" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "temp_policy",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    // Verify it exists
-    try std.testing.expect(try tc.catalog.policyExists("users", "temp_policy"));
-
-    // Drop it
-    try tc.catalog.dropPolicy("users", "temp_policy", false);
-
-    // Verify it no longer exists
-    try std.testing.expect(!try tc.catalog.policyExists("users", "temp_policy"));
-}
-
-test "Catalog dropPolicy — IF EXISTS with nonexistent policy" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Should not error with IF EXISTS
-    try tc.catalog.dropPolicy("users", "nonexistent", true);
-}
-
-test "Catalog dropPolicy — nonexistent without IF EXISTS" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Should error without IF EXISTS
-    try std.testing.expectError(
-        CatalogError.TypeNotFound,
-        tc.catalog.dropPolicy("users", "nonexistent", false),
-    );
-}
-
-test "Catalog policyExists — existing and nonexistent" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "check_policy",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    try std.testing.expect(try tc.catalog.policyExists("users", "check_policy"));
-    try std.testing.expect(!try tc.catalog.policyExists("users", "nonexistent"));
-    try std.testing.expect(!try tc.catalog.policyExists("other_table", "check_policy"));
-}
-
-test "Catalog listPoliciesForTable — multiple policies" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt1 = ast.CreatePolicyStmt{
-        .policy_name = "policy_a",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    const stmt2 = ast.CreatePolicyStmt{
-        .policy_name = "policy_b",
-        .table_name = "users",
-        .policy_type = .restrictive,
-        .command = .insert,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    const stmt3 = ast.CreatePolicyStmt{
-        .policy_name = "policy_c",
-        .table_name = "posts",
-        .policy_type = .permissive,
-        .command = .update,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt1);
-    try tc.catalog.createPolicy(stmt2);
-    try tc.catalog.createPolicy(stmt3);
-
-    const users_policies = try tc.catalog.listPoliciesForTable(allocator, "users");
-    defer {
-        for (users_policies) |p| allocator.free(p);
-        allocator.free(users_policies);
-    }
-
-    const posts_policies = try tc.catalog.listPoliciesForTable(allocator, "posts");
-    defer {
-        for (posts_policies) |p| allocator.free(p);
-        allocator.free(posts_policies);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), users_policies.len);
-    try std.testing.expectEqual(@as(usize, 1), posts_policies.len);
-}
-
-test "Catalog listPoliciesForTable — no policies" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const policies = try tc.catalog.listPoliciesForTable(allocator, "nonexistent_table");
-    defer {
-        for (policies) |p| allocator.free(p);
-        allocator.free(policies);
-    }
-
-    try std.testing.expectEqual(@as(usize, 0), policies.len);
-}
-
-test "Catalog createPolicy — duplicate policy error" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "dup_policy",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    // Attempting to create again should error
-    try std.testing.expectError(CatalogError.TableAlreadyExists, tc.catalog.createPolicy(stmt));
-}
-
-test "Catalog getPolicy — nonexistent policy" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expectError(
-        CatalogError.TypeNotFound,
-        tc.catalog.getPolicy("users", "nonexistent"),
-    );
-}
-
-test "Catalog createPolicy — DELETE policy" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "delete_own",
-        .table_name = "comments",
-        .policy_type = .permissive,
-        .command = .delete,
-        .using_expr = null,
-        .with_check_expr = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("comments", "delete_own");
-    defer info.deinit();
-
-    try std.testing.expectEqual(ast.PolicyCommand.delete, info.command);
-}
-
-test "Catalog createPolicy — USING expression is stored and retrieved" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create a policy with a USING expression SQL string
-    // For now, create a dummy AST expression (it will be serialized as the SQL string)
-    const using_expr = ast.Expr{
-        .boolean_literal = true,
-    };
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "user_select_policy",
-        .table_name = "users",
-        .policy_type = .permissive,
-        .command = .select,
-        .using_expr = using_expr,
-        .with_check_expr = null,
-        .using_expr_sql = "user_id = 1",
-        .with_check_expr_sql = null,
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("users", "user_select_policy");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("user_select_policy", info.policy_name);
-    try std.testing.expectEqualStrings("users", info.table_name);
-    try std.testing.expectEqual(ast.PolicyCommand.select, info.command);
-
-    // CRITICAL: USING expression must be stored and retrieved (not null)
-    // This test will FAIL until createPolicy() serializes using_expr_sql into the catalog
-    try std.testing.expect(info.using_expr != null);
-    try std.testing.expectEqualStrings("user_id = 1", info.using_expr.?);
-    try std.testing.expect(info.with_check_expr == null);
-}
-
-test "Catalog createPolicy — WITH CHECK expression is stored and retrieved" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const with_check_expr = ast.Expr{
-        .boolean_literal = true,
-    };
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "insert_active_only",
-        .table_name = "items",
-        .policy_type = .permissive,
-        .command = .insert,
-        .using_expr = null,
-        .with_check_expr = with_check_expr,
-        .using_expr_sql = null,
-        .with_check_expr_sql = "status = 'active'",
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("items", "insert_active_only");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("insert_active_only", info.policy_name);
-    try std.testing.expectEqualStrings("items", info.table_name);
-    try std.testing.expectEqual(ast.PolicyCommand.insert, info.command);
-
-    // CRITICAL: WITH CHECK expression must be stored and retrieved (not null)
-    // This test will FAIL until createPolicy() serializes with_check_expr_sql into the catalog
-    try std.testing.expect(info.with_check_expr != null);
-    try std.testing.expectEqualStrings("status = 'active'", info.with_check_expr.?);
-    try std.testing.expect(info.using_expr == null);
-}
-
-test "Catalog createPolicy — both USING and WITH CHECK expressions stored" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const using_expr = ast.Expr{ .boolean_literal = true };
-    const with_check_expr = ast.Expr{ .boolean_literal = false };
-
-    const stmt = ast.CreatePolicyStmt{
-        .policy_name = "update_own_rows",
-        .table_name = "posts",
-        .policy_type = .permissive,
-        .command = .update,
-        .using_expr = using_expr,
-        .with_check_expr = with_check_expr,
-        .using_expr_sql = "author_id = current_user_id()",
-        .with_check_expr_sql = "is_published = false",
-    };
-
-    try tc.catalog.createPolicy(stmt);
-
-    const info = try tc.catalog.getPolicy("posts", "update_own_rows");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("update_own_rows", info.policy_name);
-    try std.testing.expectEqualStrings("posts", info.table_name);
-    try std.testing.expectEqual(ast.PolicyCommand.update, info.command);
-
-    // CRITICAL: Both expressions must be stored and retrieved
-    try std.testing.expect(info.using_expr != null);
-    try std.testing.expectEqualStrings("author_id = current_user_id()", info.using_expr.?);
-
-    try std.testing.expect(info.with_check_expr != null);
-    try std.testing.expectEqualStrings("is_published = false", info.with_check_expr.?);
+    for (&all) |*policy| try tc.catalog.putPolicy(policy);
+    try std.testing.expectEqualDeep(all[2..7], try tc.catalog.policiesOf(gpa, "users"));
+    try std.testing.expectEqualDeep(all[0..1], try tc.catalog.policiesOf(gpa, "posts"));
+    try std.testing.expectEqual(0, (try tc.catalog.policiesOf(gpa, "user")).len);
+    try std.testing.expectEqualDeep(&all, try tc.catalog.listPolicies(gpa));
+    try std.testing.expectEqualDeep(all[5], try tc.catalog.findPolicy(gpa, "users", "select"));
+    try std.testing.expectEqual(null, try tc.catalog.findPolicy(gpa, "users", "a"));
+
+    var changed = all[5];
+    changed.roles = &.{};
+    try tc.catalog.putPolicy(&changed);
+    try std.testing.expectEqualDeep(changed, try tc.catalog.findPolicy(gpa, "users", "select"));
+
+    try tc.catalog.dropPolicy("users", "select", false);
+    try std.testing.expectEqual(null, try tc.catalog.findPolicy(gpa, "users", "select"));
+    try tc.catalog.dropPolicy("users", "select", true);
+    const missing = tc.catalog.dropPolicy("users", "select", false);
+    try std.testing.expectError(CatalogError.TypeNotFound, missing);
 }
 
 // ── Role Catalog Tests ───────────────────────

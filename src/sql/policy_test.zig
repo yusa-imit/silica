@@ -1,6 +1,8 @@
 //! Row level security: which rows a statement reads and writes. The answers are those of
 //! PostgreSQL 16, for a role that the policies hold for.
 
+const std = @import("std");
+
 const Session = @import("answer_test.zig").Session;
 
 test "a query reads the rows that the policies of the table allow" {
@@ -237,4 +239,65 @@ test "a rule of one row does not take the row as a whole" {
         "CREATE INDEX i ON t (a) WHERE t IS NOT NULL",
         "ALTER TABLE t ADD CHECK (t IS NOT NULL)",
     }) |sql| try session.expectError(error.AnalysisError, sql);
+}
+
+test "without row_security, a superuser has all rows" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY low ON t USING (id < 3)",
+        "CREATE VIEW v AS SELECT id FROM t",
+    });
+    defer session.deinit();
+    const change = "UPDATE t SET id = 5 WHERE id = 2 RETURNING id";
+    for ([_][]const u8{ "t", "v" }) |name| {
+        var buffer: [80]u8 = undefined;
+        const query = try std.fmt.bufPrint(&buffer, "SELECT id FROM {s} ORDER BY id", .{name});
+        try session.expect(query, "1;2");
+        try session.run("SET row_security = off");
+        try session.expect(query, "1;2;3");
+        try session.run("SET row_security = on");
+        try session.expect(query, "1;2");
+    }
+    try session.expectError(error.RlsPolicyViolation, change);
+    try session.run("BEGIN");
+    try session.run("SET LOCAL row_security = off");
+    try session.expect(change, "5");
+    try session.expect("DELETE FROM t WHERE id = 3 RETURNING id", "3");
+    try session.run("COMMIT");
+    try session.expect("SELECT id FROM t", "1");
+    // A statement that was prepared before
+    try session.run("PREPARE all_rows AS SELECT count(*) FROM t");
+    try session.expect("EXECUTE all_rows", "1");
+    try session.run("SET row_security = off");
+    try session.expect("EXECUTE all_rows", "2");
+}
+
+test "the policies of a role and of those that belong to it" {
+    var session = try Session.init(&.{
+        "CREATE ROLE staff",
+        "CREATE ROLE ann",
+        "GRANT staff TO ann",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "GRANT SELECT ON t TO staff",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY one ON t TO staff USING (id = 1)",
+        "CREATE POLICY two ON t TO ann USING (id = 2)",
+    });
+    defer session.deinit();
+    // The user silica is a superuser, and so in all roles.
+    try session.expect("SELECT id FROM t ORDER BY id", "1;2");
+    try session.run("PREPARE own AS SELECT id FROM t ORDER BY id");
+    for ([_][2][]const u8{ .{ "staff", "1" }, .{ "ann", "1;2" }, .{ "NONE", "1;2" } }) |each| {
+        var buffer: [40]u8 = undefined;
+        try session.run(try std.fmt.bufPrint(&buffer, "SET ROLE {s}", .{each[0]}));
+        try session.expect("SELECT id FROM t ORDER BY id", each[1]);
+        try session.expect("EXECUTE own", each[1]);
+    }
+    try session.run("ALTER ROLE ann RENAME TO kim");
+    try session.run("ALTER POLICY two ON t USING (id = 3)");
+    try session.run("SET ROLE kim");
+    try session.expect("SELECT id FROM t ORDER BY id", "1;3");
 }

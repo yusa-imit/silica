@@ -3710,8 +3710,7 @@ pub const Database = struct {
     }
 
     fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
-        if (scan.is_cte) return false;
-        return self.catalog.isRLSEnabled(scan.table);
+        return !scan.is_cte and try policy_mod.holdsFor(self, scan.table);
     }
 
     fn readableRows(
@@ -5588,7 +5587,7 @@ pub const Database = struct {
         // A row that breaks more than one is an error with the first name, as in PostgreSQL.
         std.mem.sort(Check, checks.items, {}, Check.isBefore);
 
-        const policies = try policy_mod.forWrite(self, arena, table.name, command);
+        const policies = try self.writePolicies(arena, &table, name, command);
         var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
         if (command.kind != .insert) {
             if (view) |info| if (info.where_clause) |where| {
@@ -5610,6 +5609,22 @@ pub const Database = struct {
             .row_policies = policies.new,
             .reader = self.rowReader(),
         };
+    }
+
+    /// Those of the owner of the view, if `named` is one on top of the table.
+    fn writePolicies(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        named: []const u8,
+        command: policy_mod.Write,
+    ) EngineError!policy_mod.WritePolicies {
+        const reader = self.acting;
+        defer self.acting = reader;
+        if (!std.mem.eql(u8, table.name, named)) {
+            self.acting = try self.ownerOf(&.{ .kind = .table, .name = named });
+        }
+        return policy_mod.forWrite(self, arena, table.name, command);
     }
 
     /// What a statement can name in the table, or in `view` on top of it.
@@ -6795,7 +6810,7 @@ pub const Database = struct {
         }
 
         // The row is there, so the policies cannot hide it from the statement: refuse it.
-        const policies = try policy_mod.forWrite(self, arena, table.name, .{
+        const policies = try self.writePolicies(arena, table, target.named, .{
             .kind = .update,
             .reads_rows = true,
         });
@@ -8447,19 +8462,13 @@ pub const Database = struct {
                 const is_drop = owned.new_role == null;
                 return .{ .message = if (is_drop) "DROP OWNED" else "REASSIGN OWNED" };
             },
-            .create_policy => |cp| {
-                try self.checkStatement(stmt);
-                try materialized_view.checkName(self, cp.table_name, .policy);
-                const policy = try stored_time.settledPolicy(self, arena.?, &cp);
-                self.catalog.createPolicy(policy) catch |err| {
-                    return switch (err) {
-                        error.TypeAlreadyExists,
-                        error.TableAlreadyExists,
-                        => self.objectExists("42710", "policy", cp.policy_name),
-                        else => catalogError(err),
-                    };
-                };
+            .create_policy => |*own| {
+                try policy_mod.create(self, arena.?, own);
                 return .{ .message = "CREATE POLICY" };
+            },
+            .alter_policy => |*own| {
+                try policy_mod.alter(self, arena.?, own);
+                return .{ .message = "ALTER POLICY" };
             },
             .drop_policy => |*own| {
                 try policy_mod.drop(self, own);

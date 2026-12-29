@@ -1234,10 +1234,13 @@ const Rows = struct {
         const own_catalog = &self.snapshot.catalog;
         for (self.snapshot.relations.values()) |*relation| {
             if (relation.kind != .table) continue;
-            const names = try own_catalog.listPoliciesForTable(self.arena, relation.name);
-            for (names) |name| {
-                const info = try own_catalog.getPolicy(relation.name, name);
-                defer info.deinit();
+            for (try own_catalog.policiesOf(self.arena, relation.name)) |*info| {
+                const name = info.policy_name;
+                const roles = try self.arena.alloc(u32, @max(1, info.roles.len));
+                @memset(roles, 0); // Everybody.
+                for (roles[0..info.roles.len], info.roles) |*number, role| {
+                    number.* = system_text.roleNamed(self.snapshot, role) orelse 0;
+                }
                 try self.add(.pg_policy, .{
                     .oid = try self.snapshot.numberFor("policy", relation.name, name),
                     .polname = name,
@@ -1250,9 +1253,9 @@ const Rows = struct {
                         .delete => "d",
                     },
                     .polpermissive = info.policy_type == .permissive,
-                    .polroles = @as([]const u32, &.{0}), // Everybody.
-                    .polqual = try self.copyOf(info.using_expr),
-                    .polwithcheck = try self.copyOf(info.with_check_expr),
+                    .polroles = roles,
+                    .polqual = info.using_expr,
+                    .polwithcheck = info.with_check_expr,
                 });
             }
         }

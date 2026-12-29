@@ -73,9 +73,9 @@ pub fn execute(
         },
         .policy => described: {
             try relation.checkRelation(db, owner);
-            const is_there = db.catalog.policyExists(owner, name) catch |err|
+            const found = db.catalog.findPolicy(arena.allocator(), owner, name) catch |err|
                 return Database.catalogError(err);
-            if (!is_there) {
+            if (found == null) {
                 const text = "policy \"{s}\" for table \"{s}\" does not exist";
                 return db.refuse("42704", name, text, .{ name, owner });
             }

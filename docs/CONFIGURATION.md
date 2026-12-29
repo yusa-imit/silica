@@ -80,9 +80,9 @@ how values are written.
 These are kept and shown, so that programs that set them can go on:
 
 `application_name`, `default_table_access_method`, `default_tablespace`, `extra_float_digits`, `jit`,
-`max_connections`, `row_security`, `synchronous_commit`, `work_mem`, `xmloption`
+`max_connections`, `synchronous_commit`, `work_mem`, `xmloption`
 
-A commit waits for the disk whatever `synchronous_commit` says, and policies are always applied.
+A commit waits for the disk whatever `synchronous_commit` says.
 
 ## The File `silica.conf`
 

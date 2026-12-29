@@ -8,14 +8,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
+const Parser = @import("parser.zig").Parser;
 const query_once = @import("query_once.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
+const role = @import("role.zig");
 const schema = @import("schema.zig");
+const StoredPolicy = @import("stored_policy.zig").StoredPolicy;
+const stored_time = @import("stored_time.zig");
 
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -23,6 +29,143 @@ const Expr = ast.Expr;
 const PlanNode = @import("planner.zig").PlanNode;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
+
+// ── The statements ──
+
+/// What stands behind the name and the table, or behind FOR.
+pub fn parseParts(parser: *Parser, stmt: *ast.CreatePolicyStmt) Parser.Error!void {
+    if (parser.match(.kw_to)) stmt.roles = try role.parsePolicyRoles(parser);
+    if (parser.match(.kw_using)) {
+        stmt.using_expr, stmt.using_expr_sql = try parseCondition(parser);
+    }
+    if (parser.match(.kw_with)) {
+        _ = try parser.expect(.kw_check);
+        stmt.with_check_expr, stmt.with_check_expr_sql = try parseCondition(parser);
+    }
+}
+
+fn parseCondition(parser: *Parser) Parser.Error!struct { Expr, []const u8 } {
+    _ = try parser.expect(.left_paren);
+    const start = parser.peek().start;
+    const expr = try parser.parseExpr(0);
+    const sql = try parser.sourceSince(start);
+    _ = try parser.expect(.right_paren);
+    return .{ expr.*, sql };
+}
+
+/// Behind ALTER POLICY.
+pub fn parseAlter(parser: *Parser) Parser.Error!ast.AlterPolicyStmt {
+    const name = try parser.expectIdentifier();
+    _ = try parser.expect(.kw_on);
+    var stmt: ast.AlterPolicyStmt = .{
+        .change = .{ .policy_name = name, .table_name = try parser.expectRelation() },
+    };
+    if (parser.match(.kw_rename)) {
+        _ = try parser.expect(.kw_to);
+        stmt.new_name = try parser.expectIdentifier();
+    } else try parseParts(parser, &stmt.change);
+    return stmt;
+}
+
+pub fn create(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.CreatePolicyStmt,
+) EngineError!void {
+    const roles = try rolesOf(db, arena.allocator(), stmt.roles);
+    try db.checkStatement(.{ .create_policy = stmt.* });
+    try materialized_view.checkName(db, stmt.table_name, .policy);
+    if (try find(db, arena.allocator(), stmt.table_name, stmt.policy_name) != null) {
+        return isThere(db, stmt.table_name, stmt.policy_name);
+    }
+    const settled = try stored_time.settledPolicy(db, arena, stmt);
+    var policy: StoredPolicy = .ofStatement(&settled);
+    policy.roles = roles;
+    db.catalog.putPolicy(&policy) catch |err| return Database.catalogError(err);
+}
+
+/// The roles that a policy names, or none if it is for everybody.
+fn rolesOf(
+    db: *Database,
+    arena: Allocator,
+    names: []const []const u8,
+) EngineError![]const []const u8 {
+    for (names) |name| {
+        if (name.len > 0) continue;
+        if (names.len > 1) {
+            try notice.warn(db, "22023", "ignoring specified roles other than PUBLIC", .{});
+        }
+        return &.{};
+    }
+    for (names) |name| try role.checkThere(db, name);
+    return arena.dupe([]const u8, names);
+}
+
+fn find(
+    db: *Database,
+    arena: Allocator,
+    table: []const u8,
+    name: []const u8,
+) EngineError!?StoredPolicy {
+    return db.catalog.findPolicy(arena, table, name) catch |err| Database.catalogError(err);
+}
+
+fn isThere(db: *Database, table: []const u8, name: []const u8) EngineError {
+    const text = "policy \"{s}\" for table \"{s}\" already exists";
+    return db.refuse("42710", name, text, .{ name, schema.ownName(table) });
+}
+
+pub fn alter(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.AlterPolicyStmt,
+) EngineError!void {
+    const gpa = arena.allocator();
+    const change = &stmt.change;
+    const table = try db.openTable(change.table_name);
+    defer table.deinit(db.allocator);
+    try materialized_view.checkName(db, table.name, .policy);
+    const roles = try rolesOf(db, gpa, change.roles);
+    var policy = try find(db, gpa, table.name, change.policy_name) orelse {
+        const text = "policy \"{s}\" for table \"{s}\" does not exist";
+        const args = .{ change.policy_name, schema.ownName(table.name) };
+        return db.refuse("42704", change.policy_name, text, args);
+    };
+    if (stmt.new_name) |name| return rename(db, gpa, &policy, name);
+
+    var checked = change.*;
+    checked.command = policy.command;
+    const only_shows = policy.command == .select or policy.command == .delete;
+    if (only_shows and change.with_check_expr != null) {
+        const text = "only USING expression allowed for SELECT, DELETE";
+        return db.refuse("42601", "", text, .{});
+    }
+    try db.checkStatement(.{ .create_policy = checked });
+    const settled = try stored_time.settledPolicy(db, arena, &checked);
+    if (change.roles.len > 0) policy.roles = roles;
+    if (settled.using_expr_sql) |sql| policy.using_expr = sql;
+    if (settled.with_check_expr_sql) |sql| policy.with_check_expr = sql;
+    db.catalog.putPolicy(&policy) catch |err| return Database.catalogError(err);
+}
+
+fn rename(
+    db: *Database,
+    arena: Allocator,
+    policy: *const StoredPolicy,
+    name: []const u8,
+) EngineError!void {
+    const table = policy.table_name;
+    if (try find(db, arena, table, name) != null) return isThere(db, table, name);
+    var renamed = policy.*;
+    renamed.policy_name = name;
+    db.catalog.putPolicy(&renamed) catch |err| return Database.catalogError(err);
+    db.catalog.moveDescription(
+        &.{ .kind = .policy, .owner = table, .name = policy.policy_name },
+        &.{ .kind = .policy, .owner = table, .name = name },
+    ) catch |err| return Database.catalogError(err);
+    db.catalog.dropPolicy(table, policy.policy_name, false) catch |err|
+        return Database.catalogError(err);
+}
 
 /// What a policy says about: the rows that are there, or the new ones that a statement writes.
 pub const Subject = enum { existing, new };
@@ -56,6 +199,80 @@ pub fn drop(db: *Database, stmt: *const ast.DropPolicyStmt) EngineError!void {
         const text = "policy \"{s}\" for table \"{s}\" does not exist";
         return db.refuse("42704", stmt.policy_name, text, args);
     };
+}
+
+// ── The roles ──
+
+/// A line for each policy that names a role.
+pub fn addUsesOf(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+    uses: *std.ArrayList([]const u8),
+) EngineError!void {
+    for (try all(db, arena)) |*policy| {
+        if (!policy.names(name)) continue;
+        const args = .{ policy.policy_name, policy.table_name };
+        const text = try std.fmt.allocPrint(arena, "target of policy {s} on table {s}", args);
+        try uses.append(arena, text);
+    }
+}
+
+fn all(db: *Database, arena: Allocator) EngineError![]const StoredPolicy {
+    return db.catalog.listPolicies(arena) catch |err| Database.catalogError(err);
+}
+
+pub fn renameRole(
+    db: *Database,
+    arena: Allocator,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!void {
+    for (try all(db, arena)) |policy| {
+        if (!policy.names(old_name)) continue;
+        const roles = try arena.dupe([]const u8, policy.roles);
+        for (roles) |*name| if (std.mem.eql(u8, name.*, old_name)) {
+            name.* = new_name;
+        };
+        var changed = policy;
+        changed.roles = roles;
+        db.catalog.putPolicy(&changed) catch |err| return Database.catalogError(err);
+    }
+}
+
+/// Takes a role out of all policies. One that was only for it goes.
+pub fn dropRole(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
+    for (try all(db, arena)) |policy| {
+        if (!policy.names(name)) continue;
+        var others: std.ArrayList([]const u8) = .empty;
+        for (policy.roles) |other| {
+            if (!std.mem.eql(u8, other, name)) try others.append(arena, other);
+        }
+        var changed = policy;
+        changed.roles = others.items;
+        const outcome = if (others.items.len > 0)
+            db.catalog.putPolicy(&changed)
+        else
+            db.catalog.dropPolicy(policy.table_name, policy.policy_name, false);
+        outcome catch |err| return Database.catalogError(err);
+    }
+}
+
+// ── What they do ──
+
+/// Whether the policies of a table count for the one who asks. PostgreSQL leaves out a superuser
+/// too. Here one has to say `SET row_security = off`, because every session of a program that has
+/// the database in it is one.
+pub fn holdsFor(db: *Database, table: []const u8) EngineError!bool {
+    const has_policies = db.catalog.isRLSEnabled(table) catch |err|
+        return Database.catalogError(err);
+    if (!has_policies) return false;
+    const is_on = std.mem.eql(u8, db.config.get("row_security").?, "on");
+    const asker = try access.Asker.of(db) orelse return is_on;
+    if (asker.attributes.bypassrls) return false;
+    if (is_on) return true;
+    const text = "query would be affected by row-level security policy for table \"{s}\"";
+    return access.refuse(db, table, text, .{schema.ownName(table)});
 }
 
 /// The conditions that the policies of a table put on a statement that writes to it.
@@ -108,24 +325,19 @@ pub fn condition(
     command: ast.PolicyCommand,
     subject: Subject,
 ) EngineError!?*const Expr {
-    if (!try db.catalog.isRLSEnabled(table)) return null;
-    const names = db.catalog.listPoliciesForTable(db.allocator, table) catch
+    if (!try holdsFor(db, table)) return null;
+    // A policy that cannot be read is an error: without it, the statement would see or write rows
+    // that it must not.
+    const policies = db.catalog.policiesOf(arena.allocator(), table) catch
         return EngineError.StorageError;
-    defer {
-        for (names) |name| db.allocator.free(name);
-        db.allocator.free(names);
-    }
-
+    const asker = try access.Asker.of(db);
     const info = db.catalog.getTable(table) catch return EngineError.StorageError;
     defer info.deinit(db.allocator);
     var permissive: ?*const Expr = null;
     var restrictive: ?*const Expr = null;
-    for (names) |name| {
-        // A policy that cannot be read is an error: without it, the statement would see or write
-        // rows that it must not.
-        const policy = db.catalog.getPolicy(table, name) catch return EngineError.StorageError;
-        defer policy.deinit();
+    for (policies) |*policy| {
         if (policy.command != command and policy.command != .all) continue;
+        if (!isFor(policy, if (asker) |*own| own else null)) continue;
         const with_check = if (subject == .new) policy.with_check_expr else null;
         const sql = with_check orelse policy.using_expr orelse continue;
         const expr = try db.policyExpr(arena, &info, sql);
@@ -136,6 +348,15 @@ pub fn condition(
     }
     const allowed = permissive orelse try arena.create(Expr, .{ .boolean_literal = false });
     return try join(arena, restrictive, .@"and", allowed);
+}
+
+/// A superuser belongs to every role.
+fn isFor(policy: *const StoredPolicy, asker: ?*const access.Asker) bool {
+    const own = asker orelse return true;
+    if (policy.roles.len == 0) return true;
+    return for (policy.roles) |name| {
+        if (own.is(name)) break true;
+    } else false;
 }
 
 fn join(

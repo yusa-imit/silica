@@ -36,6 +36,7 @@ const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
+const policy_mod = @import("policy.zig");
 const role = @import("role.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
@@ -287,7 +288,7 @@ pub const Parser = struct {
 
     /// The text of the statement from `start` up to the next token, for the catalog. A name that
     /// `path` has found gets its schema, so that the text means the same with another path.
-    fn sourceSince(self: *Parser, start: usize) Error![]const u8 {
+    pub fn sourceSince(self: *Parser, start: usize) Error![]const u8 {
         const end = self.peek().start;
         if (self.found_names.count() == 0) return trimmed(self.written[start..end]);
         var text: std.ArrayListUnmanaged(u8) = .empty;
@@ -4384,8 +4385,9 @@ pub const Parser = struct {
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseAlterSchema();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
+        if (self.match(.kw_policy)) return .{ .alter_policy = try policy_mod.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
-            "SCHEMA, EXTENSION or ROLE after ALTER";
+            "SCHEMA, EXTENSION, POLICY or ROLE after ALTER";
         try self.addError(self.peek(), text);
         return error.ParseFailed;
     }
@@ -4881,43 +4883,14 @@ pub const Parser = struct {
             }
         }
 
-        if (self.match(.kw_to)) try role.parsePolicyRoles(self);
-
-        // Optional USING (qual)
-        var using_expr: ?ast.Expr = null;
-        var using_expr_sql: ?[]const u8 = null;
-        if (self.match(.kw_using)) {
-            _ = try self.expect(.left_paren);
-            const using_start = self.peek().start;
-            const expr = try self.parseExpr(0);
-            using_expr = expr.*;
-            using_expr_sql = try self.sourceSince(using_start);
-            _ = try self.expect(.right_paren);
-        }
-
-        // Optional WITH CHECK (with_check)
-        var with_check_expr: ?ast.Expr = null;
-        var with_check_expr_sql: ?[]const u8 = null;
-        if (self.match(.kw_with)) {
-            _ = try self.expect(.kw_check);
-            _ = try self.expect(.left_paren);
-            const with_check_start = self.peek().start;
-            const expr = try self.parseExpr(0);
-            with_check_expr = expr.*;
-            with_check_expr_sql = try self.sourceSince(with_check_start);
-            _ = try self.expect(.right_paren);
-        }
-
-        return .{
+        var stmt: ast.CreatePolicyStmt = .{
             .policy_name = policy_name,
             .table_name = table_name,
             .policy_type = policy_type,
             .command = command,
-            .using_expr = using_expr,
-            .with_check_expr = with_check_expr,
-            .using_expr_sql = using_expr_sql,
-            .with_check_expr_sql = with_check_expr_sql,
         };
+        try policy_mod.parseParts(self, &stmt);
+        return stmt;
     }
 
     fn parseDropPolicy(self: *Parser) Error!ast.DropPolicyStmt {

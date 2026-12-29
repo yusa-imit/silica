@@ -564,6 +564,10 @@ test "privileges for the tables of a policy, of subqueries and of other statemen
     try expectAnswers("access_query");
 }
 
+test "policies for some roles, ALTER POLICY and row_security" {
+    try expectAnswers("policy_role");
+}
+
 test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {
     try expectAnswers("definer");
 }

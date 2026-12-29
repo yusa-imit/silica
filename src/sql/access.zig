@@ -23,6 +23,7 @@ const EngineError = engine.EngineError;
 const grant = @import("grant.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
+const policy = @import("policy.zig");
 const privilege = @import("privilege.zig");
 const Kind = privilege.Kind;
 const List = privilege.List;
@@ -299,9 +300,7 @@ pub fn mayShow(
     shown: union(enum) { index: *const IndexInfo, columns: []const []const u8 },
 ) EngineError!bool {
     const asker = try Asker.ofRole(db, db.catalog.user.current) orelse return true;
-    const has_policies = db.catalog.isRLSEnabled(table.name) catch |err|
-        return Database.catalogError(err);
-    if (has_policies) return false;
+    if (try policy.holdsFor(db, table.name)) return false;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();

@@ -1282,17 +1282,19 @@ pub const Dump = struct {
     fn writePolicies(self: *Dump, table: []const u8) !void {
         self.object = table;
         const arena = self.arena.allocator();
-        for (try self.db.catalog.listPoliciesForTable(arena, table)) |name| {
-            const info = try self.db.catalog.getPolicy(table, name);
-            defer info.deinit();
+        for (try self.db.catalog.policiesOf(arena, table)) |*info| {
             try self.out.writeAll("\nCREATE POLICY ");
-            try self.writeName(name);
+            try self.writeName(info.policy_name);
             try self.out.writeAll(" ON ");
             try self.writeFullName(table);
             try self.out.writeAll(" AS ");
             try writeUpper(self.out, @tagName(info.policy_type));
             try self.out.writeAll(" FOR ");
             try writeUpper(self.out, @tagName(info.command));
+            for (info.roles, 0..) |name, i| {
+                try self.out.writeAll(if (i == 0) " TO " else ", ");
+                try self.writeName(name);
+            }
             try self.writeExpression(" USING (", info.using_expr orelse "", ")");
             try self.writeExpression(" WITH CHECK (", info.with_check_expr orelse "", ")");
             try self.out.writeAll(";\n");
@@ -2037,6 +2039,7 @@ test "a dump makes everything beside the tables again" {
         \\CREATE VIEW a_view AS SELECT * FROM z_view;
         \\CREATE POLICY mine ON guarded FOR SELECT USING (owner = 'me');
         \\CREATE POLICY no_you ON guarded AS RESTRICTIVE FOR INSERT WITH CHECK (owner <> 'you');
+        \\CREATE POLICY "for some" ON guarded FOR DELETE TO reader, boss USING (id > 1);
         \\ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
         \\CREATE TRIGGER note AFTER INSERT ON guarded FOR EACH ROW WHEN (NEW.id > 1)
         \\  AS 'INSERT INTO seen VALUES (''new''); ';

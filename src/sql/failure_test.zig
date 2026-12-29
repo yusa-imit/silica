@@ -275,7 +275,7 @@ test "each kind of object has its own words" {
         .{
             "CREATE POLICY p ON t USING (id = 1)",
             "42710",
-            "policy \"p\" already exists",
+            "policy \"p\" for table \"t\" already exists",
             "p ON t USING (id = 1)",
         },
     });
