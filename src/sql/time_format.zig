@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
+const infinity = @import("infinity.zig");
 const time_function = @import("time_function.zig");
 const time_template = @import("time_template.zig");
 const time_zone = @import("time_zone.zig");
@@ -31,7 +32,8 @@ pub const roman_months = [_][]const u8{
 
 /// `value` is one of the four types.
 pub fn format(gpa: Allocator, value: Value, template_text: []const u8) Error!Value {
-    if (template_text.len == 0) return .null_value; // As in PostgreSQL.
+    // As in PostgreSQL.
+    if (template_text.len == 0 or infinity.isValue(value)) return .null_value;
     const interval = time_function.intervalOf(value);
     const timestamp = if (interval == null) try time_function.timestampOf(value) else 0;
     var writer: Writer = .{

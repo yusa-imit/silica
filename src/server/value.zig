@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const silica = @import("silica");
 const cast = silica.cast;
+const infinity = silica.infinity;
 const ObjectType = silica.catalog.ObjectType;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
@@ -284,14 +285,18 @@ fn writeBinary(
         },
         .blob => |bytes| try writer.writeAll(bytes),
         .date => |days| {
-            const since_2000 = std.math.sub(i32, days, days_to_2000) catch
-                return error.ValueOutOfRange;
+            const since_2000 = if (infinity.is(days))
+                days
+            else
+                std.math.sub(i32, days, days_to_2000) catch return error.ValueOutOfRange;
             try writer.writeInt(i32, since_2000, .big);
         },
         .time => |micros| try writer.writeInt(i64, micros, .big),
         .timestamp, .timestamptz => |micros| {
-            const since_2000 = std.math.sub(i64, micros, micros_to_2000) catch
-                return error.ValueOutOfRange;
+            const since_2000 = if (infinity.is(micros))
+                micros
+            else
+                std.math.sub(i64, micros, micros_to_2000) catch return error.ValueOutOfRange;
             try writer.writeInt(i64, since_2000, .big);
         },
         .interval => |interval| {
@@ -464,7 +469,7 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.cidr => .{ .cidr = try readNetwork(bytes, true) },
         oid.date => {
             const since_2000 = try readInt(i32, bytes);
-            if (isInfinite(since_2000)) return error.ValueOutOfRange;
+            if (infinity.is(since_2000)) return .{ .date = since_2000 };
             const days = std.math.add(i32, since_2000, days_to_2000) catch
                 return error.ValueOutOfRange;
             if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
@@ -477,10 +482,11 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         },
         oid.timestamp, oid.timestamptz => {
             const since_2000 = try readInt(i64, bytes);
-            if (isInfinite(since_2000)) return error.ValueOutOfRange;
-            const micros = std.math.add(i64, since_2000, micros_to_2000) catch
-                return error.ValueOutOfRange;
-            if (micros < cast.day_first * micros_per_day) return error.ValueOutOfRange;
+            const micros = if (infinity.is(since_2000))
+                since_2000
+            else
+                try cast.inRange(std.math.add(i64, since_2000, micros_to_2000) catch
+                    return error.ValueOutOfRange);
             if (type_oid == oid.timestamp) return .{ .timestamp = micros };
             return .{ .timestamptz = micros };
         },
@@ -504,12 +510,6 @@ fn checkedText(bytes: []const u8) error{InvalidEncoding}![]const u8 {
 }
 
 const invalid = error.InvalidBinaryValue;
-
-/// PostgreSQL has a date and a time before and after all others. There are none here.
-fn isInfinite(moment: anytype) bool {
-    const Int = @TypeOf(moment);
-    return moment == std.math.minInt(Int) or moment == std.math.maxInt(Int);
-}
 
 fn readInt(comptime Int: type, bytes: []const u8) error{InvalidBinaryValue}!Int {
     const size = @divExact(@typeInfo(Int).int.bits, 8);

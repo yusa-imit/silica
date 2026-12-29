@@ -40,6 +40,13 @@ pub fn current() ?*Database {
     return session;
 }
 
+/// When the transaction of the statement has begun, in microseconds since 1970. Null if this thread
+/// runs none.
+pub fn transactionTime() ?i64 {
+    const db = session orelse return null;
+    return db.catalog.transaction_time;
+}
+
 /// For each row that a statement reads or changes, and for each round of a loop that can be long.
 pub inline fn goOn() Error!void {
     if (builtin.is_test) try countForTest();

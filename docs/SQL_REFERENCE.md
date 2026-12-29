@@ -1515,6 +1515,22 @@ A number says how many digits the seconds have, and the rest is rounded: `TIMEST
 A year before the year 1 has BC behind the date, or behind the time: `0044-03-15 BC`,
 `0044-03-15 10:00:00 BC`. There is no year 0.
 
+`'infinity'` is a DATE, a TIMESTAMP or a TIMESTAMPTZ after all others, for what never ends, and `'-infinity'`
+one before all others:
+
+```sql
+CREATE TABLE prices (item INTEGER, price NUMERIC, since DATE, until DATE DEFAULT 'infinity');
+SELECT price FROM prices WHERE item = 1 AND current_date BETWEEN since AND until;
+```
+
+Whatever is added to them or taken away, they stay as they are. `isfinite` is false for them, and `extract` gives
+NULL for fields such as the month. The difference between one of them and another time is an error, and so is
+`extract(year FROM ...)`, because a NUMERIC cannot be infinite here. `date_part` can say it, as a REAL.
+
+Some words are times too: `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`, also with a time behind such as
+`'tomorrow 09:00'`, and `'epoch'`, the begin of 1970. A DEFAULT, a CHECK or a view keeps the day when it was
+written, as in PostgreSQL: `DEFAULT 'today'` is the same day for ever, and `DEFAULT current_date` a new one each day.
+
 #### Time Zones
 
 A session is in UTC until it says something else:
@@ -2052,7 +2068,7 @@ TIMESTAMPTZ and a DATE.
 | `date_bin(interval, time, origin)` | Begin of the part of time, counted from the origin | `date_bin('15 minutes', at, '2024-01-01')` |
 | `justify_days(interval)`, `justify_hours(interval)` | 30 days as a month, 24 hours as a day | `justify_days('35 days')` → 1 mon 5 days |
 | `justify_interval(interval)` | Both, with one sign for all parts | `justify_interval('1 mon -1 hour')` → 29 days 23:00:00 |
-| `isfinite(time)` | Always true | `isfinite(now())` → true |
+| `isfinite(time)` | False for `infinity` and `-infinity` | `isfinite(now())` → true |
 | `to_char(time, template)` | A text | `to_char(now(), 'YYYY-MM-DD')` |
 | `to_date(text, template)` | A DATE | `to_date('25 Mar 2024', 'DD Mon YYYY')` |
 | `to_timestamp(text, template)` | A TIMESTAMPTZ | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |

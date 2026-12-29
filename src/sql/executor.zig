@@ -34,6 +34,7 @@ const function_mod = @import("function.zig");
 const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
+const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
@@ -236,12 +237,8 @@ pub const Value = union(enum) {
             },
             .date => |av| switch (b) {
                 .date => |bv| std.math.order(av, bv),
-                .timestamp => |bv| {
-                    // Convert date to timestamp (midnight) and compare
-                    const a_ts = @as(i128, av) * MICROS_PER_DAY;
-                    return std.math.order(a_ts, bv);
-                },
-                .timestamptz => |bv| std.math.order(a.instantOf(), bv),
+                .timestamp => std.math.order(a.localOf(), b.localOf()),
+                .timestamptz => std.math.order(a.instantOf(), b.instantOf()),
                 else => .lt, // dates < time/text/blob/bool
             },
             .time => |av| switch (b) {
@@ -250,17 +247,13 @@ pub const Value = union(enum) {
             },
             .timestamp => |av| switch (b) {
                 .timestamp => |bv| std.math.order(av, bv),
-                .timestamptz => |bv| std.math.order(a.instantOf(), bv),
-                .date => |bv| {
-                    // Convert date to timestamp (midnight) and compare
-                    const b_ts = @as(i128, bv) * MICROS_PER_DAY;
-                    return std.math.order(av, b_ts);
-                },
+                .timestamptz => std.math.order(a.instantOf(), b.instantOf()),
+                .date => std.math.order(a.localOf(), b.localOf()),
                 else => .lt, // timestamps < text/blob/bool
             },
             .timestamptz => |av| switch (b) {
                 .timestamptz => |bv| std.math.order(av, bv),
-                .date, .timestamp => std.math.order(av, b.instantOf()),
+                .date, .timestamp => std.math.order(a.instantOf(), b.instantOf()),
                 else => .lt, // timestamps < text/blob/bool
             },
             .interval => |av| switch (b) {
@@ -328,15 +321,26 @@ pub const Value = union(enum) {
     /// The moment of a time, in microseconds since 1970. A time without a zone has the one of the
     /// session.
     fn instantOf(self: Value) i128 {
-        const local: i128 = switch (self) {
-            .timestamptz => |instant| return instant,
-            .timestamp => |micros| micros,
-            .date => |days| @as(i128, days) * MICROS_PER_DAY,
+        const zone = &time_zone.session;
+        const local = self.localOf();
+        if (self == .timestamptz or zone.isUtc() or infinity.isValue(self)) return local;
+        return local - zone.clockOfLocal(@intCast(@divFloor(local, 1_000_000))).offset();
+    }
+
+    /// The same without a zone. The last DATE is far behind the last TIMESTAMP, and `infinity` is
+    /// behind both.
+    fn localOf(self: Value) i128 {
+        return switch (self) {
+            .timestamp, .timestamptz => |micros| if (infinity.is(micros))
+                infinity.as(i128, micros)
+            else
+                micros,
+            .date => |days| if (infinity.is(days))
+                infinity.as(i128, days)
+            else
+                @as(i128, days) * MICROS_PER_DAY,
             else => unreachable,
         };
-        const zone = &time_zone.session;
-        if (zone.isUtc()) return local;
-        return local - zone.clockOfLocal(@intCast(@divFloor(local, 1_000_000))).offset();
     }
 
     /// Check if two values are equal.

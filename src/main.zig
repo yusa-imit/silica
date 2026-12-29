@@ -118,6 +118,7 @@ pub const array_function = @import("sql/array_function.zig");
 pub const text_function = @import("sql/text_function.zig");
 pub const text_hash = @import("sql/text_hash.zig");
 pub const calendar = @import("sql/calendar.zig");
+pub const infinity = @import("sql/infinity.zig");
 pub const number_format = @import("sql/number_format.zig");
 pub const time_format = @import("sql/time_format.zig");
 pub const time_zone = @import("sql/time_zone.zig");

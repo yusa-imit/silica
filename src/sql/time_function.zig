@@ -11,8 +11,11 @@ const abbreviations = @import("time_zone_abbreviations.zig");
 const arithmetic = @import("arithmetic.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const function_mod = @import("function.zig");
+const infinity = @import("infinity.zig");
 const number_format = @import("number_format.zig");
+const reason = @import("reason.zig");
 const time_format = @import("time_format.zig");
 const time_scan = @import("time_scan.zig");
 const time_zone = @import("time_zone.zig");
@@ -219,29 +222,85 @@ const Field = enum {
         .{ "timezone_minute", .timezone_minute },
     });
 
-    fn of(value: Value) Error!Field {
+    /// The one that a function is asked for, of a value.
+    fn of(unit: []const u8, value: Value) Error!Field {
         var buffer: [16]u8 = undefined;
-        if (value.text.len > buffer.len) return error.InvalidArgument;
-        const name = std.ascii.lowerString(&buffer, value.text);
-        return names.get(name) orelse error.InvalidArgument;
+        if (unit.len > buffer.len) return refuse(unit, value, .unknown);
+        const name = std.ascii.lowerString(&buffer, unit);
+        return names.get(name) orelse refuse(unit, value, .unknown);
+    }
+
+    const Why = enum { unknown, missing };
+
+    /// Tells the session that there is no such field, or none in values of the type.
+    fn refuse(unit: []const u8, value: Value, why: Why) Error {
+        var buffer: [63]u8 = undefined;
+        const name = std.ascii.lowerString(&buffer, unit[0..@min(unit.len, buffer.len)]);
+        const type_name: cast_failure.TypeName = .{ .target = .ofValue(value) };
+        return switch (why) {
+            .unknown => reason.give(error.InvalidArgument, "22023", //
+                "unit \"{s}\" not recognized for type {f}", .{ name, type_name }),
+            .missing => reason.give(error.InvalidArgument, "0A000", //
+                "unit \"{s}\" not supported for type {f}", .{ name, type_name }),
+        };
     }
 };
 
 fn datePart(values: []const Value) Error!Value {
-    const field: Field = try .of(values[0]);
-    return .{ .real = cast.realOfNumeric(try partOf(values[1], field)) };
+    const unit = values[0].text;
+    // As in PostgreSQL, a DATE is midnight here.
+    const value: Value = if (values[1] == .date)
+        .{ .timestamp = try cast.midnight(values[1].date) }
+    else
+        values[1];
+    const field: Field = try .of(unit, value);
+    if (infinity.isValue(value)) return partOfInfinity(value, field);
+    const part = partOf(value, field) catch |err| switch (err) {
+        error.InvalidArgument => return Field.refuse(unit, value, .missing),
+        else => return err,
+    };
+    return .{ .real = cast.realOfNumeric(part) };
 }
 
 fn extract(values: []const Value) Error!Value {
-    const field: Field = try .of(values[0]);
-    if (values[1] == .date) switch (field) {
+    const unit = values[0].text;
+    const value = values[1];
+    const field: Field = try .of(unit, value);
+    if (value == .date) switch (field) {
         // A date has no time, and PostgreSQL does not take it for midnight here.
-        .microseconds, .milliseconds, .second, .minute, .hour => return error.InvalidArgument,
-        .epoch => return .{ .numeric = whole(@as(i64, values[1].date) * 86_400) },
-        .julian => return .{ .numeric = whole(calendar.julianDay(values[1].date)) },
+        .microseconds, .milliseconds, .second, .minute, .hour => {
+            return Field.refuse(unit, value, .missing);
+        },
         else => {},
     };
-    return .{ .numeric = try partOf(values[1], field) };
+    if (infinity.isValue(value)) {
+        const part = partOfInfinity(value, field);
+        if (part == .null_value) return part;
+        const format = "cannot convert infinity to numeric";
+        const refused = reason.give(error.InvalidArgument, "0A000", format, .{});
+        reason.suggest("date_part gives it as a double precision.", .{});
+        return refused;
+    }
+    if (value == .date) switch (field) {
+        .epoch => return .{ .numeric = whole(@as(i64, value.date) * 86_400) },
+        .julian => return .{ .numeric = whole(calendar.julianDay(value.date)) },
+        else => {},
+    };
+    return .{ .numeric = partOf(value, field) catch |err| switch (err) {
+        error.InvalidArgument => return Field.refuse(unit, value, .missing),
+        else => return err,
+    } };
+}
+
+/// The years never end. What comes again and again, such as the month, is not known.
+fn partOfInfinity(value: Value, field: Field) Value {
+    const is_after = value.compare(.{ .timestamptz = 0 }) == .gt;
+    return switch (field) {
+        .epoch, .julian, .year, .isoyear, .decade, .century, .millennium => .{
+            .real = if (is_after) std.math.inf(f64) else -std.math.inf(f64),
+        },
+        else => .null_value,
+    };
 }
 
 fn partOf(value: Value, field: Field) Error!Numeric {
@@ -344,7 +403,33 @@ fn periodOf(year: i64, length: i64) i64 {
 }
 
 fn dateTrunc(values: []const Value, zone: *const Zone) Error!Value {
-    const field: Field = try .of(values[0]);
+    if (infinity.isValue(values[1])) return switch (values[1]) {
+        .timestamp => if (values.len == 2) values[1] else error.TypeError,
+        else => .{ .timestamptz = try cast.toInstant(values[1]) },
+    };
+    const unit = values[0].text;
+    // What the message about a wrong unit names.
+    const shown: Value = switch (values[1]) {
+        .date => .{ .timestamptz = 0 },
+        .time => |micros| .{ .interval = .{ .months = 0, .days = 0, .micros = micros } },
+        else => values[1],
+    };
+    const field: Field = try .of(unit, shown);
+    return truncated(field, values, zone) catch |err| switch (err) {
+        error.InvalidArgument => switch (field) {
+            .week => {
+                const refused = Field.refuse(unit, shown, .missing);
+                reason.explain("Months usually have fractional weeks.", .{});
+                return refused;
+            },
+            .timezone, .timezone_hour, .timezone_minute => Field.refuse(unit, shown, .missing),
+            else => Field.refuse(unit, shown, .unknown),
+        },
+        else => err,
+    };
+}
+
+fn truncated(field: Field, values: []const Value, zone: *const Zone) Error!Value {
     if (intervalOf(values[1])) |interval| {
         var parts: Parts = .ofInterval(interval);
         switch (field) {
@@ -432,7 +517,7 @@ fn makeTimestamp(values: []const Value) Error!Value {
 fn timestampOfParts(values: *const [6]Value) Error!i64 {
     const midnight = try cast.midnight(try dateOf(values[0..3]));
     const time = try timeOf(values[3..6]);
-    return std.math.add(i64, midnight, time) catch error.ValueOutOfRange;
+    return cast.inRange(std.math.add(i64, midnight, time) catch return error.ValueOutOfRange);
 }
 
 fn makeTimestamptz(values: []const Value, zone: *const Zone) Error!Value {
@@ -555,8 +640,8 @@ fn matchHours(interval: *Value.Interval) void {
     }
 }
 
-fn isFinite(_: []const Value) Error!Value {
-    return .{ .boolean = true };
+fn isFinite(values: []const Value) Error!Value {
+    return .{ .boolean = !infinity.isValue(values[0]) };
 }
 
 /// Whether two spans of time have a moment in common. A span has two ends in any order, or one and
@@ -663,6 +748,10 @@ fn dateBin(values: []const Value) Error!Value {
     const origin: i128 =
         if (has_zone) try cast.toInstant(values[2]) else try timestampOf(values[2]);
     const time = if (has_zone) try cast.toInstant(values[1]) else values[1].timestamp;
+    if (infinity.isValue(values[1])) return values[1];
+    if (infinity.isValue(values[2])) {
+        return reason.give(error.ValueOutOfRange, "22008", "origin out of range", .{});
+    }
     const distance = time - origin;
     const start = std.math.cast(i64, origin + @divFloor(distance, step) * step) orelse
         return error.ValueOutOfRange;
@@ -699,6 +788,12 @@ fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
         .integer, .numeric, .real => try cast.toReal(values[0]),
         else => return error.TypeError,
     };
+    if (std.math.isInf(seconds)) {
+        return .{ .timestamptz = if (seconds > 0) std.math.maxInt(i64) else std.math.minInt(i64) };
+    }
+    if (std.math.isNan(seconds)) {
+        return reason.give(error.ValueOutOfRange, "22008", "timestamp cannot be NaN", .{});
+    }
     // From the year 1 to the year 200000.
     if (!(seconds >= -62_135_596_800 and seconds < 6_249_223_225_600)) return error.ValueOutOfRange;
     return .{ .timestamptz = @intFromFloat(halfToEven(seconds * calendar.micros_per_second)) };
@@ -710,7 +805,11 @@ fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
 pub fn age(values: []const Value) Error!Value {
     const a = try timestampOf(values[0]);
     const b = try timestampOf(values[1]);
-    if (a >= b) return .{ .interval = between(a, b) };
+    if (a == b) return .{ .interval = .{ .months = 0, .days = 0, .micros = 0 } };
+    if (infinity.is(a) or infinity.is(b)) {
+        return reason.give(error.ValueOutOfRange, "22008", "interval out of range", .{});
+    }
+    if (a > b) return .{ .interval = between(a, b) };
     const interval = between(b, a);
     return .{ .interval = .{
         .months = -interval.months,

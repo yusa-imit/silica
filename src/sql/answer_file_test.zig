@@ -351,3 +351,15 @@ test "statements that have a name" {
 test "statements that have a name: the types of their parameters" {
     try expectAnswers("named_statement_types");
 }
+
+test "times without an end" {
+    try expectAnswers("infinity");
+}
+
+test "times without an end, in tables and views" {
+    try expectAnswers("infinity_stored");
+}
+
+test "the units of extract, date_part and date_trunc" {
+    try expectAnswers("time_unit");
+}

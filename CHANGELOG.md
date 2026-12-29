@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A prepared statement whose columns are not those any more that the client knows, because a table has changed, is the
   error of PostgreSQL, `cached plan must not change result type`. pgjdbc, Rails, pgx and asyncpg know it and prepare the
   statement again. It was one of several other errors, so a program failed after a migration until it connected again.
+- **`'infinity'` and `'-infinity'`** as a DATE, a TIMESTAMP or a TIMESTAMPTZ, for what never ends: `until DATE DEFAULT
+  'infinity'`. They were an error, also in what a driver sent. The words `'now'`, `'today'`, `'tomorrow'`, `'yesterday'`
+  and `'epoch'` are times too.
 - **`JSONPATH`**: `data @? '$.tags[*] ? (@ == "new")'`, `data @@ '$.price > 10'`, `jsonb_path_query` and the others,
   with everything that the language has in PostgreSQL 16. GIN indexes on JSONB find the rows for `@?` and `@@`.
   `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read the same language, and `JSON_QUERY` gives a JSONB.
