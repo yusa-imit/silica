@@ -277,6 +277,31 @@ pub fn dupeSpans(arena: Allocator, spans: []const Span) Allocator.Error![]const 
     return result;
 }
 
+/// The spans in which an index has an entry. They have the order of their keys and nothing in
+/// common. It takes a look at the index for each of them and for each gap between them.
+pub fn withEntries(gpa: Allocator, pages: *Pages, root_page_id: u32, spans: []Span) ![]Span {
+    var tree = btree.BTree.init(pages, root_page_id);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < spans.len) {
+        const span = spans[i];
+        var cursor: btree.Cursor = .init(gpa, &tree);
+        defer cursor.deinit();
+        try cursor.seek(span.low);
+        const entry = try cursor.next() orelse break; // It is behind all entries.
+        defer cursor.freeEntry(entry);
+        if (span.has(entry.key)) {
+            spans[count] = span;
+            count += 1;
+            i += 1;
+        } else while (i < spans.len) : (i += 1) {
+            const high = spans[i].high orelse break;
+            if (std.mem.order(u8, high, entry.key) == .gt) break;
+        }
+    }
+    return spans[0..count];
+}
+
 /// About how many entries an index has in some spans.
 pub fn guessCount(pages: *Pages, root_page_id: u32, spans: []const Span) !f64 {
     const sample_count_max = 16;

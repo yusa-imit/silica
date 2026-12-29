@@ -21,6 +21,7 @@ const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
 const schema = @import("schema.zig");
 const system_function = @import("system_function.zig");
+const system_operators = @import("system_operators.zig");
 const changing = system_function.changing;
 const fixed = system_function.fixed;
 const Function = system_function.Function;
@@ -48,6 +49,13 @@ const Entry = struct { []const u8, Function };
 
 /// In the order of their names.
 pub const all = [_]Extension{
+    .{
+        // A GiST index of numbers has the entries of a B+Tree, so there is nothing to add but the
+        // names of the operator classes.
+        .name = system_operators.btree_gist,
+        .version = "1.7",
+        .description = "support for indexing common datatypes in GiST",
+    },
     .{
         .name = caseless_name,
         .version = "1.6",

@@ -519,3 +519,7 @@ test "enums beside values of other types" {
 test "ranges without an end, in other forms and in order" {
     try expectAnswers("range_text");
 }
+
+test "indexes over ranges" {
+    try expectAnswers("range_index");
+}

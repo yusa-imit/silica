@@ -20,6 +20,7 @@ const gin_index = @import("../storage/gin_index.zig");
 const index_rule = @import("index_rule.zig");
 const interrupt = @import("interrupt.zig");
 const StoredRow = engine.StoredRow;
+const range_entries = @import("range_entries.zig");
 const table_index = @import("table_index.zig");
 
 /// What to do with rows that have the same value in a unique index. v1.0.x let some in: it took
@@ -91,6 +92,11 @@ const Builder = struct {
         row_key: []const u8,
     ) !void {
         const db = self.db;
+        if (self.index.entries() == .ranges) {
+            const keys = try range_entries.keysFor(db, gpa, self.table, self.index, values);
+            for (keys) |key| try self.batch.add(.{ key, row_key }, "", false);
+            return;
+        }
         if (!self.index.hasRowEntries()) {
             // NULL contains nothing that the index could list.
             if (values[0] == .null_value) return;
@@ -113,7 +119,7 @@ const Builder = struct {
 
     /// Put the entries that are there so far into the index.
     fn write(self: *Builder) EngineError!void {
-        const is_list = !self.index.hasRowEntries();
+        const is_list = self.index.entries() == .lists;
         const allows_one = self.index.allowsOne();
         var tree: BTree = .init(self.db.pages, self.index.root_page_id);
         var previous: ?[]const u8 = null;

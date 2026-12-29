@@ -105,6 +105,7 @@ const join_key = @import("join_key.zig");
 const named_statement = @import("named_statement.zig");
 const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const query_once = @import("query_once.zig");
+const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
 const inside = @import("inside.zig");
@@ -225,7 +226,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => search_entries.class,
         .trgm_ops => trigram.class,
-        .none => unreachable,
+        .none, .range_ops => unreachable,
     };
 }
 
@@ -6138,13 +6139,26 @@ pub const Database = struct {
         row_key: []const u8,
         header: RowHeader,
     ) !void {
-        if (!idx.hasRowEntries()) {
-            // NULL contains nothing that the index could list.
-            if (values[0] == .null_value) return;
-            try self.renewList(table_info, idx);
-            return self.changeList(.insert, idx, values[0], row_key[0..8]);
-        }
         const gpa = self.allocator;
+        switch (idx.entries()) {
+            .rows => {},
+            .lists => {
+                // NULL contains nothing that the index could list.
+                if (values[0] == .null_value) return;
+                try self.renewList(table_info, idx);
+                return self.changeList(.insert, idx, values[0], row_key[0..8]);
+            },
+            .ranges => {
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                defer arena.deinit();
+                const own = arena.allocator();
+                const keys = try range_entries.keysFor(self, own, table_info, idx, values);
+                for (keys) |key| {
+                    try table_index.insert(gpa, self.pages, idx.root_page_id, key, row_key, "");
+                }
+                return;
+            },
+        }
         const key = try self.indexKey(values);
         defer gpa.free(key);
         if (!idx.isCovering()) {
@@ -6284,7 +6298,7 @@ pub const Database = struct {
         val: Value,
         row_key: *const gin_index_mod.RowKey,
     ) !void {
-        assert(!idx.hasRowEntries());
+        assert(idx.entries() == .lists);
         const bytes = try executor_mod.serializeValueBytes(self.allocator, val);
         defer self.allocator.free(bytes);
         const implementation = ginOpClassImpl(idx.gin_opclass);
@@ -6337,10 +6351,20 @@ pub const Database = struct {
         defer arena.deinit();
         const gpa = arena.allocator();
         const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
-        if (!idx.hasRowEntries()) {
-            if (values[0] == .null_value) return;
-            try self.renewList(table_info, idx);
-            return self.changeList(.delete, idx, values[0], row_key[0..8]);
+        switch (idx.entries()) {
+            .rows => {},
+            .lists => {
+                if (values[0] == .null_value) return;
+                try self.renewList(table_info, idx);
+                return self.changeList(.delete, idx, values[0], row_key[0..8]);
+            },
+            .ranges => {
+                const keys = try range_entries.keysFor(self, gpa, table_info, idx, values);
+                for (keys) |key| {
+                    try table_index.delete(gpa, self.pages, idx.root_page_id, key, row_key);
+                }
+                return;
+            },
         }
         const key = try self.indexKey(values);
         defer self.allocator.free(key);
@@ -8656,17 +8680,8 @@ pub const Database = struct {
             if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
         }
         const gin_opclass: catalog_mod.GinOpClass =
-            .ofIndex(index_type, definition.first_type.column_type, definition.index.classes);
-        // It lists what is in the values, and does not know the values themselves.
-        const is_list = gin_opclass != .none;
-        if (is_list and stmt.unique) {
-            const text = "access method \"gin\" does not support unique indexes";
-            return self.refuse("0A000", "", text, .{});
-        }
-        if (is_list and stmt.columns.len > 1) {
-            const text = "a GIN index of more than one column is not supported";
-            return self.refuse("0A000", "", text, .{});
-        }
+            .ofIndex(index_type, definition.types, definition.index.classes);
+        if (gin_opclass != .none) try index_rule.checkForParts(self, stmt, index_type, gin_opclass);
 
         var index = definition.index;
         index.index_name = stmt.name;
@@ -8858,7 +8873,7 @@ pub const Database = struct {
 
     /// Allocate a root page for an index and initialize it as an empty index.
     fn createIndexRootPage(self: *Database, gin_opclass: catalog_mod.GinOpClass) EngineError!u32 {
-        const root_page_id = if (gin_opclass == .none)
+        const root_page_id = if (gin_opclass == .none or gin_opclass == .range_ops)
             BTree.create(self.pages)
         else
             gin_index_mod.GIN.create(self.pages);

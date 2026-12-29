@@ -19,6 +19,8 @@ const Condition = @import("index_lookup.zig").Condition;
 const valueToFind = @import("index_lookup.zig").valueToFind;
 const Rule = @import("index_rule.zig").Rule;
 const Pages = @import("../storage/pages.zig").Pages;
+const range_entries = @import("range_entries.zig");
+const range_search = @import("range_search.zig");
 const rewrite = @import("rewrite.zig");
 const table_index = @import("table_index.zig");
 const RowKey = table_index.RowKey;
@@ -49,8 +51,12 @@ pub const Search = struct {
 pub fn find(condition: *const Condition) EngineError!?Search {
     var best: ?Search = null;
     for (condition.table.indexes) |*index| {
-        if (index.state != .valid or !index.hasRowEntries()) continue;
-        var search = try searchIn(condition, index) orelse continue;
+        if (index.state != .valid) continue;
+        var search = switch (index.entries()) {
+            .rows => try searchIn(condition, index),
+            .ranges => try searchRanges(condition, index),
+            .lists => null,
+        } orelse continue;
         if (search.finds_one) return search;
         const pages = condition.db.pages;
         search.row_count = table_index.guessCount(pages, index.root_page_id, search.spans) catch
@@ -88,15 +94,7 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
         };
         if (i > 0 and groups.len * values.len > group_count_max) break;
         is_one = is_one and values.len == 1 and values[0] != .null_value;
-        const longer = try arena.alloc([]const u8, groups.len * values.len);
-        for (values, 0..) |value, value_index| {
-            const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
-                return EngineError.OutOfMemory;
-            for (groups, longer[value_index * groups.len ..][0..groups.len]) |group, *result| {
-                result.* = try std.mem.concat(arena, u8, &.{ group, key });
-            }
-        }
-        groups = longer;
+        groups = try longerGroups(arena, pages, groups, values, column_count);
         listed_count += 1;
     }
     if (spans.items.len == 0) {
@@ -111,6 +109,86 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
             !deferrable_key.isIndex(condition.table, index),
         .is_exact = isExact(condition, index),
     };
+}
+
+/// The rows whose ranges have to do with another one, in an index of `range_entries.zig`.
+fn searchRanges(condition: *const Condition, index: *const IndexInfo) EngineError!?Search {
+    const rule = try ruleOf(condition, index);
+    defer if (rule) |opened| opened.release();
+    if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
+
+    const arena = condition.arena.allocator();
+    const pages = condition.db.pages;
+    const column_count = index.columnCount();
+    const range_place = try range_entries.placeIn(condition.db, condition.table, index);
+    var groups: []const []const u8 = &.{""};
+    for (0..column_count) |i| if (i != range_place) {
+        const limits = try Indexed.of(condition, index, rule, i).limits(condition);
+        const values = limits.values orelse return null;
+        if (groups.len * values.len > group_count_max) return null;
+        groups = try longerGroups(arena, pages, groups, values, column_count);
+    };
+    var best: ?Search = null;
+    const indexed: Indexed = .of(condition, index, rule, range_place);
+    for (condition.parts) |part| {
+        const found = try findRange(condition, &indexed, part) orelse continue;
+        const all = try range_search.spansOf(arena, groups, found) orelse continue;
+        // Most of them are for ranges that are longer or shorter than those of the table.
+        const spans = table_index.withEntries(arena, pages, index.root_page_id, all) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        const search: Search = .{
+            .index = index,
+            .spans = spans,
+            .listed_count = 0,
+            .finds_one = false,
+            .row_count = table_index.guessCount(pages, index.root_page_id, spans) catch
+                return EngineError.StorageError,
+        };
+        if (best) |other| if (other.row_count <= search.row_count) continue;
+        best = search;
+    }
+    return best;
+}
+
+/// Tells `range_search.zig` which side of an operator is the column.
+const Side = struct {
+    indexed: *const Indexed,
+    condition: *const Condition,
+
+    pub fn is(self: Side, expr: *const Expr) bool {
+        return self.indexed.is(self.condition, expr);
+    }
+};
+
+/// What a part of a condition says about a column with ranges, if that is known.
+fn findRange(
+    condition: *const Condition,
+    indexed: *const Indexed,
+    part: *const Expr,
+) EngineError!?range_search.Found {
+    const side: Side = .{ .indexed = indexed, .condition = condition };
+    const wanted, const other = range_search.read(part, side) orelse return null;
+    const given = try condition.valueOfConstant(other) orelse return null;
+    return .{ .wanted = wanted, .given = given };
+}
+
+/// Each group with each of the values behind it.
+fn longerGroups(
+    arena: Allocator,
+    pages: *const Pages,
+    groups: []const []const u8,
+    values: []const Value,
+    column_count: usize,
+) EngineError![]const []const u8 {
+    const longer = try arena.alloc([]const u8, groups.len * values.len);
+    for (values, 0..) |value, value_index| {
+        const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
+            return EngineError.OutOfMemory;
+        for (groups, longer[value_index * groups.len ..][0..groups.len]) |group, *result| {
+            result.* = try std.mem.concat(arena, u8, &.{ group, key });
+        }
+    }
+    return longer;
 }
 
 /// What a search takes from a condition.
@@ -130,10 +208,17 @@ pub fn usesOf(condition: *const Condition, search: *const Search) EngineError!Us
     var listed: std.ArrayList(Uses.Listed) = .empty;
     const rule = try ruleOf(condition, search.index);
     defer if (rule) |opened| opened.release();
+    const is_of_ranges = search.index.entries() == .ranges;
     // The column behind those with one value can have a range of them.
-    const count = @min(search.listed_count + 1, search.index.columnCount());
+    const count = if (is_of_ranges)
+        search.index.columnCount()
+    else
+        @min(search.listed_count + 1, search.index.columnCount());
     for (0..count) |i| {
         const indexed: Indexed = .of(condition, search.index, rule, i);
+        if (is_of_ranges) for (condition.parts, used) |part, *is_used| {
+            if (try findRange(condition, &indexed, part) != null) is_used.* = true;
+        };
         for (condition.parts, used) |part, *is_used| {
             var limits: Limits = .{};
             try indexed.addLimits(condition, part, &limits);

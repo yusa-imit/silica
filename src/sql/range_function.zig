@@ -198,6 +198,10 @@ const relations = std.StaticStringMap(Relation).initComptime(.{
     .{ "&>", .begins_not_before }, .{ "-|-", .touches },
 });
 
+pub fn relationOf(sign: []const u8) ?Relation {
+    return relations.get(sign);
+}
+
 const combinations = std.StaticStringMap(range_mod.Combination).initComptime(.{
     .{ "+", .both }, .{ "*", .shared }, .{ "-", .without },
 });

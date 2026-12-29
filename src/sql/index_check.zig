@@ -8,6 +8,7 @@ const executor = @import("executor.zig");
 const gin_index = @import("../storage/gin_index.zig");
 const index_rule = @import("index_rule.zig");
 const stored_row = @import("stored_row.zig");
+const range_entries = @import("range_entries.zig");
 const table_index = @import("table_index.zig");
 
 const BTree = btree.BTree;
@@ -43,10 +44,16 @@ pub fn expectIndexesMatchTable(db: *Database, table_name: []const u8) !u32 {
             }
             const gpa = arena.allocator();
             const indexed = try index_rule.valuesOf(db, gpa, &table, index, values) orelse continue;
+            if (index.entries() == .ranges) {
+                const keys = try range_entries.keysFor(db, gpa, &table, index, indexed);
+                for (keys) |key| try expectEntry(db, index, key, entry.key);
+                entry_count += @intCast(keys.len);
+                continue;
+            }
             entry_count += 1;
             try expectIndexPointsAt(db, index, indexed, entry.key);
         }
-        if (index.hasRowEntries()) {
+        if (index.entries() != .lists) {
             try std.testing.expectEqual(entry_count, try countEntries(db, index.root_page_id));
         }
     }
@@ -91,6 +98,15 @@ pub fn expectIndexPointsAt(
 
     const key = try db.indexKey(values);
     defer allocator.free(key);
+    try expectEntry(db, index, key, row_key);
+}
+
+fn expectEntry(
+    db: *Database,
+    index: *const catalog.IndexInfo,
+    key: []const u8,
+    row_key: []const u8,
+) !void {
     const rows = try table_index.findRows(
         allocator,
         db.pages,

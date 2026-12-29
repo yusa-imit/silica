@@ -65,6 +65,8 @@ pub const GinOpClass = enum(u8) {
     jsonb_ops = 2,
     tsvector_ops = 3,
     trgm_ops = 4,
+    /// Of a GiST index: the ranges that have a value in them.
+    range_ops = 5,
 
     /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
     pub fn of(column_type: ColumnType) GinOpClass {
@@ -79,12 +81,15 @@ pub const GinOpClass = enum(u8) {
     /// The one of an index of values of this type. `classes` are the names in the catalog.
     pub fn ofIndex(
         index_type: IndexType,
-        column_type: ColumnType,
+        column_types: []const ColumnType,
         classes: []const []const u8,
     ) GinOpClass {
+        if (index_type == .gist) for (column_types) |column_type| {
+            if (column_type == .range or column_type == .multirange) return .range_ops;
+        };
         // GiST has another way to find the same rows.
         if (classes.len > 0 and std.mem.endsWith(u8, classes[0], "_trgm_ops")) return .trgm_ops;
-        return if (index_type == .gin) .of(column_type) else .none;
+        return if (index_type == .gin) .of(column_types[0]) else .none;
     }
 };
 
@@ -475,10 +480,26 @@ pub const IndexInfo = struct {
     /// What one column of an index has.
     pub const Part = union(enum) { column: u16, expression: []const u8 };
 
-    /// A native GIN index lists what is in the values. All others have an entry for each row that
-    /// meets the condition (`table_index.zig`).
+    /// What the B+Tree of an index has.
+    pub const Entries = enum {
+        /// One for each row that meets the condition, see `table_index.zig`.
+        rows,
+        /// What is in the values, see `gin_index.zig`.
+        lists,
+        /// Two for each row, see `range_entries.zig`.
+        ranges,
+    };
+
+    pub fn entries(self: *const IndexInfo) Entries {
+        return switch (self.gin_opclass) {
+            .none => .rows,
+            .range_ops => .ranges,
+            else => .lists,
+        };
+    }
+
     pub fn hasRowEntries(self: *const IndexInfo) bool {
-        return self.gin_opclass == .none;
+        return self.entries() == .rows;
     }
 
     /// Whether the entries have the values of the columns, so that a query that needs only these
@@ -978,7 +999,7 @@ pub const Catalog = struct {
             } else false;
             if (is_used) continue;
             var tree: BTree = .init(self.pages, index.root_page_id);
-            try self.freePages(old.name, if (index.gin_opclass == .none)
+            try self.freePages(old.name, if (index.entries() != .lists)
                 tree.listPages(self.allocator)
             else
                 gin_index.GIN.listPages(self.pages, self.allocator, index.root_page_id));

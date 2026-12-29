@@ -1754,6 +1754,7 @@ CREATE TABLE bookings (id INTEGER PRIMARY KEY, room INTEGER, during TSRANGE NOT 
 INSERT INTO bookings VALUES
   (1, 7, '[2024-03-01 10:00,2024-03-01 12:00)'),
   (2, 7, tsrange('2024-03-01 14:00', '2024-03-01 15:00'));
+CREATE INDEX ON bookings USING gist (room, during);
 SELECT id FROM bookings WHERE room = 7 AND during && tsrange('2024-03-01 11:30', '2024-03-01 13:00');
 SELECT id, upper(during) - lower(during) AS length FROM bookings WHERE during @> '2024-03-01 14:30'::timestamp;
 SELECT room, range_agg(during) FROM bookings GROUP BY room;
@@ -1782,8 +1783,8 @@ it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` t
 | `multirange(r)`, `unnest(m)` | A multirange of one range, and the ranges of one |
 | `range_agg(r)`, `range_intersect_agg(r)` | Aggregates: all ranges as a multirange, and what all have in common |
 
-An index over a range finds equal ones and gives their order. The other operators read the whole table. `EXCLUDE`
-and `CREATE TYPE ... AS RANGE` are missing.
+An index [`USING gist`](#create-index-1) finds the ranges for `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-` and `=`
+without reading the whole table. `r @> 'empty'` is true for all. `EXCLUDE` and `CREATE TYPE ... AS RANGE` are missing.
 
 ### JSON Types
 
@@ -2601,7 +2602,11 @@ ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and ch
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
-- `HASH`, `GIST` — The same as `BTREE`
+- `HASH` — The same as `BTREE`
+- `GIST` — For [ranges](#range-types): finds those that overlap another one, have a value in them and so on. Each
+  row has two entries. The other columns of such an index find rows only together with the range, by one value or a
+  list: `USING gist (room, during)` for `room = 3 AND during && $1`. For all other types it is the same as `BTREE`,
+  and `CREATE EXTENSION btree_gist`, which PostgreSQL needs for them, brings the names of the operator classes
 - `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, for `@@` of full-text search, and for LIKE with the
   operator class [`gin_trgm_ops`](#pg_trgm). It has an entry for each element of each row, so it can be larger than
   the table. It is for one column or expression
@@ -2628,6 +2633,9 @@ CREATE UNIQUE INDEX idx_orders_open ON orders (user_id) WHERE status = 'open';
 
 -- GIN index (JSONB)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);
+
+-- GiST index (ranges)
+CREATE INDEX idx_bookings_during ON bookings USING gist (room, during);
 
 -- CONCURRENTLY is allowed and changes nothing: other statements wait
 CREATE INDEX CONCURRENTLY idx_large_table ON large_table(name);
@@ -3046,8 +3054,8 @@ ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
 DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, and `plpgsql`, which
-is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gist`, and
+`plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
 column, a default, an index, a view or a constraint uses its type or one of its functions or operators, and with
 CASCADE it drops those too.
 

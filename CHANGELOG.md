@@ -296,6 +296,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ranges**: `INT4RANGE`, `INT8RANGE`, `NUMRANGE`, `TSRANGE`, `TSTZRANGE` and `DATERANGE`, and a multirange for each,
   with their constructors, the operators `@>`, `&&`, `-|-` and the others, `lower`, `upper`, `range_merge`, `range_agg`
   and `range_intersect_agg`. Drivers get them in the binary form too.
+- **A GiST index over ranges**, `USING gist (during)` or `(room, during)`, finds those that overlap another one or
+  have a value in them. `CREATE EXTENSION btree_gist`.
 
 ### Fixed
 - **What a client had set when it connected was gone after a first statement that failed**: its `application_name`,

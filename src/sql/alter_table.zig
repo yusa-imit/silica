@@ -763,8 +763,8 @@ fn isValueOf(
     };
 }
 
-/// An expression or a condition of an index can need the old type of a column, and a GIN index
-/// knows a few types only.
+/// An expression or a condition of an index can need the old type of a column, and an index of
+/// what is in the values knows a few types only.
 fn checkIndex(
     db: *Database,
     arena: *ast.AstArena,
@@ -772,24 +772,33 @@ fn checkIndex(
     index: *const IndexInfo,
     names: []const []const u8,
 ) EngineError!void {
-    if (!index.isPlain()) {
-        const stmt = try index_rule.statementOf(db, arena, table, index);
-        const method = index.index_type;
-        const now = (try index_rule.define(db, arena, table, &stmt, method)).first_type.column_type;
-        if (index.gin_opclass == .none or isListed(index, now)) return;
-        const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
-        return db.refuse("42704", names[0], text, .{ index.index_name, now });
-    }
-    if (index.gin_opclass == .none or !column_names.has(names, index.column_name)) return;
-    const column = &table.columns[index.column_index];
-    if (isListed(index, column.column_type)) return;
+    const types = if (index.isPlain()) plain: {
+        const types = try arena.allocator().alloc(catalog.ColumnType, index.columnCount());
+        for (types, 0..) |*column_type, i| {
+            column_type.* = table.columns[index.columnAt(i)].column_type;
+        }
+        break :plain types;
+    } else (try index_rule.define(
+        db,
+        arena,
+        table,
+        &try index_rule.statementOf(db, arena, table, index),
+        index.index_type,
+    )).types;
+    if (knowsTypes(index, types)) return;
     const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
-    return db.refuse("42704", column.name, text, .{ index.index_name, column.column_type });
+    return db.refuse("42704", names[0], text, .{ index.index_name, types[0] });
 }
 
-fn isListed(index: *const IndexInfo, column_type: catalog.ColumnType) bool {
-    if (index.gin_opclass == .trgm_ops) return column_type == .text;
-    return catalog.GinOpClass.of(column_type) == index.gin_opclass;
+fn knowsTypes(index: *const IndexInfo, types: []const catalog.ColumnType) bool {
+    return switch (index.gin_opclass) {
+        .none => true,
+        .trgm_ops => types[0] == .text,
+        .range_ops => for (types) |column_type| {
+            if (column_type == .range or column_type == .multirange) break true;
+        } else false,
+        else => |class| catalog.GinOpClass.of(types[0]) == class,
+    };
 }
 
 // ── Other changes of a column ──
