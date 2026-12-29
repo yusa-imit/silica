@@ -1,15 +1,17 @@
 //! The functions for arrays, as PostgreSQL has them.
 //!
-//! An array has one dimension here. A second one can only come from `ARRAY[a]` with an array `a`,
-//! and the functions that look for an element do not take such a list of lists.
+//! An array with more than one dimension is a list of lists, see `array_part.zig`. The functions
+//! that look for the place of an element do not take one.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const array_part = @import("array_part.zig");
 const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
 const joining = @import("joining.zig");
 const network_function = @import("network_function.zig");
+const reason = @import("reason.zig");
 const search_function = @import("search_function.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -137,10 +139,19 @@ fn dims(gpa: Allocator, values: []const Value) Error!Value {
 // ── New arrays ────────────────────────
 
 fn append(gpa: Allocator, values: []const Value) Error!Value {
+    try checkFlat(values[0]);
     return joined(gpa, values[0], .{ .array = values[1..2] });
 }
 
+/// An element has no place behind a list of lists.
+fn checkFlat(value: Value) Error!void {
+    if (value != .array or array_part.dimensionsOf(value.array) < 2) return;
+    const text = "argument must be empty or one-dimensional array";
+    return reason.give(Error.TypeError, "22000", text, .{});
+}
+
 fn prepend(gpa: Allocator, values: []const Value) Error!Value {
+    try checkFlat(values[1]);
     return joined(gpa, .{ .array = values[0..1] }, values[1]);
 }
 
@@ -158,17 +169,21 @@ fn joined(gpa: Allocator, left: Value, right: Value) Error!Value {
 fn fill(gpa: Allocator, values: []const Value) Error!Value {
     if (values[1] == .null_value) return error.InvalidArgument;
     const dimensions = values[1].array;
-    if (dimensions.len == 0) return .{ .array = try gpa.alloc(Value, 0) };
-    if (dimensions.len > 1) return error.TypeError; // No arrays of more dimensions yet.
-    if (dimensions[0] == .null_value) return error.InvalidArgument;
-    if (dimensions[0] != .integer) return error.TypeError;
-    const count = dimensions[0].integer;
-    if (count < 0 or count > length_max) return error.ValueOutOfRange;
-    var elements: Elements = .init(gpa);
-    errdefer elements.deinit();
-    try elements.list.ensureTotalCapacityPrecise(gpa, @intCast(count));
-    for (0..@intCast(count)) |_| try elements.add(values[0]);
-    return elements.toValue();
+    if (dimensions.len > array_part.dimensions_max) {
+        return array_part.tooManyDimensions(dimensions.len);
+    }
+    var lengths: [array_part.dimensions_max]usize = undefined;
+    var size: i64 = @intFromBool(dimensions.len > 0);
+    for (lengths[0..dimensions.len], dimensions) |*to, dimension| {
+        if (dimension == .null_value) return error.InvalidArgument;
+        if (dimension != .integer) return error.TypeError;
+        if (dimension.integer < 0 or dimension.integer > length_max) return error.ValueOutOfRange;
+        to.* = @intCast(dimension.integer);
+        size *|= dimension.integer;
+    }
+    if (size > length_max) return error.ValueOutOfRange;
+    if (size == 0) return .{ .array = try gpa.alloc(Value, 0) };
+    return .{ .array = try array_part.filled(gpa, lengths[0..dimensions.len], values[0]) };
 }
 
 /// The elements of a new array.
@@ -204,9 +219,16 @@ pub fn elementType(array: Value) ?cast.ColumnType {
     return joining.commonType(null, array) catch null;
 }
 
+/// The place of an element in more than one dimension would need more than one number.
+fn checkDimensions(array: []const Value, comptime act: []const u8) Error!void {
+    if (array_part.dimensionsOf(array) < 2) return;
+    const text = act ++ " multidimensional arrays is not supported";
+    return reason.give(Error.TypeError, "0A000", text, .{});
+}
+
 /// Refuse an element that no element of the array can be equal to.
 fn checkElement(array: []const Value, element: Value) Error!void {
-    if (element == .array or (array.len > 0 and array[0] == .array)) return error.TypeError;
+    if (element == .array) return error.TypeError;
     const found = try joining.commonType(null, .{ .array = array });
     _ = try joining.commonType(found, element);
 }
@@ -217,17 +239,26 @@ fn overlaps(_: Allocator, values: []const Value) Error!Value {
     const right = values[1].array;
     const element = try joining.commonType(null, values[0]);
     _ = try joining.commonType(element, values[1]); // Refuse arrays of different types.
+    return .{ .boolean = haveCommon(left, right) };
+}
+
+fn haveCommon(left: []const Value, right: []const Value) bool {
     for (left) |one| {
         if (one == .null_value) continue;
-        for (right) |other| if (one.eql(other)) return .{ .boolean = true };
+        const is_found = if (one == .array)
+            haveCommon(one.array, right)
+        else
+            array_part.contains(right, one);
+        if (is_found) return true;
     }
-    return .{ .boolean = false };
+    return false;
 }
 
 fn position(_: Allocator, values: []const Value) Error!Value {
     if (values.len > 2 and values[2] == .null_value) return error.InvalidArgument;
     if (values[0] == .null_value) return .null_value;
     const array = values[0].array;
+    try checkDimensions(array, "searching for elements in");
     try checkElement(array, values[1]);
     const start = if (values.len > 2) @max(values[2].integer, 1) - 1 else 0;
     if (start >= array.len) return .null_value;
@@ -240,6 +271,7 @@ fn position(_: Allocator, values: []const Value) Error!Value {
 fn positions(gpa: Allocator, values: []const Value) Error!Value {
     if (values[0] == .null_value) return .null_value;
     const array = values[0].array;
+    try checkDimensions(array, "searching for elements in");
     try checkElement(array, values[1]);
     var found: Elements = .init(gpa);
     errdefer found.deinit();
@@ -252,6 +284,7 @@ fn positions(gpa: Allocator, values: []const Value) Error!Value {
 fn remove(gpa: Allocator, values: []const Value) Error!Value {
     if (values[0] == .null_value) return .null_value;
     const array = values[0].array;
+    try checkDimensions(array, "removing elements from");
     try checkElement(array, values[1]);
     var kept: Elements = .init(gpa);
     errdefer kept.deinit();
@@ -266,15 +299,23 @@ fn replace(gpa: Allocator, values: []const Value) Error!Value {
     const array = values[0].array;
     try checkElement(array, values[1]);
     try checkElement(array, values[2]);
-    var elements: Elements = .init(gpa);
-    errdefer elements.deinit();
-    for (array) |element| {
-        try elements.add(if (element.eql(values[1])) values[2] else element);
-    }
-    const replaced = try elements.toValue();
+    const replaced = try replacedIn(gpa, array, values[1], values[2]);
     defer replaced.free(gpa);
     // A number of a wider type makes all of them wider.
     return joining.withCommonType(gpa, replaced);
+}
+
+fn replacedIn(gpa: Allocator, array: []const Value, old: Value, new: Value) Error!Value {
+    var elements: Elements = .init(gpa);
+    errdefer elements.deinit();
+    for (array) |element| {
+        if (element == .array) {
+            try elements.list.ensureUnusedCapacity(gpa, 1);
+            const inner = try replacedIn(gpa, element.array, old, new);
+            elements.list.appendAssumeCapacity(inner);
+        } else try elements.add(if (element.eql(old)) new else element);
+    }
+    return elements.toValue();
 }
 
 // ── The values of an enum ──

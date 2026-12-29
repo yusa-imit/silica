@@ -534,6 +534,7 @@ SET { column = value | (column, ...) = (value, ...) | (column, ...) = (SELECT ..
 - If several rows of the other tables fit a row, one of them counts, and which one is not defined.
 - `RETURNING *` has the columns of the changed table first, then those of FROM.
 - `DEFAULT` as a value is the default of the column.
+- `column[2] = value` and `column[2:3] = array` change a part of an [array](#array-types).
 
 **Examples:**
 ```sql
@@ -1730,6 +1731,35 @@ INSERT INTO articles VALUES (1, ARRAY['zig', 'database'], ARRAY[10, 20, 30]);
 SELECT tags[1] FROM articles WHERE id = 1;  -- 'zig'
 ```
 
+The first element has the number 1, and an element outside of the array is NULL. A part of an array can be read, and
+can get new values:
+
+```sql
+SELECT scores[2:3], scores[:2], scores[2:] FROM articles;  -- {20,30}, {10,20}, {20,30}
+SELECT (string_to_array('a,b,c', ','))[2:3];               -- {b,c}
+
+UPDATE articles SET tags[1] = 'Zig' WHERE id = 1;
+UPDATE articles SET scores[1:2] = '{5,6}', scores[4] = 7 WHERE id = 1;  -- {5,6,30,7}
+```
+
+An array grows if the place is behind its end, with NULL between. It always begins at 1, so the lower bounds that
+PostgreSQL has, as in `'[0:1]={1,2}'`, are refused.
+
+A list of lists that have the same length is an array with two dimensions, and there can be up to 6 of them. As in
+PostgreSQL, the type does not say how many: `INTEGER[]`, `INTEGER[][]` and `INTEGER[3][3]` are the same type.
+
+```sql
+CREATE TABLE boards (id INTEGER PRIMARY KEY, cells INTEGER[][]);
+INSERT INTO boards VALUES (1, '{{1,2,3},{4,5,6}}'), (2, ARRAY[[7,8,9],[1,2,3]]);
+
+SELECT cells[2][1] FROM boards WHERE id = 1;         -- 4
+SELECT cells[1:2][2:3] FROM boards WHERE id = 1;     -- {{2,3},{5,6}}
+UPDATE boards SET cells[2][1] = 40 WHERE id = 1;
+SELECT array_agg(ARRAY[id, id * 2]) FROM boards;     -- {{1,2},{2,4}}
+```
+
+`unnest`, `= ANY (array)`, `@>` and `&&` take the elements of all dimensions one after the other.
+
 ### Enum Types
 
 `CREATE TYPE ... AS ENUM` makes a type whose values are one of its labels.
@@ -1963,7 +1993,7 @@ SELECT CAST('{"a": 1, "b": 2}' AS JSONB) - 'a';            -- {"b": 2}
 
 | Operator | Description |
 |----------|-------------|
-| `||` | Concatenation of two arrays, or of an array and an element |
+| `||` | Concatenation of two arrays, or of an array and an element. `{{1,2}}` and `{3,4}` are `{{1,2},{3,4}}` |
 | `@>` | Contains all elements of the other array |
 | `<@` | The other way around |
 | `&&` | Has an element of the other array |
@@ -2143,16 +2173,17 @@ Templates have the patterns of PostgreSQL. The most common ones:
 
 ### Array Functions
 
-An array has one dimension. A NULL array counts as an empty one in `array_append`, `array_prepend`
-and `array_cat`.
+A NULL array counts as an empty one in `array_append`, `array_prepend` and `array_cat`. `array_append`,
+`array_prepend`, `array_position`, `array_positions` and `array_remove` take arrays of one dimension only.
 
 | Function | Description | Example |
 |----------|-------------|---------|
 | `cardinality(array)` | Number of elements | `cardinality(ARRAY[1,2])` → 2 |
 | `array_length(array, 1)` | The same, but NULL for an empty array | `array_length(ARRAY[1,2], 1)` → 2 |
+| `array_length(array, n)`, `array_ndims(array)`, `array_dims(array)` | The length of the dimension n, their number, and all of them as a text | `array_dims(ARRAY[[1,2,3],[4,5,6]])` → [1:2][1:3] |
 | `array_append(array, value)` | Add at the end | `array_append(ARRAY[1,2], 3)` → {1,2,3} |
 | `array_prepend(value, array)` | Add at the beginning | `array_prepend(0, ARRAY[1,2])` → {0,1,2} |
-| `array_cat(array, array)` | Join two arrays | `array_cat(ARRAY[1], ARRAY[2])` → {1,2} |
+| `array_cat(array, array)` | Join two arrays, or a list of arrays and one more | `array_cat(ARRAY[[1,2]], ARRAY[3,4])` → {{1,2},{3,4}} |
 | `array_position(array, value, start)` | Index of the first, or NULL | `array_position(ARRAY[5,6], 6)` → 2 |
 | `array_positions(array, value)` | All indexes | `array_positions(ARRAY[5,6,5], 5)` → {1,3} |
 | `array_remove(array, value)` | Without a value | `array_remove(ARRAY[5,6,5], 5)` → {6} |
@@ -2161,7 +2192,7 @@ and `array_cat`.
 | `enum_range(from, to)` | Those between two, NULL for no limit | `enum_range(NULL, 'running'::status)` → {open,running} |
 | `enum_first(value)`, `enum_last(value)` | The first and the last value | `enum_last(NULL::status)` → done |
 | `trim_array(array, n)` | Without the last n elements | `trim_array(ARRAY[5,6,7], 1)` → {5,6} |
-| `array_fill(value, ARRAY[n])` | The value n times | `array_fill(0, ARRAY[3])` → {0,0,0} |
+| `array_fill(value, ARRAY[n, ...])` | The value n times, with a length for each dimension | `array_fill(0, ARRAY[2,3])` → {{0,0,0},{0,0,0}} |
 | `array_to_string(array, sep, null)` | As a text | `array_to_string(ARRAY[1,2], '-')` → '1-2' |
 | `string_to_array(text, sep, null)` | From a text | `string_to_array('a,b', ',')` → {a,b} |
 
@@ -2745,7 +2776,8 @@ This is the language of PostgreSQL, with:
 
 - Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`, `table%ROWTYPE`,
   `record` and arrays, and `ALIAS FOR`.
-- `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`, `EXIT` and `CONTINUE`.
+- `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`,
+  also with `SLICE 1` for the lists in an array, `EXIT` and `CONTINUE`.
 - All statements of SQL, CALL too, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
 - `EXECUTE format('...') USING ...` for SQL that is made when it runs.
 - `EXCEPTION WHEN unique_violation THEN ...`, which takes back what the block has done, `SQLSTATE`, `SQLERRM` and

@@ -539,16 +539,30 @@ pub const Reader = struct {
             place = .{ .variable = variable };
             if (sql.match(.dot)) place.field = try sql.expectIdentifier();
         } else return self.unknown(token);
-        var subscripts: std.ArrayList(*Sql) = .empty;
-        while (sql.match(.left_bracket)) {
-            try subscripts.append(self.arena, try self.readExpression());
-            _ = try sql.expect(.right_bracket);
-        }
-        place.subscripts = subscripts.items;
+        place.subscripts = try self.readSubscripts();
         const variable = &self.variables.items[place.variable];
         if (!variable.is_constant) return place;
         const text = "variable \"{s}\" is declared CONSTANT";
         return sql.refuse(token, "22005", text, .{variable.name});
+    }
+
+    fn readSubscripts(self: *Reader) Error![]const tree.Subscript {
+        const sql = &self.sql;
+        var subscripts: std.ArrayList(tree.Subscript) = .empty;
+        while (sql.match(.left_bracket)) {
+            const first = if (sql.checkColon()) null else try self.readExpression();
+            const is_slice = sql.matchColon();
+            const last = if (!is_slice)
+                first
+            else if (sql.check(.right_bracket)) null else try self.readExpression();
+            _ = try sql.expect(.right_bracket);
+            try subscripts.append(self.arena, .{
+                .first = if (is_slice) first else null,
+                .last = last,
+                .is_slice = is_slice,
+            });
+        }
+        return subscripts.items;
     }
 
     fn unknown(self: *Reader, token: Token) Error {
@@ -973,14 +987,13 @@ pub const Reader = struct {
 
     fn readElements(self: *Reader) Error!tree.Loop.Kind {
         const place = try self.readPlace();
-        if (self.sql.checkWord("slice")) {
-            return self.sql.refuse(self.sql.peek(), "0A000", "SLICE is not supported yet", .{});
-        }
+        const has_slice = self.sql.matchWord("slice");
+        const slice = if (has_slice) try self.sql.parseTypeNumber() else 0;
         try self.sql.expectWord("in");
         try self.sql.expectWord("array");
         const array = try self.readExpression();
         try self.sql.expectWord("loop");
-        return .{ .elements = .{ .place = place, .array = array } };
+        return .{ .elements = .{ .place = place, .array = array, .slice = slice } };
     }
 
     fn readFor(self: *Reader) Error!tree.Loop.Kind {

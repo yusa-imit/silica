@@ -383,3 +383,7 @@ test "MERGE" {
 test "EXPLAIN of plans that are those of PostgreSQL" {
     try expectAnswers("explain");
 }
+
+test "parts of arrays, and arrays with more than one dimension" {
+    try expectAnswers("array_part");
+}

@@ -26,11 +26,26 @@ fn ofArray(gpa: Allocator, stored: []const u8) gin_index.OpClassError![][]const 
         for (entries.items) |entry| gpa.free(entry);
         entries.deinit(gpa);
     }
-    try entries.ensureTotalCapacityPrecise(gpa, value.array.len);
-    for (value.array) |element| {
-        entries.appendAssumeCapacity(try value_key.ofRow(gpa, &.{element}));
-    }
+    try addEntries(gpa, &entries, value.array);
     return entries.toOwnedSlice(gpa);
+}
+
+/// The elements of all dimensions, because `@>` does not tell these apart.
+fn addEntries(
+    gpa: Allocator,
+    entries: *std.ArrayList([]const u8),
+    elements: []const Value,
+) error{OutOfMemory}!void {
+    try entries.ensureUnusedCapacity(gpa, elements.len);
+    for (elements) |element| {
+        if (element == .array) {
+            try addEntries(gpa, entries, element.array);
+            continue;
+        }
+        const entry = try value_key.ofRow(gpa, &.{element});
+        errdefer gpa.free(entry);
+        try entries.append(gpa, entry);
+    }
 }
 
 // ── Tests ──

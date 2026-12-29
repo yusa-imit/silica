@@ -62,6 +62,7 @@ pub const catalog = @import("sql/catalog.zig");
 pub const arrange = @import("sql/arrange.zig");
 pub const using = @import("sql/using.zig");
 pub const cascade = @import("sql/cascade.zig");
+pub const array_part = @import("sql/array_part.zig");
 pub const cast = @import("sql/cast.zig");
 pub const copy = @import("sql/copy.zig");
 pub const copy_test = @import("sql/copy_test.zig");

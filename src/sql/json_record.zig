@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const array_part = @import("array_part.zig");
 const cast = @import("cast.zig");
 const Target = cast.Target;
 const engine = @import("engine.zig");
@@ -123,7 +124,13 @@ const Reader = struct {
                 const own: Value = if (self.is_jsonb) .{ .jsonb = part } else .{ .json = part };
                 return self.convert(own, target);
             },
-            .array => if (kind == .array) return self.arrayOf(part, target),
+            .array => if (kind == .array) {
+                var shape: array_part.Shape = .{};
+                const elements = try self.elementsOf(part, target.element(), &shape, 0);
+                // Lists without any element are an empty array.
+                const is_empty = shape.innermost == null;
+                return .{ .array = if (is_empty) &.{} else elements };
+            },
             else => {},
         }
         if (target.column_type == .array and kind != .string) return self.refuseArray();
@@ -132,19 +139,46 @@ const Reader = struct {
         return self.convert(text, target);
     }
 
-    fn arrayOf(self: *Reader, part: []const u8, target: Target) EngineError!Value {
-        const elements = try self.arena.alloc(Value, json.count(part));
-        var items: json.Items = .init(part);
-        for (elements) |*element| {
+    fn elementsOf(
+        self: *Reader,
+        list: []const u8,
+        target: Target,
+        shape: *array_part.Shape,
+        dimension: usize,
+    ) EngineError![]const Value {
+        if (dimension == array_part.dimensions_max) {
+            return engine.evalError(array_part.tooManyDimensions(dimension + 1));
+        }
+        const elements = try self.arena.alloc(Value, json.count(list));
+        var items: json.Items = .init(list);
+        for (elements, 0..) |*element, i| {
             // SAFETY: `count` has found as many.
             const item = items.next() orelse unreachable;
-            element.* = try self.valueOf(item, target.element());
+            const is_list = json.kindOf(item) == .array;
+            if (!shape.hasLists(dimension, is_list)) {
+                element.* = try self.valueOf(item, target);
+                continue;
+            }
+            if (!is_list) return self.refuseElement(i);
+            const inner = try self.elementsOf(item, target, shape, dimension + 1);
+            element.* = .{ .array = inner };
         }
-        return .{ .array = elements };
+        if (shape.takesLength(dimension, elements.len)) return elements;
+        const err = self.db.refuse("22P02", "", "malformed JSON array", .{});
+        const text = "Multidimensional arrays must have sub-arrays with matching dimensions.";
+        self.db.detail.explain(text, .{});
+        return err;
     }
 
     fn convert(self: *Reader, value: Value, target: Target) EngineError!Value {
         return plpgsql.convert(self.db, self.arena, value, target);
+    }
+
+    fn refuseElement(self: *Reader, index: usize) EngineError {
+        const err = self.db.refuse("22P02", "", "expected JSON array", .{});
+        const text = "See the array element [{d}] of key \"{s}\".";
+        self.db.detail.suggest(text, .{ index, self.key });
+        return err;
     }
 
     fn refuseArray(self: *Reader) EngineError {

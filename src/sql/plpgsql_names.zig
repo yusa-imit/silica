@@ -305,17 +305,27 @@ pub const Finder = struct {
             },
             // The elements of TG_ARGV begin at 0.
             .array_subscript => |subscript| if (isArguments(subscript.array)) {
-                const one = try gpa.create(Expr);
-                one.* = .{ .integer_literal = 1 };
-                const index = try self.expr(subscript.index);
-                const place = try gpa.create(Expr);
-                place.* = .{ .binary_op = .{ .op = .add, .left = index, .right = one } };
-                to.* = .{ .array_subscript = .{ .array = subscript.array, .index = place } };
+                const places = try gpa.dupe(ast.ArrayPlace, subscript.places);
+                for (places) |*place| {
+                    if (place.first) |first| place.first = try self.afterOne(first);
+                    if (place.last) |last| place.last = try self.afterOne(last);
+                }
+                to.* = .{ .array_subscript = .{ .array = subscript.array, .places = places } };
                 return to;
             },
             else => {},
         }
         return rewrite.children(gpa, self, from);
+    }
+
+    /// `place + 1`
+    fn afterOne(self: *Finder, place: *const Expr) EngineError!*const Expr {
+        const gpa = self.arena.allocator();
+        const one = try gpa.create(Expr);
+        one.* = .{ .integer_literal = 1 };
+        const sum = try gpa.create(Expr);
+        sum.* = .{ .binary_op = .{ .op = .add, .left = try self.expr(place), .right = one } };
+        return sum;
     }
 
     fn isArguments(value: *const Expr) bool {

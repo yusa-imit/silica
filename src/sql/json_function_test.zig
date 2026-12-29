@@ -552,7 +552,7 @@ test "JSON from other values" {
         },
         .{ "json_build_array(NULL)", "[null]" },
         .{ "json_object('{a,1,b}')", error.InvalidArgument },
-        .{ "json_object('{{a,1,2},{b,3,4}}')", error.TypeError },
+        .{ "json_object('{{a,1,2},{b,3,4}}')", error.InvalidArgument },
         .{ "json_object('{a,b}', '{1}')", error.InvalidArgument },
         .{ "json_object('{NULL,b}')", error.InvalidArgument },
         .{ "json_object('{a,NULL}')", "{\"a\" : null}" },

@@ -193,11 +193,17 @@ pub const Printer = struct {
             },
             .array_constructor => |values| try self.arrayOf(values),
             .array_subscript => |subscript| {
-                try out.writeAll("(");
+                const is_name = subscript.array.* == .column_ref;
+                if (!is_name) try out.writeAll("(");
                 try self.write(subscript.array);
-                try out.writeAll(")[");
-                try self.write(subscript.index);
-                try out.writeAll("]");
+                if (!is_name) try out.writeAll(")");
+                try self.arrayPlaces(subscript.places);
+            },
+            .array_change => |change| {
+                try self.write(change.array);
+                try self.arrayPlaces(change.places);
+                try out.writeAll(" := ");
+                try self.write(change.value);
             },
             .row_constructor => |values| {
                 try out.writeAll("ROW(");
@@ -338,6 +344,21 @@ pub const Printer = struct {
         try self.out.writeAll(if (is_negated) " <> ALL (" else " = ANY (");
         try self.arrayOf(values);
         try self.out.writeAll("))");
+    }
+
+    fn arrayPlaces(self: *const Printer, places: []const ast.ArrayPlace) Error!void {
+        const has_slice = for (places) |place| {
+            if (place.is_slice) break true;
+        } else false;
+        for (places) |place| {
+            try self.out.writeAll("[");
+            if (place.first) |first| try self.write(first);
+            // Beside a slice, `[2]` is `[1:2]`.
+            if (has_slice and !place.is_slice) try self.out.writeAll("1");
+            if (has_slice) try self.out.writeAll(":");
+            if (place.last) |last| try self.write(last);
+            try self.out.writeAll("]");
+        }
     }
 
     /// `'{1,2,3}'::integer[]`, or `ARRAY[a, (b + 1)]`

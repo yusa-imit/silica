@@ -102,6 +102,20 @@ const cases = [_]Case{
     },
     .{
         .array,
+        .integer,
+        "{{1,2,3},{4,NULL,6}}",
+        "00000002000000010000001400000002000000010000000300000001000000080000000000000001" ++
+            "000000080000000000000002000000080000000000000003000000080000000000000004ffffffff" ++
+            "000000080000000000000006",
+    },
+    .{
+        .array,
+        .text,
+        "{{a},{\"b c\"}}",
+        "00000002000000000000001900000002000000010000000100000001000000016100000003622063",
+    },
+    .{
+        .array,
         .boolean,
         "{t,f,NULL}",
         "000000010000000100000010000000030000000100000001010000000100ffffffff",
@@ -228,6 +242,12 @@ test "bytes that are no value of their type are an error" {
         .{ error.InvalidValue, "x", oid.int8, .text },
         .{ error.InvalidValue, "2024-01-01 12:00:00+", oid.timestamptz, .text },
         .{ error.InvalidBinaryValue, "\x00\x00\x00\x01", 1016, .binary },
+        // Seven dimensions, and two whose lengths are more than there are bytes.
+        .{ error.InvalidBinaryValue, "\x00\x00\x00\x07" ++ "\x00\x00\x00\x00" ++
+            "\x00\x00\x00\x14", 1016, .binary },
+        .{ error.InvalidBinaryValue, "\x00\x00\x00\x02" ++ "\x00\x00\x00\x00" ++
+            "\x00\x00\x00\x14" ++ "\x7f\xff\xff\xff\x00\x00\x00\x01" ++
+            "\x7f\xff\xff\xff\x00\x00\x00\x01", 1016, .binary },
     }) |refused| {
         errdefer std.log.err("{x} of the type {d}", .{ refused[1], refused[2] });
         const read = value.decode(arena, refused[1], refused[2], refused[3]);

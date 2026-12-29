@@ -5,9 +5,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const array_part = @import("array_part.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const json_function = @import("json_function.zig");
+const reason = @import("reason.zig");
 const search_function = @import("search_function.zig");
 const Value = @import("executor.zig").Value;
 const ColumnType = @FieldType(cast.Target, "column_type");
@@ -50,22 +52,31 @@ pub fn join(gpa: Allocator, given_left: Value, given_right: Value) Error!Value {
 }
 
 fn joinArrays(gpa: Allocator, left: Value, right: Value) Error!Value {
-    const left_depth = depthOf(left);
-    const right_depth = depthOf(right);
-    const has_empty = (left == .array and left.array.len == 0) or
-        (right == .array and right.array.len == 0);
-    // An empty array has no depth of its own.
-    const is_even = left_depth == right_depth or (has_empty and left == .array and right == .array);
-    // A list of lists takes a list as an element.
-    const is_difference_one = @max(left_depth, right_depth) - @min(left_depth, right_depth) == 1;
-    if (!is_even and !is_difference_one) return error.TypeError;
+    // An empty array has no dimension of its own.
+    if (left == .array and left.array.len == 0 and right == .array) return right.dupe(gpa);
+    if (right == .array and right.array.len == 0 and left == .array) return left.dupe(gpa);
+    const left_depth = if (left == .array) array_part.dimensionsOf(left.array) else 0;
+    const right_depth = if (right == .array) array_part.dimensionsOf(right.array) else 0;
+    if (@min(left_depth, right_depth) == 0 and @max(left_depth, right_depth) > 1) {
+        const text = "argument must be empty or one-dimensional array";
+        return reason.give(Error.TypeError, "22000", text, .{});
+    }
 
     const elements = [_]Value{ left, right };
-    const left_items = if (is_even or left_depth > right_depth) left.array else elements[0..1];
-    const right_items = if (is_even or right_depth > left_depth) right.array else elements[1..];
+    // A list of lists takes a list as an element.
+    const is_left_element = left != .array or left_depth < right_depth;
+    const is_right_element = right != .array or right_depth < left_depth;
+    const left_items = if (is_left_element) elements[0..1] else left.array;
+    const right_items = if (is_right_element) elements[1..] else right.array;
     const items = try std.mem.concat(gpa, Value, &.{ left_items, right_items });
     defer gpa.free(items); // Only the list. The values belong to the caller.
-    try checkLengths(items);
+    if (items[0] == .array) for (items) |item| {
+        const is_even = item == .array and
+            array_part.haveSameDimensions(items[0].array, item.array);
+        if (is_even) continue;
+        const text = "cannot concatenate incompatible arrays";
+        return reason.give(Error.TypeError, "2202E", text, .{});
+    };
     return withCommonType(gpa, .{ .array = items });
 }
 
@@ -75,25 +86,6 @@ pub fn withCommonType(gpa: Allocator, array: Value) Error!Value {
     if (widthOf(element) == null) return array.dupe(gpa); // They are of this type already.
     const target: cast.Target = .{ .column_type = .array, .modifier = .{ .element = element } };
     return cast.cast(gpa, array, target, .assignment);
-}
-
-fn depthOf(value: Value) usize {
-    var depth: usize = 0;
-    var inner = value;
-    while (inner == .array) {
-        depth += 1;
-        if (inner.array.len == 0) break;
-        inner = inner.array[0];
-    }
-    return depth;
-}
-
-/// The lists in a list have the same length.
-fn checkLengths(items: []const Value) Error!void {
-    if (items.len == 0 or items[0] != .array) return;
-    for (items) |item| {
-        if (item != .array or item.array.len != items[0].array.len) return error.TypeError;
-    }
 }
 
 /// The type of all elements, which is the wider one for numbers. Null if there are only NULLs.

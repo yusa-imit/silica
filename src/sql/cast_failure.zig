@@ -155,15 +155,18 @@ pub fn missingPrefix(err: anytype, sign: []const u8, value: Value) @TypeOf(err) 
     return refused;
 }
 
+/// Tells the session that `value[1]` is only for arrays. Returns `err`.
+pub fn noSubscripts(err: anytype, value: Value) @TypeOf(err) {
+    const format = "cannot subscript type {f} because it does not support subscripting";
+    return reason.give(err, "42804", format, .{TypeName{ .target = typeOf(value) }});
+}
+
 /// The type of a value, as a statement would have it. A number is an INTEGER where it can be one,
 /// because the value does not say.
 pub fn typeOf(value: Value) Target {
     var target: Target = .ofValue(value);
-    const number = switch (value) {
-        .integer => value,
-        .array => |elements| if (elements.len > 0) elements[0] else return target,
-        else => return target,
-    };
+    var number = value;
+    while (number == .array and number.array.len > 0) number = number.array[0];
     if (number != .integer) return target;
     if (std.math.cast(i32, number.integer) != null) target.modifier.precision = 4;
     return target;

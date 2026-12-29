@@ -859,6 +859,13 @@ pub const Analyzer = struct {
         return .{ .column_type = .untyped };
     }
 
+    fn analyzePlaces(self: *Analyzer, places: []const ast.ArrayPlace) void {
+        for (places) |place| {
+            if (place.first) |first| self.analyzeExpr(first);
+            if (place.last) |last| self.analyzeExpr(last);
+        }
+    }
+
     /// `value op ANY (array)` and `value op ALL (SELECT ...)`.
     fn analyzeQuantified(
         self: *Analyzer,
@@ -1401,6 +1408,7 @@ pub const Analyzer = struct {
         column: *const ColumnInfo,
         value: *const ast.Expr,
     ) void {
+        if (value.* == .array_change) return; // `typing.zig` knows more about the elements.
         const from = self.targetOf(value);
         // The text of another column can be the text of a number.
         const is_text = from.column_type == .text or from.column_type == .citext;
@@ -2184,7 +2192,12 @@ pub const Analyzer = struct {
             },
             .array_subscript => |sub| {
                 self.analyzeExpr(sub.array);
-                self.analyzeExpr(sub.index);
+                self.analyzePlaces(sub.places);
+            },
+            .array_change => |change| {
+                self.analyzeExpr(change.array);
+                self.analyzePlaces(change.places);
+                self.analyzeExpr(change.value);
             },
             .any => |any| self.analyzeQuantified(any.expr, any.op, any.array),
             .all => |all| self.analyzeQuantified(all.expr, all.op, all.array),

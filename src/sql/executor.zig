@@ -20,6 +20,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
+const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
@@ -1565,7 +1566,7 @@ noinline fn evalInList(
 noinline fn evalQuantified(
     io: Io,
     allocator: Allocator,
-    quantifier: enum { any, all },
+    quantifier: Quantifier,
     quantified: anytype,
     row: *const Row,
     catalog: ?*Catalog,
@@ -1598,18 +1599,36 @@ noinline fn evalQuantified(
     if (array == .null_value) return .null_value;
     if (array != .array) return EvalError.TypeError;
 
+    const elements = array.array;
+    return truthValue(try matchesElements(allocator, quantifier, quantified.op, operand, elements));
+}
+
+const Quantifier = enum { any, all };
+
+/// Whether the operand matches one or all of the elements, in all dimensions of an array.
+fn matchesElements(
+    gpa: Allocator,
+    quantifier: Quantifier,
+    op: ast.BinaryOp,
+    operand: Operand,
+    elements: []const Value,
+) EvalError!Truth {
     var truth: Truth = quantifier == .all;
-    for (array.array) |element| {
-        if (!isComparable(value, element) and !operand.isUntyped()) return EvalError.TypeError;
-        const right: Operand = .{ .value = element };
-        const is_match = try compareOperands(allocator, quantified.op, operand, right);
+    for (elements) |element| {
+        const is_match = if (element == .array)
+            try matchesElements(gpa, quantifier, op, operand, element.array)
+        else is_match: {
+            const is_known = isComparable(operand.value, element) or operand.isUntyped();
+            if (!is_known) return EvalError.TypeError;
+            break :is_match try compareOperands(gpa, op, operand, .{ .value = element });
+        };
         truth = switch (quantifier) {
             .any => truthOr(truth, is_match),
             .all => truthAnd(truth, is_match),
         };
         if (truth == (quantifier == .any)) break;
     }
-    return truthValue(truth);
+    return truth;
 }
 
 /// Whether there is an order between the values that PostgreSQL knows too.
@@ -1766,7 +1785,8 @@ pub fn evalExpr(
         .window_function => return EvalError.UnsupportedExpression,
 
         .array_constructor => |elements| {
-            return .{ .array = try evalElements(io, allocator, elements, row, catalog) };
+            const values = try evalElements(io, allocator, elements, row, catalog);
+            return array_part.listOf(allocator, values);
         },
         .row_constructor => |fields| {
             return evalRecord(io, allocator, "", fields, row, catalog);
@@ -1790,9 +1810,10 @@ pub fn evalExpr(
         .array_subscript => |subscript| {
             const array = try evalExpr(io, allocator, subscript.array, row, catalog);
             defer array.free(allocator);
-            const index = try evalExpr(io, allocator, subscript.index, row, catalog);
-            defer index.free(allocator);
-            return evalSubscript(allocator, array, index);
+            return evalSubscript(io, allocator, array, subscript.places, row, catalog);
+        },
+        .array_change => {
+            return evalArrayChange(io, allocator, expr, row, catalog);
         },
 
         .any => |quantified| {
@@ -1964,13 +1985,78 @@ fn evalAndOr(
     return truthValue(if (is_and) truthAnd(left, right) else truthOr(left, right));
 }
 
-/// As in PostgreSQL, 1 is the first element, and there is nothing outside of the array.
-noinline fn evalSubscript(gpa: Allocator, array: Value, subscript: Value) EvalError!Value {
-    if (array == .null_value or subscript == .null_value) return .null_value;
-    if (array != .array) return EvalError.TypeError;
-    const index = try wholeNumber(gpa, subscript);
-    if (index < 1 or index > array.array.len) return .null_value;
-    return array.array[@intCast(index - 1)].dupe(gpa);
+/// `array[1]`, `array[1][2]` or `array[2:3]`.
+noinline fn evalSubscript(
+    io: Io,
+    gpa: Allocator,
+    array: Value,
+    exprs: []const ast.ArrayPlace,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    if (array == .null_value) return .null_value;
+    const refused: EvalError = EvalError.TypeError;
+    if (array != .array) return cast_failure.noSubscripts(refused, array);
+    var buffer: [array_part.dimensions_max]array_part.Place = undefined;
+    const places = try evalPlaces(io, gpa, exprs, &buffer, row, catalog) orelse
+        return .null_value;
+    return array_part.get(gpa, array.array, places);
+}
+
+/// Null if there is a NULL among the numbers.
+fn evalPlaces(
+    io: Io,
+    gpa: Allocator,
+    exprs: []const ast.ArrayPlace,
+    buffer: *[array_part.dimensions_max]array_part.Place,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!?[]const array_part.Place {
+    if (exprs.len > buffer.len) return array_part.tooManyDimensions(exprs.len);
+    var has_null = false;
+    for (buffer[0..exprs.len], exprs) |*place, expr| {
+        var numbers: [2]?i64 = @splat(null);
+        for (&numbers, [_]?*const ast.Expr{ expr.first, expr.last }) |*number, written| {
+            const value = try evalExpr(io, gpa, written orelse continue, row, catalog);
+            defer value.free(gpa);
+            if (value == .null_value) has_null = true else number.* = try wholeNumber(gpa, value);
+        }
+        place.* = .{ .first = numbers[0], .last = numbers[1], .is_slice = expr.is_slice };
+    }
+    return if (has_null) null else buffer[0..exprs.len];
+}
+
+/// What a column gets by `SET a[2] = 5`.
+noinline fn evalArrayChange(
+    io: Io,
+    gpa: Allocator,
+    expr: *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const change = expr.array_change;
+    const array = try evalExpr(io, gpa, change.array, row, catalog);
+    defer array.free(gpa);
+    const own: []const Value = switch (array) {
+        .null_value => &.{},
+        .array => |elements| elements,
+        else => return cast_failure.noSubscripts(@as(EvalError, EvalError.TypeError), array),
+    };
+    var buffer: [array_part.dimensions_max]array_part.Place = undefined;
+    const places = try evalPlaces(io, gpa, change.places, &buffer, row, catalog) orelse {
+        const text = "array subscript in assignment must not be null";
+        return reason.give(@as(EvalError, EvalError.TypeError), "22004", text, .{});
+    };
+    const value = try evalExpr(io, gpa, change.value, row, catalog);
+    defer value.free(gpa);
+    if (value != .text or !array_part.hasSlice(places)) {
+        return .{ .array = try array_part.set(gpa, own, places, value) };
+    }
+    // The column knows the type of the elements, and gives it to all of them later.
+    const list: cast.Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
+    const texts = try cast.cast(gpa, value, list, .assignment);
+    defer texts.free(gpa);
+    return .{ .array = try array_part.set(gpa, own, places, texts) };
 }
 
 /// The number of a subscript or of an offset. A decimal is rounded, as in PostgreSQL.
@@ -2023,31 +2109,18 @@ fn evalArrayContains(left: Value, right: Value) EvalError!Value {
     if (left != .array or right != .array) return EvalError.TypeError;
     const element = try joining.commonType(null, left);
     _ = try joining.commonType(element, right); // Refuse arrays of different types.
-    return Value{ .boolean = valueArrayContains(left.array, right.array) };
+    return .{ .boolean = containsAll(left.array, right.array) };
 }
 
-/// Helper: check if left array contains every element of right array (set
-/// semantics, per SQL ARRAY `@>`/array_ops — duplicates and order don't matter).
-fn valueArrayContains(left: []const Value, right: []const Value) bool {
-    for (right) |right_item| {
-        var found = false;
-        for (left) |left_item| {
-            if (valueContainsElement(left_item, right_item)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
-
-/// Helper: element-wise containment check, recursing into nested arrays.
-fn valueContainsElement(left: Value, right: Value) bool {
-    if (left == .array and right == .array) {
-        return valueArrayContains(left.array, right.array);
-    }
-    return left != .null_value and right != .null_value and left.eql(right);
+/// How often an element is there, and in which dimension, makes no difference. NULL is in no array.
+fn containsAll(left: []const Value, right: []const Value) bool {
+    return for (right) |element| {
+        const is_found = if (element == .array)
+            containsAll(left, element.array)
+        else
+            element != .null_value and array_part.contains(left, element);
+        if (!is_found) break false;
+    } else true;
 }
 
 // ────────────────────────────────
@@ -9249,7 +9322,7 @@ test "evalExpr array_subscript valid 1-based index" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 
@@ -9285,7 +9358,7 @@ test "evalExpr array_subscript index 1 returns first element" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 
@@ -9320,7 +9393,7 @@ test "evalExpr array_subscript out of bounds returns null" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 
@@ -9355,7 +9428,7 @@ test "evalExpr array_subscript zero index returns null" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 
@@ -9390,7 +9463,7 @@ test "evalExpr array_subscript negative index returns null" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 
@@ -9421,7 +9494,7 @@ test "evalExpr array_subscript on non-array is an error" {
     const subscript_expr = ast.Expr{
         .array_subscript = .{
             .array = arr_expr,
-            .index = idx_expr,
+            .places = &.{.{ .last = idx_expr }},
         },
     };
 

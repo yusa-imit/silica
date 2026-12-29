@@ -12,6 +12,7 @@ const StoredFunction = @import("stored_function.zig").StoredFunction;
 const rewrite = @import("rewrite.zig");
 const Tokenizer = tokenizer.Tokenizer;
 const argument_names = @import("argument_names.zig");
+const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const CopyFormat = ast.CopyFormat;
@@ -2413,7 +2414,7 @@ pub const Parser = struct {
                 _ = try self.expect(.kw_set);
 
                 action = .update;
-                assignments = try self.parseAssignments();
+                assignments = try self.parseAssignments(alias orelse table.name);
                 if (self.match(.kw_where)) condition = try self.parseExpr(0);
             }
 
@@ -2492,7 +2493,7 @@ pub const Parser = struct {
         const alias = try self.parseTargetAlias() orelse table.alias;
         _ = try self.expect(.kw_set);
 
-        const assignments = try self.parseAssignments();
+        const assignments = try self.parseAssignments(alias orelse table.name);
         const from = if (self.match(.kw_from)) try self.parseTables() else null;
 
         var where: ?*const ast.Expr = null;
@@ -2521,35 +2522,90 @@ pub const Parser = struct {
         return if (self.match(.kw_as) or is_name) try self.expectIdentifier() else null;
     }
 
-    /// `a = 1, b = DEFAULT, (c, d) = (2, 3)`, behind SET.
-    fn parseAssignments(self: *Parser) Error![]const ast.Assignment {
+    /// `a = 1, b = DEFAULT, c[2] = 3, (d, e) = (4, 5)`, behind SET. The table has the name `target`
+    /// in the statement.
+    fn parseAssignments(self: *Parser, target: []const u8) Error![]const ast.Assignment {
         var assignments: std.ArrayList(ast.Assignment) = .empty;
         while (true) {
             if (self.check(.left_paren)) {
-                try self.parseRowAssignment(&assignments);
+                try self.parseRowAssignment(target, &assignments);
             } else {
-                const column = try self.expectIdentifier();
+                const place = try self.parseAssigned(target);
                 _ = try self.expect(.equals);
-                const value = try self.parseNewValue();
-                try assignments.append(self.alloc(), .{ .column = column, .value = value });
+                try self.assign(&assignments, place, try self.parseNewValue());
             }
             if (!self.match(.comma)) return assignments.items;
         }
     }
 
+    /// What gets a value: a column, or a part of the array in it.
+    const Assigned = struct {
+        column: []const u8,
+        array: *const ast.Expr,
+        places: []const ast.ArrayPlace,
+        token: Token,
+    };
+
+    fn parseAssigned(self: *Parser, target: []const u8) Error!Assigned {
+        const token = self.peek();
+        const column = try self.expectIdentifier();
+        const name: ast.Name = .{ .prefix = target, .name = column };
+        return .{
+            .column = column,
+            .array = try self.arena.create(ast.Expr, .{ .column_ref = name }),
+            .places = try self.parseArrayPlaces(),
+            .token = token,
+        };
+    }
+
+    /// For `c[2] = 3`, the column gets the whole array with this change, and with the ones before.
+    fn assign(
+        self: *Parser,
+        assignments: *std.ArrayList(ast.Assignment),
+        place: Assigned,
+        value: *const ast.Expr,
+    ) Error!void {
+        if (place.places.len == 0) {
+            return assignments.append(self.alloc(), .{ .column = place.column, .value = value });
+        }
+        if (value.* == .column_default) {
+            const text = "cannot set an array element to DEFAULT";
+            return self.refuse(place.token, "0A000", text, .{});
+        }
+        const before: ?*ast.Assignment = for (assignments.items) |*other| {
+            const is_part = other.value.* == .array_change;
+            if (is_part and std.mem.eql(u8, other.column, place.column)) break other;
+        } else null;
+        const change = try self.arena.create(ast.Expr, .{ .array_change = .{
+            .array = if (before) |other| other.value else place.array,
+            .places = place.places,
+            .value = value,
+        } });
+        if (before) |other| {
+            other.value = change;
+        } else try assignments.append(self.alloc(), .{ .column = place.column, .value = change });
+    }
+
     /// `(a, b) = (1, 2)`, `(a, b) = ROW(1, 2)` or `(a, b) = (SELECT ...)`.
     fn parseRowAssignment(
         self: *Parser,
+        target: []const u8,
         assignments: *std.ArrayList(ast.Assignment),
     ) Error!void {
-        const columns = (try self.parseColumnNames()).?;
+        _ = try self.expect(.left_paren);
+        var places: std.ArrayList(Assigned) = .empty;
+        while (true) {
+            try places.append(self.alloc(), try self.parseAssigned(target));
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
         _ = try self.expect(.equals);
         const start = self.peek();
         if (start.type == .left_paren and try self.isQueryAt(self.pos + 1)) {
             _ = self.advance();
             const query = try self.parseSelect();
             _ = try self.expect(.right_paren);
-            return self.assignQuery(assignments, columns, query);
+            return self.assignQuery(assignments, places.items, query);
         }
 
         const is_named = self.match(.kw_row);
@@ -2560,30 +2616,33 @@ pub const Parser = struct {
                 "ROW() expression";
             return self.refuse(start, "0A000", text, .{});
         }
-        if (values.len != columns.len) {
+        if (values.len != places.items.len) {
             const text = "number of columns does not match number of values";
             return self.refuse(start, syntax_error, text, .{});
         }
-        for (columns, values) |column, value| {
-            try assignments.append(self.alloc(), .{ .column = column, .value = value });
-        }
+        for (places.items, values) |place, value| try self.assign(assignments, place, value);
     }
 
     /// Each column gets a query of its own for its place in the row of `query`.
     fn assignQuery(
         self: *Parser,
         assignments: *std.ArrayList(ast.Assignment),
-        columns: []const []const u8,
+        places: []const Assigned,
         query: ast.SelectStmt,
     ) Error!void {
         const name = try self.unnamed();
+        const columns = try self.alloc().alloc([]const u8, places.len);
+        for (columns, places) |*column, place| {
+            // Two parts of an array need names of their own.
+            column.* = if (place.places.len > 0) try self.unnamed() else place.column;
+        }
         const row = try self.arena.create(ast.TableRef, .{ .subquery = .{
             .select = try self.arena.create(ast.SelectStmt, query),
             .alias = name,
             .column_names = columns,
             .names_all = true,
         } });
-        for (columns) |column| {
+        for (columns, places) |column, place| {
             const value = try self.arena.create(ast.Expr, .{
                 .column_ref = .{ .name = column, .prefix = name },
             });
@@ -2592,10 +2651,8 @@ pub const Parser = struct {
                 .columns = try self.arena.dupeSlice(ast.ResultColumn, &outputs),
                 .from = row,
             });
-            try assignments.append(self.alloc(), .{
-                .column = column,
-                .value = try self.arena.create(ast.Expr, .{ .subquery = select }),
-            });
+            const scalar = try self.arena.create(ast.Expr, .{ .subquery = select });
+            try self.assign(assignments, place, scalar);
         }
     }
 
@@ -2646,7 +2703,7 @@ pub const Parser = struct {
 
         var clauses: std.ArrayList(ast.MergeWhenClause) = .empty;
         while (self.check(.kw_when)) {
-            const clause = try self.parseMergeWhen();
+            const clause = try self.parseMergeWhen(target_alias orelse target.name);
             for (clauses.items) |before| {
                 if (before.condition != clause.condition or before.extra_cond != null) continue;
                 const text = "a WHEN clause before this one takes all of its rows";
@@ -2668,7 +2725,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseMergeWhen(self: *Parser) Error!ast.MergeWhenClause {
+    fn parseMergeWhen(self: *Parser, target: []const u8) Error!ast.MergeWhenClause {
         _ = try self.expect(.kw_when);
         const is_matched = !self.match(.kw_not);
         _ = try self.expect(.kw_matched);
@@ -2682,7 +2739,7 @@ pub const Parser = struct {
         }
         const extra = if (self.match(.kw_and)) try self.parseExpr(0) else null;
         _ = try self.expect(.kw_then);
-        const action = try self.parseMergeAction();
+        const action = try self.parseMergeAction(target);
         const is_allowed = switch (action) {
             .nothing => true,
             .insert => condition == .not_matched,
@@ -2699,7 +2756,7 @@ pub const Parser = struct {
         return .{ .condition = condition, .extra_cond = extra, .action = action };
     }
 
-    fn parseMergeAction(self: *Parser) Error!ast.MergeAction {
+    fn parseMergeAction(self: *Parser, target: []const u8) Error!ast.MergeAction {
         if (self.match(.kw_delete)) return .delete;
         if (self.match(.kw_do)) {
             _ = try self.expect(.kw_nothing);
@@ -2707,7 +2764,7 @@ pub const Parser = struct {
         }
         if (self.match(.kw_update)) {
             _ = try self.expect(.kw_set);
-            return .{ .update = .{ .assignments = try self.parseAssignments() } };
+            return .{ .update = .{ .assignments = try self.parseAssignments(target) } };
         }
         if (!self.match(.kw_insert)) {
             const text = "expected UPDATE, DELETE, INSERT or DO NOTHING after THEN";
@@ -3159,17 +3216,26 @@ pub const Parser = struct {
         if (start.type == .kw_time or start.type == .kw_timestamp) {
             data_type = try self.parseTimeZone(start, data_type);
         }
-        const is_array = self.match(.left_bracket);
-        if (is_array) _ = try self.expect(.right_bracket);
-        if (!is_array and !self.match(.kw_array)) {
-            return .{ .data_type = data_type, .modifier = modifier };
-        }
+        const has_word = self.match(.kw_array);
+        const has_brackets = try self.matchDimensions();
+        if (!has_word and !has_brackets) return .{ .data_type = data_type, .modifier = modifier };
         if (is_domain) {
             const text = "arrays of the domain \"{s}\" are not supported yet";
             return self.refuse(start, not_supported, text, .{self.nameOf(start)});
         }
         modifier.element = data_type;
         return .{ .data_type = .type_array, .modifier = modifier };
+    }
+
+    /// `[]`, `[3]` or `[][]` behind a type. As in PostgreSQL, all arrays of a type have the same
+    /// type, whatever stands there.
+    fn matchDimensions(self: *Parser) Error!bool {
+        if (!self.check(.left_bracket)) return false;
+        while (self.match(.left_bracket)) {
+            _ = self.match(.integer_literal);
+            _ = try self.expect(.right_bracket);
+        }
+        return true;
     }
 
     /// What can stand after `TIME(3)` and `TIMESTAMP(3)`.
@@ -3610,7 +3676,7 @@ pub const Parser = struct {
         return if (bits <= 24) .type_real else .type_double;
     }
 
-    fn parseTypeNumber(self: *Parser) Error!u32 {
+    pub fn parseTypeNumber(self: *Parser) Error!u32 {
         const token = try self.expect(.integer_literal);
         return std.fmt.parseInt(u32, self.lexeme(token), 10) catch {
             try self.addError(token, "number out of range");
@@ -6347,12 +6413,10 @@ pub const Parser = struct {
         else
             try self.parsePrimary();
         while (true) {
-            if (self.match(.left_bracket)) {
-                const index = try self.parseExpr(0);
-                _ = try self.expect(.right_bracket);
+            if (self.check(.left_bracket)) {
                 value = try self.arena.create(ast.Expr, .{ .array_subscript = .{
                     .array = value,
-                    .index = index,
+                    .places = try self.parseArrayPlaces(),
                 } });
                 try self.addLevels(1);
             } else if (self.match(.type_cast)) {
@@ -6364,6 +6428,43 @@ pub const Parser = struct {
                 try self.parseCollation();
             } else return value;
         }
+    }
+
+    /// All that comes of `[1]`, `[1][2]` or `[2:3]`.
+    fn parseArrayPlaces(self: *Parser) Error![]const ast.ArrayPlace {
+        var places: std.ArrayList(ast.ArrayPlace) = .empty;
+        while (self.match(.left_bracket)) {
+            const start = self.peek();
+            const first = if (self.checkColon()) null else try self.parseExpr(0);
+            const is_slice = self.matchColon();
+            const last = if (!is_slice)
+                first
+            else if (self.check(.right_bracket)) null else try self.parseExpr(0);
+            _ = try self.expect(.right_bracket);
+            if (places.items.len == array_part.dimensions_max) {
+                const text = "number of array dimensions ({d}) exceeds the maximum allowed ({d})";
+                const count_max = array_part.dimensions_max;
+                return self.refuse(start, "54000", text, .{ count_max + 1, count_max });
+            }
+            try places.append(self.alloc(), .{
+                .first = if (is_slice) first else null,
+                .last = last,
+                .is_slice = is_slice,
+            });
+        }
+        return places.items;
+    }
+
+    /// The `:` of a slice is no token of SQL otherwise.
+    pub fn checkColon(self: *const Parser) bool {
+        const token = self.peek();
+        return token.type == .invalid and std.mem.eql(u8, self.lexeme(token), ":");
+    }
+
+    pub fn matchColon(self: *Parser) bool {
+        if (!self.checkColon()) return false;
+        _ = self.advance();
+        return true;
     }
 
     /// The name after COLLATE. All texts have the order of their bytes, and no other.
@@ -7473,10 +7574,19 @@ pub const Parser = struct {
             _ = try self.expect(.right_paren);
             return self.arena.create(ast.Expr, .{ .array_subquery = query });
         }
+        return self.parseArrayList();
+    }
+
+    /// `[1, 2]`, or `[[1, 2], [3, 4]]` with lists alone.
+    fn parseArrayList(self: *Parser) Error!*const ast.Expr {
+        try self.enter();
+        defer self.depth -= 1;
         _ = try self.expect(.left_bracket);
+        const has_lists = self.check(.left_bracket);
         var elements: std.ArrayList(*const ast.Expr) = .empty;
         while (!self.check(.right_bracket)) {
-            try elements.append(self.alloc(), try self.parseExpr(0));
+            const element = if (has_lists) try self.parseArrayList() else try self.parseExpr(0);
+            try elements.append(self.alloc(), element);
             if (!self.match(.comma)) break;
         }
         _ = try self.expect(.right_bracket);
@@ -9220,8 +9330,8 @@ test "parse array subscript col[1]" {
     const sub = expr.array_subscript;
     try std.testing.expect(sub.array.* == .column_ref);
     try std.testing.expectEqualStrings("col", sub.array.column_ref.name);
-    try std.testing.expect(sub.index.* == .integer_literal);
-    try std.testing.expectEqual(@as(i64, 1), sub.index.integer_literal);
+    try std.testing.expect(sub.places[0].last.?.* == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 1), sub.places[0].last.?.integer_literal);
 }
 
 test "parse CREATE TABLE with INTEGER[] array column" {
@@ -9257,7 +9367,7 @@ test "parse array subscript with expression index col[id + 1]" {
     const expr = r.stmt.select.columns[0].expr.value;
     try std.testing.expect(expr.* == .array_subscript);
     const sub = expr.array_subscript;
-    try std.testing.expect(sub.index.* == .binary_op);
+    try std.testing.expect(sub.places[0].last.?.* == .binary_op);
 }
 
 test "parse CAST to ARRAY" {
