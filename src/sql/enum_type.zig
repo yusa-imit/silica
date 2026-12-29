@@ -14,6 +14,7 @@ const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
+const default_privilege = @import("default_privilege.zig");
 const dependents = @import("dependents.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enumeration_mod = @import("enumeration.zig");
@@ -42,6 +43,7 @@ pub fn create(db: *Database, stmt: *const ast.CreateTypeStmt) EngineError!void {
     try checkNewName(db, stmt.name);
     db.catalog.createEnumType(stmt.name, stmt.values) catch |err|
         return Database.catalogError(err);
+    try default_privilege.apply(db, &.{ .kind = .type, .name = stmt.name });
 }
 
 fn checkLabel(db: *Database, label: []const u8) EngineError!void {

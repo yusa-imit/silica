@@ -61,7 +61,7 @@ pub fn checkRelation(db: *Database, name: []const u8) EngineError!void {
     if (try kindOf(db, name) == null) return notFound(db, name);
 }
 
-fn notFound(db: *Database, name: []const u8) EngineError {
+pub fn notFound(db: *Database, name: []const u8) EngineError {
     if (system_catalog.has(name)) return isOfSystem(db, name);
     const text = "relation \"{s}\" does not exist";
     return db.fail(EngineError.TableNotFound, name, text, .{schema.asked(name)});

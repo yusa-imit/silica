@@ -130,6 +130,18 @@ pub fn tell(db: *Database, comptime format: []const u8, args: anytype) Allocator
     try db.addNotice(&.{ .level = .notice, .sqlstate = "00000".*, .message = text });
 }
 
+/// Tells the user that a statement has not done all that it says.
+pub fn warn(
+    db: *Database,
+    sqlstate: *const [5:0]u8,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!void {
+    const text = try std.fmt.allocPrint(db.allocator, format, args);
+    defer db.allocator.free(text);
+    try db.addNotice(&.{ .level = .warning, .sqlstate = sqlstate.*, .message = text });
+}
+
 /// Tells the user what goes with something that CASCADE drops, such as `view v`.
 pub fn tellCascade(db: *Database, what: []const u8) Allocator.Error!void {
     if (db.showsNotice(.notice)) try db.notices.addCascade(what);

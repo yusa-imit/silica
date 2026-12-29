@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
+const default_privilege = @import("default_privilege.zig");
 const dump = @import("dump.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
@@ -46,6 +47,7 @@ pub fn create(
         try checkColumns(db, arena, name, columns);
     };
 
+    const is_new = try relation.kindOf(db, name) == null;
     const check_option = @backingInt(stmt.check_option);
     const own_query = view_text.queryOf(text, check_option);
     const settled = try stored_time.settledView(db, arena, own_query);
@@ -60,6 +62,7 @@ pub fn create(
         error.ViewAlreadyExists, error.TableAlreadyExists => db.tableExists(name),
         else => Database.catalogError(err),
     };
+    if (is_new) try default_privilege.apply(db, &.{ .kind = .table, .name = name });
 }
 
 /// The columns of a view. The first ones get `names`.

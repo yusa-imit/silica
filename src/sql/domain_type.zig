@@ -13,6 +13,7 @@ const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const constraint_mod = @import("constraint.zig");
+const default_privilege = @import("default_privilege.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const domain_mod = @import("domain.zig");
@@ -195,6 +196,7 @@ pub fn create(
         .primary_key, .unique, .foreign_key => unreachable, // The parser refuses them.
     };
     try store(db, &domain);
+    try default_privilege.apply(db, &.{ .kind = .type, .name = stmt.name });
 }
 
 fn store(db: *Database, domain: *const Domain) EngineError!void {

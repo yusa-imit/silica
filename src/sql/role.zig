@@ -1,0 +1,546 @@
+//! CREATE ROLE and its like, and who belongs to whom. Every session has the same user here, so a
+//! role is only a name that GRANT can give something, and that `pg_roles` shows.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const default_privilege = @import("default_privilege.zig");
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const grant = @import("grant.zig");
+const notice = @import("notice.zig");
+const Parser = @import("parser.zig").Parser;
+const Error = Parser.Error;
+const Token = @import("tokenizer.zig").Token;
+const privilege = @import("privilege.zig");
+
+// ── Names ──
+
+const own_words = [_][]const u8{ "current_user", "current_role", "session_user" };
+
+/// The name of a role, or one of the words for the own one. PUBLIC is `privilege.everybody`.
+pub fn parseGrantee(parser: *Parser) Error![]const u8 {
+    for (own_words) |word| if (parser.matchWord(word)) return privilege.own_name;
+    const token = parser.peek();
+    const name = try parser.expectIdentifier();
+    if (std.mem.eql(u8, name, "none")) return isReserved(parser, token, name);
+    return if (std.mem.eql(u8, name, "public")) privilege.everybody else name;
+}
+
+/// As `parseGrantee`, where everybody makes no sense. Nobody can have the name `public`.
+pub fn parseName(parser: *Parser) Error![]const u8 {
+    const name = try parseGrantee(parser);
+    return if (name.len == 0) "public" else name;
+}
+
+pub fn parseNames(
+    parser: *Parser,
+    comptime parseOne: fn (*Parser) Error![]const u8,
+) Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        try names.append(parser.arena.allocator(), try parseOne(parser));
+        if (!parser.match(.comma)) return names.items;
+    }
+}
+
+fn parseNewName(parser: *Parser) Error![]const u8 {
+    const token = parser.peek();
+    for (own_words) |word| {
+        if (!parser.checkWord(word)) continue;
+        const upper = try std.ascii.allocUpperString(parser.arena.allocator(), word);
+        const text = "{s} cannot be used as a role name here";
+        return parser.refuse(token, "42939", text, .{upper});
+    }
+    const name = try parser.expectIdentifier();
+    const is_reserved = std.mem.eql(u8, name, "public") or std.mem.eql(u8, name, "none") or
+        std.mem.startsWith(u8, name, "pg_");
+    return if (is_reserved) isReserved(parser, token, name) else name;
+}
+
+fn isReserved(parser: *Parser, token: Token, name: []const u8) Error {
+    return parser.refuse(token, "42939", "role name \"{s}\" is reserved", .{name});
+}
+
+/// DROP ROLE takes no other word than a name.
+fn parseDroppedName(parser: *Parser) Error![]const u8 {
+    const token = parser.peek();
+    const is_special = for (own_words) |word| {
+        if (parser.checkWord(word)) break true;
+    } else parser.checkWord("public");
+    if (!is_special) return parser.expectIdentifier();
+    return parser.refuse(token, "22023", "cannot use special role specifier in DROP ROLE", .{});
+}
+
+// ── The statements ──
+
+/// A user is a role that can log in, and a group is another word for a role.
+pub const Word = enum { role, user, group };
+
+pub fn matchKind(parser: *Parser) ?Word {
+    return for (std.enums.values(Word)) |word| {
+        if (parser.matchWord(@tagName(word))) break word;
+    } else null;
+}
+
+pub fn parseCreate(parser: *Parser, word: Word, or_replace: bool) Error!ast.CreateRoleStmt {
+    const name = try parseNewName(parser);
+    _ = parser.match(.kw_with);
+    var options = try parseOptions(parser, true);
+    if (word == .user and options.login == null) options.login = true;
+    return .{ .name = name, .options = options, .or_replace = or_replace };
+}
+
+pub fn parseDrop(parser: *Parser) Error!ast.DropRoleStmt {
+    const if_exists = try parser.matchIfExists();
+    return .{ .if_exists = if_exists, .names = try parseNames(parser, parseDroppedName) };
+}
+
+pub fn parseAlter(parser: *Parser) Error!ast.Stmt {
+    const name = try parseName(parser);
+    if (parser.match(.kw_rename)) {
+        _ = try parser.expect(.kw_to);
+        return .{ .alter_role = .{ .name = name, .new_name = try parseNewName(parser) } };
+    }
+    const is_grant = parser.matchWords(&.{ "add", "user" });
+    if (is_grant or parser.matchWords(&.{ "drop", "user" })) return .{ .grant_role = .{
+        .is_grant = is_grant,
+        .roles = try parser.arena.allocator().dupe([]const u8, &.{name}),
+        .members = try parseNames(parser, parseName),
+        .is_alter = true,
+    } };
+    const token = parser.peek();
+    const has_database = parser.matchWord("in");
+    if (has_database) try parser.expectWord("database");
+    if (has_database or token.type == .kw_set or token.type == .kw_reset) {
+        const text = "a role cannot have settings, because every session has the same user";
+        return parser.refuse(token, "0A000", text, .{});
+    }
+    _ = parser.match(.kw_with);
+    return .{ .alter_role = .{ .name = name, .options = try parseOptions(parser, false) } };
+}
+
+const Options = ast.RoleOptions;
+
+/// Up to the end of the statement.
+fn parseOptions(parser: *Parser, is_new: bool) Error!Options {
+    var options: Options = .{};
+    while (!parser.check(.eof) and !parser.check(.semicolon)) {
+        const token = parser.peek();
+        if (try parseFlag(parser, &options)) continue;
+        if (try parseWithValue(parser, &options)) continue;
+        if (is_new and try parseMembers(parser, &options)) continue;
+        if (token.type != .identifier) {
+            return parser.refuse(token, "42601", "expected an option of a role", .{});
+        }
+        const word = parser.lexeme(token);
+        return parser.refuse(token, "42601", "unrecognized role option \"{s}\"", .{word});
+    }
+    return options;
+}
+
+fn parseFlag(parser: *Parser, options: *Options) Error!bool {
+    const token = parser.peek();
+    const flags = .{
+        "login",       "superuser", "createdb", "createrole", "inherit",
+        "replication", "bypassrls",
+    };
+    inline for (flags) |flag| {
+        const is_on = parser.matchWord(flag);
+        if (is_on or parser.matchWord("no" ++ flag)) {
+            try setOnce(parser, token, &@field(options, flag), is_on);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parseWithValue(parser: *Parser, options: *Options) Error!bool {
+    const token = parser.peek();
+    if (parser.checkWord("unencrypted")) {
+        return parser.refuse(token, "0A000", "UNENCRYPTED PASSWORD is no longer supported", .{});
+    }
+    const is_encrypted = parser.matchWord("encrypted");
+    if (is_encrypted or parser.checkWord("password")) {
+        try parser.expectWord("password");
+        if (!is_encrypted and parser.match(.kw_null)) {
+            if (options.has_no_password) return isRepeated(parser, token);
+            options.has_no_password = true;
+        } else try setOnce(parser, token, &options.password, try parseText(parser));
+        return true;
+    }
+    if (parser.matchWords(&.{ "connection", "limit" })) {
+        const is_negative = parser.match(.minus);
+        const digits = parser.lexeme(try parser.expect(.integer_literal));
+        const count = std.fmt.parseInt(i32, digits, 10) catch {
+            return parser.refuse(token, "22003", "value \"{s}\" is out of range", .{digits});
+        };
+        const limit = if (is_negative) -count else count;
+        if (limit < -1) {
+            return parser.refuse(token, "22023", "invalid connection limit: {d}", .{limit});
+        }
+        try setOnce(parser, token, &options.connection_limit, limit);
+        return true;
+    }
+    if (parser.matchWords(&.{ "valid", "until" })) {
+        try setOnce(parser, token, &options.valid_until, try parseText(parser));
+        return true;
+    }
+    return false;
+}
+
+fn parseText(parser: *Parser) Error![]const u8 {
+    return parser.stringText(try parser.expect(.string_literal));
+}
+
+fn parseMembers(parser: *Parser, options: *Options) Error!bool {
+    const token = parser.peek();
+    if (parser.matchWord("sysid")) {
+        _ = try parser.expect(.integer_literal);
+        return true;
+    }
+    const names_groups = parser.matchWords(&.{ "in", "role" }) or
+        parser.matchWords(&.{ "in", "group" });
+    const list = if (names_groups)
+        &options.in_roles
+    else if (parser.matchWord("role") or parser.matchWord("user"))
+        &options.members
+    else if (parser.matchWord("admin"))
+        &options.admins
+    else
+        return false;
+    try setOnce(parser, token, list, try parseNames(parser, parseName));
+    return true;
+}
+
+/// `option` is null until the statement names it.
+fn setOnce(parser: *Parser, token: Token, option: anytype, value: anytype) Error!void {
+    if (option.* != null) return isRepeated(parser, token);
+    option.* = value;
+}
+
+fn isRepeated(parser: *Parser, token: Token) Error {
+    return parser.refuse(token, "42601", "conflicting or redundant options", .{});
+}
+
+// ── What they do ──
+
+pub fn exists(db: *Database, name: []const u8) EngineError!bool {
+    if (std.mem.eql(u8, name, privilege.own_name)) return true;
+    return db.catalog.roleExists(name) catch |err| return Database.catalogError(err);
+}
+
+pub fn checkThere(db: *Database, name: []const u8) EngineError!void {
+    if (!try exists(db, name)) return db.noObject("42704", "role", name);
+}
+
+fn checkFree(db: *Database, name: []const u8) EngineError!void {
+    if (try exists(db, name)) return db.objectExists("42710", "role", name);
+}
+
+pub fn create(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.CreateRoleStmt,
+) EngineError!void {
+    if (!stmt.or_replace or std.mem.eql(u8, stmt.name, privilege.own_name)) {
+        try checkFree(db, stmt.name);
+    }
+    var known = stmt.*;
+    known.options = try stored(db, arena, &stmt.options);
+    db.catalog.createRole(known) catch |err| return Database.catalogError(err);
+    const own: []const []const u8 = &.{stmt.name};
+    if (stmt.options.in_roles) |roles| {
+        try change(db, arena, &.{ .is_grant = true, .roles = roles, .members = own });
+    }
+    if (stmt.options.members) |members| {
+        try change(db, arena, &.{ .is_grant = true, .roles = own, .members = members });
+    }
+    if (stmt.options.admins) |members| {
+        const wanted: ast.GrantRoleStmt =
+            .{ .is_grant = true, .roles = own, .members = members, .admin = true };
+        try change(db, arena, &wanted);
+    }
+}
+
+/// The options as the file has them.
+fn stored(db: *Database, arena: Allocator, options: *const Options) EngineError!Options {
+    var result = options.*;
+    // Nothing asks for a password, so only that there is one matters.
+    if (options.password != null) result.password = "";
+    if (options.valid_until) |until| {
+        result.valid_until = if (std.ascii.eqlIgnoreCase(until, "infinity"))
+            until
+        else
+            cast.momentText(arena, until) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                const text = "invalid input syntax for type timestamp with time zone: \"{s}\"";
+                return db.refuse("22007", until, text, .{until});
+            };
+    }
+    return result;
+}
+
+/// The text of a VALID UNTIL, or null if it is no time. An earlier version kept it in its quotes.
+pub fn endOf(arena: Allocator, stored_text: []const u8) Allocator.Error!?[]const u8 {
+    const text = std.mem.trim(u8, stored_text, "'");
+    if (std.ascii.eqlIgnoreCase(text, "infinity")) return text;
+    return cast.momentText(arena, text) catch |err|
+        if (err == error.OutOfMemory) error.OutOfMemory else null;
+}
+
+pub fn alter(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.AlterRoleStmt,
+) EngineError!void {
+    try checkThere(db, stmt.name);
+    const is_own = std.mem.eql(u8, stmt.name, privilege.own_name);
+    if (stmt.new_name) |new_name| {
+        if (is_own) return db.refuse("0A000", stmt.name, "session user cannot be renamed", .{});
+        return rename(db, arena, stmt.name, new_name);
+    }
+    if (is_own) {
+        const text = "the user that every session has cannot be changed";
+        return db.refuse("0A000", stmt.name, text, .{});
+    }
+    const options = try stored(db, arena, &stmt.options);
+    db.catalog.alterRole(stmt.name, options) catch |err| return Database.catalogError(err);
+}
+
+fn rename(
+    db: *Database,
+    arena: Allocator,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!void {
+    try checkFree(db, new_name);
+    var info = db.catalog.getRole(old_name) catch |err| return Database.catalogError(err);
+    defer info.deinit();
+    var renamed = info;
+    renamed.name = new_name;
+    db.catalog.putRole(&renamed) catch |err| return Database.catalogError(err);
+    for (try memberships(db, arena)) |*membership| {
+        if (!membership.names(old_name)) continue;
+        db.catalog.revokeRole(membership.role, membership.member) catch |err|
+            return Database.catalogError(err);
+        const role = if (std.mem.eql(u8, membership.role, old_name)) new_name else membership.role;
+        const member =
+            if (std.mem.eql(u8, membership.member, old_name)) new_name else membership.member;
+        db.catalog.grantRole(role, member, membership.is_admin) catch |err|
+            return Database.catalogError(err);
+    }
+    try grant.renameRole(db, arena, old_name, new_name);
+    try default_privilege.renameRole(db, arena, old_name, new_name);
+    db.catalog.dropRole(old_name, false) catch |err| return Database.catalogError(err);
+}
+
+pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) EngineError!void {
+    for (stmt.names) |name| {
+        if (std.mem.eql(u8, name, privilege.own_name)) {
+            return db.refuse("55006", name, "current user cannot be dropped", .{});
+        }
+        if (!try exists(db, name)) {
+            if (!stmt.if_exists) return db.noObject("42704", "role", name);
+            try notice.tell(db, "role \"{s}\" does not exist, skipping", .{name});
+            continue;
+        }
+        var uses: std.ArrayList([]const u8) = .empty;
+        try grant.addUsesOf(db, arena, name, &uses);
+        try default_privilege.addUsesOf(db, arena, name, &uses);
+        if (uses.items.len > 0) {
+            const text = "role \"{s}\" cannot be dropped because some objects depend on it";
+            const err = db.refuse("2BP01", name, text, .{name});
+            db.detail.explain("{s}", .{try std.mem.join(arena, "\n", uses.items)});
+            return err;
+        }
+        for (try memberships(db, arena)) |*membership| if (membership.names(name)) {
+            db.catalog.revokeRole(membership.role, membership.member) catch |err|
+                return Database.catalogError(err);
+        };
+        db.catalog.dropRole(name, false) catch |err| return Database.catalogError(err);
+    }
+}
+
+/// DROP OWNED BY takes everything that GRANT has given a role. Nothing belongs to one.
+pub fn owned(db: *Database, arena: Allocator, stmt: *const ast.OwnedStmt) EngineError!void {
+    for (stmt.roles) |name| try checkThere(db, name);
+    if (stmt.new_role) |name| return checkThere(db, name);
+    for (stmt.roles) |name| {
+        if (std.mem.eql(u8, name, privilege.own_name)) {
+            const text = "cannot drop objects owned by role {s} because they are required by " ++
+                "the database system";
+            return db.refuse("2BP01", name, text, .{name});
+        }
+        try grant.dropRole(db, arena, name);
+        try default_privilege.dropRole(db, arena, name);
+    }
+}
+
+/// The roles of a policy. It is for every session, so only PUBLIC and the user of the session can
+/// stand there.
+pub fn parsePolicyRoles(parser: *Parser) Error!void {
+    const token = parser.peek();
+    const is_for_all = for (try parseNames(parser, parseGrantee)) |name| {
+        if (name.len == 0 or std.mem.eql(u8, name, privilege.own_name)) break true;
+    } else false;
+    if (is_for_all) return;
+    const text = "a policy for a role is not supported, because every session has the same user";
+    return parser.refuse(token, "0A000", text, .{});
+}
+
+// ── The role of a session ──
+
+/// The rest of `SET ROLE` and `SET SESSION AUTHORIZATION`, or null for another setting.
+pub fn parseSetting(parser: *Parser, is_local: bool) Error!?ast.SetStmt {
+    // `SET SESSION ROLE x` is the same as `SET ROLE x`.
+    const start: u32 = @intFromBool(parser.wordsAhead(&.{ "session", "role" }, 0) or
+        parser.wordsAhead(&.{ "session", "session" }, 0));
+    const names_role = parser.wordsAhead(&.{"role"}, start) and
+        !parser.checkAhead(.equals, start + 1) and !parser.checkAhead(.kw_to, start + 1);
+    const names_user = parser.wordsAhead(&.{ "session", "authorization" }, start);
+    if (!names_role and !names_user) return null;
+    const words_count: u32 = if (names_role) 1 else 2;
+    parser.pos += start + words_count;
+    const is_default = names_user and parser.match(.kw_default);
+    return .{
+        .parameter = if (names_role) "role" else "session_authorization",
+        .value = if (is_default)
+            null
+        else if (parser.check(.string_literal))
+            try parseText(parser)
+        else
+            try parser.expectIdentifier(),
+        .is_local = is_local,
+    };
+}
+
+/// A statement can do the same as another role only if that role is not kept from anything.
+pub fn checkSetting(db: *Database, setting: []const u8, value: []const u8) EngineError!void {
+    const is_role = std.ascii.eqlIgnoreCase(setting, "role");
+    if (!is_role and !std.ascii.eqlIgnoreCase(setting, "session_authorization")) return;
+    if (is_role and std.mem.eql(u8, value, "none")) return;
+    if (std.mem.eql(u8, value, privilege.own_name)) return;
+    if (!try exists(db, value)) {
+        return db.refuse("22023", value, "role \"{s}\" does not exist", .{value});
+    }
+    const text = "cannot become role \"{s}\", because privileges are not enforced";
+    return db.refuse("0A000", value, text, .{value});
+}
+
+// ── Who belongs to whom ──
+
+pub const Membership = struct {
+    role: []const u8,
+    member: []const u8,
+    /// Whether the member may take in others.
+    is_admin: bool,
+
+    fn names(self: *const Membership, name: []const u8) bool {
+        return std.mem.eql(u8, self.role, name) or std.mem.eql(u8, self.member, name);
+    }
+};
+
+pub fn memberships(db: *Database, arena: Allocator) EngineError![]const Membership {
+    const entries = db.catalog.listEntries(arena, .role_member) catch |err|
+        return Database.catalogError(err);
+    const all = try arena.alloc(Membership, entries.len);
+    for (all, entries) |*membership, entry| {
+        const role, const member = std.mem.cutScalar(u8, entry.name, ':') orelse
+            return EngineError.StorageError;
+        const is_admin = entry.value.len > 0 and entry.value[0] != 0;
+        membership.* = .{ .role = role, .member = member, .is_admin = is_admin };
+    }
+    return all;
+}
+
+/// Whether a role is another one, or belongs to it, directly or by others.
+pub fn isIn(
+    all: []const Membership,
+    arena: Allocator,
+    member: []const u8,
+    role: []const u8,
+) Allocator.Error!bool {
+    var reached: std.ArrayList([]const u8) = .empty;
+    try reached.append(arena, member);
+    var next: usize = 0;
+    while (next < reached.items.len) : (next += 1) {
+        const name = reached.items[next];
+        if (std.mem.eql(u8, name, role)) return true;
+        for (all) |*membership| {
+            if (!std.mem.eql(u8, membership.member, name)) continue;
+            const is_known = for (reached.items) |known| {
+                if (std.mem.eql(u8, known, membership.role)) break true;
+            } else false;
+            if (!is_known) try reached.append(arena, membership.role);
+        }
+    }
+    return false;
+}
+
+/// GRANT and REVOKE of a role.
+pub fn change(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.GrantRoleStmt,
+) EngineError!void {
+    if (stmt.granted_by) |name| try checkThere(db, name);
+    for (stmt.members) |member| try checkThere(db, member);
+    for (stmt.roles) |role| {
+        try checkThere(db, role);
+        for (stmt.members) |member| {
+            if (stmt.is_grant)
+                try give(db, arena, role, member, stmt.admin)
+            else
+                try take(db, arena, role, member, stmt.admin != null);
+        }
+    }
+}
+
+fn find(all: []const Membership, role: []const u8, member: []const u8) ?*const Membership {
+    return for (all) |*known| {
+        if (std.mem.eql(u8, known.role, role) and std.mem.eql(u8, known.member, member)) {
+            break known;
+        }
+    } else null;
+}
+
+fn give(
+    db: *Database,
+    arena: Allocator,
+    role: []const u8,
+    member: []const u8,
+    admin: ?bool,
+) EngineError!void {
+    const all = try memberships(db, arena);
+    if (try isIn(all, arena, role, member)) {
+        const text = "role \"{s}\" is a member of role \"{s}\"";
+        return db.refuse("0LP01", role, text, .{ role, member });
+    }
+    const known = find(all, role, member);
+    if (known) |found| if (found.is_admin == (admin orelse found.is_admin)) {
+        const text = "role \"{s}\" is already a member of role \"{s}\"";
+        return notice.tell(db, text, .{ member, role });
+    };
+    db.catalog.grantRole(role, member, admin orelse false) catch |err|
+        return Database.catalogError(err);
+}
+
+fn take(
+    db: *Database,
+    arena: Allocator,
+    role: []const u8,
+    member: []const u8,
+    only_admin: bool,
+) EngineError!void {
+    if (find(try memberships(db, arena), role, member) == null) {
+        const text = "role \"{s}\" is not a member of role \"{s}\"";
+        return notice.warn(db, "01000", text, .{ member, role });
+    }
+    if (only_admin) {
+        db.catalog.grantRole(role, member, false) catch |err| return Database.catalogError(err);
+    } else db.catalog.revokeRole(role, member) catch |err| return Database.catalogError(err);
+}

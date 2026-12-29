@@ -17,6 +17,7 @@ const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
 const select_plan = @import("select_plan.zig");
+const set_function = @import("set_function.zig");
 const using_mod = @import("using.zig");
 const with_query = @import("with_query.zig");
 
@@ -1037,13 +1038,8 @@ pub const Planner = struct {
             .create_trigger => self.planTransaction(), // handled early in engine
             .drop_trigger => self.planTransaction(), // handled early in engine
             .alter_trigger => self.planTransaction(), // handled early in engine
-            .create_role => self.planTransaction(), // handled early in engine
-            .drop_role => self.planTransaction(), // handled early in engine
-            .alter_role => self.planTransaction(), // handled early in engine
-            .grant => self.planTransaction(), // handled early in engine
-            .revoke => self.planTransaction(), // handled early in engine
-            .grant_role => self.planTransaction(), // handled early in engine
-            .revoke_role => self.planTransaction(), // handled early in engine
+            .create_role, .drop_role, .alter_role, .grant, .grant_role => self.planTransaction(),
+            .default_privileges, .owned => self.planTransaction(),
             .create_policy => self.planTransaction(), // handled early in engine
             .drop_policy => self.planTransaction(), // handled early in engine
             .alter_table => self.planTransaction(), // handled early in engine
@@ -1613,13 +1609,12 @@ pub fn tableFunctionColumns(
     const own_names = try gpa.alloc([]const u8, function.columns.len);
     defer gpa.free(own_names);
     for (own_names, function.columns) |*name, *column| name.* = column.name;
+    const known = if (set_function.find(function.function_name)) |found| found.columns else &.{};
     const defaults: []const []const u8 =
         if (own_names.len > 0)
             own_names
-        else if (std.mem.find(u8, function.function_name, "_each") != null)
-            &.{ "key", "value" }
-        else if (std.mem.find(u8, function.function_name, "array_elements") != null)
-            &.{"value"}
+        else if (known.len > 0)
+            known
         else // `FROM generate_series(1, 3) AS n` has a column `n`.
             &.{function.alias orelse function.function_name};
     const names = try gpa.alloc([]const u8, defaults.len + @intFromBool(function.with_ordinality));
@@ -3363,118 +3358,6 @@ test "plan ALTER TRIGGER DISABLE" {
     const plan = try parseAndPlan(
         testing.allocator,
         "ALTER TRIGGER update_timestamp ON products DISABLE;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan GRANT SELECT" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "GRANT SELECT ON TABLE users TO alice;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan GRANT multiple privileges" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "GRANT SELECT, INSERT, UPDATE ON TABLE products TO bob;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan GRANT ALL PRIVILEGES" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "GRANT ALL PRIVILEGES ON TABLE admin_data TO superuser;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan GRANT with WITH GRANT OPTION" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "GRANT DELETE ON TABLE logs TO manager WITH GRANT OPTION;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan REVOKE SELECT" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "REVOKE SELECT ON TABLE users FROM alice;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan REVOKE multiple privileges" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "REVOKE INSERT, UPDATE, DELETE ON TABLE restricted FROM user1;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expectEqual(PlanType.transaction, plan.plan_type);
-}
-
-test "plan REVOKE ALL PRIVILEGES" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        testing.allocator,
-        "REVOKE ALL PRIVILEGES ON TABLE sensitive FROM guest;",
         &arena,
         &schema,
     );

@@ -17,11 +17,14 @@ const CopyFormat = ast.CopyFormat;
 const ObjectType = @import("catalog.zig").ObjectType;
 const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const default_privilege = @import("default_privilege.zig");
 const extension = @import("extension.zig");
+const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
+const role = @import("role.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
@@ -331,6 +334,12 @@ pub const Parser = struct {
         const idx = self.pos + offset;
         if (idx < self.tokens.len) return self.tokens[idx].type == tt;
         return tt == .eof;
+    }
+
+    pub fn peekAhead(self: *const Parser, offset: u32) Token {
+        const last: Token = .{ .type = .eof, .start = @intCast(self.source.len), .len = 0 };
+        const place = self.pos + offset;
+        return if (place < self.tokens.len) self.tokens[place] else last;
     }
 
     pub fn match(self: *Parser, tt: TokenType) bool {
@@ -740,8 +749,7 @@ pub const Parser = struct {
             .kw_analyze => .{ .analyze = try maintenance.parseAnalyze(self) },
             .kw_vacuum => .{ .vacuum = try maintenance.parseVacuum(self) },
             .kw_reindex => .{ .reindex = try maintenance.parseReindex(self) },
-            .kw_grant => try self.parseGrant(),
-            .kw_revoke => try self.parseRevoke(),
+            .kw_grant, .kw_revoke => try grant.parse(self),
             .kw_set => try self.parseSet(),
             .kw_show => .{ .show = try self.parseShow() },
             .kw_reset => .{ .reset = try self.parseReset() },
@@ -855,6 +863,11 @@ pub const Parser = struct {
         if (self.matchWord("CLUSTER")) return .{ .cluster = try maintenance.parseCluster(self) };
         if (self.matchWord("LOCK")) return .{ .lock = try maintenance.parseLock(self) };
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
+        if (self.matchWords(&.{ "reassign", "owned", "by" })) {
+            const roles = try role.parseNames(self, role.parseName);
+            _ = try self.expect(.kw_to);
+            return .{ .owned = .{ .roles = roles, .new_role = try role.parseName(self) } };
+        }
         try self.addError(t, "expected statement");
         return error.ParseFailed;
     }
@@ -2755,7 +2768,8 @@ pub const Parser = struct {
                 return .{ .create_trigger = try self.parseCreateTrigger(true) };
             }
             if (self.checkAhead(.kw_role, 2)) {
-                return .{ .create_role = try self.parseCreateRole(true) };
+                self.pos += 3; // OR REPLACE ROLE
+                return .{ .create_role = try role.parseCreate(self, .role, true) };
             }
             try self.addError(
                 self.peek(),
@@ -2798,8 +2812,8 @@ pub const Parser = struct {
         if (self.check(.kw_trigger)) {
             return .{ .create_trigger = try self.parseCreateTrigger(false) };
         }
-        if (self.check(.kw_role)) {
-            return .{ .create_role = try self.parseCreateRole(false) };
+        if (role.matchKind(self)) |word| {
+            return .{ .create_role = try role.parseCreate(self, word, false) };
         }
         if (self.check(.kw_policy)) {
             return .{ .create_policy = try self.parseCreatePolicy() };
@@ -3421,7 +3435,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn wordsAhead(self: *const Parser, words: []const []const u8, offset: u32) bool {
+    pub fn wordsAhead(self: *const Parser, words: []const []const u8, offset: u32) bool {
         const rest = self.tokens[@min(self.pos + offset, self.tokens.len)..];
         if (rest.len < words.len) return false;
         for (words, rest[0..words.len]) |word, token| {
@@ -3947,7 +3961,12 @@ pub const Parser = struct {
         if (self.matchWord("procedure")) return self.parseDropFunction(.procedure);
         if (self.matchWord("routine")) return self.parseDropFunction(.routine);
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
-        if (self.check(.kw_role)) return .{ .drop_role = try self.parseDropRole() };
+        if (role.matchKind(self) != null) return .{ .drop_role = try role.parseDrop(self) };
+        if (self.matchWords(&.{ "owned", "by" })) {
+            const roles = try role.parseNames(self, role.parseName);
+            _ = self.matchCascade();
+            return .{ .owned = .{ .roles = roles } };
+        }
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
         if (self.matchWord("sequence")) return self.parseDropSequence();
         if (self.matchWord("extension")) {
@@ -4023,7 +4042,10 @@ pub const Parser = struct {
     fn parseAlter(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_alter);
         if (self.check(.kw_trigger)) return .{ .alter_trigger = try self.parseAlterTrigger() };
-        if (self.check(.kw_role)) return .{ .alter_role = try self.parseAlterRole() };
+        if (role.matchKind(self) != null) return role.parseAlter(self);
+        if (self.matchWords(&.{ "default", "privileges" })) {
+            return .{ .default_privileges = try default_privilege.parse(self) };
+        }
         if (self.match(.kw_table)) return self.parseAlterTable(.table);
         if (self.match(.kw_materialized)) {
             _ = try self.expect(.kw_view);
@@ -4429,334 +4451,6 @@ pub const Parser = struct {
 
     // ── CREATE ROLE / DROP ROLE / ALTER ROLE ────────────────
 
-    fn parseCreateRole(self: *Parser, or_kw_seen: bool) Error!ast.CreateRoleStmt {
-        var or_replace = false;
-
-        if (or_kw_seen) {
-            // CREATE OR REPLACE ROLE
-            _ = try self.expect(.kw_or);
-            _ = try self.expect(.kw_replace);
-            or_replace = true;
-        }
-
-        _ = try self.expect(.kw_role);
-
-        const name = try self.expectIdentifier();
-
-        // Parse optional WITH keyword
-        _ = self.match(.kw_with);
-
-        // Parse role options
-        var options = ast.RoleOptions{};
-        while (true) {
-            if (self.match(.kw_login)) {
-                options.login = true;
-            } else if (self.match(.kw_nologin)) {
-                options.login = false;
-            } else if (self.match(.kw_superuser)) {
-                options.superuser = true;
-            } else if (self.match(.kw_nosuperuser)) {
-                options.superuser = false;
-            } else if (self.match(.kw_createdb)) {
-                options.createdb = true;
-            } else if (self.match(.kw_nocreatedb)) {
-                options.createdb = false;
-            } else if (self.match(.kw_createrole)) {
-                options.createrole = true;
-            } else if (self.match(.kw_nocreaterole)) {
-                options.createrole = false;
-            } else if (self.match(.kw_inherit)) {
-                options.inherit = true;
-            } else if (self.match(.kw_noinherit)) {
-                options.inherit = false;
-            } else if (self.match(.kw_password)) {
-                options.password = try self.parseStringLiteral();
-            } else if (self.match(.kw_valid)) {
-                _ = try self.expect(.kw_until);
-                options.valid_until = try self.parseStringLiteral();
-            } else {
-                // No more role options
-                break;
-            }
-        }
-
-        return .{
-            .name = name,
-            .options = options,
-            .or_replace = or_replace,
-        };
-    }
-
-    fn parseDropRole(self: *Parser) Error!ast.DropRoleStmt {
-        _ = try self.expect(.kw_role);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
-        }
-        return .{ .if_exists = if_exists, .name = try self.expectIdentifier() };
-    }
-
-    fn parseAlterRole(self: *Parser) Error!ast.AlterRoleStmt {
-        _ = try self.expect(.kw_role);
-
-        const name = try self.expectIdentifier();
-
-        // Parse optional WITH keyword
-        _ = self.match(.kw_with);
-
-        // Parse role options (same as CREATE ROLE)
-        var options = ast.RoleOptions{};
-        while (true) {
-            if (self.match(.kw_login)) {
-                options.login = true;
-            } else if (self.match(.kw_nologin)) {
-                options.login = false;
-            } else if (self.match(.kw_superuser)) {
-                options.superuser = true;
-            } else if (self.match(.kw_nosuperuser)) {
-                options.superuser = false;
-            } else if (self.match(.kw_createdb)) {
-                options.createdb = true;
-            } else if (self.match(.kw_nocreatedb)) {
-                options.createdb = false;
-            } else if (self.match(.kw_createrole)) {
-                options.createrole = true;
-            } else if (self.match(.kw_nocreaterole)) {
-                options.createrole = false;
-            } else if (self.match(.kw_inherit)) {
-                options.inherit = true;
-            } else if (self.match(.kw_noinherit)) {
-                options.inherit = false;
-            } else if (self.match(.kw_password)) {
-                options.password = try self.parseStringLiteral();
-            } else if (self.match(.kw_valid)) {
-                _ = try self.expect(.kw_until);
-                options.valid_until = try self.parseStringLiteral();
-            } else {
-                // No more role options
-                break;
-            }
-        }
-
-        return .{
-            .name = name,
-            .options = options,
-        };
-    }
-
-    // ── GRANT / REVOKE ───────────────────────
-
-    fn parseGrant(self: *Parser) Error!ast.Stmt {
-        const a = self.alloc();
-        _ = try self.expect(.kw_grant);
-
-        // Distinguish between role membership and object privileges:
-        // GRANT role TO user1, user2 (no keywords after GRANT)
-        // vs
-        // GRANT SELECT, INSERT ON table TO user (keywords after GRANT)
-
-        const is_role_grant = !self.check(.kw_all) and
-            !self.check(.kw_select) and
-            !self.check(.kw_insert) and
-            !self.check(.kw_update) and
-            !self.check(.kw_delete);
-
-        if (is_role_grant) {
-            return .{ .grant_role = try self.parseGrantRole() };
-        }
-
-        // Parse privileges
-        var privileges = std.ArrayListUnmanaged(ast.Privilege).empty;
-        if (self.match(.kw_all)) {
-            // GRANT ALL [PRIVILEGES]
-            _ = self.match(.kw_privileges);
-            privileges.append(a, .all) catch return error.OutOfMemory;
-        } else {
-            // GRANT privilege [, privilege ...]
-            while (true) {
-                const priv: ast.Privilege = if (self.match(.kw_select))
-                    .select
-                else if (self.match(.kw_insert))
-                    .insert
-                else if (self.match(.kw_update))
-                    .update
-                else if (self.match(.kw_delete))
-                    .delete
-                else {
-                    try self.addError(
-                        self.peek(),
-                        "expected SELECT, INSERT, UPDATE, DELETE, or ALL",
-                    );
-                    return error.ParseFailed;
-                };
-                privileges.append(a, priv) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-        }
-
-        // ON object_type object_name
-        _ = try self.expect(.kw_on);
-
-        const object_type: ast.ObjectType = if (self.match(.kw_table))
-            .table
-        else if (isName(self.peek())) // Default to table if just name
-            .table
-        else {
-            try self.addError(self.peek(), "expected TABLE or object name");
-            return error.ParseFailed;
-        };
-
-        const object_name = try self.expectRelation();
-
-        // TO role_name
-        _ = try self.expect(.kw_to);
-        const grantee = try self.expectIdentifier();
-
-        // Optional WITH GRANT OPTION
-        var with_grant_option = false;
-        if (self.match(.kw_with)) {
-            _ = try self.expect(.kw_grant);
-            _ = try self.expect(.kw_option);
-            with_grant_option = true;
-        }
-
-        return .{ .grant = .{
-            .privileges = privileges.toOwnedSlice(a) catch return error.OutOfMemory,
-            .object_type = object_type,
-            .object_name = object_name,
-            .grantee = grantee,
-            .with_grant_option = with_grant_option,
-        } };
-    }
-
-    fn parseGrantRole(self: *Parser) Error!ast.GrantRoleStmt {
-        const a = self.alloc();
-        // Already consumed GRANT keyword
-
-        // Parse role name
-        const role = try self.expectIdentifier();
-
-        // TO member [, member ...]
-        _ = try self.expect(.kw_to);
-
-        var members = std.ArrayListUnmanaged([]const u8).empty;
-        while (true) {
-            const member = try self.expectIdentifier();
-            members.append(a, member) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
-        }
-
-        // Optional WITH ADMIN OPTION
-        var with_admin_option = false;
-        if (self.match(.kw_with)) {
-            _ = try self.expect(.kw_admin);
-            _ = try self.expect(.kw_option);
-            with_admin_option = true;
-        }
-
-        return .{
-            .role = role,
-            .members = members.toOwnedSlice(a) catch return error.OutOfMemory,
-            .with_admin_option = with_admin_option,
-        };
-    }
-
-    fn parseRevoke(self: *Parser) Error!ast.Stmt {
-        const a = self.alloc();
-        _ = try self.expect(.kw_revoke);
-
-        // Distinguish between role membership and object privileges (same as GRANT)
-        const is_role_revoke = !self.check(.kw_all) and
-            !self.check(.kw_select) and
-            !self.check(.kw_insert) and
-            !self.check(.kw_update) and
-            !self.check(.kw_delete);
-
-        if (is_role_revoke) {
-            return .{ .revoke_role = try self.parseRevokeRole() };
-        }
-
-        // Parse privileges (same as GRANT)
-        var privileges = std.ArrayListUnmanaged(ast.Privilege).empty;
-        if (self.match(.kw_all)) {
-            _ = self.match(.kw_privileges);
-            privileges.append(a, .all) catch return error.OutOfMemory;
-        } else {
-            while (true) {
-                const priv: ast.Privilege = if (self.match(.kw_select))
-                    .select
-                else if (self.match(.kw_insert))
-                    .insert
-                else if (self.match(.kw_update))
-                    .update
-                else if (self.match(.kw_delete))
-                    .delete
-                else {
-                    try self.addError(
-                        self.peek(),
-                        "expected SELECT, INSERT, UPDATE, DELETE, or ALL",
-                    );
-                    return error.ParseFailed;
-                };
-                privileges.append(a, priv) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-        }
-
-        // ON object_type object_name
-        _ = try self.expect(.kw_on);
-
-        const object_type: ast.ObjectType = if (self.match(.kw_table))
-            .table
-        else if (isName(self.peek()))
-            .table
-        else {
-            try self.addError(self.peek(), "expected TABLE or object name");
-            return error.ParseFailed;
-        };
-
-        const object_name = try self.expectRelation();
-
-        // FROM role_name (not TO!)
-        if (self.match(.kw_to)) {
-            try self.addError(self.peek(), "expected FROM (not TO) in REVOKE statement");
-            return error.ParseFailed;
-        }
-        _ = try self.expect(.kw_from);
-        const grantee = try self.expectIdentifier();
-
-        return .{ .revoke = .{
-            .privileges = privileges.toOwnedSlice(a) catch return error.OutOfMemory,
-            .object_type = object_type,
-            .object_name = object_name,
-            .grantee = grantee,
-        } };
-    }
-
-    fn parseRevokeRole(self: *Parser) Error!ast.RevokeRoleStmt {
-        const a = self.alloc();
-        // Already consumed REVOKE keyword
-
-        // Parse role name
-        const role = try self.expectIdentifier();
-
-        // FROM member [, member ...]
-        _ = try self.expect(.kw_from);
-
-        var members = std.ArrayListUnmanaged([]const u8).empty;
-        while (true) {
-            const member = try self.expectIdentifier();
-            members.append(a, member) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
-        }
-
-        return .{
-            .role = role,
-            .members = members.toOwnedSlice(a) catch return error.OutOfMemory,
-        };
-    }
-
     // ── CREATE POLICY / DROP POLICY / ALTER TABLE RLS ───────────
 
     fn parseCreatePolicy(self: *Parser) Error!ast.CreatePolicyStmt {
@@ -4801,6 +4495,8 @@ pub const Parser = struct {
                 return error.ParseFailed;
             }
         }
+
+        if (self.match(.kw_to)) try role.parsePolicyRoles(self);
 
         // Optional USING (qual)
         var using_expr: ?ast.Expr = null;
@@ -4901,7 +4597,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn matchIfExists(self: *Parser) Error!bool {
+    pub fn matchIfExists(self: *Parser) Error!bool {
         if (!self.checkAhead(.kw_exists, 1) or !self.match(.kw_if)) return false;
         _ = try self.expect(.kw_exists);
         return true;
@@ -5783,7 +5479,7 @@ pub const Parser = struct {
     }
 
     /// The parameters that say which function a statement means, or null if it has none.
-    fn parseNamedParameters(self: *Parser) Error!?[]const ast.FunctionParam {
+    pub fn parseNamedParameters(self: *Parser) Error!?[]const ast.FunctionParam {
         if (!self.match(.left_paren)) return null;
         var list: std.ArrayList(ast.FunctionParam) = .empty;
         while (!self.check(.right_paren)) {
@@ -6061,6 +5757,7 @@ pub const Parser = struct {
             return .{ .transaction = .{ .set_constraints = try self.parseSetConstraints() } };
         }
         const is_local = self.match(.kw_local);
+        if (try role.parseSetting(self, is_local)) |set| return .{ .set = set };
         if (!is_local and self.matchWord("SESSION") and self.matchWord("CHARACTERISTICS")) {
             _ = try self.expect(.kw_as);
             _ = try self.expect(.kw_transaction);
@@ -6206,6 +5903,7 @@ pub const Parser = struct {
             try self.expectWord("ZONE");
             return "TimeZone";
         }
+        if (self.matchWords(&.{ "session", "authorization" })) return "session_authorization";
         const is_word = t.type == .identifier or t.type == .quoted_identifier or
             t.type.isKeyword();
         if (is_word) return self.parseDottedName();
@@ -7178,10 +6876,11 @@ pub const Parser = struct {
             .{ .name = "current_timestamp", .function = "current_timestamp" },
             .{ .name = "localtime", .function = "current_time" },
             .{ .name = "localtimestamp", .function = "localtimestamp" },
+            .{ .name = "current_role", .function = "current_role" },
             .{ .name = "current_user", .function = "current_user" },
-            .{ .name = "session_user", .function = "current_user" },
+            .{ .name = "session_user", .function = "session_user" },
             .{ .name = "current_schema", .function = "current_schema" },
-            .{ .name = "current_catalog", .function = "current_database" },
+            .{ .name = "current_catalog", .function = "current_catalog" },
         };
         for (functions) |entry| {
             if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.function;
@@ -9907,305 +9606,6 @@ test "parse ALTER TRIGGER DISABLE with table name" {
     try std.testing.expectEqualStrings("audit_log", trig.name);
     try std.testing.expectEqualStrings("users", trig.table_name.?);
     try std.testing.expect(!trig.enable);
-}
-
-test "parse CREATE ROLE basic" {
-    var r = try testParseWithArena("CREATE ROLE admin");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("admin", role.name);
-    try std.testing.expect(role.options.login == null);
-}
-
-test "parse CREATE ROLE with LOGIN" {
-    var r = try testParseWithArena("CREATE ROLE app_user WITH LOGIN");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("app_user", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-}
-
-test "parse CREATE ROLE with NOLOGIN" {
-    var r = try testParseWithArena("CREATE ROLE group_role NOLOGIN");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("group_role", role.name);
-    try std.testing.expectEqual(false, role.options.login.?);
-}
-
-test "parse CREATE ROLE with multiple options" {
-    var r = try testParseWithArena("CREATE ROLE superadmin WITH LOGIN SUPERUSER CREATEDB");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("superadmin", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-    try std.testing.expectEqual(true, role.options.superuser.?);
-    try std.testing.expectEqual(true, role.options.createdb.?);
-}
-
-test "parse CREATE ROLE with PASSWORD" {
-    var r = try testParseWithArena("CREATE ROLE user1 LOGIN PASSWORD 'secret123'");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("user1", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-    try std.testing.expectEqualStrings("'secret123'", role.options.password.?);
-}
-
-test "parse CREATE ROLE with VALID UNTIL" {
-    var r = try testParseWithArena("CREATE ROLE temp_user LOGIN VALID UNTIL '2025-12-31'");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("temp_user", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-    try std.testing.expectEqualStrings("'2025-12-31'", role.options.valid_until.?);
-}
-
-test "parse CREATE ROLE with all options" {
-    var r = try testParseWithArena(
-        "CREATE ROLE full_role WITH LOGIN SUPERUSER CREATEDB CREATEROLE INHERIT PASSWORD " ++
-            "'pass' VALID UNTIL '2026-01-01'",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("full_role", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-    try std.testing.expectEqual(true, role.options.superuser.?);
-    try std.testing.expectEqual(true, role.options.createdb.?);
-    try std.testing.expectEqual(true, role.options.createrole.?);
-    try std.testing.expectEqual(true, role.options.inherit.?);
-    try std.testing.expectEqualStrings("'pass'", role.options.password.?);
-    try std.testing.expectEqualStrings("'2026-01-01'", role.options.valid_until.?);
-}
-
-test "parse CREATE ROLE with negative options" {
-    var r = try testParseWithArena(
-        "CREATE ROLE restricted WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT",
-    );
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("restricted", role.name);
-    try std.testing.expectEqual(false, role.options.login.?);
-    try std.testing.expectEqual(false, role.options.superuser.?);
-    try std.testing.expectEqual(false, role.options.createdb.?);
-    try std.testing.expectEqual(false, role.options.createrole.?);
-    try std.testing.expectEqual(false, role.options.inherit.?);
-}
-
-test "parse CREATE OR REPLACE ROLE" {
-    var r = try testParseWithArena("CREATE OR REPLACE ROLE admin LOGIN");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .create_role);
-    const role = r.stmt.create_role;
-    try std.testing.expectEqualStrings("admin", role.name);
-    try std.testing.expect(role.or_replace);
-    try std.testing.expectEqual(true, role.options.login.?);
-}
-
-test "parse DROP ROLE" {
-    var r = try testParseWithArena("DROP ROLE old_user");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_role);
-    const role = r.stmt.drop_role;
-    try std.testing.expectEqualStrings("old_user", role.name);
-    try std.testing.expect(!role.if_exists);
-}
-
-test "parse DROP ROLE IF EXISTS" {
-    var r = try testParseWithArena("DROP ROLE IF EXISTS maybe_role");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .drop_role);
-    const role = r.stmt.drop_role;
-    try std.testing.expectEqualStrings("maybe_role", role.name);
-    try std.testing.expect(role.if_exists);
-}
-
-test "parse ALTER ROLE basic" {
-    var r = try testParseWithArena("ALTER ROLE user1 WITH LOGIN");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_role);
-    const role = r.stmt.alter_role;
-    try std.testing.expectEqualStrings("user1", role.name);
-    try std.testing.expectEqual(true, role.options.login.?);
-}
-
-test "parse ALTER ROLE change PASSWORD" {
-    var r = try testParseWithArena("ALTER ROLE app_user PASSWORD 'new_secret'");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_role);
-    const role = r.stmt.alter_role;
-    try std.testing.expectEqualStrings("app_user", role.name);
-    try std.testing.expectEqualStrings("'new_secret'", role.options.password.?);
-}
-
-test "parse ALTER ROLE multiple options" {
-    var r = try testParseWithArena("ALTER ROLE user2 WITH NOLOGIN NOSUPERUSER");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .alter_role);
-    const role = r.stmt.alter_role;
-    try std.testing.expectEqualStrings("user2", role.name);
-    try std.testing.expectEqual(false, role.options.login.?);
-    try std.testing.expectEqual(false, role.options.superuser.?);
-}
-
-test "parse GRANT SELECT on table" {
-    var r = try testParseWithArena("GRANT SELECT ON users TO alice");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant);
-    const grant = r.stmt.grant;
-    try std.testing.expectEqual(@as(usize, 1), grant.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.select, grant.privileges[0]);
-    try std.testing.expectEqual(ast.ObjectType.table, grant.object_type);
-    try std.testing.expectEqualStrings("users", grant.object_name);
-    try std.testing.expectEqualStrings("alice", grant.grantee);
-    try std.testing.expectEqual(false, grant.with_grant_option);
-}
-
-test "parse GRANT ALL PRIVILEGES" {
-    var r = try testParseWithArena("GRANT ALL PRIVILEGES ON TABLE employees TO bob");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant);
-    const grant = r.stmt.grant;
-    try std.testing.expectEqual(@as(usize, 1), grant.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.all, grant.privileges[0]);
-    try std.testing.expectEqual(ast.ObjectType.table, grant.object_type);
-    try std.testing.expectEqualStrings("employees", grant.object_name);
-    try std.testing.expectEqualStrings("bob", grant.grantee);
-}
-
-test "parse GRANT multiple privileges" {
-    var r = try testParseWithArena("GRANT SELECT, INSERT, UPDATE ON orders TO clerk");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant);
-    const grant = r.stmt.grant;
-    try std.testing.expectEqual(@as(usize, 3), grant.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.select, grant.privileges[0]);
-    try std.testing.expectEqual(ast.Privilege.insert, grant.privileges[1]);
-    try std.testing.expectEqual(ast.Privilege.update, grant.privileges[2]);
-}
-
-test "parse GRANT with grant option" {
-    var r = try testParseWithArena("GRANT ALL ON mydb TO admin WITH GRANT OPTION");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant);
-    const grant = r.stmt.grant;
-    try std.testing.expectEqual(ast.Privilege.all, grant.privileges[0]);
-    try std.testing.expectEqualStrings("mydb", grant.object_name);
-    try std.testing.expectEqualStrings("admin", grant.grantee);
-    try std.testing.expectEqual(true, grant.with_grant_option);
-}
-
-test "parse REVOKE SELECT" {
-    var r = try testParseWithArena("REVOKE SELECT ON products FROM charlie");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .revoke);
-    const revoke = r.stmt.revoke;
-    try std.testing.expectEqual(@as(usize, 1), revoke.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.select, revoke.privileges[0]);
-    try std.testing.expectEqual(ast.ObjectType.table, revoke.object_type);
-    try std.testing.expectEqualStrings("products", revoke.object_name);
-    try std.testing.expectEqualStrings("charlie", revoke.grantee);
-}
-
-test "parse REVOKE ALL PRIVILEGES" {
-    var r = try testParseWithArena("REVOKE ALL PRIVILEGES ON TABLE inventory FROM guest");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .revoke);
-    const revoke = r.stmt.revoke;
-    try std.testing.expectEqual(@as(usize, 1), revoke.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.all, revoke.privileges[0]);
-    try std.testing.expectEqualStrings("inventory", revoke.object_name);
-    try std.testing.expectEqualStrings("guest", revoke.grantee);
-}
-
-test "parse REVOKE multiple privileges" {
-    var r = try testParseWithArena("REVOKE INSERT, UPDATE, DELETE ON logs FROM intern");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .revoke);
-    const revoke = r.stmt.revoke;
-    try std.testing.expectEqual(@as(usize, 3), revoke.privileges.len);
-    try std.testing.expectEqual(ast.Privilege.insert, revoke.privileges[0]);
-    try std.testing.expectEqual(ast.Privilege.update, revoke.privileges[1]);
-    try std.testing.expectEqual(ast.Privilege.delete, revoke.privileges[2]);
-}
-
-// ── GRANT/REVOKE Role Membership ────────────────────
-
-test "parse GRANT role to single member" {
-    var r = try testParseWithArena("GRANT manager TO alice");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant_role);
-    const grant = r.stmt.grant_role;
-    try std.testing.expectEqualStrings("manager", grant.role);
-    try std.testing.expectEqual(@as(usize, 1), grant.members.len);
-    try std.testing.expectEqualStrings("alice", grant.members[0]);
-    try std.testing.expectEqual(false, grant.with_admin_option);
-}
-
-test "parse GRANT role to multiple members" {
-    var r = try testParseWithArena("GRANT admin TO alice, bob, charlie");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant_role);
-    const grant = r.stmt.grant_role;
-    try std.testing.expectEqualStrings("admin", grant.role);
-    try std.testing.expectEqual(@as(usize, 3), grant.members.len);
-    try std.testing.expectEqualStrings("alice", grant.members[0]);
-    try std.testing.expectEqualStrings("bob", grant.members[1]);
-    try std.testing.expectEqualStrings("charlie", grant.members[2]);
-    try std.testing.expectEqual(false, grant.with_admin_option);
-}
-
-test "parse GRANT role WITH ADMIN OPTION" {
-    var r = try testParseWithArena("GRANT superuser TO alice WITH ADMIN OPTION");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant_role);
-    const grant = r.stmt.grant_role;
-    try std.testing.expectEqualStrings("superuser", grant.role);
-    try std.testing.expectEqual(@as(usize, 1), grant.members.len);
-    try std.testing.expectEqualStrings("alice", grant.members[0]);
-    try std.testing.expectEqual(true, grant.with_admin_option);
-}
-
-test "parse GRANT role multiple members WITH ADMIN OPTION" {
-    var r = try testParseWithArena("GRANT dba TO alice, bob WITH ADMIN OPTION");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .grant_role);
-    const grant = r.stmt.grant_role;
-    try std.testing.expectEqualStrings("dba", grant.role);
-    try std.testing.expectEqual(@as(usize, 2), grant.members.len);
-    try std.testing.expectEqualStrings("alice", grant.members[0]);
-    try std.testing.expectEqualStrings("bob", grant.members[1]);
-    try std.testing.expectEqual(true, grant.with_admin_option);
-}
-
-test "parse REVOKE role from single member" {
-    var r = try testParseWithArena("REVOKE manager FROM alice");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .revoke_role);
-    const revoke = r.stmt.revoke_role;
-    try std.testing.expectEqualStrings("manager", revoke.role);
-    try std.testing.expectEqual(@as(usize, 1), revoke.members.len);
-    try std.testing.expectEqualStrings("alice", revoke.members[0]);
-}
-
-test "parse REVOKE role from multiple members" {
-    var r = try testParseWithArena("REVOKE admin FROM alice, bob, charlie");
-    defer r.deinit();
-    try std.testing.expect(r.stmt == .revoke_role);
-    const revoke = r.stmt.revoke_role;
-    try std.testing.expectEqualStrings("admin", revoke.role);
-    try std.testing.expectEqual(@as(usize, 3), revoke.members.len);
-    try std.testing.expectEqualStrings("alice", revoke.members[0]);
-    try std.testing.expectEqualStrings("bob", revoke.members[1]);
-    try std.testing.expectEqualStrings("charlie", revoke.members[2]);
 }
 
 // ── Row-Level Security Tests ─────────────────────

@@ -2164,10 +2164,13 @@ const clock_functions = std.StaticStringMapWithEql(
 /// The functions that tell about the server and the session.
 const SystemFunction = enum {
     clock_timestamp,
+    current_catalog,
     current_database,
+    current_role,
     current_setting,
     current_user,
     pg_is_in_recovery,
+    session_user,
     set_config,
     txid_current,
     version,
@@ -2197,7 +2200,9 @@ fn systemFunction(
     return switch (function) {
         .current_setting, .set_config => unreachable,
         .version => .{ .text = try allocator.dupe(u8, version_text) },
-        .current_user, .current_database => .{ .text = try allocator.dupe(u8, "silica") },
+        .current_catalog, .current_database, .current_role, .current_user, .session_user => .{
+            .text = try allocator.dupe(u8, "silica"),
+        },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
         .pg_is_in_recovery => {

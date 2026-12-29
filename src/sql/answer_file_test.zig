@@ -247,3 +247,23 @@ test "queries without columns" {
 test "the statements that maintain tables" {
     try expectAnswers("maintenance");
 }
+
+test "what GRANT gives and REVOKE takes" {
+    try expectAnswers("grant");
+}
+
+test "the privileges of new objects" {
+    try expectAnswers("default_privilege");
+}
+
+test "the functions that tell about privileges" {
+    try expectAnswers("privilege_function");
+}
+
+test "the views that tell about privileges" {
+    try expectAnswers("grant_view");
+}
+
+test "roles" {
+    try expectAnswers("role");
+}

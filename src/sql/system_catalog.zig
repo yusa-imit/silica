@@ -21,8 +21,10 @@ const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
 const Domain = @import("domain.zig").Domain;
 const Enumeration = enumeration.Enumeration;
+const grant = @import("grant.zig");
 const own_function = @import("own_function.zig");
 const Pages = @import("../storage/pages.zig").Pages;
+const privilege = @import("privilege.zig");
 const schema_mod = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const StoredFunction = @import("stored_function.zig").StoredFunction;
@@ -61,7 +63,7 @@ pub const owner = 10;
 /// The one database that a file is.
 pub const database_number = 5;
 /// The name of that role, and of the database.
-pub const own_name = "silica";
+pub const own_name = privilege.own_name;
 
 pub const Relation = struct {
     number: u32,
@@ -143,6 +145,8 @@ pub const Snapshot = struct {
     /// No two objects have the same number.
     taken: std.AutoHashMapUnmanaged(u32, void) = .empty,
     rows: std.EnumArray(system_tables.Id, ?[]const []const Value) = .initFill(null),
+    /// The lists of GRANT by the texts of their places, once somebody has asked for one.
+    privileges: ?std.StringHashMapUnmanaged(privilege.List) = null,
 
     /// Says whether the catalog is as it was.
     const Version = union(enum) {
@@ -219,6 +223,24 @@ pub const Snapshot = struct {
         const rows = try system_rows.make(self, id);
         self.rows.set(id, rows);
         return rows;
+    }
+
+    /// Null for an object for which there was no GRANT and no REVOKE.
+    pub fn privilegesOf(
+        self: *Snapshot,
+        place: *const privilege.Place,
+    ) EngineError!?privilege.List {
+        const arena = self.arena.allocator();
+        if (self.privileges == null) {
+            var lists: std.StringHashMapUnmanaged(privilege.List) = .empty;
+            for (try grant.all(self.db, arena)) |*known| {
+                try lists.put(arena, try known.place.text(arena), known.list);
+            }
+            self.privileges = lists;
+        }
+        const known = self.privileges.?.get(try place.text(arena));
+        if (known != null or !privilege.List.isShown(place)) return known;
+        return try .initialOf(arena, place);
     }
 
     // ── Numbers ──

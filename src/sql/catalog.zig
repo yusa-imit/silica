@@ -30,6 +30,7 @@ const Cursor = btree_mod.Cursor;
 const FileInfo = @import("../storage/file_info.zig").FileInfo;
 const Pages = pages_mod.Pages;
 const Parser = @import("parser.zig").Parser;
+const privilege = @import("privilege.zig");
 const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
 
@@ -793,7 +794,7 @@ pub const Catalog = struct {
         try self.disableRLS(name);
         try self.dropPoliciesOf(name);
         try self.dropTriggersOf(name);
-        try self.movePermissions(name, null);
+        try self.movePrivilegesOf(name, null);
         if (temporary_mod.isName(name)) try self.removeEntry(.on_commit, name);
         if (table == null or table.?.isView()) try self.removeEntry(.materialized_view, name);
         self.table_version += 1;
@@ -952,7 +953,7 @@ pub const Catalog = struct {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
         try self.moveComment(old_name, new_name);
-        try self.movePermissions(old_name, new_name);
+        try self.movePrivilegesOf(old_name, new_name);
         if (temporary_mod.isName(old_name)) try self.moveEntry(.on_commit, old_name, new_name);
         if (table.isView()) try self.moveEntry(.materialized_view, old_name, new_name);
         for (table.constraints) |*constraint| {
@@ -1122,6 +1123,17 @@ pub const Catalog = struct {
             const owner, const name = std.mem.cutScalar(u8, own[2..], 0) orelse return null;
             return .{ .kind = kind, .owner = owner, .name = name };
         }
+
+        /// Null for what has no privileges of its own.
+        fn privilegePlace(self: *const Described) ?privilege.Place {
+            const kind: privilege.Kind = switch (self.kind) {
+                .function => .function,
+                .type => .type,
+                .schema => .schema,
+                .constraint, .domain_check, .trigger, .policy, .extension => return null,
+            };
+            return .{ .kind = kind, .name = self.name };
+        }
     };
 
     /// An empty text takes the comment away.
@@ -1141,10 +1153,20 @@ pub const Catalog = struct {
         return self.getEntry(gpa, .comment, place);
     }
 
-    /// The comment goes with an object that has another name or owner now.
+    /// The comment and the privileges go with an object that has another name or owner now.
     pub fn moveDescription(self: *Catalog, from: *const Described, to: *const Described) !void {
         try self.copyDescription(from, to);
         try self.describe(from, "");
+        const old = from.privilegePlace() orelse return;
+        const new = to.privilegePlace() orelse return;
+        try self.movePrivileges(&old, &new);
+    }
+
+    /// Another object with the name of one that is gone must not take over anything.
+    pub fn forget(self: *Catalog, described: *const Described) !void {
+        try self.describe(described, "");
+        const place = described.privilegePlace() orelse return;
+        try self.setPrivileges(&place, null);
     }
 
     pub fn copyDescription(self: *Catalog, from: *const Described, to: *const Described) !void {
@@ -1247,6 +1269,7 @@ pub const Catalog = struct {
             try self.tree.delete(old_key);
             try self.tree.insert(new_key, value);
         }
+        try self.moveColumnPrivileges(old_table, old_column, new_table, new_column);
     }
 
     pub fn deleteColumnEntries(self: *Catalog, table: []const u8, column: []const u8) !void {
@@ -1255,6 +1278,7 @@ pub const Catalog = struct {
             defer self.allocator.free(key);
             try self.deleteEntry(key);
         }
+        try self.movePrivileges(&.{ .kind = .column, .owner = table, .name = column }, null);
     }
 
     fn getModifier(self: *Catalog, table: []const u8, column: []const u8) !TypeModifier {
@@ -1569,7 +1593,7 @@ pub const Catalog = struct {
         try self.createView(new_name, view.sql, false, false, names, view.check_option);
         try self.removeEntry(.view, old_name);
         try self.moveViewComments(old_name, new_name);
-        try self.movePermissions(old_name, new_name);
+        try self.movePrivilegesOf(old_name, new_name);
     }
 
     /// Moves the comments of a view and its columns, or drops them.
@@ -1595,7 +1619,7 @@ pub const Catalog = struct {
         // Another view with this name must not take over anything.
         try self.dropTriggersOf(name);
         try self.moveViewComments(name, null);
-        try self.movePermissions(name, null);
+        try self.movePrivilegesOf(name, null);
         try self.removeEntry(.view, name);
     }
 
@@ -1809,7 +1833,7 @@ pub const Catalog = struct {
         if (!try self.enumTypeExists(name)) {
             return if (!if_exists) CatalogError.TypeNotFound;
         }
-        try self.describe(&.{ .kind = .type, .name = name }, "");
+        try self.forget(&.{ .kind = .type, .name = name });
         try self.removeEntry(.type, name);
     }
 
@@ -1911,7 +1935,7 @@ pub const Catalog = struct {
             };
             try self.describe(&described, "");
         }
-        try self.describe(&.{ .kind = .type, .name = name }, "");
+        try self.forget(&.{ .kind = .type, .name = name });
         try self.removeEntry(.domain, name);
     }
 
@@ -2011,7 +2035,7 @@ pub const Catalog = struct {
         if (exists) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
-            try self.describe(&.{ .kind = .function, .name = name }, "");
+            try self.forget(&.{ .kind = .function, .name = name });
         } else {
             if (!if_exists) return CatalogError.TypeNotFound;
         }
@@ -2672,13 +2696,17 @@ pub const Catalog = struct {
     /// Role metadata stored in catalog.
     pub const RoleInfo = struct {
         name: []const u8,
-        login: bool,
-        superuser: bool,
-        createdb: bool,
-        createrole: bool,
-        inherit: bool,
-        password: ?[]const u8,
-        valid_until: ?[]const u8,
+        login: bool = false,
+        superuser: bool = false,
+        createdb: bool = false,
+        createrole: bool = false,
+        inherit: bool = true,
+        replication: bool = false,
+        bypassrls: bool = false,
+        /// How many sessions it can have at once, or -1.
+        connection_limit: i32 = -1,
+        password: ?[]const u8 = null,
+        valid_until: ?[]const u8 = null,
         allocator: Allocator,
 
         pub fn deinit(self: RoleInfo) void {
@@ -2690,300 +2718,101 @@ pub const Catalog = struct {
                 self.allocator.free(ts);
             }
         }
+
+        /// The first ones are as old as the roles, and the others stand at the end.
+        const old_flags = [_][]const u8{
+            "login", "superuser", "createdb", "createrole", "inherit",
+        };
+        const new_flags = [_][]const u8{ "replication", "bypassrls" };
+
+        fn write(self: *const RoleInfo, out: *std.Io.Writer) std.Io.Writer.Error!void {
+            inline for (old_flags) |flag| try out.writeByte(@intFromBool(@field(self, flag)));
+            for ([_]?[]const u8{ self.password, self.valid_until }) |text| {
+                try out.writeByte(@intFromBool(text != null));
+                const known = text orelse continue;
+                try out.writeInt(u32, @intCast(known.len), .little);
+                try out.writeAll(known);
+            }
+            inline for (new_flags) |flag| try out.writeByte(@intFromBool(@field(self, flag)));
+            try out.writeInt(i32, self.connection_limit, .little);
+        }
+
+        /// The texts point into the record.
+        fn read(self: *RoleInfo, in: *std.Io.Reader) std.Io.Reader.Error!void {
+            inline for (old_flags) |flag| @field(self, flag) = try in.takeByte() == 1;
+            for ([_]*?[]const u8{ &self.password, &self.valid_until }) |text| {
+                if (try in.takeByte() != 1) continue;
+                text.* = try in.take(try in.takeInt(u32, .little));
+            }
+            // An earlier version has written no more than that.
+            if (in.bufferedLen() == 0) return;
+            inline for (new_flags) |flag| @field(self, flag) = try in.takeByte() == 1;
+            self.connection_limit = try in.takeInt(i32, .little);
+        }
+
+        /// What a statement does not name stays as it is.
+        fn change(self: *RoleInfo, options: *const ast.RoleOptions) void {
+            inline for (old_flags ++ new_flags ++ .{"connection_limit"}) |field| {
+                if (@field(options, field)) |new| @field(self, field) = new;
+            }
+            if (options.password) |password| self.password = password;
+            if (options.has_no_password) self.password = null;
+            if (options.valid_until) |until| self.valid_until = until;
+        }
     };
 
-    fn makeRoleKey(self: *Catalog, name: []const u8) ![]u8 {
-        const prefix = "role:";
-        const key = try self.allocator.alloc(u8, prefix.len + name.len);
-        @memcpy(key[0..prefix.len], prefix);
-        @memcpy(key[prefix.len..], name);
-        return key;
+    /// Create or replace a role.
+    pub fn createRole(self: *Catalog, stmt: ast.CreateRoleStmt) !void {
+        const is_there = try self.roleExists(stmt.name);
+        if (is_there and !stmt.or_replace) return CatalogError.TableAlreadyExists;
+        var info: RoleInfo = .{ .name = stmt.name, .allocator = self.allocator };
+        info.change(&stmt.options);
+        try self.putRole(&info);
     }
 
-    /// Create or replace a role.
-    pub fn createRole(
-        self: *Catalog,
-        stmt: ast.CreateRoleStmt,
-    ) !void {
-        const key = try self.makeRoleKey(stmt.name);
-        defer self.allocator.free(key);
-
-        // If OR REPLACE, delete existing entry first
-        if (stmt.or_replace) {
-            const existing = try self.tree.get(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                try self.tree.delete(key);
-            }
-        } else {
-            // Without OR REPLACE, fail if already exists
-            const existing = try self.tree.get(self.allocator, key);
-            if (existing) |v| {
-                self.allocator.free(v);
-                return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
-            }
-        }
-
-        // Serialize role metadata:
-        // [login: u8]
-        // [superuser: u8]
-        // [createdb: u8]
-        // [createrole: u8]
-        // [inherit: u8]
-        // [has_password: u8]
-        // if has_password:
-        //   [password_len: u32][password_bytes...]
-        // [has_valid_until: u8]
-        // if has_valid_until:
-        //   [valid_until_len: u32][valid_until_bytes...]
-
-        var total_size: usize = 6; // 5 bool flags + has_password
-
-        if (stmt.options.password) |pwd| {
-            total_size += 4 + pwd.len; // password_len + password
-        }
-
-        total_size += 1; // has_valid_until
-        if (stmt.options.valid_until) |ts| {
-            total_size += 4 + ts.len; // valid_until_len + timestamp
-        }
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-
-        // Write boolean flags (default to true for login, inherit; false for others)
-        data[offset] = if (stmt.options.login) |v| @intFromBool(v) else 1; // LOGIN by default
-        offset += 1;
-        data[offset] = if (stmt.options.superuser) |v| @intFromBool(v) else 0;
-        offset += 1;
-        data[offset] = if (stmt.options.createdb) |v| @intFromBool(v) else 0;
-        offset += 1;
-        data[offset] = if (stmt.options.createrole) |v| @intFromBool(v) else 0;
-        offset += 1;
-        data[offset] = if (stmt.options.inherit) |v| @intFromBool(v) else 1; // INHERIT by default
-        offset += 1;
-
-        // Write password
-        if (stmt.options.password) |pwd| {
-            data[offset] = 1; // has_password
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(pwd.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..pwd.len], pwd);
-            offset += pwd.len;
-        } else {
-            data[offset] = 0; // has_password = false
-            offset += 1;
-        }
-
-        // Write valid_until
-        if (stmt.options.valid_until) |ts| {
-            data[offset] = 1; // has_valid_until
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(ts.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..ts.len], ts);
-        } else {
-            data[offset] = 0; // has_valid_until = false
-        }
-
-        try self.tree.insert(key, data);
+    pub fn putRole(self: *Catalog, info: *const RoleInfo) !void {
+        var record: std.Io.Writer.Allocating = .init(self.allocator);
+        defer record.deinit();
+        info.write(&record.writer) catch return error.OutOfMemory;
+        try self.setEntry(.role, info.name, record.written());
     }
 
     /// Retrieve role metadata by name. Caller must call RoleInfo.deinit().
     pub fn getRole(self: *Catalog, name: []const u8) !RoleInfo {
-        const key = try self.makeRoleKey(name);
-        defer self.allocator.free(key);
-
-        const value = try self.tree.get(self.allocator, key);
-        if (value == null) return CatalogError.TypeNotFound;
-        defer self.allocator.free(value.?);
-
-        var offset: usize = 0;
-
-        // Read boolean flags
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const login = value.?[offset] == 1;
-        offset += 1;
-
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const superuser = value.?[offset] == 1;
-        offset += 1;
-
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const createdb = value.?[offset] == 1;
-        offset += 1;
-
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const createrole = value.?[offset] == 1;
-        offset += 1;
-
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const inherit = value.?[offset] == 1;
-        offset += 1;
-
-        // Read password
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const has_password = value.?[offset] == 1;
-        offset += 1;
-
-        var password: ?[]const u8 = null;
-        if (has_password) {
-            if (offset + 4 > value.?.len) return CatalogError.InvalidSchemaData;
-            const pwd_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-            offset += 4;
-
-            if (offset + pwd_len > value.?.len) return CatalogError.InvalidSchemaData;
-            password = try self.allocator.dupe(u8, value.?[offset..][0..pwd_len]);
-            offset += pwd_len;
-        }
-        errdefer if (password) |p| self.allocator.free(p);
-
-        // Read valid_until
-        if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const has_valid_until = value.?[offset] == 1;
-        offset += 1;
-
-        var valid_until: ?[]const u8 = null;
-        if (has_valid_until) {
-            if (offset + 4 > value.?.len) return CatalogError.InvalidSchemaData;
-            const ts_len = std.mem.readInt(u32, value.?[offset..][0..4], .little);
-            offset += 4;
-
-            if (offset + ts_len > value.?.len) return CatalogError.InvalidSchemaData;
-            valid_until = try self.allocator.dupe(u8, value.?[offset..][0..ts_len]);
-        }
-
-        return .{
-            .name = try self.allocator.dupe(u8, name),
-            .login = login,
-            .superuser = superuser,
-            .createdb = createdb,
-            .createrole = createrole,
-            .inherit = inherit,
-            .password = password,
-            .valid_until = valid_until,
-            .allocator = self.allocator,
-        };
+        const gpa = self.allocator;
+        const record = try self.getEntry(gpa, .role, name) orelse return CatalogError.TypeNotFound;
+        defer gpa.free(record);
+        var known: RoleInfo = .{ .name = name, .allocator = gpa };
+        var in: std.Io.Reader = .fixed(record);
+        known.read(&in) catch return CatalogError.InvalidSchemaData;
+        const own_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(own_name);
+        const password = if (known.password) |text| try gpa.dupe(u8, text) else null;
+        errdefer if (password) |text| gpa.free(text);
+        known.valid_until = if (known.valid_until) |text| try gpa.dupe(u8, text) else null;
+        known.password = password;
+        known.name = own_name;
+        return known;
     }
 
     /// Drop a role.
     pub fn dropRole(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const key = try self.makeRoleKey(name);
-        defer self.allocator.free(key);
-
-        const exists = try self.tree.get(self.allocator, key);
-        if (exists) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        } else {
-            if (!if_exists) return CatalogError.TypeNotFound;
-        }
+        if (!if_exists and !try self.roleExists(name)) return CatalogError.TypeNotFound;
+        try self.removeEntry(.role, name);
     }
 
     /// Check if a role exists.
     pub fn roleExists(self: *Catalog, name: []const u8) !bool {
-        const key = try self.makeRoleKey(name);
-        defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
+        return self.hasEntry(.role, name);
     }
 
     /// Alter role options.
-    pub fn alterRole(
-        self: *Catalog,
-        name: []const u8,
-        options: ast.RoleOptions,
-    ) !void {
-        // Retrieve existing role
-        var info = try self.getRole(name);
+    pub fn alterRole(self: *Catalog, name: []const u8, options: ast.RoleOptions) !void {
+        const info = try self.getRole(name);
         defer info.deinit();
-
-        // Update fields based on options
-        if (options.login) |v| info.login = v;
-        if (options.superuser) |v| info.superuser = v;
-        if (options.createdb) |v| info.createdb = v;
-        if (options.createrole) |v| info.createrole = v;
-        if (options.inherit) |v| info.inherit = v;
-
-        if (options.password) |pwd| {
-            if (info.password) |old_pwd| {
-                self.allocator.free(old_pwd);
-            }
-            info.password = try self.allocator.dupe(u8, pwd);
-        }
-
-        if (options.valid_until) |ts| {
-            if (info.valid_until) |old_ts| {
-                self.allocator.free(old_ts);
-            }
-            info.valid_until = try self.allocator.dupe(u8, ts);
-        }
-
-        // Serialize updated role (same format as createRole)
-        var total_size: usize = 6; // 5 bool flags + has_password
-
-        if (info.password) |pwd| {
-            total_size += 4 + pwd.len;
-        }
-
-        total_size += 1; // has_valid_until
-        if (info.valid_until) |ts| {
-            total_size += 4 + ts.len;
-        }
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-
-        // Write boolean flags
-        data[offset] = @intFromBool(info.login);
-        offset += 1;
-        data[offset] = @intFromBool(info.superuser);
-        offset += 1;
-        data[offset] = @intFromBool(info.createdb);
-        offset += 1;
-        data[offset] = @intFromBool(info.createrole);
-        offset += 1;
-        data[offset] = @intFromBool(info.inherit);
-        offset += 1;
-
-        // Write password
-        if (info.password) |pwd| {
-            data[offset] = 1;
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(pwd.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..pwd.len], pwd);
-            offset += pwd.len;
-        } else {
-            data[offset] = 0;
-            offset += 1;
-        }
-
-        // Write valid_until
-        if (info.valid_until) |ts| {
-            data[offset] = 1;
-            offset += 1;
-            std.mem.writeInt(u32, data[offset..][0..4], @intCast(ts.len), .little);
-            offset += 4;
-            @memcpy(data[offset..][0..ts.len], ts);
-        } else {
-            data[offset] = 0;
-        }
-
-        // Delete old entry before inserting updated one
-        const key = try self.makeRoleKey(name);
-        defer self.allocator.free(key);
-        try self.tree.delete(key);
-        try self.tree.insert(key, data);
+        var changed = info;
+        changed.change(&options);
+        try self.putRole(&changed);
     }
 
     /// List all role names. Caller must free each name and the returned slice.
@@ -3046,9 +2875,10 @@ pub const Catalog = struct {
         member: []const u8,
         with_admin_option: bool,
     ) !void {
-        // Verify both role and member exist
-        if (!try self.roleExists(role)) return CatalogError.TypeNotFound;
-        if (!try self.roleExists(member)) return CatalogError.TypeNotFound;
+        for ([_][]const u8{ role, member }) |name| {
+            const is_own = std.mem.eql(u8, name, privilege.own_name);
+            if (!is_own and !try self.roleExists(name)) return CatalogError.TypeNotFound;
+        }
 
         const key = try self.makeRoleMemberKey(role, member);
         defer self.allocator.free(key);
@@ -3178,158 +3008,128 @@ pub const Catalog = struct {
         return roles.toOwnedSlice(allocator);
     }
 
-    // ── PERMISSIONS (GRANT/REVOKE) ───────────────────
+    // ── Privileges ──
 
-    /// Create a catalog key for a permission entry.
-    /// Format: "perm:{object_type_char}:{object_name}:{grantee}"
-    /// object_type_char: 't' for table, 's' for schema, 'f' for function, 'q' for sequence, 'd' for
-    /// database
-    fn makePermissionKey(
-        self: *Catalog,
-        object_type: ast.ObjectType,
-        object_name: []const u8,
-        grantee: []const u8,
-    ) ![]u8 {
-        const type_char: u8 = switch (object_type) {
-            .table => 't',
-            .schema => 's',
-            .function => 'f',
-            .sequence => 'q',
-            .database => 'd',
-        };
-
-        // "perm:" + type_char + ":" + object_name + ":" + grantee
-        const total_len = 5 + 1 + 1 + object_name.len + 1 + grantee.len;
-        const key = try self.allocator.alloc(u8, total_len);
-        var offset: usize = 0;
-
-        @memcpy(key[offset..][0..5], "perm:");
-        offset += 5;
-        key[offset] = type_char;
-        offset += 1;
-        key[offset] = ':';
-        offset += 1;
-        @memcpy(key[offset..][0..object_name.len], object_name);
-        offset += object_name.len;
-        key[offset] = ':';
-        offset += 1;
-        @memcpy(key[offset..][0..grantee.len], grantee);
-
-        return key;
-    }
-
-    /// What GRANT has given for a table or a view goes with it. Without a new name, it is gone.
     /// The entries of one relation, whose keys begin with `start`, by the rests of their keys.
     fn entriesFrom(self: *Catalog, arena: Allocator, start: []const u8) ![]const Entry {
+        var entries: std.ArrayList(Entry) = .empty;
+        for (try self.entriesAfter(arena, start)) |entry| {
+            // Otherwise, it can be one of a relation whose name has a colon.
+            if (std.mem.findScalar(u8, entry.name, ':') != null) continue;
+            try entries.append(arena, entry);
+        }
+        return entries.items;
+    }
+
+    fn entriesAfter(self: *Catalog, arena: Allocator, start: []const u8) ![]const Entry {
         var entries: std.ArrayList(Entry) = .empty;
         var cursor: Cursor = .init(arena, &self.tree);
         defer cursor.deinit();
         try cursor.seek(start);
         while (try cursor.next()) |entry| {
             const rest = std.mem.cutPrefix(u8, entry.key, start) orelse break;
-            // Otherwise, it can be one of a relation whose name has a colon.
-            if (std.mem.findScalar(u8, rest, ':') != null) continue;
             try entries.append(arena, .{ .name = rest, .value = entry.value });
         }
         return entries.items;
     }
 
-    fn movePermissions(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+    /// The list of an object that says who may do what with it, or null if it is as it was in the
+    /// beginning. The arena owns it.
+    pub fn privilegesOf(
+        self: *Catalog,
+        arena: Allocator,
+        place: *const privilege.Place,
+    ) !?privilege.List {
+        const record = try self.getEntry(arena, .permission, try place.text(arena));
+        if (record) |found| return try privilege.List.read(arena, found);
+        if (place.kind != .table) return null;
+        return self.oldPrivilegesOf(arena, place.name);
+    }
+
+    /// GRANT made an entry for each grantee before. It took only tables and views, and knew no
+    /// owner.
+    fn oldPrivilegesOf(self: *Catalog, arena: Allocator, table: []const u8) !?privilege.List {
+        const start = try std.mem.concat(arena, u8, &.{ "perm:t:", table, ":" });
+        const entries = try self.entriesFrom(arena, start);
+        if (entries.len == 0) return null;
+        const kinds = [_]privilege.Privilege{ .select, .insert, .update, .delete };
+        var list: privilege.List = try .initial(arena, .table, privilege.own_name);
+        for (entries) |entry| {
+            if (entry.value.len != 2) return error.InvalidSchemaData;
+            const bits: std.bit_set.IntegerBitSet(8) = .{ .mask = entry.value[0] };
+            const has_all = bits.isSet(4);
+            var privileges: privilege.Set = if (has_all) privilege.Kind.table.all() else .empty;
+            for (kinds, 0..) |kind, i| if (bits.isSet(i)) privileges.insert(kind);
+            try list.give(arena, entry.name, privileges, entry.value[1] != 0);
+        }
+        return list;
+    }
+
+    /// Without a list, the object is as it was in the beginning.
+    pub fn setPrivileges(
+        self: *Catalog,
+        place: *const privilege.Place,
+        list: ?*const privilege.List,
+    ) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        const start = try std.mem.concat(gpa, u8, &.{ "perm:t:", old_name, ":" });
-        for (try self.entriesFrom(gpa, start)) |entry| {
-            try self.tree.delete(try std.mem.concat(gpa, u8, &.{ start, entry.name }));
-            const name = new_name orelse continue;
-            const key = try std.mem.concat(gpa, u8, &.{ "perm:t:", name, ":", entry.name });
-            try self.tree.insert(key, entry.value);
-        }
-    }
-
-    /// Grant permission to a role on an object.
-    /// Stores privileges as a bitmask + with_grant_option flag.
-    pub fn grantPermission(
-        self: *Catalog,
-        stmt: ast.GrantStmt,
-    ) !void {
-        const key = try self.makePermissionKey(stmt.object_type, stmt.object_name, stmt.grantee);
-        defer self.allocator.free(key);
-
-        // Compute privilege bitmask
-        // Bit 0: SELECT, Bit 1: INSERT, Bit 2: UPDATE, Bit 3: DELETE, Bit 4: ALL
-        var privilege_bits: u8 = 0;
-        for (stmt.privileges) |priv| {
-            switch (priv) {
-                .select => privilege_bits |= 1 << 0,
-                .insert => privilege_bits |= 1 << 1,
-                .update => privilege_bits |= 1 << 2,
-                .delete => privilege_bits |= 1 << 3,
-                .all => privilege_bits |= 1 << 4,
+        if (place.kind == .table) {
+            const start = try std.mem.concat(gpa, u8, &.{ "perm:t:", place.name, ":" });
+            for (try self.entriesFrom(gpa, start)) |entry| {
+                try self.tree.delete(try std.mem.concat(gpa, u8, &.{ start, entry.name }));
             }
         }
-
-        // Serialize: [privilege_bits: u8][with_grant_option: u8]
-        var data: [2]u8 = undefined;
-        data[0] = privilege_bits;
-        data[1] = @intFromBool(stmt.with_grant_option);
-
-        // If permission already exists, delete and re-insert (update)
-        const existing = try self.tree.get(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        }
-
-        try self.tree.insert(key, &data);
+        const name = try place.text(gpa);
+        const known = list orelse return self.removeEntry(.permission, name);
+        try self.setEntry(.permission, name, try known.write(gpa));
     }
 
-    /// Revoke permission from a role on an object.
-    pub fn revokePermission(
+    /// The object has another name now, or without one, it is gone.
+    fn movePrivileges(
         self: *Catalog,
-        stmt: ast.RevokeStmt,
+        from: *const privilege.Place,
+        to: ?*const privilege.Place,
     ) !void {
-        const key = try self.makePermissionKey(stmt.object_type, stmt.object_name, stmt.grantee);
-        defer self.allocator.free(key);
-
-        // Simply delete the permission entry
-        // Note: In a real implementation, we'd need to handle partial revocation
-        // (i.e., revoking only some privileges, not all)
-        const existing = try self.tree.get(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        }
-        // If permission doesn't exist, that's fine (no-op)
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const list = try self.privilegesOf(arena.allocator(), from) orelse return;
+        try self.setPrivileges(from, null);
+        if (to) |new| try self.setPrivileges(new, &list);
     }
 
-    /// Check if a role has a specific privilege on an object.
-    pub fn hasPermission(
+    /// For a relation with all of its columns.
+    pub fn movePrivilegesOf(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const from: privilege.Place = .{ .kind = .table, .name = old_name };
+        try self.movePrivileges(&from, if (new_name) |name|
+            &.{ .kind = .table, .name = name }
+        else
+            null);
+        const first: privilege.Place = .{ .kind = .column, .owner = old_name, .name = "" };
+        const start = try std.mem.concat(gpa, u8, &.{ "perm:", try first.text(gpa) });
+        for (try self.entriesAfter(gpa, start)) |entry| {
+            const column = entry.name;
+            const old: privilege.Place = .{ .kind = .column, .owner = old_name, .name = column };
+            try self.movePrivileges(&old, if (new_name) |name|
+                &.{ .kind = .column, .owner = name, .name = column }
+            else
+                null);
+        }
+    }
+
+    pub fn moveColumnPrivileges(
         self: *Catalog,
-        object_type: ast.ObjectType,
-        object_name: []const u8,
-        grantee: []const u8,
-        privilege: ast.Privilege,
-    ) !bool {
-        const key = try self.makePermissionKey(object_type, object_name, grantee);
-        defer self.allocator.free(key);
-
-        const value = try self.tree.get(self.allocator, key);
-        if (value == null) return false;
-        defer self.allocator.free(value.?);
-
-        if (value.?.len < 2) return false;
-
-        const privilege_bits = value.?[0];
-
-        // Check if the requested privilege is granted
-        return switch (privilege) {
-            .select => (privilege_bits & (1 << 0)) != 0,
-            .insert => (privilege_bits & (1 << 1)) != 0,
-            .update => (privilege_bits & (1 << 2)) != 0,
-            .delete => (privilege_bits & (1 << 3)) != 0,
-            .all => (privilege_bits & (1 << 4)) != 0,
-        };
+        old_table: []const u8,
+        old_column: []const u8,
+        new_table: []const u8,
+        new_column: []const u8,
+    ) !void {
+        const from: privilege.Place = .{ .kind = .column, .owner = old_table, .name = old_column };
+        const to: privilege.Place = .{ .kind = .column, .owner = new_table, .name = new_column };
+        try self.movePrivileges(&from, &to);
     }
 };
 
@@ -5318,7 +5118,7 @@ test "Catalog createRole — basic role with defaults" {
     defer info.deinit();
 
     try std.testing.expectEqualStrings("test_user", info.name);
-    try std.testing.expect(info.login); // default LOGIN
+    try std.testing.expect(!info.login); // default NOLOGIN
     try std.testing.expect(!info.superuser); // default NOSUPERUSER
     try std.testing.expect(!info.createdb); // default NOCREATEDB
     try std.testing.expect(!info.createrole); // default NOCREATEROLE
@@ -5868,242 +5668,66 @@ test "Catalog role membership — grant overwrite" {
     try std.testing.expect(has_membership);
 }
 
-test "Catalog grantPermission — basic grant" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
+test "the privileges of an object" {
+    var tc = try TestCatalog.setup(std.testing.allocator);
+    defer tc.teardown(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
 
-    const privileges = [_]ast.Privilege{.select};
-    const stmt = ast.GrantStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "users",
-        .grantee = "alice",
-        .with_grant_option = false,
-    };
+    const table: privilege.Place = .{ .kind = .table, .name = "users" };
+    const column: privilege.Place = .{ .kind = .column, .owner = "users", .name = "a:b" };
+    const other: privilege.Place = .{ .kind = .column, .owner = "users2", .name = "id" };
+    try std.testing.expectEqual(null, try tc.catalog.privilegesOf(gpa, &table));
+    var list: privilege.List = try .initial(gpa, .table, privilege.own_name);
+    try list.give(gpa, "reader", .initOne(.select), false);
+    for ([_]*const privilege.Place{ &table, &column, &other }) |place| {
+        try tc.catalog.setPrivileges(place, &list);
+    }
 
-    try tc.catalog.grantPermission(stmt);
+    try tc.catalog.movePrivilegesOf("users", "people");
+    try std.testing.expectEqual(null, try tc.catalog.privilegesOf(gpa, &table));
+    try std.testing.expectEqual(null, try tc.catalog.privilegesOf(gpa, &column));
+    const new_table: privilege.Place = .{ .kind = .table, .name = "people" };
+    const new_column: privilege.Place = .{ .kind = .column, .owner = "people", .name = "a:b" };
+    for ([_]*const privilege.Place{ &new_table, &new_column, &other }) |place| {
+        const found = (try tc.catalog.privilegesOf(gpa, place)).?;
+        try std.testing.expect(found.isSame(&list));
+    }
 
-    // Check that the permission exists
-    const has_select = try tc.catalog.hasPermission(.table, "users", "alice", .select);
-    try std.testing.expect(has_select);
-
-    // Check that other privileges don't exist
-    const has_insert = try tc.catalog.hasPermission(.table, "users", "alice", .insert);
-    try std.testing.expect(!has_insert);
+    try tc.catalog.movePrivilegesOf("people", null);
+    try std.testing.expectEqual(null, try tc.catalog.privilegesOf(gpa, &new_table));
+    try std.testing.expectEqual(null, try tc.catalog.privilegesOf(gpa, &new_column));
+    try std.testing.expect(try tc.catalog.privilegesOf(gpa, &other) != null);
 }
 
-test "Catalog grantPermission — multiple privileges" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
+test "the privileges that an earlier version has written" {
+    var tc = try TestCatalog.setup(std.testing.allocator);
+    defer tc.teardown(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
 
-    const privileges = [_]ast.Privilege{ .select, .insert, .update };
-    const stmt = ast.GrantStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "orders",
-        .grantee = "bob",
-        .with_grant_option = false,
-    };
+    // Its bits are SELECT, INSERT, UPDATE, DELETE and ALL.
+    try tc.catalog.tree.insert("perm:t:users:reader", "\x03\x01");
+    try tc.catalog.tree.insert("perm:t:users:writer", "\x10\x00");
+    try tc.catalog.tree.insert("perm:t:users2:reader", "\x01\x00");
+    const place: privilege.Place = .{ .kind = .table, .name = "users" };
+    var list = (try tc.catalog.privilegesOf(gpa, &place)).?;
+    const texts = try list.texts(gpa);
+    try std.testing.expectEqual(3, texts.len);
+    try std.testing.expectEqualStrings("silica=arwdDxt/silica", texts[0]);
+    try std.testing.expectEqualStrings("reader=a*r*/silica", texts[1]);
+    try std.testing.expectEqualStrings("writer=arwdDxt/silica", texts[2]);
 
-    try tc.catalog.grantPermission(stmt);
-
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "orders", "bob", .select));
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "orders", "bob", .insert));
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "orders", "bob", .update));
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "orders", "bob", .delete));
+    // From now on, there is one list.
+    list.take("reader", privilege.Kind.table.all(), false);
+    try tc.catalog.setPrivileges(&place, &list);
+    const again = (try tc.catalog.privilegesOf(gpa, &place)).?;
+    try std.testing.expect(again.isSame(&list));
+    try std.testing.expectEqual(null, try tc.catalog.tree.get(gpa, "perm:t:users:reader"));
+    try std.testing.expect(try tc.catalog.tree.get(gpa, "perm:t:users2:reader") != null);
 }
-
-test "Catalog revokePermission — removes permission" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // First, grant permission
-    const grant_privs = [_]ast.Privilege{.select};
-    const grant_stmt = ast.GrantStmt{
-        .privileges = &grant_privs,
-        .object_type = .table,
-        .object_name = "products",
-        .grantee = "charlie",
-        .with_grant_option = false,
-    };
-    try tc.catalog.grantPermission(grant_stmt);
-
-    // Verify it exists
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "products", "charlie", .select));
-
-    // Revoke it
-    const revoke_privs = [_]ast.Privilege{.select};
-    const revoke_stmt = ast.RevokeStmt{
-        .privileges = &revoke_privs,
-        .object_type = .table,
-        .object_name = "products",
-        .grantee = "charlie",
-    };
-    try tc.catalog.revokePermission(revoke_stmt);
-
-    // Verify it no longer exists
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "products", "charlie", .select));
-}
-
-test "Catalog hasPermission — nonexistent permission" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const has_perm = try tc.catalog.hasPermission(.table, "nonexistent", "nobody", .select);
-    try std.testing.expect(!has_perm);
-}
-
-test "Catalog grantPermission — ALL privilege" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const privileges = [_]ast.Privilege{.all};
-    const stmt = ast.GrantStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "admin_table",
-        .grantee = "admin",
-        .with_grant_option = false,
-    };
-
-    try tc.catalog.grantPermission(stmt);
-
-    // ALL privilege should be stored as bit 4
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "admin_table", "admin", .all));
-    // Other privileges should NOT be set (ALL is a separate bit)
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "admin_table", "admin", .select));
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "admin_table", "admin", .insert));
-}
-
-test "Catalog grantPermission — with_grant_option true" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const privileges = [_]ast.Privilege{.select};
-    const stmt = ast.GrantStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "shared_table",
-        .grantee = "delegator",
-        .with_grant_option = true,
-    };
-
-    try tc.catalog.grantPermission(stmt);
-
-    // Verify permission exists (with_grant_option is stored but not checked by hasPermission)
-    try std.testing.expect(
-        try tc.catalog.hasPermission(.table, "shared_table", "delegator", .select),
-    );
-
-    // Verify with_grant_option is stored (retrieve raw data)
-    const key = try tc.catalog.makePermissionKey(.table, "shared_table", "delegator");
-    defer allocator.free(key);
-    const value = try tc.catalog.tree.get(allocator, key);
-    defer if (value) |v| allocator.free(v);
-
-    try std.testing.expect(value != null);
-    try std.testing.expectEqual(@as(usize, 2), value.?.len);
-    try std.testing.expectEqual(@as(u8, 1), value.?[1]); // with_grant_option = true
-}
-
-test "Catalog grantPermission — overwrites existing grant" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // First grant: SELECT only
-    const privs1 = [_]ast.Privilege{.select};
-    const stmt1 = ast.GrantStmt{
-        .privileges = &privs1,
-        .object_type = .table,
-        .object_name = "evolving",
-        .grantee = "user1",
-        .with_grant_option = false,
-    };
-    try tc.catalog.grantPermission(stmt1);
-
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "evolving", "user1", .select));
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "evolving", "user1", .insert));
-
-    // Second grant: SELECT + INSERT (should overwrite)
-    const privs2 = [_]ast.Privilege{ .select, .insert };
-    const stmt2 = ast.GrantStmt{
-        .privileges = &privs2,
-        .object_type = .table,
-        .object_name = "evolving",
-        .grantee = "user1",
-        .with_grant_option = false,
-    };
-    try tc.catalog.grantPermission(stmt2);
-
-    // Both privileges should now exist
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "evolving", "user1", .select));
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "evolving", "user1", .insert));
-}
-
-test "Catalog revokePermission — nonexistent permission no-op" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Revoke permission that was never granted (should not error)
-    const privileges = [_]ast.Privilege{.delete};
-    const stmt = ast.RevokeStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "phantom",
-        .grantee = "ghost",
-    };
-
-    // Should succeed without error
-    try tc.catalog.revokePermission(stmt);
-
-    // Verify no permission exists
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "phantom", "ghost", .delete));
-}
-
-test "Catalog hasPermission — different grantees isolated" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Grant to alice
-    const alice_privs = [_]ast.Privilege{.select};
-    const alice_stmt = ast.GrantStmt{
-        .privileges = &alice_privs,
-        .object_type = .table,
-        .object_name = "data",
-        .grantee = "alice",
-        .with_grant_option = false,
-    };
-    try tc.catalog.grantPermission(alice_stmt);
-
-    // Grant to bob (different privileges)
-    const bob_privs = [_]ast.Privilege{.insert};
-    const bob_stmt = ast.GrantStmt{
-        .privileges = &bob_privs,
-        .object_type = .table,
-        .object_name = "data",
-        .grantee = "bob",
-        .with_grant_option = false,
-    };
-    try tc.catalog.grantPermission(bob_stmt);
-
-    // Verify isolation
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "data", "alice", .select));
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "data", "alice", .insert));
-
-    try std.testing.expect(!try tc.catalog.hasPermission(.table, "data", "bob", .select));
-    try std.testing.expect(try tc.catalog.hasPermission(.table, "data", "bob", .insert));
-}
-
-// ── Statistics Catalog Tests ─────────────────────
 
 test "Catalog createTableStats and getTableStats" {
     const allocator = std.testing.allocator;

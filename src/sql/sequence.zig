@@ -19,6 +19,7 @@ const catalog_mod = @import("catalog.zig");
 const Catalog = catalog_mod.Catalog;
 const ColumnInfo = catalog_mod.ColumnInfo;
 const constraint_mod = @import("constraint.zig");
+const default_privilege = @import("default_privilege.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -148,6 +149,7 @@ fn store(db: *Database, name: []const u8, sequence: *const Sequence) EngineError
 fn remove(db: *Database, name: []const u8, sequence: *const Sequence) EngineError!void {
     db.catalog.removeEntry(.sequence, name) catch |err| return Database.catalogError(err);
     db.catalog.setComment(name, "", "") catch |err| return Database.catalogError(err);
+    db.catalog.movePrivilegesOf(name, null) catch |err| return Database.catalogError(err);
     db.sequences.forget(sequence.id);
 }
 
@@ -489,6 +491,7 @@ pub fn create(
     try apply(db, &sequence, &stmt.options, true);
     if (stmt.options.owner) |owner| try setOwner(db, &sequence, owner);
     try storeAltered(db, stmt.name, &sequence);
+    try default_privilege.apply(db, &.{ .kind = .sequence, .name = stmt.name });
 }
 
 fn setOwner(db: *Database, sequence: *Sequence, owner: Options.Owner) EngineError!void {
@@ -591,6 +594,8 @@ fn rename(
     };
     db.catalog.removeEntry(.sequence, found.name) catch |err| return Database.catalogError(err);
     db.catalog.moveComment(found.name, new_name) catch |err| return Database.catalogError(err);
+    db.catalog.movePrivilegesOf(found.name, new_name) catch |err|
+        return Database.catalogError(err);
     try storeAltered(db, new_name, &found.sequence);
 }
 
@@ -787,6 +792,7 @@ pub fn addToColumn(
     };
     try apply(db, &sequence, &options, true);
     try storeAltered(db, name, &sequence);
+    try default_privilege.apply(db, &.{ .kind = .sequence, .name = name });
     return .{ .identity = if (identity) |own| own.kind else null, .sequence = name };
 }
 

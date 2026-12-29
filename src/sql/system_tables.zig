@@ -127,6 +127,7 @@ pub const Id = enum {
     pg_constraint,
     pg_conversion,
     pg_database,
+    pg_default_acl,
     pg_depend,
     pg_description,
     pg_enum,
@@ -225,6 +226,9 @@ pub const tables = [_]Table{
         \\datistemplate bool, datallowconn bool, datconnlimit int4, datfrozenxid oid,
         \\datminmxid oid, dattablespace oid, datcollate text, datctype text, daticulocale text?,
         \\daticurules text?, datcollversion text?, datacl text[]?
+    ),
+    .of(.pg_default_acl, 826,
+        \\oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype char, defaclacl text[]
     ),
     .of(.pg_depend, 2608,
         \\classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, refobjsubid int4,

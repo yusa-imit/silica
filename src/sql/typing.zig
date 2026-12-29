@@ -2873,6 +2873,7 @@ fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) T
         return if (element.column_type == .array) untyped else element;
     }
     if (is(name, "generate_series")) return seriesType(arguments);
+    if (set_function.find(name)) |own| if (own.types.len > 0) return own.types[column];
     const function = TableFunction.find(name) orelse return untyped;
     return plain(function.columnType(column));
 }
@@ -3188,7 +3189,10 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     // The database
     .{ "current_database", gives(.text) },
     .{ "current_schema", gives(.text) },
+    .{ "current_catalog", gives(.text) },
+    .{ "current_role", gives(.text) },
     .{ "current_user", gives(.text) },
+    .{ "session_user", gives(.text) },
     .{ "gen_random_uuid", gives(.uuid) },
     .{ "num_nonnulls", gives_integer },
     .{ "num_nulls", gives_integer },

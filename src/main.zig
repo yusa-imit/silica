@@ -40,8 +40,12 @@ pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
 pub const schema = @import("sql/schema.zig");
+pub const default_privilege = @import("sql/default_privilege.zig");
+pub const grant = @import("sql/grant.zig");
 pub const keyword = @import("sql/keyword.zig");
 pub const maintenance = @import("sql/maintenance.zig");
+pub const privilege = @import("sql/privilege.zig");
+pub const role = @import("sql/role.zig");
 pub const storage_option = @import("sql/storage_option.zig");
 pub const temporary = @import("sql/temporary.zig");
 pub const materialized_view = @import("sql/materialized_view.zig");
@@ -140,6 +144,7 @@ pub const alter_table = @import("sql/alter_table.zig");
 pub const array_entries = @import("sql/array_entries.zig");
 pub const domain = @import("sql/domain.zig");
 pub const domain_test = @import("sql/domain_test.zig");
+pub const privilege_test = @import("sql/privilege_test.zig");
 pub const domain_type = @import("sql/domain_type.zig");
 pub const enumeration = @import("sql/enumeration.zig");
 pub const enum_type = @import("sql/enum_type.zig");
