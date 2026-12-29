@@ -246,6 +246,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- A chain of `<<`, `>>`, `%` or `<->`, such as `1 << 1 << 1 ...`, took twice the time for each operator, so 40 of them
+  kept the server busy for hours, and nobody could stop the statement. `~~~1` and `(ROW(1, (ROW ...).f2)).f2` did too.
 - **A server of a group could say that an UPDATE had failed that it had committed.** When another server came to
   lead right after the commit of a statement with RETURNING, the client got the SQLSTATE 25006, and might do it
   all again. The same could happen, with 40001, to a commit whose outcome a server had missed, once it got the

@@ -964,6 +964,8 @@ const Typing = struct {
     outer: Scope = .{},
     /// The names that the statement can use besides. Null if it is not one of a function.
     variables: ?*Variables = null,
+    /// The types of the values of each `ROW(...)` that has got its type.
+    row_types: std.AutoHashMapUnmanaged(*const Expr, []const Target) = .empty,
 
     const Cte = struct { name: []const u8, columns: []const Column };
 
@@ -1784,6 +1786,15 @@ const Typing = struct {
         self.giveParameter(expr, wanted);
     }
 
+    /// The type of an expression whose type was `own`, once it stands where a place wants another
+    /// one. That is the type of a parameter which had none. To ask `typeOf` twice would double the
+    /// time for each level of an expression.
+    fn typeWith(self: *Typing, expr: *const Expr, own: Target, wanted: Target) Target {
+        if (isTyped(own) or rewrite.bare(expr).* != .bind_parameter) return own;
+        self.giveParameter(expr, wanted);
+        return withoutLength(wanted);
+    }
+
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
     fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
         if (own.isOtherEnum(column)) return error.EnumsDiffer;
@@ -2042,10 +2053,12 @@ const Typing = struct {
                     if (err == error.OutOfMemory) error.OutOfMemory else null;
             },
             .row_constructor => |values| {
+                const types = self.row_types.get(rewrite.bare(expr)) orelse
+                    try self.typesOf(values, scope);
                 const fields = try arena.alloc(Column, values.len);
-                for (fields, values, 1..) |*field, value, number| field.* = .{
+                for (fields, types, 1..) |*field, own, number| field.* = .{
                     .name = try std.fmt.allocPrint(arena, "f{d}", .{number}),
-                    .type = try self.typeOf(value, scope),
+                    .type = own,
                 };
                 return fields;
             },
@@ -2124,8 +2137,8 @@ const Typing = struct {
                     return plain(.boolean);
                 },
                 .bitwise_not => {
-                    try self.want(unary.operand, scope, integer);
-                    const operand = try self.typeOf(unary.operand, scope);
+                    const own = try self.typeOf(unary.operand, scope);
+                    const operand = self.typeWith(unary.operand, own, integer);
                     return if (operand.column_type == .cidr) plain(.inet) else operand;
                 },
             },
@@ -2133,9 +2146,7 @@ const Typing = struct {
                 return switch (binary.op) {
                     .concat => self.joinType(expr, scope),
                     .left_shift, .right_shift => self.shiftType(expr, scope),
-                    .modulo => try self.trigramType(expr, scope) orelse
-                        self.operatorType(binary.op, binary.left, binary.right, scope),
-                    else => self.operatorType(binary.op, binary.left, binary.right, scope),
+                    else => self.operatorType(expr, scope),
                 };
             },
             .cast => |conversion| {
@@ -2170,11 +2181,7 @@ const Typing = struct {
                 return arrayOf(if (columns.len > 0) columns[0].type else untyped);
             },
             .function_call => |call| {
-                if (try self.trigramType(expr, scope)) |target| return target;
-                if (call.is_operator) if (network_function.signOfFunction(call.name)) |sign| {
-                    const own = try self.networkType(sign, call.args[0], call.args[1], scope);
-                    if (own) |target| return target;
-                };
+                if (call.is_operator) if (try self.signType(expr, scope)) |target| return target;
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
@@ -2209,7 +2216,8 @@ const Typing = struct {
                 return elementOf(array);
             },
             .row_constructor => |values| {
-                _ = try self.typesOf(values, scope);
+                const types = try self.typesOf(values, scope);
+                try self.row_types.put(self.arena.allocator(), expr, types);
                 return plain(.record);
             },
             .record => |record| {
@@ -2322,21 +2330,55 @@ const Typing = struct {
         return plain(joined);
     }
 
-    /// The type of an operator of `pg_trgm`, or null if `expr` is none. `%` and `<->` are such ones
-    /// between texts only.
-    fn trigramType(self: *Typing, expr: *const Expr, scope: *const Scope) Error!?Target {
-        const left, const right, const name = switch (expr.*) {
-            .binary_op => |binary| .{ binary.left, binary.right, "similarity_op" },
-            .function_call => |call| call: {
-                if (!call.is_operator) return null;
-                const name = trigramFunction(call.name) orelse return null;
-                break :call .{ call.args[0], call.args[1], name };
-            },
-            else => unreachable, // SAFETY: the callers have looked.
-        };
+    /// The two sides of an operator.
+    const Sides = struct {
+        left: *const Expr,
+        right: *const Expr,
+        /// The types of the two.
+        a: Target,
+        b: Target,
+    };
+
+    fn sidesOf(
+        self: *Typing,
+        left: *const Expr,
+        right: *const Expr,
+        scope: *const Scope,
+    ) Error!Sides {
         const a = try self.typeOf(left, scope);
         const b = try self.typeOf(right, scope);
-        const has_other_meaning = expr.* == .binary_op or std.mem.eql(u8, name, "similarity_dist");
+        return .{ .left = left, .right = right, .a = a, .b = b };
+    }
+
+    /// The type of an operator that the parser makes a function of, or null if the function gets
+    /// its type as any other one.
+    fn signType(self: *Typing, expr: *const Expr, scope: *const Scope) Error!?Target {
+        const call = expr.function_call;
+        const trigram = trigramFunction(call.name);
+        const network = network_function.signOfFunction(call.name);
+        if (trigram == null and network == null) return null;
+        const sides = try self.sidesOf(call.args[0], call.args[1], scope);
+        const own = if (network) |sign|
+            try self.networkType(sign, &sides)
+        else own: {
+            const has_other_meaning = std.mem.eql(u8, trigram.?, "similarity_dist");
+            break :own try self.trigramType(expr, trigram.?, &sides, has_other_meaning);
+        };
+        if (own) |target| return target;
+        const result = function_results.get(call.name).?;
+        return try self.resultType(call.name, result, call.args, &.{ sides.a, sides.b });
+    }
+
+    /// The type of an operator of `pg_trgm`, or null if `expr` is none. `%` and `<->` are such ones
+    /// between texts only.
+    fn trigramType(
+        self: *Typing,
+        expr: *const Expr,
+        name: []const u8,
+        sides: *const Sides,
+        has_other_meaning: bool,
+    ) Error!?Target {
+        const a, const b = .{ sides.a, sides.b };
         const are_texts = isTextOrOpen(a) and isTextOrOpen(b);
         if (has_other_meaning and !are_texts) return null;
         const arena = self.arena.allocator();
@@ -2346,8 +2388,8 @@ const Typing = struct {
             if (has_other_meaning and !isTyped(a) and !isTyped(b)) return null;
             return self.missingOperator(a, trigram_function.signOf(name).?, b);
         }
-        self.giveParameter(left, plain(.text));
-        self.giveParameter(right, plain(.text));
+        self.giveParameter(sides.left, plain(.text));
+        self.giveParameter(sides.right, plain(.text));
         if (self.source.operators) |list| try list.append(arena, name);
         if (self.shared) |shared| {
             try shared.operators.put(shared.arena, expr, try shared.arena.dupe(u8, own.?));
@@ -2356,22 +2398,19 @@ const Typing = struct {
     }
 
     /// The type of an operator with a network at one side, or null if there is none.
-    fn networkType(
-        self: *Typing,
-        sign: []const u8,
-        left: *const Expr,
-        right: *const Expr,
-        scope: *const Scope,
-    ) Error!?Target {
-        const a = try self.typeOf(left, scope);
-        const b = try self.typeOf(right, scope);
+    fn networkType(self: *Typing, sign: []const u8, sides: *const Sides) Error!?Target {
+        const a, const b = .{ sides.a, sides.b };
         const has_network = network_function.isNetwork(a.column_type) or
             network_function.isNetwork(b.column_type);
+        const is_open = !isTyped(a) and !isTyped(b);
+        if (!has_network and !is_open and std.mem.endsWith(u8, sign, "=")) {
+            return self.missingOperator(a, sign, b);
+        }
         if (!has_network) return null;
         const operator = network_function.Operator.find(sign, a.column_type, b.column_type) orelse
             return self.missingOperator(a, sign, b);
-        try self.give(left, plain(operator.left));
-        try self.give(right, plain(operator.right));
+        try self.give(sides.left, plain(operator.left));
+        try self.give(sides.right, plain(operator.right));
         return plain(operator.result);
     }
 
@@ -2390,12 +2429,11 @@ const Typing = struct {
     /// The type of `left << right` or `left >> right`, which is the one of the left side. It says
     /// which bits there are.
     fn shiftType(self: *Typing, shift: *const Expr, scope: *const Scope) Error!Target {
-        const left = shift.binary_op.left;
+        const sides = try self.sidesOf(shift.binary_op.left, shift.binary_op.right, scope);
         const sign = network_function.signOf(shift.binary_op.op).?;
-        if (try self.networkType(sign, left, shift.binary_op.right, scope)) |target| return target;
-        try self.want(shift.binary_op.right, scope, integer);
-        try self.want(left, scope, integer);
-        const target = withoutLimits(try self.typeOf(left, scope));
+        if (try self.networkType(sign, &sides)) |target| return target;
+        self.giveParameter(sides.right, integer);
+        const target = withoutLimits(self.typeWith(sides.left, sides.a, integer));
         const is_left = shift.binary_op.op == .left_shift;
         const shared = self.shared orelse return target;
         if (target.column_type != .integer) return target;
@@ -2408,17 +2446,19 @@ const Typing = struct {
         return target;
     }
 
-    fn operatorType(
-        self: *Typing,
-        op: ast.BinaryOp,
-        left: *const Expr,
-        right: *const Expr,
-        scope: *const Scope,
-    ) Error!Target {
-        const a = try self.typeOf(left, scope);
-        const b = try self.typeOf(right, scope);
+    fn operatorType(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
+        const op, const left, const right = switch (expr.*) {
+            .binary_op => |binary| .{ binary.op, binary.left, binary.right },
+            else => unreachable, // SAFETY: the caller has looked.
+        };
+        const sides = try self.sidesOf(left, right, scope);
+        const a, const b = .{ sides.a, sides.b };
         if (network_function.signOf(op)) |sign| {
-            if (try self.networkType(sign, left, right, scope)) |target| return target;
+            if (try self.networkType(sign, &sides)) |target| return target;
+        }
+        if (op == .modulo) {
+            const own = try self.trigramType(expr, "similarity_op", &sides, true);
+            if (own) |target| return target;
         }
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
@@ -2709,7 +2749,17 @@ const Typing = struct {
             try self.want(args[1], scope, integer);
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
-        const types = try self.typesOf(args, scope);
+        return self.resultType(lower, result, args, try self.typesOf(args, scope));
+    }
+
+    /// What a function gives for arguments of these types.
+    fn resultType(
+        self: *Typing,
+        lower: []const u8,
+        result: Result,
+        args: []const *const Expr,
+        types: []const Target,
+    ) Error!Target {
         try self.giveArguments(lower, args, types);
         if (self.source.zone_use) |use| {
             const has_zone = for (types) |own| {
