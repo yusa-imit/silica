@@ -636,22 +636,24 @@ pub const Connection = struct {
             return command.writeTag(writer, count, "");
         }
         if (command == .discard and self.db.current_txn == null) self.closeAll(&self.statements);
-        var result = try self.db.execSQL(sql);
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        var described: Database.DescribedRows = .{ .arena = &arena };
+        var result = try self.db.execDescribed(sql, &described);
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
         self.endAborted(command);
 
-        var arena: AstArena = .init(self.allocator);
-        defer arena.deinit();
         var row_count: u64 = 0;
         try self.writeNotices(writer); // The description of the rows would forget them.
         if (command == .explain) {
             row_count = try writeExplanation(arena.allocator(), result.message, writer);
         } else if (result.rows != null) {
-            const description = try self.db.describeResult(&arena, sql, &result);
+            const columns = described.columns orelse
+                (try self.db.describeResult(&arena, sql, &result)).columns;
             row_count = try self.writeTextRows(
                 arena.allocator(),
-                description.columns orelse return error.UnexpectedRows,
+                columns orelse return error.UnexpectedRows,
                 &result,
                 writer,
             );

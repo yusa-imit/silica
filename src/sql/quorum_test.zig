@@ -22,6 +22,8 @@ const Pair = struct {
     term: u64 = 1,
     /// What the next commit comes to instead.
     failure: ?Quorum.Error = null,
+    /// The leader loses the lead right after its next commit.
+    steps_down: bool = false,
     /// How often the leader has asked whether it still leads.
     questions_count: usize = 0,
 
@@ -119,6 +121,11 @@ const Pair = struct {
         }
         applyTo(member.other().first.storage, record.items) catch return error.StorageFailed;
         transaction.commit(io) catch return error.StorageFailed;
+        if (member.pair.steps_down) {
+            member.pair.leader = member.other().index;
+            member.pair.term += 1;
+        }
+        member.pair.steps_down = false;
         return .committed;
     }
 
@@ -261,6 +268,26 @@ test "a SELECT asks the other servers once" {
     held.letGo();
     try std.testing.expectEqual(7, try pair.number(0, "SELECT n FROM t"));
     try std.testing.expectEqual(7, try pair.number(1, "SELECT n FROM t"));
+}
+
+test "a commit gives its rows, though another server leads then" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (n BIGINT)");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    const session = &pair.members[0].session;
+    pair.steps_down = true;
+    // As in the simple protocol
+    const sql = "UPDATE t SET n = n + 1 RETURNING n AS new";
+    var arena: AstArena = .init(gpa);
+    defer arena.deinit();
+    var described: Database.DescribedRows = .{ .arena = &arena };
+    var result = try session.execDescribed(sql, &described);
+    defer result.close(gpa);
+    try std.testing.expectEqual(1, pair.leader);
+    try std.testing.expectEqualStrings("new", described.columns.?[0].name);
+    try expectNumber(&result, 2);
 }
 
 fn expectNumber(result: *engine.QueryResult, expected: i64) !void {
