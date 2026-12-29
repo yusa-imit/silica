@@ -30,6 +30,8 @@ const Format = value_format.Format;
 const copy_stream = @import("copy_stream.zig");
 const wire = @import("wire.zig");
 
+const Footprint = silica.catalog.Footprint;
+
 const log = std.log.scoped(.connection);
 
 /// What Parse has made of a text.
@@ -42,9 +44,39 @@ const Statement = struct {
     parameter_oids: []const i32 = &.{},
     /// Null if the statement gives no rows.
     columns: ?[]const Column = null,
+    basis: ?*Basis = null,
 
     fn deinit(self: *Statement) void {
+        if (self.basis) |basis| basis.release();
         self.arena.deinit();
+    }
+};
+
+/// What the columns of a statement rest on. The statement and its portals share it.
+const Basis = struct {
+    gpa: Allocator,
+    user_count: u32 = 1,
+    /// Owns the footprint.
+    arena: std.heap.ArenaAllocator,
+    footprint: Footprint,
+
+    fn create(gpa: Allocator) error{OutOfMemory}!*Basis {
+        const self = try gpa.create(Basis);
+        self.* = .{ .gpa = gpa, .arena = .init(gpa), .footprint = undefined };
+        self.footprint = .{ .arena = self.arena.allocator() };
+        return self;
+    }
+
+    fn share(self: *Basis) *Basis {
+        self.user_count += 1;
+        return self;
+    }
+
+    fn release(self: *Basis) void {
+        self.user_count -= 1;
+        if (self.user_count > 0) return;
+        self.arena.deinit();
+        self.gpa.destroy(self);
     }
 };
 
@@ -57,6 +89,7 @@ const Portal = struct {
     parameters: []const Value = &.{},
     parameter_types: []const Target = &.{},
     columns: ?[]const Column = null,
+    basis: ?*Basis = null,
     /// The format of each column.
     formats: []const Format = &.{},
     /// Null until the first Execute.
@@ -85,6 +118,7 @@ const Portal = struct {
     };
 
     fn deinit(self: *Portal) void {
+        if (self.basis) |basis| basis.release();
         self.arena.deinit();
     }
 };
@@ -887,7 +921,12 @@ pub const Connection = struct {
         const given = try arena.alloc(Target, given_oids.len);
         for (given, given_oids) |*target, given_oid| target.* = value_format.typeOf(given_oid);
 
-        const description = try self.db.describe(&statement.arena, statement.query, given);
+        assert(statement.basis == null);
+        const basis: *Basis = try .create(self.allocator);
+        statement.basis = basis; // It goes with the statement.
+        const query = statement.query;
+        const footprint = &basis.footprint;
+        const description = try self.db.describeNoting(&statement.arena, query, given, footprint);
         const parameter_oids = try arena.alloc(i32, description.parameters.len);
         for (parameter_oids, description.parameters, 0..) |*to, target, i| {
             const is_given = i < given_oids.len and given_oids[i] != 0;
@@ -965,6 +1004,7 @@ pub const Connection = struct {
             const own_columns = try arena.dupe(Column, columns);
             for (own_columns) |*column| column.name = try arena.dupe(u8, column.name);
             portal.columns = own_columns;
+            if (statement.basis) |basis| portal.basis = basis.share();
             const formats = try arena.alloc(Format, columns.len);
             for (formats, 0..) |*format, i| {
                 format.* = try formatOf(message.result_formats, columns.len, i);
@@ -1151,14 +1191,40 @@ pub const Connection = struct {
         portal: *const Portal,
         prepared: *?silica.engine.PreparedStatement,
     ) !QueryResult {
-        if (portal.parameters.len == 0) return self.db.execSQL(portal.query);
         const query = portal.query;
+        if (portal.basis == null and portal.parameters.len == 0) return self.db.execSQL(query);
         const held = try self.db.hold();
         defer held.letGo();
+        if (portal.basis) |basis| try self.checkColumns(portal, basis);
+        if (portal.parameters.len == 0) return self.db.execSQL(query);
         prepared.* = try self.db.prepareFor(self.allocator, query, portal.parameter_types);
         const statement = &prepared.*.?;
         for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
         return statement.execute();
+    }
+
+    /// The client knows the columns since Parse, and a table can have changed since. A driver that
+    /// hears of it prepares the statement again.
+    fn checkColumns(self: *Connection, portal: *const Portal, basis: *Basis) !void {
+        if (try self.db.isUnchanged(portal.query, &basis.footprint)) return;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        _ = basis.arena.reset(.retain_capacity);
+        basis.footprint = .{ .arena = basis.arena.allocator() };
+        const types = portal.parameter_types;
+        const description =
+            try self.db.describeNoting(&arena, portal.query, types, &basis.footprint);
+        const known = portal.columns.?;
+        const columns = description.columns orelse &.{};
+        const is_same = columns.len == known.len and for (columns, known) |*column, *before| {
+            if (value_format.oidOf(column.type) != value_format.oidOf(before.type)) break false;
+            if (!std.mem.eql(u8, column.name, before.name)) break false;
+        } else true;
+        if (is_same) return;
+        // The footprint is that of the other columns now.
+        basis.footprint.path_key +%= 1;
+        basis.footprint.commit = null;
+        return silica.named_statement.hasChanged(self.db);
     }
 
     fn encodeRows(
@@ -1301,6 +1367,8 @@ fn writeFailure(
     }
     const object = &failure.object;
     const table = silica.schema.split(object.table);
+    // Drivers know by this function of PostgreSQL that they have to prepare a statement again.
+    const is_changed = std.mem.eql(u8, failure.message, silica.named_statement.changed_text);
     const all = [_]wire.ErrorResponse.Field{
         .{ .code = 'S', .value = "ERROR" },
         .{ .code = 'V', .value = "ERROR" },
@@ -1314,6 +1382,7 @@ fn writeFailure(
         .{ .code = 't', .value = table.own },
         .{ .code = 'c', .value = object.column },
         .{ .code = 'n', .value = object.constraint },
+        .{ .code = 'R', .value = if (is_changed) "RevalidateCachedQuery" else "" },
     };
     // Only those that say something.
     var fields: [all.len]wire.ErrorResponse.Field = undefined;

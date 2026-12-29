@@ -498,7 +498,7 @@ fn describeClient(err: anyerror) ?Failure {
         },
         error.UnexpectedRows => .{
             .sqlstate = "0A000",
-            .message = "the columns of the result have changed since the statement was prepared",
+            .message = @import("named_statement.zig").changed_text,
         },
         error.InvalidMessage, error.UnsupportedMessage => .{
             .sqlstate = "08P01",

@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.
 - A parameter gets its type from more places: beside an array, in UNION, in `generate_series` and behind WHEN. The
   server told drivers that it was a text.
+- A prepared statement whose columns are not those any more that the client knows, because a table has changed, is the
+  error of PostgreSQL, `cached plan must not change result type`. pgjdbc, Rails, pgx and asyncpg know it and prepare the
+  statement again. It was one of several other errors, so a program failed after a migration until it connected again.
 - **`JSONPATH`**: `data @? '$.tags[*] ? (@ == "new")'`, `data @@ '$.price > 10'`, `jsonb_path_query` and the others,
   with everything that the language has in PostgreSQL 16. GIN indexes on JSONB find the rows for `@?` and `@@`.
   `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read the same language, and `JSON_QUERY` gives a JSONB.

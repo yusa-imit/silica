@@ -1579,3 +1579,66 @@ test "EXECUTE has the tag and the rows of its statement" {
         \\=> E 26000 ; Z I
     );
 }
+
+test "a prepared statement whose columns have changed is an error that drivers know" {
+    try expectTranscript(
+        \\Q CREATE TABLE ch (a INT, b TEXT); INSERT INTO ch VALUES (1, 'x')
+        \\=> C CREATE TABLE ; C INSERT 0 1 ; Z I
+        \\P s~SELECT a FROM ch~
+        \\P all~SELECT * FROM ch WHERE a = $1~
+        \\P add~INSERT INTO ch VALUES ($1, $2) RETURNING a~
+        \\P count~SELECT count(*) FROM ch~
+        \\B ~s~~~
+        \\E
+        \\S
+        \\=> 1 ; 1 ; 1 ; 1 ; 2 ; D 1 ; C SELECT 1 ; Z I
+        \\Q ALTER TABLE ch ADD COLUMN c INT
+        \\=> C ALTER TABLE ; Z I
+        \\B ~s~~~
+        \\E
+        \\S
+        \\=> 2 ; D 1 ; C SELECT 1 ; Z I
+        \\B ~all~~1~
+        \\E
+        \\S
+        \\=> 2 ; E 0A000 ; Z I
+        \\B ~add~~2,y~
+        \\E
+        \\S
+        \\=> 2 ; D 2 ; C INSERT 0 1 ; Z I
+        \\Q ALTER TABLE ch ALTER COLUMN a TYPE BIGINT
+        \\=> C ALTER TABLE ; Z I
+        \\B ~s~~~
+        \\E
+        \\S
+        \\=> 2 ; E 0A000 ; Z I
+        \\B ~add~~3,z~
+        \\E
+        \\S
+        \\=> 2 ; E 0A000 ; Z I
+        \\B ~count~~~
+        \\E
+        \\S
+        \\=> 2 ; D 2 ; C SELECT 1 ; Z I
+        \\Q ALTER TABLE ch DROP COLUMN c; ALTER TABLE ch ALTER COLUMN a TYPE INT
+        \\=> C ALTER TABLE ; C ALTER TABLE ; Z I
+        \\B ~s~~~
+        \\E
+        \\B ~all~~2~
+        \\E
+        \\S
+        \\=> 2 ; D 1 ; D 2 ; C SELECT 2 ; 2 ; D 2|y ; C SELECT 1 ; Z I
+        \\Q BEGIN; ALTER TABLE ch RENAME COLUMN a TO z
+        \\=> C BEGIN ; C ALTER TABLE ; Z T
+        \\B ~all~~2~
+        \\E
+        \\S
+        \\=> 2 ; E 42703 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\B ~all~~2~
+        \\E
+        \\S
+        \\=> 2 ; D 2|y ; C SELECT 1 ; Z I
+    );
+}
