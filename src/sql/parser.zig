@@ -7711,7 +7711,6 @@ pub const Parser = struct {
             .kw_glob,
             .kw_similar,
             => precedence.membership,
-            .identifier => if (self.peekOverlaps()) precedence.membership else 0,
             .concat, .bitwise_and, .bitwise_or, .bitwise_xor => precedence.other,
             .left_shift, .right_shift => precedence.other,
             .bitwise_not,
@@ -7730,7 +7729,12 @@ pub const Parser = struct {
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by, .trigram_operator => precedence.other,
             .power => precedence.power,
-            else => if (self.wordsAhead(&at_time_zone, 0)) precedence.zone else 0,
+            else => if (self.wordsAhead(&at_time_zone, 0))
+                precedence.zone
+            else if (self.peekOverlaps())
+                precedence.membership
+            else
+                0,
         };
     }
 
