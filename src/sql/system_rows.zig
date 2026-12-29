@@ -672,17 +672,25 @@ const Rows = struct {
 
     // ── Comments ──
 
+    fn addColumnComments(self: *Rows, relation: *const Relation, columns: anytype) !void {
+        for (columns, 1..) |*column, number| {
+            const own_catalog = &self.snapshot.catalog;
+            const found = try own_catalog.getComment(self.arena, relation.name, column.name);
+            const own = found orelse continue;
+            try self.addDescription(.pg_class, relation.number, number, own);
+        }
+    }
+
     fn addDescriptions(self: *Rows) !void {
         const own_catalog = &self.snapshot.catalog;
         for (self.snapshot.relations.values()) |*relation| {
             if (relation.kind == .system or relation.kind == .system_view) continue;
             const text = try own_catalog.getComment(self.arena, relation.name, "");
             if (text) |own| try self.addDescription(.pg_class, relation.number, 0, own);
-            if (relation.kind != .table) continue;
-            for (relation.kind.table.columns, 1..) |*column, number| {
-                const found = try own_catalog.getComment(self.arena, relation.name, column.name);
-                const own = found orelse continue;
-                try self.addDescription(.pg_class, relation.number, number, own);
+            switch (relation.kind) {
+                .table => |table| try self.addColumnComments(relation, table.columns),
+                .view => |view| try self.addColumnComments(relation, view.columns),
+                else => {},
             }
         }
         for (try own_catalog.listEntries(self.arena, .comment)) |entry| {

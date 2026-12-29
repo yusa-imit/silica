@@ -20,6 +20,7 @@ const sequence_text = @import("sequence_text.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
+const view_text = @import("view_text.zig");
 const system_catalog = @import("system_catalog.zig");
 const Relation = system_catalog.Relation;
 const Snapshot = system_catalog.Snapshot;
@@ -425,35 +426,8 @@ fn writePart(out: *Writer, index: Relation.Index, i: usize, is_pretty: bool) Wri
 
 // ── Views and functions ──
 
-/// The query of a view, out of the statement that has made it.
 pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Error!void {
-    var tokens: tokenizer.Tokenizer = .init(info.sql);
-    var depth: u32 = 0;
-    const start = while (true) {
-        const token = tokens.next();
-        switch (token.type) {
-            .eof => break 0, // An early version kept only the query.
-            .left_paren => depth += 1,
-            .right_paren => depth -|= 1,
-            .kw_as => if (depth == 0) break token.start + token.len,
-            .kw_select => if (depth == 0) break token.start,
-            else => {},
-        }
-    };
-    // `WITH CHECK OPTION` is not a part of the query.
-    var end = info.sql.len;
-    while (true) {
-        const token = tokens.next();
-        if (token.type == .eof) break;
-        if (token.type == .semicolon) end = @min(end, token.start);
-        if (token.type != .kw_with or info.check_option == 0) continue;
-        var ahead = tokens;
-        const next = ahead.next().lexeme(info.sql);
-        for ([_][]const u8{ "local", "cascaded", "check" }) |word| {
-            if (std.ascii.eqlIgnoreCase(next, word)) end = @min(end, token.start);
-        }
-    }
-    try writeQuery(out, info.sql[start..end]);
+    try writeQuery(out, view_text.queryOf(info.sql, info.check_option));
 }
 
 /// The query of a view, as `pg_get_viewdef` gives it.

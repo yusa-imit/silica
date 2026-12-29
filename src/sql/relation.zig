@@ -18,6 +18,8 @@ const schema = @import("schema.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
+const typing = @import("typing.zig");
+const view_text = @import("view_text.zig");
 const with_query = @import("with_query.zig");
 
 pub const Kind = enum { table, view, @"materialized view", index, sequence };
@@ -126,10 +128,7 @@ pub fn drop(
     try going.addDependents();
     const reasons = going.reasons.items;
     if (reasons.len > 0 and !stmt.cascade) return going.refuse(kind, stmt);
-    for (reasons) |reason| {
-        const what = reason[0..std.mem.findLast(u8, reason, " depends on ").?];
-        try notice.tellCascade(db, what);
-    }
+    try going.tell();
     try going.drop(stmt.cascade);
 }
 
@@ -145,6 +144,48 @@ pub fn dropViews(
         _ = try going.add(if (kind == .view) &going.views else &going.tables, name);
     }
     try going.addDependents();
+    try going.drop(true);
+}
+
+/// Drops what needs a column of a table for a CASCADE, or says that something does: the views that
+/// read it, and foreign keys.
+pub fn dropUsersOf(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: []const u8,
+    column: []const u8,
+    foreign_keys: []const foreign_key.Needing,
+    cascade: bool,
+) EngineError!void {
+    const readers = try view_text.readersOf(db, arena, table, column, .its_place);
+    if (readers.len + foreign_keys.len == 0) return;
+    const gpa = arena.allocator();
+    var going: Going = .{ .db = db, .arena = arena };
+    try going.foreign_keys.appendSlice(gpa, foreign_keys);
+    const what = try std.fmt.allocPrint(gpa, "column {s} of table {f}", .{
+        column,
+        schema.shown(table),
+    });
+    for (foreign_keys) |key| {
+        const args = .{ key.constraint, schema.shown(key.table), what };
+        try going.addReason("constraint {s} on table {f} depends on {s}", args);
+    }
+    const all_views = try viewsOf(db, arena);
+    for (readers) |*view| {
+        const names = if (view.kind == .view) &going.views else &going.tables;
+        if (!try going.add(names, view.name)) continue;
+        const args = .{ view.kind, schema.shown(view.name), what };
+        try going.addReason("{t} {f} depends on {s}", args);
+        if (view.kind != .view) try going.addFunctions(view.name);
+        try going.addReaders(all_views, view.name);
+    }
+    if (!cascade) {
+        const text = "cannot drop {s}" ++ others_depend ++ "it";
+        const err = db.fail(EngineError.DependentObjects, column, text, .{what});
+        try explain(db, gpa, going.reasons.items);
+        return err;
+    }
+    try going.tell();
     try going.drop(true);
 }
 
@@ -247,6 +288,13 @@ const Going = struct {
         }
     }
 
+    fn tell(self: *Going) EngineError!void {
+        for (self.reasons.items) |reason| {
+            const what = reason[0..std.mem.findLast(u8, reason, " depends on ").?];
+            try notice.tellCascade(self.db, what);
+        }
+    }
+
     fn refuse(self: *Going, kind: Kind, stmt: *const ast.DropStmt) EngineError {
         const db = self.db;
         const name = stmt.names[0];
@@ -294,7 +342,7 @@ pub const View = struct {
     /// Null if nobody can read it. Such a view depends on nothing.
     query: ?*const ast.SelectStmt,
 
-    fn reads(self: *const View, name: []const u8) bool {
+    pub fn reads(self: *const View, name: []const u8) bool {
         return if (self.query) |query| with_query.readsTable(query, name) else false;
     }
 };
@@ -354,16 +402,13 @@ const ViewOrder = struct {
     }
 };
 
-/// A view that reads the table or the view, or null if there is none.
-pub fn readerOf(
-    db: *Database,
-    arena: *ast.AstArena,
-    name: []const u8,
-) EngineError!?[]const u8 {
-    for (try viewsOf(db, arena)) |*view| {
-        if (view.reads(name)) return view.name;
-    }
-    return null;
+/// Triggers and policies name their table, which would lose its rules with another name.
+pub fn checkRules(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
+    const has_rules = db.catalog.hasRules(arena, name) catch |err|
+        return Database.catalogError(err);
+    if (!has_rules) return;
+    const text = "\"{s}\" has a trigger or a policy, drop them first";
+    return db.refuse("2BP01", "", text, .{name});
 }
 
 pub const others_depend = " because other objects depend on ";
@@ -593,9 +638,26 @@ fn commentOnColumn(
     column: []const u8,
     text: []const u8,
 ) EngineError!void {
+    if (try kindOf(db, name) == .view) return commentOnViewColumn(db, name, column, text);
     const table = try db.openTable(name);
     defer table.deinit(db.allocator);
     const place = table.columnIndex(column) orelse return db.noColumn(name, column);
     db.catalog.setComment(name, table.columns[place].name, text) catch |err|
         return Database.catalogError(err);
+}
+
+fn commentOnViewColumn(
+    db: *Database,
+    name: []const u8,
+    wanted: []const u8,
+    text: []const u8,
+) EngineError!void {
+    var arena: ast.AstArena = .init(db.allocator);
+    defer arena.deinit();
+    const columns = typing.columnsOfView(&arena, db.typeSource(), name) catch |err|
+        return db.typingError(err);
+    const column = for (columns) |*column| {
+        if (std.ascii.eqlIgnoreCase(column.name, wanted)) break column;
+    } else return db.noColumn(name, wanted);
+    db.catalog.setComment(name, column.name, text) catch |err| return Database.catalogError(err);
 }

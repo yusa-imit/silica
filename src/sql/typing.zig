@@ -49,6 +49,54 @@ pub const Column = struct {
     is_not_null: bool = false,
     /// Those of the rows that a column has, if they are known.
     fields: ?[]const Column = null,
+    /// Only for a column that a table or a view has itself.
+    origin: ?Origin = null,
+    /// Only for one that two tables share, if somebody wants to know what the statement reads.
+    sides: ?*const Sides = null,
+
+    pub const Sides = struct { left: Column, right: Column, join: ast.JoinType };
+};
+
+/// A column by its names in the catalog.
+pub const Origin = struct {
+    table: []const u8,
+    column: []const u8,
+    /// Whether the query calls it something else, as in `FROM t AS q (a, b)`.
+    has_other_name: bool = false,
+};
+
+/// What a query reads, for the text of a view. Its slices are those of the statement.
+pub const Uses = struct {
+    names: std.ArrayList(Name) = .empty,
+    stars: std.ArrayList(Star) = .empty,
+    tables: std.ArrayList([]const u8) = .empty,
+    /// The columns that USING and NATURAL join by.
+    shared: std.ArrayList(Origin) = .empty,
+    naturals: std.ArrayList(Natural) = .empty,
+    /// Those that `FROM t AS q (a, b)` gives other names, by their places.
+    counted: std.ArrayList(Origin) = .empty,
+
+    /// The name of a column in an expression.
+    pub const Name = struct {
+        name: *const Expr,
+        /// Null if it is the name of something else, such as an output of a query.
+        origin: ?Origin,
+        /// What has to stand before the name, if nothing does: without it, the name could mean
+        /// something else once another table of the query gets a column.
+        prefix: ?[]const u8,
+    };
+
+    /// The columns by which NATURAL JOIN joins a table.
+    pub const Natural = struct { table: *const ast.TableRef, columns: []const Column };
+
+    /// The columns that a star stands for.
+    pub const Star = struct {
+        items: []const ast.ResultColumn,
+        place: usize,
+        columns: []const Column,
+        /// Whether the names of the columns need their tables before them.
+        needs_prefix: bool,
+    };
 };
 
 pub const Description = struct {
@@ -112,6 +160,8 @@ pub const Source = struct {
     wrong_label: *?WrongLabel,
     /// Gets what the time zone of the session does, if somebody wants to know it.
     zone_use: ?*ZoneUse = null,
+    /// Gets what the statement reads, if somebody wants to know it.
+    uses: ?*Uses = null,
 };
 
 /// What an expression has to do with the time zone of the session.
@@ -324,6 +374,25 @@ pub fn noteZones(
 pub fn noteZonesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!void {
     var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
     _ = try typing.statement(stmt);
+}
+
+/// Notes what a query reads, and gives its columns.
+pub fn usesOf(
+    arena: *ast.AstArena,
+    source: Source,
+    stmt: ast.Stmt,
+    uses: *Uses,
+) Error![]const Column {
+    var own = source;
+    own.uses = uses;
+    var typing: Typing = .{ .arena = arena, .source = own, .parameters = &.{} };
+    return try typing.statement(stmt) orelse &.{};
+}
+
+/// Whether a statement can have the name before that of a column. The parser makes names such as
+/// `*VALUES*` for what has none.
+pub fn isTableName(name: []const u8) bool {
+    return name.len > 0 and std.mem.findScalar(u8, name, '*') == null and !Parser.isUnnamed(name);
 }
 
 /// Finds the names of tables that stand for a row, and queries, which can have some.
@@ -817,6 +886,15 @@ const Scope = struct {
         return if (self.columnNamed(name)) |found| found.type else null;
     }
 
+    /// Whether a name can mean a column of more than one table.
+    fn hasMoreThan(self: *const Scope, table: []const u8) bool {
+        var scope: ?*const Scope = self;
+        while (scope) |inner| : (scope = inner.outer) {
+            for (inner.columns) |*own| if (!std.mem.eql(u8, own.table, table)) return true;
+        }
+        return false;
+    }
+
     fn columnNamed(self: *const Scope, name: ast.Name) ?*const Column {
         var scope: ?*const Scope = self;
         while (scope) |inner| : (scope = inner.outer) {
@@ -1048,7 +1126,9 @@ const Typing = struct {
         for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
             try self.want(condition orelse continue, &scope, plain(.boolean));
         }
-        for (stmt.distinct_on) |key| _ = try self.typeOf(key, &scope);
+        for (stmt.distinct_on) |key| {
+            if (!try self.noteOutput(key, stmt.columns)) _ = try self.typeOf(key, &scope);
+        }
         try self.keyTypes(stmt.group_by, stmt.columns, &scope);
         if (stmt.group_by_spec) |spec| switch (spec.*) {
             .regular, .rollup, .cube => |keys| _ = try self.typesOf(keys, &scope),
@@ -1060,7 +1140,10 @@ const Typing = struct {
             _ = try self.typesOf(window.partition_by, &scope);
             for (window.order_by) |item| _ = try self.typeOf(item.expr, &scope);
         }
-        for (stmt.order_by) |item| try self.keyTypes(&.{item.expr}, stmt.columns, &scope);
+        for (stmt.order_by) |item| {
+            if (try self.noteOutput(item.expr, stmt.columns)) continue;
+            try self.keyTypes(&.{item.expr}, stmt.columns, &scope);
+        }
         for ([_]?*const Expr{ stmt.limit, stmt.offset }) |count| {
             try self.want(count orelse continue, &scope, bigint);
         }
@@ -1083,14 +1166,33 @@ const Typing = struct {
         scope: *const Scope,
     ) Error!void {
         for (keys) |key| {
-            const is_output = self.variables != null and for (items) |item| {
-                if (key.* != .column_ref or key.column_ref.prefix != null) break false;
-                if (item != .expr) continue;
-                const name = item.expr.alias orelse ast.outputName(item.expr.value);
-                if (std.ascii.eqlIgnoreCase(name, key.column_ref.name)) break true;
-            } else false;
+            const is_output = self.variables != null and isOutput(key, items);
             if (!is_output) _ = try self.typeOf(key, scope);
         }
+    }
+
+    /// Whether the key is the name of an output of the query, which comes before the name of a
+    /// column in ORDER BY.
+    fn isOutput(key: *const Expr, items: []const ast.ResultColumn) bool {
+        if (key.* != .column_ref or key.column_ref.prefix != null) return false;
+        return for (items) |item| {
+            if (item != .expr) continue;
+            const name = item.expr.alias orelse ast.outputName(item.expr.value);
+            if (std.ascii.eqlIgnoreCase(name, key.column_ref.name)) break true;
+        } else false;
+    }
+
+    /// Whether the key is the name of an output, and somebody wants to know what the names are.
+    fn noteOutput(
+        self: *Typing,
+        key: *const Expr,
+        items: []const ast.ResultColumn,
+    ) Error!bool {
+        const uses = self.source.uses orelse return false;
+        if (!isOutput(key, items)) return false;
+        const use: Uses.Name = .{ .name = key, .origin = null, .prefix = null };
+        try uses.names.append(self.arena.allocator(), use);
+        return true;
     }
 
     fn addWith(self: *Typing, with: *const ast.With, outer: *const Scope) Error!void {
@@ -1174,6 +1276,7 @@ const Typing = struct {
     ) Error![]const Column {
         const arena = self.arena.allocator();
         var columns: std.ArrayList(Column) = .empty;
+        if (self.source.uses) |uses| try self.noteStars(uses, items, scope);
         for (items) |item| switch (item) {
             .all_columns => for (scope.columns) |column| {
                 if (column.is_shared) continue;
@@ -1206,6 +1309,35 @@ const Typing = struct {
         return columns.items;
     }
 
+    fn noteStars(
+        self: *Typing,
+        uses: *Uses,
+        items: []const ast.ResultColumn,
+        scope: *const Scope,
+    ) Error!void {
+        const arena = self.arena.allocator();
+        for (items, 0..) |item, place| {
+            var columns: std.ArrayList(Column) = .empty;
+            for (scope.columns) |column| switch (item) {
+                .all_columns => if (!column.is_shared) try columns.append(arena, column),
+                .table_all_columns => |table| {
+                    if (std.mem.eql(u8, table, column.table)) try columns.append(arena, column);
+                },
+                .expr => break,
+            };
+            if (item == .expr) continue;
+            const needs_prefix = for (columns.items) |*column| {
+                if (scope.hasMoreThan(column.table)) break true;
+            } else false;
+            try uses.stars.append(arena, .{
+                .items = items,
+                .place = place,
+                .columns = columns.items,
+                .needs_prefix = needs_prefix,
+            });
+        }
+    }
+
     // ── Tables ──
 
     /// The columns of tables that are joined. `outer` has the tables before them. `query_outer` is
@@ -1227,10 +1359,16 @@ const Typing = struct {
             const columns = try self.optional(own, type_ == .left or type_ == .full);
             const is_optional = type_ == .right or type_ == .full;
             scope.columns = try self.optional(scope.columns, is_optional);
+            const both_count = scope.columns.len + columns.len;
             scope.columns = if (join.using) |using|
-                try self.shareColumns(using, scope.columns, columns)
+                try self.shareColumns(using, type_, scope.columns, columns)
             else
                 try std.mem.concat(arena, Column, &.{ scope.columns, columns });
+            const is_natural = if (join.using) |using| using.columns == null else false;
+            if (is_natural) if (self.source.uses) |uses| {
+                const shared = scope.columns[0 .. scope.columns.len - both_count];
+                try uses.naturals.append(arena, .{ .table = join.table, .columns = shared });
+            };
             if (join.on_condition) |condition| try self.want(condition, &scope, plain(.boolean));
         }
         return scope.columns;
@@ -1251,6 +1389,7 @@ const Typing = struct {
     fn shareColumns(
         self: *Typing,
         using: ast.Using,
+        join: ast.JoinType,
         left: []const Column,
         right: []const Column,
     ) Error![]const Column {
@@ -1263,12 +1402,12 @@ const Typing = struct {
                 // The analyzer refuses a name that a side does not have.
                 const a = findShown(own_left, name) orelse continue;
                 const b = findShown(own_right, name) orelse continue;
-                try shared.append(arena, share(using, a, b));
+                try shared.append(arena, try self.share(using, join, a, b));
             }
         } else for (own_left) |*a| {
             if (a.is_shared) continue;
             const b = findShown(own_right, a.name) orelse continue;
-            try shared.append(arena, share(using, a, b));
+            try shared.append(arena, try self.share(using, join, a, b));
         }
         return std.mem.concat(arena, Column, &.{ shared.items, own_left, own_right });
     }
@@ -1279,14 +1418,29 @@ const Typing = struct {
         } else null;
     }
 
-    fn share(using: ast.Using, left: *Column, right: *Column) Column {
-        left.is_shared = true;
-        right.is_shared = true;
-        return .{
+    fn share(
+        self: *Typing,
+        using: ast.Using,
+        join: ast.JoinType,
+        left: *Column,
+        right: *Column,
+    ) Error!Column {
+        var shared: Column = .{
             .table = using.alias orelse "",
             .name = left.name,
             .type = common(left.type, right.type),
         };
+        if (self.source.uses) |uses| {
+            const sides: Column.Sides = .{ .left = left.*, .right = right.*, .join = join };
+            shared.sides = try self.arena.create(Column.Sides, sides);
+            for ([_]*const Column{ left, right }) |column| {
+                const origin = column.origin orelse continue;
+                try uses.shared.append(self.arena.allocator(), origin);
+            }
+        }
+        left.is_shared = true;
+        right.is_shared = true;
+        return shared;
     }
 
     /// `scope` has the tables before this one, which a LATERAL query and a function can read. Other
@@ -1327,6 +1481,11 @@ const Typing = struct {
             },
             .subquery => |subquery| {
                 const outer = if (subquery.is_lateral) scope else query_outer;
+                if (subquery.is_table) if (self.source.uses) |uses| {
+                    const table = subquery.select.from.?;
+                    const columns = try self.columnsIn(table, scope, query_outer);
+                    return self.renamedTable(uses, columns, subquery.alias, subquery.column_names);
+                };
                 const columns = try self.query(subquery.select, outer);
                 return self.withTable(columns, subquery.alias, subquery.column_names);
             },
@@ -1360,6 +1519,25 @@ const Typing = struct {
         }
     }
 
+    /// As `withTable`, for a table. The columns still are those of the table.
+    fn renamedTable(
+        self: *Typing,
+        uses: *Uses,
+        columns: []const Column,
+        alias: []const u8,
+        names: []const []const u8,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        const result = try arena.dupe(Column, try self.withTable(columns, alias, names));
+        for (result, columns, 0..) |*column, *own, i| {
+            var origin = own.origin orelse continue;
+            origin.has_other_name = i < names.len;
+            column.origin = origin;
+            if (i < names.len) try uses.counted.append(arena, origin);
+        }
+        return result;
+    }
+
     fn withTable(
         self: *Typing,
         columns: []const Column,
@@ -1369,6 +1547,7 @@ const Typing = struct {
         const result = try self.arena.allocator().dupe(Column, columns);
         for (result, 0..) |*column, i| {
             column.table = table;
+            column.origin = null;
             column.is_not_null = false;
             if (i < names.len) column.name = names[i];
         }
@@ -1379,8 +1558,9 @@ const Typing = struct {
         const arena = self.arena.allocator();
         const info = self.source.catalog.getTable(name) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (try self.viewColumns(name)) |columns| {
-                return self.withTable(columns, alias orelse name, &.{});
+            if (try self.viewColumns(name)) |found| {
+                const columns = try self.withTable(found, alias orelse name, &.{});
+                return self.withOrigin(columns, name);
             }
             const table = system_tables.find(name) orelse return &.{};
             const columns = try arena.alloc(Column, table.columns.len);
@@ -1397,7 +1577,17 @@ const Typing = struct {
             .type = .ofColumn(column),
             .is_not_null = column.flags.not_null,
         };
-        return columns;
+        return self.withOrigin(columns, name);
+    }
+
+    /// Notes that the statement reads the table or the view.
+    fn withOrigin(self: *Typing, columns: []const Column, table: []const u8) Error![]const Column {
+        const uses = self.source.uses orelse return columns;
+        const arena = self.arena.allocator();
+        try uses.tables.append(arena, table);
+        const result = try arena.dupe(Column, columns);
+        for (result) |*column| column.origin = .{ .table = table, .column = column.name };
+        return result;
     }
 
     fn viewColumns(self: *Typing, name: []const u8) Error!?[]const Column {
@@ -1420,9 +1610,11 @@ const Typing = struct {
             else => return null,
         };
         // A view sees neither the WITH queries nor the parameters of the statement.
+        var own_source = self.source;
+        own_source.uses = null;
         var inside: Typing = .{
             .arena = self.arena,
-            .source = self.source,
+            .source = own_source,
             .parameters = &.{},
             .view_depth = self.view_depth + 1,
         };
@@ -1698,6 +1890,7 @@ const Typing = struct {
         scope: *const Scope,
     ) Error!Target {
         const column = scope.lookUp(name);
+        if (self.source.uses) |uses| try self.noteName(uses, expr, name, scope);
         const variables = self.variables orelse
             return column orelse self.rowType(expr, name, scope);
         const place = variables.find(name) orelse
@@ -1712,6 +1905,23 @@ const Typing = struct {
         };
         try variables.uses.put(variables.arena, expr, place);
         return variables.items[place].type;
+    }
+
+    fn noteName(
+        self: *Typing,
+        uses: *Uses,
+        expr: *const Expr,
+        name: ast.Name,
+        scope: *const Scope,
+    ) Error!void {
+        var use: Uses.Name = .{ .name = expr, .origin = null, .prefix = null };
+        if (scope.columnNamed(name)) |column| {
+            const is_clear = name.prefix != null or !isTableName(column.table) or
+                !scope.hasMoreThan(column.table);
+            use.origin = column.origin;
+            if (!is_clear) use.prefix = column.table;
+        }
+        try uses.names.append(self.arena.allocator(), use);
     }
 
     /// `u` and `u.*` are a whole row of `FROM users u`, if no column has the name.

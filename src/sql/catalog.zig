@@ -1502,7 +1502,7 @@ pub const Catalog = struct {
         return key;
     }
 
-    /// Store a view definition. The SQL text is stored as the value.
+    /// Store a view definition. `sql` is its query, see `view_text.queryOf`.
     pub fn createView(
         self: *Catalog,
         name: []const u8,
@@ -1561,11 +1561,40 @@ pub const Catalog = struct {
         try self.tree.insert(key, value);
     }
 
+    /// Gives a view another name, which must be free.
+    pub fn renameView(self: *Catalog, old_name: []const u8, new_name: []const u8) !void {
+        const view = try self.getView(old_name);
+        defer view.deinit();
+        const names = view.column_names;
+        try self.createView(new_name, view.sql, false, false, names, view.check_option);
+        try self.removeEntry(.view, old_name);
+        try self.moveViewComments(old_name, new_name);
+        try self.movePermissions(old_name, new_name);
+    }
+
+    /// Moves the comments of a view and its columns, or drops them.
+    fn moveViewComments(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const start = try std.mem.concat(gpa, u8, &.{ "comment:", old_name, ":" });
+        for (try self.entriesFrom(gpa, start)) |entry| {
+            try self.setComment(old_name, entry.name, "");
+            if (new_name) |name| try self.setComment(name, entry.name, entry.value);
+        }
+    }
+
+    pub fn renameViewColumns(self: *Catalog, name: []const u8, columns: []const []const u8) !void {
+        const view = try self.getView(name);
+        defer view.deinit();
+        try self.createView(name, view.sql, true, false, columns, view.check_option);
+    }
+
     pub fn dropView(self: *Catalog, name: []const u8) !void {
         if (!try self.viewExists(name)) return CatalogError.ViewNotFound;
         // Another view with this name must not take over anything.
         try self.dropTriggersOf(name);
-        try self.setComment(name, "", "");
+        try self.moveViewComments(name, null);
         try self.movePermissions(name, null);
         try self.removeEntry(.view, name);
     }
@@ -3190,24 +3219,27 @@ pub const Catalog = struct {
     }
 
     /// What GRANT has given for a table or a view goes with it. Without a new name, it is gone.
+    /// The entries of one relation, whose keys begin with `start`, by the rests of their keys.
+    fn entriesFrom(self: *Catalog, arena: Allocator, start: []const u8) ![]const Entry {
+        var entries: std.ArrayList(Entry) = .empty;
+        var cursor: Cursor = .init(arena, &self.tree);
+        defer cursor.deinit();
+        try cursor.seek(start);
+        while (try cursor.next()) |entry| {
+            const rest = std.mem.cutPrefix(u8, entry.key, start) orelse break;
+            // Otherwise, it can be one of a relation whose name has a colon.
+            if (std.mem.findScalar(u8, rest, ':') != null) continue;
+            try entries.append(arena, .{ .name = rest, .value = entry.value });
+        }
+        return entries.items;
+    }
+
     fn movePermissions(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
         const start = try std.mem.concat(gpa, u8, &.{ "perm:t:", old_name, ":" });
-        var entries: std.ArrayList(Entry) = .empty;
-        {
-            var cursor: Cursor = .init(gpa, &self.tree);
-            defer cursor.deinit();
-            try cursor.seek(start);
-            while (try cursor.next()) |entry| {
-                const grantee = std.mem.cutPrefix(u8, entry.key, start) orelse break;
-                // Otherwise, it can be one of a table whose name has a colon.
-                if (std.mem.findScalar(u8, grantee, ':') != null) continue;
-                try entries.append(gpa, .{ .name = grantee, .value = entry.value });
-            }
-        }
-        for (entries.items) |entry| {
+        for (try self.entriesFrom(gpa, start)) |entry| {
             try self.tree.delete(try std.mem.concat(gpa, u8, &.{ start, entry.name }));
             const name = new_name orelse continue;
             const key = try std.mem.concat(gpa, u8, &.{ "perm:t:", name, ":", entry.name });

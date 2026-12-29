@@ -146,14 +146,15 @@ pub fn checkUse(db: *Database, table: *const TableInfo, use: Use) EngineError!vo
             .reference => "referenced relation \"{s}\" is not a table",
         }, .{schema.ownName(name)}),
     };
-    if (use == .merge or use == .trigger) explain(db);
+    if (use == .merge or use == .trigger) explain(db, .@"materialized view");
     return err;
 }
 
-/// Refuses an action of ALTER TABLE that is not for all relations.
+/// Refuses an action of ALTER TABLE that is not for views of any kind.
 pub fn checkAction(
     db: *Database,
-    table: *const TableInfo,
+    name: []const u8,
+    kind: relation.Kind,
     action: *const ast.AlterTableAction,
 ) EngineError!void {
     const what = switch (action.*) {
@@ -182,8 +183,8 @@ pub fn checkAction(
         },
     };
     const text = "ALTER action {s} cannot be performed on relation \"{s}\"";
-    const err = db.refuse("42809", table.name, text, .{ what, schema.ownName(table.name) });
-    explain(db);
+    const err = db.refuse("42809", name, text, .{ what, schema.ownName(name) });
+    explain(db, kind);
     return err;
 }
 
@@ -210,6 +211,6 @@ pub fn checkLock(
     }
 }
 
-fn explain(db: *Database) void {
-    db.detail.explain("This operation is not supported for materialized views.", .{});
+fn explain(db: *Database, kind: relation.Kind) void {
+    db.detail.explain("This operation is not supported for {t}s.", .{kind});
 }
