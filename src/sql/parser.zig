@@ -2636,7 +2636,11 @@ pub const Parser = struct {
         const target_alias = try self.parseTargetAlias() orelse target.alias;
 
         _ = try self.expect(.kw_using);
-        const source = try self.parseTableRef();
+        const tables = try self.parseJoinedTables();
+        const source = if (tables.joins.len == 0)
+            tables.first
+        else
+            try self.arena.create(ast.TableRef, .{ .joined = tables });
         _ = try self.expect(.kw_on);
         const on = try self.parseExpr(0);
 

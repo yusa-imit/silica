@@ -57,16 +57,12 @@ pub const Merge = struct {
     readable: ?*const ast.Expr,
     delete_policies: []const *const ast.Expr,
     clauses: []const Clause = &.{},
-    source: []const []const Value = &.{},
-    /// For each row of the source: whether ON is true for some row of the target.
-    is_matched: []bool = &.{},
-    /// A row of the target, and behind it one of the source.
-    pair: Row = undefined,
     writer: *RowWriter = undefined,
-    /// The rows that the statement changes. Null without other changes in it.
-    taken: ?*changed_rows.Taken = null,
-    /// Counts the rows of the target and the pairs for EXPLAIN.
-    watches: ?explain_plan.MergeWatches = null,
+    /// The rows that the statement changes, or those of all changes in it.
+    taken: *changed_rows.Taken = undefined,
+    own_taken: changed_rows.Taken = .empty,
+    /// The rows of the target that have a partner in the source, if a clause is for the others.
+    matched: ?changed_rows.Taken = null,
 
     pub fn init(
         self: *Merge,
@@ -98,25 +94,35 @@ pub const Merge = struct {
         try self.readClauses();
     }
 
-    /// Changes the rows. `source` is the plan for the rows of the source.
+    /// Changes the rows. `plan` joins the source to the target.
     pub fn run(
         self: *Merge,
-        source: *const planner.PlanNode,
+        plan: *const planner.PlanNode,
         ops: *const engine.OperatorChain,
         taken: ?*changed_rows.Taken,
         writer: *RowWriter,
     ) EngineError!void {
-        self.taken = taken;
+        self.taken = taken orelse &self.own_taken;
         self.writer = writer;
-        try self.readSource(source, ops);
+        const gpa = self.db.allocator;
+        defer self.own_taken.deinit(gpa);
+        for (self.clauses) |*clause| {
+            if (clause.match == .not_matched_source) self.matched = .empty;
+        }
+        defer if (self.matched) |*matched| matched.deinit(gpa);
+
+        var join: changed_rows.Join =
+            try .open(self.db, .{ .plan = plan, .is_joined = true, .ops = ops });
+        defer join.close();
+        var rest: ?explain.Watch = null;
         if (self.db.explanation) |explanation| {
-            self.watches = try explain_plan.mergeRows(explanation, self.target, self.stmt);
+            if (self.matched != null) {
+                rest = try explain_plan.restOfTarget(explanation, self.target, self.stmt);
+            }
             if (explanation.isDry()) return;
         }
-        if (self.watches) |*watches| watches.joined.begin();
-        try self.visitTarget();
-        try self.visitSource();
-        if (self.watches) |*watches| watches.joined.end(false);
+        try self.visitJoined(&join);
+        if (self.matched != null) try self.visitRest(ops.outer_row, if (rest) |*own| own else null);
         try writer.finish();
         try writer.finishInserts(&self.insert_target, null);
     }
@@ -171,135 +177,78 @@ pub const Merge = struct {
         return .{ .update = .{ .columns = columns, .assignments = values } };
     }
 
-    fn readSource(
-        self: *Merge,
-        plan: *const planner.PlanNode,
-        ops: *const engine.OperatorChain,
-    ) EngineError!void {
-        const gpa = self.arena.allocator();
-        const query: planner.LogicalPlan = .{ .root = plan, .plan_type = .select_query };
-        const source = try self.db.readQuery(self.arena, query, ops);
-        self.source = source.rows;
-        self.is_matched = try gpa.alloc(bool, source.rows.len);
-        @memset(self.is_matched, false);
-
-        const table = self.stmt.target_alias orelse self.stmt.target;
-        const names = try gpa.alloc([]const u8, self.target.shown_names.len + source.columns.len);
-        for (names[0..self.target.shown_names.len], self.target.shown_names) |*name, column| {
-            name.* = try executor.qualifiedName(gpa, table, column);
-        }
-        @memcpy(names[self.target.shown_names.len..], source.columns);
-        self.pair = .{
-            .columns = names,
-            .values = try gpa.alloc(Value, names.len),
-            .allocator = Allocator.failing,
-            .outer = ops.outer_row,
-        };
-    }
-
-    /// The part of the pair that belongs to the target.
-    fn targetRow(self: *const Merge) Row {
-        const count = self.target.shown_names.len;
-        return .{
-            .columns = self.pair.columns[0..count],
-            .values = self.pair.values[0..count],
-            .allocator = Allocator.failing,
-            .outer = self.pair.outer,
-        };
-    }
-
-    fn sourceRow(self: *const Merge) Row {
-        const count = self.target.shown_names.len;
-        return .{
-            .columns = self.pair.columns[count..],
-            .values = self.pair.values[count..],
-            .allocator = Allocator.failing,
-            .outer = self.pair.outer,
-        };
-    }
-
-    /// Decides what happens to the rows of the target.
-    fn visitTarget(self: *Merge) EngineError!void {
+    /// Decides what happens to the rows that ON is true for, and to those of the source without a
+    /// partner.
+    fn visitJoined(self: *Merge, join: *changed_rows.Join) EngineError!void {
+        const db = self.db;
         var scan: RowScan = undefined;
-        try scan.init(self.db, &self.target.table);
+        try scan.init(db, &self.target.table);
+        defer scan.deinit();
+        while (try join.nextRow()) |row| {
+            const place = join.key_place.?;
+            if (row.values[place] == .null_value) {
+                try self.visitSource(&partOf(row, place + 1, row.values.len));
+                continue;
+            }
+            const key = row.values[place].blob;
+            if (self.matched) |*matched| {
+                try matched.put(db.allocator, .of(&self.target.table, key), {});
+            }
+            const stored = try scan.find(key) orelse continue;
+            const scratch = scan.scratch.allocator();
+            const action = try self.actionFor(scratch, .matched, row);
+            try self.change(scratch, stored, action, row);
+        }
+    }
+
+    /// The columns of one side alone, because a clause can name them without their table.
+    fn partOf(row: *const Row, start: usize, end: usize) Row {
+        return .{
+            .columns = row.columns[start..end],
+            .values = row.values[start..end],
+            .allocator = Allocator.failing,
+            .outer = row.outer,
+        };
+    }
+
+    /// Decides what happens to a row of the source without a partner.
+    fn visitSource(self: *Merge, row: *const Row) EngineError!void {
+        const gpa = self.arena.allocator();
+        switch (try self.actionFor(gpa, .not_matched, row)) {
+            .nothing => {},
+            .insert => |insert| {
+                const target = &self.insert_target;
+                target.overriding = insert.overriding;
+                const values =
+                    try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, row);
+                _ = try self.writer.insert(target, values, null);
+            },
+            .update, .delete => unreachable, // The parser refuses them here.
+        }
+    }
+
+    /// Decides what happens to the rows of the target without a partner.
+    fn visitRest(self: *Merge, outer: ?*const Row, watch: ?*explain.Watch) EngineError!void {
+        const target = self.target;
+        var scan: RowScan = undefined;
+        try scan.init(self.db, &target.table);
         defer scan.deinit();
         while (true) {
-            if (self.watches) |*watches| watches.scanned.begin();
+            if (watch) |own| own.begin();
             const found = try scan.next();
-            if (self.watches) |*watches| watches.scanned.end(found != null);
+            if (watch) |own| own.end(found != null);
             const stored = found orelse return;
             const scratch = scan.scratch.allocator();
-            @memcpy(self.pair.values[0..stored.values.len], stored.values);
-            if (self.target.hidden_table) |number| {
-                const hidden = stored.origin().values(number);
-                @memcpy(self.pair.values[stored.values.len..][0..hidden.len], &hidden);
-            }
-            var row = self.targetRow();
+            if (self.matched.?.contains(.of(&target.table, stored.key))) continue;
+            const origin = stored.origin();
+            var row = try self.db.namedRow(scratch, target, stored.values, &origin);
             row.outer = null; // A policy does not read the queries of WITH.
             if (self.readable) |condition| {
                 if (!try self.db.isTrue(scratch, condition, &row)) continue;
             }
-            try self.visitTargetRow(scratch, stored);
-        }
-    }
-
-    fn visitTargetRow(
-        self: *Merge,
-        scratch: Allocator,
-        stored: RowScan.StoredEntry,
-    ) EngineError!void {
-        const first = self.target.shown_names.len;
-        var is_matched = false;
-        var is_changed = false;
-        for (self.source, self.is_matched) |source, *is_source_matched| {
-            @memcpy(self.pair.values[first..], source);
-            if (!try self.db.isTrue(scratch, self.stmt.on, &self.pair)) continue;
-            is_matched = true;
-            is_source_matched.* = true;
-            if (self.watches) |*watches| watches.joined.counts.rows += 1;
-            const action = try self.actionFor(scratch, .matched, &self.pair);
-            if (action == .nothing) continue;
-            // The result would depend on the order of the rows in the source.
-            if (is_changed) {
-                const text = "MERGE would change a row of \"{s}\" twice, because more than one " ++
-                    "row of the source matches it";
-                return self.db.fail(EngineError.CardinalityViolation, "", text, .{
-                    self.target.named,
-                });
-            }
-            is_changed = true;
-            try self.change(scratch, stored, action, &self.pair);
-        }
-        if (is_matched) return;
-        if (self.watches) |*watches| {
-            watches.joined.counts.rows += @intFromBool(watches.keeps_target);
-        }
-        const row = self.targetRow();
-        const action = try self.actionFor(scratch, .not_matched_source, &row);
-        try self.change(scratch, stored, action, &row);
-    }
-
-    /// Decides what happens to the rows of the source without a partner.
-    fn visitSource(self: *Merge) EngineError!void {
-        const gpa = self.arena.allocator();
-        for (self.source, self.is_matched) |source, is_matched| {
-            if (is_matched) continue;
-            if (self.watches) |*watches| {
-                watches.joined.counts.rows += @intFromBool(watches.keeps_source);
-            }
-            @memcpy(self.pair.values[self.target.shown_names.len..], source);
-            const row = self.sourceRow();
-            switch (try self.actionFor(gpa, .not_matched, &row)) {
-                .nothing => {},
-                .insert => |insert| {
-                    const target = &self.insert_target;
-                    target.overriding = insert.overriding;
-                    const values =
-                        try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, &row);
-                    _ = try self.writer.insert(target, values, null);
-                },
-                .update, .delete => unreachable, // The parser refuses them here.
-            }
+            row.outer = outer;
+            const action = try self.actionFor(scratch, .not_matched_source, &row);
+            try self.change(scratch, stored, action, &row);
         }
     }
 
@@ -356,9 +305,13 @@ pub const Merge = struct {
 
     /// Takes down that the statement changes a row of the target.
     fn take(self: *Merge, key: []const u8) EngineError!void {
-        const taken = self.taken orelse return;
         const place: changed_rows.RowPlace = .of(&self.target.table, key);
-        if (!(try taken.getOrPut(self.db.allocator, place)).found_existing) return;
+        if (!(try self.taken.getOrPut(self.db.allocator, place)).found_existing) return;
+        // The result would depend on the order of the rows in the source.
+        self.db.detail.suggest(
+            "Ensure that not more than one source row matches any one target row.",
+            .{},
+        );
         const text = "MERGE command cannot affect row a second time";
         return self.db.fail(EngineError.CardinalityViolation, "", text, .{});
     }

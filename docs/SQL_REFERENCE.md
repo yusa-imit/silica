@@ -592,7 +592,7 @@ Compares the rows of a table with the rows of a source, and changes, deletes or 
 
 ```text
 MERGE INTO target [[AS] alias]
-USING { table | (SELECT ...) | (VALUES ...) } [[AS] alias]
+USING { table | (SELECT ...) | (VALUES ...) } [[AS] alias] [JOIN ...]
 ON condition
 WHEN MATCHED [AND condition] THEN { UPDATE SET column = value, ... | DELETE | DO NOTHING }
 WHEN NOT MATCHED [BY TARGET] [AND condition]
@@ -606,7 +606,8 @@ WHEN NOT MATCHED BY SOURCE [AND condition]
 - A row of the target that two rows of the source would change is an error.
 - `NOT MATCHED` clauses read the columns of the source, `NOT MATCHED BY SOURCE` clauses those of the
   target.
-- Every row of the target is compared with every row of the source.
+- The rows find each other as in a join: with an `=` in ON each table is read once, and a source of few rows
+  finds its partners through an index of the target. `NOT MATCHED BY SOURCE` reads the whole target.
 
 **Example:**
 ```sql
@@ -3235,7 +3236,8 @@ other in a circle after CREATE OR REPLACE VIEW.
 2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,
    as in `lower(a.name) = lower(b.name)`, but not by a function that is VOLATILE, which is what `CREATE FUNCTION`
-   makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows.
+   makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows. The same holds for
+   `UPDATE ... FROM`, `DELETE ... USING` and MERGE.
 3. A prepared statement of the library is parsed and planned once. The server and EXECUTE do that each time.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
 5. [EXPLAIN](#explain) shows which index a statement uses, and `EXPLAIN ANALYZE` where its time goes.

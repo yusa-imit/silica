@@ -1432,19 +1432,23 @@ pub const Analyzer = struct {
             return;
         }
         const target = self.schema.getTable(self.allocator, stmt.target) orelse return;
-        if (!self.addTableToScope(stmt.target, stmt.target_alias)) return;
+        // The source does not see the target.
+        const errors_len = self.errors.items.len;
         self.resolveTableRef(stmt.source);
         // Without the source, every name of it would be one more error.
-        if (self.currentTables().len != 2) return;
+        if (self.errors.items.len > errors_len) return;
+        if (!self.addTableToScope(stmt.target, stmt.target_alias)) return;
         self.analyzeCondition(stmt.on, "JOIN/ON");
 
-        const tables: [2]ScopeTable = self.currentTables()[0..2].*;
+        const tables = self.allocator.dupe(ScopeTable, self.currentTables()) catch return;
+        defer self.allocator.free(tables);
+        const source_len = tables.len - 1;
         for (stmt.when_clauses) |clause| {
             // A clause for rows without a partner sees one of the tables alone.
             const visible = switch (clause.condition) {
-                .matched => tables[0..],
-                .not_matched => tables[1..],
-                .not_matched_source => tables[0..1],
+                .matched => tables,
+                .not_matched => tables[0..source_len],
+                .not_matched_source => tables[source_len..],
             };
             self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len - 1].start);
             self.scope_tables.appendSliceAssumeCapacity(visible);

@@ -299,16 +299,14 @@ pub fn scanTarget(
     rows: RowIterator,
     scan: PlanNode.Scan,
     table: *const TableInfo,
-    condition: ?*const Expr,
-    outer: ?*const Row,
+    wanted: *const Database.WantedRows,
 ) EngineError!RowIterator {
-    if (!self.isNew()) return rows;
+    if (!self.isNew()) return self.again(rows, null);
     var arena: ast.AstArena = .init(self.db.allocator);
     defer arena.deinit();
     const db = self.db;
-    var parts: index_lookup.Condition =
-        try .read(db, &arena, table, scan.name(), condition, outer);
-    if (condition != null) switch (try db.wayTo(&parts)) {
+    var parts = try wanted.read(db, &arena, table);
+    if (!wanted.isAll()) switch (try db.wayTo(&parts)) {
         .all => {},
         .places => return scanTable(self, rows, scan, table, .{ .places = &parts }),
         .search => |*search| return scanTable(self, rows, scan, table, .{ .index = .{
@@ -343,14 +341,14 @@ pub fn target(
     self: *Explanation,
     own: *const WriteTarget,
     plan: *const PlanNode,
-    condition: ?*const Expr,
+    wanted: *const Database.WantedRows,
 ) EngineError!TargetWatches {
     const predicate = if (plan.* == .filter) plan.filter.predicate else null;
     var scan = if (plan.* == .filter) plan.filter.input.scan else plan.scan;
     scan.table = own.table.name;
     if (predicate) |expr| try self.meet(expr);
     const rows: RowIterator = .from(&NoRows.one);
-    _ = try scanTarget(self, rows, scan, &own.table, condition, own.scope);
+    _ = try scanTarget(self, rows, scan, &own.table, wanted);
     const node = self.top().?;
     for (own.conditions) |policy| _ = try self.filterByPolicy(rows, policy);
     if (predicate) |expr| _ = try self.filter(rows, expr);
@@ -371,45 +369,18 @@ fn unseen(self: *Explanation) Allocator.Error!*explain.Counts {
     return counts;
 }
 
-/// MERGE compares each row of its source, which is there already, with each row of the target.
-pub fn mergeRows(
+/// WHEN NOT MATCHED BY SOURCE reads the target once more, behind the join.
+pub fn restOfTarget(
     self: *Explanation,
     own: *const WriteTarget,
     stmt: *const ast.MergeStmt,
-) EngineError!MergeWatches {
+) EngineError!explain.Watch {
     const scan: PlanNode.Scan = .{ .table = own.table.name, .alias = stmt.target_alias };
     _ = try scanTable(self, .from(&NoRows.one), scan, &own.table, .all);
     const counts = &self.top().?.stages.items[0].counts;
-    var keeps_target = false;
-    var keeps_source = false;
-    for (stmt.when_clauses) |*clause| switch (clause.condition) {
-        .matched => {},
-        .not_matched => keeps_source = true,
-        .not_matched_source => keeps_target = true,
-    };
-    // The source is on the left.
-    const join_type: ast.JoinType = if (keeps_source)
-        if (keeps_target) .full else .left
-    else if (keeps_target) .right else .inner;
-    var node: Node = .{ .kind = .nested_loop, .join_type = join_type };
-    const text = try self.textOf(stmt.on, null);
-    try node.properties.append(self.arena, .{ .label = "Join Filter", .value = .{ .text = text } });
-    _ = try self.add(.from(&NoRows.one), 2, node);
-    return .{
-        .scanned = self.watch(counts),
-        .joined = self.watch(&self.top().?.stages.items[0].counts),
-        .keeps_target = keeps_target,
-        .keeps_source = keeps_source,
-    };
+    _ = try self.put(2, .{ .kind = .append });
+    return self.watch(counts);
 }
-
-pub const MergeWatches = struct {
-    scanned: explain.Watch,
-    joined: explain.Watch,
-    /// Whether the join has the rows without a partner.
-    keeps_target: bool,
-    keeps_source: bool,
-};
 
 /// The rows of INSERT ... VALUES.
 pub fn givenRows(

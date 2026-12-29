@@ -1414,7 +1414,7 @@ pub const Planner = struct {
 
     fn planMerge(self: *Planner, stmt: ast.MergeStmt) PlanError!LogicalPlan {
         return .{
-            .root = try self.planTableRef(stmt.source),
+            .root = try select_plan.planMerged(self, &stmt),
             .plan_type = .merge,
             .merge = try self.arena.create(ast.MergeStmt, stmt),
         };
