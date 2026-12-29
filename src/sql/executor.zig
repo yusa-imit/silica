@@ -1195,6 +1195,8 @@ pub const EvalError = cast.Error || function_mod.Error || interrupt.Error || err
     FunctionFailed,
     /// A subquery reads a materialized view that has no rows yet.
     ViewNotFilled,
+    /// Nobody has allowed the user of the session what the statement does.
+    PermissionDenied,
     /// Functions that call each other would take the whole stack.
     StackTooDeep,
 };
@@ -1277,11 +1279,11 @@ pub const SubqueryEvaluator = struct {
     ) EvalError!Value,
 
     /// How many rows a query that stands for one value can have.
-    pub const Rows = enum {
+    pub const Rows = union(enum) {
         /// More than one row is an error.
         at_most_one,
-        /// Only the first row counts, as for a function.
-        any_number,
+        /// It is the body of a function, where only the first row counts.
+        of_function: *const StoredFunction,
     };
 
     /// The evaluator of the database that has the catalog.

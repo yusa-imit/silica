@@ -543,3 +543,23 @@ test "cursors of functions" {
 test "owners" {
     try expectAnswers("owner");
 }
+
+test "what a role without privileges is refused, and what privileges for columns allow" {
+    try expectAnswers("access");
+}
+
+test "whose objects a role can change, and where it can make some" {
+    try expectAnswers("access_object");
+}
+
+test "which roles a role can make, change, drop and hand on" {
+    try expectAnswers("access_role");
+}
+
+test "a view, a function and a trigger, and whose privileges count in them" {
+    try expectAnswers("access_view");
+}
+
+test "privileges for the tables of a policy, of subqueries and of other statements" {
+    try expectAnswers("access_query");
+}

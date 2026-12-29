@@ -300,9 +300,11 @@ pub const ConfigManager = struct {
         try self.change(index, .{ .index = index, .session = session, .local = null });
     }
 
+    /// As in PostgreSQL, the user of the session stays.
     pub fn resetAll(self: *ConfigManager) ConfigError!void {
         for (self.settings.items) |setting| {
-            if (!setting.definition.is_fixed) try self.reset(setting.definition.name);
+            const definition = setting.definition;
+            if (!definition.is_fixed and !definition.is_user) try self.reset(definition.name);
         }
     }
 

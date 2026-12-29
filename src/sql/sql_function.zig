@@ -79,7 +79,9 @@ pub fn callWith(
     try catalog.stack_depth.enter();
     defer catalog.stack_depth.leave();
     const parameters = try rowOf(arena.allocator(), function, values);
-    const value = try evaluator.evalScalar(gpa, &query, &parameters, .any_number);
+    const value = try evaluator.evalScalar(gpa, &query, &parameters, .{
+        .of_function = function,
+    });
     if (function.result.kind == .nothing) {
         value.free(gpa);
         return .null_value;

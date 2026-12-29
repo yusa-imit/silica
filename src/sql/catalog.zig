@@ -3337,6 +3337,20 @@ pub const Catalog = struct {
         if (to) |new| try self.setPrivileges(new, &list);
     }
 
+    /// The columns of a table that have a list of their own.
+    pub fn columnsWithPrivileges(
+        self: *Catalog,
+        arena: Allocator,
+        table: []const u8,
+    ) ![]const []const u8 {
+        const first: privilege.Place = .{ .kind = .column, .owner = table, .name = "" };
+        const start = try std.mem.concat(arena, u8, &.{ "perm:", try first.text(arena) });
+        const entries = try self.entriesAfter(arena, start);
+        const names = try arena.alloc([]const u8, entries.len);
+        for (names, entries) |*name, *entry| name.* = entry.name;
+        return names;
+    }
+
     /// For a relation with all of its columns.
     pub fn movePrivilegesOf(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
@@ -3347,10 +3361,7 @@ pub const Catalog = struct {
             &.{ .kind = .table, .name = name }
         else
             null);
-        const first: privilege.Place = .{ .kind = .column, .owner = old_name, .name = "" };
-        const start = try std.mem.concat(gpa, u8, &.{ "perm:", try first.text(gpa) });
-        for (try self.entriesAfter(gpa, start)) |entry| {
-            const column = entry.name;
+        for (try self.columnsWithPrivileges(gpa, old_name)) |column| {
             const old: privilege.Place = .{ .kind = .column, .owner = old_name, .name = column };
             try self.movePrivileges(&old, if (new_name) |name|
                 &.{ .kind = .column, .owner = name, .name = column }

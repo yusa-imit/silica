@@ -1,8 +1,9 @@
 //! Row security: which rows of a table the policies let a statement read, change and write.
 //!
 //! The rules are those of PostgreSQL. A row passes if one permissive policy for the command takes
-//! it, and all restrictive ones. Without a permissive policy, no row passes. Silica has no owner of
-//! a table and no superuser, so the policies count for every statement, except for `.dump`.
+//! it, and all restrictive ones. Without a permissive policy, no row passes. Other than
+//! there, they count for a superuser and for the owner of the table too, so for every statement but
+//! `.dump`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -127,7 +128,7 @@ pub fn condition(
         if (policy.command != command and policy.command != .all) continue;
         const with_check = if (subject == .new) policy.with_check_expr else null;
         const sql = with_check orelse policy.using_expr orelse continue;
-        const expr = try db.storedExpr(arena, &info, &.{}, sql);
+        const expr = try db.policyExpr(arena, &info, sql);
         switch (policy.policy_type) {
             .permissive => permissive = try join(arena, permissive, .@"or", expr),
             .restrictive => restrictive = try join(arena, restrictive, .@"and", expr),

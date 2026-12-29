@@ -157,6 +157,14 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "is_superuser",
+        .kind = .boolean,
+        .default = "on",
+        .description = "Whether the user of the session may do everything",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
         .name = "password_encryption",
         .kind = .{ .choice = &.{&.{"scram-sha-256"}} },
         .default = "scram-sha-256",

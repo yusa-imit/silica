@@ -10,6 +10,19 @@ const Dump = @import("dump.zig").Dump;
 const privilege = @import("privilege.zig");
 const Secret = @import("scram.zig").Secret;
 
+fn expectDenied(
+    session: *Session,
+    message: []const u8,
+    detail: []const u8,
+    sql: []const u8,
+) !void {
+    errdefer std.log.err("{s}", .{sql});
+    const failure = try session.failureOf(sql);
+    try testing.expectEqualStrings(message, failure.message);
+    try testing.expectEqualStrings("42501", failure.sqlstate);
+    try testing.expectEqualStrings(detail, failure.detail);
+}
+
 fn expectRefused(session: *Session, message: []const u8, sql: []const u8) !void {
     errdefer std.log.err("{s}", .{sql});
     const failure = try session.failureOf(sql);
@@ -17,25 +30,40 @@ fn expectRefused(session: *Session, message: []const u8, sql: []const u8) !void 
     try testing.expectEqualStrings(message, failure.message);
 }
 
-test "every session has the same user" {
+test "SET ROLE" {
     var session: Session = try .init(&.{ "CREATE ROLE reader", "CREATE TABLE t (id INTEGER)" });
     defer session.deinit();
-    const unenforced = "cannot become role \"reader\", because privileges are not enforced";
-    try expectRefused(&session, unenforced, "SET ROLE reader");
-    try expectRefused(&session, unenforced, "SET LOCAL ROLE 'reader'");
-    try expectRefused(&session, unenforced, "SET SESSION AUTHORIZATION reader");
-    try expectRefused(&session, unenforced, "SET role = 'reader'");
+    try session.expect("SHOW is_superuser", "on");
+    for ([_][]const u8{ "SET ROLE reader", "SET role = 'reader'" }) |sql| {
+        try session.run(sql);
+        try session.expect("SELECT current_user, session_user", "reader|silica");
+        try session.expect("SHOW is_superuser", "off");
+        try expectDenied(&session, "permission denied for table t", "", "SELECT * FROM t");
+        try session.run("RESET ROLE");
+    }
+    try session.run("SET SESSION AUTHORIZATION reader");
+    try session.expect("SELECT current_user, session_user", "reader|reader");
+    try expectDenied(&session, "permission denied for table t", "", "DELETE FROM t");
+    const back = "permission denied to set role \"silica\"";
+    try expectDenied(&session, back, "", "SET ROLE silica");
+    try session.run("RESET SESSION AUTHORIZATION");
     try session.run("SET ROLE silica");
     try session.expect("SHOW role", "silica");
-    try session.run("RESET ROLE");
     try session.expect("SHOW SESSION AUTHORIZATION", "silica");
+    try session.expect("SELECT * FROM t", "");
+    // What a transaction has set goes with it.
+    try session.run("BEGIN");
+    try session.run("SET LOCAL ROLE reader");
+    try session.expect("SELECT current_user", "reader");
+    try session.run("COMMIT");
+    try session.expect("SELECT current_user", "silica");
 
-    const settings = "a role cannot have settings, because every session has the same user";
+    const settings = "a role cannot have settings of its own";
     try expectRefused(&session, settings, "ALTER ROLE reader SET search_path = app");
     try expectRefused(&session, settings, "ALTER ROLE reader IN DATABASE x RESET ALL");
     try expectRefused(
         &session,
-        "a policy for a role is not supported, because every session has the same user",
+        "a policy for some roles is not supported",
         "CREATE POLICY mine ON t FOR SELECT TO reader USING (id = 1)",
     );
     try session.run("CREATE POLICY mine ON t FOR SELECT TO reader, PUBLIC USING (id = 1)");
@@ -70,6 +98,8 @@ test "what a role makes belongs to it" {
         "CREATE ROLE reader",
         "CREATE TABLE old (id INTEGER)",
         "ALTER DEFAULT PRIVILEGES FOR ROLE app GRANT SELECT ON TABLES TO reader",
+        "GRANT CREATE ON SCHEMA public TO app",
+        "GRANT CREATE ON DATABASE silica TO app",
     });
     defer first.deinit();
     var session: Session = .{ .db = try first.db.openSession(testing.allocator, .{}) };
@@ -101,7 +131,9 @@ test "what a role makes belongs to it" {
             "app|app|app",
         );
     }
-    try session.run("ALTER TABLE old OWNER TO CURRENT_USER");
+    const other = "ALTER TABLE old OWNER TO CURRENT_USER";
+    try expectDenied(&session, "must be owner of table old", "", other);
+    try first.run("ALTER TABLE old OWNER TO app");
     try session.expect("SELECT tableowner FROM pg_tables WHERE tablename = 'old'", "app");
     try first.run("ALTER TABLE t ADD COLUMN k SERIAL");
     const counter = "SELECT sequenceowner FROM pg_sequences WHERE sequencename = 't_k_seq'";
@@ -111,9 +143,156 @@ test "what a role makes belongs to it" {
     for ([_][]const u8{ "role", "session_authorization" }) |name| {
         try testing.expectError(error.FixedParameter, config.setInitial(name, "silica"));
     }
-    const unenforced = "cannot become role \"silica\", because privileges are not enforced";
-    try expectRefused(&session, unenforced, "SET ROLE silica");
-    try expectRefused(&session, unenforced, "SET SESSION AUTHORIZATION silica");
+    const to = "permission denied to set ";
+    try expectDenied(&session, to ++ "role \"silica\"", "", "SET ROLE silica");
+    const user = "SET SESSION AUTHORIZATION silica";
+    try expectDenied(&session, to ++ "session authorization \"silica\"", "", user);
+}
+
+/// A session of a role with the session of `first` in the background.
+fn sessionOf(first: *Session, name: []const u8) !Session {
+    var session: Session = .{ .db = try first.db.openSession(testing.allocator, .{}) };
+    errdefer session.deinit();
+    try session.db.config.setUser(name);
+    return session;
+}
+
+test "an error has no values that the user could not read" {
+    var first: Session = try .init(&.{
+        "CREATE ROLE app",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, p INTEGER REFERENCES p)",
+        "CREATE UNIQUE INDEX t_x ON t ((a + 1))",
+        "CREATE TABLE e (r INT4RANGE, EXCLUDE USING gist (r WITH &&))",
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO t VALUES (1, 1, 1)",
+        "INSERT INTO e VALUES ('[1,5)')",
+        "GRANT INSERT, DELETE ON p, t, e TO app",
+    });
+    defer first.deinit();
+    var session = try sessionOf(&first, "app");
+    defer session.deinit();
+
+    const details = [_]struct { sql: []const u8, hidden: []const u8, shown: []const u8 }{
+        .{
+            .sql = "INSERT INTO t VALUES (1, 5, 1)",
+            .hidden = "",
+            .shown = "Key (id)=(1) already exists.",
+        },
+        .{
+            .sql = "INSERT INTO t VALUES (2, 5, 7)",
+            .hidden = "Key is not present in table \"p\".",
+            .shown = "Key (p)=(7) is not present in table \"p\".",
+        },
+        .{
+            .sql = "DELETE FROM p",
+            .hidden = "Key is still referenced from table \"t\".",
+            .shown = "Key (id)=(1) is still referenced from table \"t\".",
+        },
+        .{
+            .sql = "INSERT INTO e VALUES ('[2,3)')",
+            .hidden = "Key conflicts with existing key.",
+            .shown = "Key (r)=([2,3)) conflicts with existing key (r)=([1,5)).",
+        },
+    };
+    for (&details) |*each| {
+        try testing.expectEqualStrings(each.hidden, (try session.failureOf(each.sql)).detail);
+    }
+    // The columns of the key are enough, but not for an expression.
+    try first.run("GRANT SELECT (id) ON p TO app");
+    try first.run("GRANT SELECT (id, p) ON t TO app");
+    try first.run("GRANT SELECT (r) ON e TO app");
+    for (&details) |*each| {
+        try testing.expectEqualStrings(each.shown, (try session.failureOf(each.sql)).detail);
+    }
+    const computed = "INSERT INTO t VALUES (2, 1, 1)";
+    try testing.expectEqualStrings("", (try session.failureOf(computed)).detail);
+    try first.run("GRANT SELECT ON t TO app");
+    const all = "Key ((a + 1))=(2) already exists.";
+    try testing.expectEqualStrings(all, (try session.failureOf(computed)).detail);
+    // A policy could hide the row.
+    try first.run("ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    try first.run("CREATE POLICY every ON t USING (true)");
+    try testing.expectEqualStrings("", (try session.failureOf(details[0].sql)).detail);
+    const as_superuser = (try first.failureOf(details[0].sql)).detail;
+    try testing.expectEqualStrings(details[0].shown, as_superuser);
+}
+
+test "a key that the maker of an index cannot read" {
+    var first: Session = try .init(&.{
+        "CREATE ROLE app",
+        "CREATE TABLE d (a INTEGER, r INT4RANGE)",
+        "INSERT INTO d VALUES (1, '[1,5)'), (1, '[2,3)')",
+        "ALTER TABLE d OWNER TO app",
+        "GRANT CREATE ON SCHEMA public TO app",
+        "REVOKE SELECT ON d FROM app",
+    });
+    defer first.deinit();
+    var session = try sessionOf(&first, "app");
+    defer session.deinit();
+    const unique = try session.failureOf("CREATE UNIQUE INDEX d_a ON d (a)");
+    try testing.expectEqualStrings("Duplicate keys exist.", unique.detail);
+    const excluded = try session.failureOf("ALTER TABLE d ADD EXCLUDE USING gist (r WITH &&)");
+    try testing.expectEqualStrings("Key conflicts exist.", excluded.detail);
+}
+
+test "the sessions of others" {
+    var first: Session = try .init(&.{ "CREATE ROLE app", "CREATE ROLE other" });
+    defer first.deinit();
+    var session = try sessionOf(&first, "app");
+    defer session.deinit();
+    const number = try first.answerOf("SELECT pg_backend_pid()");
+    defer testing.allocator.free(number);
+    var buffer: [80]u8 = undefined;
+    const cancel = "Only roles with the SUPERUSER attribute may cancel queries of roles with " ++
+        "the SUPERUSER attribute.";
+    try expectDenied(
+        &session,
+        "permission denied to cancel query",
+        cancel,
+        try std.fmt.bufPrint(&buffer, "SELECT pg_cancel_backend({s})", .{number}),
+    );
+    const end = "Only roles with the SUPERUSER attribute may terminate processes of roles with " ++
+        "the SUPERUSER attribute.";
+    try expectDenied(
+        &session,
+        "permission denied to terminate process",
+        end,
+        try std.fmt.bufPrint(&buffer, "SELECT pg_terminate_backend({s})", .{number}),
+    );
+    try testing.expectError(error.PermissionDenied, session.db.checkSuperuser("change the group"));
+    const failure = session.db.failure(error.PermissionDenied);
+    try testing.expectEqualStrings("permission denied to change the group", failure.message);
+    try first.db.checkSuperuser("change the group");
+}
+
+test "what differs from PostgreSQL when privileges are checked" {
+    var session: Session = try .init(&.{
+        "CREATE ROLE app CREATEROLE",
+        "CREATE ROLE reader",
+        "CREATE SCHEMA hidden",
+        "CREATE TABLE t (id INTEGER)",
+        "CREATE TABLE hidden.h (id INTEGER)",
+        "INSERT INTO t VALUES (1)",
+        "GRANT SELECT ON t TO app WITH GRANT OPTION",
+        "GRANT SELECT ON t TO reader",
+        "SET ROLE app",
+    });
+    defer session.deinit();
+    // The file does not say who has given a privilege.
+    try expectRefused(
+        &session,
+        "only its owner can revoke a privilege for table t",
+        "REVOKE SELECT ON t FROM reader",
+    );
+    // PostgreSQL leaves a query alone that nobody reads.
+    const unused = "WITH q AS (SELECT * FROM hidden.h) SELECT 1";
+    try expectDenied(&session, "permission denied for schema hidden", "", unused);
+    // The maker of a role has all of its privileges, not only the right to hand them on.
+    try session.run("CREATE ROLE made");
+    try session.run("SET ROLE made");
+    try session.expect("SELECT current_user", "made");
+    try session.run("RESET ROLE");
 }
 
 fn dumpOf(session: *Session) ![]u8 {

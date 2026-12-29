@@ -533,7 +533,7 @@ fn createTrigger(
 
 /// The trigger that a statement names, or null if there is none. A statement of older versions does
 /// not say the table, which is no question as long as one table has a trigger with the name.
-fn find(
+pub fn findTrigger(
     db: *Database,
     arena: Allocator,
     name: []const u8,
@@ -575,7 +575,7 @@ fn dropTrigger(
             info.deinit(db.allocator);
         }
     }
-    const found = try find(db, arena, stmt.name, stmt.table_name) orelse {
+    const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
         if (!stmt.if_exists) return noTrigger(db, stmt.name, stmt.table_name);
         const text = "trigger \"{s}\" for relation \"{s}\" does not exist";
         const table = schema.ownName(stmt.table_name orelse "");
@@ -589,7 +589,7 @@ fn alterTrigger(
     arena: Allocator,
     stmt: *const ast.AlterTriggerStmt,
 ) EngineError!void {
-    const found = try find(db, arena, stmt.name, stmt.table_name) orelse
+    const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse
         return noTrigger(db, stmt.name, stmt.table_name);
     try setEnabled(db, found, stmt.enable);
 }

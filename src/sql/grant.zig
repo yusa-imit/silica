@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const access_object = @import("access_object.zig");
 const ast = @import("ast.zig");
 const GrantStmt = ast.GrantStmt;
 const Target = ast.GrantTarget;
@@ -389,7 +390,11 @@ fn changePlace(
     };
 }
 
-fn columnNames(db: *Database, arena: Allocator, name: []const u8) EngineError![]const []const u8 {
+pub fn columnNames(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+) EngineError![]const []const u8 {
     if (try relation.kindOf(db, name) == .view) {
         var tree: ast.AstArena = .init(arena); // Goes with the arena.
         const columns = typing.columnsOfView(&tree, db.typeSource(), name) catch |err|
@@ -432,6 +437,16 @@ pub fn listOf(db: *Database, arena: Allocator, place: *const Place) EngineError!
     return db.catalog.privilegesOf(arena, place) catch |err| return Database.catalogError(err);
 }
 
+/// The columns of a table that have a list of their own.
+pub fn columnsWithLists(
+    db: *Database,
+    arena: Allocator,
+    table: []const u8,
+) EngineError![]const []const u8 {
+    return db.catalog.columnsWithPrivileges(arena, table) catch |err|
+        return Database.catalogError(err);
+}
+
 /// Whom an object belongs to. A column belongs to the owner of its table.
 pub fn ownerOf(db: *Database, arena: Allocator, place: *const Place) EngineError![]const u8 {
     const table: Place = .{ .kind = .table, .name = place.owner };
@@ -452,8 +467,10 @@ fn changeList(
 ) EngineError!void {
     var list = try listOf(db, arena, place) orelse
         try List.initialOf(arena, place, try ownerOf(db, arena, place));
+    const allowed = try access_object.mayGive(db, arena, stmt, place, &list, wanted);
+    if (allowed.count() == 0) return;
     list.untouched = null;
-    try changeFor(db, arena, stmt, &list, wanted);
+    try changeFor(db, arena, stmt, &list, allowed);
     // As in PostgreSQL, a column has no empty list.
     const is_empty = place.kind == .column and list.items.items.len == 0;
     try store(db, place, if (is_empty) null else &list);

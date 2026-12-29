@@ -33,6 +33,9 @@ const with_query = @import("with_query.zig");
 /// How much the rows can have that a cursor keeps if its statement says nothing about SCROLL.
 pub const kept_size_max = 1 << 20;
 
+/// What a query calls the places that a cursor adds to it. No statement has such a name.
+pub const place_name = "\x01place";
+
 pub const Cursor = struct {
     /// Owns the texts and the columns.
     arena: std.heap.ArenaAllocator,
@@ -371,15 +374,14 @@ const Tables = struct {
                 const number = try self.arena.create(ast.Expr);
                 number.* = .{ .cast = .{ .expr = place, .target_type = .type_bigint } };
                 try self.names.append(self.arena, table.name);
-                const column: ast.ResultColumn = .{ .expr = .{ .value = number, .alias = hidden } };
+                const column: ast.ResultColumn = .{
+                    .expr = .{ .value = number, .alias = place_name },
+                };
                 try self.columns.append(self.arena, column);
             },
             else => {},
         }
     }
-
-    /// A name that no statement has.
-    const hidden = "\x01place";
 
     /// Whether FOR UPDATE names the table, if there is one that names some.
     fn isWanted(self: *const Tables, alias: []const u8) bool {

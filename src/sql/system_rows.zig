@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const activity = @import("../tx/activity.zig");
 const Facts = activity.Facts;
 const ast = @import("ast.zig");
@@ -1304,7 +1305,10 @@ const Rows = struct {
                 .member = member,
                 .grantor = system_catalog.owner,
                 .admin_option = membership.is_admin,
-                .inherit_option = true,
+                .inherit_option = if (self.snapshot.roles.getPtr(member)) |own|
+                    own.inherit
+                else
+                    true,
                 .set_option = true,
             });
         }
@@ -1521,6 +1525,18 @@ const Rows = struct {
             const facts = &doing.facts;
             const is_own = facts.kind == .server;
             const user = if (facts.kind == .client) facts.user.slice() else system_catalog.own_name;
+            if (!try access.isRole(db, user)) {
+                try self.add(.pg_stat_activity, .{
+                    .datid = system_catalog.database_number,
+                    .datname = system_catalog.own_name,
+                    .pid = doing.session,
+                    .usesysid = if (is_own) null else system_text.roleNamed(self.snapshot, user),
+                    .usename = if (is_own) null else user,
+                    .application_name = facts.application.slice(),
+                    .query = "<insufficient privilege>",
+                });
+                continue;
+            }
             // -1 is for a client that has not come over the network.
             const port: ?i32 = switch (facts.kind) {
                 .program => -1,

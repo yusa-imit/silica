@@ -1053,8 +1053,8 @@ while (retries < max_retries) : (retries += 1) {
 
 ## Security Best Practices
 
-The server has no TLS and no privileges, and asks for passwords only if you want it. **Whoever is logged in
-can read and change everything**, and without passwords that is whoever reaches the port.
+The server has no TLS, and asks for passwords only if you want it. **Without passwords, whoever reaches the port
+can read and change everything.**
 
 ### 1. The Port
 
@@ -1084,8 +1084,8 @@ silica server --auth scram-sha-256 mydb.db
 
 - The log of the server says who could not log in. Nothing slows down somebody who tries many passwords, so take
   long ones.
-- A role that is logged in can do everything, so `ALTER ROLE app PASSWORD NULL` is the way to keep it out. Sessions
-  that are there go on: `pg_terminate_backend` ends them.
+- `ALTER ROLE app PASSWORD NULL` or `NOLOGIN` keeps a role out. Sessions that are there go on: `pg_terminate_backend`
+  ends them.
 - A client that does not log in within a minute is gone, with and without passwords.
 
 ### 3. The Files
@@ -1100,8 +1100,20 @@ A disk that has to be encrypted needs that from the system, such as LUKS.
 
 ### 4. Roles and Privileges
 
-CREATE ROLE, GRANT and REVOKE keep what they say, and the system tables and a dump show it. That makes the
-migrations of other programs work, but **no statement is refused because of a privilege**. See "Roles and Privileges" in the SQL reference.
+A role that has logged in with a password may do what GRANT has given it, and everything with what it has made. Give the
+program that serves people a role of its own, which does not own the tables:
+
+```sql
+CREATE ROLE web LOGIN PASSWORD 'something long';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO web;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO web;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO web;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO web;
+```
+
+The last two are for the tables that the same user makes later. Without `--auth`, and in the shell, every session is
+`silica`, who may do everything. So **whoever can read the file has all of it**, whatever GRANT says. See
+[Roles and Privileges](SQL_REFERENCE.md#roles-and-privileges) in the SQL reference.
 
 ### 5. Row-Level Security
 

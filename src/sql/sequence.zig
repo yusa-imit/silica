@@ -13,6 +13,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const assert = std.debug.assert;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
@@ -1048,6 +1049,11 @@ pub fn numberFor(
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     var found = try ofColumn(db, arena.allocator(), table, column);
+    // As in PostgreSQL, an identity column needs no privilege for its sequence.
+    if (column.isSerial()) {
+        const any: privilege.Set = .initMany(&.{ .usage, .update });
+        try access.checkSequence(db, arena.allocator(), found.name, any);
+    }
     return .{ .integer = try take(db, &found) };
 }
 
@@ -1138,6 +1144,7 @@ pub fn call(
     return answer(db, arena.allocator(), gpa, function, arguments) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidArgument => error.InvalidArgument,
+        error.PermissionDenied => error.PermissionDenied,
         else => {
             // An expression has no error of its own for a name that is not there.
             db.detail.rename(err, error.InvalidArgument);
@@ -1162,6 +1169,11 @@ fn answer(
     }
     var found = try findNamed(db, arena, arguments[0].text);
     if (db.sequences.is_trial) return .{ .integer = found.sequence.last };
+    try access.checkSequence(db, arena, found.name, switch (function) {
+        .nextval => .initMany(&.{ .usage, .update }),
+        .setval => .initOne(.update),
+        else => .initMany(&.{ .usage, .select }),
+    });
     switch (function) {
         .lastval, .pg_get_serial_sequence => unreachable, // SAFETY: Both have returned.
         .currval => return .{ .integer = db.sequences.last(found.sequence.id) orelse {

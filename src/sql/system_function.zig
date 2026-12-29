@@ -7,6 +7,7 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 
+const access = @import("access.zig");
 const advisory_lock = @import("../tx/advisory_lock.zig");
 const channel = @import("channel.zig");
 const cursor = @import("cursor.zig");
@@ -520,6 +521,7 @@ fn ask(
     }
     const locks = db.advisory_locks.locks;
     const session = std.math.cast(u32, number) orelse 0;
+    checkOther(db, gpa, wish, session) catch |err| return evalError(db, err);
     if (!locks.ask(db.io, session, wish)) {
         try warn(db, "PID {d} is not a PostgreSQL backend process", .{number});
         return .{ .boolean = false };
@@ -534,6 +536,42 @@ fn ask(
         try warn(db, text, .{ number, wait_ms });
     }
     return .{ .boolean = has_ended };
+}
+
+/// As in PostgreSQL, nobody but a superuser can stop a session of one, and the others need the
+/// privileges of its user.
+fn checkOther(
+    db: *Database,
+    gpa: Allocator,
+    wish: advisory_lock.Wish,
+    session: u32,
+) EngineError!void {
+    const activities = try db.advisory_locks.locks.activities(db.io, gpa);
+    defer gpa.free(activities);
+    const other = for (activities) |*doing| {
+        if (doing.session == session) break &doing.facts;
+    } else return;
+    const user = if (other.kind == .client) other.user.slice() else system_catalog.own_name;
+    if (try access.isRole(db, user)) return;
+    const is_superuser = try access.Asker.ofRole(db, user) == null;
+    if (wish == .stop) {
+        const failed = access.refuse(db, "", "permission denied to cancel query", .{});
+        db.detail.explain("{s}", .{if (is_superuser)
+            "Only roles with the SUPERUSER attribute may cancel queries of roles with the " ++
+                "SUPERUSER attribute."
+        else
+            "Only roles with privileges of the role whose query is being canceled may cancel " ++
+                "this query."});
+        return failed;
+    }
+    const failed = access.refuse(db, "", "permission denied to terminate process", .{});
+    db.detail.explain("{s}", .{if (is_superuser)
+        "Only roles with the SUPERUSER attribute may terminate processes of roles with the " ++
+            "SUPERUSER attribute."
+    else
+        "Only roles with privileges of the role whose process is being terminated may " ++
+            "terminate this process."});
+    return failed;
 }
 
 fn warn(db: *Database, comptime format: []const u8, args: anytype) Allocator.Error!void {

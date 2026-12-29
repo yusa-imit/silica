@@ -86,6 +86,8 @@ const catalog_mod = @import("catalog.zig");
 const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
+const access_mod = @import("access.zig");
+const access_object = @import("access_object.zig");
 const default_privilege = @import("default_privilege.zig");
 const ownership = @import("ownership.zig");
 const privilege = @import("privilege.zig");
@@ -447,6 +449,8 @@ pub const EngineError = error{
     FunctionFailed,
     /// A materialized view has no rows before its first REFRESH.
     ViewNotFilled,
+    /// Nobody has allowed the user of the session what the statement does.
+    PermissionDenied,
     /// Somebody wants the statement to stop, or it has run for too long.
     Stopped,
 };
@@ -516,6 +520,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.ConstraintViolation => EngineError.ConstraintViolation,
         error.FunctionFailed => EngineError.FunctionFailed,
         error.ViewNotFilled => EngineError.ViewNotFilled,
+        error.PermissionDenied => EngineError.PermissionDenied,
         error.Stopped => EngineError.Stopped,
         error.StackTooDeep => EngineError.StackTooDeep,
         else => EngineError.ExecutionError,
@@ -1426,6 +1431,13 @@ pub const Database = struct {
     user_names: std.StringHashMapUnmanaged(void) = .empty,
     /// The owner of the function that runs, if it is one with SECURITY DEFINER.
     definer: ?[]const u8 = null,
+    /// Whose privileges count for the tables of the view that is being read: those of its owner.
+    acting: ?[]const u8 = null,
+    access: access_mod.Access,
+    /// The one of SET ROLE, or of the session.
+    chosen_user: []const u8 = privilege.own_name,
+    /// The user for whom the setting `is_superuser` is.
+    noted_user: []const u8 = privilege.own_name,
     /// The statements that PREPARE and the extended protocol have given a name.
     named: named_statement.Store = .{},
 
@@ -1515,6 +1527,7 @@ pub const Database = struct {
             .notices = .init(allocator),
             .domain_checks = .init(allocator),
             .path_arena = .init(allocator),
+            .access = .init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
             .listener = listener,
@@ -1582,6 +1595,7 @@ pub const Database = struct {
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
         self.named.deinit(self.allocator);
+        self.access.deinit();
         self.catalog.close();
         var user_names = self.user_names.keyIterator();
         while (user_names.next()) |name| self.allocator.free(name.*);
@@ -2323,6 +2337,7 @@ pub const Database = struct {
             .all => {
                 const is_alone = self.current_txn == null or self.scope.?.is_transaction;
                 if (!is_alone) return EngineError.TransactionInProgress;
+                try self.setSetting("session_authorization", null, false);
                 self.config.resetAll() catch |err| return settingError(err);
                 self.advisory_locks.giveBackAll(self.io);
                 try self.listener.unlisten(null);
@@ -2596,6 +2611,21 @@ pub const Database = struct {
             error.InvalidParameterValue => return self.wrongSetting(name, text),
             else => return settingError(err),
         };
+        if (!self.config.find(name).?.definition.is_user) return;
+        // Another user of the session begins without another role.
+        if (!std.ascii.eqlIgnoreCase(name, "role")) try self.setSetting("role", "none", is_local);
+        try self.useUser();
+        try self.noteSuperuser();
+    }
+
+    /// Tells the clients whether the user of the session may do everything, as PostgreSQL does.
+    fn noteSuperuser(self: *Database) EngineError!void {
+        const name = self.chosen_user;
+        if (std.mem.eql(u8, name, self.noted_user)) return;
+        const is_superuser = try access_mod.Asker.ofRole(self, name) == null;
+        self.config.setFixed("is_superuser", if (is_superuser) "on" else "off") catch |err|
+            return settingError(err);
+        self.noted_user = name;
     }
 
     fn wrongSetting(self: *Database, name: []const u8, given: []const u8) EngineError {
@@ -2906,6 +2936,7 @@ pub const Database = struct {
         if (access != .none) try interrupt.look();
         self.applySettings();
         try self.usePath();
+        if (scope.outer_statement == null) self.access.forget();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
         if (scope.access != .none and scope.access != .read) try self.checkNotReadOnly();
@@ -2932,16 +2963,18 @@ pub const Database = struct {
             scope.savepoint = try self.newSavepoint();
         }
         self.pages.source = .{ .transaction = self.pages.transaction_count };
+        try self.noteSuperuser();
     }
 
     fn startReading(self: *Database, scope: *Scope) EngineError!void {
         if (self.pages.source != .idle) return; // The statement around this one has its pages.
         if (self.current_txn) |txn| if (txn.lease) |lease| {
             self.pages.source = .{ .lease = lease };
-            return;
+            return self.noteSuperuser();
         };
         scope.lease = try self.newestLease();
         self.pages.source = .{ .lease = scope.lease.? };
+        try self.noteSuperuser();
     }
 
     /// End a statement. What it has changed is committed, or stays in the transaction around it. If
@@ -3455,6 +3488,7 @@ pub const Database = struct {
         plan: *const LogicalPlan,
         ops: *OperatorChain,
     ) EngineError!void {
+        try access_mod.checkPlan(self, plan);
         const has_queries = query_once.hasQueries(*const PlanNode, plan.root) or
             query_once.hasQueries([]const planner_mod.CtePlan, plan.ctes);
         if (has_queries) try self.keepResults(ops);
@@ -4004,6 +4038,13 @@ pub const Database = struct {
         return values;
     }
 
+    fn ownerOfView(self: *Database, name: []const u8) EngineError![]const u8 {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const place: privilege.Place = .{ .kind = .table, .name = name };
+        return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), &place));
+    }
+
     fn buildViewScan(
         self: *Database,
         scan: PlanNode.Scan,
@@ -4013,6 +4054,9 @@ pub const Database = struct {
         if (self.view_depth == view_depth_max) return self.tooManyViews();
         self.view_depth += 1;
         defer self.view_depth -= 1;
+        const reader = self.acting;
+        defer self.acting = reader;
+        self.acting = try self.ownerOfView(scan.table);
         // Temporary arenas for parsing/planning. The rows are copied.
         var view_arena = AstArena.init(self.allocator);
         defer view_arena.deinit();
@@ -5621,6 +5665,32 @@ pub const Database = struct {
         return can_change;
     }
 
+    /// The columns of its table that some of a view stand for.
+    pub const ChangedByView = struct { table: []const u8, columns: []const []const u8 };
+
+    /// Null for a view whose rows no statement can change. `gpa` owns the result.
+    pub fn changedByView(
+        self: *Database,
+        gpa: Allocator,
+        name: []const u8,
+        columns: []const []const u8,
+    ) EngineError!?ChangedByView {
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const view = self.resolveUpdatableView(&arena, &arena.arena, name) orelse return null;
+        const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
+        defer table.deinit(self.allocator);
+        var own: std.ArrayList([]const u8) = .empty;
+        for (try targetColumns(arena.allocator(), &table, view)) |*column| {
+            const is_meant = for (columns) |each| {
+                if (std.ascii.eqlIgnoreCase(each, column.name)) break true;
+            } else false;
+            const index = if (is_meant) column.index orelse continue else continue;
+            try own.append(gpa, try gpa.dupe(u8, table.columns[index].name));
+        }
+        return .{ .table = try gpa.dupe(u8, view.base_table), .columns = own.items };
+    }
+
     /// The name of the column that an expression reads, or null if it computes something.
     fn columnRefName(expr: *const ast_mod.Expr) ?[]const u8 {
         var inner = expr;
@@ -6089,6 +6159,24 @@ pub const Database = struct {
         const columns = try self.rowColumns(arena.allocator(), table, row_names);
         return typing.shareTypesIn(arena, self.typeSource(), expr, columns) catch |err|
             return self.typingError(err);
+    }
+
+    /// The condition of a policy. The user has to be allowed to read the other tables in it.
+    pub fn policyExpr(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        sql: []const u8,
+    ) EngineError!*const ast_mod.Expr {
+        const expr = try self.parseStoredExpr(arena, sql);
+        const columns = try self.rowColumns(arena.allocator(), table, &.{});
+        var source = self.typeSource();
+        var reads: typing.Reads = .{ .arena = arena.allocator() };
+        if (try access_mod.Asker.of(self) != null) source.reads = &reads;
+        const typed = typing.shareTypesIn(arena, source, expr, columns) catch |err|
+            return self.typingError(err);
+        try access_mod.checkReads(self, arena.allocator(), &reads);
+        return typed;
     }
 
     /// What an expression can read of a row of `table`, also under the names `row_names`.
@@ -6798,6 +6886,7 @@ pub const Database = struct {
             error.CardinalityViolation,
             error.FunctionFailed,
             error.ViewNotFilled,
+            error.PermissionDenied,
             error.StackTooDeep,
             error.Stopped,
             => |of_expression| of_expression,
@@ -7334,6 +7423,7 @@ pub const Database = struct {
             error.ConstraintViolation => error.ConstraintViolation,
             error.FunctionFailed => error.FunctionFailed,
             error.ViewNotFilled => error.ViewNotFilled,
+            error.PermissionDenied => error.PermissionDenied,
             error.Stopped => error.Stopped,
             error.StackTooDeep => error.StackTooDeep,
             else => error.UnsupportedExpression,
@@ -7363,6 +7453,7 @@ pub const Database = struct {
         const db: *Database = @ptrCast(@alignCast(ptr));
         db.setSetting(name, value, is_local) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
+            error.PermissionDenied => error.PermissionDenied,
             error.UnknownParameter => error.UnknownParameter,
             error.InvalidParameterName => error.InvalidParameterName,
             error.FixedParameter => error.FixedParameter,
@@ -7435,7 +7526,10 @@ pub const Database = struct {
         var arena: AstArena = .init(gpa);
         defer arena.deinit();
         // The statement around a subquery has given it its types already.
-        if (count == .any_number) {
+        if (count == .of_function) {
+            const outer = access_mod.enterFunction(db, count.of_function) catch |err|
+                return subqueryError(err);
+            defer db.acting = outer;
             const body = db.bodyWithSharedTypes(&arena, stmt, outer_row) catch |err|
                 return subqueryError(err);
             return valueOfQuery(gpa, db, &body, outer_row, count);
@@ -7465,7 +7559,7 @@ pub const Database = struct {
             break :value try row.values[0].dupe(gpa);
         };
         errdefer value.free(gpa);
-        if (count == .any_number) return value;
+        if (count == .of_function) return value;
         var second = try subquery.next() orelse return value;
         second.deinit();
         return error.CardinalityViolation;
@@ -7736,8 +7830,9 @@ pub const Database = struct {
         const session = try self.keepUser(self.config.get("session_authorization").?);
         const chosen = self.config.get("role").?;
         const has_role = !std.mem.eql(u8, chosen, "none");
-        const current = if (has_role) try self.keepUser(chosen) else session;
-        self.catalog.user = .{ .session = session, .current = self.definer orelse current };
+        self.chosen_user = if (has_role) try self.keepUser(chosen) else session;
+        const current = self.definer orelse self.chosen_user;
+        self.catalog.user = .{ .session = session, .current = current };
     }
 
     /// The names stay until the end of the session, whoever still knows one.
@@ -8036,11 +8131,23 @@ pub const Database = struct {
             ),
         };
         self.detail.about(.{ .table = table.name, .constraint = name });
+        if (!try access_mod.mayShow(self, table, .{ .index = index })) {
+            if (when == .making_index) self.detail.explain("Duplicate keys exist.", .{});
+            return err;
+        }
         switch (when) {
             .writing_row => self.detail.explain("Key {f} already exists.", .{key}),
             .making_index => self.detail.explain("Key {f} is duplicated.", .{key}),
         }
         return err;
+    }
+
+    /// For what only a superuser may do, and is no statement of the database.
+    pub fn checkSuperuser(self: *Database, comptime action: []const u8) EngineError!void {
+        if (std.mem.eql(u8, self.config.get("is_superuser").?, "on")) return;
+        const failed = access_mod.refuse(self, "", "permission denied to " ++ action, .{});
+        self.detail.explain("Only roles with the SUPERUSER attribute may do this.", .{});
+        return failed;
     }
 
     /// Refuses a name that every table has for a column already.
@@ -8115,6 +8222,9 @@ pub const Database = struct {
             }
             stmt = try own.resolve(self, stmt);
         }
+        if (scope.access != .none) {
+            try access_object.check(self, infra_alloc.allocator(), &stmt);
+        }
         try temporary.prepare(self, arena.?, &stmt);
         if (scope.cursor) |cursor| {
             scope.cursor = null;
@@ -8167,7 +8277,7 @@ pub const Database = struct {
                 return .{ .message = "VACUUM" };
             },
             .analyze => |*analyze| {
-                try maintenance.analyze(self, analyze.tables);
+                try maintenance.analyze(self, analyze.tables, "analyze");
                 return .{ .message = "ANALYZE" };
             },
             .cluster => |*cluster| {
@@ -8581,17 +8691,36 @@ pub const Database = struct {
             // What the client sends as a text becomes what it stands beside, such as a label.
             else => parameter.* = .{ .column_type = .untyped },
         };
-        const known: typing.Known = .{ .parameters = own };
-        return typing.shareTypes(arena, self.typeSource(), stmt, known, needs_types) catch |err|
-            return self.typingError(err);
+        return self.allowedTypes(arena, stmt, .{ .parameters = own }, needs_types);
     }
 
     /// The query of a view or of a new table.
     fn typedQuery(self: *Database, arena: *AstArena, query: ast_mod.Stmt) EngineError!ast_mod.Stmt {
-        const needs_types = try self.needsTypes(query);
-        const known: typing.Known = .{ .shows_names = false };
-        return typing.shareTypes(arena, self.typeSource(), query, known, needs_types) catch |err|
+        return self.allowedTypes(
+            arena,
+            query,
+            .{ .shows_names = false },
+            try self.needsTypes(query),
+        );
+    }
+
+    /// `typing.shareTypes`. The user has to be allowed to read and change what the statement does.
+    fn allowedTypes(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+        known: typing.Known,
+        needs_types: bool,
+    ) EngineError!ast_mod.Stmt {
+        var source = self.typeSource();
+        const is_checked = try access_mod.Asker.of(self) != null;
+        var reads: typing.Reads = .{ .arena = arena.allocator() };
+        if (is_checked) source.reads = &reads;
+        const has_to_type = needs_types or is_checked;
+        const typed = typing.shareTypes(arena, source, stmt, known, has_to_type) catch |err|
             return self.typingError(err);
+        if (is_checked) try access_mod.checkRows(self, arena.allocator(), &stmt, &reads);
+        return typed;
     }
 
     pub fn typeSource(self: *Database) typing.Source {
@@ -8641,11 +8770,8 @@ pub const Database = struct {
             };
         }
         const stmt: ast_mod.Stmt = .{ .select = body.* };
-        const source = self.typeSource();
-        const needs_types = try self.needsTypes(stmt);
         const known: typing.Known = .{ .outer = columns };
-        const typed = typing.shareTypes(arena, source, stmt, known, needs_types) catch |err|
-            return self.typingError(err);
+        const typed = try self.allowedTypes(arena, stmt, known, try self.needsTypes(stmt));
         return typed.select;
     }
 
@@ -8703,13 +8829,14 @@ pub const Database = struct {
     // ── ANALYZE ──────────────────────────
 
     /// Skips a table that it cannot read.
-    pub fn analyzeAll(self: *Database) EngineError!void {
+    pub fn analyzeAll(self: *Database, comptime verb: []const u8) EngineError!void {
         const names = self.catalog.listTables(self.allocator) catch |err| return catalogError(err);
         defer {
             for (names) |name| self.allocator.free(name);
             self.allocator.free(names);
         }
         for (names) |name| {
+            if (!try access_object.mayMaintain(self, name, verb)) continue;
             self.analyzeTable(name) catch |err| if (err == error.Stopped) return err;
         }
     }
