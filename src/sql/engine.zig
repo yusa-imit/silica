@@ -519,6 +519,7 @@ pub fn rowError(err: executor_mod.ExecError) EngineError {
         error.StorageError => EngineError.StorageError,
         error.TableNotFound => EngineError.TableNotFound,
         error.TransactionEnded => EngineError.TransactionError,
+        error.NotLeader => EngineError.NotLeader,
         error.RecursionTooLong => EngineError.RecursionTooLong,
         error.InvalidRowData, error.ExecutionError => EngineError.ExecutionError,
         else => |eval_error| evalError(eval_error),
@@ -994,7 +995,13 @@ const OpenRows = struct {
         const outer = self.enter();
         defer self.leave(&outer);
         errdefer self.has_failed = true;
-        return self.rows.next();
+        return self.rows.next() catch |err| self.causeOf(err);
+    }
+
+    /// See `Database.causeOf`.
+    fn causeOf(self: *const OpenRows, err: ExecError) ExecError {
+        const has_lost_lead = self.pages.is_writing and self.pages.has_lost_lead;
+        return if (has_lost_lead and self.source == .transaction) error.NotLeader else err;
     }
 
     /// Read all rows that are left, before a statement of the same transaction changes the pages
@@ -1008,7 +1015,7 @@ const OpenRows = struct {
             try self.kept.ensureUnusedCapacity(gpa, 1);
             const row = self.rows.next() catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                self.failure = err;
+                self.failure = self.causeOf(err);
                 break;
             };
             self.kept.appendAssumeCapacity(row orelse break);
@@ -2196,9 +2203,10 @@ pub const Database = struct {
             self.pages.source = .{ .transaction = self.pages.transaction_count };
             try self.advanceStatement();
             self.endChanges(txn, has_temporary) catch |err| {
+                const cause = self.causeOf(err);
                 self.finishTransaction();
                 self.keepNumbers();
-                return err;
+                return cause;
             };
         }
         if (self.pages.is_writing) self.pages.commit() catch |err| {
@@ -2826,8 +2834,9 @@ pub const Database = struct {
         const is_statement = scope.outer_statement == null;
         errdefer if (is_statement) self.endStatement(true);
         var result = outcome catch |err| {
+            const cause = self.causeOf(err);
             self.takeBack(scope);
-            return err;
+            return cause;
         };
         errdefer result.close(self.allocator);
         if (scope.access != .write) {
@@ -2841,15 +2850,17 @@ pub const Database = struct {
         }
         if (is_statement and result.rows != null) if (self.described_rows) |rows| {
             const description = self.describeText(rows.arena, rows._sql, &.{}) catch |err| {
+                const cause = self.causeOf(err);
                 self.takeBack(scope);
-                return err;
+                return cause;
             };
             rows.columns = description.columns;
         };
         if (self.pages.failure_count != scope.failure_count) {
             // Somebody has ignored an error of the disk.
+            const cause = self.causeOf(EngineError.StorageError);
             self.takeBack(scope);
-            return EngineError.StorageError;
+            return cause;
         }
         if (scope.is_transaction) {
             try self.commitTransaction();
@@ -2857,6 +2868,13 @@ pub const Database = struct {
             if (self.pages.is_writing) self.endSavepoint(number);
         }
         return result;
+    }
+
+    /// What to say of an error of the open transaction. If another server leads now, it all comes
+    /// from that.
+    fn causeOf(self: *const Database, err: EngineError) EngineError {
+        const has_lost_lead = self.pages.is_writing and self.pages.has_lost_lead;
+        return if (has_lost_lead) EngineError.NotLeader else err;
     }
 
     fn takeBack(self: *Database, scope: *const Scope) void {
