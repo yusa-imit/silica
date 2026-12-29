@@ -114,7 +114,7 @@ const Product = struct {
     const Waiting = struct {
         part: *const Expr,
         needs: BitSet,
-        /// The inputs whose columns it compares, if it is an equality of two columns.
+        /// The two inputs, if it is an equality of a value of one and a value of another one.
         tie: ?[2]usize,
     };
 
@@ -151,11 +151,12 @@ const Product = struct {
             // One that must not move is for the join that it was written for.
             const all: std.bit_set.Range = .{ .start = condition.first, .end = condition.end };
             if (needs.count() == 0) needs.setRangeValue(all, true);
-            try waiting.append(gpa, .{ .part = part, .needs = needs, .tie = reader.tieOf(part) });
+            const tie = try reader.tieOf(part);
+            try waiting.append(gpa, .{ .part = part, .needs = needs, .tie = tie });
         }
         for (parts) |part| {
             const needs = try reader.inputsOf(part) orelse try BitSet.initEmpty(gpa, inputs.len);
-            const tie = reader.tieOf(part);
+            const tie = try reader.tieOf(part);
             switch (needs.count()) {
                 0 => try above.append(gpa, part),
                 1 => try below[needs.findFirstSet().?].append(gpa, part),
@@ -260,7 +261,16 @@ const Reader = struct {
             },
             .paren => |inner| return self.add(inputs, inner),
             // If a constant does not fit the type, that is an error for every row.
-            .cast => |cast| return isConstant(cast.expr),
+            .cast => |cast| {
+                const is_safe = switch (cast.target_type) {
+                    .type_text, .type_varchar, .type_citext => cast.modifier.domain == null,
+                    else => false,
+                };
+                return isConstant(cast.expr) or is_safe and self.add(inputs, cast.expr);
+            },
+            .function_call => |call| {
+                return safe_functions.has(call.name) and self.addAll(inputs, call.args);
+            },
             .unary_op => |unary| return switch (unary.op) {
                 .not => self.add(inputs, unary.operand),
                 .negate => isConstant(unary.operand),
@@ -305,17 +315,19 @@ const Reader = struct {
         return null;
     }
 
-    fn tieOf(self: *const Reader, part: *const Expr) ?[2]usize {
+    fn tieOf(self: *const Reader, part: *const Expr) Allocator.Error!?[2]usize {
         if (part.* != .binary_op or part.binary_op.op != .equal) return null;
-        const left = part.binary_op.left;
-        const right = part.binary_op.right;
-        if (left.* != .column_ref or right.* != .column_ref) return null;
-        return .{
-            self.inputOf(left.column_ref) orelse return null,
-            self.inputOf(right.column_ref) orelse return null,
-        };
+        const left = try self.onlyInput(part.binary_op.left) orelse return null;
+        const right = try self.onlyInput(part.binary_op.right) orelse return null;
+        return .{ left, right };
     }
 };
+
+/// Functions that have a result for all texts.
+const safe_functions = std.StaticStringMap(void).initComptime(.{
+    .{"lower"}, .{"upper"}, .{"trim"},   .{"btrim"},  .{"ltrim"},
+    .{"rtrim"}, .{"md5"},   .{"length"}, .{"concat"}, .{"coalesce"},
+});
 
 fn isConstant(expr: *const Expr) bool {
     return switch (rewrite.bare(expr).*) {
