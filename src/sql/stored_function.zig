@@ -8,7 +8,7 @@
 //!
 //! A type has the number of its `ColumnType`, the bytes of its modifier, and its name if the user
 //! has made it. Older records begin with the number of their parameters, and their types are only
-//! an `ast.DataType`.
+//! numbers, see `ast.DataType.ofSilica2`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -394,7 +394,8 @@ const Reader = struct {
     }
 
     fn oldType(self: *Reader) Error!cast.Target {
-        return .fromAst(try self.oneOf(ast.DataType), .{});
+        const found = ast.DataType.ofSilica2(try self.number(u8));
+        return .fromAst(found orelse return error.InvalidSchemaData, .{});
     }
 
     fn number(self: *Reader, comptime T: type) Error!T {
@@ -466,12 +467,14 @@ test "a record gives the function back" {
 test "a record of Silica 2.0 has only the numbers of the types" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const integer = @backingInt(ast.DataType.type_integer);
-    const record = [_]u8{ 1, 0, 1, 0, 'x', integer, 0, integer, 3, 0 } ++ "sql".* ++
+    const integer = 0;
+    const numeric = 11;
+    const record = [_]u8{ 1, 0, 1, 0, 'x', integer, 0, numeric, 3, 0 } ++ "sql".* ++
         [_]u8{ 5, 0, 0, 0 } ++ "x + 1".* ++ [_]u8{0};
     const found = try read(arena_state.allocator(), NoTypes{}, "next", &record);
     try testing.expectEqualStrings("x", found.parameters[0].name);
-    try testing.expectEqual(.integer, found.result.kind.value.column_type);
+    try testing.expectEqual(.integer, found.parameters[0].type.column_type);
+    try testing.expectEqual(.numeric, found.result.kind.value.column_type);
     try testing.expectEqual(Language.sql, found.language);
     try testing.expectEqualStrings("x + 1", found.body);
     try testing.expectEqual(ast.FunctionVolatility.immutable, found.volatility);
