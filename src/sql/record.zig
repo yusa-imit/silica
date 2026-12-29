@@ -77,6 +77,11 @@ pub fn joinNames(gpa: Allocator, names: []const []const u8) Allocator.Error![]u8
     return text.toOwnedSlice(gpa);
 }
 
+/// How many names `joinNames` has put together.
+pub fn countOf(names: []const u8) usize {
+    return std.mem.countScalar(u8, names, name_end);
+}
+
 /// `(1,"a b",)`, with nothing for NULL. The caller owns the text.
 pub fn format(gpa: Allocator, record: Record) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;

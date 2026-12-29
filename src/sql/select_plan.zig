@@ -35,7 +35,7 @@ pub fn isSlot(column: []const u8) bool {
 }
 
 /// The name of the column at a place of the row, where the name of the column is not enough.
-fn placeName(arena: Allocator, place: usize) Allocator.Error!ast.Name {
+pub fn placeName(arena: Allocator, place: usize) Allocator.Error!ast.Name {
     return .{ .name = try std.fmt.allocPrint(arena, place_mark ++ "{d}", .{place}) };
 }
 
