@@ -640,6 +640,8 @@ pub const TableInfo = struct {
     children: []const []const u8 = &.{},
     /// Of a materialized view, whether it has the rows of its query. Null for a table.
     is_filled: ?bool = null,
+    /// Whether it is no table, but tells the columns of a view.
+    stands_for_view: bool = false,
 
     pub fn isView(self: *const TableInfo) bool {
         return self.is_filled != null;

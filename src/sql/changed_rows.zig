@@ -94,11 +94,16 @@ pub const ChangedRows = struct {
         if (is_joined and taken == null) self.taken = &self.own_taken;
         if (is_joined) self.join = try .open(db, source);
         errdefer if (self.join) |*join| join.close();
-        const condition = target.onTable(self.predicate);
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer arena.deinit();
         const wanted: Database.WantedRows = .{
-            .name = if (condition == null) "" else source.plan.filter.input.scan.name(),
-            .condition = condition,
+            .name = if (self.predicate == null) "" else source.plan.filter.input.scan.name(),
+            .condition = if (self.predicate) |own|
+                try target.onTable(arena.allocator(), own)
+            else
+                null,
             .outer = target.scope,
+            .rules = target.conditions,
         };
         try self.scan.initFor(db, &target.table, &wanted);
         if (is_joined) return;

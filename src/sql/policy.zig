@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 const access = @import("access.zig");
 const ast = @import("ast.zig");
@@ -16,6 +17,7 @@ const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
 const query_once = @import("query_once.zig");
+const reason = @import("reason.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const role = @import("role.zig");
@@ -305,11 +307,17 @@ pub fn forWrite(
         if (try condition(db, arena, table, write.kind, .new)) |expr| try new.append(gpa, expr);
     }
     if (write.reads_rows) if (try condition(db, arena, table, .select, .existing)) |expr| {
-        if (write.kind != .insert) try existing.append(gpa, expr);
+        const is_known = existing.items.len > 0 and areSame(existing.items[0], expr);
+        if (write.kind != .insert and !is_known) try existing.append(gpa, expr);
         // The statement must not write a row that it could not read afterwards.
         if (write.kind != .delete) try new.append(gpa, expr);
     };
     return .{ .existing = existing.items, .new = new.items };
+}
+
+/// Most policies are for all commands.
+fn areSame(a: *const Expr, b: *const Expr) bool {
+    return rewrite.equal(rewrite.AsWritten{}, Expr, a.*, b.*);
 }
 
 /// Whether one of the values of SET reads a column.
@@ -380,6 +388,18 @@ fn join(
     return arena.create(Expr, .{ .binary_op = .{ .left = first, .op = op, .right = right } });
 }
 
+/// What the policies of a table ask of the rows of a scan. The table has some.
+fn conditionOfScan(
+    db: *Database,
+    arena: *ast.AstArena,
+    scan: PlanNode.Scan,
+) EngineError!*const Expr {
+    const readable = (try condition(db, arena, scan.table, .select, .existing)).?;
+    const command = scan.command orelse return readable;
+    const own = (try condition(db, arena, scan.table, command, .existing)).?;
+    return if (areSame(own, readable)) readable else join(arena, own, .@"and", readable);
+}
+
 /// How deep conditions of policies can be inside each other: a policy can read a table that has
 /// policies itself.
 const depth_max = 16;
@@ -387,7 +407,9 @@ const depth_max = 16;
 /// Leaves out the rows of a table that its policies hide from a statement that reads.
 pub const PolicyOp = struct {
     db: *Database,
-    input: RowIterator,
+    scan: PlanNode.Scan,
+    /// Null until `begin`. Before that, the condition can help to find the rows.
+    input: ?RowIterator = null,
     /// Owns `predicate` and `names`.
     arena: ast.AstArena,
     predicate: *const Expr = undefined,
@@ -398,31 +420,60 @@ pub const PolicyOp = struct {
     results: *query_once.Results,
 
     /// The caller calls `destroy` on the result, after the last row.
-    pub fn create(
-        db: *Database,
-        input: RowIterator,
-        scan: PlanNode.Scan,
-    ) EngineError!*PolicyOp {
+    pub fn create(db: *Database, scan: PlanNode.Scan) EngineError!*PolicyOp {
         const gpa = db.allocator;
         const results: *query_once.Results = try .create(gpa, null);
         const op = gpa.create(PolicyOp) catch |err| {
             results.destroy();
             return err;
         };
-        op.* = .{ .db = db, .input = input, .arena = .init(gpa), .results = results };
+        op.* = .{ .db = db, .scan = scan, .arena = .init(gpa), .results = results };
         errdefer op.destroy();
-        op.predicate = (try condition(db, &op.arena, scan.table, .select, .existing)).?;
-        if (scan.command) |command| {
-            const own = (try condition(db, &op.arena, scan.table, command, .existing)).?;
-            op.predicate = try join(&op.arena, own, .@"and", op.predicate);
-        }
-
-        const input_names = try input.columns(db.allocator);
-        defer db.allocator.free(input_names);
-        const names = try op.arena.allocator().alloc([]const u8, input_names.len);
-        for (names, input_names) |*name, column| name.* = executor.bareName(column);
-        op.names = names;
+        op.predicate = try op.read();
         return op;
+    }
+
+    fn read(self: *PolicyOp) EngineError!*const Expr {
+        const db = self.db;
+        const explanation = db.explanation orelse
+            return conditionOfScan(db, &self.arena, self.scan);
+        const gpa = explanation.arena;
+        const command = if (self.scan.command) |command| @tagName(command) else "";
+        const user = db.acting orelse db.catalog.user.current;
+        const key = try std.mem.join(gpa, "\x00", &.{ self.scan.table, command, user });
+        if (explanation.policies.get(key)) |known| return known;
+        // It lives as long as the explanation.
+        var arena: ast.AstArena = .init(gpa);
+        const own = try conditionOfScan(db, &arena, self.scan);
+        try explanation.policies.put(gpa, key, own);
+        return own;
+    }
+
+    /// Whether it waits for the rows of this scan.
+    pub fn isFor(self: *const PolicyOp, scan: PlanNode.Scan) bool {
+        if (self.input != null or scan.command != self.scan.command) return false;
+        return std.mem.eql(u8, scan.table, self.scan.table);
+    }
+
+    /// `predicate` as a list, for `index_lookup.Condition.addRules`.
+    pub fn rules(self: *const PolicyOp) []const *const Expr {
+        return (&self.predicate)[0..1];
+    }
+
+    /// What the queries in `predicate` have around them.
+    pub fn scope(self: *const PolicyOp) *const Row {
+        return &self.results.scope;
+    }
+
+    pub fn begin(self: *PolicyOp, input: RowIterator) EngineError!void {
+        assert(self.input == null);
+        const gpa = self.db.allocator;
+        const input_names = try input.columns(gpa);
+        defer gpa.free(input_names);
+        const names = try self.arena.allocator().alloc([]const u8, input_names.len);
+        for (names, input_names) |*name, column| name.* = executor.bareName(column);
+        self.names = names;
+        self.input = input;
     }
 
     pub fn destroy(self: *PolicyOp) void {
@@ -433,7 +484,7 @@ pub const PolicyOp = struct {
     }
 
     pub fn next(self: *PolicyOp) executor.ExecError!?Row {
-        while (try self.input.next()) |next_row| {
+        while (try self.input.?.next()) |next_row| {
             var row = next_row;
             errdefer row.deinit();
             if (try self.isReadable(&row)) return row;
@@ -444,7 +495,11 @@ pub const PolicyOp = struct {
 
     fn isReadable(self: *PolicyOp, row: *const Row) executor.EvalError!bool {
         const db = self.db;
-        if (db.policy_depth == depth_max) return error.UnsupportedExpression;
+        if (db.policy_depth == depth_max) {
+            const text = "infinite recursion detected in policy for relation \"{s}\"";
+            const name = schema.ownName(self.scan.table);
+            return reason.give(error.UnsupportedExpression, "42P17", text, .{name});
+        }
         db.policy_depth += 1;
         defer db.policy_depth -= 1;
         const seen: Row = .{
@@ -459,11 +514,11 @@ pub const PolicyOp = struct {
     }
 
     pub fn close(self: *PolicyOp) void {
-        self.input.close();
+        if (self.input) |input| input.close();
     }
 
     pub fn columns(self: *PolicyOp, gpa: Allocator) Allocator.Error![]const []const u8 {
-        return self.input.columns(gpa);
+        return self.input.?.columns(gpa);
     }
 
     pub fn iterator(self: *PolicyOp) RowIterator {

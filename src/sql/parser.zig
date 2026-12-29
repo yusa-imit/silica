@@ -1486,11 +1486,10 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.kw_as);
-        // The rows of a WITH query are always kept, and made as far as something reads them. That
-        // gives the answer of both.
-        if (self.match(.kw_not)) {
+        const is_materialized: ?bool = if (self.match(.kw_not)) no: {
             try self.expectWord("MATERIALIZED");
-        } else _ = self.matchWord("MATERIALIZED");
+            break :no false;
+        } else if (self.matchWord("MATERIALIZED")) true else null;
         _ = try self.expect(.left_paren);
         const body = try self.parseCteBody(takes_changes);
         _ = try self.expect(.right_paren);
@@ -1501,6 +1500,7 @@ pub const Parser = struct {
         return .{
             .name = name,
             .body = body,
+            .is_materialized = is_materialized,
             .column_names = if (col_names.items.len > 0)
                 col_names.toOwnedSlice(a) catch return error.OutOfMemory
             else

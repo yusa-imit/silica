@@ -16,6 +16,7 @@ const planner_mod = @import("planner.zig");
 const cost_mod = @import("cost.zig");
 const catalog_mod = @import("catalog.zig");
 const push_down = @import("push_down.zig");
+const push_into = @import("push_into.zig");
 const rewrite = @import("rewrite.zig");
 
 const PlanNode = planner_mod.PlanNode;
@@ -394,9 +395,20 @@ pub const Optimizer = struct {
     fn optimizeFilter(self: *Optimizer, filter: PlanNode.Filter) !*const PlanNode {
         if (self.isAlwaysTrue(filter.predicate)) return self.optimizeNode(filter.input);
         if (filter.input.* == .join) return self.optimizeJoins(filter.input, filter.predicate);
+        if (filter.input.* == .subquery_scan) return self.optimizeFilteredQuery(filter);
         return self.createNode(.{ .filter = .{
             .input = try self.optimizeNode(filter.input),
             .predicate = filter.predicate,
+        } });
+    }
+
+    /// What can move into the query is a condition for its own rows then.
+    fn optimizeFilteredQuery(self: *Optimizer, filter: PlanNode.Filter) !*const PlanNode {
+        const node = try push_into.filterQuery(self.arena, filter.input, filter.predicate);
+        if (node.* != .filter) return self.optimizeNode(node);
+        return self.createNode(.{ .filter = .{
+            .input = try self.optimizeNode(node.filter.input),
+            .predicate = node.filter.predicate,
         } });
     }
 

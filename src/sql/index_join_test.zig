@@ -55,7 +55,7 @@ const queries = [_]struct { []const u8, u32 }{
     .{ "SELECT f.name, u.id, o.x FROM users u JOIN unnest(ARRAY[1, 2]) AS o(x) ON true " ++
         "RIGHT JOIN few f ON u.id = f.n ORDER BY 1, 2, 3", 1 },
     .{ "SELECT f.name, u.id, c.label FROM users u LEFT JOIN cities c (number, label) " ++
-        "ON c.number = u.city_id RIGHT JOIN few f ON u.id = f.n ORDER BY 1, 2, 3", 1 },
+        "ON c.number = u.city_id RIGHT JOIN few f ON u.id = f.n ORDER BY 1, 2, 3", 2 },
     .{ "SELECT f.name, u.id, q.half FROM (SELECT id / 2 AS half FROM cities) AS q JOIN users u " ++
         "ON q.half = u.id JOIN few f ON u.id = f.n ORDER BY 1, 2, 3", 3 },
     // All rows of a side are in the result, so that all have to be read.

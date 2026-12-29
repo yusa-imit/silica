@@ -22,6 +22,7 @@ const index_lookup = @import("index_lookup.zig");
 const IndexInfo = @import("catalog.zig").IndexInfo;
 const TableInfo = @import("catalog.zig").TableInfo;
 const PlanNode = @import("planner.zig").PlanNode;
+const push_into = @import("push_into.zig");
 const rewrite = @import("rewrite.zig");
 
 /// What the rows of a part of a query have to have in some columns. Rows without it are not wanted,
@@ -90,6 +91,110 @@ pub const Hint = struct {
         const rest = std.mem.cutPrefix(u8, listed.name, name) orelse return null;
         const column = std.mem.cutPrefix(u8, rest, ".") orelse return null;
         return table.columnIndex(column);
+    }
+};
+
+/// A hint for the rows of a query in FROM, in the names that they have inside it.
+pub const InnerHints = struct {
+    arena: ast.AstArena,
+    items: std.ArrayList(*Item) = .empty,
+
+    pub const Item = struct {
+        /// Gives the rows inside the query.
+        node: *const PlanNode,
+        hint: Hint,
+        listed: std.ArrayList(ListedColumn) = .empty,
+        /// What it is made of.
+        source: *Hint,
+    };
+
+    pub fn create(
+        gpa: Allocator,
+        query: *const PlanNode,
+        hint: *Hint,
+    ) Allocator.Error!*InnerHints {
+        const self = try gpa.create(InnerHints);
+        self.* = .{ .arena = .init(gpa) };
+        errdefer self.destroy(gpa);
+        const arena = self.arena.allocator();
+        var next: ?*Hint = hint;
+        while (next) |source| : (next = source.next) for (source.listed) |*listed| {
+            const rest = std.mem.cutPrefix(u8, listed.name, query.subquery_scan.alias) orelse
+                continue;
+            const column: ast.Name = .{
+                .name = std.mem.cutPrefix(u8, rest, ".") orelse continue,
+                .prefix = query.subquery_scan.alias,
+            };
+            const origins = try push_into.originsOf(&self.arena, query, column) orelse continue;
+            for (origins) |*origin| {
+                const item = try self.itemFor(origin.node, source);
+                var own = listed.*;
+                own.name = try executor.qualifiedName(
+                    arena,
+                    origin.column.prefix orelse "",
+                    origin.column.name,
+                );
+                try item.listed.append(arena, own);
+            }
+        };
+        for (self.items.items, 0..) |item, i| {
+            item.hint.listed = item.listed.items;
+            for (self.items.items[0..i]) |other| {
+                if (other.node == item.node) item.hint.next = &other.hint;
+            }
+        }
+        return self;
+    }
+
+    fn itemFor(
+        self: *InnerHints,
+        node: *const PlanNode,
+        source: *Hint,
+    ) Allocator.Error!*Item {
+        for (self.items.items) |item| {
+            if (item.node == node and item.source == source) return item;
+        }
+        const arena = self.arena.allocator();
+        const item = try arena.create(Item);
+        const is_sample = source.is_sample;
+        item.* = .{
+            .node = node,
+            .hint = .{ .listed = &.{}, .is_sample = is_sample },
+            .source = source,
+        };
+        try self.items.append(arena, item);
+        return item;
+    }
+
+    pub fn destroy(self: *InnerHints, gpa: Allocator) void {
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    /// What the operator of a node gets, or null if there is nothing for it.
+    pub fn of(self: *const InnerHints, node: *const PlanNode) ?*Hint {
+        var i = self.items.items.len;
+        while (i > 0) {
+            i -= 1; // The last one has the others behind it.
+            if (self.items.items[i].node == node) return &self.items.items[i].hint;
+        }
+        return null;
+    }
+
+    /// Tells the hints that these are made of whether an index has served them: in each query of a
+    /// UNION.
+    pub fn settle(self: *const InnerHints) void {
+        for (self.items.items) |item| {
+            var is_used = true;
+            var row_count: f64 = 0;
+            for (self.items.items) |other| if (other.source == item.source) {
+                is_used = is_used and other.hint.is_used;
+                row_count += other.hint.row_count;
+            };
+            if (!is_used) continue;
+            item.source.is_used = true;
+            item.source.row_count = row_count;
+        }
     }
 };
 
@@ -205,11 +310,11 @@ pub fn sideToFind(
     ops: *const OperatorChain,
 ) EngineError!?Side {
     const condition = join.on_condition orelse return null;
-    // The whole side can be read more than once, but not the tables of a join in it.
-    const finds_right = canLeaveOut(join, .right) and isOfOneTable(join.right) and
-        try hasIndex(db, join.right, condition);
+    // The rows on the right are looked for more than once.
+    const finds_right = canLeaveOut(join, .right) and
+        try hasIndex(db, join.right, condition, .often);
     const finds_left = !has_order and canLeaveOut(join, .left) and
-        try hasIndex(db, join.left, condition);
+        try hasIndex(db, join.left, condition, .once);
     if (!finds_right or !finds_left) {
         return if (finds_right) .right else if (finds_left) .left else null;
     }
@@ -219,38 +324,58 @@ pub fn sideToFind(
     return if (left_count <= try guessRowCount(db, join.right, ops)) .right else .left;
 }
 
-fn isOfOneTable(node: *const PlanNode) bool {
-    return switch (node.*) {
-        .scan => true,
-        .filter => |filter| isOfOneTable(filter.input),
-        else => false,
-    };
-}
+/// How many times somebody looks for some rows of a node. If it is a join and it is often, an index
+/// has to find all of its rows: those of the other table must not be read whole each time.
+const Times = enum { once, often };
 
 /// Whether an index has one of the columns that have to be equal to a column of the other side.
-fn hasIndex(db: *Database, node: *const PlanNode, condition: *const Expr) EngineError!bool {
+fn hasIndex(
+    db: *Database,
+    node: *const PlanNode,
+    condition: *const Expr,
+    times: Times,
+) EngineError!bool {
     const expr = rewrite.bare(condition);
     if (expr.* != .binary_op) return false;
     const operation = expr.binary_op;
     return switch (operation.op) {
-        .@"and" => try hasIndex(db, node, operation.left) or
-            try hasIndex(db, node, operation.right),
-        .equal => try hasIndexOf(db, node, operation.left) or
-            try hasIndexOf(db, node, operation.right),
+        .@"and" => try hasIndex(db, node, operation.left, times) or
+            try hasIndex(db, node, operation.right, times),
+        .equal => try hasIndexOf(db, node, operation.left, times) or
+            try hasIndexOf(db, node, operation.right, times),
         else => false,
     };
 }
 
-fn hasIndexOf(db: *Database, node: *const PlanNode, expr: *const Expr) EngineError!bool {
+fn hasIndexOf(
+    db: *Database,
+    node: *const PlanNode,
+    expr: *const Expr,
+    times: Times,
+) EngineError!bool {
     const inner = rewrite.bare(expr);
     if (inner.* != .column_ref) return false;
     switch (node.*) {
-        .filter => |filter| return hasIndexOf(db, filter.input, expr),
-        .arrange => |arrange| return hasIndexOf(db, arrange.input, expr),
-        .shared_columns => |shared| return hasIndexOf(db, shared.input, expr),
+        .filter => |filter| return hasIndexOf(db, filter.input, expr, times),
+        .arrange => |arrange| return hasIndexOf(db, arrange.input, expr, times),
+        .shared_columns => |shared| return hasIndexOf(db, shared.input, expr, times),
         .join => |*join| {
-            if (canLeaveOut(join, .right) and try hasIndexOf(db, join.left, expr)) return true;
-            return canLeaveOut(join, .left) and try hasIndexOf(db, join.right, expr);
+            const left = canLeaveOut(join, .right) and
+                try hasIndexOf(db, join.left, expr, times);
+            if (left and try canFindRest(db, join, .right, times)) return true;
+            return canLeaveOut(join, .left) and try hasIndexOf(db, join.right, expr, times) and
+                try canFindRest(db, join, .left, times);
+        },
+        .subquery_scan => {
+            var arena: ast.AstArena = .init(db.allocator);
+            defer arena.deinit();
+            const column = inner.column_ref;
+            const origins = try push_into.originsOf(&arena, node, column) orelse return false;
+            for (origins) |*origin| {
+                const own: Expr = .{ .column_ref = origin.column };
+                if (!try hasIndexOf(db, origin.node, &own, times)) return false;
+            }
+            return true;
         },
         .scan => {
             const scan = Database.joinableScan(node) orelse return false;
@@ -269,6 +394,19 @@ fn hasIndexOf(db: *Database, node: *const PlanNode, expr: *const Expr) EngineErr
         },
         else => return false,
     }
+}
+
+/// Whether the rows of one side of a join can be found for those of the other one.
+fn canFindRest(
+    db: *Database,
+    join: *const PlanNode.Join,
+    side: Side,
+    times: Times,
+) EngineError!bool {
+    if (times == .once) return true;
+    const condition = join.on_condition orelse return false;
+    if (!canLeaveOut(join, side)) return false;
+    return hasIndex(db, if (side == .left) join.left else join.right, condition, .often);
 }
 
 /// About how many rows have to be read for a part of a query, or more than there are if nobody
@@ -300,6 +438,17 @@ pub fn guessRowCount(
                 else => left + right,
             };
         },
+        .set_op => |set| try guessRowCount(db, set.left, ops) +
+            try guessRowCount(db, set.right, ops),
+        inline .subquery_scan,
+        .project,
+        .sort,
+        .distinct,
+        .aggregate,
+        .window,
+        .unfold,
+        .limit,
+        => |own| try guessRowCount(db, own.input, ops),
         else => std.math.inf(f64),
     };
 }

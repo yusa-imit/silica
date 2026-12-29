@@ -83,6 +83,7 @@ const typing = @import("typing.zig");
 const Triggers = trigger_mod.Triggers;
 const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
+const OuterValues = @import("outer_values.zig").OuterValues;
 const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -111,6 +112,8 @@ const join_key = @import("join_key.zig");
 const named_statement = @import("named_statement.zig");
 const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const NewRows = @import("new_rows.zig").NewRows;
+const push_down = @import("push_down.zig");
+const push_into = @import("push_into.zig");
 const query_once = @import("query_once.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
@@ -205,6 +208,7 @@ const table_rules = @import("table_rules.zig");
 const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
 const view_mod = @import("view.zig");
+const view_plan = @import("view_plan.zig");
 const set_function = @import("set_function.zig");
 const UnfoldOp = set_function.UnfoldOp;
 const upgrade = @import("upgrade.zig");
@@ -768,6 +772,11 @@ pub const OperatorChain = struct {
     filter: ?*FilterOp = null,
     project: ?*ProjectOp = null,
     subquery: ?*SubqueryOp = null,
+    view: ?*view_plan.ViewOp = null,
+    outer_values: ?*OuterValues = null,
+    /// What the operators around a query in FROM want of its rows. `below` has it for the query.
+    inner_hints: ?*index_join.InnerHints = null,
+    hints: ?*const index_join.InnerHints = null,
     limit: ?*LimitOp = null,
     sort: ?*SortOp = null,
     aggregate: ?*AggregateOp = null,
@@ -835,6 +844,7 @@ pub const OperatorChain = struct {
             .outer_row = self.outer_row,
             .locking_clauses = self.locking_clauses,
             .needed = self.needed,
+            .hints = self.hints,
         };
     }
 
@@ -918,6 +928,9 @@ pub const OperatorChain = struct {
         if (self.filter) |f| allocator.destroy(f);
         if (self.project) |p| allocator.destroy(p);
         if (self.subquery) |s| allocator.destroy(s);
+        if (self.view) |op| allocator.destroy(op);
+        if (self.outer_values) |values| values.destroy();
+        if (self.inner_hints) |hints| hints.destroy(allocator);
         for (self.outer_row_ops.items) |op| allocator.destroy(op);
         self.outer_row_ops.deinit(allocator);
         for (self.policy_ops.items) |op| op.destroy();
@@ -3527,8 +3540,9 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         var planner = Planner.init(arena, self.schemaProvider());
         planner.common = around.common;
-        const plan = planner.plan(.{ .select = query.* }) catch |err|
+        var plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
+        try view_plan.expand(self, arena, &plan);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
         ops.common = around.common;
@@ -3570,22 +3584,27 @@ pub const Database = struct {
             .project, .arrange, .shared_columns, .sort, .join => {},
             else => ops.row_goal = null, // It can need more rows than it gives.
         }
+        if (ops.hints) |hints| {
+            if (hints.of(node)) |hint| ops.hint = hint;
+        }
         switch (node.*) {
-            .scan, .filter, .arrange, .shared_columns, .join => {},
+            .scan, .filter, .arrange, .shared_columns, .join, .subquery_scan => {},
             else => ops.hint = null, // It has other columns, or needs all rows.
         }
         const rows = switch (node.*) {
             .scan => |s| {
-                if (ops.hint != null) if (indexableScan(node)) |scan| {
-                    if (try self.buildIndexedRows(scan, null, ops)) |rows| return rows;
-                };
+                if (indexableScan(node)) |scan| {
+                    if (ops.hint != null or try self.hasPolicies(scan)) {
+                        if (try self.buildIndexedRows(scan, null, ops)) |rows| return rows;
+                    }
+                }
                 return self.buildReadableScan(s, ops);
             },
             .table_function_scan => |tfs| self.buildTableFunctionScan(tfs, ops),
             .values_table_scan => |vts| self.buildValuesTableScan(vts, ops),
             .filter => |f| self.buildFilter(f, ops),
             .project => |p| self.buildProject(p, ops),
-            .subquery_scan => |sq| self.buildSubqueryScan(sq, ops),
+            .subquery_scan => self.buildSubqueryScan(node, ops),
             .limit => |l| self.buildLimit(l, ops),
             .sort => |s| self.buildSort(s, ops),
             .aggregate => |a| self.buildAggregate(a, ops),
@@ -3649,12 +3668,12 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         if (scan.command != null) return self.buildTargetScan(scan, null, ops);
-        if (!try self.hasPolicies(scan)) return self.buildScan(scan, ops);
+        const policies = try self.openPolicies(scan, ops) orelse return self.buildScan(scan, ops);
         var whole = scan;
         // The policies can read columns that the statement does not.
         whole.index_only = false;
         ops.needed = null;
-        return self.readableRows(scan, try self.buildScan(whole, ops), ops);
+        return self.readableRows(policies, try self.buildScan(whole, ops));
     }
 
     /// The rows that a statement can change. Those that `condition` does not take can be missing.
@@ -3665,11 +3684,14 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         assert(ops.target_scan == null);
+        const policies = try self.openPolicies(scan, ops);
         const wanted: WantedRows = .{
             .name = scan.name(),
             .condition = condition,
             .outer = ops.outer_row,
             .hint = ops.hint,
+            .rules = if (policies) |own| own.rules() else &.{},
+            .rule_scope = if (policies) |own| own.scope() else null,
         };
         const op: *TargetScanOp = try .create(self, scan, &wanted);
         ops.target_scan = op;
@@ -3677,25 +3699,56 @@ pub const Database = struct {
             try explain_plan.scanTarget(explanation, op.iterator(), scan, &op.table, &wanted)
         else
             op.iterator();
-        if (!try self.hasPolicies(scan)) return rows;
-        return self.readableRows(scan, rows, ops);
+        return if (policies) |own| self.readableRows(own, rows) else rows;
     }
 
     fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
         return !scan.is_cte and try policy_mod.holdsFor(self, scan.table);
     }
 
-    fn readableRows(
+    /// The policies that the rows of a scan have to pass, or null if the table has none.
+    fn openPolicies(
         self: *Database,
         scan: PlanNode.Scan,
-        input: RowIterator,
         ops: *OperatorChain,
-    ) EngineError!RowIterator {
-        const op = try policy_mod.PolicyOp.create(self, input, scan);
+    ) EngineError!?*policy_mod.PolicyOp {
+        if (!try self.hasPolicies(scan)) return null;
+        // An earlier try to find the rows can have opened them.
+        for (ops.policy_ops.items) |op| if (op.isFor(scan)) return op;
+        const op: *policy_mod.PolicyOp = try .create(self, scan);
         errdefer op.destroy();
+        if (self.explanation) |explanation| try explanation.meet(op.predicate);
         try ops.policy_ops.append(self.allocator, op);
-        const explanation = self.explanation orelse return op.iterator();
-        return explanation.filterByPolicy(op.iterator(), op.predicate);
+        return op;
+    }
+
+    fn readableRows(
+        self: *Database,
+        policies: *policy_mod.PolicyOp,
+        input: RowIterator,
+    ) EngineError!RowIterator {
+        try policies.begin(input);
+        const rows = policies.iterator();
+        const explanation = self.explanation orelse return rows;
+        return explanation.filterByPolicy(rows, policies.predicate);
+    }
+
+    /// All that the statement and the policies ask of the rows of a scan.
+    fn conditionOf(
+        self: *Database,
+        arena: *AstArena,
+        table: *const TableInfo,
+        scan: PlanNode.Scan,
+        predicate: ?*const ast_mod.Expr,
+        ops: *OperatorChain,
+    ) EngineError!index_lookup.Condition {
+        const outer = ops.outer_row;
+        var condition: index_lookup.Condition =
+            try .read(self, arena, table, scan.name(), predicate, outer);
+        if (try self.openPolicies(scan, ops)) |policies| {
+            try condition.addRules(policies.rules(), policies.scope());
+        }
+        return condition;
     }
 
     /// generate_series(start, stop [, step]) with the values of a row for its arguments.
@@ -3755,11 +3808,8 @@ pub const Database = struct {
             var table_info = _table_info;
             return self.buildTableScan(scan, ops, &table_info);
         } else |_| {
-            // Table not found — check if it's a view
-            const view_info = self.catalog.getView(scan.table) catch
-                return self.buildSystemScan(scan, ops);
-            defer view_info.deinit();
-            return self.buildViewScan(scan, ops, view_info);
+            assert(!scan.is_view);
+            return self.buildSystemScan(scan, ops);
         }
     }
 
@@ -4016,58 +4066,20 @@ pub const Database = struct {
         return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), place));
     }
 
-    fn buildViewScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        ops: *OperatorChain,
-        view_info: catalog_mod.Catalog.ViewInfo,
-    ) EngineError!RowIterator {
+    /// Lets the tables that a view reads be read for its owner. Gives the one for whom they were
+    /// read before, for `leaveView`.
+    pub fn enterView(self: *Database, name: []const u8) EngineError!?[]const u8 {
         if (self.view_depth == view_depth_max) return self.tooManyViews();
-        self.view_depth += 1;
-        defer self.view_depth -= 1;
         const reader = self.acting;
-        defer self.acting = reader;
-        self.acting = try self.ownerOf(&.{ .kind = .table, .name = scan.table });
-        // Temporary arenas for parsing/planning. The rows are copied.
-        var view_arena = AstArena.init(self.allocator);
-        defer view_arena.deinit();
-        var infra_alloc = std.heap.ArenaAllocator.init(self.allocator);
-        defer infra_alloc.deinit();
+        self.acting = try self.ownerOf(&.{ .kind = .table, .name = name });
+        self.view_depth += 1;
+        return reader;
+    }
 
-        var p = Parser.init(infra_alloc.allocator(), view_info.sql, &view_arena) catch
-            return EngineError.ParseError;
-        defer p.deinit();
-        try self.restoreNames(&p);
-        const stmt = (p.parseStatement() catch return EngineError.ParseError) orelse
-            return EngineError.ParseError;
-        const view_select = switch (stmt) {
-            .create_view => |cv| cv.select,
-            .select => |s| s,
-            else => return EngineError.ExecutionError,
-        };
-
-        var plnr = Planner.init(&view_arena, self.schemaProvider());
-        const typed = try self.typedQuery(&view_arena, .{ .select = view_select });
-        const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
-        var opt = Optimizer.init(&view_arena);
-        const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
-
-        const view_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
-        view_ops.* = .{};
-        defer view_ops.deinit(self.allocator);
-        try self.prepareQuery(&optimized, view_ops);
-        const since: explain.Explanation.Since =
-            if (self.explanation) |explanation| explanation.now() else .{};
-        const common_count = if (self.explanation) |own| own.common.items.len else 0;
-        if (optimized.ctes.len > 0) try self.openCommonTables(optimized.ctes, view_ops);
-        const table = scan.name();
-        const names = view_info.column_names;
-        ops.materialized = try self.materializePlan(optimized.root, view_ops, table, names);
-        const rows = ops.materialized.?.iterator();
-        const explanation = self.explanation orelse return rows;
-        try explanation.giveCommon(common_count);
-        try explanation.lookAtRest(since);
-        return explain_plan.scanOther(explanation, rows, scan, .subquery_scan);
+    pub fn leaveView(self: *Database, reader: ?[]const u8) void {
+        assert(self.view_depth > 0);
+        self.view_depth -= 1;
+        self.acting = reader;
     }
 
     /// Run a plan to its end and keep its rows. `names` replaces the names of the first columns.
@@ -4447,17 +4459,23 @@ pub const Database = struct {
             },
             .arrange => |arrange| .{ arrange.input, 1 },
             .shared_columns => |shared| .{ shared.input, 1 },
+            .subquery_scan => .{ source, 1 },
             else => return null,
         };
         // Nor how many the condition leaves out.
         const goal = if (predicate != null) row_goal *| 10 else row_goal;
         const below = try self.childChain(ops);
-        var result = try self.buildOrderedRows(input, items, goal *| share, wanted, below) orelse
-            return null;
+        const is_query = source.* == .subquery_scan;
+        const ordered = if (is_query)
+            try self.buildOrderedQuery(source, items, goal, wanted, below)
+        else
+            try self.buildOrderedRows(input, items, goal *| share, wanted, below);
+        var result = ordered orelse return null;
         result.rows = try self.insideOuterRow(switch (source.*) {
             .join => |join| try self.joinRows(join, result.rows, true, goal, ops),
             .arrange => |arrange| try self.arrangeRows(arrange, result.rows, ops),
             .shared_columns => |shared| try self.shareColumns(shared, result.rows, ops),
+            .subquery_scan => result.rows,
             else => unreachable, // SAFETY: it returned above.
         }, ops);
         if (predicate) |condition| {
@@ -4491,9 +4509,28 @@ pub const Database = struct {
         const filter = try self.allocator.create(FilterOp);
         filter.* = .init(self.io, self.allocator, input, predicate);
         filter.catalog = &self.catalog;
+        filter.is_never = self.isNever(predicate);
         ops.filter = filter;
         const explanation = self.explanation orelse return filter.iterator();
         return explanation.filter(filter.iterator(), predicate);
+    }
+
+    /// Whether a part of a condition has the same value for all rows, and is not true. A view of
+    /// several tables can say so of one: `'invoice' = 'order'`.
+    fn isNever(self: *Database, condition: *const ast_mod.Expr) bool {
+        const expr = rewrite.bare(condition);
+        if (expr.* == .binary_op and expr.binary_op.op == .@"and") {
+            return self.isNever(expr.binary_op.left) or self.isNever(expr.binary_op.right);
+        }
+        if (!push_down.isConstant(expr)) return false;
+        const none: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
+        const detail = self.detail;
+        const truth = self.truthOf(self.allocator, expr, &none) catch {
+            // An error belongs to the rows, and there may be none.
+            self.detail = detail;
+            return false;
+        };
+        return truth != true;
     }
 
     /// The rows of a table that a condition is true for, if an index finds them, or null.
@@ -4509,24 +4546,17 @@ pub const Database = struct {
         if (table.indexes.len == 0 and !scan.shows_hidden) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        var condition: index_lookup.Condition = try .read(
-            self,
-            &arena,
-            &table,
-            scan.name(),
-            predicate,
-            ops.outer_row,
-        );
+        var condition = try self.conditionOf(&arena, &table, scan, predicate, ops);
         if (try self.buildPlacedRows(scan, &table, &condition, ops)) |rows| {
             return try self.filterRows(try self.insideOuterRow(rows, ops), predicate.?, ops);
         }
         const name = scan.name();
         condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
         const search = try self.findRows(&condition);
-        const has_policies = try self.hasPolicies(scan);
+        const policies = try self.openPolicies(scan, ops);
         const rows = rows: {
             const expr = predicate orelse break :rows null;
-            if (has_policies or (search != null and self.isBest(&search.?))) break :rows null;
+            if (policies != null or (search != null and self.isBest(&search.?))) break :rows null;
             // What an index of lists has, or a bitmap of several indexes, can be more than the
             // condition wants.
             if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| break :rows rows;
@@ -4548,9 +4578,10 @@ pub const Database = struct {
         );
         // The condition must not read rows that the policies hide, because its errors tell what is
         // in them.
-        const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
+        const readable = if (policies) |rules| try self.readableRows(rules, own) else own;
+        const expr = predicate orelse return readable;
         if (found.is_exact) return readable;
-        return try self.filterRows(try self.insideOuterRow(readable, ops), predicate.?, ops);
+        return try self.filterRows(try self.insideOuterRow(readable, ops), expr, ops);
     }
 
     /// The rows whose places a condition names, or null if it names none.
@@ -4566,7 +4597,8 @@ pub const Database = struct {
         errdefer self.allocator.free(found);
         const own = try self.buildFoundRows(scan, table, found, ops);
         const rows = try self.explainScan(own, scan, table, .{ .places = condition });
-        return if (try self.hasPolicies(scan)) try self.readableRows(scan, rows, ops) else rows;
+        const policies = try self.openPolicies(scan, ops) orelse return rows;
+        return try self.readableRows(policies, rows);
     }
 
     /// The best search for a condition. If it is not a good one, the queries behind IN run first:
@@ -4603,22 +4635,15 @@ pub const Database = struct {
         if (table.indexes.len == 0 or table.is_filled == false) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        var condition: index_lookup.Condition = try .read(
-            self,
-            &arena,
-            &table,
-            scan.name(),
-            predicate,
-            ops.outer_row,
-        );
+        var condition = try self.conditionOf(&arena, &table, scan, predicate, ops);
         const best = try self.findRows(&condition);
         const table_count = try self.guessRowCount(&table);
-        const has_policies = try self.hasPolicies(scan);
+        const policies = try self.openPolicies(scan, ops);
         const ordered = try index_search.findOrdered(
             &condition,
             items,
             // Nobody knows how many rows the policies hide.
-            if (has_policies) row_goal *| 10 else row_goal,
+            if (policies != null) row_goal *| 10 else row_goal,
             wanted,
             if (best) |*search| search else null,
             table_count,
@@ -4637,8 +4662,8 @@ pub const Database = struct {
             } },
         );
         ops.index_scan.?.entries.direction = ordered.direction;
-        const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
-        const rows = if (ordered.search.is_exact)
+        const readable = if (policies) |rules| try self.readableRows(rules, own) else own;
+        const rows = if (ordered.search.is_exact or predicate == null)
             readable
         else
             try self.filterRows(try self.insideOuterRow(readable, ops), predicate.?, ops);
@@ -4674,7 +4699,9 @@ pub const Database = struct {
         const table = self.catalog.getTable(scan.table) catch return std.math.inf(f64);
         defer table.deinit(self.allocator);
         const count = try self.guessRowCount(&table);
-        if (table.indexes.len == 0 or (predicate == null and ops.hint == null)) return count;
+        const has_policies = try self.hasPolicies(scan);
+        const is_all = predicate == null and ops.hint == null and !has_policies;
+        if (table.indexes.len == 0 or is_all) return count;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         const name = scan.name();
@@ -4686,6 +4713,10 @@ pub const Database = struct {
             predicate,
             ops.outer_row,
         );
+        if (has_policies) {
+            const own = try policy_mod.condition(self, &arena, scan.table, .select, .existing);
+            try condition.addRules(&.{own.?}, null);
+        }
         condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
         const search = try index_search.find(&condition) orelse return count;
         return @min(count, search.row_count * index_cost);
@@ -5062,7 +5093,15 @@ pub const Database = struct {
         project: PlanNode.Project,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(project.input, ops);
+        return self.projectRows(project, try self.buildIterator(project.input, ops), ops);
+    }
+
+    fn projectRows(
+        self: *Database,
+        project: PlanNode.Project,
+        input: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         const project_op = self.allocator.create(ProjectOp) catch return EngineError.OutOfMemory;
         project_op.* = ProjectOp.init(
             self.io,
@@ -5232,21 +5271,131 @@ pub const Database = struct {
 
     fn buildSubqueryScan(
         self: *Database,
-        scan: PlanNode.SubqueryScan,
+        node: *const PlanNode,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const chain = try self.childChain(ops);
+        chain.hints = null;
+        if (ops.hint) |hint| {
+            assert(ops.inner_hints == null);
+            ops.inner_hints = try .create(self.allocator, node, hint);
+            chain.hints = ops.inner_hints;
+        }
+        const scan = &node.subquery_scan;
+        const scope = try self.enterQuery(scan, chain, ops);
+        defer self.leaveQuery(scan, &scope);
         if (scan.locking_clauses.len > 0) chain.locking_clauses = scan.locking_clauses;
-        // The rows of its own WITH can be others for each row of a LATERAL join.
-        if (scan.ctes.len > 0) try self.keepResults(chain);
         const common_count = if (self.explanation) |own| own.common.items.len else 0;
         try self.openCommonTables(scan.ctes, chain);
         const input = try self.buildIterator(scan.input, chain);
         if (self.explanation) |explanation| try explanation.giveCommon(common_count);
+        const rows = try self.nameRows(scan, &scope, input, ops);
+        if (ops.inner_hints) |hints| hints.settle();
+        return rows;
+    }
+
+    /// What counts while the operators of a query in FROM are made.
+    const QueryScope = struct { reader: ?[]const u8, since: explain.Explanation.Since };
+
+    /// `chain` is for the query, and `ops` for what is around it. The names in the query of a view
+    /// mean nothing of the statement.
+    fn enterQuery(
+        self: *Database,
+        scan: *const PlanNode.SubqueryScan,
+        chain: *OperatorChain,
+        ops: *OperatorChain,
+    ) EngineError!QueryScope {
+        const reader = if (scan.view) |view| try self.enterView(view) else null;
+        errdefer if (scan.view != null) self.leaveView(reader);
+        if (scan.view != null) {
+            chain.common = null;
+            chain.outer_row = null;
+        }
+        try self.giveOuterValues(scan, chain, ops);
+        // The rows of its own WITH can be others for each row of a LATERAL join.
+        const has_results = scan.ctes.len > 0 or scan.view != null and
+            query_once.hasQueries(*const PlanNode, scan.input);
+        if (has_results) try self.keepResults(chain);
+        return .{
+            .reader = reader,
+            .since = if (self.explanation) |explanation| explanation.now() else .{},
+        };
+    }
+
+    fn leaveQuery(
+        self: *Database,
+        scan: *const PlanNode.SubqueryScan,
+        scope: *const QueryScope,
+    ) void {
+        if (scan.view != null) self.leaveView(scope.reader);
+    }
+
+    fn giveOuterValues(
+        self: *Database,
+        scan: *const PlanNode.SubqueryScan,
+        chain: *OperatorChain,
+        ops: *OperatorChain,
+    ) EngineError!void {
+        if (scan.outer.len == 0) return;
+        const around = ops.outer_row orelse return EngineError.ColumnNotFound;
+        const wanted = if (self.isLooking()) &.{} else scan.outer;
+        const values: *OuterValues = try .create(self, wanted, around, chain.outer_row);
+        assert(ops.outer_values == null);
+        ops.outer_values = values;
+        chain.outer_row = &values.row;
+        const explanation = self.explanation orelse return;
+        for (scan.outer) |*own| try explanation.nameSlot(own.name, own.expr);
+    }
+
+    /// Gives the rows of a query in FROM the names that the statement has for them.
+    fn nameRows(
+        self: *Database,
+        scan: *const PlanNode.SubqueryScan,
+        scope: *const QueryScope,
+        rows: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         const op = self.allocator.create(SubqueryOp) catch return EngineError.OutOfMemory;
-        op.* = SubqueryOp.init(self.allocator, input, scan.alias, scan.column_names);
+        op.* = SubqueryOp.init(self.allocator, rows, scan.alias, scan.column_names);
         ops.subquery = op;
-        return op.iterator();
+        if (scan.view == null) return op.iterator();
+        if (self.explanation) |explanation| try explanation.lookAtRest(scope.since);
+        const view = try self.allocator.create(view_plan.ViewOp);
+        view.* = .{ .db = self, .input = op.iterator(), .owner = self.acting.? };
+        ops.view = view;
+        return view.iterator();
+    }
+
+    /// As `buildOrderedRows`, for a query in FROM that gives the rows of its own FROM as they come.
+    fn buildOrderedQuery(
+        self: *Database,
+        node: *const PlanNode,
+        items: []const ast_mod.OrderByItem,
+        row_goal: u64,
+        wanted: index_search.Wanted,
+        ops: *OperatorChain,
+    ) EngineError!?OrderedRows {
+        const scan = &node.subquery_scan;
+        if (scan.input.* != .project or scan.ctes.len > 0) return null;
+        if (scan.locking_clauses.len > 0) return null;
+        const project = scan.input.project;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const own_items = try push_into.orderInside(&arena, node, items) orelse return null;
+        const chain = try self.childChain(ops);
+        const scope = try self.enterQuery(scan, chain, ops);
+        defer self.leaveQuery(scan, &scope);
+        const input = project.input;
+        var result = try self.buildOrderedRows(input, own_items, row_goal, wanted, chain) orelse
+            return null;
+        const projected = try self.projectRows(project, result.rows, chain);
+        const inner = try self.insideOuterRow(projected, chain);
+        const rows = try self.nameRows(scan, &scope, inner, ops);
+        result.rows = if (self.explanation) |explanation|
+            try explain_plan.describe(explanation, node, rows, ops)
+        else
+            rows;
+        return result;
     }
 
     fn buildJoin(
@@ -5488,12 +5637,39 @@ pub const Database = struct {
             return !is_identity or self.overriding != .user_value;
         }
 
-        /// `condition`, if its names are those of the table's columns.
+        /// `condition` with what the columns of the view stand for in the table.
         pub fn onTable(
             self: *const WriteTarget,
-            condition: ?*const ast_mod.Expr,
-        ) ?*const ast_mod.Expr {
-            return if (self.view == null) condition else null;
+            arena: Allocator,
+            condition: *const ast_mod.Expr,
+        ) Allocator.Error!*const ast_mod.Expr {
+            if (self.view == null) return condition;
+            var mapper: ViewColumns = .{ .arena = arena, .target = self };
+            return mapper.expr(condition);
+        }
+    };
+
+    const ViewColumns = struct {
+        arena: Allocator,
+        target: *const WriteTarget,
+
+        pub const Error = Allocator.Error;
+        pub const enters_queries = false;
+
+        pub fn expr(self: *ViewColumns, from: *const ast_mod.Expr) Error!*const ast_mod.Expr {
+            if (from.* != .column_ref) return rewrite.children(self.arena, self, from);
+            for (self.target.columns) |*column| {
+                if (!std.ascii.eqlIgnoreCase(column.name, from.column_ref.name)) continue;
+                if (column.expr) |computed| {
+                    var unnamer: index_lookup.Unnamer = .{ .arena = self.arena };
+                    return unnamer.expr(computed);
+                }
+                const copy = try self.arena.create(ast_mod.Expr);
+                copy.* = from.*;
+                copy.column_ref = .{ .name = self.target.names[column.index.?] };
+                return copy;
+            }
+            return from;
         }
     };
 
@@ -7036,6 +7212,9 @@ pub const Database = struct {
         /// The row around those of the table.
         outer: ?*const Row = null,
         hint: ?*Hint = null,
+        /// See `index_lookup.Condition.addRules`.
+        rules: []const *const ast_mod.Expr = &.{},
+        rule_scope: ?*const Row = null,
 
         pub fn read(
             self: *const WantedRows,
@@ -7046,12 +7225,13 @@ pub const Database = struct {
             const condition = self.condition;
             var parts: index_lookup.Condition =
                 try .read(db, arena, table, self.name, condition, self.outer);
+            try parts.addRules(self.rules, self.rule_scope);
             parts.listed = try Hint.columnsOf(self.hint, arena.allocator(), table, self.name);
             return parts;
         }
 
         pub fn isAll(self: *const WantedRows) bool {
-            return self.condition == null and self.hint == null;
+            return self.condition == null and self.hint == null and self.rules.len == 0;
         }
     };
 
@@ -7358,7 +7538,8 @@ pub const Database = struct {
             const common = outer_row.commonTables();
             var planner: Planner = .init(arena, db.schemaProvider());
             planner.common = common;
-            const plan = planner.plan(.{ .select = stmt }) catch |err| return subqueryError(err);
+            var plan = planner.plan(.{ .select = stmt }) catch |err| return subqueryError(err);
+            view_plan.expand(db, arena, &plan) catch |err| return subqueryError(err);
             var optimizer: Optimizer = .init(arena);
             const optimized = optimizer.optimize(plan) catch |err| return subqueryError(err);
 
@@ -8706,9 +8887,9 @@ pub const Database = struct {
     ) EngineError!LogicalPlan {
         self.catalog.effects = .{};
         const needs_types = try self.checkedStatement(stmt);
-        var planner = Planner.init(arena, self.schemaProvider());
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
-        const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
+        var plan = try self.plainPlan(arena, typed);
+        try view_plan.expand(self, arena, &plan);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
         const effects = &self.catalog.effects;
@@ -8717,6 +8898,16 @@ pub const Database = struct {
         best.calls_writer = effects.calls_writer;
         best.calls_reader = effects.calls_reader;
         return best;
+    }
+
+    /// The plan as the statement has it, for one that has its types.
+    pub fn plainPlan(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+    ) EngineError!LogicalPlan {
+        var planner = Planner.init(arena, self.schemaProvider());
+        return planner.plan(stmt) catch |err| self.planError(&planner, err);
     }
 
     fn withSharedTypes(
@@ -9238,13 +9429,10 @@ pub const Database = struct {
         // Plan the view's SELECT to extract column types
         const provider = self.schemaProvider();
         var plnr = Planner.init(&view_arena, provider);
-        const view_plan = plnr.plan(.{ .select = view_select }) catch return null;
-
-        var opt = Optimizer.init(&view_arena);
-        const optimized = opt.optimize(view_plan) catch return null;
+        const planned = plnr.plan(.{ .select = view_select }) catch return null;
 
         // Extract output columns from the plan — Project resolves to named/typed columns
-        const plan_cols = planColumns(arena, optimized.root) catch return null;
+        const plan_cols = planColumns(arena, planned.root) catch return null;
 
         if (plan_cols.len > 0) {
             const columns = arena.alloc(ColumnInfo, plan_cols.len) catch return null;
@@ -9265,6 +9453,7 @@ pub const Database = struct {
                 .columns = columns,
                 .constraints = &.{},
                 .data_root_page_id = 0, // Views don't have a data root page
+                .stands_for_view = true,
             };
         }
 

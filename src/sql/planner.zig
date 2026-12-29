@@ -20,6 +20,7 @@ const hidden_column = @import("hidden_column.zig");
 const select_plan = @import("select_plan.zig");
 const set_function = @import("set_function.zig");
 const using_mod = @import("using.zig");
+const with_inline = @import("with_inline.zig");
 const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
@@ -323,6 +324,8 @@ pub const PlanNode = union(enum) {
         command: ?ast.PolicyCommand = null,
         /// Whether the columns of `hidden_column.zig` stand behind those of the table.
         shows_hidden: bool = false,
+        /// Whether `table` is a view. `view_plan.zig` puts its query in the place of the scan.
+        is_view: bool = false,
 
         /// The name that stands before the columns of the table, as in `u.id`.
         pub fn name(scan: *const Scan) []const u8 {
@@ -364,7 +367,14 @@ pub const PlanNode = union(enum) {
         /// New names for the first columns.
         column_names: []const []const u8 = &.{},
         locking_clauses: []const ast.LockingClause = &.{},
+        /// The view whose query it is, or null for a query that the statement has.
+        view: ?[]const u8 = null,
+        /// What the conditions that have moved into the query read of a row around the statement.
+        outer: []const OuterValue = &.{},
     };
+
+    /// `name` stands for the value of `expr` in the query.
+    pub const OuterValue = struct { name: []const u8, expr: *const ast.Expr };
 
     pub const ProjectColumn = struct {
         /// The expression as the statement has it, for the name and the type of the column.
@@ -1118,13 +1128,15 @@ pub const Planner = struct {
         const queries = stmt.with.queries;
         var rest = stmt.*;
         rest.with = .{};
-        return .{
+        var result: LogicalPlan = .{
             .ctes = try self.planWith(&stmt.with),
             .root = try select_plan.planQuery(self, stmt, recursive),
             .plan_type = .select_query,
             .changes_read = try with_query.changesRead(arena, queries, ast.SelectStmt, rest),
             .locking_clauses = stmt.locking_clauses,
         };
+        try with_inline.settle(self.arena, &stmt.with, &rest, &result);
+        return result;
     }
 
     /// Plans the queries of `with`, and lets what follows read them, until `ctes` gets shorter
@@ -1211,6 +1223,7 @@ pub const Planner = struct {
             .table_name => |tn| {
                 var columns: []const ColumnRef = &.{};
                 var shows_hidden = false;
+                var is_view = false;
                 const alloc = self.arena.allocator();
 
                 // A WITH query comes before a table with the same name.
@@ -1238,6 +1251,7 @@ pub const Planner = struct {
                             .has_modifier = col.flags.has_modifier,
                         }) catch return error.OutOfMemory;
                     }
+                    is_view = info.stands_for_view;
                     shows_hidden = self.shows_hidden and hidden_column.areIn(&info);
                     if (shows_hidden) for (hidden_column.names) |name| {
                         try cols.append(alloc, .{
@@ -1256,6 +1270,7 @@ pub const Planner = struct {
                     .columns = columns,
                     .tablesample = tn.tablesample,
                     .shows_hidden = shows_hidden,
+                    .is_view = is_view,
                 } });
             },
             .subquery => |sq| {
@@ -2443,7 +2458,7 @@ test "plan simple CTE" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "WITH cte AS (SELECT 1) SELECT * FROM cte;",
+        "WITH cte AS MATERIALIZED (SELECT 1) SELECT * FROM cte;",
         &arena,
         &schema,
     );
@@ -2476,7 +2491,7 @@ test "plan multiple CTEs" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a;",
+        "WITH a AS MATERIALIZED (SELECT 1), b AS (SELECT 2) SELECT * FROM a;",
         &arena,
         &schema,
     );
@@ -2494,7 +2509,7 @@ test "plan CTE with column aliases" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "WITH cte(x, y) AS (SELECT 1, 2) SELECT * FROM cte;",
+        "WITH cte(x, y) AS MATERIALIZED (SELECT 1, 2) SELECT * FROM cte;",
         &arena,
         &schema,
     );
@@ -2513,7 +2528,8 @@ test "plan CTE referencing real table" {
 
     const plan = try parseAndPlan(
         testing.allocator,
-        "WITH active_users AS (SELECT id, name FROM users) SELECT * FROM active_users;",
+        "WITH active_users AS MATERIALIZED (SELECT id, name FROM users) " ++
+            "SELECT * FROM active_users;",
         &arena,
         &schema,
     );
@@ -2823,7 +2839,7 @@ test "plan non-recursive CTE with WITH RECURSIVE keyword" {
     // WITH RECURSIVE without UNION ALL — CTE is not actually recursive
     const plan = try parseAndPlan(
         testing.allocator,
-        "WITH RECURSIVE cte AS (SELECT 1) SELECT * FROM cte;",
+        "WITH RECURSIVE cte AS MATERIALIZED (SELECT 1) SELECT * FROM cte;",
         &arena,
         &schema,
     );

@@ -118,7 +118,7 @@ fn mistakeOfPlace(cte: *const ast.CteDefinition, table: *const ast.TableRef) ?[]
 }
 
 /// How many times something names a table.
-fn references(name: []const u8, comptime T: type, value: T) usize {
+pub fn references(name: []const u8, comptime T: type, value: T) usize {
     const Context = struct {
         name: []const u8,
         count: *usize,

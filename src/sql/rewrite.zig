@@ -209,7 +209,8 @@ pub fn equal(context: anytype, comptime T: type, a: T, b: T) bool {
     }
 }
 
-const AsWritten = struct {
+/// For `equal`: without another name for the same column.
+pub const AsWritten = struct {
     pub fn same(self: AsWritten, a: *const Expr, b: *const Expr) bool {
         return a == b or equal(self, Expr, a.*, b.*);
     }

@@ -26,13 +26,17 @@ pub const Condition = struct {
     table: *const TableInfo,
     /// What the statement calls the table.
     name: []const u8,
-    /// All of them are true if the condition is.
+    /// All of them are true if the condition is. Those of the rules of the table come last.
     parts: []const *const Expr,
+    /// How many of them the statement has.
+    own_count: usize,
     /// What each column of the table has to be equal to, in the form that an index of the column
     /// has. Null for a column that the condition says nothing about.
-    known: []const ?Value,
+    known: []?Value,
     /// The row of the query around this one, whose values are constants here.
     outer: ?*const Row = null,
+    /// Keeps the answers of the queries in the rules. Null if none of them may run.
+    rule_scope: ?*const Row = null,
     /// What else the rows have to have in some columns.
     listed: []const ListedColumn = &.{},
     /// Whether the queries behind IN may run to have their rows looked for.
@@ -64,11 +68,43 @@ pub const Condition = struct {
             .table = table,
             .name = name,
             .parts = parts.items,
+            .own_count = parts.items.len,
             .known = known,
             .outer = outer,
         };
         for (parts.items) |part| try self.learn(part, known);
         return self;
+    }
+
+    /// Adds what the table asks of each row that the statement can see, as its policies do. A rule
+    /// has the names of the table itself. The answers of its queries stay in `scope`.
+    pub fn addRules(
+        self: *Condition,
+        rules: []const *const Expr,
+        scope: ?*const Row,
+    ) EngineError!void {
+        if (rules.len == 0) return;
+        const gpa = self.arena.allocator();
+        var parts: std.ArrayList(*const Expr) = .empty;
+        try parts.appendSlice(gpa, self.parts);
+        var unnamer: Unnamer = .{ .arena = gpa };
+        for (rules) |rule| try addParts(gpa, &parts, try unnamer.expr(rule));
+        self.parts = parts.items;
+        // Those that read tables with rules like this one would run without an end.
+        const depth_max = 2;
+        self.rule_scope = if (self.db.policy_depth < depth_max) scope else null;
+        for (self.ruleParts()) |part| try self.learn(part, self.known);
+    }
+
+    pub fn ruleParts(self: *const Condition) []const *const Expr {
+        return self.parts[@min(self.own_count, self.parts.len)..];
+    }
+
+    fn isInRule(self: *const Condition, query: *const ast.SelectStmt) bool {
+        for (self.ruleParts()) |part| {
+            if (rewrite.any(HasQuery{ .query = query }, *const Expr, part)) return true;
+        }
+        return false;
     }
 
     fn addParts(
@@ -138,6 +174,9 @@ pub const Condition = struct {
         if (literalValue(inner)) |value| return value;
         if (inner.* == .subquery) {
             const row = try self.unknownRow(inner.subquery) orelse return null;
+            const depth = @intFromBool(self.isInRule(inner.subquery));
+            self.db.policy_depth += depth;
+            defer self.db.policy_depth -= depth;
             return self.db.valueOnce(inner.subquery, &row);
         }
         if (rewrite.any(NeedsRow{ .condition = self }, *const Expr, expr)) return null;
@@ -162,6 +201,9 @@ pub const Condition = struct {
             const sample = sampleOf(target) orelse return null;
             return try self.arena.allocator().dupe(Value, &.{sample});
         };
+        const depth = @intFromBool(self.isInRule(query));
+        self.db.policy_depth += depth;
+        defer self.db.policy_depth -= depth;
         const list = try self.db.listOnce(query, &row) orelse return null;
         return list.values.items;
     }
@@ -190,7 +232,8 @@ pub const Condition = struct {
     /// A row of the table for a query that may not need it. A query that reads it has no answer
     /// yet. Null if this one does for sure.
     fn unknownRow(self: *const Condition, query: *const ast.SelectStmt) EngineError!?Row {
-        const outer = self.outer orelse return null;
+        const own_outer = if (self.isInRule(query)) self.rule_scope else self.outer;
+        const outer = own_outer orelse return null;
         const reads_table = ReadsTable{ .name = self.name };
         if (rewrite.any(reads_table, *const ast.SelectStmt, query)) return null;
         const expr: Expr = .{ .subquery = query };
@@ -304,6 +347,36 @@ pub const Condition = struct {
         const row = Database.borrowedRow(gpa, names, values);
         return self.db.isTrue(gpa, wanted, &row) catch |err|
             if (err == error.OutOfMemory) error.OutOfMemory else false;
+    }
+};
+
+/// Copies an expression without the names of tables, where only one is meant.
+pub const Unnamer = struct {
+    arena: Allocator,
+
+    pub const Error = Allocator.Error;
+    pub const enters_queries = false;
+
+    pub fn expr(self: *Unnamer, from: *const Expr) Error!*const Expr {
+        if (from.* != .column_ref) return rewrite.children(self.arena, self, from);
+        const copy = try self.arena.create(Expr);
+        copy.* = from.*;
+        copy.column_ref.prefix = null;
+        return copy;
+    }
+};
+
+const HasQuery = struct {
+    query: *const ast.SelectStmt,
+
+    pub const enters_queries = true;
+
+    pub fn holds(_: HasQuery, _: *const Expr) ?bool {
+        return null;
+    }
+
+    pub fn holdsForQuery(self: HasQuery, query: *const ast.SelectStmt) bool {
+        return query == self.query;
     }
 };
 

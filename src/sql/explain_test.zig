@@ -281,7 +281,7 @@ test "EXPLAIN of queries inside queries" {
             ,
         },
         .{
-            "WITH w AS (SELECT (SELECT 5) AS a) SELECT * FROM w WHERE a < (SELECT 3)",
+            "WITH w AS MATERIALIZED (SELECT (SELECT 5) AS a) SELECT * FROM w WHERE a < (SELECT 3)",
             \\CTE Scan on w
             \\  Filter: (a < $1)
             \\  CTE w
@@ -672,9 +672,8 @@ test "EXPLAIN shows a policy, and not what a function does" {
     const cases = [_]Case{
         .{
             "SELECT * FROM posts WHERE n = 3",
-            \\Seq Scan on posts (actual rows=1 loops=1)
-            \\  Filter: ((user_id = 5) AND (n = 3))
-            \\  Rows Removed by Filter: 899
+            \\Index Scan using posts_user on posts (actual rows=1 loops=1)
+            \\  Index Cond: ((user_id = 5) AND (n = 3))
             ,
         },
         .{
