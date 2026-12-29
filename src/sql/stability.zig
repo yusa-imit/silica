@@ -25,6 +25,7 @@ const changing_functions = std.StaticStringMapWithEql(
     .{ "current_timestamp", .in_statement },
     .{ "localtimestamp", .in_statement },
     .{ "now", .in_statement },
+    .{ "transaction_timestamp", .in_statement },
     .{ "gen_random_uuid", null },
     .{ "pg_database_size", null },
     .{ "random", null },

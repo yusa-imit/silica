@@ -51,6 +51,13 @@ pub const functions = [_]Entry{
     .{ "make_timestamptz", withZone(&.{
         .integer, .integer, .integer, .integer, .integer, .number, .text,
     }, makeTimestamptz) },
+    // `(a, b) OVERLAPS (c, d)`
+    .{ "overlaps", Function{
+        .arguments = &.{ .time, .time, .time, .time },
+        .required = 4,
+        .takes_null = true,
+        .call = overlaps,
+    } },
     // `value AT TIME ZONE zone`
     .{ "timezone", ofTimes(&.{ .zone, .moment_in_zone }, atTimeZone) },
     .{ "to_char", Function{ .arguments = &.{ .shown, .text }, .required = 2, .call = toChar } },
@@ -551,6 +558,69 @@ fn matchHours(interval: *Value.Interval) void {
 fn isFinite(_: []const Value) Error!Value {
     return .{ .boolean = true };
 }
+
+/// Whether two spans of time have a moment in common. A span has two ends in any order, or one and
+/// how far away the other is. Its last moment does not belong to it, unless it is the only one.
+fn overlaps(_: Allocator, values: []const Value) Error!Value {
+    var moments: [4]Value = values[0..4].*;
+    for ([_]usize{ 0, 2 }) |place| {
+        if (values[place] == .interval) return error.TypeError;
+        if (values[place + 1] != .interval) continue;
+        const has_start = values[place] != .null_value;
+        moments[place + 1] = if (has_start)
+            try arithmetic.apply(.add, values[place], values[place + 1])
+        else
+            .null_value;
+    }
+    const kind: MomentKind = .common(&moments);
+    const a: Span = try .init(kind, moments[0], moments[1]);
+    const b: Span = try .init(kind, moments[2], moments[3]);
+    // Without a first moment, nothing is known of a span.
+    if (a.start == null or b.start == null) return .null_value;
+    if (a.start.? == b.start.?) {
+        return if (a.end == null or b.end == null) .null_value else .{ .boolean = true };
+    }
+    const first, const second = if (a.start.? < b.start.?) .{ a, b } else .{ b, a };
+    const end = first.end orelse return .null_value;
+    if (second.start.? < end) return .{ .boolean = true };
+    return if (second.end == null) .null_value else .{ .boolean = false };
+}
+
+const Span = struct {
+    /// Null if both are.
+    start: ?i64,
+    end: ?i64,
+
+    fn init(kind: MomentKind, one: Value, other: Value) Error!Span {
+        const a = try kind.momentOf(one) orelse
+            return .{ .start = try kind.momentOf(other), .end = null };
+        const b = try kind.momentOf(other) orelse return .{ .start = a, .end = null };
+        return .{ .start = @min(a, b), .end = @max(a, b) };
+    }
+};
+
+/// What values have to become so that they can be compared.
+const MomentKind = enum {
+    time_of_day,
+    instant,
+    /// What clocks show.
+    local,
+
+    fn common(values: []const Value) MomentKind {
+        for (values) |value| if (value == .timestamptz) return .instant;
+        for (values) |value| if (value == .time) return .time_of_day;
+        return .local;
+    }
+
+    fn momentOf(self: MomentKind, value: Value) Error!?i64 {
+        if (value == .null_value) return null;
+        return switch (self) {
+            .time_of_day => if (value == .time) value.time else error.TypeError,
+            .instant => if (value == .time) error.TypeError else try cast.toInstant(value),
+            .local => try timestampOf(value),
+        };
+    }
+};
 
 fn dateAdd(values: []const Value, zone: *const Zone) Error!Value {
     return .{ .timestamptz = try arithmetic.movedIn(

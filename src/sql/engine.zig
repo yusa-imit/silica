@@ -54,6 +54,7 @@ const search_entries = @import("search_entries.zig");
 const trigram = @import("trigram.zig");
 const select_plan = @import("select_plan.zig");
 const json_function = @import("json_function.zig");
+const json_record = @import("json_record.zig");
 const sequence = @import("sequence.zig");
 const SequenceSession = @import("sequence_session.zig").Session;
 const sequence_text = @import("sequence_text.zig");
@@ -3468,6 +3469,8 @@ pub const Database = struct {
         const has_rows = tfs.columns.len == 0 and own != null and own.?.rows != null;
         const rows = if (has_rows)
             try set_function.rowsOf(self, gpa, &own.?, &tfs, row)
+        else if (json_record.Function.find(tfs.function_name) != null)
+            try json_record.rowsOf(self, gpa, &tfs, row)
         else
             try function_rows.rowsOf(self, gpa, &tfs, row);
         materialized.* = .init(gpa, columns, rows);
@@ -3557,7 +3560,7 @@ pub const Database = struct {
         const argument = executor_mod.evalExpr(self.io, gpa, tfs.args[0], row, catalog) catch |err|
             return evalError(err);
         defer argument.free(gpa);
-        const document = json_function.documentFor(gpa, function, argument) catch |err|
+        const document = json_function.documentAs(gpa, argument, function.is_jsonb) catch |err|
             return evalError(err);
         defer document.free(gpa);
         var rows: std.ArrayList([]Value) = .empty;
@@ -6607,6 +6610,10 @@ pub const Database = struct {
         // For txid_current(). A transaction that has changed nothing has no ID.
         self.catalog.transaction = if (self.current_txn) |txn| txn.xid else 0;
         if (self.current_txn == null) self.setTransactionTime();
+        self.catalog.statement_time = if (self.current_txn == null)
+            self.catalog.transaction_time
+        else
+            Io.Clock.real.now(self.io).toMicroseconds();
     }
 
     /// A query inside an expression, for one row of the query around it.

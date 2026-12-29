@@ -784,8 +784,11 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 | `json_array_elements(json)`, `json_array_elements_text(json)` | The elements, as a column `value` |
 | `json_object_keys(json)` | The names of the fields |
 | `json_each(json)`, `json_each_text(json)` | The fields, as `key` and `value` |
+| `json_to_recordset(json) AS t (column type, ...)` | A row for each object of an array, with these columns |
+| `json_to_record(json) AS t (column type, ...)` | One row from an object |
+| `regexp_matches(text, pattern [, flags])` | What the groups in the first match have, as an array, and for all matches with the flag `g` |
 
-The last three are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
+Those for JSON are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
 of its column, and `AS t (n)` names both. `WITH ORDINALITY` adds the number of the row:
 
 ```sql
@@ -794,10 +797,19 @@ SELECT name, nr FROM unnest(ARRAY['zig', 'c']) WITH ORDINALITY AS t (name, nr);
 
 -- Many rows with two parameters
 INSERT INTO tags SELECT * FROM unnest(ARRAY[1, 2], ARRAY['zig', 'c']);
+
+-- And with one, whatever the table has
+INSERT INTO tags
+SELECT * FROM jsonb_to_recordset('[{"id": 1, "tag": "zig"}, {"id": 2}]') AS t (id INTEGER, tag TEXT);
 ```
 
-These functions can stand in a SELECT list too, apart from `json_each`. There they make several rows of
-one, and none where the set is empty. Several of them go side by side, and the shorter ones end in NULLs:
+A column of `json_to_recordset` whose name is no key of the object is NULL. An array in the document can
+become an array of the column, and an object stays JSON or becomes a text.
+
+These functions can stand in a SELECT list too, apart from `json_to_record` and `json_to_recordset`. There
+they make several rows of one, and none where the set is empty. `(json_each(data)).key` is a column of a
+function that has several, and `(json_each(data)).*` all of them. Several functions go side by side, and the
+shorter ones end in NULLs:
 
 ```sql
 SELECT id, unnest(tags) AS tag FROM articles;
@@ -1846,8 +1858,10 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `concat_ws(sep, value1, ...)` | Join with a separator | `concat_ws(',', 'a', 2)` → 'a,2' |
 | `format(template, value1, ...)` | Put values in for `%s`, `%I`, `%L` | `format('%s!', 'hi')` → 'hi!' |
 | `quote_ident(str)` | A name with quotes if it needs them | `quote_ident('My t')` → "My t" |
+| `parse_ident(name [, strict])` | The parts of a name with points. What is behind the name is an error, unless `strict` is false | `parse_ident('App."Users"')` → {app,Users} |
 | `quote_literal(value)` | A literal with quotes | `quote_literal(5)` → '5' with the quotes |
 | `ascii(str)`, `chr(n)` | Code of a character and back | `chr(44032)` → '가' |
+| `unistr(str)` | With characters for their numbers: `\0041`, `\+000041`, `\u0041` or `\U00000041` | `unistr('d\0061t')` → 'dat' |
 | `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
 | `convert_to(str, encoding)`, `convert_from(blob, encoding)`, `convert(blob, from, to)` | A text as the bytes of an encoding, `UTF8` or `LATIN1`, and back | `convert_to('é', 'LATIN1')` → x'e9' |
 | `hashtext(str)`, `hashtextextended(str, seed)` | A number for a text, an INTEGER or a BIGINT, as in PostgreSQL | `hashtext('abc')` → -785388649 |
@@ -1928,11 +1942,13 @@ TIMESTAMPTZ and a DATE.
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `now()`, `current_timestamp` | When the transaction began, as a TIMESTAMPTZ | `now()` → 2024-03-25 14:30:00.123456+00 |
+| `now()`, `current_timestamp`, `transaction_timestamp()` | When the transaction began, as a TIMESTAMPTZ | `now()` → 2024-03-25 14:30:00.123456+00 |
 | `localtimestamp` | The same as a TIMESTAMP | `localtimestamp` → 2024-03-25 14:30:00.123456 |
 | `current_timestamp(digits)` | With so many digits of the second. Also `localtimestamp(3)` | `current_timestamp(0)` → 2024-03-25 14:30:00+00 |
 | `current_date`, `current_time` | The parts of it | `current_date` → 2024-03-25 |
+| `statement_timestamp()` | When the statement began | |
 | `clock_timestamp()` | The time now | Changes within a statement |
+| `(a, b) OVERLAPS (c, d)` | Whether two spans of time have a moment in common. The second value is the other end or an INTERVAL, and the last moment does not belong to the span | `(DATE '2024-01-01', DATE '2024-02-01') OVERLAPS (DATE '2024-01-31', INTERVAL '1 week')` → true |
 | `date_trunc(field, time, zone)` | Cut off what is smaller, for a TIMESTAMPTZ also in another zone | `date_trunc('week', now())` |
 | `date_part(field, time)` | A field as a REAL | `date_part('year', now())` → 2024 |
 | `extract(field FROM time)` | A field as a NUMERIC | `extract(YEAR FROM now())` → 2024 |
@@ -2007,6 +2023,7 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `json_array_length(json)` | How many elements | `jsonb_array_length('[1,2]')` → `2` |
 | `json_extract_path(json, key, ...)`, `json_extract_path_text` | As `#>` and `#>>` | `jsonb_extract_path('{"a":[5]}', 'a', '0')` → `5` |
 | `jsonb_set(json, path, new, add)` | With another value at the path. `add` is true if left out: a key that is not there is added | `jsonb_set('{"a":1}', '{b}', '2')` → `{"a": 1, "b": 2}` |
+| `jsonb_set_lax(json, path, new, add, if_null)` | As `jsonb_set`, but a NULL as the new value is `null`, or what `if_null` says: `use_json_null`, `delete_key`, `return_target` or `raise_exception` | `jsonb_set_lax('{"a":1}', '{a}', NULL)` → `{"a": null}` |
 | `jsonb_insert(json, path, new, after)` | With a new element in an array, or a new key | `jsonb_insert('[1,3]', '{1}', '2')` → `[1, 2, 3]` |
 | `json_strip_nulls(json)` | Without the fields that are null | `jsonb_strip_nulls('{"a":null}')` → `{}` |
 | `jsonb_pretty(json)` | With one element in a line | |
@@ -2017,6 +2034,7 @@ These functions give rows. They stand in `FROM`:
 |----------|---------|
 | `json_each(object)`, `json_each_text(object)` | `key`, `value` |
 | `json_array_elements(array)`, `json_array_elements_text(array)` | `value` |
+| `json_to_record(object)`, `json_to_recordset(array of objects)` | Those in `AS t (id INTEGER, name TEXT)` |
 
 ```sql
 SELECT id, value FROM users, LATERAL jsonb_array_elements_text(profile->'tags') AS tag;
@@ -2864,6 +2882,7 @@ and no error if there is no such thing.
 | `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | Whether the search path finds something without its schema |
 | `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
+| `pg_size_bytes(text)` | A size such as `1.5 GB` as a number of bytes |
 
 The shell has `.tables`, `.schema` and `.indexes` too.
 

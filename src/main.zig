@@ -108,6 +108,7 @@ pub const function = @import("sql/function.zig");
 pub const joining = @import("sql/joining.zig");
 pub const json = @import("sql/json.zig");
 pub const json_function = @import("sql/json_function.zig");
+pub const json_record = @import("sql/json_record.zig");
 pub const math_function = @import("sql/math_function.zig");
 pub const array_function = @import("sql/array_function.zig");
 pub const text_function = @import("sql/text_function.zig");

@@ -1767,7 +1767,21 @@ pub const Parser = struct {
     ) Error!*const ast.TableRef {
         var alias = given_alias;
         if (alias.name == null) alias.name = self.readable(written.name).alias;
-        const columns = try own_function.columnsOf(self, start, own, alias.name, alias.columns);
+        const of_statement = if (set_function.find(written.name)) |found|
+            found.needs_columns
+        else
+            false;
+        if (with_ordinality and alias.columns.len > 0) {
+            const text = "WITH ORDINALITY cannot be used with a column definition list";
+            return self.refuse(start, "42601", text, .{});
+        }
+        if (of_statement and alias.columns.len == 0) {
+            return self.refuse(start, "42601", own_function.needs_columns_text, .{});
+        }
+        const columns = if (of_statement)
+            alias.columns
+        else
+            try own_function.columnsOf(self, start, written.name, own, alias.name, alias.columns);
         if (columns.len > 0) return self.arena.create(ast.TableRef, .{ .table_function = .{
             .name = written.name,
             .args = written.args,
@@ -6394,6 +6408,10 @@ pub const Parser = struct {
                 left = try self.parseRegexExpr(left);
                 continue;
             }
+            if (self.peekOverlaps()) {
+                left = try self.parseOverlaps(left);
+                continue;
+            }
 
             const function: ?[]const u8 = switch (self.peek().type) {
                 .power => "power",
@@ -7693,6 +7711,7 @@ pub const Parser = struct {
             .kw_glob,
             .kw_similar,
             => precedence.membership,
+            .identifier => if (self.peekOverlaps()) precedence.membership else 0,
             .concat, .bitwise_and, .bitwise_or, .bitwise_xor => precedence.other,
             .left_shift, .right_shift => precedence.other,
             .bitwise_not,
@@ -7716,6 +7735,29 @@ pub const Parser = struct {
     }
 
     const at_time_zone = [_][]const u8{ "at", "time", "zone" };
+
+    /// Whether `OVERLAPS (` comes, which is behind a row of two values.
+    fn peekOverlaps(self: *const Parser) bool {
+        return self.checkWord("overlaps") and self.checkAhead(.left_paren, 1);
+    }
+
+    /// `(a, b) OVERLAPS (c, d)`
+    fn parseOverlaps(self: *Parser, left: *const ast.Expr) Error!*const ast.Expr {
+        const start = self.advance();
+        const right = try self.parseExpr(precedence.membership + 1);
+        var args: [4]*const ast.Expr = undefined;
+        for ([_]*const ast.Expr{ left, right }, [_]*[2]*const ast.Expr{
+            args[0..2],
+            args[2..4],
+        }, [_][]const u8{ "left", "right" }) |row, places, side| {
+            if (row.* != .row_constructor or row.row_constructor.len != 2) {
+                const text = "wrong number of parameters on {s} side of OVERLAPS expression";
+                return self.refuse(start, "42601", text, .{side});
+            }
+            places.* = row.row_constructor[0..2].*;
+        }
+        return self.callOf("overlaps", try self.arena.dupeSlice(*const ast.Expr, &args));
+    }
 
     fn currentBinaryOp(self: *const Parser) ?ast.BinaryOp {
         return switch (self.peek().type) {

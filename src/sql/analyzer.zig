@@ -409,6 +409,11 @@ pub const Analyzer = struct {
     /// Register a table function's output columns in scope.
     fn addTableFunctionToScope(self: *Analyzer, ref: *const ast.TableRef) void {
         const call = ref.table_function;
+        if (set_function.find(call.name)) |function| {
+            if (function.needs_columns and !function.takes(call.args.len)) {
+                return self.noteArgumentCount(call.name, call.args.len);
+            }
+        }
         if (call.columns.len > 0) { // The parser has looked at the arguments.
             _ = self.schema.functionExists(call.name); // What it does counts.
             return self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
@@ -2099,9 +2104,9 @@ pub const Analyzer = struct {
     ) void {
         if (self.set_place != null) return self.checkSetPlace(name);
         if (!function.takes(count)) return self.noteArgumentCount(name, count);
-        if (function.columns.len < 2) return;
-        const text = "{s} gives rows of several columns, which is only supported in FROM";
-        self.addErrorAt(name, .not_supported, text, .{name});
+        if (!function.needs_columns) return;
+        const text = "function returning record called in context that cannot accept type record";
+        self.addErrorAt(name, .not_supported, text, .{});
     }
 
     /// Refuse a function that gives a set of rows where there is one row.

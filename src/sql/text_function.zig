@@ -11,6 +11,7 @@ const base64 = std.base64.standard;
 const cast = @import("cast.zig");
 const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
+const numeric = @import("numeric.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
 const text_hash = @import("text_hash.zig");
@@ -69,6 +70,12 @@ pub const functions = [_]Entry{
     .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
     .{ "overlay", optional(&.{ .text, .text, .integer, .integer }, 3, overlay) },
     .{ "position", fixed(&.{ .text, .text }, strpos) },
+    .{ "parse_ident", .{
+        .arguments = &.{ .text, .boolean },
+        .required = 1,
+        .call = parseIdentifier,
+    } },
+    .{ "pg_size_bytes", fixed(&.{.text}, sizeInBytes) },
     .{ "quote_ident", fixed(&.{.text}, quoteIdentifier) },
     .{ "quote_literal", fixed(&.{.any}, quoteLiteral) },
     .{ "quote_nullable", Function{
@@ -103,6 +110,7 @@ pub const functions = [_]Entry{
     .{ "to_hex", fixed(&.{.integer}, toHex) },
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
     .{ "trim", optional(&.{ .text, .text }, 1, trimBoth) },
+    .{ "unistr", fixed(&.{.text}, unescaped) },
     .{ "upper", fixed(&.{.text}, upper) },
 };
 
@@ -714,6 +722,139 @@ fn appendPart(
 }
 
 // ── Quotes ──
+
+/// The parts of a name with points: `App."Users"` is {app,Users}. What is behind the name is an
+/// error, unless the second argument is false.
+fn parseIdentifier(gpa: Allocator, arguments: []const Value) Error!Value {
+    const is_strict = arguments.len < 2 or arguments[1].boolean;
+    var names: std.ArrayList(Value) = .empty;
+    errdefer {
+        for (names.items) |name| name.free(gpa);
+        names.deinit(gpa);
+    }
+    var rest = std.mem.trimStart(u8, arguments[0].text, &std.ascii.whitespace);
+    while (true) {
+        try names.ensureUnusedCapacity(gpa, 1);
+        names.appendAssumeCapacity(.{ .text = try takeName(gpa, &rest) });
+        rest = std.mem.trimStart(u8, rest, &std.ascii.whitespace);
+        if (rest.len == 0) break;
+        if (rest[0] != '.') {
+            if (is_strict) return error.InvalidArgument;
+            break;
+        }
+        rest = std.mem.trimStart(u8, rest[1..], &std.ascii.whitespace);
+    }
+    return .{ .array = try names.toOwnedSlice(gpa) };
+}
+
+/// Takes a name from the start of `rest`. One without quotes gets small letters.
+fn takeName(gpa: Allocator, rest: *[]const u8) Error![]u8 {
+    var name: std.ArrayList(u8) = .empty;
+    errdefer name.deinit(gpa);
+    if (rest.len > 0 and rest.*[0] == '"') {
+        rest.* = rest.*[1..];
+        while (true) {
+            const end = std.mem.findScalar(u8, rest.*, '"') orelse return error.InvalidArgument;
+            try name.appendSlice(gpa, rest.*[0..end]);
+            rest.* = rest.*[end + 1 ..];
+            if (rest.len == 0 or rest.*[0] != '"') break;
+            try name.append(gpa, '"');
+            rest.* = rest.*[1..];
+        }
+        if (name.items.len == 0) return error.InvalidArgument;
+        return name.toOwnedSlice(gpa);
+    }
+    var end: usize = 0;
+    while (end < rest.len) : (end += 1) switch (rest.*[end]) {
+        'a'...'z', 'A'...'Z', '_', 0x80...0xff => {},
+        '0'...'9', '$' => if (end == 0) return error.InvalidArgument,
+        else => break,
+    };
+    if (end == 0) return error.InvalidArgument;
+    const letters = rest.*[0..end];
+    rest.* = rest.*[end..];
+    return std.ascii.allocLowerString(gpa, letters);
+}
+
+/// `1.5 GB` as a number of bytes, as `pg_size_pretty` writes it.
+fn sizeInBytes(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = std.mem.trim(u8, arguments[0].text, &std.ascii.whitespace);
+    var end: usize = 0;
+    while (end < text.len) : (end += 1) switch (text[end]) {
+        '0'...'9', '.' => {},
+        '+', '-' => if (end > 0 and text[end - 1] != 'e' and text[end - 1] != 'E') break,
+        // `1e3 kB`, but `1 EB` is no size.
+        'e', 'E' => {
+            const next = text[end + 1 ..];
+            const is_exponent = next.len > 0 and
+                (std.ascii.isDigit(next[0]) or next[0] == '-' or next[0] == '+');
+            if (!is_exponent) break;
+        },
+        else => break,
+    };
+    const number = try cast.parseNumeric(text[0..end]);
+    const unit = std.mem.trimStart(u8, text[end..], &std.ascii.whitespace);
+    const units = [_][]const u8{ "bytes", "kB", "MB", "GB", "TB", "PB" };
+    const exponent: u6 = if (unit.len == 0) 0 else for (units, 0..) |name, i| {
+        if (std.ascii.eqlIgnoreCase(name, unit)) break @intCast(i);
+    } else return error.InvalidArgument;
+    const bytes = try numeric.multiply(number, numeric.ofInteger(@as(i64, 1) << (10 * exponent)));
+    return cast.cast(gpa, .{ .numeric = bytes }, .{ .column_type = .integer }, .explicit);
+}
+
+/// A text with characters by their numbers in it: `\0041`, `\+000041`, `\u0041` or
+/// `\U00000041`. Two backslashes are one.
+fn unescaped(gpa: Allocator, arguments: []const Value) Error!Value {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var rest = arguments[0].text;
+    // The first half of a character that UTF-16 writes in two.
+    var high: ?u21 = null;
+    while (std.mem.findScalar(u8, rest, '\\')) |start| {
+        if (start > 0 and high != null) return error.InvalidArgument;
+        try result.appendSlice(gpa, rest[0..start]);
+        rest = rest[start + 1 ..];
+        if (rest.len == 0) return error.InvalidArgument;
+        if (rest[0] == '\\') {
+            if (high != null) return error.InvalidArgument;
+            try result.append(gpa, '\\');
+            rest = rest[1..];
+            continue;
+        }
+        const skipped: usize, const digits_count: usize = switch (rest[0]) {
+            '+' => .{ 1, 6 },
+            'u' => .{ 1, 4 },
+            'U' => .{ 1, 8 },
+            else => .{ 0, 4 },
+        };
+        const end = skipped + digits_count;
+        if (rest.len < end) return error.InvalidArgument;
+        for (rest[skipped..end]) |digit| {
+            if (!std.ascii.isHex(digit)) return error.InvalidArgument;
+        }
+        const wide = std.fmt.parseInt(u32, rest[skipped..end], 16) catch
+            return error.InvalidArgument;
+        const code = std.math.cast(u21, wide) orelse return error.InvalidArgument;
+        rest = rest[end..];
+        const is_low = code >= 0xdc00 and code < 0xe000;
+        if (is_low != (high != null) or code == 0) return error.InvalidArgument;
+        if (code >= 0xd800 and code < 0xdc00) {
+            high = code;
+            continue;
+        }
+        const own = if (high) |first|
+            0x10000 + ((first - 0xd800) << 10) + (code - 0xdc00)
+        else
+            code;
+        high = null;
+        var buffer: [4]u8 = undefined;
+        const width = std.unicode.utf8Encode(own, &buffer) catch return error.InvalidArgument;
+        try result.appendSlice(gpa, buffer[0..width]);
+    }
+    if (high != null) return error.InvalidArgument;
+    try result.appendSlice(gpa, rest);
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
 
 fn quoteIdentifier(gpa: Allocator, arguments: []const Value) Error!Value {
     var result: std.ArrayList(u8) = .empty;

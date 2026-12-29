@@ -314,6 +314,20 @@ test "the statement gives the types of its parameters" {
     );
 }
 
+test "a document that rows are made from is JSON" {
+    try expectTranscript(
+        \\P a~SELECT * FROM jsonb_to_recordset($1) AS t (id INTEGER, name TEXT)~
+        \\D S a
+        \\B ~a~~[{"id":7}]~
+        \\E
+        \\P b~SELECT json_array_elements_text($1)~
+        \\D S b
+        \\S
+        \\=> 1 ; t 3802 ; T id:23 name:25 ; 2 ; D 7|NULL ; C SELECT 1 ; 1 ; t 114 ;
+        \\.. T json_array_elements_text:25 ; Z I
+    );
+}
+
 test "text is not taken for a number or for NULL" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER, name TEXT)

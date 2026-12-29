@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CREATE EXTENSION pg_trgm`**: `similarity`, `word_similarity`, `%`, `<->` and the others, and indexes with
   `gin_trgm_ops` or `gist_trgm_ops`. They find `LIKE '%word%'`, ILIKE, `~` and `~*` without reading the whole table.
 - A condition with OR can use the GIN indexes of both sides.
+- **`jsonb_to_recordset`**, `jsonb_to_record` and the same for JSON: `AS t (id INTEGER, name TEXT)` says which columns
+  the rows have. `jsonb_each` and `json_each_text` can stand in a SELECT list, also as `(jsonb_each(data)).*`.
+- `regexp_matches`, `OVERLAPS`, `statement_timestamp`, `transaction_timestamp`, `parse_ident`, `pg_size_bytes`,
+  `unistr`, `jsonb_set_lax`, and `percentile_cont` and `percentile_disc` with an array.
 - `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.
