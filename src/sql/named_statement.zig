@@ -138,6 +138,14 @@ pub fn isMissing(db: *Database, name: []const u8) EngineError {
     return db.failAs("26000", error.AnalysisError, "", text, .{name});
 }
 
+/// For a statement whose columns are not those any more that the client knows.
+pub fn hasChanged(db: *Database) EngineError {
+    return db.refuse("0A000", "", changed_text, .{});
+}
+
+/// Drivers look for these words, and prepare the statement again.
+pub const changed_text = "cached plan must not change result type";
+
 // ── What the statements say ──
 
 /// Null if none of the three statements comes.
@@ -389,8 +397,7 @@ pub const Execution = struct {
             known != null and hasSameColumns(columns, known.?)
         else
             known == null;
-        if (is_same) return;
-        return db.refuse("0A000", "", "cached plan must not change result type", .{});
+        if (!is_same) return hasChanged(db);
     }
 
     fn readArguments(

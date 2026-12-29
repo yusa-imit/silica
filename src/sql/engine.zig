@@ -1706,6 +1706,61 @@ pub const Database = struct {
         return self.describeUnlocked(arena, sql, given);
     }
 
+    /// As `describe`. `footprint` gets what the answer rests on, for `isUnchanged`.
+    pub fn describeNoting(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+        given: []const cast.Target,
+        footprint: *catalog_mod.Footprint,
+    ) EngineError!typing.Description {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter(sql);
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        self.catalog.footprint = footprint;
+        defer self.catalog.footprint = null;
+        const description = try self.describeText(arena, sql, given);
+        footprint.path_key = self.pathKey();
+        footprint.commit = self.commitRead();
+        return description;
+    }
+
+    /// Whether `describe` would still give what it has given with `footprint`. If not, that can be
+    /// so all the same.
+    pub fn isUnchanged(
+        self: *Database,
+        sql: []const u8,
+        footprint: *catalog_mod.Footprint,
+    ) EngineError!bool {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter(sql);
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        try self.usePath();
+        if (footprint.path_key != self.pathKey()) return false;
+        const commit = self.commitRead();
+        if (commit != null and commit == footprint.commit) return true;
+        const is_same = self.catalog.isSame(footprint) catch |err| return catalogError(err);
+        if (is_same) footprint.commit = commit;
+        return is_same;
+    }
+
+    /// Another one if a name can stand for something else.
+    fn pathKey(self: *const Database) u64 {
+        return self.catalog.path.key +% @intFromBool(self.catalog.temporary.mark != null);
+    }
+
+    /// The commit whose pages the statement reads. Null if it has changed some of them itself.
+    fn commitRead(self: *const Database) ?u64 {
+        return switch (self.pages.source) {
+            .lease => |lease| lease.snapshot.lsn,
+            .idle, .transaction, .past => null,
+        };
+    }
+
     /// What the rows are of a statement that has changed something, see `execDescribed`.
     pub const DescribedRows = struct {
         arena: *AstArena,

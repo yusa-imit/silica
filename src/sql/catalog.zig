@@ -706,6 +706,28 @@ pub const CatalogError = error{
     DefinitionTooLarge,
 };
 
+/// The entries of the catalog that a statement rests on.
+pub const Footprint = struct {
+    /// Owns the keys.
+    arena: Allocator,
+    /// The hashes of the entries. 0 stands for one that was not there.
+    entries: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    /// Where the statement has looked for its names.
+    path_key: u64 = 0,
+    /// The last commit that had these entries. Null if it is one of an open transaction.
+    commit: ?u64 = null,
+
+    fn note(self: *Footprint, key: []const u8, value: ?[]const u8) Allocator.Error!void {
+        if (self.entries.contains(key)) return;
+        const own_key = try self.arena.dupe(u8, key);
+        try self.entries.putNoClobber(self.arena, own_key, hashOf(value));
+    }
+
+    fn hashOf(value: ?[]const u8) u64 {
+        return @max(1, std.hash.Wyhash.hash(0, value orelse return 0));
+    }
+};
+
 /// Schema catalog backed by a B+Tree on the schema root page (page 1).
 ///
 /// The catalog uses table names as B+Tree keys and serialized TableInfo
@@ -734,6 +756,8 @@ pub const Catalog = struct {
     table_version: u64 = 0,
     /// What the views and functions do that have been named since `Database` has cleared this.
     effects: Effects = .{},
+    /// Gets what is read here, if somebody wants to know.
+    footprint: ?*Footprint = null,
     /// The enumerations that somebody has asked for, by their names. Those that have changed since
     /// stay in the arena, for the statements that know them.
     enumerations: std.StringHashMapUnmanaged(KnownType) = .empty,
@@ -866,7 +890,7 @@ pub const Catalog = struct {
     /// does not have any more. What the columns have beside it stays, see `storeColumnEntries` and
     /// `deleteColumnEntries`.
     pub fn replaceTable(self: *Catalog, table: *const TableInfo) !void {
-        const old_value = try self.tree.get(self.allocator, table.name) orelse
+        const old_value = try self.readKey(self.allocator, table.name) orelse
             return error.TableNotFound;
         defer self.allocator.free(old_value);
         try self.storeTable(table);
@@ -969,7 +993,7 @@ pub const Catalog = struct {
         for (kinds) |kind| {
             const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
             defer self.allocator.free(key);
-            const value = try self.tree.get(self.allocator, key) orelse continue;
+            const value = try self.readKey(self.allocator, key) orelse continue;
             self.allocator.free(value);
             return true;
         }
@@ -1069,7 +1093,7 @@ pub const Catalog = struct {
     ) !Numbering {
         const key = try self.columnEntryKey("numbers", table, column);
         defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key) orelse return .{};
+        const value = try self.readKey(self.allocator, key) orelse return .{};
         defer self.allocator.free(value);
         if (value.len < 2) return error.InvalidSchemaData;
         return .{
@@ -1085,7 +1109,7 @@ pub const Catalog = struct {
     pub fn oldCounter(self: *Catalog, table: []const u8, column: []const u8) !?i64 {
         const key = try self.columnEntryKey("seq", table, column);
         defer self.allocator.free(key);
-        const bytes = try self.tree.get(self.allocator, key) orelse return null;
+        const bytes = try self.readKey(self.allocator, key) orelse return null;
         defer self.allocator.free(bytes);
         if (bytes.len != 8) return error.InvalidSchemaData;
         return std.mem.readInt(i64, bytes[0..8], .big);
@@ -1116,7 +1140,7 @@ pub const Catalog = struct {
     ) !?[]u8 {
         const key = try self.columnEntryKey("comment", name, column);
         defer self.allocator.free(key);
-        return self.tree.get(gpa, key);
+        return self.readKey(gpa, key);
     }
 
     /// The object has another name now. Those of its columns move with what else they have.
@@ -1234,11 +1258,30 @@ pub const Catalog = struct {
 
     // ── Entries of any kind ──
 
+    /// What stands under a key. The caller owns it.
+    fn readKey(self: *Catalog, gpa: Allocator, key: []const u8) !?[]u8 {
+        const value = try self.tree.get(gpa, key);
+        const footprint = self.footprint orelse return value;
+        errdefer if (value) |bytes| gpa.free(bytes);
+        try footprint.note(key, value);
+        return value;
+    }
+
+    /// Whether all that somebody has read is as it was then.
+    pub fn isSame(self: *Catalog, footprint: *const Footprint) !bool {
+        for (footprint.entries.keys(), footprint.entries.values()) |key, hash| {
+            const value = try self.tree.get(self.allocator, key);
+            defer if (value) |bytes| self.allocator.free(bytes);
+            if (Footprint.hashOf(value) != hash) return false;
+        }
+        return true;
+    }
+
     /// What stands under a name. The caller owns it.
     pub fn getEntry(self: *Catalog, gpa: Allocator, kind: EntryKind, name: []const u8) !?[]u8 {
         const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
         defer self.allocator.free(key);
-        return self.tree.get(gpa, key);
+        return self.readKey(gpa, key);
     }
 
     pub fn hasEntry(self: *Catalog, kind: EntryKind, name: []const u8) !bool {
@@ -1271,11 +1314,11 @@ pub const Catalog = struct {
     fn columnEntry(self: *Catalog, kind: []const u8, table: []const u8, column: []const u8) ![]u8 {
         const key = try self.columnEntryKey(kind, table, column);
         defer self.allocator.free(key);
-        return try self.tree.get(self.allocator, key) orelse &.{};
+        return try self.readKey(self.allocator, key) orelse &.{};
     }
 
     fn deleteEntry(self: *Catalog, key: []const u8) !void {
-        const value = try self.tree.get(self.allocator, key) orelse return;
+        const value = try self.readKey(self.allocator, key) orelse return;
         self.allocator.free(value);
         try self.tree.delete(key);
     }
@@ -1299,7 +1342,7 @@ pub const Catalog = struct {
         for (column_entry_kinds) |kind| {
             const old_key = try self.columnEntryKey(kind, old_table, old_column);
             defer self.allocator.free(old_key);
-            const value = try self.tree.get(self.allocator, old_key) orelse continue;
+            const value = try self.readKey(self.allocator, old_key) orelse continue;
             defer self.allocator.free(value);
             const new_key = try self.columnEntryKey(kind, new_table, new_column);
             defer self.allocator.free(new_key);
@@ -1321,7 +1364,7 @@ pub const Catalog = struct {
     fn getModifier(self: *Catalog, table: []const u8, column: []const u8) !TypeModifier {
         const key = try self.columnEntryKey("modifier", table, column);
         defer self.allocator.free(key);
-        const bytes = try self.tree.get(self.allocator, key) orelse
+        const bytes = try self.readKey(self.allocator, key) orelse
             return error.InvalidSchemaData;
         defer self.allocator.free(bytes);
         var modifier: TypeModifier = try .fromBytes(bytes);
@@ -1347,7 +1390,7 @@ pub const Catalog = struct {
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
     pub fn getTable(self: *Catalog, name: []const u8) !TableInfo {
-        const value = try self.tree.get(self.allocator, name) orelse
+        const value = try self.readKey(self.allocator, name) orelse
             return CatalogError.TableNotFound;
         defer self.allocator.free(value);
 
@@ -1398,7 +1441,7 @@ pub const Catalog = struct {
 
     /// Check if a table exists.
     pub fn tableExists(self: *Catalog, name: []const u8) !bool {
-        const value = try self.tree.get(self.allocator, name);
+        const value = try self.readKey(self.allocator, name);
         if (value) |v| {
             self.allocator.free(v);
             return true;
@@ -1577,7 +1620,7 @@ pub const Catalog = struct {
         defer self.allocator.free(key);
 
         // Check if view already exists
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             if (or_replace) {
@@ -1682,7 +1725,7 @@ pub const Catalog = struct {
         const key = try self.makeViewKey(name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key) orelse
+        const value = try self.readKey(self.allocator, key) orelse
             return self.getSystemView(name);
         defer self.allocator.free(value);
 
@@ -1782,7 +1825,7 @@ pub const Catalog = struct {
         const key = try self.makeViewKey(name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             return true;
@@ -2003,7 +2046,7 @@ pub const Catalog = struct {
         // If OR REPLACE, delete existing entry first
         if (stmt.or_replace) {
             // Check if exists
-            const existing = try self.tree.get(self.allocator, key);
+            const existing = try self.readKey(self.allocator, key);
             if (existing) |v| {
                 self.allocator.free(v);
                 // Delete old entry before inserting new one
@@ -2011,7 +2054,7 @@ pub const Catalog = struct {
             }
         } else {
             // Without OR REPLACE, fail if already exists
-            const existing = try self.tree.get(self.allocator, key);
+            const existing = try self.readKey(self.allocator, key);
             if (existing) |v| {
                 self.allocator.free(v);
                 return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
@@ -2068,7 +2111,7 @@ pub const Catalog = struct {
         const key = try self.makeFunctionKey(name);
         defer self.allocator.free(key);
 
-        const exists = try self.tree.get(self.allocator, key);
+        const exists = try self.readKey(self.allocator, key);
         if (exists) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2132,7 +2175,7 @@ pub const Catalog = struct {
     pub fn functionExists(self: *Catalog, name: []const u8) !bool {
         const key = try self.makeFunctionKey(name);
         defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             return true;
@@ -2295,7 +2338,7 @@ pub const Catalog = struct {
         defer self.allocator.free(key);
 
         // Check if policy already exists
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             return CatalogError.TableAlreadyExists; // Reuse error for "already exists"
@@ -2388,7 +2431,7 @@ pub const Catalog = struct {
         const key = try self.makePolicyKey(table_name, policy_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value == null) return CatalogError.TypeNotFound; // Reuse error
 
         defer self.allocator.free(value.?);
@@ -2456,7 +2499,7 @@ pub const Catalog = struct {
         const key = try self.makePolicyKey(table_name, policy_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2476,7 +2519,7 @@ pub const Catalog = struct {
         const key = try self.makePolicyKey(table_name, policy_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             return true;
@@ -2542,7 +2585,7 @@ pub const Catalog = struct {
         defer self.allocator.free(key);
 
         // Delete existing value first (upsert)
-        const existing = self.tree.get(self.allocator, key) catch return error.StorageError;
+        const existing = self.readKey(self.allocator, key) catch return error.StorageError;
         if (existing) |v| {
             self.allocator.free(v);
             self.tree.delete(key) catch return error.StorageError;
@@ -2564,7 +2607,7 @@ pub const Catalog = struct {
         ) catch return error.OutOfMemory;
         defer self.allocator.free(key);
 
-        const existing = self.tree.get(self.allocator, key) catch return error.StorageError;
+        const existing = self.readKey(self.allocator, key) catch return error.StorageError;
         if (existing) |v| {
             self.allocator.free(v);
             self.tree.delete(key) catch return error.StorageError;
@@ -2583,7 +2626,7 @@ pub const Catalog = struct {
         ) catch return error.OutOfMemory;
         defer self.allocator.free(key);
 
-        const value = self.tree.get(self.allocator, key) catch return error.StorageError;
+        const value = self.readKey(self.allocator, key) catch return error.StorageError;
         if (value) |v| {
             defer self.allocator.free(v);
             return std.mem.eql(u8, v, "1");
@@ -2623,7 +2666,7 @@ pub const Catalog = struct {
         defer self.allocator.free(value);
 
         // Upsert: delete existing stats first if present
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2637,7 +2680,7 @@ pub const Catalog = struct {
         const key = try self.makeTableStatsKey(table_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key) orelse return null;
+        const value = try self.readKey(self.allocator, key) orelse return null;
         defer self.allocator.free(value);
 
         return try stats_mod.deserializeTableStats(value);
@@ -2648,7 +2691,7 @@ pub const Catalog = struct {
         const key = try self.makeTableStatsKey(table_name);
         defer self.allocator.free(key);
 
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
         } else {
@@ -2672,7 +2715,7 @@ pub const Catalog = struct {
         defer self.allocator.free(value);
 
         // Upsert: delete existing stats first if present
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2690,7 +2733,7 @@ pub const Catalog = struct {
         const key = try self.makeColumnStatsKey(table_name, column_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key) orelse return null;
+        const value = try self.readKey(self.allocator, key) orelse return null;
         defer self.allocator.free(value);
 
         return try stats_mod.deserializeColumnStats(self.allocator, value);
@@ -2705,7 +2748,7 @@ pub const Catalog = struct {
         const key = try self.makeColumnStatsKey(table_name, column_name);
         defer self.allocator.free(key);
 
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
         } else {
@@ -2720,7 +2763,7 @@ pub const Catalog = struct {
         const key = try self.makeTableStatsKey(table_name);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             return true;
@@ -2926,7 +2969,7 @@ pub const Catalog = struct {
         data[0] = @intFromBool(with_admin_option);
 
         // Check if already exists (overwrite is allowed for simplicity)
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2944,7 +2987,7 @@ pub const Catalog = struct {
         const key = try self.makeRoleMemberKey(role, member);
         defer self.allocator.free(key);
 
-        const existing = try self.tree.get(self.allocator, key);
+        const existing = try self.readKey(self.allocator, key);
         if (existing) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
@@ -2957,7 +3000,7 @@ pub const Catalog = struct {
         const key = try self.makeRoleMemberKey(role, member);
         defer self.allocator.free(key);
 
-        const value = try self.tree.get(self.allocator, key);
+        const value = try self.readKey(self.allocator, key);
         if (value) |v| {
             self.allocator.free(v);
             return true;
