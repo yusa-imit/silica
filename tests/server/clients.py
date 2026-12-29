@@ -874,6 +874,16 @@ def check_ended_sessions(server):
         time.sleep(0.3)
         reason = "idle-in-transaction timeout"
         expect_end(client, lambda: client.query("SELECT 1"), reason)
+    for sql in ["", "SELECT pg_sleep(1000)", "SELECT count(*) FROM generate_series(1, 1000000000)"]:
+        with server.connect() as client:
+            client.query("SET transaction_timeout = 200")
+            client.query("SELECT pg_sleep(0.1)")
+            client.query("BEGIN")
+            client.query("SELECT pg_sleep(0.01)")
+            if not sql:
+                time.sleep(0.3)
+            ask = lambda: client.query(sql or "SELECT 1")
+            expect_end(client, ask, "transaction timeout")
 
 
 def check_activity(server):

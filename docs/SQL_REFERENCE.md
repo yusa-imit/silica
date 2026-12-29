@@ -1546,7 +1546,7 @@ changed stays. The session goes on.
 - In PL/pgSQL, `EXCEPTION WHEN OTHERS` does not catch it, but `WHEN query_canceled` does.
 - A COMMIT does not stop while it writes. Neither does the removal of the rows by TRUNCATE and DROP TABLE.
 - [`idle_in_transaction_session_timeout`](CONFIGURATION.md#settings-with-an-effect) ends a session that leaves its
-  transaction open.
+  transaction open, and `transaction_timeout` one whose transaction takes too long, as in PostgreSQL 17.
 
 ### COMMIT
 

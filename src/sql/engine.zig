@@ -597,6 +597,7 @@ pub const Savepoint = struct {
 pub const TransactionContext = struct {
     allocator: Allocator,
     isolation: IsolationLevel,
+    began_at: Io.Timestamp,
     /// What tells the rows of this transaction from all others. 0 until the first
     /// statement that changes something: from then on, the pages have a transaction too, and other
     /// sessions wait before they change anything.
@@ -978,7 +979,7 @@ const OpenRows = struct {
     is_statement: bool = false,
     has_failed: bool = false,
     /// `Database.deadline` of the statement.
-    deadline: ?Io.Timestamp,
+    deadline: ?interrupt.Deadline,
     /// `Database.statement`. The rows need it anyway: their plan has parts of it.
     statement: ?[]const u8,
 
@@ -986,7 +987,7 @@ const OpenRows = struct {
     const Outer = struct {
         source: Pages.Source,
         watched: ?*Database,
-        deadline: ?Io.Timestamp,
+        deadline: ?interrupt.Deadline,
         statement: ?[]const u8,
     };
 
@@ -1395,8 +1396,7 @@ pub const Database = struct {
     functions: plpgsql.Functions = .{},
     /// What functions have told the user since the last statement began.
     notices: Notices,
-    /// When the statement has to stop, by statement_timeout.
-    deadline: ?Io.Timestamp = null,
+    deadline: ?interrupt.Deadline = null,
     /// How many views are being read, each in the query of the one before.
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
@@ -2098,6 +2098,7 @@ pub const Database = struct {
         var txn: TransactionContext = .{
             .allocator = self.allocator,
             .isolation = isolation,
+            .began_at = Io.Clock.awake.now(self.io),
             .is_read_only = self.is_read_only,
             .deferred = .init(self.allocator),
         };
@@ -2882,9 +2883,7 @@ pub const Database = struct {
     /// A statement begins. Whoever wanted another one to stop did not mean this one.
     fn beginWork(self: *Database) void {
         self.advisory_locks.goOn();
-        const limit_ms = self.config.milliseconds("statement_timeout");
-        self.deadline = if (limit_ms == 0) null else Io.Clock.awake.now(self.io)
-            .addDuration(.fromMilliseconds(@intCast(limit_ms)));
+        self.deadline = interrupt.deadlineOf(self);
     }
 
     /// Tells the user something, unless client_min_messages says that they do not want it.

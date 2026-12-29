@@ -31,6 +31,7 @@ const copy_stream = @import("copy_stream.zig");
 const wire = @import("wire.zig");
 
 const Footprint = silica.catalog.Footprint;
+const interrupt = silica.interrupt;
 
 const log = std.log.scoped(.connection);
 
@@ -352,9 +353,9 @@ pub const Connection = struct {
         };
         if (kind == .terminate) return false;
         self.is_idle = false;
-        self.answer(kind, payload, writer) catch |err|
-            if (err != error.SessionEnded) return err;
-        if (!self.db.advisory_locks.hasToLeave()) return true;
+        if (self.answer(kind, payload, writer)) {
+            if (!self.db.advisory_locks.hasToLeave()) return true;
+        } else |err| if (err != error.SessionEnded) return err;
         try self.writeEnded(writer);
         return false;
     }
@@ -410,24 +411,45 @@ pub const Connection = struct {
     /// How long the client may wait until it sends the next message.
     pub fn idleTimeout(self: *const Connection) Io.Timeout {
         if (!self.is_idle or self.db.current_txn == null) return .none;
+        const end = interrupt.transactionEnd(self.db);
         const limit_ms = self.db.config.milliseconds("idle_in_transaction_session_timeout");
-        if (limit_ms == 0) return .none;
+        if (limit_ms == 0) return if (end) |at| timeoutAt(at) else .none;
         const limit: Io.Duration = .fromMilliseconds(@intCast(limit_ms));
-        return .{ .duration = .{ .raw = limit, .clock = .awake } };
+        const own = Io.Clock.awake.now(self.db.io).addDuration(limit);
+        const last = end orelse return timeoutAt(own);
+        return timeoutAt(if (own.nanoseconds < last.nanoseconds) own else last);
     }
 
-    pub fn writeIdleTooLong(_: *const Connection, writer: *Writer) !void {
+    fn timeoutAt(time: Io.Timestamp) Io.Timeout {
+        return .{ .deadline = .{ .raw = time, .clock = .awake } };
+    }
+
+    pub fn writeIdleTooLong(self: *const Connection, writer: *Writer) !void {
+        if (interrupt.transactionEnd(self.db)) |end| {
+            const now = Io.Clock.awake.now(self.db.io);
+            if (now.nanoseconds >= end.nanoseconds) return writeTransactionOver(writer);
+        }
         const text = "terminating connection due to idle-in-transaction timeout";
         try writeFatal(writer, "25P03", text);
     }
 
-    pub fn writeEnded(_: *const Connection, writer: *Writer) !void {
+    pub fn writeEnded(self: *const Connection, writer: *Writer) !void {
+        if (!self.db.advisory_locks.hasToLeave()) return writeTransactionOver(writer);
         const text = "terminating connection due to administrator command";
         try writeFatal(writer, "57P01", text);
     }
 
+    fn writeTransactionOver(writer: *Writer) !void {
+        const over = interrupt.transaction_over;
+        try writeFatal(writer, over.sqlstate, over.text);
+    }
+
     fn checkEnded(self: *const Connection, err: anyerror) error{SessionEnded}!void {
-        if (err == error.Stopped and self.db.advisory_locks.hasToLeave()) return error.SessionEnded;
+        if (err != error.Stopped) return;
+        const db = self.db;
+        if (db.advisory_locks.hasToLeave() or interrupt.isTransactionOver(db)) {
+            return error.SessionEnded;
+        }
     }
 
     /// Runs the statements of a Query message.

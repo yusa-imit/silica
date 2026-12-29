@@ -1361,7 +1361,10 @@ const Run = struct {
                 return null;
             },
             // Nothing goes on if the session has to end.
-            error.Stopped => if (std.mem.eql(u8, state, "57P01")) return null,
+            error.Stopped => {
+                if (std.mem.eql(u8, state, "57P01")) return null;
+                if (std.mem.eql(u8, state, interrupt.transaction_over.sqlstate)) return null;
+            },
             else => {},
         }
         // What ASSERT gives, and query_canceled.

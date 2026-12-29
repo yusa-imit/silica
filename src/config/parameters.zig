@@ -94,6 +94,12 @@ pub const all = [_]Definition{
         .default = "0",
         .description = "How long a statement may take, 0 for no limit",
     },
+    .{
+        .name = "transaction_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "How long a transaction may take, 0 for no limit",
+    },
 
     // Of the extension `pg_trgm`.
     .{

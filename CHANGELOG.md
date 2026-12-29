@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopping the server. A dump that is loaded into a new file gives the same dump again, and PostgreSQL 16 loads it too.
   All options work but `pg_dump -j`. See [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
 - **A sequence can be read** like a table: `SELECT last_value, is_called FROM orders_id_seq`.
+- **`transaction_timeout`** ends a connection whose transaction takes too long, as in PostgreSQL 17. The files of its
+  `pg_dump` set it.
 - `DEFAULT` as the value of a generated column, in INSERT, UPDATE, ON CONFLICT and MERGE.
 - `pg_authid`, `pg_shadow` and `pg_group`, and the rows of `pg_rewrite`, `pg_init_privs` and of `pg_depend` for what
   views, defaults, checks, indexes, policies and functions read.

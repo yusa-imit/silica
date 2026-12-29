@@ -56,6 +56,7 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 | `TimeZone` | `UTC` | The [time zone](SQL_REFERENCE.md#time-zones) in which a TIMESTAMPTZ is shown, and that a text without one has |
 | `transaction_isolation` | | The isolation level of the open transaction. Can be set before its first query |
 | `transaction_read_only` | | Whether the open transaction can only read |
+| `transaction_timeout` | `0` | How long a transaction may take before the server ends the connection. `0` is no limit. In the library, only a statement that goes on for longer stops |
 
 ## Settings With One Way
 
