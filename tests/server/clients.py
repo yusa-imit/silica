@@ -340,6 +340,9 @@ def check_schemas(server):
     rows = "SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1"
     options = "-c search_path=drizzle,public --statement-timeout=1min"
     with connect_with(server, "PGOPTIONS", options) as client, server.connect() as other:
+        # They stay, also if the first statement fails.
+        with expect_error("42P01"):
+            client.query("SELECT * FROM missing")
         expect(client.query(rows), [("1", "abc", "17")])
         expect(client.query("SHOW statement_timeout"), [("1min",)])
         expect(client.copy_out("COPY __drizzle_migrations (hash) TO STDOUT"), b"abc\n")

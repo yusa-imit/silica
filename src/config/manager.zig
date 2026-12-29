@@ -208,9 +208,12 @@ pub const ConfigManager = struct {
         assert(!self.in_transaction);
         const index = self.indexOf(name) orelse return error.UnknownParameter;
         const setting = &self.settings.items[index];
+        if (setting.definition.is_fixed) return error.FixedParameter;
         const initial = try canonical(self.allocator, setting.definition, text);
         errdefer self.allocator.free(initial);
-        try self.set(name, initial);
+        const session = try self.allocator.dupe(u8, initial);
+        // No statement takes it back, so it is no change of one.
+        self.free(self.swap(index, .{ .index = index, .session = session, .local = null }));
         self.allocator.free(setting.initial);
         setting.initial = initial;
     }
@@ -569,6 +572,18 @@ test "RESET goes back to the initial value" {
     try config.resetAll();
     try testing.expectEqualStrings("2s", config.get("wait").?);
     try testing.expectEqualStrings("", config.get("title").?);
+}
+
+test "a statement that fails does not take the initial values back" {
+    var config = try sampleSettings();
+    defer config.deinit();
+    try config.setInitial("wait", "2s");
+    config.endStatement(true);
+    try testing.expectEqualStrings("2s", config.get("wait").?);
+    try config.set("wait", "3s");
+    config.endStatement(true);
+    try testing.expectEqualStrings("2s", config.get("wait").?);
+    try testing.expectError(error.FixedParameter, config.setInitial("version", "2"));
 }
 
 test "a transaction takes its settings back, and SET LOCAL ends with it" {

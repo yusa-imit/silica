@@ -289,6 +289,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- **What a client had set when it connected was gone after a first statement that failed**: its `application_name`,
+  `TimeZone`, and `options` such as `-c statement_timeout=5s` went back to what the server has. So a time without a zone
+  was in UTC from then on, and a statement had no limit.
 - **A prepared statement of the library lost its columns** when another statement had run in between: `prepare` with
   `SELECT * FROM t ORDER BY id` gave `ColumnNotFound`, or the values of another column if the other table had columns
   with the same names in another order. The rows of a query that was still open had the same fault. The server
