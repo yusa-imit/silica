@@ -92,7 +92,14 @@ pub const Place = struct {
     /// One of the columns of a record.
     field: ?[]const u8 = null,
     /// `list[1]`
-    subscripts: []const *Sql = &.{},
+    subscripts: []const Subscript = &.{},
+};
+
+/// One of the subscripts in `a[1][2] := 5` or `a[2:3] := '{5,6}'`.
+pub const Subscript = struct {
+    first: ?*Sql = null,
+    last: ?*Sql,
+    is_slice: bool,
 };
 
 pub const Into = struct {
@@ -227,7 +234,12 @@ pub const Loop = struct {
             is_reverse: bool,
         },
         rows: struct { places: []const Place, query: Query },
-        elements: struct { place: Place, array: *Sql },
+        elements: struct {
+            place: Place,
+            array: *Sql,
+            /// How many dimensions the parts have that the place gets. 0 is for the elements.
+            slice: u32,
+        },
     };
 };
 

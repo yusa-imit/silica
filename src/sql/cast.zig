@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
@@ -166,10 +167,16 @@ pub const Target = struct {
     /// it is one of.
     pub fn ofValue(value: Value) Target {
         if (value != .array) return .{ .column_type = typeOf(value) };
-        const element_type: ColumnType = for (value.array) |found| {
-            if (found != .null_value) break typeOf(found);
-        } else .untyped;
+        const element_type = elementTypeOf(value.array);
         return .{ .column_type = .array, .modifier = .{ .element = element_type } };
+    }
+
+    /// The type of the elements that are no lists of more elements.
+    fn elementTypeOf(elements: []const Value) ColumnType {
+        return for (elements) |found| {
+            const own = if (found == .array) elementTypeOf(found.array) else typeOf(found);
+            if (own != .untyped) break own;
+        } else .untyped;
     }
 
     pub fn ofColumn(column: *const catalog.ColumnInfo) Target {
@@ -1410,7 +1417,8 @@ fn castElements(
 /// `{1,2,NULL}`. An element with quotes is always text.
 pub fn parseArray(gpa: Allocator, text: []const u8, element: Target) Error![]Value {
     var scanner: Scanner = .{ .text = trimmed(text) };
-    const elements = try parseElements(gpa, &scanner, element);
+    var shape: array_part.Shape = .{};
+    const elements = try parseElements(gpa, &scanner, element, &shape, 0);
     errdefer {
         for (elements) |value| value.free(gpa);
         gpa.free(elements);
@@ -1419,23 +1427,37 @@ pub fn parseArray(gpa: Allocator, text: []const u8, element: Target) Error![]Val
     return elements;
 }
 
-fn parseElements(gpa: Allocator, scanner: *Scanner, target: Target) Error![]Value {
-    if (!scanner.take('{')) return Error.InvalidValue;
+fn parseElements(
+    gpa: Allocator,
+    scanner: *Scanner,
+    target: Target,
+    shape: *array_part.Shape,
+    level: usize,
+) Error![]Value {
+    if (level == array_part.dimensions_max) return array_part.tooManyDimensions(level + 1);
+    if (!scanner.take(array_start)) return Error.InvalidValue;
     var elements: std.ArrayList(Value) = .empty;
     errdefer {
         for (elements.items) |value| value.free(gpa);
         elements.deinit(gpa);
     }
     _ = scanner.skipBlanks();
-    if (scanner.take('}')) return elements.toOwnedSlice(gpa);
+    if (level == 0 and scanner.take(array_end)) return elements.toOwnedSlice(gpa);
     while (true) {
         _ = scanner.skipBlanks();
         try elements.ensureUnusedCapacity(gpa, 1);
-        elements.appendAssumeCapacity(try parseElement(gpa, scanner, target));
+        const is_list = scanner.peek() == array_start;
+        if (is_list != shape.hasLists(level, is_list)) return Error.InvalidValue;
+        elements.appendAssumeCapacity(if (is_list)
+            .{ .array = try parseElements(gpa, scanner, target, shape, level + 1) }
+        else
+            try parseElement(gpa, scanner, target));
         _ = scanner.skipBlanks();
-        if (scanner.take('}')) return elements.toOwnedSlice(gpa);
+        if (scanner.take(array_end)) break;
         if (!scanner.take(',')) return Error.InvalidValue;
     }
+    if (!shape.takesLength(level, elements.items.len)) return Error.InvalidValue;
+    return elements.toOwnedSlice(gpa);
 }
 
 // The two that hold an array, with names so that no function has one of them alone.
@@ -1443,10 +1465,6 @@ pub const array_start = '{';
 pub const array_end = '}';
 
 fn parseElement(gpa: Allocator, scanner: *Scanner, target: Target) Error!Value {
-    if (scanner.peek() == array_start) {
-        const text = "arrays of more than one dimension are not supported";
-        return reason.give(Error.TypeError, "0A000", text, .{});
-    }
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     const has_quotes = scanner.take('"');

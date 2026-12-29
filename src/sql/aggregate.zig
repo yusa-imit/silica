@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const arithmetic = @import("arithmetic.zig");
+const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -79,6 +80,8 @@ pub const Accumulator = struct {
                 self.best = try args[0].dupe(self.gpa);
             },
             .array_agg => {
+                const first = if (self.elements.items.len > 0) self.elements.items[0] else null;
+                try array_part.checkNext(first, args[0]);
                 try self.elements.ensureUnusedCapacity(self.gpa, 1);
                 self.elements.appendAssumeCapacity(try args[0].dupe(self.gpa));
             },

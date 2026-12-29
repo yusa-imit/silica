@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const silica = @import("silica");
+const array_part = silica.array_part;
 const cast = silica.cast;
 const infinity = silica.infinity;
 const ObjectType = silica.catalog.ObjectType;
@@ -249,7 +250,10 @@ fn fit(arena: Allocator, value: Value, target: Target) Error!Value {
     }
     if (value != .array) return value;
     const elements = try arena.alloc(Value, value.array.len);
-    for (elements, value.array) |*to, element| to.* = try fit(arena, element, target.element());
+    for (elements, value.array) |*to, element| {
+        // The elements of a list of lists have the type, not the lists.
+        to.* = try fit(arena, element, if (element == .array) target else target.element());
+    }
     return .{ .array = elements };
 }
 
@@ -407,22 +411,41 @@ fn writeArray(
     elements: []const Value,
     target: Target,
 ) WriteError!void {
-    const element = target.element();
-    const has_null = for (elements) |value| {
-        if (value == .null_value) break true;
+    const dimensions = array_part.dimensionsOf(elements);
+    try writer.writeInt(i32, @intCast(dimensions), .big);
+    try writer.writeInt(i32, @intFromBool(hasNull(elements)), .big);
+    try writer.writeInt(i32, oidOf(target.element()), .big);
+    var inner = elements;
+    for (0..dimensions) |i| {
+        if (i > 0) inner = inner[0].array;
+        try writer.writeInt(i32, @intCast(inner.len), .big);
+        try writer.writeInt(i32, 1, .big); // The index of the first element
+    }
+    return writeElements(arena, writer, elements, target.element());
+}
+
+fn hasNull(elements: []const Value) bool {
+    return for (elements) |value| {
+        if (value == .null_value or (value == .array and hasNull(value.array))) break true;
     } else false;
-    try writer.writeInt(i32, if (elements.len == 0) 0 else 1, .big); // Dimensions
-    try writer.writeInt(i32, @intFromBool(has_null), .big);
-    try writer.writeInt(i32, oidOf(element), .big);
-    if (elements.len == 0) return;
-    try writer.writeInt(i32, @intCast(elements.len), .big);
-    try writer.writeInt(i32, 1, .big); // The index of the first element
+}
+
+/// The elements of all dimensions, one after the other.
+fn writeElements(
+    arena: Allocator,
+    writer: *std.Io.Writer,
+    elements: []const Value,
+    element: Target,
+) WriteError!void {
     for (elements) |value| {
         if (value == .null_value) {
             try writer.writeInt(i32, -1, .big);
             continue;
         }
-        if (value == .array) return error.UnsupportedBinaryType;
+        if (value == .array) {
+            try writeElements(arena, writer, value.array, element);
+            continue;
+        }
         var bytes: std.Io.Writer.Allocating = .init(arena);
         try writeBinary(arena, &bytes.writer, value, element);
         try writer.writeInt(i32, @intCast(bytes.written().len), .big);
@@ -593,14 +616,37 @@ fn readArray(arena: Allocator, bytes: []const u8, element_oid: i32) Error!Value 
     const own_oid = reader.takeInt(i32, .big) catch return invalid;
     if (own_oid != element_oid) return invalid;
     if (dimensions == 0) return .{ .array = &.{} };
-    if (dimensions != 1) return error.UnsupportedBinaryType;
+    if (dimensions < 0 or dimensions > array_part.dimensions_max) return invalid;
 
-    const count = reader.takeInt(i32, .big) catch return invalid;
-    _ = reader.takeInt(i32, .big) catch return invalid; // The index of the first element
+    var lengths: [array_part.dimensions_max]usize = undefined;
+    var count: usize = 1;
+    for (lengths[0..@intCast(dimensions)]) |*length| {
+        const number = reader.takeInt(i32, .big) catch return invalid;
+        _ = reader.takeInt(i32, .big) catch return invalid; // The index of the first element
+        if (number < 0) return invalid;
+        length.* = @intCast(number);
+        count *|= length.*;
+    }
     // Each element has at least its length.
-    if (count < 0 or @as(usize, @intCast(count)) > bytes.len / 4) return invalid;
-    const elements = try arena.alloc(Value, @intCast(count));
+    if (count > bytes.len / 4) return invalid;
+    if (count == 0) return .{ .array = &.{} };
+    const elements = try readElements(arena, &reader, lengths[0..@intCast(dimensions)], own_oid);
+    if (reader.bufferedLen() > 0) return invalid;
+    return .{ .array = elements };
+}
+
+fn readElements(
+    arena: Allocator,
+    reader: *std.Io.Reader,
+    lengths: []const usize,
+    element_oid: i32,
+) Error![]const Value {
+    const elements = try arena.alloc(Value, lengths[0]);
     for (elements) |*element| {
+        if (lengths.len > 1) {
+            element.* = .{ .array = try readElements(arena, reader, lengths[1..], element_oid) };
+            continue;
+        }
         const length = reader.takeInt(i32, .big) catch return invalid;
         if (length == -1) {
             element.* = .null_value;
@@ -610,6 +656,5 @@ fn readArray(arena: Allocator, bytes: []const u8, element_oid: i32) Error!Value 
         const own_bytes = reader.take(@intCast(length)) catch return invalid;
         element.* = try readBinary(arena, own_bytes, element_oid);
     }
-    if (reader.bufferedLen() > 0) return invalid;
-    return .{ .array = elements };
+    return elements;
 }

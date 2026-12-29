@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Target = cast.Target;
@@ -1490,7 +1491,8 @@ const Run = struct {
                     const text = "FOREACH expression must yield an array";
                     return self.db.refuse("42804", "", text, .{});
                 }
-                const list = (try value.dupe(self.gpa)).array;
+                const array = (try value.dupe(self.gpa)).array;
+                const list = try self.partsOf(&of.place, array, of.slice);
                 for (list) |element| {
                     try self.assign(&of.place, .{ .plain = element });
                     if (after(try self.statements(own.statements), label)) |next| return next;
@@ -1499,6 +1501,30 @@ const Run = struct {
                 return .on;
             },
         }
+    }
+
+    /// What FOREACH gives its variable, one after the other.
+    fn partsOf(
+        self: *Run,
+        place: *const tree.Place,
+        array: []const Value,
+        slice: u32,
+    ) EngineError![]const Value {
+        const dimensions = array_part.dimensionsOf(array);
+        if (slice > dimensions) {
+            const text = "slice dimension ({d}) is out of the valid range 0..{d}";
+            return self.db.refuse("2202E", "", text, .{ slice, dimensions });
+        }
+        const known = self.compiled.known[place.variable];
+        const is_array = known == .plain and known.plain.column_type == .array;
+        if (place.field == null and is_array != (slice > 0)) {
+            const text = if (is_array)
+                "FOREACH loop variable must not be of an array type"
+            else
+                "FOREACH ... SLICE loop variable must be of an array type";
+            return self.db.refuse("42804", "", "{s}", .{text});
+        }
+        return array_part.partsOf(self.gpa, array, slice) catch |err| engine.evalError(err);
     }
 
     fn numberLoop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
@@ -1677,38 +1703,39 @@ const Run = struct {
         return .{ .shape = try self.shapeOf(columns), .values = plain.record.values };
     }
 
-    /// The array with another element. It grows if the place is behind its end.
+    /// The array with another value for an element, or for a slice.
     fn withElement(
         self: *Run,
         array: Value,
         target: Target,
-        subscripts: []const *tree.Sql,
+        subscripts: []const tree.Subscript,
         value: Slot,
     ) EngineError!Value {
-        if (subscripts.len > 1) {
-            const text = "arrays of arrays are not supported in assignments yet";
-            return self.db.refuse("0A000", "", text, .{});
-        }
-        const place = (try self.limitOf(subscripts[0]));
+        const scratch = self.scratch.allocator();
+        const places = try scratch.alloc(array_part.Place, subscripts.len);
+        for (places, subscripts) |*place, subscript| place.* = .{
+            .first = if (subscript.first) |first| try self.limitOf(first) else null,
+            .last = if (subscript.last) |last| try self.limitOf(last) else null,
+            .is_slice = subscript.is_slice,
+        };
+        const own = try self.plainOf(value);
+        const wanted = if (array_part.hasSlice(places)) target else target.element();
+        const new = try convert(self.db, scratch, own, wanted);
         const old: []const Value = if (array == .null_value) &.{} else array.array;
-        if (place < 1 or place > std.math.maxInt(u24)) {
-            return self.db.refuse("2202E", "", "array subscript out of range", .{});
-        }
-        const index: usize = @intCast(place - 1);
-        const new = try self.gpa.alloc(Value, @max(old.len, index + 1));
-        @memset(new, .null_value);
-        @memcpy(new[0..old.len], old);
-        const element = target.element();
-        new[index] = try convert(self.db, self.gpa, try self.plainOf(value), element);
-        return .{ .array = new };
+        const changed = array_part.set(self.gpa, old, places, new) catch |err| {
+            return engine.evalError(err);
+        };
+        return .{ .array = changed };
     }
 
     fn limitOf(self: *Run, sql: *tree.Sql) EngineError!i64 {
         const value = try self.plainValue(sql);
-        if (value != .integer) {
-            return self.db.refuse("22004", "", "array subscript must be a number", .{});
+        if (value == .null_value) {
+            const text = "array subscript in assignment must not be null";
+            return self.db.refuse("22004", "", text, .{});
         }
-        return value.integer;
+        const target: Target = .{ .column_type = .integer };
+        return (try convert(self.db, self.scratch.allocator(), value, target)).integer;
     }
 
     /// The places behind INTO get the columns of a row.

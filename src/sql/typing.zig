@@ -704,10 +704,7 @@ const Shared = struct {
         if (from.isOtherEnum(target)) return error.EnumsDiffer;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
-            const element = from.modifier.element;
-            const is_same = element == target.modifier.element or element == .untyped or
-                target.modifier.element == .untyped;
-            return if (is_same) false else error.TypesDiffer;
+            return differs(from.element(), target.element());
         }
         // All of these are texts.
         if (from.column_type == .citext) return target.column_type != .citext;
@@ -858,10 +855,13 @@ const Shared = struct {
     /// The subscript for an array whose first element has the number 1.
     fn fromOne(self: *Shared, subscript: *const Expr) Allocator.Error!*const Expr {
         const result = try self.arena.create(Expr);
-        result.* = .{ .array_subscript = .{
-            .array = subscript.array_subscript.array,
-            .index = try self.moved(.add, subscript.array_subscript.index),
-        } };
+        const written = subscript.array_subscript;
+        const places = try self.arena.dupe(ast.ArrayPlace, written.places);
+        for (places) |*place| {
+            if (place.first) |first| place.first = try self.moved(.add, first);
+            if (place.last) |last| place.last = try self.moved(.add, last);
+        }
+        result.* = .{ .array_subscript = .{ .array = written.array, .places = places } };
         return result;
     }
 
@@ -1951,6 +1951,20 @@ const Typing = struct {
         self.giveParameter(expr, wanted);
     }
 
+    /// The numbers of a part of an array. Returns whether the part is a slice.
+    fn typePlaces(self: *Typing, places: []const ast.ArrayPlace, scope: *const Scope) Error!bool {
+        var has_slice = false;
+        for (places) |place| {
+            for ([_]?*const Expr{ place.first, place.last }) |number| {
+                const written = number orelse continue;
+                try self.want(written, scope, integer);
+                try self.checkText(written, integer);
+            }
+            if (place.is_slice) has_slice = true;
+        }
+        return has_slice;
+    }
+
     /// The distances of a frame from the row. For ROWS and GROUPS they are numbers. For RANGE they
     /// are what can be added to a value of the only key.
     fn frameTypes(
@@ -2502,11 +2516,23 @@ const Typing = struct {
             .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
-                try self.want(subscript.index, scope, integer);
+                try checkArray(array);
+                const has_slice = try self.typePlaces(subscript.places, scope);
                 if (self.shared) |shared| if (array.isVector()) {
                     try shared.subscripts.put(shared.arena, expr, {});
                 };
-                return elementOf(array);
+                return if (has_slice) withoutLimits(array) else elementOf(array);
+            },
+            .array_change => |change| {
+                const array = try self.typeOf(change.array, scope);
+                try checkArray(array);
+                const has_slice = try self.typePlaces(change.places, scope);
+                const wanted = if (!isTyped(array) or has_slice) array else array.element();
+                const own = try self.typeOf(change.value, scope);
+                try checkPart(change.array, own, wanted);
+                try self.checkText(change.value, wanted);
+                try self.put(change.value, own, wanted);
+                return array;
             },
             .row_constructor => |values| {
                 const types = try self.typesOf(values, scope);
@@ -3250,8 +3276,33 @@ fn isNumber(column_type: ColumnType) bool {
     };
 }
 
+fn checkArray(array: Target) Error!void {
+    if (!isTyped(array) or array.column_type == .array) return;
+    const text = "cannot subscript type {f} because it does not support subscripting";
+    const name: TypeName = .{ .target = array };
+    return reason.give(error.InvalidValue, "42804", text, .{name});
+}
+
+/// Refuse a value of the type `own` that cannot go into a part of the array.
+fn checkPart(array: *const Expr, own: Target, wanted: Target) Error!void {
+    // The text of another column can be the text of a number.
+    if (own.column_type == .text or own.column_type == .citext) return;
+    if (cast.isAssignable(own, wanted)) return;
+    var column = array;
+    while (column.* == .array_change) column = column.array_change.array;
+    const text = "subscripted assignment to \"{s}\" requires type {f} but expression is of " ++
+        "type {f}";
+    const wanted_name: TypeName = .{ .target = wanted };
+    const own_name: TypeName = .{ .target = own };
+    return reason.give(error.InvalidValue, "42804", text, .{
+        column.column_ref.name, wanted_name, own_name,
+    });
+}
+
+/// An array of arrays has the type of these: it is one with more dimensions.
 fn arrayOf(element: Target) Target {
     const inner = withoutLimits(element);
+    if (inner.column_type == .array) return inner;
     return .{ .column_type = .array, .modifier = .{
         .element = inner.column_type,
         .length = inner.modifier.length,
@@ -3321,6 +3372,9 @@ fn common(left: Target, right: Target) Target {
         const is_wider = a.modifier.precision == 0 or
             (b.modifier.precision != 0 and a.modifier.precision > b.modifier.precision);
         return if (is_wider) a else b;
+    }
+    if (a.column_type == .array and b.column_type == .array) {
+        return arrayOf(common(elementOf(a), elementOf(b)));
     }
     if (a.column_type == b.column_type) {
         // A REAL is a DOUBLE PRECISION beside one. Of two texts, the first one says what both are.

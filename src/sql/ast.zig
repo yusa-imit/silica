@@ -353,6 +353,7 @@ pub fn outputName(expr: *const Expr) []const u8 {
         .cast => |conversion| typeName(conversion),
         .case_expr => "case",
         .paren => |inner| outputName(inner),
+        .array_subscript => |subscript| outputName(subscript.array),
         .subquery => |query| switch (query.columns[0]) {
             .expr => |column| outputName(column.value),
             else => no_name,
@@ -562,10 +563,16 @@ pub const Expr = union(enum) {
     },
     /// ARRAY[expr, expr, ...] constructor
     array_constructor: []const *const Expr,
-    /// expr[index] — array subscript access (1-based)
+    /// `a[1]`, `m[1][2]` or `a[2:3]`. The first element has the number 1.
     array_subscript: struct {
         array: *const Expr,
-        index: *const Expr,
+        places: []const ArrayPlace,
+    },
+    /// The array with a new value in a part of it, for `SET a[2] = 5`.
+    array_change: struct {
+        array: *const Expr,
+        places: []const ArrayPlace,
+        value: *const Expr,
     },
     /// expr op ANY(array) — true if comparison holds for any array element
     any: struct {
@@ -1057,6 +1064,15 @@ pub const UpdateStmt = struct {
     from: ?JoinedTables = null,
     where: ?*const Expr = null,
     returning: ?[]const ResultColumn = null,
+};
+
+/// One dimension of a part of an array: the `2` in `a[2]`, or the `2:3` in `a[2:3]`.
+pub const ArrayPlace = struct {
+    /// Where a slice begins. Null if nothing is written there, and for an element.
+    first: ?*const Expr = null,
+    /// The number of the element, or of the last one in a slice. Null if nothing is written there.
+    last: ?*const Expr,
+    is_slice: bool = false,
 };
 
 pub const Assignment = struct {

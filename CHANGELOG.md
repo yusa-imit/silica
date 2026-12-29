@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each row, the queries inside expressions, and with ANALYZE the rows, loops and times of each step. It runs INSERT,
   UPDATE, DELETE and MERGE too, which it did not. `FORMAT json`, `yaml` and `xml`, `VERBOSE`, `COSTS`, `TIMING` and
   `SUMMARY`. The plan was a text of its own, a guess made before the indexes were chosen.
+- **Arrays with more than one dimension**: `'{{1,2},{3,4}}'`, `ARRAY[[1,2],[3,4]]` and `m[2][1]`, in all functions of
+  arrays, in PL/pgSQL with `FOREACH ... SLICE`, and in the binary format of the drivers. **Parts of arrays**:
+  `tags[2:3]`, `(array_agg(name))[1:5]`, and `UPDATE t SET tags[1] = 'new'`. An index on arrays that hold other arrays,
+  which only `ARRAY[a, b]` could make, needs a `REINDEX`.
 - **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`. They know the
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.
 - A parameter gets its type from more places: beside an array, in UNION, in `generate_series` and behind WHEN. The

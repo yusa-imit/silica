@@ -5,7 +5,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-const Expr = @import("ast.zig").Expr;
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
 
 const Kind = enum {
     /// The last argument, which can be missing, has the options of a regular expression.
@@ -59,7 +60,8 @@ pub fn standFor(arena: Allocator, call: *const Expr) Allocator.Error!*const Expr
             const parts = try callOf(arena, "regexp_split_to_array", &.{
                 args[0], try literally(arena, args[1]), try textOf(arena, "i"),
             });
-            return create(arena, .{ .array_subscript = .{ .array = parts, .index = args[2] } });
+            const places = try arena.dupe(ast.ArrayPlace, &.{.{ .last = args[2] }});
+            return create(arena, .{ .array_subscript = .{ .array = parts, .places = places } });
         },
         .letters => {
             const small = try callOf(arena, "lower", args[1..2]);
