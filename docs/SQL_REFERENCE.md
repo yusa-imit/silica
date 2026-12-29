@@ -2950,6 +2950,8 @@ CREATE [OR REPLACE] FUNCTION function_name(
 [LANGUAGE {sql | plpgsql}]
 [IMMUTABLE | STABLE | VOLATILE]
 [STRICT]
+[SECURITY {INVOKER | DEFINER}]
+[SET search_path = schema_name, ...]
 AS 'body';
 ```
 
@@ -2967,7 +2969,9 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - A type can be `table.column%TYPE`, and behind RETURNS the name of a table, for a row of it. `record` is a row
   of any kind.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
-- `SECURITY DEFINER` and several functions with one name are not supported yet.
+- `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
+  it. `SET search_path` gives it a path of its own.
+- Several functions with one name are not supported yet.
 
 #### In SQL
 
@@ -3132,15 +3136,15 @@ COMMIT and ROLLBACK can stand in the block, as in a procedure.
 ```text
 ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
     RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name |
-    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT]
+    [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT] [SECURITY {INVOKER | DEFINER}]
     [SET search_path = schema_name, ... | RESET search_path | RESET ALL]
 };
 ```
 
 - A view, a DEFAULT, a CHECK, an index and a trigger go on calling a function with another name or schema. The body of
   another function has only the text that somebody wrote, so it asks for the old name.
-- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. `SECURITY DEFINER`, settings other
-  than `search_path` and `DEPENDS ON EXTENSION` are errors.
+- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. Settings other than
+  `search_path` and `DEPENDS ON EXTENSION` are errors.
 
 ### DROP FUNCTION
 
@@ -3350,8 +3354,13 @@ ALTER TABLE table_name ENABLE ROW LEVEL SECURITY;
 CREATE POLICY policy_name ON table_name
     [AS {PERMISSIVE | RESTRICTIVE}]
     [FOR {ALL | SELECT | INSERT | UPDATE | DELETE}]
+    [TO {role_name | PUBLIC | CURRENT_USER} [, ...]]
     [USING (condition)]
     [WITH CHECK (condition)];
+
+ALTER POLICY policy_name ON table_name RENAME TO new_name;
+ALTER POLICY policy_name ON table_name
+    [TO ...] [USING (condition)] [WITH CHECK (condition)];
 ```
 
 USING says which rows a statement can see, change and delete. WITH CHECK says which rows it can
@@ -3363,9 +3372,12 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
-- The policies hold for everybody, also for the owner of the table and for a superuser, whom PostgreSQL lets see all
-  rows. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing, and `TO` before USING takes only PUBLIC and
-  CURRENT_USER.
+- `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
+  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
+- **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a
+  superuser, those of all roles count. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing.
+- After `SET row_security = off`, a superuser sees and writes all rows. Another role gets an error instead of a part of
+  the rows. A role with `BYPASSRLS` always sees all.
 
 A policy often asks for whom the connection works, which the application says in a
 [setting](CONFIGURATION.md#the-statements) with a dot in its name:
@@ -3463,14 +3475,17 @@ table orders`, with the SQLSTATE 42501.
 | Connect | `CONNECT` on the database, which everybody has at first |
 
 - A view reads its tables with the privileges of its owner, and a function works with those of whoever calls it. So a
-  view can show some columns and rows of a table that the user cannot read.
+  view can show some columns and rows of a table that the user cannot read. A function can do more than whoever calls it
+  if it has `SECURITY DEFINER`: then it works with the privileges of its owner, who is the `current_user` in it.
+  Take `EXECUTE` from `PUBLIC` if not everybody may call it, and give it a `SET search_path` of its own.
+- The functions in a materialized view and in an index work with the privileges of the owner of the table, whoever says
+  REFRESH or REINDEX.
 - A foreign key looks at the other table and changes its rows whatever the user may do there. The function of a trigger
   works with the privileges of whoever writes the row.
 - An error does not show the values of a row that the user could not read.
 
 What differs from PostgreSQL:
 
-- `SECURITY DEFINER` is not supported.
 - Nobody notes who has given a privilege. So only the owner and a superuser can revoke one, and not somebody who has it
   `WITH GRANT OPTION`. In a list, all come from the owner.
 - Whoever makes a role is a full member of it, and not only somebody who can hand it on.
@@ -3510,7 +3525,7 @@ sees its own changes there.
 |---|---|
 | `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_description` | Tables, views, indexes, sequences, their columns, and what COMMENT says about them |
 | `pg_index`, `pg_indexes`, `pg_am`, `pg_opclass`, `pg_opfamily` | Indexes |
-| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy` | Constraints, what belongs to what, triggers and policies |
+| `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy`, `pg_policies` | Constraints, what belongs to what, triggers and policies |
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_settings`, `pg_tablespace` | Schemas, the database and settings |

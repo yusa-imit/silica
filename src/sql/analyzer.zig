@@ -796,6 +796,8 @@ pub const Analyzer = struct {
             .create_role, .drop_role, .alter_role, .grant, .grant_role => {},
             .default_privileges, .owned => {},
             .create_policy => |s| self.analyzeCreatePolicy(&s),
+            // `policy.alter` looks at it as at one that makes the policy.
+            .alter_policy => {},
             .drop_policy => |s| self.analyzeDropPolicy(&s),
             .alter_table => {}, // ALTER TABLE needs no semantic analysis at this stage
             .reindex => {},
@@ -1869,7 +1871,7 @@ pub const Analyzer = struct {
                 if (stmt.with_check_expr != null) {
                     self.addError(
                         .invalid_expression,
-                        "WITH CHECK clause is not allowed for SELECT/DELETE policies",
+                        "WITH CHECK cannot be applied to SELECT or DELETE",
                         .{},
                     );
                 }
@@ -1880,7 +1882,7 @@ pub const Analyzer = struct {
                 if (stmt.using_expr != null) {
                     self.addError(
                         .invalid_expression,
-                        "USING clause is not allowed for INSERT policies",
+                        "only WITH CHECK expression allowed for INSERT",
                         .{},
                     );
                 }

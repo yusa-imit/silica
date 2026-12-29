@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SESSION AUTHORIZATION` take another role. The library, the shell and a server without `--auth` have the user `silica`,
   who may do everything, so nothing changes there. A role needs `GRANT CREATE ON SCHEMA public` to make a table, as
   since PostgreSQL 15.
+- **`SECURITY DEFINER`**: a function that works with the privileges of its owner. The functions in a materialized view
+  or an index work with those of the owner of the table, whoever says REFRESH or REINDEX.
+- **Policies for some roles**: `CREATE POLICY ... TO app`, which was an error. `ALTER POLICY`, `pg_policies`, and roles
+  with `BYPASSRLS`, for whom no policy counts. `SET row_security = off` had no effect. Now it shows a superuser all
+  rows, and is an error for others where a policy counts.
 - **Passwords for the server**: with `silica server --auth scram-sha-256`, a client has to know the password of a role
   with `LOGIN`, as in PostgreSQL. `VALID UNTIL` and `CONNECTION LIMIT` count too. Without `--auth`, everybody can log in
   as before. Until now only that a role has a password was stored, so set the passwords again with ALTER ROLE.

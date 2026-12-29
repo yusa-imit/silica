@@ -1088,6 +1088,7 @@ pub const Planner = struct {
             .create_role, .drop_role, .alter_role, .grant, .grant_role => self.planTransaction(),
             .default_privileges, .owned => self.planTransaction(),
             .create_policy => self.planTransaction(), // handled early in engine
+            .alter_policy => self.planTransaction(), // handled early in engine
             .drop_policy => self.planTransaction(), // handled early in engine
             .alter_table => self.planTransaction(), // handled early in engine
             .reindex => self.planTransaction(), // handled early in engine

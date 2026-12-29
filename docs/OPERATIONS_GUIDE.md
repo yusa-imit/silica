@@ -1127,7 +1127,13 @@ CREATE POLICY own ON orders
 ```
 
 This guards against a forgotten WHERE. It does not guard against somebody who can send statements of their own,
-since they can set the setting too.
+since they can set the setting too. Whoever does that needs a role to log in with, and a policy that asks for it:
+
+```sql
+CREATE POLICY of_role ON orders FOR SELECT TO customers USING (role_name = current_user);
+```
+
+A superuser sees all rows after `SET row_security = off`.
 
 ### 6. Backups
 

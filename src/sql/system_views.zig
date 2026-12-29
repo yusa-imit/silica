@@ -85,6 +85,20 @@ const own = [_]View.Entry{
         "SELECT a.name::NAME, a.version, e.extversion, a.comment\nFROM (VALUES " ++ extensions ++
             ") AS a (name, version, comment)\nLEFT JOIN pg_extension e ON e.extname = a.name",
     ),
+    View.of(
+        "pg_policies",
+        "schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check",
+        \\SELECT n.nspname, c.relname, p.polname,
+        \\  CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END,
+        \\  CASE WHEN p.polroles = '{0}' THEN '{public}'::name[] ELSE ARRAY(SELECT r.rolname
+        \\    FROM pg_roles r WHERE r.oid = ANY (p.polroles) ORDER BY 1) END,
+        \\  CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE'
+        \\    WHEN 'd' THEN 'DELETE' ELSE 'ALL' END,
+        \\  p.polqual, p.polwithcheck
+        \\FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+        \\  LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+        ,
+    ),
     View.of("pg_indexes", "schemaname, tablename, indexname, tablespace, indexdef",
         \\SELECT n.nspname, c.relname, i.relname, t.spcname, pg_get_indexdef(i.oid)
         \\FROM pg_index x

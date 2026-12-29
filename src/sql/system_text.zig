@@ -562,7 +562,10 @@ pub fn writeFunction(
         .immutable => " IMMUTABLE",
     };
     const strict = if (function.is_strict) " STRICT" else "";
-    if (volatility.len + strict.len > 0) try out.print("{s}{s}\n", .{ volatility, strict });
+    const definer = if (function.is_definer) " SECURITY DEFINER" else "";
+    if (volatility.len + strict.len + definer.len > 0) {
+        try out.print("{s}{s}{s}\n", .{ volatility, strict, definer });
+    }
     if (function.path) |*path| {
         for (path.names, 0..) |name, i| {
             try out.print("{s}'{s}'", .{ if (i == 0) " SET search_path TO " else ", ", name });

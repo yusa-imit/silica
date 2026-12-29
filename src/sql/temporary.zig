@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const access = @import("access.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Database = @import("engine.zig").Database;
@@ -136,6 +137,10 @@ pub fn prepare(db: *Database, arena: *ast.AstArena, stmt: *const ast.Stmt) Engin
     const own = &db.catalog.temporary;
     const name = newName(stmt) orelse return;
     if (own.name.len == 0 or !schema.split(name).isIn(own.name)) return;
+    if (db.isRestricted()) {
+        const text = "cannot create temporary table within security-restricted operation";
+        return access.refuse(db, name, text, .{});
+    }
     if (isThere(&db.catalog) catch |err| return Database.catalogError(err)) return;
     try db.checkWriteAllowed();
     try clean(db, arena);

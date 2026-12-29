@@ -1368,6 +1368,8 @@ pub const Database = struct {
     path_arena: std.heap.ArenaAllocator,
     /// How many functions are running.
     path_users: u32 = 0,
+    /// Whether a function runs that has a path of its own, or something that it has called.
+    has_own_path: bool = false,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
@@ -1429,8 +1431,7 @@ pub const Database = struct {
     sequences: SequenceSession = .{},
     /// The names that `Catalog.user` has had.
     user_names: std.StringHashMapUnmanaged(void) = .empty,
-    /// The owner of the function that runs, if it is one with SECURITY DEFINER.
-    definer: ?[]const u8 = null,
+    definer: ?Definer = null,
     /// Whose privileges count for the tables of the view that is being read: those of its owner.
     acting: ?[]const u8 = null,
     access: access_mod.Access,
@@ -3709,8 +3710,7 @@ pub const Database = struct {
     }
 
     fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
-        if (scan.is_cte) return false;
-        return self.catalog.isRLSEnabled(scan.table);
+        return !scan.is_cte and try policy_mod.holdsFor(self, scan.table);
     }
 
     fn readableRows(
@@ -4038,11 +4038,10 @@ pub const Database = struct {
         return values;
     }
 
-    fn ownerOfView(self: *Database, name: []const u8) EngineError![]const u8 {
+    fn ownerOf(self: *Database, place: *const privilege.Place) EngineError![]const u8 {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const place: privilege.Place = .{ .kind = .table, .name = name };
-        return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), &place));
+        return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), place));
     }
 
     fn buildViewScan(
@@ -4056,7 +4055,7 @@ pub const Database = struct {
         defer self.view_depth -= 1;
         const reader = self.acting;
         defer self.acting = reader;
-        self.acting = try self.ownerOfView(scan.table);
+        self.acting = try self.ownerOf(&.{ .kind = .table, .name = scan.table });
         // Temporary arenas for parsing/planning. The rows are copied.
         var view_arena = AstArena.init(self.allocator);
         defer view_arena.deinit();
@@ -5588,7 +5587,7 @@ pub const Database = struct {
         // A row that breaks more than one is an error with the first name, as in PostgreSQL.
         std.mem.sort(Check, checks.items, {}, Check.isBefore);
 
-        const policies = try policy_mod.forWrite(self, arena, table.name, command);
+        const policies = try self.writePolicies(arena, &table, name, command);
         var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
         if (command.kind != .insert) {
             if (view) |info| if (info.where_clause) |where| {
@@ -5610,6 +5609,22 @@ pub const Database = struct {
             .row_policies = policies.new,
             .reader = self.rowReader(),
         };
+    }
+
+    /// Those of the owner of the view, if `named` is one on top of the table.
+    fn writePolicies(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        named: []const u8,
+        command: policy_mod.Write,
+    ) EngineError!policy_mod.WritePolicies {
+        const reader = self.acting;
+        defer self.acting = reader;
+        if (!std.mem.eql(u8, table.name, named)) {
+            self.acting = try self.ownerOf(&.{ .kind = .table, .name = named });
+        }
+        return policy_mod.forWrite(self, arena, table.name, command);
     }
 
     /// What a statement can name in the table, or in `view` on top of it.
@@ -6795,7 +6810,7 @@ pub const Database = struct {
         }
 
         // The row is there, so the policies cannot hide it from the statement: refuse it.
-        const policies = try policy_mod.forWrite(self, arena, table.name, .{
+        const policies = try self.writePolicies(arena, table, target.named, .{
             .kind = .update,
             .reads_rows = true,
         });
@@ -7805,8 +7820,21 @@ pub const Database = struct {
             if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
-    /// What a function gives back at its end. The path is only there if it had one of its own.
-    pub const OuterPath = struct { path: ?schema_mod.Path, setting: ?u64 };
+    /// What a function gives back at its end. The path is only there if it had another one.
+    pub const OuterCall = struct {
+        path: ?schema_mod.Path,
+        has_own_path: bool,
+        setting: ?u64,
+        definer: ?Definer,
+    };
+
+    /// Whose privileges count, other than those of the user of the session.
+    pub const Definer = struct {
+        name: []const u8,
+        /// Whether it is the owner of a function with SECURITY DEFINER.
+        is_function: bool,
+        is_restricted: bool,
+    };
 
     /// Reads `search_path` again if it has changed.
     pub fn usePath(self: *Database) EngineError!void {
@@ -7831,8 +7859,7 @@ pub const Database = struct {
         const chosen = self.config.get("role").?;
         const has_role = !std.mem.eql(u8, chosen, "none");
         self.chosen_user = if (has_role) try self.keepUser(chosen) else session;
-        const current = self.definer orelse self.chosen_user;
-        self.catalog.user = .{ .session = session, .current = current };
+        self.catalog.user = .{ .session = session, .current = self.currentUser() };
     }
 
     /// The names stay until the end of the session, whoever still knows one.
@@ -7852,26 +7879,80 @@ pub const Database = struct {
         self.catalog.path.has_temporary = self.catalog.temporary.mark != null;
     }
 
-    /// Before a function that has `path` of its own, if it has one. Returns what `leavePath` needs.
-    pub fn enterPath(self: *Database, path: ?schema_mod.Path) EngineError!OuterPath {
+    /// Before a function that has a path of its own, or the privileges of its owner. The caller
+    /// needs the result for `leaveCall`.
+    pub fn enterFunction(self: *Database, function: *const StoredFunction) EngineError!OuterCall {
+        if (!function.is_definer) return self.enterCall(function.path, null);
+        const owner = try self.ownerOf(&.{ .kind = .function, .name = function.name });
+        return self.enterCall(function.path, .{
+            .name = owner,
+            .is_function = true,
+            .is_restricted = self.isRestricted(),
+        });
+    }
+
+    /// Before the functions run that the owner of a table has put into the query of a view or into
+    /// an index. Whoever says REFRESH or REINDEX must not lend them more privileges than that.
+    pub fn enterOwner(self: *Database, table: []const u8) EngineError!OuterCall {
+        const owner = try self.ownerOf(&.{ .kind = .table, .name = table });
+        return self.enterCall(null, .{
+            .name = owner,
+            .is_function = false,
+            .is_restricted = true,
+        });
+    }
+
+    fn enterCall(
+        self: *Database,
+        path: ?schema_mod.Path,
+        definer: ?Definer,
+    ) EngineError!OuterCall {
         // A setting that changed before the call must not replace the path in it.
         try self.usePath();
-        const outer: OuterPath = .{
-            .path = if (path == null) null else self.catalog.path,
+        const has_path = path != null or definer != null;
+        const outer: OuterCall = .{
+            .path = if (has_path) self.catalog.path else null,
+            .has_own_path = self.has_own_path,
             .setting = self.path_setting,
+            .definer = self.definer,
         };
-        if (path) |own| self.setPath(own);
         self.path_users += 1;
+        errdefer self.leaveCall(outer);
+        if (definer) |own| {
+            self.definer = own;
+            self.catalog.user.current = own.name;
+        }
+        if (path) |own| {
+            self.setPath(own);
+            self.has_own_path = true;
+        } else if (definer != null and !self.has_own_path) {
+            // `$user` is another one.
+            self.path_revision = null;
+            try self.usePath();
+        }
         return outer;
     }
 
-    pub fn leavePath(self: *Database, outer: OuterPath) void {
+    pub fn leaveCall(self: *Database, outer: OuterCall) void {
         self.path_users -= 1;
+        self.has_own_path = outer.has_own_path;
+        self.definer = outer.definer;
+        self.catalog.user.current = self.currentUser();
         self.setPath(outer.path orelse return);
         if (self.path_setting == outer.setting) return;
-        // The function has changed the setting.
+        // The function has changed the setting, or had another user.
         self.path_setting = null;
         self.path_revision = null;
+    }
+
+    fn currentUser(self: *const Database) []const u8 {
+        return if (self.definer) |own| own.name else self.chosen_user;
+    }
+
+    /// Whether a function could leave something in the session that waits for the next statement of
+    /// somebody with more privileges.
+    pub fn isRestricted(self: *const Database) bool {
+        return if (self.definer) |own| own.is_restricted else false;
     }
 
     /// Refuse a statement that names something which is not there.
@@ -8381,19 +8462,13 @@ pub const Database = struct {
                 const is_drop = owned.new_role == null;
                 return .{ .message = if (is_drop) "DROP OWNED" else "REASSIGN OWNED" };
             },
-            .create_policy => |cp| {
-                try self.checkStatement(stmt);
-                try materialized_view.checkName(self, cp.table_name, .policy);
-                const policy = try stored_time.settledPolicy(self, arena.?, &cp);
-                self.catalog.createPolicy(policy) catch |err| {
-                    return switch (err) {
-                        error.TypeAlreadyExists,
-                        error.TableAlreadyExists,
-                        => self.objectExists("42710", "policy", cp.policy_name),
-                        else => catalogError(err),
-                    };
-                };
+            .create_policy => |*own| {
+                try policy_mod.create(self, arena.?, own);
                 return .{ .message = "CREATE POLICY" };
+            },
+            .alter_policy => |*own| {
+                try policy_mod.alter(self, arena.?, own);
+                return .{ .message = "ALTER POLICY" };
             },
             .drop_policy => |*own| {
                 try policy_mod.drop(self, own);

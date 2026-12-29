@@ -279,7 +279,7 @@ pub const all = [_]Definition{
         .name = "row_security",
         .kind = .boolean,
         .default = "on",
-        .description = "No effect: policies are always applied",
+        .description = "off shows a superuser all rows, and is an error for others",
     },
     .{
         .name = "role",

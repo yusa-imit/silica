@@ -78,6 +78,7 @@ pub fn check(db: *Database, arena: Allocator, stmt: *const ast.Stmt) EngineError
         .do_block => try own.mayWriteIn("plpgsql"),
         .create_trigger, .alter_trigger, .drop_trigger => try own.aboutTrigger(stmt),
         .create_policy => |*create| try own.ownsRelation(create.table_name),
+        .alter_policy => |*alter| try own.ownsRelation(alter.change.table_name),
         .drop_policy => |*drop| try own.ownsTableOf(drop.table_name),
         .schema => |*change| try own.aboutSchema(change),
         .extension => |*change| try own.aboutExtension(change),

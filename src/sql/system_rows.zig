@@ -26,6 +26,7 @@ const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
 const settings = @import("../config/parameters.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
 const Counter = system_catalog.Counter;
@@ -1144,6 +1145,7 @@ const Rows = struct {
             .procost = 100.0,
             .prorows = @as(f64, if (has_rows) 1000 else 0),
             .prokind = if (info.is_procedure) "p" else "f",
+            .prosecdef = info.is_definer,
             .proisstrict = info.is_strict,
             .proretset = has_rows,
             .provolatile = switch (info.volatility) {
@@ -1175,8 +1177,16 @@ const Rows = struct {
             .proargmodes = if (has_modes) @as(?[]const []const u8, modes) else null,
             .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
             .prosrc = info.body,
+            .proconfig = if (info.path == null) null else try self.settingsOf(info),
             .proacl = try self.privilegesOf(.function, "", info.name),
         });
+    }
+
+    /// The settings of its own that a function has.
+    fn settingsOf(self: *Rows, function: *const StoredFunction) ![]const []const u8 {
+        const gpa = self.arena;
+        const setting = try std.mem.concat(gpa, u8, &.{ "search_path=", function.path_text });
+        return gpa.dupe([]const u8, &.{setting});
     }
 
     fn addTriggers(self: *Rows) !void {
@@ -1224,10 +1234,13 @@ const Rows = struct {
         const own_catalog = &self.snapshot.catalog;
         for (self.snapshot.relations.values()) |*relation| {
             if (relation.kind != .table) continue;
-            const names = try own_catalog.listPoliciesForTable(self.arena, relation.name);
-            for (names) |name| {
-                const info = try own_catalog.getPolicy(relation.name, name);
-                defer info.deinit();
+            for (try own_catalog.policiesOf(self.arena, relation.name)) |*info| {
+                const name = info.policy_name;
+                const roles = try self.arena.alloc(u32, @max(1, info.roles.len));
+                @memset(roles, 0); // Everybody.
+                for (roles[0..info.roles.len], info.roles) |*number, role| {
+                    number.* = system_text.roleNamed(self.snapshot, role) orelse 0;
+                }
                 try self.add(.pg_policy, .{
                     .oid = try self.snapshot.numberFor("policy", relation.name, name),
                     .polname = name,
@@ -1240,9 +1253,9 @@ const Rows = struct {
                         .delete => "d",
                     },
                     .polpermissive = info.policy_type == .permissive,
-                    .polroles = @as([]const u32, &.{0}), // Everybody.
-                    .polqual = try self.copyOf(info.using_expr),
-                    .polwithcheck = try self.copyOf(info.with_check_expr),
+                    .polroles = roles,
+                    .polqual = info.using_expr,
+                    .polwithcheck = info.with_check_expr,
                 });
             }
         }

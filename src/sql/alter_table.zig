@@ -288,16 +288,13 @@ fn checkRules(
         const text = "a trigger of \"{s}\" needs column \"{s}\", drop it first";
         return db.refuse(state, column, text, .{ table_name, column });
     }
-    const policies = db.catalog.listPoliciesForTable(gpa, table_name) catch |err|
+    const policies = db.catalog.policiesOf(gpa, table_name) catch |err|
         return Database.catalogError(err);
-    for (policies) |name| {
-        const policy = db.catalog.getPolicy(table_name, name) catch |err|
-            return Database.catalogError(err);
-        defer policy.deinit();
+    for (policies) |*policy| {
         for ([_]?[]const u8{ policy.using_expr, policy.with_check_expr }) |sql| {
             if (!column_names.isIn(sql orelse continue, column)) continue;
             const text = "the policy \"{s}\" needs column \"{s}\", drop it first";
-            return db.refuse(state, column, text, .{ name, column });
+            return db.refuse(state, column, text, .{ policy.policy_name, column });
         }
     }
 }

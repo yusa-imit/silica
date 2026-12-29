@@ -61,13 +61,6 @@ test "SET ROLE" {
     const settings = "a role cannot have settings of its own";
     try expectRefused(&session, settings, "ALTER ROLE reader SET search_path = app");
     try expectRefused(&session, settings, "ALTER ROLE reader IN DATABASE x RESET ALL");
-    try expectRefused(
-        &session,
-        "a policy for some roles is not supported",
-        "CREATE POLICY mine ON t FOR SELECT TO reader USING (id = 1)",
-    );
-    try session.run("CREATE POLICY mine ON t FOR SELECT TO reader, PUBLIC USING (id = 1)");
-    try session.run("CREATE POLICY own ON t TO CURRENT_USER USING (id = 2)");
 }
 
 test "GRANT ON DATABASE takes any name" {
@@ -264,6 +257,34 @@ test "the sessions of others" {
     const failure = session.db.failure(error.PermissionDenied);
     try testing.expectEqualStrings("permission denied to change the group", failure.message);
     try first.db.checkSuperuser("change the group");
+}
+
+test "a function with SECURITY DEFINER stays the one of its owner" {
+    var session: Session = try .init(&.{
+        "CREATE ROLE owner",
+        "CREATE ROLE app",
+        "CREATE FUNCTION own(q TEXT) RETURNS TEXT LANGUAGE plpgsql SECURITY DEFINER AS " ++
+            "'BEGIN EXECUTE q; RETURN current_user || '' '' || session_user; END'",
+        "ALTER FUNCTION own OWNER TO owner",
+        "CREATE FUNCTION become() RETURNS INTEGER LANGUAGE plpgsql AS " ++
+            "'BEGIN SET ROLE app; RETURN 1; END'",
+        "CREATE MATERIALIZED VIEW other AS SELECT become() AS n WITH NO DATA",
+        "SET ROLE app",
+    });
+    defer session.deinit();
+    try session.expect("SELECT own('SELECT 1'), current_user", "owner silica|app");
+    const within = "cannot set parameter \"role\" within security-";
+    const taken = within ++ "definer function";
+    try expectDenied(&session, taken, "", "SELECT own('SET ROLE app')");
+    try expectDenied(&session, taken, "", "SELECT own('RESET ROLE')");
+    try expectDenied(&session, taken, "", "SELECT own('SET LOCAL ROLE none')");
+    const user = "cannot set parameter \"session_authorization\" within security-definer function";
+    try expectDenied(&session, user, "", "SELECT own('RESET SESSION AUTHORIZATION')");
+    try session.expect("SELECT current_user", "app");
+    try session.run("RESET ROLE");
+    const refresh = "REFRESH MATERIALIZED VIEW other";
+    try expectDenied(&session, within ++ "restricted operation", "", refresh);
+    try session.expect("SELECT current_user", "silica");
 }
 
 test "what differs from PostgreSQL when privileges are checked" {

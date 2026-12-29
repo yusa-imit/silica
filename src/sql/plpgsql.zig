@@ -537,7 +537,8 @@ pub fn callProcedure(
     var run: Run = undefined;
     try run.init(db, procedure, null);
     defer run.deinit();
-    run.rights.ending = ending;
+    const has_own = procedure.path != null or procedure.is_definer;
+    run.rights.ending = if (has_own) .never else ending;
     try run.body(arguments);
     const values = try gpa.alloc(Value, procedure.outputs.len);
     if (values.len == 0) return values;
@@ -596,8 +597,8 @@ pub fn fire(
     function: *const StoredFunction,
     event: *const Event,
 ) EngineError!?[]Value {
-    const outer_path = try db.enterPath(function.path);
-    defer db.leavePath(outer_path);
+    const outer = try db.enterFunction(function);
+    defer db.leaveCall(outer);
     const compiled = try db.functions.get(db, function, true);
     var run: Run = undefined;
     try run.begin(db, compiled, .{ .can_write = true });
@@ -807,7 +808,7 @@ const Run = struct {
     is_placed: bool = false,
     /// What the statement reads that calls the function.
     outer: Pages.Source,
-    outer_path: ?Database.OuterPath = null,
+    outer_call: ?Database.OuterCall = null,
     outer_acting: ?[]const u8,
 
     fn init(
@@ -816,13 +817,13 @@ const Run = struct {
         function: *const StoredFunction,
         rows: ?*function_rows.Rows,
     ) EngineError!void {
-        const outer_path = try db.enterPath(function.path);
-        errdefer db.leavePath(outer_path);
         try access.checkExecute(db, function);
+        const outer_call = try db.enterFunction(function);
+        errdefer db.leaveCall(outer_call);
         const compiled = db.functions.get(db, function, false) catch |err|
             return asFailure(db, err);
         try self.begin(db, compiled, .{ .can_write = function.canWrite() });
-        self.outer_path = outer_path;
+        self.outer_call = outer_call;
         self.function = function;
         self.rows = rows;
     }
@@ -859,7 +860,7 @@ const Run = struct {
     }
 
     fn deinit(self: *Run) void {
-        if (self.outer_path) |outer| self.db.leavePath(outer);
+        if (self.outer_call) |outer| self.db.leaveCall(outer);
         self.db.acting = self.outer_acting;
         self.db.catalog.stack_depth.leave();
         const pages = self.db.pages;

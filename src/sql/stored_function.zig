@@ -48,6 +48,8 @@ pub const StoredFunction = struct {
     path: ?Path = null,
     /// `path` as the statement has it.
     path_text: []const u8 = "",
+    /// SECURITY DEFINER: it works with the privileges of its owner.
+    is_definer: bool = false,
 
     /// Whether it gives rows with columns of their own, and not values of one type.
     pub fn givesRows(self: *const StoredFunction) bool {
@@ -147,7 +149,8 @@ const Flags = packed struct(u8) {
     is_strict: bool,
     is_procedure: bool,
     has_path: bool = false,
-    _: u3 = 0,
+    is_definer: bool = false,
+    _: u2 = 0,
 };
 
 /// The kinds of `Result`, as a record has them.
@@ -184,6 +187,7 @@ fn writeRecord(
         .is_strict = function.is_strict,
         .is_procedure = function.is_procedure,
         .has_path = function.path != null,
+        .is_definer = function.is_definer,
     };
     try out.writeAll(&.{ version_now, @bitCast(flags) });
     try writeText(out, function.language_name);
@@ -273,6 +277,7 @@ pub fn ofStatement(
         .volatility = stmt.volatility,
         .is_strict = stmt.is_strict,
         .is_procedure = stmt.is_procedure,
+        .is_definer = stmt.is_definer,
     };
     if (stmt.search_path) |text| try function.setPath(arena, text);
     try finish(arena, function);
@@ -284,7 +289,7 @@ fn finish(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
     try setParameters(arena, function);
     function.has_statements = switch (function.language) {
         .sql => function.result.is_set or function.givesRows() or
-            function.path != null or takesRow(function) or
+            function.path != null or function.is_definer or takesRow(function) or
             sql_function.hasStatements(function.body, function.volatility),
         .plpgsql => true,
         .unknown => false,
@@ -350,6 +355,7 @@ const Reader = struct {
             },
             .is_strict = flags.is_strict,
             .is_procedure = flags.is_procedure,
+            .is_definer = flags.is_definer,
         };
         if (flags.has_path) try function.setPath(self.arena, try self.text(u32));
         return function;
