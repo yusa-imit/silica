@@ -22,6 +22,7 @@ const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const engine = @import("engine.zig");
+const exclusion = @import("exclusion.zig");
 const executor = @import("executor.zig");
 const explain = @import("explain.zig");
 const explain_plan = @import("explain_plan.zig");
@@ -414,6 +415,9 @@ const Change = struct {
         const clause = insert.on_conflict orelse return .{ .insert = true };
         const db = self.statement.db;
         try db.checkConflictTarget(&self.target.table, clause.conflict_target);
+        if (clause.action == .update) {
+            try exclusion.checkUpdate(db, &self.target.table, clause.conflict_target);
+        }
         return .{ .insert = true, .update = try self.updatedOnConflict(clause) };
     }
 

@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const Database = @import("engine.zig").Database;
+const exclusion = @import("exclusion.zig");
 const Dump = @import("dump.zig").Dump;
 const EngineError = @import("engine.zig").EngineError;
 const IndexInfo = catalog.IndexInfo;
@@ -39,6 +40,11 @@ pub fn expanded(
         try constraints.appendSlice(gpa, definition.table_constraints);
         if (!like.including.indexes) continue;
         for (table.constraints) |*constraint| {
+            if (constraint.rule == .exclusion) {
+                const own = try exclusion.definitionOf(db, arena, table, constraint);
+                try constraints.append(gpa, own);
+                continue;
+            }
             const names = constraint.keyColumns() orelse continue;
             const own = try gpa.alloc([]const u8, names.len);
             for (own, names) |*to, name| to.* = try gpa.dupe(u8, name);

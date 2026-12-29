@@ -15,6 +15,7 @@ const column_names = @import("column_names.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
+const exclusion = @import("exclusion.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const index_build = @import("index_build.zig");
@@ -41,14 +42,21 @@ pub const Constraint = struct {
         /// The condition as SQL.
         check: []const u8,
         foreign_key: ForeignKey,
+        /// The operators of the columns of its index, see `exclusion.zig`.
+        exclusion: []const []const u8,
     };
 
     /// The columns whose values may be in one row only.
     pub fn keyColumns(self: *const Constraint) ?[]const []const u8 {
         return switch (self.rule) {
             .primary_key, .unique => |names| names,
-            .check, .foreign_key => null,
+            .check, .foreign_key, .exclusion => null,
         };
+    }
+
+    /// Whether it has an index with its name.
+    pub fn hasIndex(self: *const Constraint) bool {
+        return self.keyColumns() != null or self.rule == .exclusion;
     }
 
     pub fn dupe(self: *const Constraint, gpa: Allocator) Allocator.Error!Constraint {
@@ -59,13 +67,14 @@ pub const Constraint = struct {
             .unique => |names| .{ .unique = try dupeNames(gpa, names) },
             .check => |sql| .{ .check = try gpa.dupe(u8, sql) },
             .foreign_key => |*key| .{ .foreign_key = try key.dupe(gpa) },
+            .exclusion => |signs| .{ .exclusion = try dupeNames(gpa, signs) },
         } };
     }
 
     pub fn deinit(self: *const Constraint, gpa: Allocator) void {
         gpa.free(self.name);
         switch (self.rule) {
-            .primary_key, .unique => |names| freeNames(gpa, names),
+            .primary_key, .unique, .exclusion => |names| freeNames(gpa, names),
             .check => |sql| gpa.free(sql),
             .foreign_key => |*key| key.deinit(gpa),
         }
@@ -150,7 +159,7 @@ pub const List = struct {
             .primary_key => |key| .{ .primary_key = key.columns },
             .unique => |key| .{ .unique = key.columns },
             .check => |check| .{ .check = check.sql },
-            .foreign_key => return,
+            .foreign_key, .exclusion => return,
         };
         const flags = definition.flags;
         try self.add(.{ .name = definition.name orelse "", .rule = rule, .flags = flags });
@@ -286,12 +295,14 @@ pub fn madeName(
         .unique => |names| names,
         .check => if (only[0].len > 0) &only else &.{},
         .foreign_key => |*key| key.columns,
+        .exclusion => &.{}, // It gets its name with its index.
     };
     const label = switch (rule.*) {
         .primary_key => "pkey",
         .unique => "key",
         .check => "check",
         .foreign_key => "fkey",
+        .exclusion => "excl",
     };
     const middle = try std.mem.join(arena, "_", columns);
     return joinedName(arena, schema.ownName(table.name), middle, label, number);
@@ -445,6 +456,7 @@ pub fn add(
     table: *const TableInfo,
     definition: *const ast.TableConstraint,
 ) EngineError!void {
+    if (definition.rule == .exclusion) return exclusion.add(db, arena, table, definition);
     const gpa = arena.allocator();
     if (definition.name) |name| {
         const is_key = definition.rule == .primary_key or definition.rule == .unique;
@@ -474,7 +486,7 @@ pub fn add(
             try table_rules.checkCondition(db, arena, table, sql)
         else
             try checkRows(db, arena, table, new[0].name, sql),
-        .foreign_key => unreachable, // Has its own list.
+        .foreign_key, .exclusion => unreachable, // SAFETY: they have other ways, see above.
     }
     const planned = indexOf(gpa, table, &new[0]) catch |err|
         return Database.catalogError(err);
@@ -643,7 +655,7 @@ pub fn drop(
         if (constraint != dropped) try constraints.append(gpa, constraint.*);
     }
     altered.constraints = constraints.items;
-    if (dropped.keyColumns() != null) {
+    if (dropped.hasIndex()) {
         var indexes: std.ArrayList(IndexInfo) = .empty;
         for (table.indexes) |index| {
             if (!table.isNamedLike(&index, dropped.name)) try indexes.append(gpa, index);
@@ -686,7 +698,7 @@ pub fn validate(
     name: []const u8,
 ) EngineError!void {
     const constraint = table.findConstraint(name) orelse return notFound(db, table.name, name);
-    if (constraint.keyColumns() != null) {
+    if (constraint.hasIndex()) {
         const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key or check " ++
             "constraint";
         return db.refuse("42809", name, text, .{ name, schema.ownName(table.name) });
@@ -695,7 +707,7 @@ pub fn validate(
     var changed = constraint.*;
     changed.flags.is_not_valid = false;
     switch (constraint.rule) {
-        .primary_key, .unique => unreachable,
+        .primary_key, .unique, .exclusion => unreachable, // SAFETY: they have an index.
         .check => |sql| try checkRows(db, arena, table, name, sql),
         .foreign_key => try foreign_key.checkRows(db, arena.allocator(), table, &.{changed}),
     }
@@ -747,7 +759,7 @@ pub fn rename(
     const new_name = names.new_name;
     const renamed = table.findConstraint(old_name) orelse
         return notFound(db, table.name, old_name);
-    try checkName(db, table, new_name, renamed.keyColumns() != null);
+    try checkName(db, table, new_name, renamed.hasIndex());
     const constraints = try gpa.dupe(Constraint, table.constraints);
     for (constraints) |*constraint| {
         if (std.mem.eql(u8, constraint.name, old_name)) constraint.name = new_name;

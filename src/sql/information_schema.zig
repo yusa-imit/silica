@@ -85,6 +85,7 @@ pub const views = [_]View.Entry{
         \\FROM pg_constraint o
         \\JOIN pg_class c ON c.oid = o.conrelid
         \\JOIN pg_namespace n ON n.oid = c.relnamespace
+        \\WHERE o.contype <> 'x'
         \\UNION ALL
         \\SELECT current_database(), n.nspname,
     ++ not_null_name ++

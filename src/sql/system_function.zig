@@ -986,6 +986,7 @@ pub const Call = struct {
                         try system_text.writeConstraint(
                             out,
                             snapshot,
+                            null,
                             &constraint,
                             self.flag(1),
                         );
@@ -1005,6 +1006,7 @@ pub const Call = struct {
                         try system_text.writeConstraint(
                             out,
                             snapshot,
+                            table,
                             constraint,
                             self.flag(1),
                         );

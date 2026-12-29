@@ -22,6 +22,7 @@ const IndexInfo = catalog.IndexInfo;
 const TableInfo = catalog.TableInfo;
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const exclusion = @import("exclusion.zig");
 const Pages = @import("../storage/pages.zig").Pages;
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
@@ -32,43 +33,54 @@ const Span = table_index.Span;
 const value_key = @import("value_key.zig");
 const Value = @import("executor.zig").Value;
 
-/// The column of an index that its entries are about: the first one with ranges. The keys have
-/// the values of the others before that.
-pub fn placeIn(
-    db: *Database,
-    table: *const TableInfo,
-    index: *const IndexInfo,
-) EngineError!usize {
-    assert(index.gin_opclass == .range_ops);
-    if (index.isPlain()) {
-        return for (0..index.columnCount()) |i| {
-            if (range_function.isRange(.ofColumn(&table.columns[index.columnAt(i)]))) break i;
-        } else EngineError.StorageError;
-    }
-    const rule = try db.index_rules.of(db, table, index);
-    defer rule.release();
-    return for (rule.expressions, 0..) |expression, i| {
-        const own: cast.Target = if (expression) |typed|
-            typed.type
-        else
-            .ofColumn(&table.columns[index.columnAt(i)]);
-        if (range_function.isRange(own)) break i;
-    } else EngineError.StorageError;
-}
-
-/// What the values of the other columns put before the entries of a row.
-fn groupOf(
-    arena: Allocator,
-    pages: *const Pages,
-    values: []const Value,
+/// Where the values of the columns of an index are in its entries.
+pub const Layout = struct {
+    /// The column that the entries are about.
     place: usize,
-) ![]const u8 {
-    if (values.len == 1) return "";
-    const others = try arena.alloc(Value, values.len - 1);
-    @memcpy(others[0..place], values[0..place]);
-    @memcpy(others[place..], values[place + 1 ..]);
-    return table_index.keyOf(arena, pages, others, values.len);
-}
+    /// The operators of the columns if the index is that of an EXCLUDE.
+    signs: ?[]const []const u8,
+
+    pub fn of(db: *Database, table: *const TableInfo, index: *const IndexInfo) EngineError!Layout {
+        assert(index.gin_opclass == .range_ops);
+        const signs = exclusion.signsOf(table, index);
+        const rule = if (index.isPlain()) null else try db.index_rules.of(db, table, index);
+        defer if (rule) |opened| opened.release();
+        var first: ?usize = null;
+        for (0..index.columnCount()) |i| {
+            const expression = if (rule) |opened| opened.expressions[i] else null;
+            const own: cast.Target = if (expression) |typed|
+                typed.type
+            else
+                .ofColumn(&table.columns[index.columnAt(i)]);
+            if (!range_function.isRange(own)) continue;
+            if (first == null) first = i;
+            // One that has to be equal can stand before another one.
+            if (signs) |texts| if (std.mem.eql(u8, texts[i], "=")) continue;
+            return .{ .place = i, .signs = signs };
+        }
+        return .{ .place = first orelse return EngineError.StorageError, .signs = signs };
+    }
+
+    /// Whether the value of a column stands before the entries of a row. For another operator than
+    /// `=`, it would keep the rows apart that the constraint has to find.
+    pub fn isInGroup(self: *const Layout, i: usize) bool {
+        if (i == self.place) return false;
+        const signs = self.signs orelse return true;
+        return std.mem.eql(u8, signs[i], "=");
+    }
+
+    pub fn groupOf(
+        self: *const Layout,
+        arena: Allocator,
+        pages: *const Pages,
+        values: []const Value,
+    ) ![]const u8 {
+        var others: std.ArrayList(Value) = .empty;
+        for (values, 0..) |value, i| if (self.isInGroup(i)) try others.append(arena, value);
+        if (others.items.len == 0) return "";
+        return table_index.keyOf(arena, pages, others.items, values.len);
+    }
+};
 
 /// The keys of the entries of a row with these values in the columns of an index. `arena` owns
 /// them.
@@ -79,10 +91,10 @@ pub fn keysFor(
     index: *const IndexInfo,
     values: []const Value,
 ) ![]const []const u8 {
-    const place = try placeIn(db, table, index);
-    if (values[place] == .null_value) return &.{};
-    const group = try groupOf(arena, db.pages, values, place);
-    return keysOf(arena, group, values[place]);
+    const layout: Layout = try .of(db, table, index);
+    if (values[layout.place] == .null_value) return &.{};
+    const group = try layout.groupOf(arena, db.pages, values);
+    return keysOf(arena, group, values[layout.place]);
 }
 
 // ── Numbers ──

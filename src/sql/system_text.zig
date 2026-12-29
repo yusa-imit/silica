@@ -319,6 +319,8 @@ pub fn columnsIn(arena: Allocator, table: *const TableInfo, sql: []const u8) ![]
 pub fn writeConstraint(
     out: *Writer,
     snapshot: *const Snapshot,
+    /// Null for that of a domain.
+    table: ?*const TableInfo,
     constraint: *const Constraint,
     is_pretty: bool,
 ) Writer.Error!void {
@@ -344,11 +346,31 @@ pub fn writeConstraint(
             try writeAction(out, " ON UPDATE ", key.on_update);
             try writeAction(out, " ON DELETE ", key.on_delete);
         },
+        .exclusion => |signs| try writeExclusion(out, table.?, constraint.name, signs, is_pretty),
     }
     const flags = constraint.flags;
     if (flags.is_deferrable) try out.writeAll(" DEFERRABLE");
     if (flags.is_deferred) try out.writeAll(" INITIALLY DEFERRED");
     if (flags.is_not_valid) try out.writeAll(" NOT VALID");
+}
+
+fn writeExclusion(
+    out: *Writer,
+    table: *const TableInfo,
+    name: []const u8,
+    signs: []const []const u8,
+    is_pretty: bool,
+) Writer.Error!void {
+    const info = for (table.indexes) |*index| {
+        if (table.isNamedLike(index, name)) break index;
+    } else return;
+    try out.print("EXCLUDE USING {s} (", .{@tagName(info.index_type)});
+    const index: Relation.Index = .{ .info = info, .table = table, .table_number = 0 };
+    try writeParts(out, index, signs, is_pretty);
+    if (info.condition.len == 0) return;
+    try out.writeAll(" WHERE (");
+    if (is_pretty) try out.writeAll(info.condition) else try writeCondition(out, info.condition);
+    try out.writeAll(")");
 }
 
 fn writeAction(
@@ -393,22 +415,33 @@ pub fn writeIndex(
         try writeName(out, table.own);
     }
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
-    for (0..key_count) |i| {
-        if (i > 0) try out.writeAll(", ");
-        try writePart(out, index, i, is_pretty);
-        if (info.classAt(i)) |class| try out.print(" {s}", .{class});
-        try out.print("{f}", .{info.orderAt(i)});
-    }
-    try out.writeAll(")");
-    if (info.included_columns.len > 0) {
-        try out.writeAll(" INCLUDE (");
-        try writeNames(out, info.included_columns);
-        try out.writeAll(")");
-    }
+    try writeParts(out, index, null, is_pretty);
     if (info.condition.len == 0) return;
     try out.writeAll(" WHERE ");
     if (is_pretty) return out.writeAll(info.condition);
     try writeCondition(out, info.condition);
+}
+
+/// The columns of an index. `signs` are the operators of an EXCLUDE.
+fn writeParts(
+    out: *Writer,
+    index: Relation.Index,
+    signs: ?[]const []const u8,
+    is_pretty: bool,
+) Writer.Error!void {
+    const info = index.info;
+    for (0..info.columnCount()) |i| {
+        if (i > 0) try out.writeAll(", ");
+        try writePart(out, index, i, is_pretty);
+        if (info.classAt(i)) |class| try out.print(" {s}", .{class});
+        try out.print("{f}", .{info.orderAt(i)});
+        if (signs) |texts| try out.print(" WITH {s}", .{texts[i]});
+    }
+    try out.writeAll(")");
+    if (info.included_columns.len == 0) return;
+    try out.writeAll(" INCLUDE (");
+    try writeNames(out, info.included_columns);
+    try out.writeAll(")");
 }
 
 /// The condition of an index with parentheses, which only the name of a column does without.
