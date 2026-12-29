@@ -1300,9 +1300,6 @@ pub const Database = struct {
     /// What this session reads and changes.
     pages: *Pages,
     catalog: Catalog,
-    /// Arena for schema lookups — TableInfo allocated here is freed between
-    /// exec calls. Avoids the analyzer needing to manage TableInfo lifetimes.
-    schema_arena: std.heap.ArenaAllocator,
     /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
@@ -1375,7 +1372,7 @@ pub const Database = struct {
     changing_rows: std.DoublyLinkedList = .{},
     /// Serializes all SQL execution against this Database instance. Server mode
     /// shares one Database across per-connection threads (src/server/server.zig);
-    /// pages/catalog/schema_arena are not independently thread-safe,
+    /// pages/catalog are not independently thread-safe,
     /// so every entry point that touches them takes this lock. Not reentrant —
     /// internal recursive calls (triggers, COPY) must use the *Unlocked variants.
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
@@ -1473,7 +1470,6 @@ pub const Database = struct {
             .index_rules = .init(allocator),
             .notices = .init(allocator),
             .domain_checks = .init(allocator),
-            .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .path_arena = .init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
@@ -1541,7 +1537,6 @@ pub const Database = struct {
         self.named.deinit(self.allocator);
         self.catalog.close();
         self.config.deinit();
-        self.schema_arena.deinit();
         self.path_arena.deinit();
         self.pages.deinit();
         self.allocator.destroy(self.pages);
@@ -1623,7 +1618,7 @@ pub const Database = struct {
             return self.db.describeUnlocked(arena, sql, given);
         }
 
-        /// See `Database.schemaProvider`. Table descriptions are valid until the next statement.
+        /// See `Database.schemaProvider`.
         pub fn schemaProvider(self: Exclusive) SchemaProvider {
             return self.db.schemaProvider();
         }
@@ -1632,9 +1627,8 @@ pub const Database = struct {
     /// Wait until no other thread uses the database, then hold it until `release`.
     ///
     /// `execSQL` only opens a SELECT: `rows.next()` reads its pages from the buffer pool later,
-    /// when `execSQL` has given `exec_mutex` back. The pool has no lock of its own. A plan also
-    /// borrows from `schema_arena`, which any other statement resets. So threads that share a
-    /// `Database` have to hold it from the statement until the result is closed.
+    /// when `execSQL` has given `exec_mutex` back. The pool has no lock of its own. So threads
+    /// that share a `Database` have to hold it from the statement until the result is closed.
     ///
     /// Taken uncancelably, like `exec_mutex` everywhere. Not reentrant.
     pub fn acquire(self: *Database) Exclusive {
@@ -7571,7 +7565,9 @@ pub const Database = struct {
 
     /// Returns whether one of the tables of the statement has values of an enum or of a CHAR.
     fn checkedStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
-        var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit(); // It has the tables that the analyzer looks up.
+        var analyzer = Analyzer.init(arena.allocator(), self.schemaProvider());
         defer analyzer.deinit();
         analyzer.analyze(stmt);
         try self.checkAnalysis(&analyzer, .{ .stmt = stmt });
@@ -7834,9 +7830,6 @@ pub const Database = struct {
         /// Null for what the statement seems to need.
         access: ?Access,
     ) EngineError!QueryResult {
-        // Reset schema arena from previous exec call
-        _ = self.schema_arena.reset(.retain_capacity);
-
         // Whoever takes the arena sets this to null. Nobody else frees it.
         var arena: ?*AstArena = try self.allocator.create(AstArena);
         arena.?.* = .init(self.allocator);
@@ -9223,23 +9216,21 @@ pub const Database = struct {
         return null;
     }
 
-    fn catalogGetTable(self: *Database, _: Allocator, name: []const u8) ?TableInfo {
-        // Deserialize using the schema arena so memory is managed by the
-        // Database and freed between exec calls. The analyzer doesn't need
-        // to manage TableInfo lifetimes.
+    /// A plan has the names of the columns, so its arena owns the result.
+    fn catalogGetTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
         const value = self.catalog.tree.get(self.allocator, name) catch return null;
         if (value) |v| {
             defer self.allocator.free(v);
-            return table_record.read(self.schema_arena.allocator(), name, v) catch null;
+            return table_record.read(arena, name, v) catch null;
         }
 
         // Not a real table — check if it's a view
-        return self.resolveViewAsTable(name) orelse system_catalog.tableInfo(name);
+        return self.resolveViewAsTable(arena, name) orelse system_catalog.tableInfo(name);
     }
 
     /// Resolve a view as a synthetic TableInfo for the analyzer/planner.
     /// Parses the view's SQL, plans it, and extracts column info from the plan.
-    fn resolveViewAsTable(self: *Database, name: []const u8) ?TableInfo {
+    fn resolveViewAsTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
         const view_info = self.catalog.getView(name) catch return null;
         defer view_info.deinit();
         if (self.view_depth == view_depth_max) {
@@ -9276,11 +9267,10 @@ pub const Database = struct {
         const optimized = opt.optimize(view_plan) catch return null;
 
         // Extract output columns from the plan — Project resolves to named/typed columns
-        const arena_alloc = self.schema_arena.allocator();
-        const plan_cols = planColumns(arena_alloc, optimized.root) catch return null;
+        const plan_cols = planColumns(arena, optimized.root) catch return null;
 
         if (plan_cols.len > 0) {
-            const columns = arena_alloc.alloc(ColumnInfo, plan_cols.len) catch return null;
+            const columns = arena.alloc(ColumnInfo, plan_cols.len) catch return null;
             for (plan_cols, 0..) |col, i| {
                 // Use view column aliases if available
                 const col_name = if (i < view_info.column_names.len)
@@ -9288,13 +9278,13 @@ pub const Database = struct {
                 else
                     col.column;
                 columns[i] = .{
-                    .name = arena_alloc.dupe(u8, col_name) catch return null,
+                    .name = arena.dupe(u8, col_name) catch return null,
                     .column_type = col.col_type.toColumnType(),
                     .flags = .{},
                 };
             }
             return .{
-                .name = arena_alloc.dupe(u8, name) catch return null,
+                .name = arena.dupe(u8, name) catch return null,
                 .columns = columns,
                 .constraints = &.{},
                 .data_root_page_id = 0, // Views don't have a data root page

@@ -282,6 +282,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- **A prepared statement of the library lost its columns** when another statement had run in between: `prepare` with
+  `SELECT * FROM t ORDER BY id` gave `ColumnNotFound`, or the values of another column if the other table had columns
+  with the same names in another order. The rows of a query that was still open had the same fault. The server
+  prepares anew for each execution, so its clients were not affected.
 - A function in PL/pgSQL kept all values that its variables had until it ended. A loop that put 5,000 elements into an
   array took 590 MB, and 100,000 elements would not have fit into any memory. Now 100,000 take a few megabytes.
 - `OLD.name := 'x'` in a trigger for INSERT, where there is no OLD, ended the server.

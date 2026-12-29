@@ -705,3 +705,50 @@ fn expectNoLostPages(db: *Database) !void {
     const facts = try db.storage.facts(io);
     try std.testing.expectEqual(facts.page_count - facts.free_page_count, count);
 }
+
+test "a prepared statement and open rows have their columns whatever else runs" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "CREATE VIEW v AS SELECT id AS number, name AS word FROM t",
+        "CREATE TABLE other (nm TEXT, ie INTEGER, word TEXT)",
+        "INSERT INTO other VALUES ('x', 1, 'y')",
+    });
+    defer session.deinit();
+    const others = [_][]const u8{
+        "SELECT a.word, a.* FROM other a, other b, other c",
+        "UPDATE other SET ie = 2",
+        "SELECT * FROM other",
+    };
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM t WHERE id > 0", "1|a;2|b" },
+        .{ "SELECT * FROM t ORDER BY id DESC", "2|b;1|a" },
+        .{ "SELECT *, 1 AS one FROM t ORDER BY name", "1|a|1;2|b|1" },
+        .{ "SELECT * FROM v ORDER BY number DESC", "2|b;1|a" },
+        .{ "SELECT * FROM t JOIN v ON id = number ORDER BY id", "1|a|1|a;2|b|2|b" },
+        .{ "UPDATE t SET name = name WHERE id = 2 RETURNING *", "2|b" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var prepared = try session.db.prepare(allocator, case[0]);
+        defer prepared.close();
+        for (others) |sql| try session.run(sql);
+        var result = try prepared.execute();
+        defer result.close(allocator);
+        var found: std.Io.Writer.Allocating = .init(allocator);
+        defer found.deinit();
+        while (try result.rows.?.next()) |next| {
+            var row = next;
+            defer row.deinit();
+            for (row.values, 0..) |value, i| {
+                if (i > 0) try found.writer.writeByte('|');
+                switch (value) {
+                    .integer => |number| try found.writer.print("{d}", .{number}),
+                    else => try found.writer.writeAll(value.text),
+                }
+            }
+            try found.writer.writeByte(';');
+            for (others) |sql| try session.run(sql);
+        }
+        try std.testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, found.written(), ";"));
+    }
+}

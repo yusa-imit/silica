@@ -50,13 +50,6 @@ pub fn read(
     }
     // SET TRANSACTION READ ONLY can stand before it.
     if (stmt != .select) try db.checkNotReadOnly();
-    // The statement around this one still reads its tables.
-    const outer_schemas = db.schema_arena;
-    db.schema_arena = .init(db.allocator);
-    defer {
-        db.schema_arena.deinit();
-        db.schema_arena = outer_schemas;
-    }
 
     const arena = try db.allocator.create(ast.AstArena);
     arena.* = .init(db.allocator);
@@ -143,12 +136,6 @@ pub fn runText(
         const text = "a function cannot change the schema while the statement that calls it " ++
             "changes rows";
         return db.refuse("55006", "", text, .{});
-    }
-    const outer_schemas = db.schema_arena;
-    db.schema_arena = .init(db.allocator);
-    defer {
-        db.schema_arena.deinit();
-        db.schema_arena = outer_schemas;
     }
     // The rows of a SELECT are read after its scope has ended. Without this, the text would be the
     // statement of the user, which forgets the function that is running.

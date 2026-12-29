@@ -338,7 +338,9 @@ fn analyze(
     expr: *const Expr,
     place: Place,
 ) EngineError!void {
-    var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit(); // It has the tables that the analyzer looks up.
+    var analyzer: Analyzer = .init(arena.allocator(), db.schemaProvider());
     defer analyzer.deinit();
     analyzer.analyzeRowExpr(table, expr, place);
     try db.checkAnalysis(&analyzer, .{ .row = .{ .expr = expr, .table = table } });
