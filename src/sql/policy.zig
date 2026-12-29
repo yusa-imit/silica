@@ -10,8 +10,11 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const notice = @import("notice.zig");
 const query_once = @import("query_once.zig");
+const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
+const schema = @import("schema.zig");
 
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -35,6 +38,24 @@ pub const WritePolicies = struct {
     existing: []const *const Expr,
     new: []const *const Expr,
 };
+
+pub fn drop(db: *Database, stmt: *const ast.DropPolicyStmt) EngineError!void {
+    if (try relation.kindOf(db, stmt.table_name) == null and stmt.if_exists) {
+        return schema.tellMissing(db, "relation", stmt.table_name);
+    }
+    const table = try db.openTable(stmt.table_name);
+    defer table.deinit(db.allocator);
+    db.catalog.dropPolicy(table.name, stmt.policy_name, false) catch |err| {
+        if (err != error.TypeNotFound) return Database.catalogError(err);
+        const args = .{ stmt.policy_name, schema.ownName(table.name) };
+        if (stmt.if_exists) {
+            const text = "policy \"{s}\" for relation \"{s}\" does not exist";
+            return notice.skip(db, "00000", text, args);
+        }
+        const text = "policy \"{s}\" for table \"{s}\" does not exist";
+        return db.refuse("42704", stmt.policy_name, text, args);
+    };
+}
 
 /// The conditions that the policies of a table put on a statement that writes to it.
 pub fn forWrite(

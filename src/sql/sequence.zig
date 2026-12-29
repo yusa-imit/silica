@@ -513,7 +513,8 @@ pub fn alter(
 ) EngineError!void {
     var found = try find(db, arena, stmt.name) orelse {
         const is_other = try constraint_mod.isRelation(db, stmt.name);
-        return if (is_other or !stmt.if_exists) noSequence(db, stmt.name);
+        if (is_other or !stmt.if_exists) return noSequence(db, stmt.name);
+        return schema.tellMissing(db, "relation", stmt.name);
     };
     switch (stmt.change) {
         .rename_to => |name| try rename(db, arena, &found, name),

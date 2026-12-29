@@ -1746,6 +1746,8 @@ pub const AlterColumnAction = union(enum) {
     /// The sequence of a column that numbers its rows, and what a statement may do beside it.
     set_identity: struct { kind: ?Identity = null, options: SequenceOptions = .{} },
     drop_identity: struct { if_exists: bool },
+    /// A generated column gets a usual one, with the values that it has.
+    drop_expression: struct { if_exists: bool },
     /// It says only how PostgreSQL stores the column (`storage_option.zig`).
     no_change,
 };

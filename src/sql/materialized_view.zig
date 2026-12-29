@@ -182,6 +182,7 @@ pub fn checkAction(
             .drop_default => "ALTER COLUMN ... DROP DEFAULT",
             .set_not_null => "ALTER COLUMN ... SET NOT NULL",
             .drop_not_null => "ALTER COLUMN ... DROP NOT NULL",
+            .drop_expression => "ALTER COLUMN ... DROP EXPRESSION",
             else => "ALTER COLUMN",
         },
     };

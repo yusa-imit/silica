@@ -211,6 +211,7 @@ ALTER [COLUMN] column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | D
 ALTER [COLUMN] column_name ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]
 ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | RESTART [WITH number] } ...
 ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
+ALTER [COLUMN] column_name DROP EXPRESSION [IF EXISTS]
 ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
     | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... } [NOT VALID]
 ADD [CONSTRAINT name] {PRIMARY KEY | UNIQUE} USING INDEX index_name
@@ -225,8 +226,10 @@ their order in the statement: first what goes, then new types, new columns, NOT 
 other constraints and defaults. So a constraint can be about a column that comes behind it.
 
 `ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
-column that a foreign key names or a view reads can be dropped only with `CASCADE`, and the foreign key or the
-view goes with it. If a column of a foreign key itself goes, so does the foreign key.
+column that a foreign key names or that a view or a generated column reads can be dropped only with `CASCADE`, and
+these go with it. If a column of a foreign key itself goes, so does the foreign key.
+
+`DROP EXPRESSION` makes a usual column of a generated one, with the values that it has.
 
 `TYPE` makes the values as an INSERT into the new column would: an INTEGER becomes a NUMERIC or a TEXT.
 A TEXT does not become an INTEGER by itself, so that needs `USING column_name::INTEGER`. The expression

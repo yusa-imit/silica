@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -18,6 +19,7 @@ const schema = @import("schema.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
+const TableInfo = catalog.TableInfo;
 const typing = @import("typing.zig");
 const view_text = @import("view_text.zig");
 const with_query = @import("with_query.zig");
@@ -148,45 +150,39 @@ pub fn dropViews(
 }
 
 /// Drops what needs a column of a table for a CASCADE, or says that something does: the views that
-/// read it, and foreign keys.
+/// read it, foreign keys, and the same of the generated columns that read it. It is up to the
+/// caller to drop these columns, which the result has. Null if nothing needs the column.
 pub fn dropUsersOf(
     db: *Database,
     arena: *ast.AstArena,
-    table: []const u8,
+    table: *const TableInfo,
     column: []const u8,
-    foreign_keys: []const foreign_key.Needing,
     cascade: bool,
-) EngineError!void {
-    const readers = try view_text.readersOf(db, arena, table, column, .its_place);
-    if (readers.len + foreign_keys.len == 0) return;
+) EngineError!?[]const []const u8 {
     const gpa = arena.allocator();
     var going: Going = .{ .db = db, .arena = arena };
-    try going.foreign_keys.appendSlice(gpa, foreign_keys);
-    const what = try std.fmt.allocPrint(gpa, "column {s} of table {f}", .{
-        column,
-        schema.shown(table),
-    });
-    for (foreign_keys) |key| {
-        const args = .{ key.constraint, schema.shown(key.table), what };
-        try going.addReason("constraint {s} on table {f} depends on {s}", args);
+    try going.addUsersOf(table, column);
+    var generated: std.ArrayList([]const u8) = .empty;
+    for (table.columns) |*other| {
+        // No generated column reads another one.
+        if (!column_names.isIn(other.generated_expr, column)) continue;
+        try generated.append(gpa, try gpa.dupe(u8, other.name));
+        const text = "column {s} of table {f} depends on column {s} of table {f}";
+        const name = schema.shown(table.name);
+        try going.addReason(text, .{ other.name, name, column, name });
+        try going.addUsersOf(table, other.name);
     }
-    const all_views = try viewsOf(db, arena);
-    for (readers) |*view| {
-        const names = if (view.kind == .view) &going.views else &going.tables;
-        if (!try going.add(names, view.name)) continue;
-        const args = .{ view.kind, schema.shown(view.name), what };
-        try going.addReason("{t} {f} depends on {s}", args);
-        if (view.kind != .view) try going.addFunctions(view.name);
-        try going.addReaders(all_views, view.name);
-    }
+    if (going.reasons.items.len == 0) return null;
     if (!cascade) {
-        const text = "cannot drop {s}" ++ others_depend ++ "it";
-        const err = db.fail(EngineError.DependentObjects, column, text, .{what});
+        const text = "cannot drop column {s} of table {f}" ++ others_depend ++ "it";
+        const args = .{ column, schema.shown(table.name) };
+        const err = db.fail(EngineError.DependentObjects, column, text, args);
         try explain(db, gpa, going.reasons.items);
         return err;
     }
     try going.tell();
     try going.drop(true);
+    return generated.items;
 }
 
 /// The functions that give rows of a table. `arena` owns them.
@@ -246,6 +242,27 @@ const Going = struct {
         for (tables) |name| try self.addFunctions(name);
         for (tables) |name| try self.addReaders(all_views, name);
         for (views) |name| try self.addReaders(all_views, name);
+    }
+
+    /// Adds the foreign keys that name a column and the views that read it.
+    fn addUsersOf(self: *Going, table: *const TableInfo, column: []const u8) EngineError!void {
+        const db = self.db;
+        const gpa = self.arena.allocator();
+        const name = schema.shown(table.name);
+        for (try foreign_key.namingOf(db, gpa, table, column)) |key| {
+            try self.foreign_keys.append(gpa, key);
+            const text = "constraint {s} on table {f} depends on column {s} of table {f}";
+            try self.addReason(text, .{ key.constraint, schema.shown(key.table), column, name });
+        }
+        const all_views = try viewsOf(db, self.arena);
+        for (try view_text.readersOf(db, self.arena, table.name, column, .its_place)) |*view| {
+            const names = if (view.kind == .view) &self.views else &self.tables;
+            if (!try self.add(names, view.name)) continue;
+            const args = .{ view.kind, schema.shown(view.name), column, name };
+            try self.addReason("{t} {f} depends on column {s} of table {f}", args);
+            if (view.kind != .view) try self.addFunctions(view.name);
+            try self.addReaders(all_views, view.name);
+        }
     }
 
     /// Adds the functions that give rows of a table.
@@ -590,7 +607,7 @@ pub fn renameIndex(
 /// store and send the rows.
 pub fn checkIndexOf(
     db: *Database,
-    table: *const catalog.TableInfo,
+    table: *const TableInfo,
     name: []const u8,
     is_unique: bool,
 ) EngineError!void {

@@ -7261,8 +7261,8 @@ pub const Database = struct {
     /// The name of something new is taken. That is only a notice for IF NOT EXISTS.
     pub fn checkTaken(self: *Database, name: []const u8, if_not_exists: bool) EngineError!void {
         if (!if_not_exists) return self.tableExists(name);
-        const text = "relation \"{s}\" already exists, skipping";
-        try notice_mod.tell(self, text, .{schema_mod.ownName(name)});
+        const text = "relation \"{s}\" already exists";
+        try notice_mod.skip(self, "42P07", text, .{schema_mod.ownName(name)});
     }
 
     pub fn tableExists(self: *Database, name: []const u8) EngineError {
@@ -7632,14 +7632,8 @@ pub const Database = struct {
                 };
                 return .{ .message = "CREATE POLICY" };
             },
-            .drop_policy => |dp| {
-                self.catalog.dropPolicy(dp.table_name, dp.policy_name, dp.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "policy", dp.policy_name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+            .drop_policy => |*own| {
+                try policy_mod.drop(self, own);
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table => |at| {

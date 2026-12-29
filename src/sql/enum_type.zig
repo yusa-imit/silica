@@ -26,6 +26,7 @@ const Expr = ast.Expr;
 const Label = enumeration_mod.Label;
 const dump = @import("dump.zig");
 const hasName = @import("foreign_key.zig").hasTable;
+const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const Relabeled = alter_table.Relabeled;
 const rewrite = @import("rewrite.zig");
@@ -130,7 +131,10 @@ pub fn alter(
         .add_value => |*new| {
             try checkLabel(db, new.label);
             if (enumeration.find(new.label) != null) {
-                if (new.if_not_exists) return;
+                if (new.if_not_exists) {
+                    const text = "enum label \"{s}\" already exists";
+                    return notice.skip(db, "42710", text, .{new.label});
+                }
                 return labelTaken(db, new.label);
             }
             var index = enumeration.labels.len;

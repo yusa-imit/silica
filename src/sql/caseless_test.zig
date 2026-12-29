@@ -53,7 +53,8 @@ test "the type goes with its extension" {
     var session: Session = try .init(&.{
         "CREATE EXTENSION citext",
         "CREATE TABLE t (id INTEGER, mail CITEXT, tags CITEXT[], " ++
-            "low CITEXT GENERATED ALWAYS AS (lower(mail)) STORED)",
+            "low CITEXT GENERATED ALWAYS AS (lower(mail)) STORED, " ++
+            "is_long BOOLEAN GENERATED ALWAYS AS (length(mail) > 9) STORED)",
         "INSERT INTO t VALUES (1, 'A', '{B}')",
         "CREATE INDEX ON t (mail)",
         "CREATE DOMAIN mail AS CITEXT CHECK (value ~ '@')",
@@ -66,7 +67,7 @@ test "the type goes with its extension" {
     try std.testing.expectEqualStrings("2BP01", failure.sqlstate);
     const text = "cannot drop extension citext because other objects depend on it";
     try std.testing.expectEqualStrings(text, failure.message);
-    try session.expect("SELECT mail = 'a', low FROM t", "t|a");
+    try session.expect("SELECT mail = 'a', low, is_long FROM t", "t|a|f");
     try session.run("DROP EXTENSION citext CASCADE");
     try session.expect("SELECT * FROM t", "1");
     try session.expect("SELECT * FROM other", "1");

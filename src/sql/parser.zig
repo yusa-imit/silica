@@ -4793,14 +4793,17 @@ pub const Parser = struct {
             if (self.matchWord("identity")) {
                 return .{ .drop_identity = .{ .if_exists = try self.matchIfExists() } };
             }
+            if (self.matchWord("expression")) {
+                return .{ .drop_expression = .{ .if_exists = try self.matchIfExists() } };
+            }
             if (self.match(.kw_not)) {
                 _ = try self.expect(.kw_null);
                 return .drop_not_null;
             }
         }
         try self.addError(token, "expected TYPE, SET DATA TYPE, SET DEFAULT, DROP DEFAULT, " ++
-            "SET NOT NULL, DROP NOT NULL, ADD GENERATED, SET GENERATED, DROP IDENTITY or " ++
-            "RESTART after the name of the column");
+            "SET NOT NULL, DROP NOT NULL, ADD GENERATED, SET GENERATED, DROP IDENTITY, " ++
+            "DROP EXPRESSION or RESTART after the name of the column");
         return error.ParseFailed;
     }
 

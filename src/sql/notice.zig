@@ -130,6 +130,19 @@ pub fn tell(db: *Database, comptime format: []const u8, args: anytype) Allocator
     try db.addNotice(&.{ .level = .notice, .sqlstate = "00000".*, .message = text });
 }
 
+/// Tells the user what IF EXISTS or IF NOT EXISTS leaves out, with the SQLSTATE that it would have
+/// as an error in PostgreSQL if that is where the text comes from there, and else `00000`.
+pub fn skip(
+    db: *Database,
+    sqlstate: *const [5:0]u8,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!void {
+    const text = try std.fmt.allocPrint(db.allocator, format ++ ", skipping", args);
+    defer db.allocator.free(text);
+    try db.addNotice(&.{ .level = .notice, .sqlstate = sqlstate.*, .message = text });
+}
+
 /// Tells the user that a statement has not done all that it says.
 pub fn warn(
     db: *Database,

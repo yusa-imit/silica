@@ -249,7 +249,12 @@ test "each kind of object has its own words" {
         .{ "ALTER TRIGGER x DISABLE", "42704", "trigger \"x\" does not exist", "x DISABLE" },
         .{ "DROP ROLE x", "42704", "role \"x\" does not exist", "x" },
         .{ "ALTER ROLE x WITH LOGIN", "42704", "role \"x\" does not exist", "x WITH LOGIN" },
-        .{ "DROP POLICY x ON t", "42704", "policy \"x\" does not exist", "x ON t" },
+        .{
+            "DROP POLICY x ON t",
+            "42704",
+            "policy \"x\" for table \"t\" does not exist",
+            "x ON t",
+        },
         .{
             "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
             "42723",

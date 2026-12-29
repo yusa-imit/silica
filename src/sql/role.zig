@@ -345,7 +345,7 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
         }
         if (!try exists(db, name)) {
             if (!stmt.if_exists) return db.noObject("42704", "role", name);
-            try notice.tell(db, "role \"{s}\" does not exist, skipping", .{name});
+            try notice.skip(db, "00000", "role \"{s}\" does not exist", .{name});
             continue;
         }
         var uses: std.ArrayList([]const u8) = .empty;

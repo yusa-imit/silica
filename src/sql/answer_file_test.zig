@@ -311,3 +311,15 @@ test "texts without case in another schema" {
 test "texts without their accents" {
     try expectAnswers("unaccent");
 }
+
+test "a column that others need" {
+    try expectAnswers("drop_column");
+}
+
+test "a generated column that becomes a usual one" {
+    try expectAnswers("drop_expression");
+}
+
+test "what IF EXISTS leaves out" {
+    try expectAnswers("if_exists");
+}
