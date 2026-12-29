@@ -483,7 +483,6 @@ fn describeClient(err: anyerror) ?Failure {
             .sqlstate = "42P05",
             .message = "a prepared statement has that name already",
         },
-        error.PortalExists => .{ .sqlstate = "42P03", .message = "a portal has that name already" },
         error.UnsupportedBinaryType => .{
             .sqlstate = "0A000",
             .message = "the binary format of the type is not supported",

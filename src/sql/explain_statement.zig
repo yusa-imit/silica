@@ -33,8 +33,8 @@ pub fn execute(
     const gpa = arena.allocator();
     const start = std.Io.Clock.awake.now(db.io);
     var inner = stmt.stmt.*;
-    if (inner.queryOfTable()) |query| {
-        if (stmt.options.analyze) {
+    if (inner.ownQuery()) |query| {
+        if (stmt.options.analyze and inner == .create_table) {
             const text = "EXPLAIN ANALYZE does not make a table";
             return db.refuse("0A000", "", text, .{});
         }

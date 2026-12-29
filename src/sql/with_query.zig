@@ -693,7 +693,7 @@ fn rowText(gpa: Allocator, values: []const Value) ExecError![]const u8 {
 
 // ── Helpers ──
 
-fn dupeValues(gpa: Allocator, values: []const Value) Allocator.Error![]Value {
+pub fn dupeValues(gpa: Allocator, values: []const Value) Allocator.Error![]Value {
     const copy = try gpa.alloc(Value, values.len);
     @memset(copy, .null_value);
     errdefer freeValues(gpa, copy);

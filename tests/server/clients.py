@@ -689,6 +689,34 @@ def check_notification_order(server):
                 expect(numbers.result(), list(range(1, count + 1)))
 
 
+def check_cursors(server):
+    """A client reads a large table a few rows at a time, as drivers do with a cursor."""
+    with server.connect() as client, server.connect() as other:
+        client.query("CREATE TABLE read (id INTEGER PRIMARY KEY, body TEXT)")
+        client.query(
+            "INSERT INTO read SELECT i, repeat('x', 500) FROM generate_series(1, 20000) i"
+        )
+        client.query("BEGIN")
+        client.query('DECLARE "all" CURSOR FOR SELECT id, body FROM read WHERE id > $1', "100")
+        rows = client.query('FETCH FORWARD 1000 FROM "all"')
+        # The cursor goes on with what was there.
+        other.query("DELETE FROM read WHERE id % 2 = 0")
+        ids = []
+        while rows:
+            ids += [int(row[0]) for row in rows]
+            rows = client.query('FETCH FORWARD 1000 FROM "all"')
+        expect(ids, list(range(101, 20001)))
+        client.query("COMMIT")
+        with expect_error("34000"):
+            client.query('FETCH FORWARD 1000 FROM "all"')
+        client.query("DECLARE held CURSOR WITH HOLD FOR SELECT id FROM read ORDER BY id")
+        expect(client.query("FETCH 2 FROM held"), [("1",), ("3",)])
+        other.query("DROP TABLE read")
+        expect(client.query("FETCH ABSOLUTE 10000 FROM held"), [("19999",)])
+        client.query("CLOSE held")
+        expect(client.query("SELECT count(*) FROM pg_cursors"), [("0",)])
+
+
 def expect_soon(server, sql, expected):
     """Somebody else gets this value within some seconds."""
     with server.connect() as client:
@@ -1282,6 +1310,7 @@ CHECKS = [
     check_advisory_locks,
     check_notifications,
     check_notification_order,
+    check_cursors,
     check_stopping,
     check_ended_sessions,
     check_activity,

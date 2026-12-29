@@ -1335,6 +1335,52 @@ DEALLOCATE by_day;
   finds those of PREPARE. `pg_prepared_statements` lists them.
 - EXECUTE reads and plans the statement each time.
 
+### Cursors
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, day DATE, done BOOLEAN);
+BEGIN;
+DECLARE open_events CURSOR FOR SELECT id, day FROM events WHERE NOT done ORDER BY id FOR UPDATE;
+FETCH 100 FROM open_events;
+UPDATE events SET done = true WHERE CURRENT OF open_events;
+MOVE BACKWARD 10 FROM open_events;
+CLOSE open_events;
+COMMIT;
+```
+
+A program reads the rows of a query a few at a time, so neither it nor the server has to hold a large result in memory.
+Drivers use cursors for that: `conn.cursor("name")` in psycopg, and `iterator()` in Django.
+
+```text
+DECLARE name [BINARY] [ASENSITIVE | INSENSITIVE] [[NO] SCROLL] CURSOR [{WITH | WITHOUT} HOLD] FOR query;
+{FETCH | MOVE} [direction] [FROM | IN] name;
+CLOSE {name | ALL};
+```
+
+| Direction | |
+|---|---|
+| none, `NEXT`, `FORWARD` | The next row |
+| `n`, `FORWARD n` | The next `n` rows. `ALL` stands for all that are left |
+| `PRIOR`, `BACKWARD` | The row before |
+| `BACKWARD n`, a negative `n` | The `n` rows before, the nearest one first. `BACKWARD ALL` goes to the start |
+| `FIRST`, `LAST`, `ABSOLUTE n` | The row with this number. A negative one counts from the end |
+| `RELATIVE n` | The row `n` places further. `0` gives the row again that the cursor is on |
+
+- The rows are those of the time of DECLARE, whatever this session or others change later.
+- FETCH reads the next rows only when it needs them. The rows that it has read stay in memory if the cursor has SCROLL,
+  so that it can go back to them, and never with NO SCROLL. Without either, they stay up to a size of 1 MB; after that
+  the cursor can only go forward, and going back is an error with SQLSTATE 55000.
+- MOVE goes the same way without giving the rows.
+- DECLARE runs the whole query at once if that changes something, such as `nextval` does.
+- A cursor ends with its transaction, or with a ROLLBACK to a savepoint that is older. One WITH HOLD can be declared
+  outside a transaction and stays until CLOSE, `DISCARD ALL` or the end of the session. Until then the file keeps the
+  pages that the cursor reads, so close it.
+- `WHERE CURRENT OF name` in UPDATE and DELETE is the row that the cursor is on. Its query is one of a single table
+  without GROUP BY, DISTINCT, aggregates and UNION, or has a FOR UPDATE for the table.
+- `pg_cursors` lists the cursors of the session.
+- Functions in PL/pgSQL have no cursors of their own yet: `OPEN`, `FETCH ... INTO` and variables of the type
+  `refcursor`. `FOR row IN query LOOP` needs none.
+
 ---
 
 ## Transaction Control
@@ -3014,7 +3060,8 @@ This is the language of PostgreSQL, with:
 - `RAISE` with its levels, parameters and options. psql and the drivers show a NOTICE, and so does the shell.
 - `ASSERT`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `RETURN QUERY EXECUTE`.
 
-COMMIT and ROLLBACK stand in [procedures](#create-procedure) and in DO only. There are no cursors.
+COMMIT and ROLLBACK stand in [procedures](#create-procedure) and in DO only. Of the [cursors](#cursors), only
+`FOR row IN query` is there yet.
 
 ### DO
 
@@ -3375,6 +3422,7 @@ sees its own changes there.
 | `pg_extension`, `pg_available_extensions` | [Extensions](#extensions) |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
 | `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
+| `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 

@@ -117,6 +117,7 @@ const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
 const change_mod = @import("change.zig");
+const cursor_mod = @import("cursor.zig");
 const policy_mod = @import("policy.zig");
 const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
@@ -580,6 +581,8 @@ pub const Savepoint = struct {
     advisory_locks: usize,
     /// Its place among what the transaction does with the channels.
     notifications: Listener.Mark,
+    /// Its place among the cursors.
+    cursors: u64,
     deferred: Deferred.Mark,
 };
 
@@ -649,6 +652,8 @@ pub const QueryResult = struct {
     _arena: ?*AstArena = null,
     /// Heap-allocated operator chain. Caller must free these.
     _ops: ?*OperatorChain = null,
+    /// The rows are those of a BINARY cursor.
+    is_binary: bool = false,
 
     pub fn close(self: *QueryResult, allocator: Allocator) void {
         if (self.rows) |r| r.close();
@@ -1031,6 +1036,16 @@ const OpenRows = struct {
         self.is_read = true;
     }
 
+    /// Makes the rows last longer than the transaction. An error comes now, and not later.
+    pub fn settle(self: *OpenRows) EngineError!void {
+        if (self.source != .transaction) return;
+        try self.keepRest();
+        if (self.failure) |err| return rowError(err);
+        assert(self.is_read);
+        self.db.changing_rows.remove(&self.node);
+        self.source = .idle;
+    }
+
     pub fn close(self: *OpenRows) void {
         const outer = self.enter();
         defer self.leave(&outer);
@@ -1327,6 +1342,7 @@ pub const Database = struct {
     advisory_locks: *AdvisorySession,
     /// LISTEN and NOTIFY.
     listener: *Listener,
+    cursors: cursor_mod.Store = .{},
     uuid_maker: UuidMaker = .{},
     /// See `OpenOptions.lock_timeout_ms`.
     lock_timeout_ms: u32 = 0,
@@ -1545,6 +1561,7 @@ pub const Database = struct {
     /// Everything that a statement has reported as committed is on the disk before this. If the
     /// file cannot be written now, `<path>-wal` keeps it for the next `open`.
     pub fn close(self: *Database) void {
+        self.cursors.deinit(self.allocator);
         self.finishTransaction();
         temporary.leave(self);
         self.allocator.free(self.catalog.temporary.name);
@@ -1710,7 +1727,7 @@ pub const Database = struct {
             .select_query, .insert, .update, .delete, .merge, .call => null,
             else => try arena.allocator().dupe(u8, sql),
         };
-        const takes_parameters = text == null or stmt == .explain or stmt.queryOfTable() != null;
+        const takes_parameters = text == null or stmt == .explain or stmt.ownQuery() != null;
         if (param_count > 0 and !takes_parameters) {
             const message = "a statement of this kind takes no parameters";
             return self.fail(EngineError.UnboundParameter, "", message, .{});
@@ -1861,7 +1878,7 @@ pub const Database = struct {
     }
 
     /// The statement has its pages.
-    fn describeText(
+    pub fn describeText(
         self: *Database,
         arena: *AstArena,
         sql: []const u8,
@@ -1873,10 +1890,11 @@ pub const Database = struct {
         const stmt = try self.parseText(&parser);
         switch (stmt) {
             .execute => |*execute| return named_statement.describe(self, arena, execute),
+            .fetch => |*own| return cursor_mod.describe(self, gpa, own),
             .select, .insert, .update, .delete, .merge, .explain, .call => {
                 try self.checkStatement(stmt);
             },
-            else => if (stmt.queryOfTable()) |query| {
+            else => if (stmt.ownQuery()) |query| {
                 try self.checkStatement(.{ .select = query.* });
             },
         }
@@ -2235,6 +2253,11 @@ pub const Database = struct {
             try self.rollbackTransaction();
             return EngineError.TransactionError;
         }
+        self.cursors.prepareCommit() catch |err| {
+            self.finishTransaction();
+            self.keepNumbers();
+            return err;
+        };
         const has_temporary = self.pages.is_writing and self.catalog.temporary.mark != null;
         if (txn.deferred.broken.items.len > 0 or has_temporary) {
             const outer_source = self.pages.source;
@@ -2255,6 +2278,7 @@ pub const Database = struct {
         };
         self.config.commit();
         self.listener.commit(self.io);
+        self.cursors.endTransaction(true);
     }
 
     fn discard(self: *Database, what: ast_mod.Discard, arena: *AstArena) EngineError!QueryResult {
@@ -2266,6 +2290,7 @@ pub const Database = struct {
                 self.config.resetAll() catch |err| return settingError(err);
                 self.advisory_locks.giveBackAll(self.io);
                 try self.listener.unlisten(null);
+                self.cursors.closeAll();
                 self.sequences.forgetNumbers();
                 self.named.clear(self.allocator);
                 if (has_temporary) try temporary.discard(self, arena);
@@ -2354,6 +2379,7 @@ pub const Database = struct {
     /// Forget the current transaction. What it has not committed is taken back.
     pub fn finishTransaction(self: *Database) void {
         const txn = &(self.current_txn orelse return);
+        self.cursors.endTransaction(false);
         if (self.pages.is_writing) self.pages.rollback();
         self.config.rollback(); // A transaction that was committed has no changes left.
         self.listener.rollback(self.io);
@@ -2369,6 +2395,7 @@ pub const Database = struct {
         const txn = &self.current_txn.?;
         txn.is_failed = true;
         txn.forgetSavepoints(0);
+        self.cursors.endTransaction(false);
         if (self.pages.is_writing) self.pages.rollback();
         self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
@@ -2392,6 +2419,7 @@ pub const Database = struct {
             .settings = self.config.mark(),
             .advisory_locks = self.advisory_locks.mark(),
             .notifications = self.listener.mark(),
+            .cursors = self.cursors.mark(),
             .deferred = txn.deferred.mark(),
         });
     }
@@ -2409,6 +2437,7 @@ pub const Database = struct {
     pub fn rollbackToSavepoint(self: *Database, name: []const u8) EngineError!void {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
+        self.cursors.closeSince(txn.savepoints.items[place].cursors);
         try self.keepOpenRows();
         if (txn.savepoints.items[place].number) |number| {
             try self.takeBackTo(number);
@@ -2728,7 +2757,7 @@ pub const Database = struct {
 
     /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
     /// inside another one has a scope of its own.
-    const Scope = struct {
+    pub const Scope = struct {
         /// The text of the statement around this one, if there is one.
         outer_statement: ?[]const u8,
         /// What the statement around this one reads.
@@ -2749,8 +2778,13 @@ pub const Database = struct {
         has_to_write: bool = false,
         /// Its rows are read after the end of the scope.
         has_rows: bool = false,
-        /// What the transaction has done with the channels before.
+        /// What the transaction has done with the channels before, and its cursors.
         notifications: Listener.Mark,
+        cursors: u64,
+        /// The statement has its pages.
+        is_started: bool = false,
+        /// The one that the next query is for.
+        cursor: ?*cursor_mod.Cursor = null,
     };
 
     fn enter(self: *Database, statement: []const u8) Scope {
@@ -2761,6 +2795,7 @@ pub const Database = struct {
             .outer_watched = interrupt.begin(self),
             .failure_count = self.pages.failure_count,
             .notifications = self.listener.mark(),
+            .cursors = self.cursors.mark(),
         };
         if (self.statement == null) {
             self.detail = .{};
@@ -2824,6 +2859,7 @@ pub const Database = struct {
         if (self.current_txn != null) return;
         self.config.endStatement(has_failed);
         if (has_failed) self.listener.rollback(self.io) else self.listener.commit(self.io);
+        self.cursors.endTransaction(!has_failed);
         self.advisory_locks.giveBackTo(self.io, 0);
     }
 
@@ -2929,6 +2965,7 @@ pub const Database = struct {
 
     fn takeBack(self: *Database, scope: *const Scope) void {
         self.listener.rollbackTo(scope.notifications);
+        self.cursors.closeSince(scope.cursors);
         if (scope.is_transaction) {
             self.finishTransaction();
             return self.keepNumbers();
@@ -2965,7 +3002,8 @@ pub const Database = struct {
     fn accessOf(self: *const Database, stmt: *const ast_mod.Stmt) Access {
         return switch (stmt.*) {
             .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
-            .set, .show, .reset, .deallocate, .channel => .none,
+            .set, .show, .reset, .deallocate, .channel, .fetch, .close_cursor => .none,
+            .declare_cursor => |*own| self.accessOf(&.{ .select = own.query.* }),
             .prepare => .read,
             .discard => |what| switch (what) {
                 .plans, .sequences => .none,
@@ -7596,6 +7634,23 @@ pub const Database = struct {
         return self.finishStatement(&scope, self.runSQL(sql, parameters, &scope, .write));
     }
 
+    /// Runs a query in the place of the statement that has the scope. The caller reads its rows
+    /// later, or right away if the query changes something.
+    pub fn runQueryWithin(
+        self: *Database,
+        scope: *Scope,
+        query: []const u8,
+        parameters: []const ?Value,
+    ) EngineError!QueryResult {
+        assert(scope.is_started);
+        var result = try self.runSQL(query, parameters, scope, null);
+        errdefer result.close(self.allocator);
+        if (scope.access == .write) return result;
+        try self.keepReading(&result, scope);
+        result._ops.?.open_rows.?.is_statement = false; // That is the one with the scope.
+        return result;
+    }
+
     /// The one statement of a text.
     pub fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
         // The names that errors have come from there.
@@ -7985,7 +8040,10 @@ pub const Database = struct {
         }
         var execution: ?named_statement.Execution = try .open(self, arena.?, &stmt);
         const accessed = if (execution) |*own| own.accessTo(&stmt) else &stmt;
-        try self.startStatement(scope, access orelse self.accessOf(accessed));
+        if (!scope.is_started) {
+            try self.startStatement(scope, access orelse self.accessOf(accessed));
+        }
+        scope.is_started = true;
         if (scope.access != .none) {
             try self.restoreNames(&p);
             if (p.names_own_type) {
@@ -8003,6 +8061,10 @@ pub const Database = struct {
             stmt = try own.resolve(self, stmt);
         }
         try temporary.prepare(self, arena.?, &stmt);
+        if (scope.cursor) |cursor| {
+            scope.cursor = null;
+            try cursor.addPlaces(self, arena.?, &stmt.select);
+        }
 
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
@@ -8259,6 +8321,11 @@ pub const Database = struct {
             },
             .discard => |what| return self.discard(what, arena.?),
             .channel => |*own| return channel.execute(self, own),
+            .declare_cursor => |*own| {
+                return cursor_mod.declare(self, scope, own, sql, parameters);
+            },
+            .fetch => |*own| return cursor_mod.fetch(self, own),
+            .close_cursor => |own| return cursor_mod.close(self, own.name),
             .prepare => |*own| {
                 try named_statement.prepare(self, arena.?, own, sql);
                 return .{ .message = "PREPARE" };

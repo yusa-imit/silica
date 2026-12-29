@@ -14,6 +14,7 @@ const IndexInfo = catalog.IndexInfo;
 const deferrable_key = @import("deferrable_key.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const cursor = @import("cursor.zig");
 const hidden_column = @import("hidden_column.zig");
 const Condition = @import("index_lookup.zig").Condition;
 const valueToFind = @import("index_lookup.zig").valueToFind;
@@ -248,6 +249,14 @@ pub fn namesPlaces(condition: *const Condition, part: *const Expr) EngineError!b
 pub fn findPlaces(gpa: Allocator, condition: *Condition) EngineError!?[]const RowKey {
     const name = @tagName(hidden_column.Column.ctid);
     if (condition.table.columnIndex(name) != null) return null;
+    for (condition.parts) |part| {
+        // A wrong name is an error also if the table has no rows.
+        const place = try cursor.placeIn(condition.db, part) orelse continue;
+        const key = if (hidden_column.Place.ofNumber(place)) |own| own.key() else null;
+        const keys = try gpa.alloc(RowKey, @intFromBool(key != null));
+        for (keys) |*to| std.mem.writeInt(u64, to, key.?, .big);
+        return keys;
+    }
     const runs_lists = condition.runs_lists;
     condition.runs_lists = true; // Nothing can be faster than the places.
     defer condition.runs_lists = runs_lists;

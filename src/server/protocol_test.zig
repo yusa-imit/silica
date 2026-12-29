@@ -1785,3 +1785,65 @@ test "a client hears itself before the answer to its statement ends" {
         \\=> C LISTEN ; C NOTIFY ; A b=own ; Z I
     );
 }
+
+test "a client fetches the rows of a cursor" {
+    try expectTranscript(
+        \\Q BEGIN; DECLARE c CURSOR FOR SELECT i, 'n' || i AS n FROM generate_series(1, 3) i
+        \\=> C BEGIN ; C DECLARE CURSOR ; Z T
+        \\Q FETCH 2 FROM c
+        \\=> T i:23 n:25 ; D 1|n1 ; D 2|n2 ; C FETCH 2 ; Z T
+        \\Q MOVE ALL FROM c; FETCH c
+        \\=> C MOVE 1 ; T i:23 n:25 ; C FETCH 0 ; Z T
+        \\Q CLOSE c; COMMIT
+        \\=> C CLOSE CURSOR ; C COMMIT ; Z I
+        \\Q DECLARE c CURSOR FOR SELECT 1
+        \\=> E 25P01 ; Z I
+        \\Q DECLARE c CURSOR FOR SELECT 1; FETCH c
+        \\=> C DECLARE CURSOR ; T ?column?:23 ; D 1 ; C FETCH 1 ; Z I
+        \\Q BEGIN; DECLARE b BINARY CURSOR FOR SELECT 7::int8 AS x, 'abc' AS y; FETCH b; COMMIT
+        \\=> C BEGIN ; C DECLARE CURSOR ; T x:20:b y:25:b ; D x0000000000000007|x616263
+        \\.. ; C FETCH 1 ; C COMMIT ; Z I
+    );
+}
+
+test "a driver describes a cursor that it has declared with parameters" {
+    try expectTranscript(
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\P f~FETCH FORWARD 2 FROM "s 1"~
+        \\D S f
+        \\P ~DECLARE "s 1" CURSOR FOR SELECT i + $1 AS id FROM generate_series(1, 3) i~20
+        \\B ~~~10~
+        \\E
+        \\D P s 1
+        \\S
+        \\=> 1 ; t ; n ; 1 ; 2 ; C DECLARE CURSOR ; T id:20 ; Z T
+        \\B ~f~~~
+        \\D P 
+        \\E
+        \\B ~f~~~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 2 ; T id:20 ; D 11 ; D 12 ; C FETCH 2 ; 2 ; T id:20:b ; D x000000000000000d
+        \\.. ; C FETCH 1 ; Z T
+        \\C P s 1
+        \\B ~f~~~
+        \\S
+        \\=> 3 ; 2 ; Z T
+        \\B ~f~~~
+        \\E
+        \\S
+        \\=> 2 ; E 34000 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\P ~DECLARE x CURSOR WITH HOLD FOR SELECT 1~
+        \\B ~~~~
+        \\E
+        \\S
+        \\B x~f~~~
+        \\S
+        \\Q CLOSE x
+        \\=> 1 ; 2 ; C DECLARE CURSOR ; Z I ; E 42P03 ; Z I ; C CLOSE CURSOR ; Z I
+    );
+}

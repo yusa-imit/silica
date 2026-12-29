@@ -192,6 +192,7 @@ pub const Guard = struct {
     settings: usize,
     advisory_locks: usize,
     notifications: Listener.Mark,
+    cursors: u64,
     waiting: ?deferred.Deferred.Mark,
 
     pub fn begin(db: *Database) EngineError!Guard {
@@ -200,12 +201,14 @@ pub const Guard = struct {
             .settings = db.config.mark(),
             .advisory_locks = db.advisory_locks.mark(),
             .notifications = db.listener.mark(),
+            .cursors = db.cursors.mark(),
             .waiting = if (db.current_txn) |*txn| txn.deferred.mark() else null,
         };
     }
 
     /// Takes back what the block has done.
     pub fn takeBack(self: *const Guard, db: *Database) EngineError!void {
+        db.cursors.closeSince(self.cursors);
         if (self.savepoint) |number| {
             if (!db.pages.is_writing) return EngineError.TransactionError;
             try db.takeBackTo(number);

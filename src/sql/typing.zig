@@ -1344,8 +1344,8 @@ const Typing = struct {
                 return null;
             },
             .call => |*call| return self.outputsOf(call),
-            .create_table => {
-                if (stmt.queryOfTable()) |select| _ = try self.query(select, &self.outer);
+            .create_table, .declare_cursor => {
+                if (stmt.ownQuery()) |select| _ = try self.query(select, &self.outer);
                 return null;
             },
             .explain => |explain| {

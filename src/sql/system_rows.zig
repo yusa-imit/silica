@@ -75,6 +75,7 @@ const Rows = struct {
             .pg_locks => try self.addLocks(),
             .pg_namespace => try self.addSchemas(),
             .pg_policy => try self.addPolicies(),
+            .pg_cursors => try self.addCursors(),
             .pg_prepared_statements => try self.addPreparedStatements(),
             .pg_proc => try self.addFunctions(),
             .pg_range => try self.addRanges(),
@@ -1444,6 +1445,18 @@ const Rows = struct {
             },
             .granted = true,
             .fastpath = false,
+        });
+    }
+
+    /// The ones of this session.
+    fn addCursors(self: *Rows) !void {
+        for (self.snapshot.db.cursors.list.items) |cursor| try self.add(.pg_cursors, .{
+            .name = try self.arena.dupe(u8, cursor.name),
+            .statement = try self.arena.dupe(u8, cursor.statement),
+            .is_holdable = cursor.is_held,
+            .is_binary = cursor.is_binary,
+            .is_scrollable = cursor.canGoBack(),
+            .creation_time = momentOf(cursor.declared_at),
         });
     }
 

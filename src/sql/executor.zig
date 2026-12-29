@@ -678,6 +678,13 @@ fn serializedValueSize(v: Value) usize {
     return s;
 }
 
+/// About how much memory the values take.
+pub fn sizeOfRow(values: []const Value) usize {
+    var size = values.len * @sizeOf(Value);
+    for (values) |value| size += serializedValueSize(value);
+    return size;
+}
+
 /// The byte in front of a value that is stored as its length and its bytes.
 fn bytesTag(value: Value) u8 {
     return switch (value) {

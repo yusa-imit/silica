@@ -162,6 +162,8 @@ const Command = enum {
     set,
     /// Runs a statement that has a name. The tag is the one of that statement.
     execute,
+    /// FETCH and MOVE. The columns are those of a cursor.
+    fetch,
     /// Forgets prepared statements, which the connection has to do as well.
     deallocate,
     /// Forgets them too, and the settings.
@@ -187,6 +189,7 @@ const Command = enum {
             if (isWord(sql, token, "DISCARD")) {
                 return if (tokenizer.next().type == .kw_all) .discard else .other;
             }
+            if (isWord(sql, token, "FETCH") or isWord(sql, token, "MOVE")) return .fetch;
             if (isWord(sql, token, "RAFT")) return .raft;
             if (isWord(sql, token, "START")) return .start;
             if (isWord(sql, token, "END")) return .commit;
@@ -259,7 +262,7 @@ const Command = enum {
                 "SET",
             .discard => "DISCARD ALL",
             .raft => "RAFT",
-            .execute, .deallocate, .savepoint => message,
+            .execute, .deallocate, .savepoint, .fetch => message,
             // CREATE TABLE AS has the one of its query.
             .other => if (std.mem.eql(u8, message, "SELECT"))
                 try std.fmt.bufPrint(&buffer, "SELECT {d}", .{rows})
@@ -514,7 +517,10 @@ pub const Connection = struct {
                 self.close(&self.statements, name);
                 _ = self.db.named.remove(self.db.allocator, name);
             },
-            'P' => self.close(&self.portals, name),
+            'P' => {
+                self.close(&self.portals, name);
+                _ = self.db.cursors.close(name);
+            },
             else => return self.fail(writer, error.InvalidMessage),
         }
         try writeEmpty(writer, .close_complete);
@@ -726,13 +732,12 @@ pub const Connection = struct {
         try self.writeNotices(writer); // The description of the rows would forget them.
         if (result.rows != null) {
             const columns = described.columns orelse
-                (try self.db.describeResult(&arena, sql, &result)).columns;
-            row_count = try self.writeTextRows(
-                arena.allocator(),
-                columns orelse return error.UnexpectedRows,
-                &result,
-                writer,
-            );
+                (try self.db.describeResult(&arena, sql, &result)).columns orelse
+                return error.UnexpectedRows;
+            const gpa = arena.allocator();
+            if (result.is_binary) {
+                try writeBinaryRows(gpa, columns, result.rows.?, writer);
+            } else row_count = try self.writeTextRows(gpa, columns, &result, writer);
         }
         const has_rows = command == .select and result.rows != null;
         const count = if (has_rows) row_count else result.rows_affected;
@@ -779,6 +784,23 @@ pub const Connection = struct {
             field.* = try value_format.encode(arena, value, column.type, format);
         }
         try (wire.DataRow{ .columns = fields }).write(writer);
+    }
+
+    /// As `writeTextRows`, for a BINARY cursor.
+    fn writeBinaryRows(
+        arena: Allocator,
+        columns: []const Column,
+        rows: silica.executor.RowIterator,
+        writer: *Writer,
+    ) !void {
+        const formats = try arena.alloc(Format, columns.len);
+        @memset(formats, .binary);
+        try writeRowDescription(arena, writer, columns, formats);
+        while (try rows.next()) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            try writeRow(arena, writer, row.values, columns, formats);
+        }
     }
 
     /// Writes the description of the rows and the rows. A column whose type nobody knows before has
@@ -1006,7 +1028,10 @@ pub const Connection = struct {
 
     fn bind(self: *Connection, message: *const wire.Bind) !void {
         const name = message.portal_name;
-        if (name.len > 0 and self.portals.contains(name)) return error.PortalExists;
+        const is_cursor = self.db.cursors.find(name) != null;
+        if (is_cursor or (name.len > 0 and self.portals.contains(name))) {
+            return silica.cursor.exists(self.db, name);
+        }
         self.close(&self.portals, name);
         const statement = try self.statementNamed(message.statement_name);
         if (!statement.is_empty) try self.checkAborted(.of(statement.query));
@@ -1020,11 +1045,15 @@ pub const Connection = struct {
         const types = try arena.alloc(Target, statement.parameter_oids.len);
         for (types, statement.parameter_oids) |*to, type_oid| to.* = value_format.typeOf(type_oid);
         portal.parameter_types = types;
-        if (statement.columns) |columns| {
+        const is_fetch = Command.of(statement.query) == .fetch;
+        const fetched = if (is_fetch) try self.fetchedColumns(arena, portal.query) else null;
+        if (fetched orelse statement.columns) |columns| {
             const own_columns = try arena.dupe(Column, columns);
             for (own_columns) |*column| column.name = try arena.dupe(u8, column.name);
             portal.columns = own_columns;
-            if (statement.basis) |basis| portal.basis = basis.share();
+            if (statement.basis) |basis| if (!is_fetch) {
+                portal.basis = basis.share();
+            };
             const formats = try arena.alloc(Format, columns.len);
             for (formats, 0..) |*format, i| {
                 format.* = try formatOf(message.result_formats, columns.len, i);
@@ -1035,6 +1064,16 @@ pub const Connection = struct {
         const own_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(own_name);
         try self.portals.put(self.allocator, own_name, portal);
+    }
+
+    /// The columns of a FETCH. The cursor can be another one than when the client has prepared it.
+    fn fetchedColumns(self: *Connection, arena: Allocator, query: []const u8) !?[]const Column {
+        var own: AstArena = .init(self.allocator);
+        defer own.deinit();
+        const description = try self.db.describe(&own, query, &.{});
+        const columns = try arena.dupe(Column, description.columns orelse return null);
+        for (columns) |*column| column.name = try arena.dupe(u8, column.name);
+        return columns;
     }
 
     fn describe(
@@ -1053,8 +1092,13 @@ pub const Connection = struct {
                 break :blk .{ statement.columns, @as([]const Format, &.{}) };
             },
             'P' => blk: {
-                const portal = self.portals.getPtr(name) orelse return error.PortalNotFound;
-                break :blk .{ portal.columns, portal.formats };
+                if (self.portals.getPtr(name)) |portal| {
+                    break :blk .{ portal.columns, portal.formats };
+                }
+                const cursor = self.db.cursors.find(name) orelse return error.PortalNotFound;
+                const formats = try arena.allocator().alloc(Format, cursor.columns.len);
+                @memset(formats, if (cursor.is_binary) .binary else .text);
+                break :blk .{ @as(?[]const Column, cursor.columns), @as([]const Format, formats) };
             },
             else => return error.InvalidMessage,
         };
