@@ -1790,6 +1790,33 @@ pub const Database = struct {
         return description;
     }
 
+    /// What a server has to know about a role before it lets a client in, or null if there is none.
+    /// `arena` owns the result.
+    pub fn loginOf(
+        self: *Database,
+        arena: Allocator,
+        name: []const u8,
+    ) EngineError!?role.Login {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter("");
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        return role.loginOf(self, arena, name);
+    }
+
+    /// Whether anybody can log in at a server that asks for passwords.
+    pub fn hasLogin(self: *Database) EngineError!bool {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter("");
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        return role.hasLogin(self, arena.allocator());
+    }
+
     /// Whether `describe` would still give what it has given with `footprint`. If not, that can be
     /// so all the same.
     pub fn isUnchanged(

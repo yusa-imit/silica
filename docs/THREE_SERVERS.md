@@ -43,8 +43,10 @@ psql "host=10.0.0.1,10.0.0.2,10.0.0.3 port=5433 target_session_attrs=read-write"
 ## What Is Different in a Group
 
 - **Nothing protects the port between the servers.** It is the one for clients plus 10,000, or the one
-  after an `@`, as in `1=10.0.0.1:5433@7000`. Who reaches it can change all data. Keep it in a network of
-  your own.
+  after an `@`, as in `1=10.0.0.1:5433@7000`. Who reaches it can change all data, also with
+  `--auth scram-sha-256`, which is about clients. Keep it in a network of your own.
+- **Passwords** are in the database, so all servers have the same. Start the group without `--auth`, make the
+  roles, and then start one server after the other with `--auth scram-sha-256`.
 - **A transaction can change about an eighth of `--raft-log-size`**, which is 15 MB with the usual 128mb. A
   larger one fails with 54000. Copy much data in parts, or give all servers a larger log. It is in memory
   too.

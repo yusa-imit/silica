@@ -3422,7 +3422,13 @@ SELECT has_table_privilege('app', 'orders', 'SELECT');
   functions. The object and the roles have to be there. The database has whatever name the statement gives it.
 - The options of a role are `LOGIN`, `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `INHERIT`, `REPLICATION` and `BYPASSRLS`,
   each also with `NO` before it, `CONNECTION LIMIT`, `PASSWORD`, `VALID UNTIL`, `IN ROLE`, `ROLE` and `ADMIN`. CREATE
-  USER gives `LOGIN`. Of a password, only that there is one is kept.
+  USER gives `LOGIN`.
+- A server with `--auth scram-sha-256` lets a client in as a role with `LOGIN` and a password whose `VALID UNTIL` is
+  not over, and as many at once as `CONNECTION LIMIT` says. The file has no password, but a text from which one can
+  tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
+  password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
+- `ALTER ROLE silica PASSWORD '...'` gives one to the user that every session has. Nothing else about that user can
+  change, and it is the answer of `current_user` in every session, whoever has logged in.
 - A role that something still names cannot be dropped. `DROP OWNED BY role` takes all that GRANT has given it.
   Nothing has an owner, so `REASSIGN OWNED` changes nothing.
 - `SET ROLE NONE` and `SET SESSION AUTHORIZATION DEFAULT` work. Another role is an error, since the statements after it

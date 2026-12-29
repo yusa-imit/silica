@@ -118,8 +118,10 @@ def field_of(result, code):
 
 
 class Client:
-    def __init__(self, port):
-        settings = f"host=127.0.0.1 port={port} user=tester dbname=test connect_timeout=5"
+    def __init__(self, port, user="tester", password=None):
+        settings = f"host=127.0.0.1 port={port} user={user} dbname=test connect_timeout=5"
+        if password is not None:
+            settings += f" password='{password}'"
         self.handle = libpq.PQconnectdb(settings.encode())
         if libpq.PQstatus(self.handle) != 0:
             raise ConnectionError(libpq.PQerrorMessage(self.handle).decode())
@@ -1278,11 +1280,66 @@ class Traffic:
 # ── The server ───────────────
 
 
+def expect_no_login(server, user, password, message):
+    try:
+        server.connect(user, password).close()
+    except ConnectionError as error:
+        expect(str(error).strip().rpartition("FATAL:  ")[2], message)
+    else:
+        raise AssertionError(f"{user} is logged in, although {message}")
+
+
+def check_passwords(silica_exe, directory):
+    """Another server, first without passwords, and then with them."""
+    path = os.path.join(directory, "passwords.db")
+    server = Server(silica_exe, path)
+    try:
+        with server.connect() as client:
+            for sql in [
+                "CREATE ROLE app LOGIN PASSWORD 'secret'",
+                "CREATE ROLE one LOGIN PASSWORD '비밀번호' CONNECTION LIMIT 1",
+                "CREATE ROLE closed PASSWORD 'secret'",
+                "CREATE ROLE blank LOGIN",
+            ]:
+                client.query(sql)
+    finally:
+        server.stop()
+
+    server = Server(silica_exe, path, "--auth", "scram-sha-256")
+    try:
+        with server.connect("app", "secret") as client:
+            expect(client.query("SELECT 1"), [("1",)])
+            client.query("ALTER ROLE app PASSWORD 'new'")
+            client.query("ALTER ROLE silica PASSWORD 'own'")
+            seen = "SELECT usename FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+            expect(client.query(seen), [("app",)])
+        wrong = 'password authentication failed for user "{}"'
+        for user in ["app", "blank", "nobody", "tester"]:
+            expect_no_login(server, user, "secret", wrong.format(user))
+        expect_no_login(server, "closed", "x", wrong.format("closed"))
+        expect_no_login(server, "closed", "secret", 'role "closed" is not permitted to log in')
+        server.connect("app", "new").close()
+        server.connect("silica", "own").close()
+        with server.connect("one", "비밀번호"):
+            expect_no_login(server, "one", "비밀번호", 'too many connections for role "one"')
+        deadline = time.monotonic() + 5  # The server notices a little later that the client is gone.
+        while True:
+            try:
+                server.connect("one", "비밀번호").close()
+                break
+            except ConnectionError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.01)
+    finally:
+        server.stop()
+
+
 class Server:
-    def __init__(self, silica_exe, directory):
+    def __init__(self, silica_exe, path, *options):
         self.silica_exe = silica_exe
         self.process = subprocess.Popen(
-            [silica_exe, "server", "--port", "0", os.path.join(directory, "test.db")],
+            [silica_exe, "server", "--port", "0", *options, path],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1303,8 +1360,8 @@ class Server:
         for line in self.process.stdout:
             self.output.append(line)
 
-    def connect(self):
-        return Client(self.port)
+    def connect(self, *login):
+        return Client(self.port, *login)
 
     def stop(self):
         self.process.send_signal(signal.SIGTERM)
@@ -1346,7 +1403,12 @@ def main():
     arguments = parser.parse_args()
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
-        server = Server(arguments.silica_exe, directory)
+        try:
+            check_passwords(arguments.silica_exe, directory)
+        except (AssertionError, SqlError, OSError) as error:
+            failures += 1
+            print(f"check_passwords: {error}")
+        server = Server(arguments.silica_exe, os.path.join(directory, "test.db"))
         try:
             for check in CHECKS:
                 try:

@@ -9,8 +9,8 @@ const Connection = @import("connection.zig").Connection;
 const Database = silica.engine.Database;
 
 test {
-    _ = @import("auth.zig");
     _ = @import("group.zig");
+    _ = @import("login.zig");
     _ = @import("protocol_test.zig");
     _ = @import("server.zig");
     _ = @import("session.zig");

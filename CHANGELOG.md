@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Passwords for the server**: with `silica server --auth scram-sha-256`, a client has to know the password of a role
+  with `LOGIN`, as in PostgreSQL. `VALID UNTIL` and `CONNECTION LIMIT` count too. Without `--auth`, everybody can log in
+  as before. Until now only that a role has a password was stored, so set the passwords again with ALTER ROLE.
 - **`TIMESTAMPTZ`**, or `TIMESTAMP WITH TIME ZONE`, for columns, casts and all functions of times. It keeps a
   moment: `'2024-03-25 14:30:00+09'` is `2024-03-25 05:30:00+00` in UTC.
 - **Time zones**: `SET TIME ZONE 'Asia/Seoul'`, `TimeZone` when a program connects, `AT TIME ZONE`, zones in texts
@@ -482,6 +485,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- A client that is not logged in after a minute loses its connection. Until now some that said nothing could keep all
+  others out.
 - **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.
   `maintenance_work_mem`, 64 MB, says how much memory they may take until then.
 - A table or an index whose keys come in their order, such as most primary keys, takes about half as many pages.

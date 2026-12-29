@@ -1,11 +1,14 @@
 //! CREATE ROLE and its like, and who belongs to whom. Every session has the same user here, so a
-//! role is only a name that GRANT can give something, and that `pg_roles` shows.
+//! role is only a name that GRANT can give something, and that `pg_roles` shows. A server that asks
+//! for passwords takes only clients that know the one of a role, see `Login`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const Catalog = @import("catalog.zig").Catalog;
 const default_privilege = @import("default_privilege.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -16,6 +19,8 @@ const Parser = @import("parser.zig").Parser;
 const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
 const privilege = @import("privilege.zig");
+const scram = @import("scram.zig");
+const Secret = scram.Secret;
 
 // ── Names ──
 
@@ -166,10 +171,9 @@ fn parseWithValue(parser: *Parser, options: *Options) Error!bool {
     const is_encrypted = parser.matchWord("encrypted");
     if (is_encrypted or parser.checkWord("password")) {
         try parser.expectWord("password");
-        if (!is_encrypted and parser.match(.kw_null)) {
-            if (options.has_no_password) return isRepeated(parser, token);
-            options.has_no_password = true;
-        } else try setOnce(parser, token, &options.password, try parseText(parser));
+        if (options.has_no_password or options.password != null) return isRepeated(parser, token);
+        options.has_no_password = !is_encrypted and parser.match(.kw_null);
+        if (!options.has_no_password) options.password = try parseText(parser);
         return true;
     }
     if (parser.matchWords(&.{ "connection", "limit" })) {
@@ -269,8 +273,10 @@ pub fn create(
 /// The options as the file has them.
 fn stored(db: *Database, arena: Allocator, options: *const Options) EngineError!Options {
     var result = options.*;
-    // Nothing asks for a password, so only that there is one matters.
-    if (options.password != null) result.password = "";
+    if (options.password) |password| {
+        result.password = try secretText(db, arena, password);
+        result.has_no_password = result.password == null;
+    }
     if (options.valid_until) |until| {
         result.valid_until = if (std.ascii.eqlIgnoreCase(until, "infinity"))
             until
@@ -282,6 +288,80 @@ fn stored(db: *Database, arena: Allocator, options: *const Options) EngineError!
             };
     }
     return result;
+}
+
+/// What the file has in the place of a password. As in PostgreSQL, the text of a secret stands for
+/// itself, so a dump of `pg_authid` can set it.
+fn secretText(db: *Database, arena: Allocator, password: []const u8) EngineError!?[]const u8 {
+    if (password.len == 0) {
+        try notice.tell(db, "empty string is not a valid password, clearing password", .{});
+        return null;
+    }
+    if (scram.isMd5(password) or try Secret.parse(arena, password) != null) return password;
+    if (scram.changedCharacter(password)) |character| {
+        const text = "a password cannot have the character U+{X:0>4}";
+        const err = db.refuse("0A000", "", text, .{character});
+        db.detail.explain("Clients put another one in its place, and Silica would not.", .{});
+        return err;
+    }
+    var salt: [scram.salt_size]u8 = undefined;
+    db.io.random(&salt);
+    const secret: Secret = .of(password, &salt, scram.default_iterations);
+    return try std.fmt.allocPrint(arena, "{f}", .{secret});
+}
+
+/// What a server has to know about a role before it lets a client in.
+pub const Login = struct {
+    /// Null if nobody can know the password: there is none, or it is no good any more.
+    secret: ?Secret,
+    is_allowed: bool,
+    is_superuser: bool,
+    /// How many sessions it can have at once, or -1.
+    connection_limit: i32,
+};
+
+/// Null if there is no such role. `arena` owns the result.
+pub fn loginOf(db: *Database, arena: Allocator, name: []const u8) EngineError!?Login {
+    const is_own = std.mem.eql(u8, name, privilege.own_name);
+    const is_stored = db.catalog.roleExists(name) catch |err| return Database.catalogError(err);
+    if (!is_stored) return if (is_own) .{
+        .secret = null,
+        .is_allowed = true,
+        .is_superuser = true,
+        .connection_limit = -1,
+    } else null;
+    const info = db.catalog.getRole(name) catch |err| return Database.catalogError(err);
+    defer info.deinit();
+    const password = if (try hasEnded(db, arena, &info)) "" else info.password orelse "";
+    return .{
+        .secret = try Secret.parse(arena, password),
+        .is_allowed = info.login,
+        .is_superuser = info.superuser,
+        .connection_limit = info.connection_limit,
+    };
+}
+
+/// Whether there is a role that a server which asks for passwords would let in.
+pub fn hasLogin(db: *Database, arena: Allocator) EngineError!bool {
+    const roles = db.catalog.listEntries(arena, .role) catch |err|
+        return Database.catalogError(err);
+    return for (roles) |*entry| {
+        const login = try loginOf(db, arena, entry.name) orelse continue;
+        if (login.is_allowed and login.secret != null) break true;
+    } else false;
+}
+
+/// Whether the moment of its VALID UNTIL is over.
+fn hasEnded(
+    db: *Database,
+    arena: Allocator,
+    info: *const Catalog.RoleInfo,
+) Allocator.Error!bool {
+    const text = try endOf(arena, info.valid_until orelse return false) orelse return false;
+    const target: cast.Target = .{ .column_type = .timestamptz };
+    const end = cast.cast(arena, .{ .text = text }, target, .explicit) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    return end.timestamptz <= Io.Clock.real.now(db.io).toMicroseconds();
 }
 
 /// The text of a VALID UNTIL, or null if it is no time. An earlier version kept it in its quotes.
@@ -303,12 +383,33 @@ pub fn alter(
         if (is_own) return db.refuse("0A000", stmt.name, "session user cannot be renamed", .{});
         return rename(db, arena, stmt.name, new_name);
     }
-    if (is_own) {
-        const text = "the user that every session has cannot be changed";
-        return db.refuse("0A000", stmt.name, text, .{});
-    }
+    if (is_own) try prepareOwn(db, arena, &stmt.options);
     const options = try stored(db, arena, &stmt.options);
     db.catalog.alterRole(stmt.name, options) catch |err| return Database.catalogError(err);
+}
+
+/// The own user is in no file until it gets a password, and it can have nothing else.
+fn prepareOwn(db: *Database, arena: Allocator, options: *const Options) EngineError!void {
+    var others = options.*;
+    others.password = null;
+    others.has_no_password = false;
+    if (!std.meta.eql(others, .{})) {
+        const text = "of the user that every session has, only the password can change";
+        return db.refuse("0A000", privilege.own_name, text, .{});
+    }
+    const is_stored = db.catalog.roleExists(privilege.own_name) catch |err|
+        return Database.catalogError(err);
+    if (is_stored) return;
+    db.catalog.putRole(&.{
+        .name = privilege.own_name,
+        .login = true,
+        .superuser = true,
+        .createdb = true,
+        .createrole = true,
+        .replication = true,
+        .bypassrls = true,
+        .allocator = arena,
+    }) catch |err| return Database.catalogError(err);
 }
 
 fn rename(
