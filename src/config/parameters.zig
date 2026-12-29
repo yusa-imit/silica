@@ -83,6 +83,12 @@ pub const all = [_]Definition{
         .description = "How long to wait for the transaction of another session, 0 for no limit",
     },
     .{
+        .name = "maintenance_work_mem",
+        .kind = .{ .kilobytes = .{ .min = 64 } },
+        .default = "64MB",
+        .description = "How much memory the entries of a new index take before they are written",
+    },
+    .{
         .name = "statement_timeout",
         .kind = milliseconds,
         .default = "0",

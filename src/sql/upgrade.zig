@@ -15,6 +15,7 @@ const catalog_mod = @import("catalog.zig");
 const constraint_mod = @import("constraint.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const index_build = @import("index_build.zig");
 const mvcc = @import("../tx/mvcc.zig");
 const page_mod = @import("../storage/page.zig");
 const pages_mod = @import("../storage/pages.zig");
@@ -308,7 +309,7 @@ fn addMissingIndexes(db: *Database, table: *const TableInfo) !void {
         } else false;
         if (is_there) continue;
         const missing = try db.emptyIndex(index);
-        try db.fillIndex(table, missing, .keep_duplicates);
+        try index_build.fill(db, table, &missing, .keep_duplicates);
         try indexes.append(arena.allocator(), missing);
     }
     for (indexes.items) |index| {

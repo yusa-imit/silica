@@ -96,6 +96,7 @@ const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
 const inside = @import("inside.zig");
 const interrupt = @import("interrupt.zig");
+const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
@@ -528,7 +529,7 @@ pub fn freeValues(allocator: Allocator, values: []Value) void {
 }
 
 /// A row as read from the data B+Tree.
-const StoredRow = struct {
+pub const StoredRow = struct {
     header: RowHeader,
     values: []Value,
 
@@ -5829,7 +5830,7 @@ pub const Database = struct {
 
     /// What an index-only scan needs of a row: its header, the values of the indexed columns and
     /// those of the included ones. Caller owns the returned slice.
-    fn encodeCoveringEntry(
+    pub fn encodeCoveringEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         idx: *const catalog_mod.IndexInfo,
@@ -5878,7 +5879,7 @@ pub const Database = struct {
         const is_old = gin_index_mod.isOld(self.pages, root) catch return error.StorageError;
         if (!is_old) return;
         gin_index_mod.renew(self.pages, self.allocator, root) catch |err| return catalogError(err);
-        try self.fillIndex(table_info, idx.*, .keep_duplicates);
+        try index_build.fill(self, table_info, idx, .keep_duplicates);
         // Silica 2.0 would find nothing in it. It refuses a table with a record of this version.
         const stored = self.catalog.getTable(table_info.name) catch |err| return catalogError(err);
         defer stored.deinit(self.allocator);
@@ -5921,7 +5922,7 @@ pub const Database = struct {
 
     /// Decode a row of a table. Columns that were added to the table after the row was written
     /// get their default value, as in a scan. Caller owns the row.
-    fn readRow(
+    pub fn readRow(
         allocator: Allocator,
         table_info: *const catalog_mod.TableInfo,
         data: []const u8,
@@ -7235,7 +7236,7 @@ pub const Database = struct {
         return self.fail(EngineError.ColumnNotFound, name, text, args);
     }
 
-    fn duplicateKey(
+    pub fn duplicateKey(
         self: *Database,
         table: *const TableInfo,
         index: *const catalog_mod.IndexInfo,
@@ -8170,7 +8171,7 @@ pub const Database = struct {
         index.gin_opclass = gin_opclass;
         // The table gets the index only once the entries of all rows are in it. Until then,
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
-        try self.fillIndex(&table_info, index, .refuse_duplicates);
+        try index_build.fill(self, &table_info, &index, .refuse_duplicates);
         try self.addIndexToTable(&table_info, index);
 
         return .{ .message = message };
@@ -8331,16 +8332,12 @@ pub const Database = struct {
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         old_index: catalog_mod.IndexInfo,
-        duplicates: Duplicates,
+        duplicates: index_build.Duplicates,
     ) EngineError!void {
         const new_index = try self.emptyIndex(old_index);
-        try self.fillIndex(table_info, new_index, duplicates);
+        try index_build.fill(self, table_info, &new_index, duplicates);
         try self.storeRebuiltIndex(table_info.name, old_index, new_index);
     }
-
-    /// What to do with rows that have the same value in a unique index. v1.0.x let some in: it
-    /// took 1.5 and 1.50 for different values, and its UPDATE did not look at all.
-    pub const Duplicates = enum { refuse_duplicates, keep_duplicates };
 
     /// An index like `index` without any entries.
     pub fn emptyIndex(
@@ -8360,60 +8357,6 @@ pub const Database = struct {
         else
             gin_index_mod.GIN.create(self.pages);
         return root_page_id catch return EngineError.StorageError;
-    }
-
-    /// Add an entry to `index` for every row of the table that belongs there.
-    pub fn fillIndex(
-        self: *Database,
-        table_info: *const catalog_mod.TableInfo,
-        index: catalog_mod.IndexInfo,
-        duplicates: Duplicates,
-    ) EngineError!void {
-        var duplicate_count: usize = 0;
-        var tree = BTree.init(self.pages, table_info.data_root_page_id);
-        var cursor = Cursor.init(self.allocator, &tree);
-        defer cursor.deinit();
-
-        cursor.seekFirst() catch return EngineError.StorageError;
-
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const gpa = arena.allocator();
-        while (cursor.next() catch return EngineError.StorageError) |entry| {
-            defer {
-                self.allocator.free(entry.key);
-                self.allocator.free(entry.value);
-            }
-            defer _ = arena.reset(.retain_capacity);
-            try interrupt.goOn();
-
-            const row = readRow(gpa, table_info, entry.value) catch
-                return EngineError.StorageError;
-            const values = try index_rule.valuesOf(self, gpa, table_info, &index, row.values) orelse
-                continue;
-            const has_values = self.hasValues(&index, values) catch |err|
-                return rowWriteError(err);
-            if (has_values) switch (duplicates) {
-                .refuse_duplicates => {
-                    return self.duplicateKey(table_info, &index, values, .making_index);
-                },
-                .keep_duplicates => duplicate_count += 1,
-            };
-            self.insertIndexEntry(
-                table_info,
-                &index,
-                values,
-                row.values,
-                entry.key,
-                row.header,
-            ) catch |err| return rowWriteError(err);
-        }
-        if (duplicate_count > 0) {
-            log.warn("table {s}: {d} rows have the same values in the unique columns ({f}) as " ++
-                "another row", .{
-                table_info.name, duplicate_count, table_info.indexColumns(&index),
-            });
-        }
     }
 
     /// Store the root page and the state of a rebuilt index in the catalog.

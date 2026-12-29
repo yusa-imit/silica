@@ -11,6 +11,7 @@ const IndexInfo = @import("catalog.zig").IndexInfo;
 const TableInfo = @import("catalog.zig").TableInfo;
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const index_build = @import("index_build.zig");
 const PlanNode = @import("planner.zig").PlanNode;
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -112,7 +113,7 @@ fn fill(
     new.indexes = indexes;
     for (indexes) |*index| {
         index.* = try db.emptyIndex(index.*);
-        try db.fillIndex(&new, index.*, .refuse_duplicates);
+        try index_build.fill(db, &new, index, .refuse_duplicates);
     }
     db.catalog.replaceTable(&new) catch |err| return Database.catalogError(err);
 }

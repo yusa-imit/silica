@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const btree = @import("btree.zig");
 const BTree = btree.BTree;
 const Cursor = btree.Cursor;
+const EntryBatch = @import("entry_batch.zig").EntryBatch;
 const json = @import("../sql/json.zig");
 const page_mod = @import("page.zig");
 const page_header_size = page_mod.PAGE_HEADER_SIZE;
@@ -204,6 +205,20 @@ fn sourceOfSearch(arena: Allocator, gpa: Allocator, pages: *Pages, search: Searc
             }
             return if (search == .all) .{ .all = sources } else .{ .any = sources };
         },
+    }
+}
+
+/// Collects the entries that `insert` would make.
+pub fn collect(
+    arena: Allocator,
+    class: OpClass,
+    value: []const u8,
+    row: *const RowKey,
+    batch: *EntryBatch,
+) !void {
+    for (try class.extractValue(arena, value)) |element| {
+        const entry: Entry = .of(element);
+        try batch.add(.{ entry.elementPart(), row }, "", false);
     }
 }
 

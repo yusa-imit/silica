@@ -47,6 +47,7 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 | `default_transaction_read_only` | `off` | Whether a transaction that does not say so can only read |
 | `idle_in_transaction_session_timeout` | `0` | How long a client of the server may leave its transaction open without a statement, before the connection ends. `0` is no limit |
 | `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit. For an [advisory lock](SQL_REFERENCE.md#advisory-locks) a session waits as long as it takes, unless this is not the default or the transaction has changed something |
+| `maintenance_work_mem` | `64MB` | How much memory the entries of a new index may take. They are sorted and go into the index once it is full, so more memory makes an index on a large table faster. Not more than 2 GB are used |
 | `pg_trgm.similarity_threshold` | `0.3` | How similar two texts have to be for `%`, an operator of [`pg_trgm`](SQL_REFERENCE.md#pg_trgm) |
 | `pg_trgm.strict_word_similarity_threshold` | `0.5` | The same for `<<%` and `%>>` |
 | `pg_trgm.word_similarity_threshold` | `0.6` | The same for `<%` and `%>` |

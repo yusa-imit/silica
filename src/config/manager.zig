@@ -196,6 +196,13 @@ pub const ConfigManager = struct {
         return std.fmt.parseFloat(f64, setting.value()) catch unreachable;
     }
 
+    pub fn kilobytes(self: *const ConfigManager, name: []const u8) i64 {
+        const setting = self.find(name).?;
+        assert(setting.definition.kind == .kilobytes);
+        // SAFETY: `canonical` has written the value.
+        return parseAmount(setting.value(), &memory_units) catch unreachable;
+    }
+
     /// Sets what RESET goes back to, and the value itself. Not for use in a transaction.
     pub fn setInitial(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
         assert(!self.in_transaction);
@@ -510,6 +517,7 @@ test "SHOW prints a value the same way however it was written" {
         try testing.expectEqualStrings(case[2], config.get(case[0]).?);
     }
     try testing.expectEqual(7 * 24 * 60 * 60 * 1000, config.milliseconds("wait"));
+    try testing.expectEqual(1024 * 1024, config.kilobytes("memory"));
     try testing.expect(!config.isOn("force"));
     try testing.expectEqual(0.25, config.real("part"));
 }

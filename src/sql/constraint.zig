@@ -17,6 +17,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const index_build = @import("index_build.zig");
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -477,7 +478,7 @@ pub fn add(
         return Database.catalogError(err);
     if (planned) |without_pages| {
         const index = try db.emptyIndex(without_pages);
-        try db.fillIndex(&altered, index, .refuse_duplicates);
+        try index_build.fill(db, &altered, &index, .refuse_duplicates);
         altered.indexes = try std.mem.concat(gpa, IndexInfo, &.{ table.indexes, &.{index} });
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
