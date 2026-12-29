@@ -531,3 +531,7 @@ test "rows that exclude each other" {
 test "channels that a session listens to" {
     try expectAnswers("channel");
 }
+
+test "cursors, and changes of the row that one is on" {
+    try expectAnswers("cursor");
+}

@@ -111,11 +111,15 @@ pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool 
 fn startsWithWord(body: []const u8) bool {
     var tokens: Tokenizer = .init(body);
     const first = tokens.next();
-    const is_word = for ([_][]const u8{ "call", "listen", "notify", "unlisten" }) |word| {
+    const words = [_][]const u8{
+        "call", "close", "declare", "fetch", "listen", "move", "notify", "unlisten",
+    };
+    const is_word = for (words) |word| {
         if (std.ascii.eqlIgnoreCase(body[first.start..][0..first.len], word)) break true;
     } else false;
     return is_word and switch (tokens.next().type) {
         .identifier, .quoted_identifier => true,
+        .integer_literal, .kw_all, .kw_from => true, // FETCH 1, CLOSE ALL
         .star => tokens.next().type != .identifier, // UNLISTEN *
         else => false,
     };

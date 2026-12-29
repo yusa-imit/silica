@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`LISTEN`, `NOTIFY` and `pg_notify`**: a session or a trigger tells others that something has happened, as queues of
   jobs and Rails do it. Clients of the server hear at once, and a program with the library with
   `db.awaitNotification()`.
+- **Cursors**: `DECLARE`, `FETCH`, `MOVE` and `CLOSE`, with `SCROLL`, `WITH HOLD` and `BINARY`. A driver reads a large
+  result a few rows at a time, and neither side has to hold it in memory. `UPDATE` and `DELETE ... WHERE CURRENT OF`
+  change the row that a cursor is on, and `pg_cursors` lists the cursors.
 - **Composite types**: `CREATE TYPE address AS (street TEXT, city TEXT)` for columns, arrays, variables, and what a
   function takes and returns. `(home).city`, `(home).*`, `UPDATE people SET home.city = 'Bern'`,
   `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for

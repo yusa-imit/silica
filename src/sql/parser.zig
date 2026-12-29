@@ -20,6 +20,7 @@ const CopyFormat = ast.CopyFormat;
 const ObjectType = @import("catalog.zig").ObjectType;
 const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const cursor = @import("cursor.zig");
 const default_privilege = @import("default_privilege.zig");
 const extension = @import("extension.zig");
 const trigram_function = @import("trigram_function.zig");
@@ -894,6 +895,7 @@ pub const Parser = struct {
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
         if (try named_statement.parse(self)) |stmt| return stmt;
         if (try channel.parse(self)) |stmt| return .{ .channel = stmt };
+        if (try cursor.parse(self)) |stmt| return stmt;
         if (self.matchWords(&.{ "reassign", "owned", "by" })) {
             const roles = try role.parseNames(self, role.parseName);
             _ = try self.expect(.kw_to);
@@ -1018,7 +1020,7 @@ pub const Parser = struct {
     }
 
     /// The rest of a query that begins at `start` with `with`.
-    fn parseSelectAfter(self: *Parser, start: Token, with: ast.With) Error!ast.SelectStmt {
+    pub fn parseSelectAfter(self: *Parser, start: Token, with: ast.With) Error!ast.SelectStmt {
         const is_in_parentheses = self.check(.left_paren);
         var stmt = try self.parseQueryPart();
         if (self.peekIsSetOpKeyword()) {
@@ -1047,7 +1049,7 @@ pub const Parser = struct {
     }
 
     /// The queries after WITH.
-    fn parseWith(self: *Parser, takes_changes: bool) Error!ast.With {
+    pub fn parseWith(self: *Parser, takes_changes: bool) Error!ast.With {
         const is_recursive = self.match(.kw_recursive);
         var ctes: std.ArrayList(ast.CteDefinition) = .empty;
         while (true) {
@@ -2645,7 +2647,7 @@ pub const Parser = struct {
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
-            where = try self.parseExpr(0);
+            where = try self.parseChangeCondition(table.name, alias);
         }
 
         var returning: ?[]const ast.ResultColumn = null;
@@ -2822,6 +2824,16 @@ pub const Parser = struct {
 
     // ── DELETE ──────────────────────────
 
+    /// Behind WHERE, in UPDATE and DELETE.
+    fn parseChangeCondition(
+        self: *Parser,
+        table: []const u8,
+        alias: ?[]const u8,
+    ) Error!*const ast.Expr {
+        if (!self.matchWords(&.{ "CURRENT", "OF" })) return self.parseExpr(0);
+        return cursor.conditionOf(self, table, alias);
+    }
+
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
@@ -2831,7 +2843,7 @@ pub const Parser = struct {
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
-            where = try self.parseExpr(0);
+            where = try self.parseChangeCondition(table.name, alias);
         }
 
         var returning: ?[]const ast.ResultColumn = null;
@@ -6158,7 +6170,7 @@ pub const Parser = struct {
         };
         switch (inner) {
             .call => return self.refuse(start, "42601", "CALL has no plan to explain", .{}),
-            .prepare, .deallocate, .channel => {
+            .prepare, .deallocate, .channel, .fetch, .close_cursor => {
                 try self.addError(start, "expected a statement that has a plan");
                 return error.ParseFailed;
             },

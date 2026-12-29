@@ -1,0 +1,612 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t SELECT i, 'n' || i FROM generate_series(1, 10) i;
+DECLARE c CURSOR FOR SELECT * FROM t;
+--> ERROR 25P01: DECLARE CURSOR can only be used in transaction blocks
+FETCH 1 FROM c;
+--> ERROR 34000: cursor "c" does not exist
+CLOSE c;
+--> ERROR 34000: cursor "c" does not exist
+MOVE c;
+--> ERROR 34000: cursor "c" does not exist
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY id;
+FETCH c;
+--> 1|n1
+FETCH 2 FROM c;
+--> 2|n2
+--> 3|n3
+FETCH FORWARD 2 IN c;
+--> 4|n4
+--> 5|n5
+FETCH NEXT FROM c;
+--> 6|n6
+FETCH NEXT c;
+--> 7|n7
+FETCH 0 FROM c;
+--> 7|n7
+FETCH FORWARD 0 FROM c;
+--> 7|n7
+MOVE 0 FROM c;
+FETCH PRIOR FROM c;
+--> 6|n6
+FETCH BACKWARD 2 FROM c;
+--> 5|n5
+--> 4|n4
+FETCH -1 FROM c;
+--> 3|n3
+FETCH BACKWARD ALL FROM c;
+--> 2|n2
+--> 1|n1
+FETCH BACKWARD ALL FROM c;
+FETCH RELATIVE 0 FROM c;
+FETCH ABSOLUTE 4 FROM c;
+--> 4|n4
+FETCH ABSOLUTE 2 FROM c;
+--> 2|n2
+FETCH ABSOLUTE 2 FROM c;
+--> 2|n2
+FETCH ABSOLUTE -1 FROM c;
+--> 10|n10
+FETCH ABSOLUTE -3 FROM c;
+--> 8|n8
+FETCH ABSOLUTE 0 FROM c;
+FETCH ABSOLUTE 99 FROM c;
+FETCH ABSOLUTE -99 FROM c;
+FETCH LAST FROM c;
+--> 10|n10
+FETCH FROM c;
+FETCH PRIOR FROM c;
+--> 10|n10
+FETCH FIRST FROM c;
+--> 1|n1
+FETCH RELATIVE 3 FROM c;
+--> 4|n4
+FETCH RELATIVE -2 FROM c;
+--> 2|n2
+FETCH RELATIVE 99 FROM c;
+FETCH RELATIVE -1 FROM c;
+--> 10|n10
+MOVE FORWARD ALL FROM c;
+MOVE BACKWARD 3 FROM c;
+MOVE 1 FROM c;
+MOVE FIRST FROM c;
+MOVE LAST FROM c;
+MOVE ABSOLUTE 5 IN c;
+MOVE RELATIVE 0 IN c;
+MOVE RELATIVE 2 IN c;
+FETCH ALL FROM c;
+--> 8|n8
+--> 9|n9
+--> 10|n10
+FETCH ALL FROM c;
+FETCH ALL c;
+FETCH ALL IN c;
+CLOSE c;
+FETCH 1 FROM c;
+--> ERROR 34000: cursor "c" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE c NO SCROLL CURSOR FOR SELECT id FROM t ORDER BY id;
+FETCH 2 FROM c;
+--> 1
+--> 2
+FETCH ABSOLUTE 5 FROM c;
+--> 5
+MOVE 0 FROM c;
+SAVEPOINT s;
+FETCH PRIOR FROM c;
+--> ERROR 55000: cursor can only scan forward
+ROLLBACK TO s;
+COMMIT;
+FETCH 1 FROM c;
+--> ERROR 34000: cursor "c" does not exist
+BEGIN;
+DECLARE c SCROLL CURSOR FOR SELECT count(*), name FROM t GROUP BY name ORDER BY name;
+FETCH 3 FROM c;
+--> 1|n1
+--> 1|n10
+--> 1|n2
+FETCH -1 FROM c;
+--> 1|n10
+DECLARE c CURSOR FOR SELECT 1;
+--> ERROR 42P03: cursor "c" already exists
+ROLLBACK;
+BEGIN;
+DECLARE a CURSOR FOR SELECT id FROM t ORDER BY id;
+SAVEPOINT s;
+DECLARE b CURSOR FOR SELECT id + 100 FROM t ORDER BY id;
+FETCH b;
+--> 101
+FETCH 3 a;
+--> 1
+--> 2
+--> 3
+ROLLBACK TO s;
+FETCH a;
+--> 4
+FETCH b;
+--> ERROR 34000: cursor "b" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;
+FETCH 2 FROM h;
+--> 1
+--> 2
+INSERT INTO t VALUES (0, 'zero');
+DECLARE n CURSOR WITHOUT HOLD FOR SELECT id FROM t ORDER BY id;
+FETCH 1 FROM n;
+--> 0
+COMMIT;
+FETCH 2 FROM h;
+--> 3
+--> 4
+FETCH n;
+--> ERROR 34000: cursor "n" does not exist
+DELETE FROM t WHERE id > 5;
+FETCH ALL FROM h;
+--> 5
+--> 6
+--> 7
+--> 8
+--> 9
+--> 10
+FETCH ABSOLUTE 1 FROM h;
+--> 1
+SELECT name, statement, is_holdable, is_binary, is_scrollable, creation_time <= now() AS ok FROM pg_cursors ORDER BY name;
+--> h|DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;|t|f|t|t
+CLOSE ALL;
+CLOSE ALL;
+FETCH h;
+--> ERROR 34000: cursor "h" does not exist
+DECLARE h CURSOR WITH HOLD FOR VALUES (1, 'a'), (2, 'b');
+FETCH ALL FROM h;
+--> 1|a
+--> 2|b
+DECLARE h CURSOR WITH HOLD FOR SELECT 1;
+--> ERROR 42P03: cursor "h" already exists
+BEGIN;
+DECLARE g CURSOR WITH HOLD FOR SELECT 5 AS five;
+ROLLBACK;
+FETCH g;
+--> ERROR 34000: cursor "g" does not exist
+CLOSE h;
+DECLARE h CURSOR WITH HOLD FOR TABLE t;
+FETCH h;
+--> 1|n1
+DISCARD ALL;
+FETCH h;
+--> ERROR 34000: cursor "h" does not exist
+DROP TABLE t;
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO t SELECT i, 'n' || i FROM generate_series(1, 5) i;
+BEGIN;
+DECLARE c SCROLL NO SCROLL CURSOR FOR SELECT 1;
+--> ERROR 42P11: cannot specify both SCROLL and NO SCROLL
+ROLLBACK;
+BEGIN;
+DECLARE c INSENSITIVE ASENSITIVE CURSOR FOR SELECT 1;
+--> ERROR 42P11: cannot specify both ASENSITIVE and INSENSITIVE
+ROLLBACK;
+BEGIN;
+DECLARE c INSENSITIVE CURSOR FOR SELECT 1 AS one;
+DECLARE d ASENSITIVE SCROLL CURSOR FOR SELECT 1 AS one;
+DECLARE e BINARY CURSOR FOR SELECT 1 AS one;
+FETCH c;
+--> 1
+FETCH d;
+--> 1
+SELECT name, is_holdable, is_binary FROM pg_cursors ORDER BY 1;
+--> c|f|f
+--> d|f|f
+--> e|f|t
+ROLLBACK;
+BEGIN;
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR WITH x AS (INSERT INTO t VALUES (11, 'x') RETURNING id) SELECT * FROM x;
+--> ERROR 0A000: DECLARE CURSOR must not contain data-modifying statements in WITH
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t FOR UPDATE;
+--> ERROR 0A000: DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported
+ROLLBACK;
+BEGIN;
+DECLARE c SCROLL CURSOR FOR SELECT * FROM t FOR UPDATE;
+--> ERROR 0A000: DECLARE SCROLL CURSOR ... FOR UPDATE is not supported
+ROLLBACK;
+BEGIN;
+DECLARE c INSENSITIVE CURSOR FOR SELECT * FROM t FOR UPDATE;
+--> ERROR 42P11: DECLARE INSENSITIVE CURSOR ... FOR UPDATE is not valid
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT * INTO x FROM t;
+--> ERROR 42601: SELECT ... INTO is not allowed here
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT nme FROM t;
+--> ERROR 42703: column "nme" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT 1 / (id - 3) AS q FROM t ORDER BY id;
+FETCH 2 FROM c;
+--> 0
+--> -1
+FETCH 1 FROM c;
+--> ERROR 22012: division by zero
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id > 1 ORDER BY id;
+UPDATE t SET id = id + 10;
+FETCH ALL FROM c;
+--> 2
+--> 3
+--> 4
+--> 5
+FETCH BACKWARD 2 FROM c;
+--> 5
+--> 4
+DECLARE d CURSOR FOR SELECT id FROM t ORDER BY id;
+DELETE FROM t;
+FETCH 2 FROM d;
+--> 11
+--> 12
+ROLLBACK;
+BEGIN;
+DECLARE next CURSOR FOR SELECT 1 AS n;
+FETCH next;
+--> 1
+FETCH NEXT FROM next;
+FETCH FORWARD FROM next;
+COMMIT;
+BEGIN;
+DECLARE "My Cur" CURSOR FOR SELECT 1 AS n;
+FETCH "My Cur";
+--> 1
+CLOSE "My Cur";
+COMMIT;
+EXPLAIN (COSTS OFF) DECLARE c CURSOR FOR SELECT * FROM t WHERE id = 1;
+--> Index Scan using t_pkey on t
+-->   Index Cond: (id = 1)
+BEGIN;
+DECLARE c CURSOR FOR SELECT 1 AS a, 'x' AS b, NULL AS c, now() IS NOT NULL AS d WHERE false;
+FETCH ALL c;
+COMMIT;
+SELECT 1 AS fetch, 2 AS cursor, 3 AS move, 4 AS close, 5 AS declare;
+--> 1|2|3|4|5
+BEGIN;
+DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id FOR UPDATE;
+FETCH 2 FROM c;
+--> 1
+--> 2
+UPDATE t SET name = 'changed' WHERE CURRENT OF c;
+SELECT * FROM t ORDER BY id;
+--> 1|n1
+--> 2|changed
+--> 3|n3
+--> 4|n4
+--> 5|n5
+DELETE FROM t WHERE CURRENT OF c;
+FETCH 1 FROM c;
+--> 3
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--> 3
+SELECT * FROM t ORDER BY id;
+--> 1|n1
+--> 4|n4
+--> 5|n5
+DELETE FROM t WHERE CURRENT OF nope;
+--> ERROR 34000: cursor "nope" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id;
+UPDATE t SET name = 'x' WHERE CURRENT OF c;
+--> ERROR 24000: cursor "c" is not positioned on a row
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT count(*) FROM t;
+FETCH c;
+--> 5
+UPDATE t SET name = 'x' WHERE CURRENT OF c;
+--> ERROR 24000: cursor "c" is not a simply updatable scan of table "t"
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM t;
+FETCH c;
+--> 1|n1
+UPDATE t SET name = 'x' WHERE CURRENT OF c RETURNING *;
+--> 1|x
+ROLLBACK;
+DROP TABLE t;
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER);
+CREATE TABLE u (id INTEGER PRIMARY KEY, t_id INTEGER, note TEXT);
+INSERT INTO t SELECT i, 'n' || i, i * 10 FROM generate_series(1, 6) i;
+INSERT INTO u SELECT i, i, 'u' || i FROM generate_series(1, 4) i;
+BEGIN;
+INSERT INTO t VALUES (7, 'new', 70);
+DECLARE h CURSOR WITH HOLD FOR SELECT id, name FROM t ORDER BY id DESC;
+DECLARE w CURSOR FOR SELECT id FROM t ORDER BY id;
+FETCH 2 FROM h;
+--> 7|new
+--> 6|n6
+FETCH 1 FROM w;
+--> 1
+SELECT name, is_holdable, is_scrollable FROM pg_cursors ORDER BY name;
+--> h|t|t
+--> w|f|t
+COMMIT;
+SELECT name, is_holdable, is_scrollable FROM pg_cursors ORDER BY name;
+--> h|t|t
+DELETE FROM t WHERE id = 5;
+FETCH 2 FROM h;
+--> 5|n5
+--> 4|n4
+FETCH PRIOR FROM h;
+--> 5|n5
+FETCH ALL FROM h;
+--> 4|n4
+--> 3|n3
+--> 2|n2
+--> 1|n1
+FETCH LAST FROM h;
+--> 1|n1
+BEGIN;
+FETCH FIRST FROM h;
+--> 7|new
+CLOSE h;
+ROLLBACK;
+FETCH h;
+--> ERROR 34000: cursor "h" does not exist
+BEGIN;
+DECLARE h CURSOR WITH HOLD FOR SELECT 1;
+ROLLBACK;
+FETCH h;
+--> ERROR 34000: cursor "h" does not exist
+BEGIN;
+DECLARE a CURSOR FOR SELECT id FROM t ORDER BY id;
+SAVEPOINT s;
+DECLARE b CURSOR FOR SELECT id FROM t ORDER BY id;
+FETCH 2 FROM a;
+--> 1
+--> 2
+FETCH 2 FROM b;
+--> 1
+--> 2
+ROLLBACK TO s;
+FETCH 2 FROM a;
+--> 3
+--> 4
+FETCH 2 FROM b;
+--> ERROR 34000: cursor "b" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE a CURSOR FOR SELECT id FROM t ORDER BY id;
+SAVEPOINT s;
+CLOSE a;
+ROLLBACK TO s;
+FETCH a;
+--> ERROR 34000: cursor "a" does not exist
+ROLLBACK;
+BEGIN;
+SAVEPOINT s;
+DECLARE b CURSOR FOR SELECT id FROM t ORDER BY id;
+RELEASE s;
+FETCH 2 FROM b;
+--> 1
+--> 2
+COMMIT;
+BEGIN;
+DECLARE e CURSOR FOR SELECT 10 / (3 - i) AS q FROM generate_series(1, 5) i;
+FETCH 2 FROM e;
+--> 5
+--> 10
+SAVEPOINT s;
+FETCH 1 FROM e;
+--> ERROR 22012: division by zero
+ROLLBACK TO s;
+FETCH 1 FROM e;
+--> ERROR 55000: portal "e" cannot be run
+ROLLBACK;
+SELECT count(*) FROM pg_cursors;
+--> 0
+BEGIN;
+DECLARE j CURSOR FOR SELECT t.id, u.note FROM t JOIN u ON u.t_id = t.id ORDER BY t.id FOR UPDATE;
+FETCH 2 FROM j;
+--> 1|u1
+--> 2|u2
+UPDATE t SET n = -1 WHERE CURRENT OF j RETURNING *;
+--> 2|n2|-1
+UPDATE u SET note = 'x' WHERE CURRENT OF j RETURNING *;
+--> 2|2|x
+ROLLBACK;
+BEGIN;
+DECLARE j CURSOR FOR SELECT x.id FROM t x JOIN u ON u.t_id = x.id ORDER BY x.id FOR UPDATE OF x;
+FETCH 2 FROM j;
+--> 1
+--> 2
+UPDATE t AS q SET n = -1 WHERE CURRENT OF j RETURNING *;
+--> 2|n2|-1
+UPDATE u SET note = 'x' WHERE CURRENT OF j RETURNING *;
+--> ERROR 24000: cursor "j" does not have a FOR UPDATE/SHARE reference to table "u"
+ROLLBACK;
+BEGIN;
+DECLARE j CURSOR FOR SELECT a.id FROM t a JOIN t b ON a.id = b.id FOR UPDATE;
+FETCH 2 FROM j;
+--> 1
+--> 2
+UPDATE t SET n = -1 WHERE CURRENT OF j RETURNING *;
+--> ERROR 24000: cursor "j" has multiple FOR UPDATE/SHARE references to table "t"
+ROLLBACK;
+BEGIN;
+DECLARE j CURSOR FOR SELECT t.id FROM t LEFT JOIN u ON u.t_id = t.id WHERE t.id = 6 FOR UPDATE OF t;
+FETCH 1 FROM j;
+--> 6
+DELETE FROM t WHERE CURRENT OF j RETURNING *;
+--> 6|n6|60
+FETCH 1 FROM j;
+DELETE FROM t WHERE CURRENT OF j;
+--> ERROR 24000: cursor "j" is not positioned on a row
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR SELECT n FROM t GROUP BY n ORDER BY n;
+FETCH g;
+--> 10
+DELETE FROM t WHERE CURRENT OF g;
+--> ERROR 24000: cursor "g" is not a simply updatable scan of table "t"
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR SELECT DISTINCT id FROM t;
+FETCH g;
+--> 1
+DELETE FROM t WHERE CURRENT OF g;
+--> ERROR 24000: cursor "g" is not a simply updatable scan of table "t"
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR SELECT id FROM u WHERE id > 2;
+FETCH g;
+--> 3
+DELETE FROM t WHERE CURRENT OF g;
+--> ERROR 24000: cursor "g" is not a simply updatable scan of table "t"
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR SELECT id FROM u WHERE id > 2;
+FETCH g;
+--> 3
+DELETE FROM u WHERE CURRENT OF g;
+DELETE FROM u WHERE CURRENT OF g;
+FETCH g;
+--> 4
+UPDATE u SET id = 40 WHERE CURRENT OF g;
+SELECT * FROM u ORDER BY id;
+--> 1|1|u1
+--> 2|2|u2
+--> 40|4|u4
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR WITH t AS (SELECT 1 AS id) SELECT * FROM t;
+FETCH g;
+--> 1
+DELETE FROM t WHERE CURRENT OF g;
+--> ERROR 24000: cursor "g" is not a simply updatable scan of table "t"
+ROLLBACK;
+BEGIN;
+DECLARE g CURSOR FOR SELECT * FROM u;
+FETCH g;
+--> 1|1|u1
+EXPLAIN (COSTS OFF) UPDATE u SET note = '1' WHERE CURRENT OF g;
+--> Update on u
+-->   ->  Tid Scan on u
+-->         TID Cond: CURRENT OF g
+ROLLBACK;
+BEGIN;
+DECLARE x CURSOR FOR SELECT nope FROM t;
+--> ERROR 42703: column "nope" does not exist
+ROLLBACK;
+BEGIN;
+DECLARE x CURSOR FOR SELECT * INTO q FROM t;
+--> ERROR 42601: SELECT ... INTO is not allowed here
+ROLLBACK;
+BEGIN;
+DECLARE x CURSOR FOR VALUES (1, 'a'), (2, 'b');
+FETCH ALL x;
+--> 1|a
+--> 2|b
+ROLLBACK;
+BEGIN;
+DECLARE x CURSOR FOR TABLE u;
+FETCH 1 x;
+--> 1|1|u1
+ROLLBACK;
+BEGIN;
+DECLARE x CURSOR FOR (SELECT id FROM t ORDER BY id LIMIT 2) UNION ALL SELECT 9;
+FETCH ALL x;
+--> 1
+--> 2
+--> 9
+ROLLBACK;
+DROP TABLE t, u;
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+CREATE SEQUENCE s;
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+DECLARE c NO SCROLL CURSOR FOR SELECT id, nextval('s') FROM t ORDER BY id;
+FETCH 1 c;
+--> 1|1
+DELETE FROM t WHERE CURRENT OF c RETURNING *;
+--> 1|a
+FETCH c;
+--> 2|2
+UPDATE t SET name = 'x' WHERE CURRENT OF c RETURNING *;
+--> 2|x
+FETCH 2 c;
+--> 3|3
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR FOR SELECT id, nextval('s') FROM t FOR UPDATE;
+FETCH 1 c;
+--> 1|4
+DELETE FROM t WHERE CURRENT OF c RETURNING *;
+--> 1|a
+FETCH c;
+--> 2|5
+UPDATE t SET name = 'x' WHERE CURRENT OF c RETURNING *;
+--> 2|x
+FETCH 2 c;
+--> 3|6
+ROLLBACK;
+DROP TABLE t;
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+UPDATE t SET name = 'x' WHERE CURRENT OF nope;
+--> ERROR 34000: cursor "nope" does not exist
+DELETE FROM t WHERE CURRENT OF nope;
+--> ERROR 34000: cursor "nope" does not exist
+CREATE TABLE u (id INTEGER);
+INSERT INTO u VALUES (1);
+WITH x AS (DELETE FROM t WHERE CURRENT OF nope RETURNING id) SELECT * FROM x;
+--> ERROR 34000: cursor "nope" does not exist
+CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DECLARE c CURSOR FOR SELECT 1 AS one $$;
+CREATE FUNCTION g() RETURNS void LANGUAGE sql AS $$ CLOSE ALL $$;
+CREATE FUNCTION h() RETURNS void LANGUAGE sql AS $$ MOVE 1 FROM c $$;
+BEGIN;
+SELECT f() IS NULL;
+--> t
+FETCH c;
+--> 1
+SELECT h() IS NULL;
+--> t
+SELECT g() IS NULL;
+--> t
+FETCH c;
+--> ERROR 34000: cursor "c" does not exist
+ROLLBACK;
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY id FOR UPDATE;
+FETCH 2 c;
+--> 1|a
+--> 2|b
+UPDATE t SET name = t.name || u.id FROM u WHERE CURRENT OF c RETURNING *;
+--> 2|b1|1
+DELETE FROM t USING u WHERE CURRENT OF c RETURNING *;
+--> 2|b1|1
+WITH x AS (DELETE FROM t WHERE CURRENT OF c RETURNING id) SELECT * FROM x;
+FETCH c;
+--> 3|c
+WITH x AS (DELETE FROM t WHERE CURRENT OF c RETURNING id) SELECT * FROM x;
+--> 3
+ROLLBACK;
+CREATE TABLE p (id INTEGER PRIMARY KEY);
+CREATE TABLE q (id INTEGER REFERENCES p ON DELETE CASCADE);
+INSERT INTO p VALUES (1), (2);
+INSERT INTO q VALUES (1), (2);
+BEGIN;
+DECLARE c CURSOR FOR SELECT p.id, q.id FROM q RIGHT JOIN p ON p.id = q.id + 1 ORDER BY p.id FOR UPDATE OF p;
+FETCH c;
+--> 1|NULL
+DELETE FROM p WHERE CURRENT OF c;
+SELECT * FROM q;
+--> 2
+FETCH c;
+--> 2|1
+DELETE FROM p WHERE CURRENT OF c RETURNING *;
+--> 2
+ROLLBACK;

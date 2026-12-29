@@ -1172,6 +1172,39 @@ pub const ExecuteStmt = struct {
     arguments: []const *const Expr = &.{},
 };
 
+/// DECLARE name CURSOR FOR query.
+pub const DeclareStmt = struct {
+    name: []const u8,
+    query: *const SelectStmt,
+    /// Where the query begins in the text of the statement.
+    query_start: u32 = 0,
+    /// Null if the statement says nothing about it.
+    is_scroll: ?bool = null,
+    is_held: bool = false,
+    is_binary: bool = false,
+    is_insensitive: bool = false,
+};
+
+/// FETCH or MOVE.
+pub const FetchStmt = struct {
+    name: []const u8,
+    /// Whether nobody wants the rows.
+    is_move: bool,
+    step: CursorStep,
+};
+
+/// Where a cursor goes.
+pub const CursorStep = union(enum) {
+    /// By so many rows, all of which are wanted. A negative number goes back, and 0 stays.
+    by: i64,
+    /// The same, for the last one of them.
+    past: i64,
+    /// To the row with this number, from the end if it is negative.
+    to: i64,
+    to_end,
+    to_start,
+};
+
 /// What a session tells others, and what it wants to be told.
 pub const ChannelStmt = union(enum) {
     listen: []const u8,
@@ -2183,6 +2216,10 @@ pub const Stmt = union(enum) {
     reset: ResetStmt,
     discard: Discard,
     channel: ChannelStmt,
+    declare_cursor: DeclareStmt,
+    fetch: FetchStmt,
+    /// Null for all cursors.
+    close_cursor: struct { name: ?[]const u8 },
     prepare: PrepareStmt,
     execute: ExecuteStmt,
     deallocate: DeallocateStmt,
@@ -2199,7 +2236,8 @@ pub const Stmt = union(enum) {
     }
 
     /// The query of CREATE TABLE AS.
-    pub fn queryOfTable(self: *const Stmt) ?*const SelectStmt {
+    pub fn ownQuery(self: *const Stmt) ?*const SelectStmt {
+        if (self.* == .declare_cursor) return self.declare_cursor.query;
         if (self.* != .create_table or self.create_table.view_text.len > 0) return null;
         return self.create_table.as_select;
     }

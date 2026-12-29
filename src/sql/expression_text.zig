@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
+const cursor = @import("cursor.zig");
 const json_path_function = @import("json_path_function.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
@@ -86,6 +87,11 @@ pub const Printer = struct {
                 try out.writeAll(")");
             },
             .binary_op => |binary| switch (binary.op) {
+                .equal => {
+                    const name = cursor.nameIn(binary.right) orelse
+                        return self.operator(binary.left, binary.op.sign(), binary.right);
+                    try out.print("CURRENT OF {s}", .{name});
+                },
                 .@"and", .@"or" => {
                     try out.writeAll("(");
                     try self.chain(expr, binary.op);

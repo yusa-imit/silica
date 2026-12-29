@@ -317,8 +317,10 @@ client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 **LISTEN and NOTIFY** wake other clients when something has happened, also those that send nothing. See
 [LISTEN and NOTIFY](SQL_REFERENCE.md#listen-and-notify).
 
+**Cursors** give a large result a few rows at a time: `DECLARE`, `FETCH` and what the drivers make of them, such as
+`conn.cursor("name")` in psycopg. See [Cursors](SQL_REFERENCE.md#cursors).
+
 **Not there yet:**
-- `DECLARE CURSOR`.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.
 
 ## A Database of PostgreSQL
