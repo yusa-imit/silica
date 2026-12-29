@@ -3499,17 +3499,16 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         assert(ops.target_scan == null);
-        const op: *TargetScanOp = try .create(self, scan, condition, ops.outer_row);
+        const wanted: WantedRows = .{
+            .name = scan.name(),
+            .condition = condition,
+            .outer = ops.outer_row,
+            .hint = ops.hint,
+        };
+        const op: *TargetScanOp = try .create(self, scan, &wanted);
         ops.target_scan = op;
         const rows = if (self.explanation) |explanation|
-            try explain_plan.scanTarget(
-                explanation,
-                op.iterator(),
-                scan,
-                &op.table,
-                condition,
-                ops.outer_row,
-            )
+            try explain_plan.scanTarget(explanation, op.iterator(), scan, &op.table, &wanted)
         else
             op.iterator();
         if (!try self.hasPolicies(scan)) return rows;
@@ -4284,9 +4283,16 @@ pub const Database = struct {
     }
 
     pub fn indexableScan(node: *const PlanNode) ?PlanNode.Scan {
+        const scan = joinableScan(node) orelse return null;
+        // `buildTargetScan` looks for an index of its own.
+        return if (scan.command == null) scan else null;
+    }
+
+    /// A scan of a table in which a join can look for rows through an index.
+    pub fn joinableScan(node: *const PlanNode) ?PlanNode.Scan {
         if (node.* != .scan) return null;
         // A WITH query can have the name of a table, but it has none of its indexes.
-        if (node.scan.is_cte or node.scan.command != null) return null;
+        if (node.scan.is_cte) return null;
         // A sample is a part of the rows, and an index would find the others too.
         return if (node.scan.tablesample == null) node.scan else null;
     }
@@ -6690,20 +6696,16 @@ pub const Database = struct {
             self.cursor = Cursor.init(db.allocator, &self.tree);
         }
 
-        /// Like `init`, but rows that do not fulfil `condition` can be left out. It has the names
-        /// of the columns of the table, which it calls `name`.
+        /// Like `init`, but rows that are not wanted can be left out.
         pub fn initFor(
             self: *RowScan,
             db: *Database,
             table: *const catalog_mod.TableInfo,
-            name: []const u8,
-            condition: ?*const ast_mod.Expr,
-            /// The row around those of the table.
-            outer: ?*const Row,
+            wanted: *const WantedRows,
         ) EngineError!void {
             try self.init(db, table);
             errdefer self.deinit();
-            self.row_keys = try db.indexedRowKeys(table, name, condition orelse return, outer);
+            self.row_keys = try db.indexedRowKeys(table, wanted);
         }
 
         pub fn deinit(self: *RowScan) void {
@@ -6761,23 +6763,50 @@ pub const Database = struct {
         }
     };
 
-    /// The rows that a condition can be true for, if an index of the table finds them. The caller
-    /// owns the keys.
+    /// Which rows of a table a statement can use. The others can be left out.
+    pub const WantedRows = struct {
+        /// What the condition calls the table.
+        name: []const u8 = "",
+        condition: ?*const ast_mod.Expr = null,
+        /// The row around those of the table.
+        outer: ?*const Row = null,
+        hint: ?*Hint = null,
+
+        pub fn read(
+            self: *const WantedRows,
+            db: *Database,
+            arena: *AstArena,
+            table: *const TableInfo,
+        ) EngineError!index_lookup.Condition {
+            const condition = self.condition;
+            var parts: index_lookup.Condition =
+                try .read(db, arena, table, self.name, condition, self.outer);
+            parts.listed = try Hint.columnsOf(self.hint, arena.allocator(), table, self.name);
+            return parts;
+        }
+
+        pub fn isAll(self: *const WantedRows) bool {
+            return self.condition == null and self.hint == null;
+        }
+    };
+
+    /// The rows that are wanted, if an index of the table finds them. The caller owns the keys.
     fn indexedRowKeys(
         self: *Database,
         table: *const catalog_mod.TableInfo,
-        name: []const u8,
-        condition: *const ast_mod.Expr,
-        outer: ?*const Row,
+        wanted: *const WantedRows,
     ) EngineError!?[][]u8 {
+        if (wanted.isAll()) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        var parts: index_lookup.Condition = try .read(self, &arena, table, name, condition, outer);
+        var parts = try wanted.read(self, &arena, table);
         const search = switch (try self.wayTo(&parts)) {
             .all => return null,
             .search => |search| search,
             .places => |places| return try self.dupeKeys(places),
         };
+        const count = search.listed_count;
+        Hint.noteSearch(wanted.hint, table, wanted.name, search.index, count, search.row_count);
         return table_index.readRowKeys(
             self.allocator,
             self.pages,

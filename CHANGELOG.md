@@ -357,6 +357,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`WHERE u.id = 7` read the whole table**, and `WHERE id = 7` only its row. The name of the table, which an ORM
   writes before each column, kept a condition from the index, also in UPDATE, DELETE and joins. So did a cast, as in
   `day = '2024-01-02'::date`, and a parameter that is a date, a time or a UUID.
+- **MERGE compared every row of the source with every row of the target**, which took minutes for tables of ten
+  thousand rows. It joins them now, as a SELECT does: each table is read once, or an index of the target finds the
+  partners of a few rows. The source can be a JOIN, and it cannot read the target, which failed without a reason.
+- **`UPDATE ... FROM (VALUES ...)` and `DELETE ... USING` read the whole table** though an index of it finds the rows.
+  Many ORMs change several rows at once that way.
 - **`WHERE user_id = 5 AND deleted_at IS NULL` read the whole table**, though `user_id` has an index. A SELECT used one
   only if the condition was the one equality, or if the index had two of its columns. One equality of an AND is
   enough now, and a PRIMARY KEY or UNIQUE that the condition names in full comes before other indexes.

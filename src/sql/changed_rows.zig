@@ -95,11 +95,15 @@ pub const ChangedRows = struct {
         if (is_joined) self.join = try .open(db, source);
         errdefer if (self.join) |*join| join.close();
         const condition = target.onTable(self.predicate);
-        const name = if (condition == null) "" else source.plan.filter.input.scan.name();
-        try self.scan.initFor(db, &target.table, name, condition, target.scope);
+        const wanted: Database.WantedRows = .{
+            .name = if (condition == null) "" else source.plan.filter.input.scan.name(),
+            .condition = condition,
+            .outer = target.scope,
+        };
+        try self.scan.initFor(db, &target.table, &wanted);
         if (is_joined) return;
         if (db.explanation) |explanation| {
-            self.watches = try explain_plan.target(explanation, target, source.plan, condition);
+            self.watches = try explain_plan.target(explanation, target, source.plan, &wanted);
         }
     }
 
@@ -169,7 +173,7 @@ pub const ChangedRows = struct {
 };
 
 /// The rows of the target with their partners.
-const Join = struct {
+pub const Join = struct {
     db: *Database,
     rows: RowIterator,
     ops: *engine.OperatorChain,
@@ -177,8 +181,10 @@ const Join = struct {
     row: ?Row = null,
     /// The columns, once there is a row that RETURNING reads.
     names: ?[]const []const u8 = null,
+    /// Where the key is in each row.
+    key_place: ?usize = null,
 
-    fn open(db: *Database, source: ChangedRows.Source) EngineError!Join {
+    pub fn open(db: *Database, source: ChangedRows.Source) EngineError!Join {
         const ops = try db.allocator.create(engine.OperatorChain);
         ops.* = .{ .common = source.ops.common, .outer_row = source.ops.outer_row };
         errdefer ops.deinit(db.allocator);
@@ -186,7 +192,7 @@ const Join = struct {
         return .{ .db = db, .rows = try db.openQuery(plan, ops), .ops = ops };
     }
 
-    fn close(self: *Join) void {
+    pub fn close(self: *Join) void {
         if (self.row) |*row| row.deinit();
         self.rows.close();
         self.ops.deinit(self.db.allocator);
@@ -194,20 +200,27 @@ const Join = struct {
 
     /// The key of the row of the target in the next row.
     fn next(self: *Join) EngineError!?[]const u8 {
+        const row = try self.nextRow() orelse return null;
+        return row.values[self.key_place.?].blob;
+    }
+
+    /// The result is valid until the next call.
+    pub fn nextRow(self: *Join) EngineError!?*const Row {
         if (self.row) |*row| row.deinit();
         self.row = null;
         self.row = self.rows.next() catch |err| return engine.rowError(err);
-        const row = self.row orelse return null;
-        return row.values[keyPlace(&row)].blob;
+        const row = if (self.row) |*row| row else return null;
+        if (self.key_place == null) self.key_place = findKey(row);
+        return row;
     }
 
     /// The scan of the target gives its columns, the hidden ones if they are asked for, and the
     /// key behind them.
-    fn keyPlace(row: *const Row) usize {
+    fn findKey(row: *const Row) usize {
         for (row.columns, 0..) |column, i| {
             if (std.mem.eql(u8, executor.bareName(column), select_plan.row_key)) return i;
         }
-        unreachable; // SAFETY: `select_plan.planBeside` puts it there, and joins keep all columns.
+        unreachable; // SAFETY: `planTargetScan` puts it there, and joins keep all columns.
     }
 
     /// `new_values` has one for each column of the target, the hidden ones with them.
@@ -221,7 +234,7 @@ const Join = struct {
         };
         self.names = names;
         const values = try gpa.alloc(Value, row.values.len);
-        const end = keyPlace(row);
+        const end = self.key_place.?;
         const start = end - new_values.len;
         for (values, row.values, 0..) |*to, from, i| {
             to.* = if (i >= start and i < end) new_values[i - start] else try from.dupe(gpa);
@@ -240,12 +253,11 @@ pub const TargetScanOp = struct {
     arena: std.heap.ArenaAllocator,
     scan: RowScan,
 
-    /// Rows that `condition` does not take can be left out. The caller calls `destroy`.
+    /// Rows that are not wanted can be left out. The caller calls `destroy`.
     pub fn create(
         db: *Database,
         plan: PlanNode.Scan,
-        condition: ?*const Expr,
-        outer: ?*const Row,
+        wanted: *const Database.WantedRows,
     ) EngineError!*TargetScanOp {
         const gpa = db.allocator;
         const self = try gpa.create(TargetScanOp);
@@ -267,7 +279,7 @@ pub const TargetScanOp = struct {
             name.* = try executor.qualifiedName(arena, plan.name(), column.column);
         }
         self.names = names;
-        try self.scan.initFor(db, &self.table, plan.name(), condition, outer);
+        try self.scan.initFor(db, &self.table, wanted);
         return self;
     }
 

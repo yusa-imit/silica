@@ -340,13 +340,15 @@ pub const Explanation = struct {
         return own;
     }
 
-    /// Lets the rows of an operator count for the node that it had the first time.
-    pub fn again(self: *Explanation, rows: RowIterator, kind: Kind) Allocator.Error!RowIterator {
+    /// Lets the rows of an operator count for the node that it had the first time. `kind` is null
+    /// if the operator can have another one now.
+    pub fn again(self: *Explanation, rows: RowIterator, kind: ?Kind) Allocator.Error!RowIterator {
         const nodes = self.part.nodes.items;
         const place = self.next_node;
         self.next_node += 1;
         self.next_stage = 1;
-        if (place >= nodes.len or nodes[place].kind != kind) return rows;
+        if (place >= nodes.len) return rows;
+        if (kind) |own| if (nodes[place].kind != own) return rows;
         if (nodes[place].stages.items.len == 0) return rows;
         return self.traceInto(rows, &nodes[place].stages.items[0].counts);
     }

@@ -336,31 +336,31 @@ test "EXPLAIN of changes" {
         .{
             "UPDATE users SET name = 'x' FROM posts p WHERE p.user_id = users.id AND p.id = 6",
             \\Update on users
-            \\  ->  Hash Join
-            \\        Hash Cond: (p.user_id = users.id)
-            \\        ->  Seq Scan on users
+            \\  ->  Nested Loop
             \\        ->  Index Scan using posts_pkey on posts p
             \\              Index Cond: (id = 6)
+            \\        ->  Index Scan using users_pkey on users
+            \\              Index Cond: (id = p.user_id)
             ,
         },
         .{
             "DELETE FROM posts p USING users u WHERE p.user_id = u.id AND u.id = 6",
             \\Delete on posts p
-            \\  ->  Hash Join
-            \\        Hash Cond: (p.user_id = u.id)
-            \\        ->  Seq Scan on posts p
+            \\  ->  Nested Loop
             \\        ->  Index Scan using users_pkey on users u
             \\              Index Cond: (id = 6)
+            \\        ->  Index Scan using posts_user on posts p
+            \\              Index Cond: (user_id = u.id)
             ,
         },
         .{
             "UPDATE users SET age = v.age FROM (VALUES (1, 20), (2, 30)) v (id, age) WHERE " ++
                 "users.id = v.id",
             \\Update on users
-            \\  ->  Hash Join
-            \\        Hash Cond: (users.id = v.id)
-            \\        ->  Seq Scan on users
+            \\  ->  Nested Loop
             \\        ->  Values Scan on "*VALUES*"
+            \\        ->  Index Scan using users_pkey on users
+            \\              Index Cond: (id = v.id)
             ,
         },
         .{
@@ -368,9 +368,9 @@ test "EXPLAIN of changes" {
                 "MATCHED THEN INSERT VALUES (p.id)",
             \\Merge on users u
             \\  ->  Nested Loop Left Join
-            \\        Join Filter: (u.id = p.id)
             \\        ->  Seq Scan on posts p
-            \\        ->  Seq Scan on users u
+            \\        ->  Index Scan using users_pkey on users u
+            \\              Index Cond: (id = p.id)
             ,
         },
         .{
@@ -504,20 +504,22 @@ test "what EXPLAIN ANALYZE counts" {
                 "u.id = p.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (p.id)",
             \\Merge on users u (actual rows=0 loops=1)
             \\  ->  Nested Loop Left Join (actual rows=4 loops=1)
-            \\        Join Filter: (u.id = p.id)
             \\        ->  Subquery Scan on p (actual rows=4 loops=1)
             \\              ->  Index Scan using posts_pkey on posts (actual rows=4 loops=1)
             \\                    Index Cond: ((id >= 299) AND (id <= 302))
-            \\        ->  Seq Scan on users u (actual rows=301 loops=1)
+            \\        ->  Index Scan using users_pkey on users u (actual rows=2 loops=1)
+            \\              Index Cond: (id = p.id)
             ,
         },
         .{
             "MERGE INTO users u USING (VALUES (1), (2)) v (id) ON u.id = v.id WHEN MATCHED " ++
                 "THEN DO NOTHING WHEN NOT MATCHED BY SOURCE AND u.age = 3 THEN DELETE",
             \\Merge on users u (actual rows=0 loops=1)
-            \\  ->  Nested Loop Right Join (actual rows=301 loops=1)
-            \\        Join Filter: (u.id = v.id)
-            \\        ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+            \\  ->  Append
+            \\        ->  Nested Loop (actual rows=2 loops=1)
+            \\              ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+            \\              ->  Index Scan using users_pkey on users u (actual rows=2 loops=1)
+            \\                    Index Cond: (id = v.id)
             \\        ->  Seq Scan on users u (actual rows=301 loops=1)
             ,
         },

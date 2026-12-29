@@ -253,7 +253,7 @@ fn hasIndexOf(db: *Database, node: *const PlanNode, expr: *const Expr) EngineErr
             return canLeaveOut(join, .left) and try hasIndexOf(db, join.right, expr);
         },
         .scan => {
-            const scan = Database.indexableScan(node) orelse return false;
+            const scan = Database.joinableScan(node) orelse return false;
             // It has fewer columns than the rows that are found.
             if (scan.index_only) return false;
             const column = inner.column_ref;
@@ -279,11 +279,11 @@ pub fn guessRowCount(
     ops: *const OperatorChain,
 ) EngineError!f64 {
     return switch (node.*) {
-        .scan => |scan| if (Database.indexableScan(node) == null)
+        .scan => |scan| if (Database.joinableScan(node) == null)
             std.math.inf(f64)
         else
             try db.guessScannedCount(scan, null, ops),
-        .filter => |filter| if (Database.indexableScan(filter.input)) |scan|
+        .filter => |filter| if (Database.joinableScan(filter.input)) |scan|
             try db.guessScannedCount(scan, filter.predicate, ops)
         else
             try guessRowCount(db, filter.input, ops),

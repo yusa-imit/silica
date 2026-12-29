@@ -264,6 +264,37 @@ pub fn planBeside(
     command: ast.PolicyCommand,
     beside: ast.JoinedTables,
 ) PlanError!*const PlanNode {
+    const first = try planTargetScan(planner, target, command);
+    return planJoin(planner, first, .{
+        .join_type = .cross,
+        .table = if (beside.joins.len == 0)
+            beside.first
+        else
+            try planner.arena.create(ast.TableRef, .{ .joined = beside }),
+    }, 0);
+}
+
+/// The rows of the target of a MERGE with their partners in the source, and those of the source
+/// without one if a clause is for them.
+pub fn planMerged(planner: *Planner, stmt: *const ast.MergeStmt) PlanError!*const PlanNode {
+    const target: planner_mod.LogicalPlan.Target =
+        .{ .table = stmt.target, .alias = stmt.target_alias, .is_joined = true };
+    const keeps_source = for (stmt.when_clauses) |*clause| {
+        if (clause.condition == .not_matched) break true;
+    } else false;
+    return planJoin(planner, try planTargetScan(planner, target, .select), .{
+        .join_type = if (keeps_source) .right else .inner,
+        .table = stmt.source,
+        .on_condition = stmt.on,
+    }, 0);
+}
+
+/// The columns of the target with the hidden ones, if the statement names them, and the key.
+fn planTargetScan(
+    planner: *Planner,
+    target: planner_mod.LogicalPlan.Target,
+    command: ast.PolicyCommand,
+) PlanError!*const PlanNode {
     const table = targetRef(target.table, target.alias);
     var scan = (try planner.planTableRef(&table)).scan;
     const key = [_]ColumnRef{.{
@@ -275,13 +306,7 @@ pub fn planBeside(
     const gpa = planner.arena.allocator();
     scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ scan.columns, &key });
     scan.command = command;
-    return planJoin(planner, try planner.createNode(.{ .scan = scan }), .{
-        .join_type = .cross,
-        .table = if (beside.joins.len == 0)
-            beside.first
-        else
-            try planner.arena.create(ast.TableRef, .{ .joined = beside }),
-    }, 0);
+    return planner.createNode(.{ .scan = scan });
 }
 
 /// `items` with columns in the place of each `*`. `rows` is what the statement reads.
