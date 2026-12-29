@@ -391,3 +391,7 @@ test "parts of arrays, and arrays with more than one dimension" {
 test "parts of a JSONB" {
     try expectAnswers("json_part");
 }
+
+test "the values of variables in PL/pgSQL" {
+    try expectAnswers("plpgsql_value");
+}

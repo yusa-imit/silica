@@ -282,6 +282,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- A function in PL/pgSQL kept all values that its variables had until it ended. A loop that put 5,000 elements into an
+  array took 590 MB, and 100,000 elements would not have fit into any memory. Now 100,000 take a few megabytes.
+- `OLD.name := 'x'` in a trigger for INSERT, where there is no OLD, ended the server.
 - A chain of `<<`, `>>`, `%` or `<->`, such as `1 << 1 << 1 ...`, took twice the time for each operator, so 40 of them
   kept the server busy for hours, and nobody could stop the statement. `~~~1` and `(ROW(1, (ROW ...).f2)).f2` did too.
 - `ORDER BY day RANGE BETWEEN '7 days' PRECEDING AND CURRENT ROW` was an error, as was a parameter in this place. Only

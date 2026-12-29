@@ -685,7 +685,17 @@ const Record = struct {
 };
 
 /// What a variable has.
-const Slot = union(enum) { plain: Value, record: Record };
+const Slot = union(enum) {
+    plain: Value,
+    record: Record,
+
+    fn free(self: Slot, gpa: Allocator) void {
+        switch (self) {
+            .plain => |plain| plain.free(gpa),
+            .record => |record| (Value{ .array = record.values }).free(gpa),
+        }
+    }
+};
 
 /// Where the statements go on after one of them.
 const Next = union(enum) {
@@ -730,9 +740,12 @@ const Run = struct {
     /// Where the rows of a function go that gives any number of them.
     rows: ?*function_rows.Rows = null,
     rights: Rights,
-    /// For the values of the variables. They go with the call.
+    /// For what the call needs until its end.
     arena_state: std.heap.ArenaAllocator,
     gpa: Allocator,
+    /// For the values of the variables. One is freed as soon as its variable gets another, because
+    /// a loop can give it millions.
+    owner: Allocator,
     /// For what one statement needs.
     scratch: std.heap.ArenaAllocator,
     slots: []Slot,
@@ -780,6 +793,7 @@ const Run = struct {
             .rights = rights,
             .arena_state = .init(db.allocator),
             .gpa = undefined,
+            .owner = db.allocator,
             .scratch = .init(db.allocator),
             .slots = undefined,
             // A function that is not VOLATILE sees what the statement sees.
@@ -804,6 +818,7 @@ const Run = struct {
         if (self.outer == .transaction) self.outer.transaction = pages.transaction_count;
         pages.source = self.outer;
         self.scratch.deinit();
+        for (self.slots) |slot| slot.free(self.owner);
         self.arena_state.deinit();
     }
 
@@ -827,7 +842,7 @@ const Run = struct {
                 .tg_argv => {
                     const list = try self.gpa.alloc(Value, own.arguments.len);
                     for (list, own.arguments) |*to, argument| to.* = .{ .text = argument };
-                    self.slots[place] = .{ .plain = .{ .array = list } };
+                    try self.keep(place, .{ .array = list });
                     continue;
                 },
                 .tg_name => own.name,
@@ -846,7 +861,7 @@ const Run = struct {
                 .tg_table_name, .tg_relname => schema.ownName(event.table),
                 .tg_table_schema => schema.split(event.table).schema,
             };
-            self.slots[place] = .{ .plain = .{ .text = text } };
+            try self.keep(place, .{ .text = text });
         }
     }
 
@@ -858,10 +873,11 @@ const Run = struct {
         }
         const values = given orelse return .{ .shape = try self.shapeOf(columns) };
         // A row from before ALTER TABLE ADD COLUMN is shorter.
-        const own = try self.gpa.alloc(Value, columns.len);
+        const own = try self.owner.alloc(Value, columns.len);
         @memset(own, .null_value);
+        errdefer (Value{ .array = own }).free(self.owner);
         for (own[0..@min(own.len, values.len)], values[0..@min(own.len, values.len)]) |*to, from| {
-            to.* = try from.dupe(self.gpa);
+            to.* = try from.dupe(self.owner);
         }
         return .{ .shape = try self.shapeOf(columns), .values = own };
     }
@@ -886,8 +902,16 @@ const Run = struct {
         return @intCast(shapes.items.len - 1);
     }
 
-    fn keep(self: *Run, slot: *Slot, value: Value) Allocator.Error!void {
-        slot.* = .{ .plain = try value.dupe(self.gpa) };
+    /// Gives a variable a copy of the value.
+    fn keep(self: *Run, place: usize, value: Value) Allocator.Error!void {
+        // The value can be a part of the one that the variable has.
+        self.replace(place, .{ .plain = try value.dupe(self.owner) });
+    }
+
+    /// Gives a variable a value that belongs to `owner`.
+    fn replace(self: *Run, place: usize, slot: Slot) void {
+        self.slots[place].free(self.owner);
+        self.slots[place] = slot;
     }
 
     // ── Statements ──
@@ -896,7 +920,7 @@ const Run = struct {
     fn body(self: *Run, arguments: []const Value) EngineError!void {
         const given = &self.compiled.given;
         assert(arguments.len == given.inputs.len);
-        for (arguments, given.inputs) |value, place| try self.keep(&self.slots[place], value);
+        for (arguments, given.inputs) |value, place| try self.keep(place, value);
         if (self.compiled.is_sql) {
             return self.allStatements() catch |err| return self.fail(err);
         }
@@ -1215,10 +1239,10 @@ const Run = struct {
     fn blockInside(self: *Run, own: *const tree.Block) EngineError!Next {
         for (own.variables) |place| {
             const variable = &self.compiled.body.variables[place];
-            self.slots[place] = switch (self.compiled.known[place]) {
+            self.replace(place, switch (self.compiled.known[place]) {
                 .plain => .{ .plain = .null_value },
                 .record => .{ .record = .{} },
-            };
+            });
             const initial = variable.initial orelse continue;
             _ = self.scratch.reset(.retain_capacity);
             try self.store(place, try self.eval(initial));
@@ -1245,7 +1269,8 @@ const Run = struct {
         const next = self.blockInside(own) catch |err| {
             self.rights.ending = ending;
             const failed = self.fail(err);
-            const caught = try self.gpa.create(Caught);
+            const caught = try self.owner.create(Caught);
+            defer self.owner.destroy(caught);
             caught.* = .{ .err = failed, .detail = db.detail };
             const why = caught.detail.failure(failed);
             const handler = handlerOf(handlers, failed, why.sqlstate) orelse {
@@ -1258,8 +1283,8 @@ const Run = struct {
             point.end(db);
             db.detail = .{};
             const state: Value = .{ .text = why.sqlstate };
-            try self.keep(&self.slots[handlers.state], state);
-            try self.keep(&self.slots[handlers.message], .{ .text = why.message });
+            try self.keep(handlers.state, state);
+            try self.keep(handlers.message, .{ .text = why.message });
             const outer = self.caught;
             self.caught = caught;
             defer self.caught = outer;
@@ -1492,8 +1517,11 @@ const Run = struct {
                     const text = "FOREACH expression must yield an array";
                     return self.db.refuse("42804", "", text, .{});
                 }
-                const array = (try value.dupe(self.gpa)).array;
-                const list = try self.partsOf(&of.place, array, of.slice);
+                // The statements of the loop can change the array.
+                const copy = try value.dupe(self.owner);
+                defer copy.free(self.owner);
+                const list = try self.partsOf(&of.place, copy.array, of.slice);
+                defer self.owner.free(list);
                 for (list) |element| {
                     try self.assign(&of.place, .{ .plain = element });
                     if (after(try self.statements(own.statements), label)) |next| return next;
@@ -1525,7 +1553,7 @@ const Run = struct {
                 "FOREACH ... SLICE loop variable must be of an array type";
             return self.db.refuse("42804", "", "{s}", .{text});
         }
-        return array_part.partsOf(self.gpa, array, slice) catch |err| engine.evalError(err);
+        return array_part.partsOf(self.owner, array, slice) catch |err| engine.evalError(err);
     }
 
     fn numberLoop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
@@ -1581,10 +1609,8 @@ const Run = struct {
                 const text = "cannot subscript \"{s}\", which is no array";
                 return self.db.refuse("42804", "", text, .{variable.name});
             }
-            const old = self.slots[place.variable].plain;
-            const new = try self.withElement(old, known.plain, place.subscripts, value);
-            self.slots[place.variable] = .{ .plain = new };
-            return;
+            const array = &self.slots[place.variable].plain;
+            return self.changePart(array, known.plain, place.subscripts, value);
         }
         return self.store(place.variable, value);
     }
@@ -1601,13 +1627,12 @@ const Run = struct {
                     return self.db.refuse("22004", "", text, .{variable.name});
                 }
                 const scratch = self.scratch.allocator();
-                try self.keep(&self.slots[place], try convert(self.db, scratch, own, target));
+                try self.keep(place, try convert(self.db, scratch, own, target));
             },
             .record => |own_columns| {
                 const record = try self.recordOf(value);
                 if (record.isNull()) {
-                    self.slots[place] = .{ .record = .{} };
-                    return;
+                    return self.replace(place, .{ .record = .{} });
                 }
                 const columns = own_columns orelse self.compiled.shapes.items[record.shape];
                 try self.storeRow(place, columns, record.values);
@@ -1622,13 +1647,16 @@ const Run = struct {
         columns: []const typing.Column,
         values: []const Value,
     ) EngineError!void {
-        const own = try self.gpa.alloc(Value, columns.len);
+        const own = try self.owner.alloc(Value, columns.len);
+        @memset(own, .null_value);
+        errdefer (Value{ .array = own }).free(self.owner);
+        const scratch = self.scratch.allocator();
         for (own, columns, 0..) |*to, *column, i| {
             const value = if (i < values.len) values[i] else .null_value;
-            to.* = try convert(self.db, self.gpa, value, column.type);
+            to.* = try (try convert(self.db, scratch, value, column.type)).dupe(self.owner);
         }
         const shape = try self.shapeOf(columns);
-        self.slots[place] = .{ .record = .{ .shape = shape, .values = own } };
+        self.replace(place, .{ .record = .{ .shape = shape, .values = own } });
     }
 
     fn assignField(
@@ -1643,17 +1671,20 @@ const Run = struct {
             const text = "\"{s}.{s}\" is not a known variable";
             return self.db.refuse("42601", "", text, .{ variable.name, name });
         }
-        var record = slot.record;
-        if (record.shape == 0) {
-            // The columns of `users%ROWTYPE` are known before it has a row.
-            const columns = self.compiled.known[place.variable].record orelse {
+        if (slot.record.isNull()) {
+            // The columns of `users%ROWTYPE` are known before it has a row, and those of OLD too.
+            const shape = slot.record.shape;
+            const known = if (shape > 0)
+                self.compiled.shapes.items[shape]
+            else
+                self.compiled.known[place.variable].record;
+            const columns = known orelse {
                 const text = "record \"{s}\" is not assigned yet";
                 return self.db.refuse("55000", "", text, .{variable.name});
             };
             try self.storeRow(place.variable, columns, &.{});
-            record = slot.record;
         }
-        const columns = self.compiled.shapes.items[record.shape];
+        const columns = self.compiled.shapes.items[slot.record.shape];
         const index = for (columns, 0..) |*column, i| {
             if (std.ascii.eqlIgnoreCase(column.name, name)) break i;
         } else {
@@ -1661,14 +1692,14 @@ const Run = struct {
             return self.db.refuse("42703", "", text, .{ variable.name, name });
         };
         const target = columns[index].type;
-        const old = record.values[index];
-        const new = if (place.subscripts.len > 0)
-            try self.withElement(old, target, place.subscripts, value)
-        else
-            try convert(self.db, self.gpa, try self.plainOf(value), target);
-        const values = try self.gpa.dupe(Value, record.values);
-        values[index] = new;
-        slot.* = .{ .record = .{ .shape = record.shape, .values = values } };
+        const field = @constCast(&slot.record.values[index]); // The variable owns it.
+        const subscripts = place.subscripts;
+        if (subscripts.len > 0) return self.changePart(field, target, subscripts, value);
+        const scratch = self.scratch.allocator();
+        const new = try convert(self.db, scratch, try self.plainOf(value), target);
+        const own = try new.dupe(self.owner);
+        field.free(self.owner);
+        field.* = own;
     }
 
     /// The value of a slot. It lasts until the next statement.
@@ -1706,26 +1737,23 @@ const Run = struct {
         return .{ .shape = try self.shapeOf(columns), .values = plain.record.values };
     }
 
-    /// The array with another value for an element, or for a slice.
-    fn withElement(
+    /// Changes an element, a slice, or what the keys lead to, in the value of a variable.
+    fn changePart(
         self: *Run,
-        array: Value,
+        held: *Value,
         target: Target,
         subscripts: []const tree.Subscript,
         value: Slot,
-    ) EngineError!Value {
+    ) EngineError!void {
         const scratch = self.scratch.allocator();
         if (target.column_type == .jsonb) {
-            const steps = try scratch.alloc(Value, subscripts.len);
-            for (steps, subscripts) |*step, subscript| {
-                if (subscript.is_slice) {
-                    const text = "jsonb subscript does not support slices";
-                    return self.db.refuse("42804", "", text, .{});
-                }
-                step.* = try (try self.plainValue(subscript.last.?)).dupe(scratch);
-            }
+            const steps = try self.stepsOf(subscripts);
             const new = try convert(self.db, scratch, try self.plainOf(value), target);
-            return json_part.set(self.gpa, array, steps, new) catch |err| engine.evalError(err);
+            const changed = json_part.set(self.owner, held.*, steps, new) catch |err|
+                return engine.evalError(err);
+            held.free(self.owner);
+            held.* = changed;
+            return;
         }
         const places = try scratch.alloc(array_part.Place, subscripts.len);
         for (places, subscripts) |*place, subscript| place.* = .{
@@ -1733,14 +1761,55 @@ const Run = struct {
             .last = if (subscript.last) |last| try self.limitOf(last) else null,
             .is_slice = subscript.is_slice,
         };
-        const own = try self.plainOf(value);
         const wanted = if (array_part.hasSlice(places)) target else target.element();
-        const new = try convert(self.db, scratch, own, wanted);
-        const old: []const Value = if (array == .null_value) &.{} else array.array;
-        const changed = array_part.set(self.gpa, old, places, new) catch |err| {
+        const new = try convert(self.db, scratch, try self.plainOf(value), wanted);
+        if (try self.setElement(held, places, new)) return;
+        const old: []const Value = if (held.* == .null_value) &.{} else held.array;
+        const changed = array_part.set(self.owner, old, places, new) catch |err|
             return engine.evalError(err);
-        };
-        return .{ .array = changed };
+        held.free(self.owner);
+        held.* = .{ .array = changed };
+    }
+
+    /// Changes one element in its place, or adds one, so that a loop over a long array does not
+    /// copy it each time. False if it is something else that has to change.
+    fn setElement(
+        self: *Run,
+        held: *Value,
+        places: []const array_part.Place,
+        new: Value,
+    ) Allocator.Error!bool {
+        if (places.len > 1 or places[0].is_slice or held.* != .array) return false;
+        const elements = @constCast(held.array); // The variable owns them.
+        if (elements.len > 0 and elements[0] == .array) return false;
+        const number = places[0].last.?;
+        if (number < 1 or number > elements.len + 1) return false;
+        const own = try new.dupe(self.owner);
+        errdefer own.free(self.owner);
+        const index: usize = @intCast(number - 1);
+        if (index < elements.len) {
+            elements[index].free(self.owner);
+            elements[index] = own;
+        } else {
+            const longer = try self.owner.realloc(elements, index + 1);
+            longer[index] = own;
+            held.* = .{ .array = longer };
+        }
+        return true;
+    }
+
+    /// The keys and places in a JSONB.
+    fn stepsOf(self: *Run, subscripts: []const tree.Subscript) EngineError![]const Value {
+        const scratch = self.scratch.allocator();
+        const steps = try scratch.alloc(Value, subscripts.len);
+        for (steps, subscripts) |*step, subscript| {
+            if (subscript.is_slice) {
+                const text = "jsonb subscript does not support slices";
+                return self.db.refuse("42804", "", text, .{});
+            }
+            step.* = try self.plainValue(subscript.last.?);
+        }
+        return steps;
     }
 
     fn limitOf(self: *Run, sql: *tree.Sql) EngineError!i64 {
