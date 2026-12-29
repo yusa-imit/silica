@@ -275,6 +275,17 @@ pub fn holdsFor(db: *Database, table: []const u8) EngineError!bool {
     return access.refuse(db, table, text, .{schema.ownName(table)});
 }
 
+/// Whether the user of the session sees only a part of the rows of a table.
+pub fn hidesRows(db: *Database, table: []const u8) EngineError!bool {
+    const has_policies = db.catalog.isRLSEnabled(table) catch |err|
+        return Database.catalogError(err);
+    if (!has_policies) return false;
+    if (try access.Asker.ofRole(db, db.catalog.user.current)) |asker| {
+        return !asker.attributes.bypassrls;
+    }
+    return std.mem.eql(u8, db.config.get("row_security").?, "on");
+}
+
 /// The conditions that the policies of a table put on a statement that writes to it.
 pub fn forWrite(
     db: *Database,

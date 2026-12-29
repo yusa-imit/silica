@@ -1584,7 +1584,11 @@ fn showAllIndexes(
 
     var has_indexes = false;
     for (names) |name| {
-        const table_info = catalog.getTable(name) catch continue;
+        const table_info = catalog.getTable(name) catch |err| {
+            writeRed(stderr, "error");
+            stderr.print(": cannot read table '{s}': {t}\n", .{ name, err }) catch {};
+            continue;
+        };
         defer table_info.deinit(catalog.allocator);
 
         if (table_info.indexes.len == 0) continue;

@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const access_object = @import("access_object.zig");
+const analyze_mod = @import("analyze.zig");
 const ast = @import("ast.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
@@ -145,11 +146,22 @@ pub fn analyze(
     tables: []const ast.MaintainedTable,
     comptime verb: []const u8,
 ) EngineError!void {
-    if (tables.len == 0) return db.analyzeAll(verb);
+    if (tables.len == 0) return analyzeAll(db, verb);
     for (tables) |*table| {
         try checkTable(db, table);
         if (!try access_object.mayMaintain(db, table.name, verb)) continue;
-        try db.analyzeTable(table.name);
+        try analyze_mod.analyze(db, table.name);
+    }
+}
+
+fn analyzeAll(db: *Database, comptime verb: []const u8) EngineError!void {
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const tables = db.catalog.listEntries(arena.allocator(), .table) catch |err|
+        return Database.catalogError(err);
+    for (tables) |*table| {
+        if (!try access_object.mayMaintain(db, table.name, verb)) continue;
+        try analyze_mod.analyze(db, table.name);
     }
 }
 

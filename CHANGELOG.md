@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`pg_stats`** shows what ANALYZE has found out about a column: the share of NULL, how many different values there
+  are, the common ones and the bounds between the others, with the numbers of PostgreSQL. `pg_stat_user_tables`,
+  `pg_stat_user_indexes` and those for all tables, in which the columns that count reads and writes are NULL, and
+  `relpages` and the entries of an index in `pg_class`.
 - **`pg_dump` works with the server**, and so do `pg_dumpall` and `pg_restore`: the first way to make a backup without
   stopping the server. A dump that is loaded into a new file gives the same dump again, and PostgreSQL 16 loads it too.
   All options work but `pg_dump -j`. See [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
@@ -335,6 +339,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **`ANALYZE` kept a copy of every value of the table in memory**, and sorted the bytes of numbers instead of the
+  numbers. Now it looks at 30,000 rows, chosen by chance: with 2,000,000 rows it takes 0.6 seconds. The statistics of a
+  table or a column stayed behind when it got another name, for whoever took the old one.
+- `ANALYZE`, `REINDEX DATABASE`, `REINDEX INDEX` and `.indexes` left out a table that they could not read without a
+  word. Now they say so.
 - `SIGTERM` and Ctrl+C ended the server in the middle of what it did. No commit was lost, but the clients saw a broken
   connection, and the log stayed. Now they get the error 57P01 of PostgreSQL, and the database is closed.
 - **A long statement could take more memory with every row**, although it had given all of it back: a join of

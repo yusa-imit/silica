@@ -67,6 +67,42 @@ pub const information_schema = "information_schema.";
 pub const views = std.StaticStringMap(View).initComptime(own ++
     @import("information_schema.zig").views);
 
+const table_statistics =
+    \\relid, schemaname, relname, seq_scan, last_seq_scan, seq_tup_read, idx_scan, last_idx_scan,
+    \\idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_tup_hot_upd, n_tup_newpage_upd, n_live_tup,
+    \\n_dead_tup, n_mod_since_analyze, n_ins_since_vacuum, last_vacuum, last_autovacuum,
+    \\last_analyze, last_autoanalyze, vacuum_count, autovacuum_count, analyze_count,
+    \\autoanalyze_count
+;
+
+const user_tables =
+    \\SELECT * FROM pg_stat_all_tables
+    \\WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname !~ '^pg_toast'
+;
+
+const system_tables =
+    \\SELECT * FROM pg_stat_all_tables
+    \\WHERE schemaname IN ('pg_catalog', 'information_schema') OR schemaname ~ '^pg_toast'
+;
+
+const index_statistics =
+    \\relid, indexrelid, schemaname, relname, indexrelname, idx_scan, last_idx_scan,
+    \\idx_tup_read, idx_tup_fetch
+;
+
+// Nothing here counts what is read.
+const all_indexes =
+    \\SELECT c.oid, i.oid, n.nspname, c.relname, i.relname, NULL::bigint,
+    \\  NULL::timestamptz, NULL::bigint, NULL::bigint
+    \\FROM pg_class c JOIN pg_index x ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid
+    \\  LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+    \\WHERE c.relkind IN ('r', 't', 'm')
+;
+
+const user_indexes = all_indexes ++
+    \\ AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+;
+
 /// What CREATE EXTENSION takes.
 const extensions = rows: {
     var rows: []const u8 = "";
@@ -148,6 +184,10 @@ const own = [_]View.Entry{
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
         \\WHERE c.relkind IN ('r', 't', 'm')
     ),
+    View.of("pg_stat_user_tables", table_statistics, user_tables),
+    View.of("pg_stat_sys_tables", table_statistics, system_tables),
+    View.of("pg_stat_all_indexes", index_statistics, all_indexes),
+    View.of("pg_stat_user_indexes", index_statistics, user_indexes),
     View.of("pg_tables",
         \\schemaname, tablename, tableowner, tablespace, hasindexes, hasrules, hastriggers,
         \\rowsecurity
