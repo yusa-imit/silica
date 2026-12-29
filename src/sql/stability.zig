@@ -42,9 +42,11 @@ pub fn changing(db: *Database, expr: *const Expr, span: Span) EngineError!?[]con
 
 const Found = struct { name: ?[]const u8 = null, failure: ?EngineError = null };
 
-/// Whether a function that is not in `function.zig` depends on its arguments alone.
-fn isFixed(function: *const system_function.Function) bool {
-    return function.kind == .plain and function.kind.plain.is_fixed;
+/// Whether a function that is not in `function.zig` depends on its arguments alone for so long.
+fn isFixed(function: *const system_function.Function, span: Span) bool {
+    if (function.kind != .plain) return false;
+    const holds = function.kind.plain.holds orelse return false;
+    return holds == .always or holds == span;
 }
 
 const Search = struct {
@@ -73,11 +75,11 @@ const Search = struct {
             return argument_count == 1 and self.span == .always;
         }
         if (executor.isAboutSystem(name)) return true;
-        if (system_function.find(name)) |function| return !isFixed(function);
+        if (system_function.find(name)) |function| return !isFixed(function, self.span);
         if (executor.isBuiltin(name)) return false;
         const of_extension = extension.findFunction(&self.db.catalog, name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
-        if (of_extension) |function| return !isFixed(function);
+        if (of_extension) |function| return !isFixed(function, self.span);
         const function = self.db.catalog.getFunction(name) catch |err| return switch (err) {
             // An operator, or a form of SQL that is called like a function.
             error.TypeNotFound => false,

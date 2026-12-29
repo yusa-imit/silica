@@ -307,3 +307,7 @@ test "the functions of texts without case" {
 test "texts without case in another schema" {
     try expectAnswers("citext_schema");
 }
+
+test "texts without their accents" {
+    try expectAnswers("unaccent");
+}

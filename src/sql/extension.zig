@@ -24,8 +24,10 @@ const system_function = @import("system_function.zig");
 const changing = system_function.changing;
 const fixed = system_function.fixed;
 const Function = system_function.Function;
+const stable = system_function.stable;
 const Target = @import("cast.zig").Target;
 const trigram = @import("trigram_function.zig");
+const unaccent = @import("unaccent.zig");
 const uuid = @import("uuid_function.zig");
 
 pub const Extension = struct {
@@ -135,6 +137,14 @@ pub const all = [_]Extension{
         .version = "1.0",
         .description = "PL/pgSQL procedural language",
         .is_given = true,
+    },
+    .{
+        .name = unaccent.name,
+        .version = "1.1",
+        .description = "text search dictionary that removes accents",
+        .functions = &.{
+            .{ "unaccent", stable(unaccent.run, &.{ text, text }, 1, text) },
+        },
     },
     .{
         .name = "uuid-ossp",

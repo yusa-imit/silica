@@ -3244,7 +3244,7 @@ pub const Parser = struct {
             .type_code
         else if (std.mem.eql(u8, name, "name"))
             .type_name
-        else if (std.mem.eql(u8, name, "regconfig"))
+        else if (std.mem.eql(u8, name, "regconfig") or std.mem.eql(u8, name, "regdictionary"))
             .type_text // The functions of full-text search take the name.
         else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
             modifier.precision = @backingInt(object);
