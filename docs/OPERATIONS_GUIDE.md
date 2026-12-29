@@ -153,6 +153,11 @@ sudo systemctl start silica
 sudo systemctl status silica
 ```
 
+**Stop server:** `systemctl stop`, Ctrl+C or a `SIGTERM`. The clients get the error 57P01, "terminating connection due
+to administrator command", what they have not committed is taken back, and the database is closed. This takes a moment,
+or up to 10 seconds if a client does not read its answers. A second signal ends the process at once, and so does
+`SIGKILL`. No commit is lost then either, but the next start has to read the log.
+
 ### Directory Structure
 
 ```

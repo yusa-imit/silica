@@ -1433,6 +1433,48 @@ def check_privileges(server):
         server.connect("app", "new").close()
 
 
+def check_end(silica_exe, directory):
+    """What SIGTERM and SIGINT do: the clients hear of it, and the database is closed."""
+    path = os.path.join(directory, "end.db")
+    for number, sent in enumerate([signal.SIGTERM, signal.SIGINT]):
+        server = Server(silica_exe, path)
+        reason = "administrator command"
+        deaf = contextlib.nullcontext() if number else deaf_client(server)
+        with server.connect() as client, server.connect() as busy, deaf:
+            client.query("CREATE TABLE IF NOT EXISTS kept (n INTEGER)")
+            client.query("INSERT INTO kept VALUES ($1)", number)
+            client.query("BEGIN")
+            client.query("INSERT INTO kept VALUES (10)")
+            with futures.ThreadPoolExecutor(1) as pool:
+                waiting = pool.submit(busy.query, "SELECT pg_sleep(1000)")
+                sleeping = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'"
+                expect_soon(server, sleeping, "1")
+                server.process.send_signal(sent)
+                expect_end(busy, waiting.result, reason)
+            expect_end(client, lambda: client.query("SELECT 1"), reason)
+            expect(server.process.wait(30), 0)
+        expect(os.path.exists(path + "-wal"), False)
+    server = Server(silica_exe, path)
+    try:
+        with server.connect() as client:
+            expect(client.query("SELECT n FROM kept ORDER BY n"), [("0",), ("1",)])
+    finally:
+        server.stop()
+
+
+@contextlib.contextmanager
+def deaf_client(server):
+    """One that asks for more than fits into the buffers of the network, and does not read it."""
+    with socket.create_connection(("127.0.0.1", server.port)) as connection:
+        startup = struct.pack("!I", 3 << 16) + b"user\0tester\0\0"
+        connection.sendall(struct.pack("!I", len(startup) + 4) + startup)
+        sql = b"SELECT repeat('x', 30000) FROM generate_series(1, 1000)\0"
+        connection.sendall(b"Q" + struct.pack("!I", len(sql) + 4) + sql)
+        writes = "SELECT state FROM pg_stat_activity WHERE query LIKE 'SELECT repeat%'"
+        expect_soon(server, writes, "idle")
+        yield
+
+
 class Server:
     def __init__(self, silica_exe, path, *options):
         self.silica_exe = silica_exe
@@ -1501,7 +1543,7 @@ def main():
     arguments = parser.parse_args()
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
-        for check in [check_passwords, check_backups]:
+        for check in [check_passwords, check_backups, check_end]:
             try:
                 check(arguments.silica_exe, directory)
             except (AssertionError, SqlError, OSError) as error:
