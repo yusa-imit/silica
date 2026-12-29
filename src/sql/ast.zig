@@ -573,6 +573,8 @@ pub const Expr = union(enum) {
         array: *const Expr,
         places: []const ArrayPlace,
         value: *const Expr,
+        /// Whether it is a JSONB, for which `typing.zig` looks. A NULL does not say.
+        is_json: bool = false,
     },
     /// expr op ANY(array) — true if comparison holds for any array element
     any: struct {

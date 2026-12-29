@@ -12,7 +12,6 @@ const StoredFunction = @import("stored_function.zig").StoredFunction;
 const rewrite = @import("rewrite.zig");
 const Tokenizer = tokenizer.Tokenizer;
 const argument_names = @import("argument_names.zig");
-const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const CopyFormat = ast.CopyFormat;
@@ -6434,18 +6433,12 @@ pub const Parser = struct {
     fn parseArrayPlaces(self: *Parser) Error![]const ast.ArrayPlace {
         var places: std.ArrayList(ast.ArrayPlace) = .empty;
         while (self.match(.left_bracket)) {
-            const start = self.peek();
             const first = if (self.checkColon()) null else try self.parseExpr(0);
             const is_slice = self.matchColon();
             const last = if (!is_slice)
                 first
             else if (self.check(.right_bracket)) null else try self.parseExpr(0);
             _ = try self.expect(.right_bracket);
-            if (places.items.len == array_part.dimensions_max) {
-                const text = "number of array dimensions ({d}) exceeds the maximum allowed ({d})";
-                const count_max = array_part.dimensions_max;
-                return self.refuse(start, "54000", text, .{ count_max + 1, count_max });
-            }
             try places.append(self.alloc(), .{
                 .first = if (is_slice) first else null,
                 .last = last,

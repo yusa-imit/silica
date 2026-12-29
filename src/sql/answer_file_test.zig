@@ -387,3 +387,7 @@ test "EXPLAIN of plans that are those of PostgreSQL" {
 test "parts of arrays, and arrays with more than one dimension" {
     try expectAnswers("array_part");
 }
+
+test "parts of a JSONB" {
+    try expectAnswers("json_part");
+}

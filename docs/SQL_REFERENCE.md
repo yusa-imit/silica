@@ -534,7 +534,8 @@ SET { column = value | (column, ...) = (value, ...) | (column, ...) = (SELECT ..
 - If several rows of the other tables fit a row, one of them counts, and which one is not defined.
 - `RETURNING *` has the columns of the changed table first, then those of FROM.
 - `DEFAULT` as a value is the default of the column.
-- `column[2] = value` and `column[2:3] = array` change a part of an [array](#array-types).
+- `column[2] = value` and `column[2:3] = array` change a part of an [array](#array-types), and
+  `column['key'] = '1'` one of a JSONB.
 
 **Examples:**
 ```sql
@@ -1710,6 +1711,16 @@ INSERT INTO users VALUES (1, '{"name": "Alice", "age": 30, "tags": ["developer"]
 SELECT profile->>'name' FROM users WHERE id = 1;  -- 'Alice'
 SELECT profile FROM users;  -- {"age": 30, "name": "Alice", "tags": ["developer"]}
 SELECT CAST(profile->'age' AS INTEGER) + 1 FROM users;  -- 31
+```
+
+A part of a JSONB can also stand in brackets, and that way it can get a new value. The elements of an array begin at 0,
+and -1 is the last one. What is missing on the way is made:
+
+```sql
+SELECT profile['tags'][0] FROM users;                      -- "developer"
+SELECT id FROM users WHERE profile['name'] = '"Alice"';    -- a string has its quotes
+
+UPDATE users SET profile['age'] = '31', profile['address']['city'] = '"Seoul"' WHERE id = 1;
 ```
 
 ### Array Types

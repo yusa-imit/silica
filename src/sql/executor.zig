@@ -47,6 +47,7 @@ const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const join_key = @import("join_key.zig");
 const json = @import("json.zig");
+const json_part = @import("json_part.zig");
 const letters = @import("../util/letters.zig");
 const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
@@ -1995,6 +1996,11 @@ noinline fn evalSubscript(
     catalog: ?*Catalog,
 ) EvalError!Value {
     if (array == .null_value) return .null_value;
+    if (array == .jsonb) {
+        const steps = try evalSteps(io, gpa, exprs, row, catalog);
+        defer (Value{ .array = steps }).free(gpa);
+        return json_part.get(gpa, array.jsonb, steps);
+    }
     const refused: EvalError = EvalError.TypeError;
     if (array != .array) return cast_failure.noSubscripts(refused, array);
     var buffer: [array_part.dimensions_max]array_part.Place = undefined;
@@ -2026,6 +2032,46 @@ fn evalPlaces(
     return if (has_null) null else buffer[0..exprs.len];
 }
 
+/// What a column gets by `SET data['key'] = '1'`, where `document` is a JSONB or NULL.
+fn evalJsonChange(
+    io: Io,
+    gpa: Allocator,
+    expr: *const ast.Expr,
+    document: Value,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const change = expr.array_change;
+    const steps = try evalSteps(io, gpa, change.places, row, catalog);
+    defer (Value{ .array = steps }).free(gpa);
+    const written = try evalExpr(io, gpa, change.value, row, catalog);
+    defer written.free(gpa);
+    const new = try cast.cast(gpa, written, .{ .column_type = .jsonb }, .assignment);
+    defer new.free(gpa);
+    return json_part.set(gpa, document, steps, new);
+}
+
+/// The keys and the places for a part of a JSONB. The caller owns them.
+fn evalSteps(
+    io: Io,
+    gpa: Allocator,
+    exprs: []const ast.ArrayPlace,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError![]Value {
+    const steps = try gpa.alloc(Value, exprs.len);
+    @memset(steps, .null_value);
+    errdefer (Value{ .array = steps }).free(gpa);
+    for (steps, exprs) |*step, expr| {
+        if (expr.is_slice) {
+            const text = "jsonb subscript does not support slices";
+            return reason.give(@as(EvalError, EvalError.TypeError), "42804", text, .{});
+        }
+        step.* = try evalExpr(io, gpa, expr.last.?, row, catalog);
+    }
+    return steps;
+}
+
 /// What a column gets by `SET a[2] = 5`.
 noinline fn evalArrayChange(
     io: Io,
@@ -2037,6 +2083,7 @@ noinline fn evalArrayChange(
     const change = expr.array_change;
     const array = try evalExpr(io, gpa, change.array, row, catalog);
     defer array.free(gpa);
+    if (change.is_json) return evalJsonChange(io, gpa, expr, array, row, catalog);
     const own: []const Value = switch (array) {
         .null_value => &.{},
         .array => |elements| elements,
