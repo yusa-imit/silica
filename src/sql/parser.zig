@@ -15,6 +15,7 @@ const alter_function = @import("alter_function.zig");
 const argument_names = @import("argument_names.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
+const channel = @import("channel.zig");
 const CopyFormat = ast.CopyFormat;
 const ObjectType = @import("catalog.zig").ObjectType;
 const withoutTable = @import("column_names.zig").withoutTable;
@@ -892,6 +893,7 @@ pub const Parser = struct {
         if (self.matchWord("LOCK")) return .{ .lock = try maintenance.parseLock(self) };
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
         if (try named_statement.parse(self)) |stmt| return stmt;
+        if (try channel.parse(self)) |stmt| return .{ .channel = stmt };
         if (self.matchWords(&.{ "reassign", "owned", "by" })) {
             const roles = try role.parseNames(self, role.parseName);
             _ = try self.expect(.kw_to);
@@ -6156,7 +6158,7 @@ pub const Parser = struct {
         };
         switch (inner) {
             .call => return self.refuse(start, "42601", "CALL has no plan to explain", .{}),
-            .prepare, .deallocate => {
+            .prepare, .deallocate, .channel => {
                 try self.addError(start, "expected a statement that has a plan");
                 return error.ParseFailed;
             },

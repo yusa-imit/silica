@@ -205,6 +205,11 @@ const Client = struct {
                     try writer.writeAll(bytes);
                 }
             },
+            'A' => {
+                _ = try reader.takeInt(u32, .big); // The number of the session.
+                try writer.print(" {s}", .{try reader.takeSentinel(0)});
+                try writer.print("={s}", .{try reader.takeSentinel(0)});
+            },
             'G', 'H' => {
                 self.copies_binary = try reader.takeByte() == 1;
                 const count = try reader.takeInt(u16, .big);
@@ -1751,5 +1756,32 @@ test "the places of rows in the extended protocol" {
         \\E
         \\S
         \\=> 1 ; t 27 27 ; T id:23 ; 2 ; D 3 ; C UPDATE 1 ; Z I
+    );
+}
+
+test "a client hears itself before the answer to its statement ends" {
+    try expectTranscript(
+        \\Q LISTEN a
+        \\=> C LISTEN ; Z I
+        \\Q NOTIFY a, 'x'; SELECT pg_notify('a', 'y'); NOTIFY a, 'x'
+        \\=> C NOTIFY ; T pg_notify:25 ; D  ; C SELECT 1 ; C NOTIFY ; A a=x ; A a=y ; Z I
+        \\Q NOTIFY a, 'gone'; SELECT 1 / 0
+        \\=> C NOTIFY ; E 22012 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q NOTIFY a
+        \\=> C NOTIFY ; Z T
+        \\Q COMMIT
+        \\=> C COMMIT ; A a= ; Z I
+        \\P ~SELECT pg_notify($1, $2)~
+        \\B ~~~a§z~
+        \\E
+        \\P ~UNLISTEN *~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; D  ; C SELECT 1 ; 1 ; 2 ; C UNLISTEN ; Z I
+        \\Q LISTEN b; NOTIFY b, 'own'
+        \\=> C LISTEN ; C NOTIFY ; A b=own ; Z I
     );
 }

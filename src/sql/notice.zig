@@ -125,9 +125,19 @@ pub const Notices = struct {
 
 /// Tells the user something that is no mistake.
 pub fn tell(db: *Database, comptime format: []const u8, args: anytype) Allocator.Error!void {
+    try tellAs(db, "00000", format, args);
+}
+
+/// `tell` with an SQLSTATE that says what it is about.
+pub fn tellAs(
+    db: *Database,
+    sqlstate: *const [5:0]u8,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!void {
     const text = try std.fmt.allocPrint(db.allocator, format, args);
     defer db.allocator.free(text);
-    try db.addNotice(&.{ .level = .notice, .sqlstate = "00000".*, .message = text });
+    try db.addNotice(&.{ .level = .notice, .sqlstate = sqlstate.*, .message = text });
 }
 
 /// Tells the user what IF EXISTS or IF NOT EXISTS leaves out, with the SQLSTATE that it would have
@@ -138,9 +148,7 @@ pub fn skip(
     comptime format: []const u8,
     args: anytype,
 ) Allocator.Error!void {
-    const text = try std.fmt.allocPrint(db.allocator, format ++ ", skipping", args);
-    defer db.allocator.free(text);
-    try db.addNotice(&.{ .level = .notice, .sqlstate = sqlstate.*, .message = text });
+    try tellAs(db, sqlstate, format ++ ", skipping", args);
 }
 
 /// Tells the user that a statement has not done all that it says.

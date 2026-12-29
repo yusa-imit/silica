@@ -93,7 +93,7 @@ pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool 
     var tokens: Tokenizer = .init(body);
     switch (tokens.next().type) {
         .kw_select, .kw_with, .kw_values, .kw_table => {},
-        .identifier => return startsWithCall(body),
+        .identifier => return startsWithWord(body),
         else => |first| return isStatement(first),
     }
     if (volatility == .vol) {
@@ -106,12 +106,19 @@ pub fn hasStatements(body: []const u8, volatility: ast.FunctionVolatility) bool 
     };
 }
 
-/// Whether a body is a CALL, and not an expression that begins with a name like that.
-fn startsWithCall(body: []const u8) bool {
+/// Whether a body begins with a statement that has no keyword, and is not an expression that begins
+/// with a name like that.
+fn startsWithWord(body: []const u8) bool {
     var tokens: Tokenizer = .init(body);
-    const word = tokens.next();
-    const is_call = std.ascii.eqlIgnoreCase(body[word.start..][0..word.len], "call");
-    return is_call and tokens.next().type == .identifier;
+    const first = tokens.next();
+    const is_word = for ([_][]const u8{ "call", "listen", "notify", "unlisten" }) |word| {
+        if (std.ascii.eqlIgnoreCase(body[first.start..][0..first.len], word)) break true;
+    } else false;
+    return is_word and switch (tokens.next().type) {
+        .identifier, .quoted_identifier => true,
+        .star => tokens.next().type != .identifier, // UNLISTEN *
+        else => false,
+    };
 }
 
 /// Whether a body that begins with it is no expression.

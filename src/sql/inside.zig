@@ -13,6 +13,7 @@ const deferred = @import("deferred.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
+const Listener = @import("../tx/notification.zig").Listener;
 const Pages = @import("../storage/pages.zig").Pages;
 const parser_mod = @import("parser.zig");
 const Parser = parser_mod.Parser;
@@ -190,6 +191,7 @@ pub const Guard = struct {
     savepoint: ?u32,
     settings: usize,
     advisory_locks: usize,
+    notifications: Listener.Mark,
     waiting: ?deferred.Deferred.Mark,
 
     pub fn begin(db: *Database) EngineError!Guard {
@@ -197,6 +199,7 @@ pub const Guard = struct {
             .savepoint = if (db.pages.is_writing) try db.newSavepoint() else null,
             .settings = db.config.mark(),
             .advisory_locks = db.advisory_locks.mark(),
+            .notifications = db.listener.mark(),
             .waiting = if (db.current_txn) |*txn| txn.deferred.mark() else null,
         };
     }
@@ -210,6 +213,7 @@ pub const Guard = struct {
         db.config.rollbackTo(self.settings);
         db.useTimeZone();
         db.advisory_locks.giveBackTo(db.io, self.advisory_locks);
+        db.listener.rollbackTo(self.notifications);
         if (self.waiting) |place| db.current_txn.?.deferred.rollbackTo(place);
     }
 

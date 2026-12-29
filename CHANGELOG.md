@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arrays, in PL/pgSQL with `FOREACH ... SLICE`, and in the binary format of the drivers. **Parts of arrays**:
   `tags[2:3]`, `(array_agg(name))[1:5]`, and `UPDATE t SET tags[1] = 'new'`. An index on arrays that hold other arrays,
   which only `ARRAY[a, b]` could make, needs a `REINDEX`.
+- **`LISTEN`, `NOTIFY` and `pg_notify`**: a session or a trigger tells others that something has happened, as queues of
+  jobs and Rails do it. Clients of the server hear at once, and a program with the library with
+  `db.awaitNotification()`.
 - **Composite types**: `CREATE TYPE address AS (street TEXT, city TEXT)` for columns, arrays, variables, and what a
   function takes and returns. `(home).city`, `(home).*`, `UPDATE people SET home.city = 'Bern'`,
   `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for

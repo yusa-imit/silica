@@ -562,6 +562,7 @@ fn execRouted(
         out,
         stderr,
     );
+    printNotifications(allocator, out, db);
     out.flush() catch {};
     // Close and reset once_file after use
     if (route.once_file.*) |f| {
@@ -2652,6 +2653,18 @@ fn printNotices(writer: anytype, notices: *silica.notice.Notices) void {
         writer.print("{s}:  {s}\n", .{ notice.level.name(), notice.message }) catch {};
         if (notice.detail.len > 0) writer.print("DETAIL:  {s}\n", .{notice.detail}) catch {};
         if (notice.hint.len > 0) writer.print("HINT:  {s}\n", .{notice.hint}) catch {};
+    }
+}
+
+/// Prints what other sessions have told this one, as psql does.
+fn printNotifications(gpa: std.mem.Allocator, writer: anytype, db: *Database) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    while (db.takeNotification(arena.allocator()) catch null) |own| {
+        writer.print("Asynchronous notification \"{s}\"", .{own.channel}) catch {};
+        if (own.payload.len > 0) writer.print(" with payload \"{s}\"", .{own.payload}) catch {};
+        const end = " received from server process with PID {d}.\n";
+        writer.print(end, .{own.session}) catch {};
     }
 }
 

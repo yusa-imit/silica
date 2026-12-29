@@ -43,6 +43,7 @@ const Composite = @import("composite.zig").Composite;
 const cast_failure = @import("cast_failure.zig");
 const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
+const channel = @import("channel.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
 const copy_mod = @import("copy.zig");
@@ -155,6 +156,9 @@ const stats_mod = @import("stats.zig");
 const LockManager = lock_mod.LockManager;
 const activity = @import("../tx/activity.zig");
 const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
+const notification_mod = @import("../tx/notification.zig");
+const Listener = notification_mod.Listener;
+const Received = notification_mod.Received;
 const LockTarget = lock_mod.LockTarget;
 const LockMode = lock_mod.LockMode;
 const standby_mod = @import("../replication/standby.zig");
@@ -574,6 +578,8 @@ pub const Savepoint = struct {
     settings: usize,
     /// Its place among the advisory locks of the transaction.
     advisory_locks: usize,
+    /// Its place among what the transaction does with the channels.
+    notifications: Listener.Mark,
     deferred: Deferred.Mark,
 };
 
@@ -1313,12 +1319,14 @@ pub const Database = struct {
     /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
-    /// The advisory locks that the session has.
     /// How many times the session has looked for rows in an index, for the tests.
     index_scan_count: u64 = 0,
     /// Learns what the operators of a query are, while EXPLAIN has them made.
     explanation: ?*Explanation = null,
+    /// The advisory locks that the session has.
     advisory_locks: *AdvisorySession,
+    /// LISTEN and NOTIFY.
+    listener: *Listener,
     uuid_maker: UuidMaker = .{},
     /// See `OpenOptions.lock_timeout_ms`.
     lock_timeout_ms: u32 = 0,
@@ -1471,6 +1479,10 @@ pub const Database = struct {
         errdefer advisory_locks.leave(io);
         const temporary_name = try temporary.nameFor(allocator, advisory_locks.place);
         errdefer allocator.free(temporary_name);
+        const channels = &storage.channels;
+        const session = advisory_locks.number;
+        const listener: *Listener = try .create(channels, allocator, storage.gpa, session);
+        errdefer listener.leave(io);
         var db: Database = .{
             .io = io,
             .allocator = allocator,
@@ -1483,6 +1495,7 @@ pub const Database = struct {
             .path_arena = .init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
+            .listener = listener,
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
@@ -1542,6 +1555,7 @@ pub const Database = struct {
         self.domain_checks.deinit();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
+        self.listener.leave(self.io);
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
         self.named.deinit(self.allocator);
@@ -2154,6 +2168,29 @@ pub const Database = struct {
         }
     }
 
+    // ── What others tell the session ──
+
+    /// The next notification that has come for a channel that the session listens to, or null. None
+    /// comes while the session has a transaction. `arena` owns it.
+    pub fn takeNotification(self: *Database, arena: Allocator) Allocator.Error!?Received {
+        if (self.current_txn != null) return null;
+        return self.listener.take(self.io, arena);
+    }
+
+    /// Waits for the next notification until `timeout`, and gives null when that is over.
+    pub fn awaitNotification(
+        self: *Database,
+        arena: Allocator,
+        timeout: Io.Timeout,
+    ) (Allocator.Error || Io.Cancelable || error{TransactionInProgress})!?Received {
+        if (self.current_txn != null) return error.TransactionInProgress;
+        const deadline = timeout.toDeadline(self.io);
+        while (true) {
+            if (try self.listener.take(self.io, arena)) |received| return received;
+            if (!try self.listener.wait(self.io, deadline)) return null;
+        }
+    }
+
     // ── For pg_stat_activity ──
 
     /// Tells the other sessions which query this one runs.
@@ -2211,11 +2248,13 @@ pub const Database = struct {
                 return cause;
             };
         }
+        self.listener.prepare(self.io);
         if (self.pages.is_writing) self.pages.commit() catch |err| {
             log.warn("commit failed: {t}", .{err});
             return storageError(err);
         };
         self.config.commit();
+        self.listener.commit(self.io);
     }
 
     fn discard(self: *Database, what: ast_mod.Discard, arena: *AstArena) EngineError!QueryResult {
@@ -2226,6 +2265,7 @@ pub const Database = struct {
                 if (!is_alone) return EngineError.TransactionInProgress;
                 self.config.resetAll() catch |err| return settingError(err);
                 self.advisory_locks.giveBackAll(self.io);
+                try self.listener.unlisten(null);
                 self.sequences.forgetNumbers();
                 self.named.clear(self.allocator);
                 if (has_temporary) try temporary.discard(self, arena);
@@ -2316,6 +2356,7 @@ pub const Database = struct {
         const txn = &(self.current_txn orelse return);
         if (self.pages.is_writing) self.pages.rollback();
         self.config.rollback(); // A transaction that was committed has no changes left.
+        self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
         self.lock_manager.releaseAllLocks(@truncate(txn.xid));
         txn.deinit(self.pages);
@@ -2329,6 +2370,7 @@ pub const Database = struct {
         txn.is_failed = true;
         txn.forgetSavepoints(0);
         if (self.pages.is_writing) self.pages.rollback();
+        self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
     }
 
@@ -2349,6 +2391,7 @@ pub const Database = struct {
             .number = number,
             .settings = self.config.mark(),
             .advisory_locks = self.advisory_locks.mark(),
+            .notifications = self.listener.mark(),
             .deferred = txn.deferred.mark(),
         });
     }
@@ -2372,6 +2415,7 @@ pub const Database = struct {
         }
         self.config.rollbackTo(txn.savepoints.items[place].settings);
         self.advisory_locks.giveBackTo(self.io, txn.savepoints.items[place].advisory_locks);
+        self.listener.rollbackTo(txn.savepoints.items[place].notifications);
         txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
         txn.forgetSavepoints(place + 1);
     }
@@ -2705,6 +2749,8 @@ pub const Database = struct {
         has_to_write: bool = false,
         /// Its rows are read after the end of the scope.
         has_rows: bool = false,
+        /// What the transaction has done with the channels before.
+        notifications: Listener.Mark,
     };
 
     fn enter(self: *Database, statement: []const u8) Scope {
@@ -2714,6 +2760,7 @@ pub const Database = struct {
             .outer_source = self.pages.source,
             .outer_watched = interrupt.begin(self),
             .failure_count = self.pages.failure_count,
+            .notifications = self.listener.mark(),
         };
         if (self.statement == null) {
             self.detail = .{};
@@ -2776,6 +2823,7 @@ pub const Database = struct {
     fn endStatement(self: *Database, has_failed: bool) void {
         if (self.current_txn != null) return;
         self.config.endStatement(has_failed);
+        if (has_failed) self.listener.rollback(self.io) else self.listener.commit(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
     }
 
@@ -2880,6 +2928,7 @@ pub const Database = struct {
     }
 
     fn takeBack(self: *Database, scope: *const Scope) void {
+        self.listener.rollbackTo(scope.notifications);
         if (scope.is_transaction) {
             self.finishTransaction();
             return self.keepNumbers();
@@ -2916,7 +2965,7 @@ pub const Database = struct {
     fn accessOf(self: *const Database, stmt: *const ast_mod.Stmt) Access {
         return switch (stmt.*) {
             .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
-            .set, .show, .reset, .deallocate => .none,
+            .set, .show, .reset, .deallocate, .channel => .none,
             .prepare => .read,
             .discard => |what| switch (what) {
                 .plans, .sequences => .none,
@@ -8209,6 +8258,7 @@ pub const Database = struct {
                 return .{ .message = "RESET" };
             },
             .discard => |what| return self.discard(what, arena.?),
+            .channel => |*own| return channel.execute(self, own),
             .prepare => |*own| {
                 try named_statement.prepare(self, arena.?, own, sql);
                 return .{ .message = "PREPARE" };

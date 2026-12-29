@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const call_failure = @import("call_failure.zig");
+const channel = @import("channel.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const OperatorChain = engine.OperatorChain;
@@ -95,6 +96,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_path_query_tz", json_path_function.query_function_tz },
     .{ "jsonb_to_record", Function.record },
     .{ "jsonb_to_recordset", Function.record },
+    .{ "pg_listening_channels", channel.listening_function },
     // No table has partitions here.
     .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
     .{ "regexp_matches", regexp_function.matches_function },

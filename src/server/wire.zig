@@ -74,6 +74,7 @@ pub const BackendMessageType = enum(u8) {
     empty_query_response = 'I',
     error_response = 'E',
     notice_response = 'N',
+    notification_response = 'A',
     parse_complete = '1',
     bind_complete = '2',
     close_complete = '3',
@@ -625,6 +626,25 @@ pub const ParameterStatus = struct {
     }
 };
 
+/// What another session has told this one with NOTIFY.
+pub const NotificationResponse = struct {
+    /// `pg_backend_pid()` of the session that has sent it.
+    session: u32,
+    channel: []const u8,
+    payload: []const u8,
+
+    pub fn write(self: NotificationResponse, writer: *std.Io.Writer) !void {
+        try writer.writeByte(@backingInt(BackendMessageType.notification_response));
+        const len = 4 + 4 + self.channel.len + 1 + self.payload.len + 1;
+        try writer.writeInt(i32, @intCast(len), .big);
+        try writer.writeInt(u32, self.session, .big);
+        for ([_][]const u8{ self.channel, self.payload }) |text| {
+            try writer.writeAll(text);
+            try writer.writeByte(0);
+        }
+    }
+};
+
 /// What a client needs to stop its statement: it sends it back on another connection.
 pub const BackendKeyData = struct {
     /// The one that `pg_backend_pid()` gives.
@@ -650,11 +670,11 @@ pub const BackendKeyData = struct {
 
 // ── Message Reader ─────────────────────────
 
+/// A message as it came. Whoever has read it owns the payload.
+pub const RawMessage = struct { msg_type: u8, payload: []u8 };
+
 /// Read a message from a reader. The reader needs a buffer of at least 4 bytes.
-pub fn readMessage(reader: *std.Io.Reader, allocator: Allocator) !struct {
-    msg_type: u8,
-    payload: []u8,
-} {
+pub fn readMessage(reader: *std.Io.Reader, allocator: Allocator) !RawMessage {
     const msg_type = try reader.takeByte();
     return .{
         .msg_type = msg_type,

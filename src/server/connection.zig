@@ -399,6 +399,11 @@ pub const Connection = struct {
         }
     }
 
+    /// Whether the client gets what other sessions tell this one as soon as it comes.
+    pub fn isTold(self: *const Connection) bool {
+        return self.is_idle and self.db.current_txn == null and self.db.listener.isListening();
+    }
+
     /// How long the client may wait until it sends the next message.
     pub fn idleTimeout(self: *const Connection) Io.Timeout {
         if (!self.is_idle or self.db.current_txn == null) return .none;
@@ -527,7 +532,10 @@ pub const Connection = struct {
         try self.db.noteStandby();
         while (try self.db.config.takeReport()) |setting| try writeSetting(writer, setting);
         const status = self.transactionStatus();
-        if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
+        if (status == .idle) {
+            self.closeAll(&self.portals); // They end with their transaction.
+            try self.writeNotifications(writer);
+        }
         try (wire.ReadyForQuery{ .status = status }).write(writer);
         self.db.noteRest(status == .failed_transaction);
         self.is_idle = true;
@@ -537,6 +545,20 @@ pub const Connection = struct {
     fn writeNotices(self: *Connection, writer: *Writer) !void {
         defer self.db.notices.clear();
         for (self.db.notices.items.items) |*notice| try writeNotice(writer, notice);
+    }
+
+    /// What other sessions have told this one. It has no transaction.
+    pub fn writeNotifications(self: *Connection, writer: *Writer) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        while (try self.db.takeNotification(arena.allocator())) |own| {
+            try (wire.NotificationResponse{
+                .session = own.session,
+                .channel = own.channel,
+                .payload = own.payload,
+            }).write(writer);
+            _ = arena.reset(.retain_capacity);
+        }
     }
 
     /// Tells the client about an error in the extended protocol.

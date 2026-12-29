@@ -13,6 +13,7 @@ const strata = @import("strata");
 const btree = @import("btree.zig");
 const file_info = @import("file_info.zig");
 const AdvisoryLocks = @import("../tx/advisory_lock.zig").Locks;
+const Channels = @import("../tx/notification.zig").Channels;
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
 const quorum_mod = @import("quorum.zig");
@@ -65,6 +66,8 @@ pub const Storage = struct {
     quorum_token: u64 = 0,
     /// The locks that applications make up.
     advisory_locks: AdvisoryLocks = .{},
+    /// For LISTEN and NOTIFY.
+    channels: Channels = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
     quorum: ?Quorum = null,
 

@@ -35,6 +35,7 @@ psql "host=10.0.0.1,10.0.0.2,10.0.0.3 port=5433 target_session_attrs=read-write"
 - **The other servers** can be read too, and are a little behind. `target_session_attrs=prefer-standby` goes
   to one of them. `SHOW in_hot_standby` and `pg_is_in_recovery()` say where a session is. A change fails
   there with SQLSTATE 25006.
+- **LISTEN and NOTIFY** work on the leader. The other servers refuse them with SQLSTATE 25006.
 - **When another server comes to lead**, the old leader ends its connections, and clients have to connect
   again. A client that was waiting for a COMMIT then cannot know whether it was done, as with any server
   that is gone. So look before you repeat what must not happen twice.

@@ -759,6 +759,7 @@ pub const Analyzer = struct {
             .delete => |s| self.analyzeDelete(&s),
             .merge => |s| self.analyzeMerge(&s),
             .create_table => |s| self.analyzeCreateTable(&s),
+            .channel => {},
             .set, .show, .reset, .discard => {}, // Config commands need no semantic analysis
             .prepare => |s| self.analyze(s.stmt.*),
             .execute => |s| for (s.arguments) |argument| self.analyzeExpr(argument),

@@ -14,6 +14,7 @@ import ctypes.util
 import os
 import random
 import re
+import select
 import signal
 import socket
 import struct
@@ -30,6 +31,15 @@ ROWS, DONE, ERROR, PIPELINE_SYNC = 2, 1, 7, 10
 COPY_OUT, COPY_IN = 3, 4
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Notification(ctypes.Structure):
+    _fields_ = [
+        ("channel", ctypes.c_char_p),
+        ("sender", ctypes.c_int),
+        ("payload", ctypes.c_char_p),
+        ("next", ctypes.c_void_p),
+    ]
 
 
 def load_libpq():
@@ -59,6 +69,8 @@ def load_libpq():
         "PQputCopyEnd": (number, [pointer, text]),
         "PQgetCopyData": (number, [pointer, ctypes.POINTER(pointer), number]),
         "PQfreemem": (None, [pointer]),
+        "PQconsumeInput": (number, [pointer]),
+        "PQnotifies": (ctypes.POINTER(Notification), [pointer]),
         "PQresultStatus": (number, [pointer]),
         "PQresultErrorField": (text, [pointer, number]),
         "PQcmdTuples": (text, [pointer]),
@@ -199,6 +211,23 @@ class Client:
         expect(length, -1)
         self.end_copy()
         return b"".join(parts)
+
+
+    def told(self, count, seconds=10):
+        """What others tell this client until there is that much. It sends no statement."""
+        found = []
+        end = time.monotonic() + seconds
+        while True:
+            while notification := libpq.PQnotifies(self.handle):
+                own = notification.contents
+                found.append((own.channel.decode(), own.payload.decode(), own.sender))
+                libpq.PQfreemem(notification)
+            left = end - time.monotonic()
+            if len(found) >= count or left <= 0:
+                return found
+            if select.select([libpq.PQsocket(self.handle)], [], [], left)[0]:
+                if libpq.PQconsumeInput(self.handle) != 1:
+                    raise ConnectionError(self.message)
 
 
 def pointers_to(parameters):
@@ -574,6 +603,90 @@ def check_advisory_locks(server):
                 second.query(take, "1")
             second.query("SELECT pg_advisory_unlock_all()")
             expect(waiting.result(), [("",)])
+
+
+def check_notifications(server):
+    """Clients hear of what others have committed, also while they send nothing."""
+    with server.connect() as listener, server.connect() as sender:
+        listener.query("LISTEN jobs")
+        listener.query('LISTEN "Other jobs"')
+        sender.query("NOTIFY jobs, 'one'")
+        sender.query("NOTIFY nobody, 'nothing'")
+        sender.query("SELECT pg_notify($1, $2)", "Other jobs", "it's two")
+        sent = [("jobs", "one", sender.number), ("Other jobs", "it's two", sender.number)]
+        expect(listener.told(2), sent)
+        # Nothing comes before the commit, and nothing of what was taken back.
+        sender.query("BEGIN")
+        sender.query("NOTIFY jobs, 'three'")
+        sender.query("SAVEPOINT s")
+        sender.query("NOTIFY jobs, 'four'")
+        sender.query("ROLLBACK TO s")
+        sender.query("NOTIFY jobs, 'five'")
+        sender.query("NOTIFY jobs, 'three'")
+        expect(listener.told(1, 0.05), [])
+        sender.query("COMMIT")
+        texts = [payload for _, payload, _ in listener.told(2)]
+        expect(texts, ["three", "five"])
+        # Nothing comes to a client in a transaction, whatever it does there.
+        listener.query("BEGIN")
+        sender.query("NOTIFY jobs")
+        listener.query("SELECT 1")
+        expect(listener.told(1, 0.05), [])
+        listener.query("COMMIT")
+        expect(listener.told(1, 0), [("jobs", "", sender.number)])
+        # A client hears itself, with the answer to its statement.
+        listener.query("NOTIFY jobs, 'own'")
+        expect(listener.told(1, 0), [("jobs", "own", listener.number)])
+        listener.query("UNLISTEN jobs")
+        sender.query("NOTIFY jobs, 'too late'")
+        sender.query("NOTIFY \"Other jobs\", 'in time'")
+        expect(listener.told(1), [("Other jobs", "in time", sender.number)])
+        with expect_error("22023"):
+            sender.query("SELECT pg_notify('', 'x')")
+
+
+def check_notification_order(server):
+    """Many clients send at the same time. All hear all of it, in the order of the commits."""
+    with server.connect() as client:
+        client.query("CREATE TABLE sent (id INTEGER PRIMARY KEY, last INTEGER)")
+        client.query("INSERT INTO sent VALUES (1, 0)")
+        client.query(
+            "CREATE FUNCTION tell() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "PERFORM pg_notify('sent', NEW.last::text); RETURN NEW; END $$"
+        )
+        client.query(
+            "CREATE TRIGGER told AFTER UPDATE ON sent FOR EACH ROW EXECUTE FUNCTION tell()"
+        )
+    sender_count, each = 6, 30
+    count = sender_count * each
+
+    def send():
+        with server.connect() as sender:
+            for _ in range(each):
+                sender.query("UPDATE sent SET last = last + 1")
+
+    def hear(listener):
+        """The table is never behind what the client hears."""
+        numbers = []
+        while len(numbers) < count:
+            told = [int(payload) for _, payload, _ in listener.told(1)]
+            if not told:
+                break
+            numbers += told
+            [(last,)] = listener.query("SELECT last FROM sent")
+            if int(last) < told[-1]:
+                raise AssertionError(f"heard of {told[-1]}, and found {last}")
+        return numbers
+
+    with server.connect() as first, server.connect() as second:
+        with futures.ThreadPoolExecutor(sender_count + 2) as pool:
+            for listener in (first, second):
+                listener.query("LISTEN sent")
+            heard = [pool.submit(hear, listener) for listener in (first, second)]
+            for done in [pool.submit(send) for _ in range(sender_count)]:
+                done.result()
+            for numbers in heard:
+                expect(numbers.result(), list(range(1, count + 1)))
 
 
 def expect_soon(server, sql, expected):
@@ -1167,6 +1280,8 @@ CHECKS = [
     check_transactions,
     check_waiting,
     check_advisory_locks,
+    check_notifications,
+    check_notification_order,
     check_stopping,
     check_ended_sessions,
     check_activity,

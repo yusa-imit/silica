@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 
 const advisory_lock = @import("../tx/advisory_lock.zig");
+const channel = @import("channel.zig");
 const ast = @import("ast.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
@@ -307,6 +308,15 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_get_viewdef", call(.view, &.{ relation, anything }, 1, plain_text) },
     .{ "pg_has_role", call(.has_role, &.{ anything, anything, anything }, 2, boolean) },
     .{ "pg_indexes_size", sizeOf(.{ .size = .indexes }) },
+    .{ "pg_notification_queue_usage", changing(channel.queueUsage, &.{}, 0, double) },
+    // A NULL is an empty text for it.
+    .{ "pg_notify", Function{
+        .kind = .{ .plain = .{ .run = channel.notify, .holds = null } },
+        .arguments = &.{ plain_text, plain_text },
+        .required = 2,
+        .result = plain_text,
+        .is_strict = false,
+    } },
     .{ "pg_opclass_is_visible", visible() },
     .{ "pg_operator_is_visible", visible() },
     .{ "pg_opfamily_is_visible", visible() },
