@@ -191,8 +191,8 @@ fn valueAs(gpa: Allocator, value: Value, target: cast.Target) EngineError!Value 
 pub const Definition = struct {
     /// The name, the pages and the method are for the caller.
     index: IndexInfo,
-    /// The type of its first column.
-    first_type: cast.Target,
+    /// The types of its columns.
+    types: []const catalog.ColumnType,
 };
 
 /// `arena` owns the result.
@@ -208,7 +208,7 @@ pub fn define(
     const orders = try gpa.alloc(IndexInfo.Order, places.len);
     const classes = try gpa.alloc([]const u8, places.len);
     var expressions: std.ArrayList([]const u8) = .empty;
-    var first_type: cast.Target = undefined;
+    const types = try gpa.alloc(catalog.ColumnType, places.len);
     for (stmt.columns, places, orders, classes, 0..) |*item, *place, *order, *class, i| {
         order.* = .of(item);
         const target: cast.Target = if (item.column()) |name| column: {
@@ -228,7 +228,7 @@ pub fn define(
             try expressions.append(gpa, try settled(db, arena, table, item.sql));
             break :expression (try checkedExpr(db, arena, table, item.sql, .expression)).type;
         };
-        if (i == 0) first_type = target;
+        types[i] = target.column_type;
         class.* = try className(db, method, item.class orelse "", target);
     }
     var condition: []const u8 = "";
@@ -241,7 +241,7 @@ pub fn define(
         if (class.len > 0) break true;
     } else false;
     const is_column = places[0] != IndexInfo.expression_place;
-    return .{ .first_type = first_type, .index = .{
+    return .{ .types = types, .index = .{
         .column_name = if (is_column) table.columns[places[0]].name else "",
         .column_index = places[0],
         .other_columns = places[1..],
@@ -251,6 +251,34 @@ pub fn define(
         .classes = if (has_classes) classes else &.{},
         .root_page_id = 0,
     } };
+}
+
+/// An index of what is in the values does not know the values themselves.
+pub fn checkForParts(
+    db: *Database,
+    stmt: *const ast.CreateIndexStmt,
+    method: IndexType,
+    class: catalog.GinOpClass,
+) EngineError!void {
+    var has_order, var has_nulls = .{ false, false };
+    for (stmt.columns) |*item| {
+        if (item.direction == .desc) has_order = true;
+        if (item.nulls != null) has_nulls = true;
+    }
+    const what = if (stmt.unique)
+        "unique indexes"
+    else if (stmt.included_columns.len > 0 and class != .range_ops)
+        "included columns"
+    else if (has_order)
+        "ASC/DESC options"
+    else if (has_nulls)
+        "NULLS FIRST/LAST options"
+    else if (stmt.columns.len > 1 and class != .range_ops) {
+        const text = "a GIN index of more than one column is not supported";
+        return db.refuse("0A000", "", text, .{});
+    } else return;
+    const text = "access method \"{t}\" does not support {s}";
+    return db.refuse("0A000", "", text, .{ method, what });
 }
 
 /// The text for the catalog.
@@ -278,8 +306,8 @@ fn className(
     };
     const number = system_types.numberOf(target) orelse 0;
     if (!class.takes(number)) {
-        const text = "operator class \"{s}\" does not accept data type {t}";
-        return db.refuse("42804", name, text, .{ name, target.column_type });
+        const text = "operator class \"{s}\" does not accept data type {f}";
+        return db.refuse("42804", name, text, .{ name, cast_failure.TypeName{ .target = target } });
     }
     return if (class.isDefault()) "" else class.name;
 }
@@ -354,7 +382,9 @@ pub fn statementOf(
         };
         const order = index.orderAt(i);
         item.direction = if (order.is_descending) .desc else .asc;
-        item.nulls = if (order.has_nulls_first) .first else .last;
+        // Only an order that is not the usual one is worth words.
+        const is_usual = order.has_nulls_first == order.is_descending;
+        item.nulls = if (is_usual) null else if (order.has_nulls_first) .first else .last;
         item.class = index.classAt(i);
     }
     const sql = index.condition;

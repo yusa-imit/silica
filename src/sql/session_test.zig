@@ -695,7 +695,7 @@ fn expectNoLostPages(db: *Database) !void {
         count += (try rows.listPages(arena.allocator())).len;
         for (table.indexes) |index| {
             var tree: BTree = .init(db.pages, index.root_page_id);
-            const page_ids = if (index.gin_opclass == .none)
+            const page_ids = if (index.entries() != .lists)
                 try tree.listPages(arena.allocator())
             else
                 try GIN.listPages(db.pages, arena.allocator(), index.root_page_id);

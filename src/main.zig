@@ -214,6 +214,7 @@ pub const index_search = @import("sql/index_search.zig");
 pub const index_build_test = @import("sql/index_build_test.zig");
 pub const index_rule_test = @import("sql/index_rule_test.zig");
 pub const index_search_test = @import("sql/index_search_test.zig");
+pub const range_index_test = @import("sql/range_index_test.zig");
 pub const index_test = @import("sql/index_test.zig");
 pub const insert_select_test = @import("sql/insert_select_test.zig");
 pub const interrupt_test = @import("sql/interrupt_test.zig");

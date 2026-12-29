@@ -11,6 +11,9 @@ const assert = std.debug.assert;
 const IndexType = @import("catalog.zig").IndexType;
 const system_types = @import("system_types.zig");
 
+/// The extension with the classes for a GiST index of numbers, texts and so on.
+pub const btree_gist = "btree_gist";
+
 pub const Class = struct {
     method: IndexType,
     name: []const u8,
@@ -45,6 +48,11 @@ pub const Class = struct {
         };
     }
 
+    /// The keys have types of their own in PostgreSQL.
+    fn ofBtreeGist(name: []const u8, number: u32, of_type: u32) Class {
+        return Class.of(.gist, name, number, name, number + 1, of_type, 0).with(btree_gist);
+    }
+
     fn with(self: Class, extension: []const u8) Class {
         var result = self;
         result.extension = extension;
@@ -53,8 +61,9 @@ pub const Class = struct {
 
     /// Whether an index has it if nobody names one.
     pub fn isDefault(self: *const Class) bool {
-        return self.extension == null and !std.mem.eql(u8, self.name, "varchar_ops") and
-            !std.mem.eql(u8, self.name, "cidr_ops") and
+        if (self.extension) |extension| if (!std.mem.eql(u8, extension, btree_gist)) return false;
+        return !std.mem.eql(u8, self.name, "varchar_ops") and
+            !std.mem.endsWith(u8, self.name, "cidr_ops") and
             !std.mem.endsWith(u8, self.name, "_pattern_ops") and
             !std.mem.endsWith(u8, self.name, "_path_ops");
     }
@@ -139,6 +148,8 @@ pub const classes = [_]Class{
     .of(.hash, "bpchar_pattern_ops", 10058, "bpchar_pattern_ops", 2231, 1042, 0),
     .of(.gist, "tsvector_ops", 10072, "tsvector_ops", 3655, 3614, 3642),
     .of(.gist, "tsquery_ops", 10075, "tsquery_ops", 3702, 3615, 20),
+    .of(.gist, "range_ops", 10078, "range_ops", 3919, any_range, 0),
+    .of(.gist, "multirange_ops", 10082, "multirange_ops", 6158, any_multirange, any_range),
     .of(.gin, "array_ops", 10064, "array_ops", 2745, 2277, 2283),
     .of(.gin, "tsvector_ops", 10073, "tsvector_ops", 3659, 3614, 25),
     .of(.gin, "jsonb_ops", 10090, "jsonb_ops", 4036, 3802, 25),
@@ -147,6 +158,26 @@ pub const classes = [_]Class{
     // for the objects of a user.
     Class.of(.gin, "gin_trgm_ops", 13_610, "gin_trgm_ops", 13_611, 25, 23).with("pg_trgm"),
     Class.of(.gist, "gist_trgm_ops", 13_612, "gist_trgm_ops", 13_613, 25, 0).with("pg_trgm"),
+    .ofBtreeGist("gist_bool_ops", 13_614, 16),
+    .ofBtreeGist("gist_bpchar_ops", 13_616, 1042),
+    .ofBtreeGist("gist_bytea_ops", 13_618, 17),
+    .ofBtreeGist("gist_date_ops", 13_620, 1082),
+    .ofBtreeGist("gist_enum_ops", 13_622, 3500),
+    .ofBtreeGist("gist_float4_ops", 13_624, 700),
+    .ofBtreeGist("gist_float8_ops", 13_626, 701),
+    .ofBtreeGist("gist_inet_ops", 13_628, 869),
+    .ofBtreeGist("gist_cidr_ops", 13_630, 869),
+    .ofBtreeGist("gist_int2_ops", 13_632, 21),
+    .ofBtreeGist("gist_int4_ops", 13_634, 23),
+    .ofBtreeGist("gist_int8_ops", 13_636, 20),
+    .ofBtreeGist("gist_interval_ops", 13_638, 1186),
+    .ofBtreeGist("gist_numeric_ops", 13_640, 1700),
+    .ofBtreeGist("gist_oid_ops", 13_642, 26),
+    .ofBtreeGist("gist_text_ops", 13_644, 25),
+    .ofBtreeGist("gist_time_ops", 13_646, 1083),
+    .ofBtreeGist("gist_timestamp_ops", 13_648, 1114),
+    .ofBtreeGist("gist_timestamptz_ops", 13_650, 1184),
+    .ofBtreeGist("gist_uuid_ops", 13_652, 2950),
 };
 
 const any_array = 2277;
@@ -159,8 +190,7 @@ pub fn numberFor(method: IndexType, type_number: u32) u32 {
     const wanted = standardType(type_number);
     return for (&classes) |*class| {
         if (class.method != method or class.of_type != wanted) continue;
-        // One that is not of an extension and not the usual one works for the same values.
-        if (class.extension == null and class.isDefault()) break class.number;
+        if (class.isDefault()) break class.number;
     } else 0;
 }
 
@@ -196,6 +226,8 @@ test numberFor {
     try expect(10015, numberFor(.btree, system_types.cidr));
     try expect(10076, numberFor(.btree, 3904)); // int4range
     try expect(10081, numberFor(.hash, 4451)); // int4multirange
+    try expect(10078, numberFor(.gist, 3904));
+    try expect(find(.gist, "gist_int4_ops").?.number, numberFor(.gist, system_types.int4));
     try expect(10090, numberFor(.gin, system_types.jsonb));
     try expect(0, numberFor(.gin, system_types.int4));
     try expect(0, numberFor(.gin, system_types.text));
