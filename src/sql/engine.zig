@@ -2330,6 +2330,7 @@ pub const Database = struct {
         assert(scope.is_transaction or txn.is_open_ended);
         const outer_isolation = txn.isolation;
         const is_implicit = txn.is_implicit;
+        try self.cursors.keepPinned();
         if (scope.savepoint) |number| self.endSavepoint(number);
         scope.savepoint = null;
         if (is_commit) try self.commitTransaction() else try self.rollbackTransaction();
@@ -2927,7 +2928,9 @@ pub const Database = struct {
         errdefer result.close(self.allocator);
         if (scope.access != .write) {
             if (result.rows != null) {
-                try self.keepReading(&result, scope);
+                const open_rows = try self.keepReading(&result);
+                open_rows.skips_all = scope.skips_all;
+                open_rows.is_statement = is_statement;
                 scope.has_rows = true;
             } else if (is_statement) {
                 self.endStatement(false);
@@ -2978,20 +2981,29 @@ pub const Database = struct {
 
     /// The rows of a result are read when the caller asks for them. They come from the pages that
     /// the statement had.
-    fn keepReading(self: *Database, result: *QueryResult, scope: *const Scope) EngineError!void {
+    fn keepReading(self: *Database, result: *QueryResult) Allocator.Error!*OpenRows {
         const ops = result._ops.?;
         assert(ops.open_rows == null);
         const open_rows = try self.allocator.create(OpenRows);
         open_rows.* = .init(self, result.rows.?);
-        open_rows.skips_all = scope.skips_all;
-        open_rows.is_statement = scope.outer_statement == null;
         if (open_rows.source == .transaction) self.changing_rows.append(&open_rows.node);
         ops.open_rows = open_rows;
         result.rows = .from(open_rows);
+        return open_rows;
+    }
+
+    /// The rows of a query in a function are read later. `statement` lasts as long as they do.
+    pub fn readLater(
+        self: *Database,
+        result: *QueryResult,
+        statement: []const u8,
+    ) Allocator.Error!void {
+        const open_rows = try self.keepReading(result);
+        open_rows.statement = statement;
     }
 
     /// The rows of a result stay the ones of its statement, also when the next one changes them.
-    fn keepOpenRows(self: *Database) EngineError!void {
+    pub fn keepOpenRows(self: *Database) EngineError!void {
         var next = self.changing_rows.first;
         while (next) |node| : (next = node.next) {
             const open_rows: *OpenRows = @alignCast(@fieldParentPtr("node", node));
@@ -7646,8 +7658,8 @@ pub const Database = struct {
         var result = try self.runSQL(query, parameters, scope, null);
         errdefer result.close(self.allocator);
         if (scope.access == .write) return result;
-        try self.keepReading(&result, scope);
-        result._ops.?.open_rows.?.is_statement = false; // That is the one with the scope.
+        const open_rows = try self.keepReading(&result);
+        open_rows.skips_all = scope.skips_all;
         return result;
     }
 

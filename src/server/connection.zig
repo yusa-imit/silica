@@ -519,7 +519,7 @@ pub const Connection = struct {
             },
             'P' => {
                 self.close(&self.portals, name);
-                _ = self.db.cursors.close(name);
+                if (self.db.cursors.find(name)) |cursor| self.db.cursors.remove(cursor);
             },
             else => return self.fail(writer, error.InvalidMessage),
         }

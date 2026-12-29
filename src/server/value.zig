@@ -59,6 +59,7 @@ pub const oid = struct {
     pub const timestamptz = 1184;
     pub const interval = 1186;
     pub const numeric = 1700;
+    pub const refcursor = 1790;
     pub const uuid = 2950;
     pub const inet = 869;
     pub const cidr = 650;
@@ -92,6 +93,7 @@ const base_arrays = [_]ArrayType{
     .{ .array = 1007, .element = oid.int4 },
     .{ .array = 1002, .element = oid.code },
     .{ .array = 1003, .element = oid.name },
+    .{ .array = 2201, .element = oid.refcursor },
     .{ .array = 1009, .element = oid.text },
     .{ .array = 1028, .element = oid.object_id },
     .{ .array = 1010, .element = oid.tid },
@@ -135,6 +137,7 @@ pub fn oidOf(target: Target) i32 {
             TypeModifier.name => oid.name,
             TypeModifier.code => oid.code,
             TypeModifier.place => oid.tid,
+            TypeModifier.cursor => oid.refcursor,
             else => unreachable,
         },
         // The number of an enum is one that no client knows, and most read it as a text.
@@ -189,6 +192,10 @@ pub fn typeOf(type_oid: i32) Target {
         oid.code => return .{
             .column_type = .text,
             .modifier = .{ .precision = TypeModifier.code },
+        },
+        oid.refcursor => return .{
+            .column_type = .text,
+            .modifier = .{ .precision = TypeModifier.cursor },
         },
         else => {},
     }
@@ -587,6 +594,7 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.varchar,
         oid.bpchar,
         oid.name,
+        oid.refcursor,
         oid.unknown,
         oid.json,
         => .{ .text = try checkedText(bytes) },

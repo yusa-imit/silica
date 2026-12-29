@@ -3461,6 +3461,7 @@ pub const Parser = struct {
         .{ "inet", .type_inet },
         .{ "cidr", .type_cidr },
         .{ "jsonpath", .type_jsonpath },
+        .{ "refcursor", .type_refcursor },
     });
 
     /// The types of the columns of the system tables.
