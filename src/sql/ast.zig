@@ -1644,6 +1644,28 @@ pub const DropFunctionStmt = struct {
     is_cascade: bool = false,
 };
 
+/// ALTER FUNCTION, PROCEDURE or ROUTINE, apart from OWNER TO.
+pub const AlterFunctionStmt = struct {
+    kind: RoutineKind,
+    name: []const u8,
+    /// Null if the statement does not have them.
+    parameters: ?[]const FunctionParam,
+    action: Action,
+
+    pub const Action = union(enum) {
+        /// RENAME TO or SET SCHEMA, with the whole name that comes of it.
+        rename: []const u8,
+        change: Change,
+    };
+
+    /// What is null stays as it is.
+    pub const Change = struct {
+        volatility: ?FunctionVolatility = null,
+        is_strict: ?bool = null,
+        path: union(enum) { same, none, text: []const u8 } = .same,
+    };
+};
+
 /// Trigger timing: when the trigger fires relative to the event.
 pub const TriggerTiming = enum {
     before, // BEFORE INSERT/UPDATE/DELETE
@@ -2116,6 +2138,7 @@ pub const Stmt = union(enum) {
     drop_domain: DropStmt,
     create_function: CreateFunctionStmt,
     drop_function: DropFunctionStmt,
+    alter_function: AlterFunctionStmt,
     create_trigger: CreateTriggerStmt,
     drop_trigger: DropTriggerStmt,
     /// DO, with the text of the block.

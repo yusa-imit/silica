@@ -7992,7 +7992,13 @@ pub const Database = struct {
                 try domain_type.drop(self, arena.?, drop);
                 return .{ .message = "DROP DOMAIN" };
             },
-            .create_function, .drop_function, .create_trigger, .drop_trigger, .alter_trigger => {
+            .create_function,
+            .drop_function,
+            .alter_function,
+            .create_trigger,
+            .drop_trigger,
+            .alter_trigger,
+            => {
                 return routine.execute(self, arena.?, &stmt);
             },
             .call => |*call| return routine.call(self, arena.?.allocator(), call),
@@ -9207,6 +9213,7 @@ pub const Database = struct {
                 .hasNoRows = @ptrCast(&catalogHasNoRows),
                 .findRowType = @ptrCast(&catalogFindRowType),
                 .findFunction = @ptrCast(&catalogFindFunction),
+                .hasFunctionOfRow = @ptrCast(&catalogHasFunctionOfRow),
             },
         };
     }
@@ -9222,6 +9229,15 @@ pub const Database = struct {
         if (!is_there) return .nothing;
         const own = self.catalog.getFunction(name) catch return .function;
         return if (own.takesCount(count)) .function else .other_arguments;
+    }
+
+    fn catalogHasFunctionOfRow(self: *Database, name: []const u8) bool {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const found = schema_mod.findOfRow(&self.catalog, arena.allocator(), name) catch
+            return true; // `typing.zig` says why.
+        const function = found orelse return false;
+        return self.catalog.callsFunction(function.name) catch true;
     }
 
     fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {

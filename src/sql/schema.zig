@@ -24,6 +24,7 @@ const relation = @import("relation.zig");
 const routine = @import("routine.zig");
 const sequence = @import("sequence.zig");
 const sequence_text = @import("sequence_text.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const system_catalog = @import("system_catalog.zig");
 const temporary = @import("temporary.zig");
 const Token = @import("tokenizer.zig").Token;
@@ -155,6 +156,25 @@ pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const 
     // The name must not find what is in `public` only.
     if (parser.path.has(public)) return name;
     return join(parser.arena.allocator(), nowhere, name);
+}
+
+/// The function that `u.full_name` calls if the row `u` has no such column: one that takes nothing
+/// but a row. Null if there is none.
+pub fn findOfRow(catalog: *Catalog, arena: Allocator, name: []const u8) !?*const StoredFunction {
+    if (own_function.isBuiltin(name)) return null;
+    var schemas = catalog.path.reader(catalog, .function);
+    while (schemas.next()) |schema| {
+        const full = try join(arena, schema, name);
+        const function = catalog.getFunction(full) catch |err| switch (err) {
+            error.TypeNotFound => continue,
+            else => return err,
+        };
+        if (function.is_procedure or function.result.is_set or !function.takesCount(1)) return null;
+        const wanted = &function.parameters[0].type;
+        const takes_row = wanted.column_type == .record and wanted.modifier.composite != null;
+        return if (takes_row) function else null;
+    }
+    return null;
 }
 
 /// The schema in the names of what a statement has asked for in vain without a schema. There can be

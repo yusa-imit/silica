@@ -1,0 +1,183 @@
+//! ALTER FUNCTION, PROCEDURE and ROUTINE.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const AlterFunctionStmt = ast.AlterFunctionStmt;
+const catalog_mod = @import("catalog.zig");
+const dependents = @import("dependents.zig");
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const executor = @import("executor.zig");
+const extension = @import("extension.zig");
+const Parser = @import("parser.zig").Parser;
+const plpgsql = @import("plpgsql.zig");
+const routine = @import("routine.zig");
+const schema = @import("schema.zig");
+const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
+const stored_text = @import("stored_text.zig");
+const Token = @import("tokenizer.zig").Token;
+
+// ── The statement ──
+
+/// What stands behind the name and its parameters, apart from OWNER TO.
+pub fn parseAction(
+    parser: *Parser,
+    kind: ast.RoutineKind,
+    name: []const u8,
+) Parser.Error!AlterFunctionStmt.Action {
+    if (parser.match(.kw_rename)) {
+        _ = try parser.expect(.kw_to);
+        return .{ .rename = try parser.expectNameBeside(name) };
+    }
+    if (try parser.matchNewSchema(name)) |full| return .{ .rename = full };
+    if (parser.checkWord("depends") or parser.checkWord("no")) {
+        const text = "DEPENDS ON EXTENSION is not supported";
+        return parser.refuse(parser.peek(), "0A000", text, .{});
+    }
+    var change: AlterFunctionStmt.Change = .{};
+    var options: Parser.FunctionOptions = .{};
+    var count: usize = 0;
+    while (true) : (count += 1) {
+        const start = parser.peek();
+        switch (start.type) {
+            .kw_language, .kw_as, .kw_return => break,
+            else => if (parser.checkWord("begin")) break,
+        }
+        if (parser.matchWord("reset")) {
+            const setting = if (parser.match(.kw_all)) "" else try parser.expectIdentifier();
+            // A function has no other setting that could go.
+            const is_path = setting.len == 0 or std.mem.eql(u8, setting, "search_path");
+            if (is_path) change.path = .none;
+            continue;
+        }
+        const has_path = options.search_path != null;
+        if (!try parser.parseFunctionOption(&options)) break;
+        if (!has_path) if (options.search_path) |text| {
+            change.path = .{ .text = text };
+        };
+        const is_of_function = options.volatility != null or options.is_strict != null;
+        if (kind != .procedure or !is_of_function) continue;
+        return parser.refuse(start, "42P13", "invalid attribute in procedure definition", .{});
+    }
+    if (count == 0) return parser.failWith("expected RENAME TO, SET, RESET, OWNER TO or an option");
+    _ = parser.match(.kw_restrict);
+    change.volatility = options.volatility;
+    change.is_strict = options.is_strict;
+    return .{ .change = change };
+}
+
+// ── What it does ──
+
+pub fn execute(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const AlterFunctionStmt,
+) EngineError!void {
+    const gpa = arena.allocator();
+    try routine.checkNamed(db, gpa, stmt.kind, stmt.name, stmt.parameters);
+    const function = db.catalog.getFunction(stmt.name) catch |err|
+        return Database.catalogError(err);
+    switch (stmt.action) {
+        .rename => |name| try rename(db, arena, function, name),
+        .change => |*change| {
+            const has_kind = change.volatility != null or change.is_strict != null;
+            if (function.is_procedure and has_kind) {
+                const text = "invalid attribute in procedure definition";
+                return db.refuse("42P13", "", text, .{});
+            }
+            var changed = function.*;
+            if (change.volatility) |volatility| changed.volatility = volatility;
+            if (change.is_strict) |is_strict| changed.is_strict = is_strict;
+            switch (change.path) {
+                .same => {},
+                .none => changed.path = null,
+                .text => |text| try changed.setPath(gpa, text),
+            }
+            db.catalog.storeFunction(&changed) catch |err| return Database.catalogError(err);
+        },
+    }
+}
+
+/// Gives a function another name, wherever something calls it. As in PostgreSQL, the bodies of
+/// functions keep the old one.
+fn rename(
+    db: *Database,
+    arena: *ast.AstArena,
+    function: *const StoredFunction,
+    name: []const u8,
+) EngineError!void {
+    const gpa = arena.allocator();
+    try checkNewName(db, gpa, function, name);
+    try renameInTexts(db, arena, function.name, name);
+
+    const own = &db.catalog;
+    const triggers = own.listTriggers(gpa) catch |err| return Database.catalogError(err);
+    for (triggers) |trigger| {
+        if (trigger.action != .function) continue;
+        if (!std.mem.eql(u8, trigger.action.function.name, function.name)) continue;
+        var changed = trigger.*;
+        changed.action.function.name = name;
+        own.changeTrigger(trigger, &changed) catch |err| return Database.catalogError(err);
+    }
+    own.renameFunction(function, name) catch |err| return Database.catalogError(err);
+}
+
+fn checkNewName(
+    db: *Database,
+    arena: Allocator,
+    function: *const StoredFunction,
+    name: []const u8,
+) EngineError!void {
+    const is_taken = db.catalog.functionExists(name) catch |err| return Database.catalogError(err);
+    const of_extension = extension.findFunction(&db.catalog, name) catch |err|
+        return Database.catalogError(err);
+    if (!is_taken and of_extension == null) return;
+    const place = schema.split(name);
+    const sign = try plpgsql.signOf(arena, schema.ownName(name), function.arguments());
+    const text = "{s} {s} already exists in schema \"{s}\"";
+    const kind = if (function.is_procedure) "procedure" else "function";
+    return db.refuse("42723", name, text, .{ kind, sign, place.schema });
+}
+
+fn renameInTexts(
+    db: *Database,
+    arena: *ast.AstArena,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!void {
+    // Nothing calls it if there is a function of Silica with its name.
+    if (executor.isBuiltin(old_name)) return;
+    const gpa = arena.allocator();
+    const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(new_name)});
+    const is_moved = std.mem.eql(u8, schema.ownName(old_name), schema.ownName(new_name));
+    for (try dependents.allTexts(db, gpa)) |*text| {
+        if (text.owner == .function) continue;
+        const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
+        var changes: std.ArrayList(stored_text.Change) = .empty;
+        for (parsed.parts.calls.items) |call| {
+            if (!std.mem.eql(u8, call.text, old_name)) continue;
+            try changes.append(gpa, .{ .token = call.token, .text = shown });
+            if (is_moved) continue;
+            const last = lastOf(&parsed.parts, call.text) orelse continue;
+            const own_name = schema.shown(schema.ownName(old_name));
+            const named = .{ last.lexeme(text.sql), own_name };
+            const kept = try std.fmt.allocPrint(gpa, "{s} AS {f}", named);
+            try changes.append(gpa, .{ .token = last, .text = kept });
+        }
+        try dependents.replaceParts(db, gpa, text, changes.items);
+    }
+}
+
+/// The last token of the column of a query, or of the table, that has its name from the call.
+fn lastOf(parts: *const Parser.Parts, called: []const u8) ?Token {
+    for (parts.outputs.items) |*output| {
+        const name = ast.outputName(output.value);
+        if (name.ptr + name.len == called.ptr + called.len) return output.token;
+    }
+    for (parts.bare_calls.items) |*call| if (call.text.ptr == called.ptr) return call.token;
+    return null;
+}

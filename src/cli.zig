@@ -1309,6 +1309,9 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
             };
             writer.print("Parsed: DROP {s} {s}\n", .{ kind, f.name }) catch {};
         },
+        .alter_function => |f| {
+            writer.print("Parsed: ALTER {t} {s}\n", .{ f.kind, f.name }) catch {};
+        },
         .call => |call| {
             const count = call.args.len;
             writer.print("Parsed: CALL {s} ({d} arguments)\n", .{ call.name, count }) catch {};

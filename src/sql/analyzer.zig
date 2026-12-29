@@ -134,6 +134,7 @@ pub const SchemaProvider = struct {
         findRowType: *const fn (ptr: *anyopaque, name: []const u8) ?*const Composite,
         hasNoRows: *const fn (ptr: *anyopaque, name: []const u8) bool,
         findFunction: *const fn (ptr: *anyopaque, name: []const u8, args_count: usize) Found,
+        hasFunctionOfRow: *const fn (ptr: *anyopaque, name: []const u8) bool,
         /// The type of a column of a table with all that the catalog knows about it. The names are
         /// of such a column.
         getColumnType: *const fn (ptr: *anyopaque, table: []const u8, column: []const u8) ?Target,
@@ -167,6 +168,11 @@ pub const SchemaProvider = struct {
 
     pub fn findFunction(self: SchemaProvider, name: []const u8, args_count: usize) Found {
         return self.vtable.findFunction(self.ptr, name, args_count);
+    }
+
+    /// See `schema.findOfRow`.
+    pub fn hasFunctionOfRow(self: SchemaProvider, name: []const u8) bool {
+        return self.vtable.hasFunctionOfRow(self.ptr, name);
     }
 };
 
@@ -605,6 +611,11 @@ pub const Analyzer = struct {
                 self.noteMissingEntry(table);
             },
             .no_column => if (name.prefix) |table| {
+                // `typing.zig` calls it, or says that the column is missing.
+                if (self.has_rows and self.schema.hasFunctionOfRow(name.name)) {
+                    self.needs_types = true;
+                    return null;
+                }
                 const text = "column {s}.{s} does not exist";
                 self.addErrorAt(table, .column_not_found, text, .{ table, name.name });
             } else {
@@ -775,6 +786,7 @@ pub const Analyzer = struct {
             },
             .create_function => |s| self.analyzeCreateFunction(&s),
             .drop_function => |s| self.analyzeDropFunction(&s),
+            .alter_function => {}, // See `alter_function.zig`.
             .create_trigger => |s| self.analyzeCreateTrigger(&s),
             .drop_trigger => |s| self.analyzeDropTrigger(&s),
             .alter_trigger => |s| self.analyzeAlterTrigger(&s),
@@ -2674,6 +2686,7 @@ pub const MemorySchema = struct {
                 .findRowType = memoryFindRowType,
                 .tableExists = memoryTableExists,
                 .findFunction = memoryFindFunction,
+                .hasFunctionOfRow = memoryHasFunctionOfRow,
             },
         };
     }
@@ -2689,6 +2702,10 @@ pub const MemorySchema = struct {
 
     fn memoryFindFunction(_: *anyopaque, _: []const u8, _: usize) SchemaProvider.Found {
         return .nothing;
+    }
+
+    fn memoryHasFunctionOfRow(_: *anyopaque, _: []const u8) bool {
+        return false;
     }
 
     fn memoryHasNoRows(_: *anyopaque, _: []const u8) bool {

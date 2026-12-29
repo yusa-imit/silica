@@ -471,3 +471,15 @@ test "calls with rows of a table" {
 test "another name for a type and for what uses it" {
     try expectAnswers("row_type_change");
 }
+
+test "ALTER FUNCTION and ALTER PROCEDURE" {
+    try expectAnswers("alter_function");
+}
+
+test "a join in parentheses with a name" {
+    try expectAnswers("join_alias");
+}
+
+test "functions of a row in the way of a column" {
+    try expectAnswers("row_call");
+}

@@ -11,6 +11,7 @@ const TokenType = tokenizer.TokenType;
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const rewrite = @import("rewrite.zig");
 const Tokenizer = tokenizer.Tokenizer;
+const alter_function = @import("alter_function.zig");
 const argument_names = @import("argument_names.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -141,6 +142,10 @@ pub const Parser = struct {
         stars: std.ArrayList(StarPart) = .empty,
         outputs: std.ArrayList(OutputPart) = .empty,
         naturals: std.ArrayList(NaturalPart) = .empty,
+        /// The names of the functions that expressions and FROM call.
+        calls: std.ArrayList(Part) = .empty,
+        /// The names of the functions of FROM without an alias, by the last tokens of the calls.
+        bare_calls: std.ArrayList(Part) = .empty,
     };
 
     /// A table in FROM.
@@ -569,7 +574,7 @@ pub const Parser = struct {
     }
 
     /// A new name for something, which stays in its schema.
-    fn expectNameBeside(self: *Parser, full: []const u8) Error![]const u8 {
+    pub fn expectNameBeside(self: *Parser, full: []const u8) Error![]const u8 {
         return schema_mod.beside(self.alloc(), full, try self.expectIdentifier());
     }
 
@@ -602,7 +607,7 @@ pub const Parser = struct {
 
     /// Behind SET SCHEMA, the new name of something. Null if the statement goes on with other
     /// words.
-    fn matchNewSchema(self: *Parser, full: []const u8) Error!?[]const u8 {
+    pub fn matchNewSchema(self: *Parser, full: []const u8) Error!?[]const u8 {
         const start = self.pos;
         if (!self.match(.kw_set) or !self.matchWord("schema")) {
             self.pos = start;
@@ -683,6 +688,19 @@ pub const Parser = struct {
         if (std.mem.eql(u8, schema, own_schema)) return name;
         try self.refuseStandard(token, schema);
         return self.join(schema, name);
+    }
+
+    /// The name of a function that is called.
+    fn expectCalled(self: *Parser) Error![]const u8 {
+        const start = self.peek();
+        const name = try self.expectName(.function);
+        const parts = self.parts orelse return name;
+        const last = self.tokens[self.pos - 1];
+        var whole = last;
+        whole.start = start.start; // The schema and the point are a part of the name.
+        whole.len = last.start + last.len - start.start;
+        try parts.calls.append(parts.gpa, .{ .text = name, .token = whole });
+        return name;
     }
 
     fn refuseStandard(self: *Parser, token: Token, schema: []const u8) Error!void {
@@ -1849,7 +1867,18 @@ pub const Parser = struct {
                 return error.ParseFailed;
             }
             _ = try self.expect(.right_paren);
-            return self.arena.create(ast.TableRef, .{ .joined = joined });
+            const alias = try self.parseTableAlias();
+            const name = alias.name orelse
+                return self.arena.create(ast.TableRef, .{ .joined = joined });
+            // The names of its tables end here, as in a query.
+            var stmt: ast.SelectStmt = .{ .columns = &.{.all_columns} };
+            stmt.from = joined.first;
+            stmt.joins = joined.joins;
+            return self.arena.create(ast.TableRef, .{ .subquery = .{
+                .select = try self.arena.create(ast.SelectStmt, stmt),
+                .alias = name,
+                .column_names = alias.column_names,
+            } });
         }
 
         const start = self.peek();
@@ -1858,7 +1887,7 @@ pub const Parser = struct {
         const is_function = !is_only and
             self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
         const table: Readable = if (is_function)
-            .{ .name = try self.expectName(.function) }
+            .{ .name = try self.expectCalled() }
         else
             try self.expectReadable();
 
@@ -1889,11 +1918,16 @@ pub const Parser = struct {
                 }
             }
 
+            const last = self.tokens[self.pos - 1];
+            const alias = try self.parseFunctionAlias();
+            if (self.parts) |parts| if (alias.name == null) {
+                try parts.bare_calls.append(parts.gpa, .{ .text = table.name, .token = last });
+            };
             const func_ref = try self.functionTable(
                 start,
                 own,
                 .{ .name = table.name, .args = args.items },
-                try self.parseFunctionAlias(),
+                alias,
                 with_ordinality,
             );
 
@@ -4284,9 +4318,9 @@ pub const Parser = struct {
         if (self.matchWord("sequence")) return self.parseAlterSequence();
         if (self.match(.kw_index)) return self.parseAlterIndex();
         if (self.match(.kw_view)) return self.parseAlterTable(.view);
-        if (self.match(.kw_function)) return self.parseNewOwner(.function);
-        if (self.matchWord("procedure")) return self.parseNewOwner(.procedure);
-        if (self.matchWord("routine")) return self.parseNewOwner(.routine);
+        if (self.match(.kw_function)) return self.parseAlterFunction(.function);
+        if (self.matchWord("procedure")) return self.parseAlterFunction(.procedure);
+        if (self.matchWord("routine")) return self.parseAlterFunction(.routine);
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseAlterSchema();
@@ -4324,6 +4358,25 @@ pub const Parser = struct {
         _ = try self.expect(.kw_to);
         const new_name = try self.expectIdentifier();
         return .{ .schema = .{ .rename = .{ .old_name = name, .new_name = new_name } } };
+    }
+
+    fn parseAlterFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
+        const start = self.pos;
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectName(.routine);
+        const parameters = try self.parseNamedParameters();
+        if (if_exists or self.checkWord("owner")) {
+            self.pos = start;
+            return self.parseNewOwner(switch (kind) {
+                inline else => |own| @field(ast.AlterOwnerStmt.Kind, @tagName(own)),
+            });
+        }
+        return .{ .alter_function = .{
+            .kind = kind,
+            .name = name,
+            .parameters = parameters,
+            .action = try alter_function.parseAction(self, kind, name),
+        } };
     }
 
     /// The only thing that can change about most objects is their owner.
@@ -5693,7 +5746,7 @@ pub const Parser = struct {
         return null;
     }
 
-    const FunctionOptions = struct {
+    pub const FunctionOptions = struct {
         language: ?[]const u8 = null,
         body: ?[]const u8 = null,
         volatility: ?ast.FunctionVolatility = null,
@@ -5702,7 +5755,7 @@ pub const Parser = struct {
     };
 
     /// One of what can stand behind RETURNS in any order. Returns whether there was one.
-    fn parseFunctionOption(self: *Parser, options: *FunctionOptions) Error!bool {
+    pub fn parseFunctionOption(self: *Parser, options: *FunctionOptions) Error!bool {
         const start = self.peek();
         if (self.match(.kw_language)) {
             const name = if (self.check(.string_literal))
@@ -7305,7 +7358,7 @@ pub const Parser = struct {
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
         const start = self.peek();
-        const name = try self.expectName(.function);
+        const name = try self.expectCalled();
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
