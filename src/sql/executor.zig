@@ -5170,6 +5170,8 @@ pub const JoinOp = struct {
     /// Which of `held_rows` have a match, if one without a match is in the result.
     held_matched: std.DynamicBitSetUnmanaged = .{},
     keys: std.ArrayList(join_key.Key) = .empty,
+    /// Whether the ON condition says only that the columns of `keys` are equal.
+    has_all: bool = false,
     /// Whether `buckets` has all of `held_rows`. If not, each one is compared.
     has_buckets: bool = false,
     /// The places in `held_rows` by the hash of the key.
@@ -5270,7 +5272,11 @@ pub const JoinOp = struct {
         self.pair = try gpa.alloc(Value, self.names.len);
         if (self.is_hashed) if (self.on_condition) |condition| {
             const sides: join_key.Pair = .{ .names = self.names, .left_width = left.len };
-            try join_key.addKeys(gpa, &self.keys, sides, condition, self.can_compute);
+            const can_compute = self.can_compute;
+            self.has_all = try join_key.addKeys(gpa, &self.keys, sides, condition, can_compute);
+            for (self.keys.items) |key| {
+                if (key.left == .computed or key.right == .computed) self.has_all = false;
+            }
         };
     }
 
@@ -5461,8 +5467,24 @@ pub const JoinOp = struct {
     fn isMatch(self: *JoinOp, held_index: usize) ExecError!bool {
         const condition = self.on_condition orelse return true;
         self.setSide(self.held, self.held_rows.items[held_index].values);
+        if (self.has_all) return self.hasEqualKeys();
         const row = self.pairRow();
         return try evalCondition(self.io, self.allocator, condition, &row, self.catalog) == true;
+    }
+
+    /// The same as the ON condition, without looking for its columns by their names.
+    fn hasEqualKeys(self: *const JoinOp) ExecError!bool {
+        for (self.keys.items) |*key| {
+            const left, const right = .{ self.pair[key.left.column], self.pair[key.right.column] };
+            const truth = try compareOperands(
+                self.allocator,
+                .equal,
+                .{ .value = left },
+                .{ .value = right },
+            );
+            if (truth != true) return false;
+        }
+        return true;
     }
 
     /// A row of the result. A side that is null has NULL in each of its columns.

@@ -92,30 +92,33 @@ fn hasComputed(condition: *const Expr) bool {
     };
 }
 
-/// Adds the equalities that have to be true for the condition to be true.
+/// Adds the equalities that have to be true for the condition to be true. The result says whether
+/// that is all: two rows whose keys are equal have a condition that is true.
 pub fn addKeys(
     gpa: Allocator,
     keys: *std.ArrayList(Key),
     pair: Pair,
     condition: *const Expr,
     can_compute: bool,
-) Allocator.Error!void {
+) Allocator.Error!bool {
     const expr = rewrite.bare(condition);
-    if (expr.* != .binary_op) return;
+    if (expr.* != .binary_op) return false;
     const op = expr.binary_op;
     switch (op.op) {
         .@"and" => {
-            try addKeys(gpa, keys, pair, op.left, can_compute);
-            try addKeys(gpa, keys, pair, op.right, can_compute);
+            const is_all_of_left = try addKeys(gpa, keys, pair, op.left, can_compute);
+            const is_all_of_right = try addKeys(gpa, keys, pair, op.right, can_compute);
+            return is_all_of_left and is_all_of_right;
         },
         .equal => {
-            const a = operandOf(pair, op.left, can_compute) orelse return;
-            const b = operandOf(pair, op.right, can_compute) orelse return;
-            if (a[0] == b[0]) return;
+            const a = operandOf(pair, op.left, can_compute) orelse return false;
+            const b = operandOf(pair, op.right, can_compute) orelse return false;
+            if (a[0] == b[0]) return false;
             const left, const right = if (a[0] == .left) .{ a[1], b[1] } else .{ b[1], a[1] };
             try keys.append(gpa, .{ .left = left, .right = right });
+            return true;
         },
-        else => {},
+        else => return false,
     }
 }
 
