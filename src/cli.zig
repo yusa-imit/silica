@@ -8,6 +8,7 @@ const sailor = @import("sailor");
 const silica = @import("silica");
 
 const tui_mod = @import("tui.zig");
+const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
 const raft_flags = @import("server/raft_flags.zig");
 
@@ -56,6 +57,11 @@ const CliFlags = [_]sailor.arg.FlagDef{
     .{ .name = "host", .type = .string, .help = "Server host (default: 127.0.0.1)" },
     .{ .name = "port", .short = 'p', .type = .string, .help = "Server port (default: 5433)" },
     .{ .name = "max-connections", .type = .string, .help = "Maximum connections (default: 100)" },
+    .{
+        .name = "auth",
+        .type = .string,
+        .help = "Who can log in: trust for everybody (default), or scram-sha-256 for passwords",
+    },
 } ++ raft_flags.definitions;
 
 // ── Server Mode ──────────────────────────
@@ -72,17 +78,15 @@ fn runServer(
     const port_str = arg_parser.getString("port", "5433");
     const max_conn_str = arg_parser.getString("max-connections", "100");
 
-    const port = std.fmt.parseInt(u16, port_str, 10) catch {
-        printError(stderr, "Invalid port number");
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+    const port = std.fmt.parseInt(u16, port_str, 10) catch
+        exitWith(stderr, "Invalid port number");
 
-    const max_connections = std.fmt.parseInt(usize, max_conn_str, 10) catch {
-        printError(stderr, "Invalid max-connections value");
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+    const max_connections = std.fmt.parseInt(usize, max_conn_str, 10) catch
+        exitWith(stderr, "Invalid max-connections value");
+
+    const login_name = arg_parser.getString("auth", "trust");
+    const login = std.meta.stringToEnum(login_mod.Method, login_name) orelse
+        exitWith(stderr, "auth has to be trust or scram-sha-256");
 
     var problem: Io.Writer.Allocating = .init(init.arena.allocator());
     const group = raft_flags.read(
@@ -90,11 +94,7 @@ fn runServer(
         arg_parser,
         .{ .database_path = db_path, .host = host, .port = port },
         &problem.writer,
-    ) catch {
-        printError(stderr, problem.written());
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+    ) catch exitWith(stderr, problem.written());
 
     // Create server
     var server = server_mod.Server.init(init.io, allocatorOf(init), .{
@@ -104,11 +104,8 @@ fn runServer(
         .database_path = db_path,
         .environ_map = init.environ_map,
         .group = if (group) |*options| options else null,
-    }) catch |err| {
-        printError(stderr, describeServerError(err));
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+        .login = login,
+    }) catch |err| exitWith(stderr, describeServerError(err));
     defer server.deinit();
 
     stdout.print("Silica v{s} — PostgreSQL wire protocol server\n", .{version}) catch {};
@@ -119,14 +116,17 @@ fn runServer(
     stdout.flush() catch {};
 
     // Start server (blocks until shutdown)
-    server.start() catch |err| {
-        printError(stderr, switch (err) {
-            error.AddressInUse => "Another server listens on the port for the others of the group",
-            else => "Server error",
-        });
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+    server.start() catch |err| exitWith(stderr, switch (err) {
+        error.AddressInUse => "Another server listens on the port for the others of the group",
+        else => "Server error",
+    });
+}
+
+/// Says what is wrong with the arguments or the server.
+fn exitWith(stderr: anytype, message: []const u8) noreturn {
+    printError(stderr, message);
+    stderr.flush() catch {};
+    std.process.exit(1);
 }
 
 /// For `--raft-leave`.
@@ -2616,6 +2616,8 @@ fn printUsage(writer: anytype) void {
         \\  silica -m json mydb.db          Open with JSON output format
         \\  silica server mydb.db           Start server on 127.0.0.1:5433
         \\  silica server --port 5432 db    Start server on custom port
+        \\  silica server --auth scram-sha-256 db
+        \\                                  Start server that asks for the passwords of the roles
         \\
         \\Three servers that have the same database, here the first one:
         \\  silica server --host 10.0.0.1 --raft-id 1 \

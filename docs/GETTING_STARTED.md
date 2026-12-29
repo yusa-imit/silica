@@ -225,8 +225,27 @@ The server serves one database file, and makes it if there is none:
 silica server --port 5433 --max-connections 100 mydb.db
 ```
 
-It asks nobody for a password and does not encrypt. It listens on 127.0.0.1 unless `--host` says
-otherwise, and then everyone who reaches the port can read and change everything.
+It does not encrypt, and asks nobody for a password unless you want that. It listens on 127.0.0.1 unless
+`--host` says otherwise, and then everyone who reaches the port can read and change everything.
+
+### Passwords
+
+Give the roles that may connect a password, in the shell or through the server as it is:
+
+```sql
+CREATE ROLE app LOGIN PASSWORD 'something long';
+```
+
+Then start the server so that it asks for them:
+
+```bash
+silica server --auth scram-sha-256 mydb.db
+psql -h localhost -p 5433 -U app -d mydb
+```
+
+This is SCRAM-SHA-256, the way of PostgreSQL to log in, and all its drivers know it. The password does not
+go over the network, and the file does not have it. But the statements and their rows do go over the network
+as they are. Every role that is logged in can do everything, whatever GRANT says.
 
 ### psql
 
@@ -254,7 +273,7 @@ Several servers can have the same database and go on when one of them is gone: s
 
 ### Drivers
 
-Drivers of PostgreSQL can use the server, and need no password. Those that have been tried are psycopg 2
+Drivers of PostgreSQL can use the server. Those that have been tried are psycopg 2
 and 3, asyncpg and pg8000 for Python.
 
 ```python
@@ -321,7 +340,7 @@ client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 `conn.cursor("name")` in psycopg. See [Cursors](SQL_REFERENCE.md#cursors).
 
 **Not there yet:**
-- TLS. The server listens on 127.0.0.1 by default, and asks for no password.
+- TLS. The server listens on 127.0.0.1 by default.
 
 ## A Database of PostgreSQL
 

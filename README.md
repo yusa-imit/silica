@@ -43,9 +43,10 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 
 ## What Is Not There
 
-- **No passwords, no TLS, no privileges.** Everyone who can reach the port of the server can read and
-  write everything. It listens on 127.0.0.1 unless `--host` says otherwise. CREATE ROLE, GRANT and
-  REVOKE keep what they say, and no statement is refused because of it.
+- **No TLS and no privileges.** Everyone who can log in can read and write everything, and without
+  `--auth scram-sha-256` that is everyone who can reach the port of the server. It listens on 127.0.0.1
+  unless `--host` says otherwise. GRANT and REVOKE keep what they say, and no statement is refused
+  because of it.
 - **One writer at a time.** Reading never waits. But while a transaction that has changed something is
   open, the changes of all others wait up to five seconds and then fail.
 - **No recovery to a point in time**, and no way to send the changes of one database to another one.

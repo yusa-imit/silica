@@ -55,6 +55,12 @@ DROP USER z_x;
 ALTER ROLE z_plain LOGIN CREATEDB CONNECTION LIMIT 3;
 ALTER USER z_user WITH NOLOGIN PASSWORD 'abc';
 ALTER ROLE z_user PASSWORD NULL;
+ALTER ROLE z_user PASSWORD '';
+--> NOTICE: empty string is not a valid password, clearing password
+ALTER ROLE z_user PASSWORD 'a' PASSWORD NULL;
+--> ERROR 42601: conflicting or redundant options
+SHOW password_encryption;
+--> scram-sha-256
 ALTER ROLE nix LOGIN;
 --> ERROR 42704: role "nix" does not exist
 ALTER ROLE z_plain;

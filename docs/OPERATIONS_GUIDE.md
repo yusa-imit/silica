@@ -1053,8 +1053,8 @@ while (retries < max_retries) : (retries += 1) {
 
 ## Security Best Practices
 
-The server has no passwords, no TLS and no privileges. **Whoever reaches its port can read and change
-everything.** So what keeps the data safe is who can reach it.
+The server has no TLS and no privileges, and asks for passwords only if you want it. **Whoever is logged in
+can read and change everything**, and without passwords that is whoever reaches the port.
 
 ### 1. The Port
 
@@ -1073,7 +1073,22 @@ What goes over the network is not encrypted. Between machines, use a tunnel:
 ssh -N -L 5433:127.0.0.1:5433 db.example.com
 ```
 
-### 2. The Files
+### 2. Passwords
+
+With `--auth scram-sha-256` the server lets only those in who know the password of a role:
+
+```bash
+echo "CREATE ROLE app LOGIN PASSWORD '$(cat app.password)';" | silica mydb.db
+silica server --auth scram-sha-256 mydb.db
+```
+
+- The log of the server says who could not log in. Nothing slows down somebody who tries many passwords, so take
+  long ones.
+- A role that is logged in can do everything, so `ALTER ROLE app PASSWORD NULL` is the way to keep it out. Sessions
+  that are there go on: `pg_terminate_backend` ends them.
+- A client that does not log in within a minute is gone, with and without passwords.
+
+### 3. The Files
 
 The database and its log hold everything as it is. Only the user who runs the server needs them:
 
@@ -1083,13 +1098,13 @@ chmod 700 /var/lib/silica
 
 A disk that has to be encrypted needs that from the system, such as LUKS.
 
-### 3. Roles and Privileges
+### 4. Roles and Privileges
 
 CREATE ROLE, GRANT and REVOKE keep what they say, and the system tables and a dump show it. That makes the
 migrations of other programs work, but **no statement is refused because of a privilege**. Every session has the
 same user. See "Roles and Privileges" in the SQL reference.
 
-### 4. Row-Level Security
+### 5. Row-Level Security
 
 A policy holds for every session, so it can keep the rows of one customer from the queries that an application
 runs for another one. The application says for whom it works in a setting:
@@ -1103,7 +1118,7 @@ CREATE POLICY own ON orders
 This guards against a forgotten WHERE. It does not guard against somebody who can send statements of their own,
 since they can set the setting too.
 
-### 5. Backups
+### 6. Backups
 
 A backup holds everything too. Encrypt it before it leaves the machine:
 

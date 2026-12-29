@@ -157,6 +157,12 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "password_encryption",
+        .kind = .{ .choice = &.{&.{"scram-sha-256"}} },
+        .default = "scram-sha-256",
+        .description = "What is stored in the place of a password",
+    },
+    .{
         .name = "IntervalStyle",
         .kind = .{ .choice = &.{&.{"postgres"}} },
         .default = "postgres",

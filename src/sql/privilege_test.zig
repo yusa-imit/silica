@@ -8,6 +8,7 @@ const testing = std.testing;
 const Session = @import("answer_test.zig").Session;
 const Dump = @import("dump.zig").Dump;
 const privilege = @import("privilege.zig");
+const Secret = @import("scram.zig").Secret;
 
 fn expectRefused(session: *Session, message: []const u8, sql: []const u8) !void {
     errdefer std.log.err("{s}", .{sql});
@@ -117,6 +118,93 @@ test "a VALID UNTIL of an earlier version" {
     try testing.expect(std.mem.find(u8, text, "VALID UNTIL '2030-01-01 00:00:00+00';") != null);
     const wanted = "-- The next role had a VALID UNTIL that is no time.\nCREATE ROLE two ";
     try testing.expect(std.mem.find(u8, text, wanted) != null);
+}
+
+/// Whether a server that asks for passwords would let a role in with one.
+fn canLogIn(session: *Session, name: []const u8, password: []const u8) !bool {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const login = try session.db.loginOf(arena.allocator(), name) orelse return false;
+    const secret = login.secret orelse return false;
+    const wanted: Secret = .of(password, secret.salt, secret.iterations);
+    return login.is_allowed and std.meta.eql(wanted.stored_key, secret.stored_key) and
+        std.meta.eql(wanted.server_key, secret.server_key);
+}
+
+test "the passwords of roles" {
+    var session: Session = try .init(&.{
+        "CREATE USER app PASSWORD 'secret'",
+        "CREATE USER other PASSWORD 'secret' CONNECTION LIMIT 2",
+        "CREATE ROLE closed PASSWORD 'secret'",
+        "CREATE USER old PASSWORD 'secret' VALID UNTIL '2020-01-01'",
+        "CREATE USER fresh PASSWORD 'secret' VALID UNTIL 'infinity'",
+        "CREATE USER blank",
+    });
+    defer session.deinit();
+    for ([_][]const u8{ "app", "other", "fresh" }) |name| {
+        try testing.expect(try canLogIn(&session, name, "secret"));
+        try testing.expect(!try canLogIn(&session, name, "Secret"));
+    }
+    for ([_][]const u8{ "closed", "old", "blank", "silica", "nobody" }) |name| {
+        try testing.expect(!try canLogIn(&session, name, "secret"));
+    }
+
+    // The file does not say which roles have the same password, and has none in it.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const catalog = &session.db.catalog;
+    const app = (try catalog.getEntry(arena.allocator(), .role, "app")).?;
+    const other = (try catalog.getEntry(arena.allocator(), .role, "other")).?;
+    for ([_][]const u8{ app, other }) |record| {
+        try testing.expect(std.mem.find(u8, record, "secret") == null);
+        try testing.expect(std.mem.find(u8, record, "SCRAM-SHA-256$4096:") != null);
+    }
+    try testing.expect(!std.mem.eql(u8, app[0..100], other[0..100]));
+
+    try session.run("ALTER ROLE app PASSWORD 'new'");
+    try testing.expect(try canLogIn(&session, "app", "new"));
+    try testing.expect(!try canLogIn(&session, "app", "secret"));
+    try session.run("ALTER ROLE app NOLOGIN");
+    try testing.expect(!try canLogIn(&session, "app", "new"));
+    try session.run("ALTER ROLE app LOGIN");
+    try testing.expect(try canLogIn(&session, "app", "new"));
+    try session.run("ALTER ROLE app PASSWORD ''");
+    try testing.expect(!try canLogIn(&session, "app", ""));
+    // What `pg_authid` has in PostgreSQL, here of the password `pencil`.
+    try session.run("ALTER ROLE app PASSWORD 'SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$" ++
+        "WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:" ++
+        "wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU='");
+    try testing.expect(try canLogIn(&session, "app", "pencil"));
+    try session.run("ALTER ROLE app PASSWORD 'md50123456789abcdef0123456789abcdef'");
+    try testing.expect(!try canLogIn(&session, "app", "md50123456789abcdef0123456789abcdef"));
+
+    const text = "a password cannot have the character U+00B2";
+    try expectRefused(&session, text, "CREATE USER x PASSWORD 'm²'");
+}
+
+test "the password of the user that every session has" {
+    var session: Session = try .init(&.{"CREATE USER app"});
+    defer session.deinit();
+    try testing.expect(!try session.db.hasLogin());
+    try session.run("ALTER ROLE current_user PASSWORD 'secret'");
+    try testing.expect(try session.db.hasLogin());
+    try testing.expect(try canLogIn(&session, "silica", "secret"));
+    // The user is still there once, and the same.
+    try session.expect(
+        "SELECT rolname, rolsuper, rolcanlogin, rolbypassrls FROM pg_roles ORDER BY 1",
+        "app|f|t|f;silica|t|t|t",
+    );
+    const only = "of the user that every session has, only the password can change";
+    try expectRefused(&session, only, "ALTER ROLE silica NOLOGIN");
+    try expectRefused(&session, only, "ALTER ROLE silica PASSWORD 'x' CONNECTION LIMIT 1");
+    try testing.expect(try canLogIn(&session, "silica", "secret"));
+    const dump = try dumpOf(&session);
+    defer testing.allocator.free(dump);
+    try testing.expect(std.mem.find(u8, dump, "ROLE silica") == null);
+    const note = "-- The password of silica is not in this dump.\n";
+    try testing.expect(std.mem.find(u8, dump, note) != null);
+    try session.run("ALTER ROLE silica PASSWORD NULL");
+    try testing.expect(!try session.db.hasLogin());
 }
 
 test "the texts of a list" {

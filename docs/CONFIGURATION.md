@@ -70,6 +70,7 @@ how values are written.
 | `default_text_search_config` | `pg_catalog.english`. Functions take the name of another one |
 | `in_hot_standby` | `on` if another one of [three servers](THREE_SERVERS.md) takes the changes |
 | `integer_datetimes` | `on` |
+| `password_encryption` | `scram-sha-256` |
 | `IntervalStyle` | `postgres` |
 | `server_version`, `server_version_num` | `14.0`, `140000`: the PostgreSQL that the server is most like |
 | `standard_conforming_strings` | `on` |

@@ -12,9 +12,9 @@ const Uncancelable = silica.uncancelable.Uncancelable;
 const connection_mod = @import("connection.zig");
 const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
+const login_mod = @import("login.zig");
 const options_mod = @import("options.zig");
 const wire = @import("wire.zig");
-const auth = @import("auth.zig");
 const group_mod = @import("group.zig");
 const Group = group_mod.Group;
 const log = std.log.scoped(.server);
@@ -24,6 +24,10 @@ const read_buffer_size = 8192;
 
 /// How many clients may wait at the same moment until the server takes them.
 const connections_waiting_max = 128;
+
+/// How long a client can take until it is logged in, as in PostgreSQL. Only so many can be there at
+/// once, and those that say nothing would keep the others out.
+const login_time_max: Io.Duration = .fromSeconds(60);
 
 /// The clients that are connected.
 const Clients = struct {
@@ -39,6 +43,8 @@ const Clients = struct {
         /// What another connection has to tell to stop a statement of this one. The number is 0
         /// before there is a session.
         key: wire.BackendKeyData = .{ .number = 0, .secret = 0 },
+        /// The role whose password it knows. Empty if the server asks for none.
+        role: []const u8 = "",
 
         /// `advisory_lock.Session.Host`. What it reads next is the end of the connection.
         fn wake(context: *anyopaque) void {
@@ -54,6 +60,21 @@ const Clients = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         client.key = .{ .number = number, .secret = std.mem.readInt(u32, &secret, .big) };
+    }
+
+    /// False if `limit` others are there with the same role. It has to live as long as the client.
+    fn giveRole(self: *Clients, client: *Client, role: []const u8, limit: ?usize) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var count: usize = 0;
+        var next = self.list.first;
+        while (next) |node| : (next = node.next) {
+            const other: *Client = @alignCast(@fieldParentPtr("node", node));
+            count += @intFromBool(std.mem.eql(u8, other.role, role));
+        }
+        if (limit) |max| if (count >= max) return false;
+        client.role = role;
+        return true;
     }
 
     fn has(self: *Clients, key: wire.BackendKeyData) bool {
@@ -153,6 +174,83 @@ const Herald = struct {
     }
 };
 
+/// Reads what a client sends. Until it is logged in it has only so much time, however it sends it.
+const ClientReader = struct {
+    reader: net.Stream.Reader,
+    /// When the client has to be logged in.
+    deadline: Io.Timeout,
+    usual: *const Io.Reader.VTable,
+
+    /// The result has to be at its place before somebody reads.
+    fn init(stream: net.Stream, io: Io, buffer: []u8, time: Io.Duration) ClientReader {
+        var self: ClientReader = .{
+            .reader = stream.reader(io, buffer),
+            .deadline = .{ .deadline = .fromNow(io, .{ .raw = time, .clock = .awake }) },
+            .usual = undefined,
+        };
+        self.usual = self.reader.interface.vtable;
+        self.reader.interface.vtable = &.{ .stream = streamInTime, .readVec = readInTime };
+        return self;
+    }
+
+    /// The client is logged in, and can take as long as it wants.
+    fn endLogin(self: *ClientReader) void {
+        self.reader.interface.vtable = self.usual;
+    }
+
+    fn streamInTime(
+        reader: *Io.Reader,
+        out: *Io.Writer,
+        limit: Io.Limit,
+    ) Io.Reader.StreamError!usize {
+        const count = try receive(reader, limit.slice(try out.writableSliceGreedy(1)));
+        out.advance(count);
+        return count;
+    }
+
+    /// Into the buffer of the reader. There is always room for a part of what somebody wants.
+    fn readInTime(reader: *Io.Reader, _: [][]u8) Io.Reader.Error!usize {
+        if (reader.seek == reader.end) {
+            reader.seek = 0;
+            reader.end = 0;
+        }
+        reader.end += try receive(reader, reader.buffer[reader.end..]);
+        return 0;
+    }
+
+    fn receive(interface: *Io.Reader, into: []u8) Io.Reader.Error!usize {
+        const reader: *net.Stream.Reader = @alignCast(@fieldParentPtr("interface", interface));
+        const self: *ClientReader = @alignCast(@fieldParentPtr("reader", reader));
+        return readWithin(reader, into, self.deadline) catch |err| switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.Timeout => {
+                log.warn("a client has taken too long to log in", .{});
+                return error.ReadFailed;
+            },
+            else => |cause| {
+                reader.err = cause;
+                return error.ReadFailed;
+            },
+        };
+    }
+};
+
+/// Reads some bytes past the buffer of the reader, at least one.
+fn readWithin(reader: *net.Stream.Reader, into: []u8, timeout: Io.Timeout) !usize {
+    var data: [1][]u8 = .{into};
+    const operation: Io.Operation = .{ .net_read = .{
+        .socket_handle = reader.stream.socket.handle,
+        .data = &data,
+    } };
+    const result = reader.io.operateTimeout(operation, timeout) catch |err| switch (err) {
+        // The standard library cannot do it on Windows yet, so there the client has no limit.
+        error.ConcurrencyUnavailable => try reader.io.operate(operation),
+        else => |other| return other,
+    };
+    const count = (try result.net_read).data_len;
+    return if (count == 0) error.EndOfStream else count;
+}
+
 /// Server represents a TCP server that accepts PostgreSQL wire protocol connections
 pub const Server = struct {
     /// Used for sockets, clocks, randomness and the database. Must outlive the server.
@@ -170,8 +268,9 @@ pub const Server = struct {
     running: bool,
     max_connections: usize,
     active_connections: std.atomic.Value(usize),
-    auth_method: auth.AuthMethod,
-    credentials: auth.CredentialStore,
+    login: login_mod.Method,
+    /// For the questions that a client gets about a role that is not there.
+    login_key: silica.scram.Key,
 
     const Self = @This();
 
@@ -181,7 +280,7 @@ pub const Server = struct {
         port: u16 = 5433,
         max_connections: usize = 100,
         database_path: []const u8,
-        auth_method: auth.AuthMethod = .trust, // Default to trust for development
+        login: login_mod.Method = .trust,
         /// To find the per-user config file. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
         /// If the server is one of a group.
@@ -224,19 +323,8 @@ pub const Server = struct {
         errdefer if (group) |some| some.close();
         database.pages.quorum = database.storage.quorum;
 
-        // Initialize credential store
-        var credentials = auth.CredentialStore.init(allocator);
-
-        // Add default user for development (only if using MD5 or SCRAM)
-        if (config.auth_method == .md5) {
-            const hash = try auth.storePasswordMd5(allocator, "postgres", "postgres");
-            defer allocator.free(hash);
-            try credentials.addUser("postgres", hash);
-        } else if (config.auth_method == .scram_sha_256) {
-            const hash = try auth.storePasswordScram(io, allocator, "postgres", .{});
-            defer allocator.free(hash);
-            try credentials.addUser("postgres", hash);
-        }
+        var login_key: silica.scram.Key = undefined;
+        io.random(&login_key);
 
         return Self{
             .io = io,
@@ -251,14 +339,13 @@ pub const Server = struct {
             .running = false,
             .max_connections = config.max_connections,
             .active_connections = std.atomic.Value(usize).init(0),
-            .auth_method = config.auth_method,
-            .credentials = credentials,
+            .login = config.login,
+            .login_key = login_key,
         };
     }
 
     /// Deinitialize the server and clean up resources
     pub fn deinit(self: *Self) void {
-        self.credentials.deinit();
         self.listener.deinit(self.io);
         if (self.group) |group| group.close();
         self.database.close();
@@ -275,8 +362,31 @@ pub const Server = struct {
         var accepting = try self.io.concurrent(acceptClients, .{self});
         defer _ = accepting.cancel(self.io) catch {};
         log.info("Silica server listening on {f}", .{self.address});
+        self.warnOfLogins();
         try self.ended.wait(self.io);
         if (self.group) |group| if (group.failure.load(.acquire)) return error.GroupFailed;
+    }
+
+    fn warnOfLogins(self: *Self) void {
+        switch (self.login) {
+            .trust => if (!isLoopback(self.address)) log.warn(
+                "whoever reaches {f} can read and change everything: see --auth",
+                .{self.address},
+            ),
+            .@"scram-sha-256" => {
+                if (self.group != null) return; // It can be behind the others.
+                if (self.database.hasLogin() catch return) return; // The clients hear of an error.
+                log.warn("nobody can log in, because no role has LOGIN and a password: set one " ++
+                    "with ALTER ROLE silica PASSWORD '...' in the shell", .{});
+            },
+        }
+    }
+
+    fn isLoopback(address: net.IpAddress) bool {
+        return switch (address) {
+            .ip4 => |ip4| ip4.bytes[0] == 127,
+            .ip6 => |ip6| std.mem.eql(u8, &ip6.bytes, &net.Ip6Address.loopback(0).bytes),
+        };
     }
 
     fn acceptClients(self: *Self) !void {
@@ -372,11 +482,12 @@ pub const Server = struct {
         // One reader for the whole connection: it may read ahead, so the bytes after the startup
         // message would be lost with a second one.
         var read_buf: [read_buffer_size]u8 = undefined;
-        var stream_reader = client.reader(self.io, &read_buf);
+        var client_reader: ClientReader = .init(client, self.io, &read_buf, login_time_max);
+        const stream_reader = &client_reader.reader;
 
         // Perform startup handshake and authentication
         const payload = self.readStartup(client, &stream_reader.interface) catch |err| {
-            log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
+            log.warn("Startup handshake failed: {any}", .{readCause(stream_reader, err)});
             return;
         } orelse return;
         defer self.allocator.free(payload);
@@ -385,11 +496,6 @@ pub const Server = struct {
             return;
         };
         defer startup.deinit(self.allocator);
-        self.authenticate(client, &stream_reader.interface, &startup) catch |err| {
-            log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
-            return;
-        };
-
         var session = self.database.openSession(self.allocator, .{
             .environ_map = self.environ_map,
         }) catch |err| {
@@ -397,6 +503,12 @@ pub const Server = struct {
             return;
         };
         defer session.close();
+        self.authenticate(&entry, &stream_reader.interface, &startup, &session) catch |err| {
+            if (err == error.Refused) return; // It has been told, and the log too.
+            log.warn("Startup handshake failed: {any}", .{readCause(stream_reader, err)});
+            return;
+        };
+        client_reader.endLogin();
         self.clients.giveKey(&entry, session.advisory_locks.number);
         session.advisory_locks.setHost(self.io, .{
             .context = &entry,
@@ -423,8 +535,8 @@ pub const Server = struct {
         conn.group = self.group;
 
         // Process messages from the client
-        self.processMessages(&conn, client, &stream_reader) catch |err| {
-            log.warn("Connection error: {any}", .{readCause(&stream_reader, err)});
+        self.processMessages(&conn, client, stream_reader) catch |err| {
+            log.warn("Connection error: {any}", .{readCause(stream_reader, err)});
         };
     }
 
@@ -547,105 +659,38 @@ pub const Server = struct {
     /// Asks the client for its password, if the server wants one.
     fn authenticate(
         self: *Self,
-        stream: net.Stream,
+        client: *Clients.Client,
         reader: *Io.Reader,
         startup: *const wire.Startup,
+        session: *Database,
     ) !void {
+        var buffer: [512]u8 = undefined;
+        var writer = client.stream.writer(self.io, &buffer);
+        const out = &writer.interface;
         if (startup.protocol_version != wire.version_3_0) {
             // Clients of PostgreSQL 18 can ask for 3.2, and go on with 3.0 if they get this answer.
-            var write_buf: Io.Writer.Allocating = .init(self.allocator);
-            defer write_buf.deinit();
             if (startup.protocol_version >> 16 != 3) return error.UnsupportedProtocol;
-            try (wire.NegotiateProtocolVersion{}).write(&write_buf.writer);
-            try self.flushResponse(stream, &write_buf);
+            try (wire.NegotiateProtocolVersion{}).write(out);
         }
-
-        // Authenticate based on configured method
-        switch (self.auth_method) {
-            .trust => {
-                // TRUST: no password verification
-                try auth.authenticateTrust(startup.user);
-
-                // Send AuthenticationOk
-                var write_buf: Io.Writer.Allocating = .init(self.allocator);
-                defer write_buf.deinit();
-                const writer = &write_buf.writer;
-
-                const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
-                try auth_ok.write(writer);
-                try self.flushResponse(stream, &write_buf);
-            },
-            .md5 => {
-                // MD5: send salt, wait for password response
-                const random: std.Random.IoSource = .{ .io = self.io };
-                const salt = auth.generateMd5Salt(random.interface());
-
-                // Send AuthenticationMD5Password
-                var write_buf: Io.Writer.Allocating = .init(self.allocator);
-                defer write_buf.deinit();
-                const writer = &write_buf.writer;
-
-                const auth_md5 = wire.Authentication{ .auth_type = .md5_password, .salt = salt };
-                try auth_md5.write(writer);
-                try self.flushResponse(stream, &write_buf);
-
-                // Read password response
-                const msg = try wire.readMessage(reader, self.allocator);
-                defer self.allocator.free(msg.payload);
-
-                if (msg.msg_type != 'p') return error.ProtocolError;
-                const pwd_msg = try wire.PasswordMessage.parse(msg.payload);
-
-                // Verify password
-                const cred = self.credentials.getUser(startup.user) orelse
-                    return error.AuthenticationFailed;
-                const verified = try auth.verifyPasswordMd5(
-                    self.allocator,
-                    cred.password_hash,
-                    pwd_msg.password,
-                    startup.user,
-                    salt,
-                );
-                if (!verified) return error.AuthenticationFailed;
-
-                // Send AuthenticationOk
-                const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
-                try auth_ok.write(writer);
-                try self.flushResponse(stream, &write_buf);
-            },
-            .scram_sha_256 => {
-                // SCRAM-SHA-256: send challenge (simplified - full SASL exchange TBD)
-                // For now, fall back to AuthenticationCleartextPassword
-                var write_buf: Io.Writer.Allocating = .init(self.allocator);
-                defer write_buf.deinit();
-                const writer = &write_buf.writer;
-
-                const auth_cleartext = wire.Authentication{
-                    .auth_type = .cleartext_password,
-                    .salt = null,
-                };
-                try auth_cleartext.write(writer);
-                try self.flushResponse(stream, &write_buf);
-
-                // Read password response
-                const msg = try wire.readMessage(reader, self.allocator);
-                defer self.allocator.free(msg.payload);
-
-                if (msg.msg_type != 'p') return error.ProtocolError;
-                const pwd_msg = try wire.PasswordMessage.parse(msg.payload);
-
-                // Verify password
-                const cred = self.credentials.getUser(startup.user) orelse
-                    return error.AuthenticationFailed;
-                const verified = try auth.verifyPasswordScram(cred.password_hash, pwd_msg.password);
-                if (!verified) return error.AuthenticationFailed;
-
-                // Send AuthenticationOk
-                const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
-                try auth_ok.write(writer);
-                try self.flushResponse(stream, &write_buf);
-            },
+        if (self.login == .@"scram-sha-256") {
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            const name = startup.user;
+            const known =
+                try login_mod.ask(session, arena.allocator(), name, &self.login_key, reader, out);
+            const limit: ?usize = if (known.is_superuser or known.connection_limit < 0)
+                null
+            else
+                @intCast(known.connection_limit);
+            if (!self.clients.giveRole(client, name, limit)) {
+                const text = "too many connections for role \"{s}\"";
+                const message = try std.fmt.allocPrint(arena.allocator(), text, .{name});
+                try login_mod.refuse(out, "53300", message);
+                return error.Refused;
+            }
         }
+        try (wire.Authentication{ .kind = .ok }).write(out);
+        try out.flush();
     }
 
     /// Process wire protocol messages from a client stream
@@ -709,16 +754,10 @@ pub const Server = struct {
     fn awaitMessage(stream_reader: *net.Stream.Reader, timeout: Io.Timeout) !bool {
         const reader = &stream_reader.interface;
         if (timeout == .none or reader.bufferedLen() > 0) return true;
-        const io = stream_reader.io;
-        var data: [1][]u8 = .{reader.buffer};
-        const result = io.operateTimeout(.{ .net_read = .{
-            .socket_handle = stream_reader.stream.socket.handle,
-            .data = &data,
-        } }, timeout) catch |err| return if (err == error.Timeout) false else err;
-        const len = (try result.net_read).data_len;
-        if (len == 0) return error.EndOfStream;
+        const count = readWithin(stream_reader, reader.buffer, timeout) catch |err|
+            return if (err == error.Timeout) false else err;
         reader.seek = 0;
-        reader.end = len;
+        reader.end = count;
         return true;
     }
 
@@ -775,6 +814,30 @@ test "Server.init with custom config" {
 
     try std.testing.expectEqual(@as(usize, 50), server.max_connections);
     try std.testing.expect(server.address.getPort() != 0);
+}
+
+test "a client has only so much time until it is logged in" {
+    const io = std.testing.io;
+    const address: net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try listener_mod.listen(io, address, 1);
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+
+    var buffer: [16]u8 = undefined;
+    var in_time: ClientReader = .init(stream, io, &buffer, .fromSeconds(60));
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll("abc");
+    try std.testing.expectEqualStrings("abc", try in_time.reader.interface.take(3));
+
+    var late: ClientReader = .init(stream, io, &buffer, .fromMilliseconds(20));
+    try writer.interface.writeAll("d");
+    try std.testing.expectError(error.ReadFailed, late.reader.interface.take(2));
+    late.endLogin();
+    try writer.interface.writeAll("e");
+    try std.testing.expectEqualStrings("de", try late.reader.interface.take(2));
 }
 
 test "a second server does not get the port, and leaves its database alone" {

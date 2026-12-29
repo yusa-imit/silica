@@ -48,6 +48,7 @@ pub const keyword = @import("sql/keyword.zig");
 pub const maintenance = @import("sql/maintenance.zig");
 pub const privilege = @import("sql/privilege.zig");
 pub const role = @import("sql/role.zig");
+pub const scram = @import("sql/scram.zig");
 pub const storage_option = @import("sql/storage_option.zig");
 pub const temporary = @import("sql/temporary.zig");
 pub const materialized_view = @import("sql/materialized_view.zig");

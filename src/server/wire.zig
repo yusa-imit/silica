@@ -99,9 +99,10 @@ pub const TransactionStatus = enum(u8) {
 /// Authentication request types
 pub const AuthenticationType = enum(i32) {
     ok = 0,
-    cleartext_password = 3,
-    md5_password = 5,
-    scram_sha_256 = 10,
+    /// The names of the ways to log in, each with a 0 behind it, and one more at the end.
+    sasl = 10,
+    sasl_continue = 11,
+    sasl_final = 12,
     _,
 };
 
@@ -579,34 +580,16 @@ pub const NegotiateProtocolVersion = struct {
     }
 };
 
-/// PasswordMessage (client response to authentication request)
-pub const PasswordMessage = struct {
-    password: []const u8,
-
-    pub fn parse(payload: []const u8) !PasswordMessage {
-        // Payload is null-terminated password string
-        if (payload.len == 0) return error.InvalidMessage;
-        if (payload[payload.len - 1] != 0) return error.InvalidMessage;
-        return PasswordMessage{ .password = payload[0 .. payload.len - 1] };
-    }
-};
-
 /// Authentication message
 pub const Authentication = struct {
-    auth_type: AuthenticationType,
-    salt: ?[4]u8, // for MD5
+    kind: AuthenticationType,
+    data: []const u8 = "",
 
-    pub fn write(self: Authentication, writer: anytype) !void {
+    pub fn write(self: Authentication, writer: *std.Io.Writer) !void {
         try writer.writeByte(@backingInt(BackendMessageType.authentication));
-
-        if (self.salt) |salt| {
-            try writer.writeInt(i32, 12, .big); // length = 4 + 4 + 4
-            try writer.writeInt(i32, @backingInt(self.auth_type), .big);
-            try writer.writeAll(&salt);
-        } else {
-            try writer.writeInt(i32, 8, .big); // length = 4 + 4
-            try writer.writeInt(i32, @backingInt(self.auth_type), .big);
-        }
+        try writer.writeInt(i32, @intCast(4 + 4 + self.data.len), .big);
+        try writer.writeInt(i32, @backingInt(self.kind), .big);
+        try writer.writeAll(self.data);
     }
 };
 
@@ -688,9 +671,16 @@ pub fn readStartupMessage(reader: *std.Io.Reader, allocator: Allocator) ![]u8 {
     return readPayload(reader, allocator, startup_message_size_max);
 }
 
+/// The answer of a client to an `Authentication` that asks for something.
+pub fn readPassword(reader: *std.Io.Reader, allocator: Allocator) ![]u8 {
+    if (try reader.takeByte() != 'p') return error.InvalidMessage;
+    return readPayload(reader, allocator, password_size_max);
+}
+
 /// The limits of PostgreSQL. A client sends the startup message before it has given a password.
 const message_size_max = 1 << 30;
 const startup_message_size_max = 10_000;
+const password_size_max = 1024;
 
 /// Reads the length of a message, and then the rest in pieces: a length without the bytes must not
 /// cost memory.
@@ -1131,43 +1121,14 @@ test "readMessage - unexpected EOF" {
     try std.testing.expectError(error.UnexpectedEof, result);
 }
 
-test "Authentication message - with salt" {
-    const allocator = std.testing.allocator;
-    const auth = Authentication{
-        .auth_type = .md5_password,
-        .salt = [4]u8{ 0x12, 0x34, 0x56, 0x78 },
-    };
-
-    var buf: std.Io.Writer.Allocating = .init(allocator);
-    defer buf.deinit();
-
-    try auth.write(&buf.writer);
-
-    try std.testing.expectEqual(@as(u8, 'R'), buf.written()[0]);
-    const len = std.mem.readInt(i32, buf.written()[1..5], .big);
-    try std.testing.expectEqual(@as(i32, 12), len);
-    const auth_type = std.mem.readInt(i32, buf.written()[5..9], .big);
-    try std.testing.expectEqual(@as(i32, 5), auth_type); // MD5
-    try std.testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 0x78 }, buf.written()[9..13].*);
-}
-
-test "Authentication message - without salt" {
-    const allocator = std.testing.allocator;
-    const auth = Authentication{
-        .auth_type = .ok,
-        .salt = null,
-    };
-
-    var buf: std.Io.Writer.Allocating = .init(allocator);
-    defer buf.deinit();
-
-    try auth.write(&buf.writer);
-
-    try std.testing.expectEqual(@as(u8, 'R'), buf.written()[0]);
-    const len = std.mem.readInt(i32, buf.written()[1..5], .big);
-    try std.testing.expectEqual(@as(i32, 8), len);
-    const auth_type = std.mem.readInt(i32, buf.written()[5..9], .big);
-    try std.testing.expectEqual(@as(i32, 0), auth_type); // OK
+test "Authentication message" {
+    var buffer: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try (Authentication{ .kind = .ok }).write(&writer);
+    try (Authentication{ .kind = .sasl_final, .data = "v=x" }).write(&writer);
+    const expected = "R\x00\x00\x00\x08\x00\x00\x00\x00" ++
+        "R\x00\x00\x00\x0b\x00\x00\x00\x0cv=x";
+    try std.testing.expectEqualStrings(expected, writer.buffered());
 }
 
 test "DataRow - empty columns" {
@@ -1292,22 +1253,18 @@ test "Startup message - user without database uses user as database" {
     try std.testing.expectEqualStrings("alice", startup.database); // Falls back to user
 }
 
-test "PasswordMessage parsing" {
-    const payload = "secret\x00";
-    const pwd_msg = try PasswordMessage.parse(payload);
-    try std.testing.expectEqualStrings("secret", pwd_msg.password);
-}
-
-test "PasswordMessage - empty password" {
-    const payload = "\x00";
-    const pwd_msg = try PasswordMessage.parse(payload);
-    try std.testing.expectEqualStrings("", pwd_msg.password);
-}
-
-test "PasswordMessage - missing null terminator" {
-    const payload = "secret";
-    const result = PasswordMessage.parse(payload);
-    try std.testing.expectError(error.InvalidMessage, result);
+test "readPassword takes nothing else, and nothing long" {
+    const allocator = std.testing.allocator;
+    var good: std.Io.Reader = .fixed("p\x00\x00\x00\x07abc");
+    const payload = try readPassword(&good, allocator);
+    defer allocator.free(payload);
+    try std.testing.expectEqualStrings("abc", payload);
+    const wrong = [_][]const u8{ "Q\x00\x00\x00\x07abc", "p\x00\x00\x10\x00", "p\x00\x00\x00\x03" };
+    for (wrong) |bytes| {
+        var reader: std.Io.Reader = .fixed(bytes);
+        const result = readPassword(&reader, allocator);
+        try std.testing.expectError(error.InvalidMessage, result);
+    }
 }
 
 // ── Describe, ParameterDescription, NoData Tests ───────────────

@@ -22,11 +22,14 @@ pub fn writeRole(dump: *Dump, name: []const u8) !void {
     defer info.deinit();
     const out = dump.out;
     try out.writeAll("\n");
+    const is_own = std.mem.eql(u8, name, privilege.own_name);
     if (info.password != null) {
         // People pass on a dump more easily than the file.
         dump.passwords_left_out += 1;
-        try out.writeAll("-- The password of the next role is not in this dump.\n");
+        const which = if (is_own) name else "the next role";
+        try out.print("-- The password of {s} is not in this dump.\n", .{which});
     }
+    if (is_own) return; // Every database has it.
     const end = if (info.valid_until) |text| try role.endOf(dump.arena.allocator(), text) else null;
     if (info.valid_until != null and end == null) {
         // An earlier version took any text.

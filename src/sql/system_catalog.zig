@@ -350,6 +350,7 @@ pub const Snapshot = struct {
             });
         }
         for (try own_catalog.listEntries(arena, .role)) |entry| {
+            if (std.mem.eql(u8, entry.name, own_name)) continue; // It is there only for a password.
             const number = try self.numberFor("role", entry.name, "");
             try self.roles.put(arena, number, try own_catalog.getRole(entry.name));
         }

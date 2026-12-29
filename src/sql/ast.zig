@@ -1795,7 +1795,7 @@ pub const RoleOptions = struct {
     replication: ?bool = null, // REPLICATION or NOREPLICATION
     bypassrls: ?bool = null, // BYPASSRLS or NOBYPASSRLS
     connection_limit: ?i32 = null, // CONNECTION LIMIT count
-    /// PASSWORD 'password'. The text goes nowhere, because nothing asks for it.
+    /// PASSWORD 'password', and later what the file has in its place.
     password: ?[]const u8 = null,
     has_no_password: bool = false, // PASSWORD NULL
     valid_until: ?[]const u8 = null, // VALID UNTIL 'timestamp'
