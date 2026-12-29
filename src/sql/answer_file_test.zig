@@ -399,3 +399,7 @@ test "parts of a JSONB" {
 test "the values of variables in PL/pgSQL" {
     try expectAnswers("plpgsql_value");
 }
+
+test "why a JSON function fails" {
+    try expectAnswers("json_failure");
+}

@@ -417,6 +417,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLSTATE: `invalid input syntax for type integer: "abc"`, `date/time field value out of range: "2024-13-01"`,
   `operator does not exist: text = integer`. It was "invalid text for the type" or "the value has the wrong type".
   psql shows the place in the statement, and an error in a parameter says which one it is.
+- The functions for JSON say why they fail, such as `cannot set path in scalar` or `null value not allowed for object
+  key`, with the hints and the SQLSTATEs of PostgreSQL. All of them said `the function has no value for this argument`.
 - `UPDATE t SET amount = true` was no error for a table without rows.
 - `EXISTS (SELECT 1 FROM p WHERE p.id = 5 AND p.user_id = u.id)` was the error "column does not exist" if `p.id` has
   an index.

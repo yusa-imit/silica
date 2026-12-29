@@ -144,6 +144,9 @@ pub const Accumulator = struct {
         args: []const Value,
     ) (std.Io.Writer.Error || json_function.Error)!void {
         if (args.len == 2) {
+            if (args[0] == .null_value and self.func == .jsonb_object_agg) {
+                return json_function.refuse("field name must not be null", .{});
+            }
             try writer.writeAll(if (self.count == 0) "{ " else ", ");
             return json_function.writeMember(self.gpa, writer, args[0], args[1]);
         }

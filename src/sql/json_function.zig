@@ -18,6 +18,7 @@ pub const Error = function.Error;
 const Node = json.Node;
 const executor = @import("executor.zig");
 const json_path_function = @import("json_path_function.zig");
+const reason = @import("reason.zig");
 const Record = @import("record.zig").Record;
 const Value = executor.Value;
 
@@ -29,7 +30,7 @@ pub const functions = [_]Entry{
     } },
     .{ "json_array_length", .{ .arguments = &.{.json}, .required = 1, .call = arrayLength } },
     .{ "json_build_array", builder(buildArray, .json) },
-    .{ "json_build_object", builder(buildObject, .json) },
+    .{ "json_build_object", builder(buildObject(.json), .json) },
     .{ "json_exists", .{
         .arguments = &.{ .jsonb, .text },
         .required = 2,
@@ -54,7 +55,7 @@ pub const functions = [_]Entry{
     .{ "json_value", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = pathValue } },
     .{ "jsonb_array_length", .{ .arguments = &.{.jsonb}, .required = 1, .call = arrayLength } },
     .{ "jsonb_build_array", builder(buildArray, .jsonb) },
-    .{ "jsonb_build_object", builder(buildObject, .jsonb) },
+    .{ "jsonb_build_object", builder(buildObject(.jsonb), .jsonb) },
     .{ "jsonb_exists", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = keyExists } },
     .{ "jsonb_extract_path", extractor(.jsonb, extractPath) },
     .{ "jsonb_extract_path_text", extractor(.jsonb, extractPathText) },
@@ -268,15 +269,37 @@ fn buildArray(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Erro
     try writer.writeByte(']');
 }
 
-fn buildObject(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Error || Error)!void {
-    if (args.len % 2 != 0) return error.InvalidArgument;
-    try writer.writeByte('{');
-    var i: usize = 0;
-    while (i < args.len) : (i += 2) {
-        if (i > 0) try writer.writeAll(", ");
-        try writeMember(gpa, writer, args[i], args[i + 1]);
-    }
-    try writer.writeByte('}');
+fn buildObject(comptime kind: Kind) WriteFn {
+    return struct {
+        fn write(
+            gpa: Allocator,
+            writer: *Writer,
+            args: []const Value,
+        ) (Writer.Error || Error)!void {
+            if (args.len % 2 != 0) {
+                const err = refuse("argument list must have even number of elements", .{});
+                const hint = "The arguments of {t}_build_object() must consist of alternating " ++
+                    "keys and values.";
+                reason.suggest(hint, .{kind});
+                return err;
+            }
+            try writer.writeByte('{');
+            var i: usize = 0;
+            while (i < args.len) : (i += 2) {
+                if (i > 0) try writer.writeAll(", ");
+                if (kind == .jsonb and args[i] == .null_value) {
+                    return refuse("argument {d}: key must not be null", .{i + 1});
+                }
+                try writeMember(gpa, writer, args[i], args[i + 1]);
+            }
+            try writer.writeByte('}');
+        }
+    }.write;
+}
+
+/// The statement fails and says this.
+pub fn refuse(comptime format: []const u8, args: anytype) Error {
+    return reason.give(Error.InvalidArgument, "22023", format, args);
 }
 
 /// `"key" : value`
@@ -287,7 +310,10 @@ pub fn writeMember(
     value: Value,
 ) (Writer.Error || Error)!void {
     switch (key) {
-        .null_value, .array, .json, .jsonb => return error.InvalidArgument,
+        .null_value => return noKey(),
+        .array, .record, .json, .jsonb => {
+            return refuse("key value must be scalar, not array, composite, or json", .{});
+        },
         else => {},
     }
     const name = try cast.format(gpa, key);
@@ -295,6 +321,11 @@ pub fn writeMember(
     try json.writeString(writer, name);
     try writer.writeAll(" : ");
     try writeValue(gpa, writer, value);
+}
+
+fn noKey() Error {
+    const text = "null value not allowed for object key";
+    return reason.give(Error.InvalidArgument, "22004", text, .{});
 }
 
 /// `json_object('{key, value, ...}')`, `json_object('{{key, value}, ...}')`, and
@@ -307,12 +338,18 @@ fn objectOfTexts(
     const first = args[0].array;
     const is_nested = first.len > 0 and first[0] == .array;
     if (args.len == 2) {
-        if (is_nested or first.len != args[1].array.len) return error.InvalidArgument;
-        for (args[1].array) |value| if (value == .array) return error.InvalidArgument;
+        const second = args[1].array;
+        if (is_nested or (second.len > 0 and second[0] == .array)) {
+            return wrongArray("wrong number of array subscripts");
+        }
+        if (first.len != second.len) return wrongArray("mismatched array dimensions");
     } else if (is_nested) {
-        if (first[0].array.len != 2) return error.InvalidArgument;
-        for (first[0].array) |value| if (value == .array) return error.InvalidArgument;
-    } else if (first.len % 2 != 0) return error.InvalidArgument;
+        const pair = first[0].array;
+        if (pair[0] == .array) return wrongArray("wrong number of array subscripts");
+        if (pair.len != 2) return wrongArray("array must have two columns");
+    } else if (first.len % 2 != 0) {
+        return wrongArray("array must have even number of elements");
+    }
 
     const members_count = if (args.len == 2 or is_nested) first.len else first.len / 2;
     try writer.writeByte('{');
@@ -329,6 +366,10 @@ fn objectOfTexts(
     try writer.writeByte('}');
 }
 
+fn wrongArray(comptime text: []const u8) Error {
+    return reason.give(Error.InvalidArgument, "2202E", text, .{});
+}
+
 // ── What a document says about itself ──
 
 fn typeName(gpa: Allocator, args: []const Value) Error!Value {
@@ -338,14 +379,24 @@ fn typeName(gpa: Allocator, args: []const Value) Error!Value {
 
 fn arrayLength(_: Allocator, args: []const Value) Error!Value {
     const text = try documentOf(args[0]);
-    if (json.kindOf(text) != .array) return error.InvalidArgument;
+    switch (json.kindOf(text)) {
+        .array => {},
+        .object => return refuse("cannot get array length of a non-array", .{}),
+        else => return refuse("cannot get array length of a scalar", .{}),
+    }
     return .{ .integer = @intCast(json.count(text)) };
+}
+
+fn refuseKeys(prefix: []const u8, kind: json.Kind) Error {
+    const what = if (kind == .array) "an array" else "a scalar";
+    return refuse("cannot call {s}_object_keys on {s}", .{ prefix, what });
 }
 
 /// A list of the keys. PostgreSQL gives a row for each.
 fn objectKeys(gpa: Allocator, args: []const Value) Error!Value {
     const text = try documentOf(args[0]);
-    if (json.kindOf(text) != .object) return error.InvalidArgument;
+    const kind = json.kindOf(text);
+    if (kind != .object) return refuseKeys(if (args[0] == .jsonb) "jsonb" else "json", kind);
     var keys: std.ArrayList(Value) = .empty;
     errdefer {
         for (keys.items) |key| key.free(gpa);
@@ -456,14 +507,14 @@ fn setPath(gpa: Allocator, args: []const Value) Error!Value {
 /// `jsonb_set` with another meaning of a NULL as the new value, which the last argument tells.
 fn setPathLax(gpa: Allocator, args: []const Value) Error!Value {
     for (args, 0..) |arg, i| if (i != 2 and arg == .null_value) {
-        return if (i < 4) .null_value else error.InvalidArgument;
+        return if (i < 4) .null_value else unknownUse();
     };
     if (args[2] != .null_value) return setPath(gpa, args[0..@min(args.len, 4)]);
     const Use = enum { use_json_null, delete_key, return_target, raise_exception };
     const use = if (args.len < 5)
         .use_json_null
     else
-        std.meta.stringToEnum(Use, args[4].text) orelse return error.InvalidArgument;
+        std.meta.stringToEnum(Use, args[4].text) orelse return unknownUse();
     return switch (use) {
         .use_json_null => {
             const creates = args.len < 4 or args[3].boolean;
@@ -472,8 +523,23 @@ fn setPathLax(gpa: Allocator, args: []const Value) Error!Value {
         },
         .delete_key => changePath(gpa, args[0], args[1], .null_value, .delete),
         .return_target => args[0].dupe(gpa),
-        .raise_exception => error.InvalidArgument,
+        .raise_exception => {
+            const text = "JSON value must not be null";
+            const err = reason.give(Error.InvalidArgument, "22004", text, .{});
+            const detail = "Exception was raised because null_value_treatment is " ++
+                "\"raise_exception\".";
+            reason.explain(detail, .{});
+            const hint = "To avoid, either change the null_value_treatment argument or ensure " ++
+                "that an SQL NULL is not passed.";
+            reason.suggest(hint, .{});
+            return err;
+        },
     };
+}
+
+fn unknownUse() Error {
+    return refuse("null_value_treatment must be \"delete_key\", \"return_target\", " ++
+        "\"use_json_null\", or \"raise_exception\"", .{});
 }
 
 fn insertPath(gpa: Allocator, args: []const Value) Error!Value {
@@ -493,9 +559,12 @@ fn changePath(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const node = try json.parse(arena, try documentOf(document));
-    if (node.isScalar()) return error.InvalidArgument;
-    for (path.array) |step| {
-        if (step == .array) return error.InvalidArgument;
+    if (path.array.len > 0 and path.array[0] == .array) {
+        return wrongArray("wrong number of array subscripts");
+    }
+    if (node.isScalar()) {
+        const verb = if (change == .delete) "delete" else "set";
+        return refuse("cannot {s} path in scalar", .{verb});
     }
     const is_empty = switch (node) {
         .array => |items| items.len == 0,
@@ -504,19 +573,41 @@ fn changePath(
     const adds = change != .delete and change != .replace;
     if (path.array.len == 0 or (is_empty and !adds)) return document.dupe(gpa);
     const new_node: Node = if (change == .delete) .null else try json.parse(arena, new.jsonb);
-    const changed = try changeNode(arena, node, path.array, new_node, change);
+    const way: Way = .{ .steps = path.array };
+    const changed = try changeNode(arena, node, way, new_node, change);
     return .{ .jsonb = try json.print(gpa, changed, .jsonb) };
 }
+
+/// A path, and how much of it is behind us.
+const Way = struct {
+    steps: []const Value,
+    count: usize = 0,
+
+    fn step(self: Way) Value {
+        return self.steps[self.count];
+    }
+
+    fn isLast(self: Way) bool {
+        return self.count + 1 == self.steps.len;
+    }
+
+    fn next(self: Way) Way {
+        assert(!self.isLast());
+        return .{ .steps = self.steps, .count = self.count + 1 };
+    }
+};
 
 fn changeNode(
     arena: Allocator,
     node: Node,
-    path: []const Value,
+    path: Way,
     new: Node,
     change: Change,
 ) Error!Node {
-    assert(path.len > 0);
-    if (path[0] == .null_value) return error.InvalidArgument;
+    if (path.step() == .null_value) {
+        const text = "path element at position {d} is null";
+        return reason.give(Error.InvalidArgument, "22004", text, .{path.count + 1});
+    }
     return switch (node) {
         .array => |items| .{ .array = try changeArray(arena, items, path, new, change) },
         .object => |pairs| .{ .object = try changeObject(arena, pairs, path, new, change) },
@@ -527,11 +618,11 @@ fn changeNode(
 fn changeObject(
     arena: Allocator,
     pairs: []const Node.Pair,
-    path: []const Value,
+    path: Way,
     new: Node,
     change: Change,
 ) Error![]const Node.Pair {
-    const key = path[0].text;
+    const key = path.step().text;
     var result: std.ArrayList(Node.Pair) = .empty;
     var is_found = false;
     for (pairs) |pair| {
@@ -540,17 +631,21 @@ fn changeObject(
             continue;
         }
         is_found = true;
-        const value = if (path.len > 1)
-            try changeNode(arena, pair.value, path[1..], new, change)
+        const value = if (!path.isLast())
+            try changeNode(arena, pair.value, path.next(), new, change)
         else switch (change) {
             .delete => continue,
             .replace, .create => new,
-            .insert_before, .insert_after => return error.InvalidArgument, // Only `jsonb_set` does.
+            .insert_before, .insert_after => {
+                const err = refuse("cannot replace existing key", .{});
+                reason.suggest("Try using the function jsonb_set to replace key value.", .{});
+                return err;
+            },
         };
         try result.append(arena, .{ .key = key, .value = value });
     }
     const adds = change != .delete and change != .replace;
-    if (!is_found and path.len == 1 and adds) {
+    if (!is_found and path.isLast() and adds) {
         try result.append(arena, .{ .key = key, .value = new });
     }
     return result.items;
@@ -559,21 +654,25 @@ fn changeObject(
 fn changeArray(
     arena: Allocator,
     items: []const Node,
-    path: []const Value,
+    path: Way,
     new: Node,
     change: Change,
 ) Error![]const Node {
-    const index = indexOf(path[0].text) orelse return error.InvalidValue;
+    const step = path.step().text;
+    const index = indexOf(step) orelse {
+        const text = "path element at position {d} is not an integer: \"{s}\"";
+        return reason.give(Error.InvalidValue, "22P02", text, .{ path.count + 1, step });
+    };
     // Null is the place before the first element.
     const place: ?usize = if (json.placeOf(index, items.len)) |i| @min(i, items.len) else null;
-    const adds = path.len == 1 and change != .delete and change != .replace;
+    const adds = path.isLast() and change != .delete and change != .replace;
     var result: std.ArrayList(Node) = .empty;
     if (place == null and adds) try result.append(arena, new);
     for (items, 0..) |item, i| {
         if (i != place) {
             try result.append(arena, item);
-        } else if (path.len > 1) {
-            try result.append(arena, try changeNode(arena, item, path[1..], new, change));
+        } else if (!path.isLast()) {
+            try result.append(arena, try changeNode(arena, item, path.next(), new, change));
         } else switch (change) {
             .delete => {},
             .replace, .create => try result.append(arena, new),
@@ -591,12 +690,14 @@ pub fn without(gpa: Allocator, document: []const u8, unwanted: Value) Error!Valu
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const node = try json.parse(arena, document);
-    if (node.isScalar()) return error.InvalidArgument;
+    if (node.isScalar()) return refuse("cannot delete from scalar", .{});
     const result: Node = switch (unwanted) {
         .text => try withoutKeys(arena, node, &.{unwanted}),
         .array => |keys| try withoutKeys(arena, node, keys),
         .integer => |index| result: {
-            if (node != .array) return error.InvalidArgument;
+            if (node != .array) {
+                return refuse("cannot delete from object using integer index", .{});
+            }
             const place = json.placeOf(index, node.array.len) orelse node.array.len;
             if (place >= node.array.len) break :result node;
             const others = [_][]const Node{ node.array[0..place], node.array[place + 1 ..] };
@@ -827,6 +928,28 @@ pub const TableFunction = struct {
     pub fn columnCount(self: TableFunction) usize {
         return if (self.gives == .keys_and_values) 2 else 1;
     }
+
+    /// The document has no such rows. The texts are those of PostgreSQL.
+    fn refuseKind(self: TableFunction, kind: json.Kind) Error {
+        const is_scalar = kind != .array and kind != .object;
+        const prefix = if (self.is_jsonb) "jsonb" else "json";
+        const suffix = if (self.as_text and self.gives != .keys) "_text" else "";
+        switch (self.gives) {
+            .elements => if (self.is_jsonb) {
+                const what = if (is_scalar) "a scalar" else "an object";
+                return refuse("cannot extract elements from {s}", .{what});
+            } else {
+                const what = if (is_scalar) "a scalar" else "a non-array";
+                return refuse("cannot call json_array_elements{s} on {s}", .{ suffix, what });
+            },
+            .keys => return refuseKeys(prefix, kind),
+            .keys_and_values => if (self.is_jsonb) {
+                return refuse("cannot call jsonb_each{s} on a non-object", .{suffix});
+            } else if (is_scalar) {
+                return refuse("cannot deconstruct a scalar", .{});
+            } else return refuse("cannot deconstruct an array as an object", .{}),
+        }
+    }
 };
 
 /// The document that rows come from, as the type that the function reads. NULL stays NULL.
@@ -849,7 +972,8 @@ pub const TableRows = struct {
     pub fn init(table_function: TableFunction, document: Value) Error!TableRows {
         const text = try documentOf(document);
         const wanted: json.Kind = if (table_function.gives == .elements) .array else .object;
-        if (json.kindOf(text) != wanted) return error.InvalidArgument;
+        const kind = json.kindOf(text);
+        if (kind != wanted) return table_function.refuseKind(kind);
         return .{ .function = table_function, .document = document, .items = .init(text) };
     }
 
