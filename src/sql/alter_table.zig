@@ -60,7 +60,7 @@ pub fn execute(
         },
     }
     if (kind == .view) return view.alter(db, arena, stmt);
-    try db.current_txn.?.deferred.checkTable(db, stmt.table_name);
+    try db.current_txn.?.deferred.checkTable(db, stmt.table_name, "ALTER TABLE");
     const actions = try arena.allocator().dupe(ast.AlterTableAction, stmt.actions);
     std.mem.sort(ast.AlterTableAction, actions, stmt, comesBefore);
     var rest: []const ast.AlterTableAction = actions;

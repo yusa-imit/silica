@@ -1193,7 +1193,7 @@ pub const Planner = struct {
                 // Resolve column metadata from schema
                 if (self.schema.getTable(alloc, tn.name)) |info| {
                     var cols = std.ArrayListUnmanaged(ColumnRef).empty;
-                    const key = info.primaryKey() orelse &.{};
+                    const key = info.reliableKey() orelse &.{};
                     for (info.columns) |col| {
                         cols.append(alloc, .{
                             .table = tn.name,

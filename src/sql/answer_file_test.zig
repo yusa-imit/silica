@@ -339,3 +339,7 @@ test "JSONPATH: what a path leads to" {
 test "JSONPATH: columns, conditions, views and functions" {
     try expectAnswers("json_path_table");
 }
+
+test "deferrable keys" {
+    try expectAnswers("deferrable_key");
+}

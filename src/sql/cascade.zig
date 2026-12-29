@@ -1,8 +1,8 @@
-//! What a statement does after it has written its rows: it looks after the foreign keys, and fires
-//! the AFTER triggers.
+//! What a statement does after it has written its rows: it looks after the DEFERRABLE keys and the
+//! foreign keys, and fires the AFTER triggers.
 //!
 //! The order is the one of PostgreSQL. Each row that changed waits in a queue. When its turn comes,
-//! its foreign keys are first and its triggers second. What ON DELETE or ON UPDATE does to the rows
+//! its keys are first and its triggers second. What ON DELETE or ON UPDATE does to the rows
 //! of another table is written at once, and these rows go to the end of the queue. So a check sees
 //! what all actions for the rows before it have done, and a long chain needs no deep stack.
 
@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const deferrable_key = @import("deferrable_key.zig");
 const deferred = @import("deferred.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -34,7 +35,8 @@ pub fn finish(
     triggers: *const Triggers,
     changes: []const ChangedRow,
 ) EngineError!void {
-    if (table.children.len == 0 and !foreign_key.hasAny(table)) return triggers.after(changes);
+    const has_checks = foreign_key.hasAny(table) or deferrable_key.hasAny(table);
+    if (table.children.len == 0 and !has_checks) return triggers.after(changes);
     var arena: ast.AstArena = .init(triggers.db.allocator);
     defer arena.deinit();
     var scratch: std.heap.ArenaAllocator = .init(triggers.db.allocator);
@@ -47,6 +49,7 @@ pub fn finish(
 
 const Table = struct {
     info: TableInfo,
+    has_deferrable_key: bool,
     /// The rows that its rows name. Null until something asks for them.
     parents: ?[]Reference = null,
     /// The rows that name its rows.
@@ -157,6 +160,12 @@ const Cascade = struct {
                 return if (is_last) step.triggers.afterStatement(event);
             },
         };
+        if (change.new) |new| {
+            const table = &step.table.info;
+            if (step.table.has_deferrable_key) {
+                try deferrable_key.check(self.db, self.scratch.allocator(), table, new);
+            }
+        }
         if (change.old != null and try self.changesKey(&step.table.info, change)) {
             for (try self.childrenOf(step.table)) |*child| try self.follow(child, change);
         }
@@ -176,7 +185,7 @@ const Cascade = struct {
         try self.tables.ensureUnusedCapacity(gpa, 1);
         const table = try gpa.create(Table);
         const info = try foreign_key.openTable(self.db, name) orelse return null;
-        table.* = .{ .info = info };
+        table.* = .{ .info = info, .has_deferrable_key = deferrable_key.hasAny(&info) };
         self.tables.appendAssumeCapacity(table);
         return table;
     }

@@ -11,6 +11,7 @@ const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const IndexInfo = catalog.IndexInfo;
+const deferrable_key = @import("deferrable_key.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const Condition = @import("index_lookup.zig").Condition;
@@ -103,7 +104,8 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
         .index = index,
         .spans = table_index.joinSpans(spans.items),
         .listed_count = listed_count,
-        .finds_one = is_one and listed_count == column_count and index.allowsOne(),
+        .finds_one = is_one and listed_count == column_count and index.allowsOne() and
+            !deferrable_key.isIndex(condition.table, index),
         .is_exact = isExact(condition, index),
     };
 }

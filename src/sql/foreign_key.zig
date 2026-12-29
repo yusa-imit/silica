@@ -14,6 +14,7 @@ const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
 const constraint_mod = @import("constraint.zig");
 const column_names = @import("column_names.zig");
+const deferrable_key = @import("deferrable_key.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -123,9 +124,14 @@ fn resolveIn(
         const args = .{ child_places.len, parent_places.len, references.table };
         return db.fail(invalid, references.table, text, args);
     }
-    if (uniqueIndex(parent, parent_places) == null) {
+    const index = uniqueIndex(parent, parent_places) orelse {
         const text = "the columns that a foreign key names are no PRIMARY KEY or UNIQUE of \"{s}\"";
         return db.fail(invalid, references.table, text, .{references.table});
+    };
+    if (deferrable_key.isIndex(parent, &index)) {
+        const kind = if (references.columns.len > 0) "unique constraint" else "primary key";
+        const text = "cannot use a deferrable {s} for referenced table \"{s}\"";
+        return db.refuse("55000", references.table, text, .{ kind, references.table });
     }
 
     const changes_child = references.on_update != .no_action and references.on_update != .restrict;
@@ -194,10 +200,13 @@ fn placesOf(
 
 /// The index that allows no two rows with the same values in these columns.
 fn uniqueIndex(table: *const TableInfo, places: []const u16) ?IndexInfo {
-    for (table.indexes) |index| {
-        if (index.hasColumns(places) and index.allowsOne()) return index;
+    var deferrable: ?IndexInfo = null;
+    for (table.indexes) |*index| {
+        if (!index.hasColumns(places) or !index.allowsOne()) continue;
+        if (!deferrable_key.isIndex(table, index)) return index.*;
+        deferrable = index.*;
     }
-    return null;
+    return deferrable;
 }
 
 /// Whether the values of a column can be those of another one without a loss. As in PostgreSQL, a

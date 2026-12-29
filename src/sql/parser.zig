@@ -3758,9 +3758,13 @@ pub const Parser = struct {
                 is_deferred = try self.sayOnce(word, is_deferred, false);
             } else break;
         }
-        if (is_deferred == true) is_deferrable = try self.sayOnce(first, is_deferrable, true);
-        if (is_deferrable == true and kind != .foreign_key) {
-            const text = "only a foreign key can be DEFERRABLE";
+        if (is_deferred == true and is_deferrable == false) {
+            const text = "constraint declared INITIALLY DEFERRED must be DEFERRABLE";
+            return self.refuse(first, "42601", text, .{});
+        }
+        if (is_deferred == true) is_deferrable = true;
+        if (is_deferrable == true and kind == .check) {
+            const text = "CHECK constraints cannot be marked DEFERRABLE";
             return self.refuse(first, not_supported, text, .{});
         }
         if (is_not_valid and kind == .key) {

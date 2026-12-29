@@ -603,6 +603,16 @@ pub const TableInfo = struct {
         return null;
     }
 
+    /// The primary key, if a query can rely on it: two rows can have the same one for a while if it
+    /// is DEFERRABLE.
+    pub fn reliableKey(self: *const TableInfo) ?[]const []const u8 {
+        for (self.constraints) |*constraint| {
+            if (constraint.rule != .primary_key or constraint.flags.is_deferrable) continue;
+            return constraint.rule.primary_key;
+        }
+        return null;
+    }
+
     pub fn findConstraint(self: *const TableInfo, name: []const u8) ?*const Constraint {
         for (self.constraints) |*constraint| {
             if (std.mem.eql(u8, constraint.name, name)) return constraint;
