@@ -141,7 +141,7 @@ const Client = struct {
                 try writer.writeInt(i32, -1, .big);
                 continue;
             }
-            var buffer: [16]u8 = undefined;
+            var buffer: [32]u8 = undefined;
             const is_hex = std.mem.startsWith(u8, value, "#");
             const bytes = if (is_hex) try std.fmt.hexToBytes(&buffer, value[1..]) else value;
             try writer.writeInt(i32, @intCast(bytes.len), .big);
@@ -325,6 +325,40 @@ test "a document that rows are made from is JSON" {
         \\S
         \\=> 1 ; t 3802 ; T id:23 name:25 ; 2 ; D 7|NULL ; C SELECT 1 ; 1 ; t 114 ;
         \\.. T json_array_elements_text:25 ; Z I
+    );
+}
+
+test "addresses and networks have the bytes of PostgreSQL" {
+    try expectTranscript(
+        \\P a~SELECT $1::inet AS i, $2::cidr AS n~
+        \\D S a
+        \\B ~a~~10.0.0.1,2001:db8::/32~1
+        \\D P
+        \\E
+        \\B ~a~1,1~#02180004c0a80105,#03200110ffff0000000000000000000000000000~0
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t 869 650 ; T i:869 n:650 ; 2 ; T i:869:b n:650:b ;
+        \\.. D x022000040a000001|x0320011020010db8000000000000000000000000 ; C SELECT 1 ; 2 ;
+        \\.. T i:869 n:650 ; D 192.168.1.5/24|ffff::/32 ; C SELECT 1 ; Z I
+        \\B ~a~1,1~#02210004c0a80105,#02000004c0a80105~0
+        \\S
+        \\=> E 22P03 ; Z I
+        \\B ~a~1,1~#02200004c0a80105,#02000004c0a80105~0
+        \\S
+        \\=> E 22P03 ; Z I
+        \\P ~SELECT id FROM (VALUES (1, inet '10.0.0.1')) t(id, ip) WHERE ip << $1~
+        \\D S
+        \\B ~~~10.0.0.0/8~
+        \\E
+        \\P ~SELECT ip - $1 AS d, ip + $2 AS s FROM (VALUES (inet '10.0.0.9')) t(ip)~
+        \\D S
+        \\B ~~~10.0.0.1,5~
+        \\E
+        \\S
+        \\=> 1 ; t 869 ; T id:23 ; 2 ; D 1 ; C SELECT 1 ; 1 ; t 869 20 ; T d:20 s:869 ; 2 ;
+        \\.. D 8|10.0.0.14 ; C SELECT 1 ; Z I
     );
 }
 

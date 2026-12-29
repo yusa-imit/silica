@@ -22,6 +22,7 @@ const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
+const network_function = @import("network_function.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
@@ -464,6 +465,9 @@ const SharedPlaces = struct {
                 if (conversion.target_type == .type_object) return true;
                 // See `noteMoment`.
                 if (conversion.target_type == .type_timestamptz) return true;
+                // See `networkType`.
+                if (conversion.target_type == .type_inet) return true;
+                if (conversion.target_type == .type_cidr) return true;
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift, .modulo => return true,
@@ -2121,7 +2125,8 @@ const Typing = struct {
                 },
                 .bitwise_not => {
                     try self.want(unary.operand, scope, integer);
-                    return self.typeOf(unary.operand, scope);
+                    const operand = try self.typeOf(unary.operand, scope);
+                    return if (operand.column_type == .cidr) plain(.inet) else operand;
                 },
             },
             .binary_op => |binary| {
@@ -2166,6 +2171,10 @@ const Typing = struct {
             },
             .function_call => |call| {
                 if (try self.trigramType(expr, scope)) |target| return target;
+                if (call.is_operator) if (network_function.signOfFunction(call.name)) |sign| {
+                    const own = try self.networkType(sign, call.args[0], call.args[1], scope);
+                    if (own) |target| return target;
+                };
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
@@ -2346,6 +2355,26 @@ const Typing = struct {
         return trigram_function.resultOf(name);
     }
 
+    /// The type of an operator with a network at one side, or null if there is none.
+    fn networkType(
+        self: *Typing,
+        sign: []const u8,
+        left: *const Expr,
+        right: *const Expr,
+        scope: *const Scope,
+    ) Error!?Target {
+        const a = try self.typeOf(left, scope);
+        const b = try self.typeOf(right, scope);
+        const has_network = network_function.isNetwork(a.column_type) or
+            network_function.isNetwork(b.column_type);
+        if (!has_network) return null;
+        const operator = network_function.Operator.find(sign, a.column_type, b.column_type) orelse
+            return self.missingOperator(a, sign, b);
+        try self.give(left, plain(operator.left));
+        try self.give(right, plain(operator.right));
+        return plain(operator.result);
+    }
+
     fn missingOperator(self: *Typing, a: Target, sign: []const u8, b: Target) Error {
         const gpa = self.arena.allocator();
         var text: std.Io.Writer.Allocating = .init(gpa);
@@ -2362,6 +2391,8 @@ const Typing = struct {
     /// which bits there are.
     fn shiftType(self: *Typing, shift: *const Expr, scope: *const Scope) Error!Target {
         const left = shift.binary_op.left;
+        const sign = network_function.signOf(shift.binary_op.op).?;
+        if (try self.networkType(sign, left, shift.binary_op.right, scope)) |target| return target;
         try self.want(shift.binary_op.right, scope, integer);
         try self.want(left, scope, integer);
         const target = withoutLimits(try self.typeOf(left, scope));
@@ -2386,6 +2417,9 @@ const Typing = struct {
     ) Error!Target {
         const a = try self.typeOf(left, scope);
         const b = try self.typeOf(right, scope);
+        if (network_function.signOf(op)) |sign| {
+            if (try self.networkType(sign, left, right, scope)) |target| return target;
+        }
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
@@ -2868,6 +2902,10 @@ fn common(left: Target, right: Target) Target {
         const has_zone = a.column_type == .timestamptz or b.column_type == .timestamptz;
         return plain(if (has_zone) .timestamptz else .timestamp);
     }
+    // One of them is an INET and the other a CIDR.
+    if (network_function.isNetwork(a.column_type) and network_function.isNetwork(b.column_type)) {
+        return plain(.inet);
+    }
     return a;
 }
 
@@ -3232,6 +3270,30 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "timezone", .in_zone },
     .{ "to_date", gives(.date) },
     .{ "to_timestamp", gives(.timestamptz) },
+    // Networks
+    .{ "abbrev", gives(.text) },
+    .{ "broadcast", gives(.inet) },
+    .{ "family", gives_integer },
+    .{ "host", gives(.text) },
+    .{ "hostmask", gives(.inet) },
+    .{ "inet_merge", gives(.cidr) },
+    .{ "inet_same_family", gives(.boolean) },
+    .{ "inetand", gives(.inet) },
+    .{ "inetmi", gives_bigint },
+    .{ "inetmi_int8", gives(.inet) },
+    .{ "inetnot", gives(.inet) },
+    .{ "inetor", gives(.inet) },
+    .{ "inetpl", gives(.inet) },
+    .{ "int8pl_inet", gives(.inet) },
+    .{ "masklen", gives_integer },
+    .{ "netmask", gives(.inet) },
+    .{ "network", gives(.cidr) },
+    .{ "network_overlap", gives(.boolean) },
+    .{ "network_sub", gives(.boolean) },
+    .{ "network_subeq", gives(.boolean) },
+    .{ "network_sup", gives(.boolean) },
+    .{ "network_supeq", gives(.boolean) },
+    .{ "set_masklen", .first },
     // Arrays
     .{ "trim_array", .first },
     .{ "array_append", .first },

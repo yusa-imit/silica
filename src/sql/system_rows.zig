@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const activity = @import("../tx/activity.zig");
+const Facts = activity.Facts;
 const ast = @import("ast.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
@@ -19,6 +20,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
+const Network = @import("network.zig").Network;
 const privilege = @import("privilege.zig");
 const role_mod = @import("role.zig");
 const settings = @import("../config/parameters.zig");
@@ -1369,7 +1371,7 @@ const Rows = struct {
                 .usesysid = if (is_own) null else system_text.roleNamed(self.snapshot, user),
                 .usename = if (is_own) null else user,
                 .application_name = facts.application.slice(),
-                .client_addr = if (facts.kind == .client) facts.address.slice() else null,
+                .client_addr = addressOf(facts),
                 .client_port = port,
                 .backend_start = momentOf(facts.began_at),
                 .xact_start = momentOf(facts.transaction_began_at),
@@ -1382,6 +1384,12 @@ const Rows = struct {
                 .backend_type = if (is_own) "background worker" else "client backend",
             });
         }
+    }
+
+    fn addressOf(facts: *const Facts) Value {
+        if (facts.kind != .client) return .null_value;
+        const address = Network.parseInet(facts.address.slice()) catch return .null_value;
+        return .{ .inet = address };
     }
 
     fn momentOf(micros: ?i64) Value {

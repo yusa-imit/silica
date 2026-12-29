@@ -41,6 +41,8 @@ const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
+const Network = @import("network.zig").Network;
+const network_function = @import("network_function.zig");
 const numeric_math = @import("numeric.zig");
 const search_function = @import("search_function.zig");
 const select_plan = @import("select_plan.zig");
@@ -156,6 +158,8 @@ pub const Value = union(enum) {
     interval: Interval, // composite: months + days + microseconds
     numeric: Numeric, // fixed-point decimal
     uuid: [16]u8, // 128-bit UUID
+    inet: Network,
+    cidr: Network,
     array: []const Value, // variable-length typed array
     tsvector: []const u8, // serialized text search vector
     tsquery: []const u8, // serialized text search query
@@ -257,6 +261,10 @@ pub const Value = union(enum) {
             },
             .uuid => |av| switch (b) {
                 .uuid => |bv| std.mem.order(u8, &av, &bv),
+                else => .lt,
+            },
+            .inet, .cidr => |av| switch (b) {
+                .inet, .cidr => |bv| av.order(bv),
                 else => .lt,
             },
             .array => |av| switch (b) {
@@ -593,6 +601,7 @@ fn serializedValueSize(v: Value) usize {
         .interval => s += 16,
         .numeric => s += 17,
         .uuid => s += 16,
+        .inet, .cidr => s += Network.stored_length,
         .array => |arr| {
             s += 4; // element count (u32)
             for (arr) |elem| {
@@ -693,6 +702,11 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos += 1;
             @memcpy(buf[pos..][0..16], &u);
             pos += 16;
+        },
+        .inet, .cidr => |network| {
+            buf[pos] = if (v == .inet) 0x16 else 0x17;
+            network.store(buf[pos + 1 ..][0..Network.stored_length]);
+            pos += 1 + Network.stored_length;
         },
         .array => |arr| {
             buf[pos] = 0x0C;
@@ -801,6 +815,19 @@ fn deserializeValues(
     return values;
 }
 
+/// The tags that `deserializeValue` does not know itself.
+fn deserializeNetwork(tag: u8, data: []const u8) !DeserializeResult {
+    if (data.len < Network.stored_length) return error.InvalidRowData;
+    const stored = data[0..Network.stored_length];
+    const network = Network.load(stored) orelse return error.InvalidRowData;
+    const value: Value = switch (tag) {
+        0x16 => .{ .inet = network },
+        0x17 => .{ .cidr = network },
+        else => return error.InvalidRowData,
+    };
+    return .{ .value = value, .bytes_read = 1 + stored.len };
+}
+
 fn deserializeValue(
     allocator: Allocator,
     data: []const u8,
@@ -901,7 +928,7 @@ fn deserializeValue(
             return .{ .value = .{ .@"enum" = label }, .bytes_read = text.end - start };
         },
         0x00 => return .{ .value = .null_value, .bytes_read = 1 },
-        else => return error.InvalidRowData,
+        else => return deserializeNetwork(tag, data[pos..]),
     }
 }
 
@@ -1311,6 +1338,11 @@ noinline fn evalOperands(
     }
     if (op == .subtract and left.value == .jsonb and right.value != .null_value) {
         return json_function.without(gpa, left.value.jsonb, right.value);
+    }
+    if (network_function.isBeside(left.value, right.value)) {
+        if (network_function.signOf(op)) |sign| {
+            return network_function.apply(gpa, sign, left.value, right.value);
+        }
     }
     const operator = arithmeticOperator(op) orelse {
         const has_text = left.isUntyped() != right.isUntyped();
@@ -1885,6 +1917,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     const operand = side.value;
     if (operand == .null_value) return .null_value;
     if (op == .bitwise_not) {
+        if (operand == .inet or operand == .cidr) return network_function.otherBits(&.{operand});
         return if (operand == .integer) .{ .integer = ~operand.integer } else EvalError.TypeError;
     }
     std.debug.assert(op == .negate);
@@ -2521,6 +2554,8 @@ noinline fn evalSpecial(
             .interval => "interval",
             .numeric => "numeric",
             .uuid => "uuid",
+            .inet => "inet",
+            .cidr => "cidr",
             .array => "array",
             .record => "record",
             .tsvector => "tsvector",
@@ -5087,6 +5122,10 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
         .jsonb => |text| json.hash(hasher, text),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),
+        .inet, .cidr => |network| {
+            hasher.update(network.bytes());
+            hasher.update(&.{network.prefix});
+        },
         .array => |items| for (items) |item| hashValue(hasher, item),
         .record => |record| for (record.values) |item| hashValue(hasher, item),
         .@"enum" => |label| hasher.update(std.mem.asBytes(&label.place)),

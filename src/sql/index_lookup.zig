@@ -282,7 +282,7 @@ const ReadsUnknown = struct {
         if (self.condition.known[place] == null) return true;
         return switch (table.columns[place].column_type) {
             .integer, .boolean, .text, .@"enum", .date, .time, .timestamp, .timestamptz => false,
-            .uuid => false,
+            .uuid, .inet, .cidr => false,
             else => true,
         };
     }

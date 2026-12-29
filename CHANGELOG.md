@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A condition with OR can use the GIN indexes of both sides.
 - **`jsonb_to_recordset`**, `jsonb_to_record` and the same for JSON: `AS t (id INTEGER, name TEXT)` says which columns
   the rows have. `jsonb_each` and `json_each_text` can stand in a SELECT list, also as `(jsonb_each(data)).*`.
+- **`INET` and `CIDR`**, for addresses and networks of IPv4 and IPv6, with `<<`, `>>=`, `&&`, `host`, `network`,
+  `masklen` and the others. `inet_client_addr()`, and `client_addr` of `pg_stat_activity` is an INET.
 - `regexp_matches`, `OVERLAPS`, `statement_timestamp`, `transaction_timestamp`, `parse_ident`, `pg_size_bytes`,
   `unistr`, `jsonb_set_lax`, and `percentile_cont` and `percentile_disc` with an array.
 - `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.

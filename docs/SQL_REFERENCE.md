@@ -1325,9 +1325,9 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 ```
 
 `::` binds closer than any operator: `-'3'::INTEGER` is `-('3'::INTEGER)`. As a function, only `date`,
-`timestamptz`, `text`, `int2`, `int4`, `int8`, `float4`, `float8`, `bool`, `bytea`, `uuid`, `json`, `jsonb`,
-`tsvector` and `tsquery` can stand there. An `INTERVAL` can have its unit after a whole number:
-`INTERVAL '3' DAY`.
+`timestamptz`, `text`, `int2`, `int4`, `int8`, `float4`, `float8`, `bool`, `bytea`, `uuid`, `inet`, `cidr`,
+`json`, `jsonb`, `tsvector` and `tsquery` can stand there. An `INTERVAL` can have its unit after a whole
+number: `INTERVAL '3' DAY`.
 
 | Literal | |
 |---------|---|
@@ -1525,6 +1525,42 @@ CREATE TABLE sessions (
     user_id INTEGER,
     created_at TIMESTAMP DEFAULT current_timestamp
 );
+```
+
+### Network Types
+
+| Type | Storage | Description |
+|------|---------|-------------|
+| `INET` | 18 bytes | An address of IPv4 or IPv6, maybe with the bits of its network: `10.0.0.1`, `10.0.0.1/8`, `::1` |
+| `CIDR` | 18 bytes | A network: `10.0.0.0/8`, `2001:db8::/32`. An address with bits behind the network is refused |
+
+A CIDR is also an INET. They have the order of PostgreSQL: IPv4 first, and a network before what is in it.
+
+| Operator | Description |
+|----------|-------------|
+| `a << b`, `a <<= b` | Whether `a` is in the network `b`, or is it |
+| `a >> b`, `a >>= b` | Whether the network `a` has `b` in it, or is it |
+| `a && b` | Whether one has the other in it |
+| `a + 5`, `a - 5`, `a - b` | The address some numbers further, and how many are between two |
+| `~a`, `a & b`, `a \| b` | The bits of the addresses |
+
+| Function | Example |
+|----------|---------|
+| `host(a)` | `host('10.0.0.1/8')` → `10.0.0.1` |
+| `abbrev(a)` | `abbrev('10.1.0.0/16'::cidr)` → `10.1/16` |
+| `network(a)` | `network('192.168.1.5/24')` → `192.168.1.0/24` |
+| `broadcast(a)` | `broadcast('192.168.1.5/24')` → `192.168.1.255/24` |
+| `netmask(a)`, `hostmask(a)` | `netmask('192.168.1.5/24')` → `255.255.255.0` |
+| `masklen(a)`, `set_masklen(a, bits)` | `masklen('192.168.1.5/24')` → 24 |
+| `family(a)` | 4 or 6 |
+| `inet_merge(a, b)` | The smallest network with both |
+| `inet_same_family(a, b)` | Whether both are IPv4 or both IPv6 |
+| `inet_client_addr()`, `inet_client_port()` | Where the client is. NULL in the shell |
+
+```sql
+CREATE TABLE visits (id INTEGER PRIMARY KEY, ip INET NOT NULL);
+INSERT INTO visits VALUES (1, '192.168.1.5'), (2, '2001:db8::1');
+SELECT id, host(ip) FROM visits WHERE ip << '192.168.0.0/16';
 ```
 
 ### JSON Types

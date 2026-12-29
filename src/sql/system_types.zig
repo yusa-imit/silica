@@ -94,7 +94,7 @@ pub const Type = struct {
     /// As in PostgreSQL, of the types with the same category.
     pub fn isPreferred(self: *const Type) bool {
         return switch (self.number) {
-            boolean, text, oid, float8, timestamptz, interval => true,
+            boolean, text, oid, float8, timestamptz, interval, inet => true,
             else => false,
         };
     }
@@ -118,9 +118,11 @@ pub const integer_array = 1007;
 pub const oid = 26;
 pub const oidvector = 30;
 pub const json = 114;
+pub const cidr = 650;
 pub const float4 = 700;
 pub const float8 = 701;
 pub const unknown = 705;
+pub const inet = 869;
 pub const bpchar = 1042;
 pub const varchar = 1043;
 pub const date = 1082;
@@ -150,9 +152,11 @@ pub const types = [_]Type{
     .of(oid, "oid", "oid", 4, 'N', 1028, 'i'),
     .of(oidvector, "oidvector", "oidvector", -1, 'A', 1013, 'i'),
     .of(json, "json", "json", -1, 'U', 199, 'i'),
+    .of(cidr, "cidr", "cidr", -1, 'I', 651, 'i'),
     .of(float4, "float4", "real", 4, 'N', 1021, 'i'),
     .of(float8, "float8", "double precision", 8, 'N', 1022, 'd'),
     .of(unknown, "unknown", "unknown", -2, 'X', 0, 'c'),
+    .of(inet, "inet", "inet", -1, 'I', 1041, 'i'),
     .of(bpchar, "bpchar", "character", -1, 'S', 1014, 'i'),
     .of(varchar, "varchar", "character varying", -1, 'S', 1015, 'i'),
     .of(date, "date", "date", 4, 'D', 1182, 'i'),
@@ -234,6 +238,8 @@ pub fn numberOf(target: Target) ?u32 {
         .interval => interval,
         .numeric => numeric,
         .uuid => uuid,
+        .inet => inet,
+        .cidr => cidr,
         .json => json,
         .jsonb => jsonb,
         .tsvector => 3614,

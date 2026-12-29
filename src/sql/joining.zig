@@ -31,12 +31,12 @@ pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
         (left == .tsquery and right == .tsquery);
     if (is_search) return search_function.join(gpa, left, right);
     if (left == .text) {
-        const text = try cast.format(gpa, right);
+        const text = try cast.asText(gpa, right);
         defer gpa.free(text);
         return .{ .text = try std.mem.concat(gpa, u8, &.{ left.text, text }) };
     }
     if (right != .text) return error.TypeError;
-    const text = try cast.format(gpa, left);
+    const text = try cast.asText(gpa, left);
     defer gpa.free(text);
     return .{ .text = try std.mem.concat(gpa, u8, &.{ text, right.text }) };
 }

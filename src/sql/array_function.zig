@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
 const joining = @import("joining.zig");
+const network_function = @import("network_function.zig");
 const search_function = @import("search_function.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -37,7 +38,7 @@ pub const functions = [_]Entry{
             .required = 2,
             .call = overlaps,
             // `&&` stands between queries too.
-            .others = &.{search_function.both},
+            .others = &.{ search_function.both, network_function.both },
         },
     },
     .{ "trim_array", strict(&.{ .array, .integer }, 2, trim) },

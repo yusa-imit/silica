@@ -8,6 +8,7 @@ const array_function = @import("array_function.zig");
 const cast = @import("cast.zig");
 const json_function = @import("json_function.zig");
 const math_function = @import("math_function.zig");
+const network_function = @import("network_function.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
 const text_function = @import("text_function.zig");
@@ -70,6 +71,8 @@ pub const Argument = enum {
     search_config,
     /// What full-text search reads: a text, or JSON with texts in it.
     document,
+    /// INET or CIDR.
+    network,
 
     /// The type that a text of the statement gets here: `round('2.5')`. Null if it stays a text.
     /// The arrays of the call have elements of the type `element`.
@@ -93,6 +96,7 @@ pub const Argument = enum {
             .reals => return reals_target,
             .search_vector => .tsvector,
             .search_query => .tsquery,
+            .network => .inet,
         };
         return .{ .column_type = column_type };
     }
@@ -153,6 +157,7 @@ pub const Argument = enum {
             .search_vector => own == .tsvector,
             .search_query => own == .tsquery,
             .document => own == .text or own == .json or own == .jsonb,
+            .network => own == .inet or own == .cidr,
         };
     }
 };
@@ -209,8 +214,8 @@ pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
     array_function.functions ++ json_function.functions ++ math_function.functions ++
-        regexp_function.functions ++ search_function.functions ++ text_function.functions ++
-        time_function.functions,
+        network_function.functions ++ regexp_function.functions ++ search_function.functions ++
+        text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

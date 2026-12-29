@@ -41,6 +41,8 @@ pub const DataType = enum {
     type_numeric,
     type_decimal,
     type_uuid,
+    type_inet,
+    type_cidr,
     type_serial,
     type_bigserial,
     type_array,

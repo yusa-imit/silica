@@ -27,6 +27,7 @@ const schema_mod = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const interrupt = @import("interrupt.zig");
+const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
 const privilege_function = @import("privilege_function.zig");
 const Schema = system_catalog.Schema;
@@ -114,6 +115,8 @@ pub const Kind = union(enum) {
     advisory: Advisory,
     /// The number of the session.
     session_number,
+    /// Where the client of the session is.
+    client: enum { address, port },
     /// Tells another session to stop its statement or to leave.
     ask: advisory_lock.Wish,
     /// For a number of seconds, for a time, or until a moment.
@@ -242,6 +245,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "has_table_privilege", privilege(.table) },
     .{ "has_tablespace_privilege", privilege(.tablespace) },
     .{ "has_type_privilege", privilege(.type) },
+    .{ "inet_client_addr", call(.{ .client = .address }, &.{}, 0, .{ .column_type = .inet }) },
+    .{ "inet_client_port", call(.{ .client = .port }, &.{}, 0, integer) },
     .{ "int2vectorout", call(.vector_text, &.{anything}, 1, plain_text) },
     .{ "obj_description", call(.description, &.{ number_oid, own_name }, 1, plain_text) },
     .{ "oidvectorout", call(.vector_text, &.{anything}, 1, plain_text) },
@@ -382,6 +387,12 @@ pub fn run(
         .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),
         .session_number => return .{ .integer = db.advisory_locks.number },
         .trigger_depth => return .{ .integer = db.trigger_depth },
+        .client => |what| {
+            const facts = db.advisory_locks.activity.read(db.io);
+            if (facts.kind != .client) return .null_value;
+            const address = Network.parseInet(facts.address.slice()) catch return .null_value;
+            return if (what == .port) .{ .integer = facts.port } else .{ .inet = address };
+        },
         .plain => |own| return runPlain(db, gpa, own.run, function, values),
         .ask => |wish| return ask(db, gpa, wish, values),
         .sleep => {
@@ -678,7 +689,7 @@ pub const Call = struct {
                 return if (is_known) self.written() else .{ .text = "???" };
             },
             // SAFETY: `run` has done these.
-            .advisory, .session_number, .ask, .sleep, .trigger_depth => unreachable,
+            .advisory, .session_number, .client, .ask, .sleep, .trigger_depth => unreachable,
             // The tables of the system have expressions as they are written.
             .stored_text => return self.arguments[0],
             .constraint, .trigger, .function, .function_arguments, .function_result => {

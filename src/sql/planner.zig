@@ -45,6 +45,8 @@ pub const ValueType = enum {
     interval,
     numeric,
     uuid,
+    inet,
+    cidr,
     array,
     json,
     jsonb,
@@ -68,6 +70,8 @@ pub const ValueType = enum {
             .interval => .interval,
             .numeric => .numeric,
             .uuid => .uuid,
+            .inet => .inet,
+            .cidr => .cidr,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -93,6 +97,8 @@ pub const ValueType = enum {
             .interval => .interval,
             .numeric => .numeric,
             .uuid => .uuid,
+            .inet => .inet,
+            .cidr => .cidr,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -569,6 +575,8 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .interval => 1186, // INTERVAL
         .numeric => 1700, // NUMERIC
         .uuid => 2950, // UUID
+        .inet => 869,
+        .cidr => 650,
         .array => 2277, // ANYARRAY
         .record => 2249, // RECORD
         .json => 114, // JSON

@@ -268,6 +268,10 @@ test "how similar texts are, and indexes of trigrams" {
     try expectAnswers("trigram");
 }
 
+test "addresses and networks" {
+    try expectAnswers("network");
+}
+
 test "rows from JSON, and rows of functions in a SELECT list" {
     try expectAnswers("json_record");
 }

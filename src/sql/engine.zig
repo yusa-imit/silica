@@ -7957,7 +7957,9 @@ pub const Database = struct {
             },
             error.MissingOperator => {
                 const text = "operator does not exist: {s}";
-                const failed = self.refuse("42883", "", text, .{self.wrong_label.?.text});
+                const operator = self.wrong_label.?.text;
+                const failed = self.refuse("42883", "", text, .{operator});
+                if (std.mem.findScalar(u8, operator, '%') == null) return failed;
                 self.detail.suggest("CREATE EXTENSION pg_trgm brings the operators that compare " ++
                     "texts by their trigrams.", .{});
                 return failed;
