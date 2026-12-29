@@ -1378,8 +1378,7 @@ CLOSE {name | ALL};
 - `WHERE CURRENT OF name` in UPDATE and DELETE is the row that the cursor is on. Its query is one of a single table
   without GROUP BY, DISTINCT, aggregates and UNION, or has a FOR UPDATE for the table.
 - `pg_cursors` lists the cursors of the session.
-- Functions in PL/pgSQL have no cursors of their own yet: `OPEN`, `FETCH ... INTO` and variables of the type
-  `refcursor`. `FOR row IN query LOOP` needs none.
+- A function can open a cursor and give its name to the program, see [Cursors in PL/pgSQL](#cursors-in-plpgsql).
 
 ---
 
@@ -3060,8 +3059,55 @@ This is the language of PostgreSQL, with:
 - `RAISE` with its levels, parameters and options. psql and the drivers show a NOTICE, and so does the shell.
 - `ASSERT`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `RETURN QUERY EXECUTE`.
 
-COMMIT and ROLLBACK stand in [procedures](#create-procedure) and in DO only. Of the [cursors](#cursors), only
-`FOR row IN query` is there yet.
+COMMIT and ROLLBACK stand in [procedures](#create-procedure) and in DO only.
+
+#### Cursors in PL/pgSQL
+
+`FOR row IN query LOOP` holds all rows in memory. A [cursor](#cursors) reads them one after the other:
+
+```sql
+CREATE TABLE payments (id INTEGER PRIMARY KEY, amount NUMERIC, state TEXT);
+
+CREATE FUNCTION settle_payments(wanted TEXT) RETURNS NUMERIC LANGUAGE plpgsql AS $$
+DECLARE
+  open_ones CURSOR (own_state TEXT) FOR SELECT * FROM payments WHERE state = own_state FOR UPDATE;
+  total NUMERIC := 0;
+BEGIN
+  FOR payment IN open_ones(wanted) LOOP
+    total := total + payment.amount;
+    UPDATE payments SET state = 'settled' WHERE CURRENT OF open_ones;
+  END LOOP;
+  RETURN total;
+END $$;
+```
+
+- `name [[NO] SCROLL] CURSOR [(parameter type, ...)] FOR query` declares a cursor with its query. `OPEN name(1, 2)` or
+  `OPEN name(parameter := 1)` begins to run it, and `FOR row IN name(1) LOOP` opens it, reads all rows and closes it.
+- A variable of the type `refcursor` is the name of any cursor. `OPEN name [[NO] SCROLL] FOR query` opens one, and
+  `OPEN name FOR EXECUTE text USING values` one for SQL that is made when it runs.
+- `FETCH [direction FROM] name INTO variables` gives one row, or NULL behind the last one, and `FOUND` says which.
+  `MOVE [direction FROM] name` and `CLOSE name` are there too.
+- A variable that is NULL gets a new name with OPEN, such as `<unnamed portal 1>`.
+
+A function that returns a `refcursor` leaves the cursor open for the program until the transaction ends. So one call can
+give several results:
+
+```sql
+CREATE FUNCTION payments_with(wanted TEXT, result refcursor) RETURNS refcursor LANGUAGE plpgsql AS $$
+BEGIN
+  OPEN result FOR SELECT * FROM payments WHERE state = wanted ORDER BY id;
+  RETURN result;
+END $$;
+
+BEGIN;
+SELECT payments_with('settled', 'settled_ones');
+FETCH 100 FROM settled_ones;
+COMMIT;
+```
+
+- The rows are those of the time of OPEN. If the query changes something, or a statement that is changing rows calls
+  the function, OPEN reads all of them at once.
+- COMMIT and ROLLBACK in a procedure close its cursors, but a loop over one goes on with the rows that are left.
 
 ### DO
 

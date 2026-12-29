@@ -292,6 +292,7 @@ pub const Reader = struct {
             try self.scope.add(self.arena, name, place.?);
             return null;
         }
+        if (try self.readCursorKind()) |kind| return try self.declareCursor(name, kind);
         const is_constant = sql.matchWord("constant");
         const own_type = try self.readVariableType();
         const is_not_null = sql.matchWords(&.{ "not", "null" });
@@ -319,9 +320,6 @@ pub const Reader = struct {
         const start = sql.pos;
         const token = sql.peek();
         if (sql.matchWord("record")) return .record;
-        for ([_][]const u8{ "cursor", "refcursor" }) |word| if (sql.checkWord(word)) {
-            return sql.refuse(token, "0A000", "cursors are not supported yet", .{});
-        };
         // `name%TYPE`, `table.column%TYPE`, `public.table.column%TYPE` and `table%ROWTYPE`
         var names: std.ArrayList([]const u8) = .empty;
         while (Parser.isName(sql.peek())) {
@@ -646,9 +644,9 @@ pub const Reader = struct {
         .{ "return", readReturn },   .{ "raise", readRaise },
         .{ "perform", readPerform }, .{ "execute", readExecute },
         .{ "get", readDiagnostics }, .{ "assert", readAssert },
-        .{ "null", readNothing },    .{ "open", refuseCursor },
-        .{ "fetch", refuseCursor },  .{ "move", refuseCursor },
-        .{ "close", refuseCursor },  .{ "call", readCall },
+        .{ "null", readNothing },    .{ "open", readOpen },
+        .{ "fetch", readFetch },     .{ "move", readMove },
+        .{ "close", readClose },     .{ "call", readCall },
         .{ "commit", readCommit },   .{ "rollback", readRollback },
     };
 
@@ -943,11 +941,6 @@ pub const Reader = struct {
         return .nothing;
     }
 
-    fn refuseCursor(self: *Reader) Error!tree.Action {
-        self.sql.pos -= 1;
-        return self.sql.refuse(self.sql.peek(), "0A000", "cursors are not supported yet", .{});
-    }
-
     fn readCall(self: *Reader) Error!tree.Action {
         self.sql.pos -= 1;
         return .{ .call = try self.readSql(null) };
@@ -1015,6 +1008,7 @@ pub const Reader = struct {
         const has_numbers = for (self.tokens[start..end]) |token| {
             if (token.type == .invalid and std.mem.eql(u8, sql.lexeme(token), "..")) break true;
         } else false;
+        if (try self.readCursorLoop(end)) |cursor_loop| return cursor_loop;
         if (!has_numbers) {
             const places = try self.readPlaces();
             try sql.expectWord("in");
@@ -1041,6 +1035,305 @@ pub const Reader = struct {
             .step = step,
             .is_reverse = is_reverse,
         } };
+    }
+
+    // ── Cursors ──
+
+    const CursorKind = struct { is_scroll: ?bool };
+
+    /// What stands between the name of a cursor and its parameters, or null if the variable is
+    /// another one.
+    fn readCursorKind(self: *Reader) Error!?CursorKind {
+        const sql = &self.sql;
+        if (sql.matchWord("cursor")) return .{ .is_scroll = null };
+        if (sql.matchWords(&.{ "scroll", "cursor" })) return .{ .is_scroll = true };
+        if (sql.matchWords(&.{ "no", "scroll", "cursor" })) return .{ .is_scroll = false };
+        return null;
+    }
+
+    /// `[(name type, ...)] FOR query;`
+    fn declareCursor(self: *Reader, name: []const u8, kind: CursorKind) Error!u32 {
+        const sql = &self.sql;
+        const outer = try self.openScope(.block, name);
+        var parameters: std.ArrayList(u32) = .empty;
+        if (sql.match(.left_paren)) while (true) {
+            const own_name = try sql.expectIdentifier();
+            const own_type = try self.readVariableType();
+            const place = try self.addVariable(.{ .name = own_name, .type = own_type });
+            try self.scope.add(self.arena, own_name, place);
+            try parameters.append(self.arena, place);
+            if (sql.match(.comma)) continue;
+            _ = try sql.expect(.right_paren);
+            break;
+        };
+        if (!sql.match(.kw_for) and !sql.match(.kw_is)) return sql.failWith("expected FOR");
+        const cursor = try self.arena.create(tree.Cursor);
+        cursor.* = .{
+            .parameters = parameters.items,
+            .query = try self.readSql(null),
+            .is_scroll = kind.is_scroll,
+        };
+        self.scope = outer;
+        const place = try self.addVariable(.{
+            .name = name,
+            .type = .{ .plain = cursor_type },
+            .cursor = cursor,
+        });
+        try self.scope.add(self.arena, name, place);
+        return place;
+    }
+
+    const cursor_type: cast.Target = .fromAst(.type_refcursor, .{});
+
+    /// `name`, `label.name` or `$1`
+    fn readCursor(self: *Reader) Error!u32 {
+        const sql = &self.sql;
+        const token = sql.peek();
+        const place = if (sql.match(.numbered_placeholder)) place: {
+            const number = std.fmt.parseInt(u32, sql.lexeme(token)[1..], 10) catch 0;
+            if (number > 0 and number <= self.variables.items.len) break :place number - 1;
+            return self.unknown(token);
+        } else place: {
+            const first = try sql.expectIdentifier();
+            if (self.scope.find("", first)) |variable| break :place variable;
+            if (!sql.match(.dot)) return self.unknown(token);
+            const name = try sql.expectIdentifier();
+            break :place self.scope.find(first, name) orelse return self.unknown(token);
+        };
+        const variable = &self.variables.items[place];
+        if (variable.type == .record or variable.type == .row or
+            sql.check(.dot) or sql.check(.left_bracket))
+        {
+            return sql.refuse(token, "42804", "cursor variable must be a simple variable", .{});
+        }
+        if (isCursor(variable)) return place;
+        const text = "variable \"{s}\" must be of type cursor or refcursor";
+        return sql.refuse(token, "42804", text, .{variable.name});
+    }
+
+    fn isCursor(variable: *const tree.Variable) bool {
+        return variable.type == .plain and std.meta.eql(variable.type.plain, cursor_type);
+    }
+
+    /// Behind the name of a cursor with a query of its own: `(1, name := 'a')`.
+    fn readArguments(self: *Reader, place: u32) Error![]const *Sql {
+        const sql = &self.sql;
+        const name = self.variables.items[place].name;
+        const parameters = self.variables.items[place].cursor.?.parameters;
+        const start = sql.peek();
+        if (parameters.len == 0) {
+            if (!sql.check(.left_paren)) return &.{};
+            return sql.refuse(start, "42601", "cursor \"{s}\" has no arguments", .{name});
+        }
+        if (!sql.match(.left_paren)) {
+            return sql.refuse(start, "42601", "cursor \"{s}\" has arguments", .{name});
+        }
+        const arguments = try self.arena.alloc(?*Sql, parameters.len);
+        @memset(arguments, null);
+        for (0..parameters.len) |i| {
+            const token = sql.peek();
+            const own = try self.parameterNamed(place) orelse i;
+            if (arguments[own] != null) {
+                const text = "value for parameter \"{s}\" of cursor \"{s}\" " ++
+                    "specified more than once";
+                const parameter = self.variables.items[parameters[own]].name;
+                return sql.refuse(token, "42601", text, .{ parameter, name });
+            }
+            arguments[own] = try self.readExpression();
+            const end = sql.peek();
+            const is_last = i + 1 == parameters.len;
+            if (end.type == .right_paren and !is_last) {
+                const text = "not enough arguments for cursor \"{s}\"";
+                return sql.refuse(end, "42601", text, .{name});
+            }
+            if (end.type == .comma and is_last) {
+                const text = "too many arguments for cursor \"{s}\"";
+                return sql.refuse(end, "42601", text, .{name});
+            }
+            _ = try sql.expect(if (is_last) .right_paren else .comma);
+        }
+        const list = try self.arena.alloc(*Sql, parameters.len);
+        for (list, arguments) |*to, argument| to.* = argument.?; // Each has got one.
+        return list;
+    }
+
+    /// The parameter that `name :=` before a value names, or null if there is no name.
+    fn parameterNamed(self: *Reader, place: u32) Error!?usize {
+        const sql = &self.sql;
+        const token = sql.peek();
+        if (!Parser.isName(token)) return null;
+        const next = self.tokens[sql.pos + 1];
+        if (next.type != .invalid or !std.mem.eql(u8, sql.lexeme(next), ":=")) return null;
+        const name = try sql.expectIdentifier();
+        _ = self.takeText(":=");
+        const variables = self.variables.items;
+        for (variables[place].cursor.?.parameters, 0..) |parameter, i| {
+            if (std.ascii.eqlIgnoreCase(variables[parameter].name, name)) return i;
+        }
+        const text = "cursor \"{s}\" has no argument named \"{s}\"";
+        return sql.refuse(token, "42601", text, .{ variables[place].name, name });
+    }
+
+    fn readOpen(self: *Reader) Error!tree.Action {
+        const sql = &self.sql;
+        const place = try self.readCursor();
+        if (self.variables.items[place].cursor != null) {
+            const arguments = try self.readArguments(place);
+            try self.endStatement();
+            return .{ .open = .{ .variable = place, .query = .{ .declared = arguments } } };
+        }
+        const is_scroll: ?bool = if (sql.matchWord("scroll"))
+            true
+        else if (sql.matchWords(&.{ "no", "scroll" })) false else null;
+        if (!sql.match(.kw_for)) return sql.failWith("expected FOR");
+        const query: tree.Query = if (sql.matchWord("execute")) query: {
+            const dynamic = try self.readDynamic();
+            try self.endStatement();
+            break :query .{ .dynamic = dynamic };
+        } else .{ .plain = try self.readSql(null) };
+        const given: @FieldType(@FieldType(tree.Open, "query"), "given") = .{
+            .query = query,
+            .is_scroll = is_scroll,
+        };
+        return .{ .open = .{ .variable = place, .query = .{ .given = given } } };
+    }
+
+    fn readFetch(self: *Reader) Error!tree.Action {
+        const sql = &self.sql;
+        const start = sql.peek();
+        var fetch = try self.readStep();
+        if (fetch.step == .to_end or fetch.step == .to_start or
+            (fetch.step == .by and fetch.count != null))
+        {
+            const text = "FETCH statement cannot return multiple rows";
+            return sql.refuse(start, "0A000", text, .{});
+        }
+        fetch.variable = try self.readCursor();
+        _ = try sql.expect(.kw_into);
+        fetch.places = try self.readPlaces();
+        try self.endStatement();
+        return .{ .fetch = fetch };
+    }
+
+    fn readMove(self: *Reader) Error!tree.Action {
+        var fetch = try self.readStep();
+        fetch.is_move = true;
+        fetch.variable = try self.readCursor();
+        try self.endStatement();
+        return .{ .fetch = fetch };
+    }
+
+    fn readClose(self: *Reader) Error!tree.Action {
+        const place = try self.readCursor();
+        try self.endStatement();
+        return .{ .close = place };
+    }
+
+    /// What stands before the name of the cursor.
+    fn readStep(self: *Reader) Error!tree.Fetch {
+        const sql = &self.sql;
+        var fetch: tree.Fetch = .{ .variable = undefined, .step = .{ .by = 1 }, .is_move = false };
+        if (self.isAtCursor()) return fetch;
+        if (sql.matchWord("next")) {
+            // As without a word.
+        } else if (sql.matchWord("prior")) {
+            fetch.step = .{ .by = -1 };
+        } else if (sql.matchWord("first")) {
+            fetch.step = .{ .to = 1 };
+        } else if (sql.matchWord("last")) {
+            fetch.step = .{ .to = -1 };
+        } else if (sql.matchWord("absolute")) {
+            fetch.step = .{ .to = 1 };
+            fetch.count = try self.readCount();
+        } else if (sql.matchWord("relative")) {
+            fetch.step = .{ .past = 1 };
+            fetch.count = try self.readCount();
+        } else if (sql.matchWord("all")) {
+            fetch.step = .to_end;
+        } else if (sql.matchWord("forward")) {
+            if (sql.matchWord("all")) {
+                fetch.step = .to_end;
+            } else if (!isAtFrom(sql)) fetch.count = try self.readCount();
+        } else if (sql.matchWord("backward")) {
+            fetch.step = .{ .by = -1 };
+            if (sql.matchWord("all")) {
+                fetch.step = .to_start;
+            } else if (!isAtFrom(sql)) fetch.count = try self.readCount();
+        } else if (!isAtFrom(sql)) fetch.count = try self.readCount();
+        if (!sql.match(.kw_from) and !sql.match(.kw_in)) return sql.failWith("expected FROM or IN");
+        return fetch;
+    }
+
+    fn isAtFrom(sql: *const Parser) bool {
+        return sql.check(.kw_from) or sql.check(.kw_in);
+    }
+
+    /// Whether the name of a cursor comes, and no word about where it goes.
+    fn isAtCursor(self: *const Reader) bool {
+        const sql = &self.sql;
+        const token = sql.peek();
+        if (token.type == .numbered_placeholder) return true;
+        if (!Parser.isName(token)) return false;
+        const next = self.tokens[sql.pos + 1].type;
+        if (next == .kw_into or next == .semicolon) return true;
+        return next == .dot and self.scope.find("", sql.nameOf(token)) == null;
+    }
+
+    /// A number in front of FROM or IN.
+    fn readCount(self: *Reader) Error!*Sql {
+        const first = self.sql.pos;
+        var level: usize = 0;
+        const end = for (self.tokens[first..], first..) |*token, i| switch (token.type) {
+            .left_paren => level += 1,
+            .right_paren => level -|= 1,
+            .semicolon, .eof => return self.sql.failWith("expected FROM or IN"),
+            .kw_from, .kw_in => if (level == 0) break i,
+            else => {},
+        } else unreachable; // SAFETY: the last token is `.eof`.
+        // `count IN name` would be an expression as a whole.
+        const outer = self.tokens[end].type;
+        self.tokens[end].type = .semicolon;
+        defer self.tokens[end].type = outer;
+        const count = try self.readExpression();
+        if (self.sql.pos != end) return self.sql.failWith("expected FROM or IN");
+        return count;
+    }
+
+    /// Whether a cursor stands at a place, and at most its arguments behind it.
+    fn isCursorAt(self: *const Reader, place: usize) bool {
+        const token = self.tokens[place];
+        if (!Parser.isName(token)) return false;
+        const variable = self.scope.find("", self.sql.nameOf(token)) orelse return false;
+        if (!isCursor(&self.variables.items[variable])) return false;
+        const next = self.tokens[place + 1];
+        if (next.type == .left_paren) return true;
+        return std.ascii.eqlIgnoreCase(self.sql.lexeme(next), "loop");
+    }
+
+    /// Behind FOR. `end` is the place of LOOP. Null if no cursor stands behind IN.
+    fn readCursorLoop(self: *Reader, end: usize) Error!?tree.Loop.Kind {
+        const sql = &self.sql;
+        const start = sql.pos;
+        const in = self.findWord("in") orelse return null;
+        if (in >= end or !self.isCursorAt(in + 1)) return null;
+        sql.pos = @intCast(in + 1);
+        const token = sql.peek();
+        const name = sql.nameOf(self.tokens[start]);
+        if (in != start + 1) {
+            const text = "cursor FOR loop must have only one target variable";
+            return sql.refuse(self.tokens[start], "42601", text, .{});
+        }
+        const place = try self.readCursor();
+        if (self.variables.items[place].cursor == null) {
+            const text = "cursor FOR loop must use a bound cursor variable";
+            return sql.refuse(token, "42601", text, .{});
+        }
+        const arguments = try self.readArguments(place);
+        try sql.expectWord("loop");
+        // The arguments cannot read it.
+        const record = try self.addVariable(.{ .name = name, .type = .record });
+        try self.scope.add(self.arena, name, record);
+        return .{ .cursor = .{ .variable = place, .arguments = arguments, .record = record } };
     }
 
     // ── RAISE ──

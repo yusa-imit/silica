@@ -21,6 +21,7 @@ const EngineError = engine.EngineError;
 const QueryResult = engine.QueryResult;
 const executor = @import("executor.zig");
 const Parser = @import("parser.zig").Parser;
+const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const system_function = @import("system_function.zig");
 const typing = @import("typing.zig");
@@ -37,7 +38,7 @@ pub const Cursor = struct {
     arena: std.heap.ArenaAllocator,
     gpa: Allocator,
     name: []const u8,
-    /// The whole DECLARE.
+    /// The whole DECLARE, or the query of a function.
     statement: []const u8,
     columns: []const Column = &.{},
     is_scroll: ?bool,
@@ -51,6 +52,8 @@ pub const Cursor = struct {
     number: u64,
     /// Whether the transaction that has declared it is committed.
     is_kept: bool = false,
+    /// A loop of a function reads it, and closes it at its end. Nobody else can.
+    is_pinned: bool = false,
 
     /// Where new rows come from, up to the last one.
     source: ?QueryResult = null,
@@ -151,6 +154,18 @@ pub const Cursor = struct {
         return try with_query.dupeValues(self.gpa, row.values);
     }
 
+    /// Reads all rows now, whether or not it can go back to them.
+    fn readAll(self: *Cursor, db: *Database) EngineError!void {
+        const is_scroll, const keeps_rows = .{ self.is_scroll, self.keeps_rows };
+        self.is_scroll = true;
+        self.keeps_rows = true;
+        _ = try self.goForward(db, null, .nothing);
+        self.is_scroll = is_scroll;
+        self.keeps_rows = keeps_rows;
+        self.place = 0;
+        self.is_after = false;
+    }
+
     // ── WHERE CURRENT OF ──
 
     /// Adds the places of the rows to the query, where each of its rows has one of a table.
@@ -213,20 +228,15 @@ pub const Cursor = struct {
     // ── Moving ──
 
     /// Goes forward by `count` rows, or up to the end. Gives them to `out`, and says how many.
-    fn goForward(self: *Cursor, db: *Database, count: ?u64, out: ?*Rows) EngineError!u64 {
+    fn goForward(self: *Cursor, db: *Database, count: ?u64, out: Goal) EngineError!u64 {
         var given: u64 = 0;
         while (count == null or given < count.?) : (given += 1) {
-            const row = try self.step(db) orelse break;
-            if (out) |rows| {
-                try rows.take(self, row);
-            } else if (row.is_own) {
-                engine.freeValues(self.gpa, row.values);
-            }
+            try out.take(self, try self.step(db) orelse break);
         }
         return given;
     }
 
-    fn goBack(self: *Cursor, db: *Database, count: ?u64, out: ?*Rows) EngineError!u64 {
+    fn goBack(self: *Cursor, db: *Database, count: ?u64, out: Goal) EngineError!u64 {
         try self.checkGoesBack(db);
         var given: u64 = 0;
         while (count == null or given < count.?) : (given += 1) {
@@ -234,7 +244,7 @@ pub const Cursor = struct {
             self.is_after = false;
             if (self.place == 0) break;
             const values = self.seen.items[@intCast(self.place - 1)];
-            if (out) |rows| try rows.take(self, .{ .values = values, .is_own = false });
+            try out.take(self, .{ .values = values, .is_own = false });
         }
         return given;
     }
@@ -248,26 +258,26 @@ pub const Cursor = struct {
     }
 
     /// The row that it is on, once more.
-    fn stay(self: *Cursor, db: *Database, out: ?*Rows) EngineError!u64 {
+    fn stay(self: *Cursor, db: *Database, out: Goal) EngineError!u64 {
         if (self.place == 0 or self.is_after) return 0;
-        const rows = out orelse return 1;
+        if (out == .nothing) return 1;
         try self.checkGoesBack(db);
         const values = self.seen.items[@intCast(self.place - 1)];
-        try rows.take(self, .{ .values = values, .is_own = false });
+        try out.take(self, .{ .values = values, .is_own = false });
         return 1;
     }
 
-    fn goTo(self: *Cursor, db: *Database, wanted: i64, out: ?*Rows) EngineError!u64 {
+    fn goTo(self: *Cursor, db: *Database, wanted: i64, out: Goal) EngineError!u64 {
         if (wanted < 0) {
             try self.checkGoesBack(db);
-            _ = try self.goForward(db, null, null);
+            _ = try self.goForward(db, null, .nothing);
             const distance = @abs(wanted);
-            _ = try self.goBack(db, distance - 1, null);
+            _ = try self.goBack(db, distance - 1, .nothing);
             return self.goBack(db, 1, out);
         }
         const place: u64 = @intCast(wanted);
         if (place > self.place) {
-            _ = try self.goForward(db, place - self.place - 1, null);
+            _ = try self.goForward(db, place - self.place - 1, .nothing);
             return self.goForward(db, 1, out);
         }
         if (place == 0 and self.place == 0 and !self.is_after) return 0;
@@ -277,7 +287,29 @@ pub const Cursor = struct {
         return self.stay(db, out);
     }
 
-    fn move(self: *Cursor, db: *Database, step_: ast.CursorStep, out: ?*Rows) EngineError!u64 {
+    /// The row that the cursor is on behind the step. `arena` owns it.
+    pub fn fetchRow(
+        self: *Cursor,
+        db: *Database,
+        arena: Allocator,
+        step_: ast.CursorStep,
+    ) EngineError!?[]const Value {
+        // EXPLAIN tells nothing of what functions do.
+        const scope = db.explainPart(null);
+        defer db.leavePart(&scope);
+        var found: ?Given = null;
+        _ = try self.move(db, step_, .{ .single = &found });
+        const row = found orelse return null;
+        defer if (row.is_own) engine.freeValues(self.gpa, row.values);
+        return try with_query.dupeValues(arena, row.values[0..self.columns.len]);
+    }
+
+    /// Returns how many rows it has gone over.
+    pub fn move(self: *Cursor, db: *Database, step_: ast.CursorStep, out: Goal) EngineError!u64 {
+        if (self.has_failed) {
+            const text = "portal \"{s}\" cannot be run";
+            return db.failAs("55000", EngineError.AnalysisError, "", text, .{self.name});
+        }
         switch (step_) {
             .to_end => return self.goForward(db, null, out),
             .to_start => return self.goBack(db, null, out),
@@ -290,10 +322,10 @@ pub const Cursor = struct {
             .past => |count| {
                 if (count == 0) return self.stay(db, out);
                 if (count > 0) {
-                    _ = try self.goForward(db, @intCast(count - 1), null);
+                    _ = try self.goForward(db, @intCast(count - 1), .nothing);
                     return self.goForward(db, 1, out);
                 }
-                _ = try self.goBack(db, @abs(count) - 1, null);
+                _ = try self.goBack(db, @abs(count) - 1, .nothing);
                 return self.goBack(db, 1, out);
             },
         }
@@ -397,7 +429,9 @@ pub fn nameIn(expr: *const ast.Expr) ?[]const u8 {
     const call = &expr.function_call;
     if (!std.mem.eql(u8, call.name, place_function)) return null;
     const name = call.args[0];
-    return if (name.* == .string_literal) name.string_literal else null;
+    // That of a variable has a type.
+    const text = if (name.* == .cast) name.cast.expr else name;
+    return if (text.* == .string_literal) text.string_literal else null;
 }
 
 /// The function with the name `place_function`.
@@ -406,7 +440,8 @@ pub fn currentPlace(
     _: Allocator,
     values: []const Value,
 ) executor.EvalError!Value {
-    return placeNamed(db, values[0].text, values[1].text) catch |err|
+    const name = if (values[0] == .text) values[0].text else "";
+    return placeNamed(db, name, values[1].text) catch |err|
         system_function.evalError(db, err);
 }
 
@@ -425,19 +460,34 @@ pub fn placeIn(db: *Database, condition: *const ast.Expr) EngineError!?i64 {
     return if (place == .null_value) 0 else place.integer;
 }
 
-/// The rows of a FETCH.
-const Rows = struct {
-    table: Database.OwnedTable,
+/// Where the rows go that a cursor goes over.
+const Goal = union(enum) {
+    /// Nobody wants them.
+    nothing,
+    table: *Database.OwnedTable,
+    /// Only one of them comes here.
+    single: *?Cursor.Given,
 
-    fn take(self: *Rows, cursor: *const Cursor, row: Cursor.Given) Allocator.Error!void {
+    fn take(self: Goal, cursor: *const Cursor, row: Cursor.Given) Allocator.Error!void {
+        const table = switch (self) {
+            .nothing => {
+                if (row.is_own) engine.freeValues(cursor.gpa, row.values);
+                return;
+            },
+            .single => |to| {
+                to.* = row;
+                return;
+            },
+            .table => |table| table,
+        };
         const count = cursor.columns.len;
-        if (!row.is_own) return self.table.appendValues(row.values[0..count]);
-        const gpa = self.table.gpa;
+        if (!row.is_own) return table.appendValues(row.values[0..count]);
+        const gpa = table.gpa;
         var values = row.values;
         errdefer engine.freeValues(gpa, values);
         // A place has no memory of its own.
         if (values.len > count) values = try gpa.realloc(values, count);
-        try self.table.rows.append(gpa, values);
+        try table.rows.append(gpa, values);
     }
 };
 
@@ -445,6 +495,8 @@ const Rows = struct {
 pub const Store = struct {
     list: std.ArrayList(*Cursor) = .empty,
     last_number: u64 = 0,
+    /// The number in the last name that a function did not give itself.
+    last_unnamed: u32 = 0,
     /// The message of the last FETCH or MOVE.
     message: [32]u8 = undefined,
 
@@ -460,14 +512,16 @@ pub const Store = struct {
         return null;
     }
 
-    /// Returns whether there was one.
-    pub fn close(self: *Store, name: []const u8) bool {
-        for (self.list.items, 0..) |cursor, place| {
-            if (!std.mem.eql(u8, cursor.name, name)) continue;
-            self.list.orderedRemove(place).destroy();
-            return true;
-        }
-        return false;
+    pub fn remove(self: *Store, cursor: *Cursor) void {
+        // SAFETY: a cursor is on the list from `declare` or `open` to its end.
+        const place = std.mem.findScalar(*Cursor, self.list.items, cursor) orelse unreachable;
+        _ = self.list.orderedRemove(place);
+        cursor.destroy();
+    }
+
+    /// The loop that has pinned it is over.
+    pub fn closeNumber(self: *Store, number: u64) void {
+        for (self.list.items) |cursor| if (cursor.number == number) return self.remove(cursor);
     }
 
     pub fn closeAll(self: *Store) void {
@@ -506,6 +560,17 @@ pub const Store = struct {
             if (source._ops.?.open_rows) |rows| try rows.settle();
         }
         self.closeThose(0, true);
+    }
+
+    /// The loops that are running go on after COMMIT and ROLLBACK in a procedure.
+    pub fn keepPinned(self: *Store) EngineError!void {
+        for (self.list.items) |cursor| {
+            if (!cursor.is_pinned or cursor.is_kept) continue;
+            if (cursor.source) |*source| {
+                if (source._ops.?.open_rows) |rows| try rows.settle();
+            }
+            cursor.is_kept = true;
+        }
     }
 
     /// The transaction, or a statement outside of one, has ended.
@@ -570,9 +635,16 @@ pub fn declare(
     if (!stmt.is_held) try checkInTransaction(db);
     if (db.cursors.find(stmt.name) != null) return exists(db, stmt.name);
     try db.cursors.list.ensureUnusedCapacity(db.allocator, 1);
-    const cursor = try create(db, stmt, sql);
+    const cursor = try create(db, &.{
+        .name = stmt.name,
+        .statement = sql,
+        .is_scroll = stmt.is_scroll,
+        .is_held = stmt.is_held,
+        .is_binary = stmt.is_binary,
+        .locks_rows = stmt.query.locking_clauses.len > 0,
+    });
     errdefer cursor.destroy();
-    open(db, scope, cursor, cursor.statement[stmt.query_start..], parameters) catch |err| {
+    openText(db, scope, cursor, cursor.statement[stmt.query_start..], parameters) catch |err| {
         // The place of an error is one in the query.
         db.detail.moveBy(stmt.query_start);
         return err;
@@ -582,32 +654,41 @@ pub fn declare(
     return .{ .message = "DECLARE CURSOR" };
 }
 
-fn create(db: *Database, stmt: *const ast.DeclareStmt, sql: []const u8) EngineError!*Cursor {
+const Options = struct {
+    name: []const u8,
+    statement: []const u8,
+    is_scroll: ?bool,
+    is_held: bool = false,
+    is_binary: bool = false,
+    locks_rows: bool,
+};
+
+fn create(db: *Database, options: *const Options) Allocator.Error!*Cursor {
     const gpa = db.allocator;
     const cursor = try gpa.create(Cursor);
     errdefer gpa.destroy(cursor);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
-    const name = try arena.allocator().dupe(u8, stmt.name);
-    const statement = try arena.allocator().dupe(u8, sql);
+    const name = try arena.allocator().dupe(u8, options.name);
+    const statement = try arena.allocator().dupe(u8, options.statement);
     cursor.* = .{
         .arena = arena,
         .gpa = gpa,
         .name = name,
         .statement = statement,
-        .is_scroll = stmt.is_scroll,
-        .is_held = stmt.is_held,
-        .is_binary = stmt.is_binary,
-        .locks_rows = stmt.query.locking_clauses.len > 0,
+        .is_scroll = options.is_scroll,
+        .is_held = options.is_held,
+        .is_binary = options.is_binary,
+        .locks_rows = options.locks_rows,
         .declared_at = std.Io.Clock.real.now(db.io).toMicroseconds(),
         .number = db.cursors.last_number + 1,
-        .keeps_rows = stmt.is_scroll orelse (stmt.query.locking_clauses.len == 0),
+        .keeps_rows = options.is_scroll orelse !options.locks_rows,
     };
     return cursor;
 }
 
 /// Begins to run the query. The cursor owns its text, which the plan has parts of.
-fn open(
+fn openText(
     db: *Database,
     scope: *Database.Scope,
     cursor: *Cursor,
@@ -627,16 +708,92 @@ fn open(
     scope.cursor = cursor;
     cursor.source = try db.runQueryWithin(scope, query, parameters);
     // Others see what the query has changed only when it has done all of it.
-    if (scope.access != .write) return;
-    const keeps_rows = cursor.keeps_rows;
-    cursor.keeps_rows = true;
-    const is_scroll = cursor.is_scroll;
-    cursor.is_scroll = true;
-    defer cursor.is_scroll = is_scroll;
-    _ = try cursor.goForward(db, null, null);
-    cursor.place = 0;
-    cursor.is_after = false;
-    cursor.keeps_rows = keeps_rows;
+    if (scope.access == .write) try cursor.readAll(db);
+}
+
+// ── Cursors of functions ──
+
+/// What OPEN in a function says.
+pub const Opening = struct {
+    /// Null for a new one.
+    name: ?[]const u8,
+    /// The text of the query.
+    statement: []const u8,
+    is_scroll: ?bool,
+};
+
+pub fn checkIsFree(db: *Database, name: []const u8) EngineError!void {
+    if (db.cursors.find(name) == null) return;
+    const text = "cursor \"{s}\" already in use";
+    return db.failAs("42P03", EngineError.AnalysisError, "", text, .{name});
+}
+
+/// Begins to run a query, or a change with RETURNING, for a function. `stmt` has the values of its
+/// variables, and nobody needs it afterwards.
+pub fn open(db: *Database, stmt: ast.Stmt, opening: *const Opening) EngineError!*Cursor {
+    const locks_rows = stmt == .select and stmt.select.locking_clauses.len > 0;
+    if (locks_rows and opening.is_scroll == true) {
+        const text = "DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported";
+        const err = db.refuse("0A000", "", text, .{});
+        db.detail.explain("Scrollable cursors must be READ ONLY.", .{});
+        return err;
+    }
+    const last_unnamed = db.cursors.last_unnamed;
+    errdefer db.cursors.last_unnamed = last_unnamed;
+    var buffer: [64]u8 = undefined;
+    const name = opening.name orelse newName(db, &buffer);
+    try checkIsFree(db, name);
+    try db.cursors.list.ensureUnusedCapacity(db.allocator, 1);
+    const cursor = try create(db, &.{
+        .name = name,
+        .statement = opening.statement,
+        .is_scroll = opening.is_scroll,
+        .locks_rows = locks_rows,
+    });
+    errdefer cursor.destroy();
+    try openStatement(db, cursor, stmt);
+    db.cursors.last_number = cursor.number;
+    db.cursors.list.appendAssumeCapacity(cursor);
+    return cursor;
+}
+
+fn newName(db: *Database, buffer: *[64]u8) []const u8 {
+    while (true) {
+        db.cursors.last_unnamed +%= 1;
+        const text = "<unnamed portal {d}>";
+        // SAFETY: a u32 has 10 digits at most.
+        const name = std.fmt.bufPrint(buffer, text, .{db.cursors.last_unnamed}) catch unreachable;
+        if (db.cursors.find(name) == null) return name;
+    }
+}
+
+fn openStatement(db: *Database, cursor: *Cursor, given: ast.Stmt) EngineError!void {
+    const scope = db.explainPart(null);
+    defer db.leavePart(&scope);
+    const arena = try db.allocator.create(ast.AstArena);
+    arena.* = .init(db.allocator);
+    const plan = plan: {
+        errdefer {
+            arena.deinit();
+            db.allocator.destroy(arena);
+        }
+        // The body of the function can be gone before the cursor is.
+        var stmt = try rewrite.copyOf(arena.allocator(), ast.Stmt, given);
+        if (stmt == .select) try cursor.addPlaces(db, arena, &stmt.select);
+        const plan = try db.planOf(arena, stmt, &.{});
+        const columns = (try db.describeStatement(arena, stmt, &.{})).columns.?;
+        const own = columns[0 .. columns.len - cursor.tables.len];
+        cursor.columns = try copyColumns(cursor.arena.allocator(), own);
+        break :plan plan;
+    };
+    const is_change = given != .select;
+    const can_change = is_change or plan.needsWriting();
+    if (can_change) try db.keepOpenRows();
+    cursor.source = try db.executePlan(arena, plan);
+    if (is_change) try db.advanceStatement();
+    // What the statement around this one has read, or changes, is not there for longer.
+    if (can_change or db.change_depth > 0 or db.pages.source == .past) return cursor.readAll(db);
+    try db.readLater(&cursor.source.?, cursor.statement);
 }
 
 fn copyColumns(arena: Allocator, columns: []const Column) Allocator.Error![]const Column {
@@ -647,7 +804,7 @@ fn copyColumns(arena: Allocator, columns: []const Column) Allocator.Error![]cons
     return copy;
 }
 
-fn existing(db: *Database, name: []const u8) EngineError!*Cursor {
+pub fn existing(db: *Database, name: []const u8) EngineError!*Cursor {
     if (db.cursors.find(name)) |cursor| return cursor;
     const text = "cursor \"{s}\" does not exist";
     return db.failAs("34000", EngineError.AnalysisError, "", text, .{name});
@@ -655,21 +812,17 @@ fn existing(db: *Database, name: []const u8) EngineError!*Cursor {
 
 pub fn fetch(db: *Database, stmt: *const ast.FetchStmt) EngineError!QueryResult {
     const cursor = try existing(db, stmt.name);
-    if (cursor.has_failed) {
-        const text = "portal \"{s}\" cannot be run";
-        return db.failAs("55000", EngineError.AnalysisError, "", text, .{cursor.name});
-    }
     if (stmt.is_move) {
-        const count = try cursor.move(db, stmt.step, null);
+        const count = try cursor.move(db, stmt.step, .nothing);
         return .{ .message = messageOf(db, "MOVE", count) };
     }
     const names = try db.allocator.alloc([]const u8, cursor.columns.len);
     defer db.allocator.free(names);
     for (names, cursor.columns) |*name, *column| name.* = column.name;
-    var rows: Rows = .{ .table = try .init(db.allocator, names) };
-    errdefer rows.table.deinit();
-    const count = try cursor.move(db, stmt.step, &rows);
-    var result = try rows.table.toResult(messageOf(db, "FETCH", count));
+    var table: Database.OwnedTable = try .init(db.allocator, names);
+    errdefer table.deinit();
+    const count = try cursor.move(db, stmt.step, .{ .table = &table });
+    var result = try table.toResult(messageOf(db, "FETCH", count));
     result.is_binary = cursor.is_binary;
     return result;
 }
@@ -682,12 +835,22 @@ fn messageOf(db: *Database, word: []const u8, count: u64) []const u8 {
 /// Without a name, all cursors.
 pub fn close(db: *Database, name: ?[]const u8) EngineError!QueryResult {
     const own = name orelse {
+        for (db.cursors.list.items) |cursor| if (cursor.is_pinned) return refusePinned(db, cursor);
         db.cursors.closeAll();
         return .{ .message = "CLOSE CURSOR ALL" };
     };
-    _ = try existing(db, own);
-    assert(db.cursors.close(own));
+    try closeOne(db, try existing(db, own));
     return .{ .message = "CLOSE CURSOR" };
+}
+
+pub fn closeOne(db: *Database, cursor: *Cursor) EngineError!void {
+    if (cursor.is_pinned) return refusePinned(db, cursor);
+    db.cursors.remove(cursor);
+}
+
+fn refusePinned(db: *Database, cursor: *const Cursor) EngineError {
+    const text = "cannot drop pinned portal \"{s}\"";
+    return db.failAs("24000", EngineError.AnalysisError, "", text, .{cursor.name});
 }
 
 /// What a FETCH gives. The next one with the same text can have other columns, if there is another

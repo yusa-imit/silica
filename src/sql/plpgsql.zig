@@ -18,6 +18,8 @@ const Target = cast.Target;
 const TypeName = @import("cast_failure.zig").TypeName;
 const Composite = @import("composite.zig").Composite;
 const condition_names = @import("condition_names.zig");
+const cursor_mod = @import("cursor.zig");
+const Cursor = cursor_mod.Cursor;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -1199,6 +1201,9 @@ const Run = struct {
                 }
             },
             .execute => |*own| try self.execute(&own.query, if (own.into) |*into| into else null),
+            .open => |*own| _ = try self.open(own),
+            .fetch => |*own| try self.fetch(own),
+            .close => |variable| try cursor_mod.closeOne(self.db, try self.cursorOf(variable)),
             .diagnose => |*own| for (own.items) |*item| try self.diagnose(item),
             .assert => |*own| try self.assertOne(own.condition, own.message),
             .nothing => {},
@@ -1539,6 +1544,8 @@ const Run = struct {
                 var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
                 defer arena.deinit();
                 const has_columns = self.needsColumns(of.places);
+                // PostgreSQL has a cursor without a name for it.
+                self.db.cursors.last_unnamed +%= 1;
                 const rows = try self.query(&of.query, has_columns, arena.allocator());
                 for (rows.rows) |row| {
                     try self.giveRow(of.places, rows.columns, row);
@@ -1550,6 +1557,7 @@ const Run = struct {
                 self.setFound(rows.rows.len);
                 return .on;
             },
+            .cursor => return self.cursorLoop(own, label),
             .elements => |*of| {
                 const value = try self.plainValue(of.array);
                 if (value == .null_value) {
@@ -2087,21 +2095,25 @@ const Run = struct {
         stmt: ast.Stmt,
         wanted: inside.Wanted,
     ) EngineError!inside.Rows {
-        const word: []const u8 = switch (stmt) {
-            .select => "",
+        try self.checkCanRun(&stmt);
+        const rows = try inside.read(self.db, gpa, stmt, wanted);
+        self.row_count = rows.count;
+        return rows;
+    }
+
+    fn checkCanRun(self: *Run, stmt: *const ast.Stmt) EngineError!void {
+        const word = switch (stmt.*) {
+            .select => return,
             .insert => "INSERT",
             .update => "UPDATE",
             .delete => "DELETE",
             .merge => "MERGE",
             else => return self.db.refuse("0A000", "", "the statement gives no rows", .{}),
         };
-        if (word.len > 0 and !self.rights.can_write) {
+        if (!self.rights.can_write) {
             const text = "{s} is not allowed in a non-volatile function";
             return self.db.refuse("0A000", "", text, .{word});
         }
-        const rows = try inside.read(self.db, gpa, stmt, wanted);
-        self.row_count = rows.count;
-        return rows;
     }
 
     fn runSql(self: *Run, sql: *tree.Sql, into: ?*const tree.Into) EngineError!void {
@@ -2227,6 +2239,127 @@ const Run = struct {
             return failed;
         }
         try self.giveRow(into.places, rows.columns, if (count > 0) rows.rows[0] else null);
+    }
+
+    // ── Cursors ──
+
+    /// The name that the variable has, or null.
+    fn cursorName(self: *const Run, variable: u32) ?[]const u8 {
+        const value = self.slots[variable].plain;
+        return if (value == .text) value.text else null;
+    }
+
+    fn cursorOf(self: *Run, variable: u32) EngineError!*Cursor {
+        if (self.cursorName(variable)) |name| return cursor_mod.existing(self.db, name);
+        const name = self.compiled.body.variables[variable].name;
+        return self.db.refuse("22004", "", "cursor variable \"{s}\" is null", .{name});
+    }
+
+    fn open(self: *Run, own: *const tree.Open) EngineError!*Cursor {
+        const name = self.cursorName(own.variable);
+        if (name) |taken| try cursor_mod.checkIsFree(self.db, taken);
+        const is_scroll, const query_of = switch (own.query) {
+            .given => |*given| .{ given.is_scroll, given.query },
+            .declared => |arguments| query: {
+                const declared = self.compiled.body.variables[own.variable].cursor.?;
+                const values = try self.scratch.allocator().alloc(Slot, arguments.len);
+                for (values, arguments) |*value, argument| value.* = try self.eval(argument);
+                for (declared.parameters, values) |place, value| try self.store(place, value);
+                break :query .{ declared.is_scroll, tree.Query{ .plain = declared.query } };
+            },
+        };
+        const text: Text = switch (query_of) {
+            .plain => |sql| .{
+                .sql = sql.text,
+                .stmt = if (isPlanned(sql)) try self.statementOf(sql) else null,
+            },
+            .dynamic => |*dynamic| try self.dynamicOf(dynamic),
+        };
+        const stmt = text.stmt orelse return self.refuseToOpen(text.sql);
+        if (stmt == .call or !givesRows(&stmt)) return self.refuseToOpen(text.sql);
+        try self.checkCanRun(&stmt);
+        if (stmt != .select) try inside.checkCanChange(self.db);
+        self.sql = text.sql;
+        const cursor = try cursor_mod.open(self.db, stmt, &.{
+            .name = name,
+            .statement = text.sql,
+            .is_scroll = is_scroll,
+        });
+        self.sql = "";
+        if (name == null) try self.keep(own.variable, .{ .text = cursor.name });
+        return cursor;
+    }
+
+    /// For a statement that gives no rows.
+    fn refuseToOpen(self: *Run, sql: []const u8) EngineError {
+        var words = std.mem.tokenizeAny(u8, sql, &std.ascii.whitespace);
+        const first = try std.ascii.allocUpperString(self.gpa, words.next() orelse "");
+        const has_more = for ([_][]const u8{ "CREATE", "ALTER", "DROP" }) |word| {
+            if (std.mem.eql(u8, first, word)) break true;
+        } else false;
+        const second = if (has_more) words.next() orelse "" else "";
+        const text = "cannot open {s}{s}{s} query as cursor";
+        const space = if (second.len > 0) " " else "";
+        const more = try std.ascii.allocUpperString(self.gpa, second);
+        return self.db.refuse("42P11", "", text, .{ first, space, more });
+    }
+
+    fn fetch(self: *Run, own: *const tree.Fetch) EngineError!void {
+        const cursor = try self.cursorOf(own.variable);
+        const step = if (own.count) |count| try self.stepOf(own.step, count) else own.step;
+        if (own.is_move) {
+            self.row_count = try cursor.move(self.db, step, .nothing);
+        } else {
+            const row = try cursor.fetchRow(self.db, self.scratch.allocator(), step);
+            self.row_count = @intFromBool(row != null);
+            try self.giveRow(own.places, cursor.columns, row);
+        }
+        self.setFound(self.row_count);
+    }
+
+    /// The step with a number that the function has worked out.
+    fn stepOf(self: *Run, step: ast.CursorStep, sql: *tree.Sql) EngineError!ast.CursorStep {
+        const value = try self.plainValue(sql);
+        if (value == .null_value) {
+            const text = "relative or absolute cursor position is null";
+            return self.db.refuse("22004", "", text, .{});
+        }
+        const integer: Target = .fromAst(.type_integer, .{});
+        const count = (try convert(self.db, self.scratch.allocator(), value, integer)).integer;
+        return switch (step) {
+            .by => |unit| .{ .by = unit * count },
+            .past => |unit| .{ .past = unit * count },
+            .to => |unit| .{ .to = unit * count },
+            .to_end, .to_start => step, // They have no number.
+        };
+    }
+
+    fn cursorLoop(self: *Run, own: *const tree.Loop, label: []const u8) EngineError!Next {
+        const db = self.db;
+        const of = &own.kind.cursor;
+        const had_name = self.cursorName(of.variable) != null;
+        const cursor = try self.open(&.{
+            .variable = of.variable,
+            .query = .{ .declared = of.arguments },
+        });
+        const number = cursor.number;
+        cursor.is_pinned = true;
+        errdefer db.cursors.closeNumber(number);
+        const places = [_]tree.Place{.{ .variable = of.record }};
+        var has_rows = false;
+        const next: Next = while (true) {
+            try interrupt.goOn();
+            _ = self.scratch.reset(.retain_capacity);
+            const row = try cursor.fetchRow(db, self.scratch.allocator(), .{ .by = 1 }) orelse
+                break .on;
+            has_rows = true;
+            try self.giveRow(&places, cursor.columns, row);
+            if (after(try self.statements(own.statements), label)) |next| break next;
+        };
+        db.cursors.closeNumber(number);
+        if (!had_name) self.replace(of.variable, .{ .plain = .null_value });
+        self.setFound(@intFromBool(has_rows));
+        return next;
     }
 
     // ── EXECUTE ──

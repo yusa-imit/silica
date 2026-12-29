@@ -73,6 +73,8 @@ pub const DataType = enum {
     /// `name` and `"char"`, the types of the names and the codes in the catalog.
     type_name,
     type_code,
+    /// A text that is the name of a cursor.
+    type_refcursor,
 
     /// The type that has this number in the functions and the domains of a file of Silica 2.0 and
     /// older. Newer files have the numbers of `catalog.ColumnType`.
@@ -424,6 +426,7 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_real => "float4",
         .type_name => "name",
         .type_code => "char",
+        .type_refcursor => "refcursor",
         .type_object => object: {
             const object: catalog.ObjectType = @fromBackingInt(conversion.modifier.precision);
             break :object @tagName(object);

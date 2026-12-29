@@ -186,7 +186,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_cidr => .cidr,
         .type_citext => .citext,
         .type_smallserial, .type_serial, .type_bigserial, .type_object => .integer,
-        .type_name, .type_code => .text,
+        .type_name, .type_code, .type_refcursor => .text,
         .type_array => .array,
         .type_json => .json,
         .type_jsonb => .jsonb,
@@ -269,6 +269,8 @@ pub const TypeModifier = struct {
     pub const code = 4;
     /// Only in the description of a result: the text of a `tid`.
     pub const place = 5;
+    /// `refcursor`, the name of a cursor.
+    pub const cursor = 6;
     pub const real = 4;
     /// `int2vector` and `oidvector`, whose first element has the number 0, and whose text has only
     /// spaces between the elements.
@@ -288,6 +290,7 @@ pub const TypeModifier = struct {
                 .type_char => character,
                 .type_name => name,
                 .type_code => code,
+                .type_refcursor => cursor,
                 .type_real => real,
                 else => modifier.precision,
             },

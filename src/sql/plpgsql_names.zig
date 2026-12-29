@@ -14,6 +14,8 @@ const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const Target = cast.Target;
 const Composite = @import("composite.zig").Composite;
+const TypeModifier = @import("catalog.zig").TypeModifier;
+const cursor = @import("cursor.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -332,6 +334,13 @@ pub const Finder = struct {
                     return to;
                 }
             },
+            .function_call => |*call| if (try self.cursorNamed(from)) |variable| {
+                const arguments = try gpa.dupe(*const Expr, call.args);
+                arguments[0] = variable;
+                to.* = from.*;
+                to.function_call.args = arguments;
+                return to;
+            },
             .row_constructor => |fields| if (try self.rowOfValues(fields)) |all| {
                 to.* = .{ .row_constructor = all };
                 return to;
@@ -349,6 +358,23 @@ pub const Finder = struct {
             else => {},
         }
         return rewrite.children(gpa, self, from);
+    }
+
+    /// What stands for the name in WHERE CURRENT OF if that is a variable. It is one also where a
+    /// column has the name.
+    fn cursorNamed(self: *Finder, call: *const Expr) Allocator.Error!?*const Expr {
+        const name = cursor.nameIn(call) orelse return null;
+        const variable = self.sql.scope.find("", name) orelse return null;
+        const known = self.known[variable];
+        const is_cursor = known == .plain and known.plain.column_type == .text and
+            known.plain.modifier.precision == TypeModifier.cursor;
+        if (!is_cursor) return null;
+        const gpa = self.arena.allocator();
+        const own_name = try std.fmt.allocPrint(gpa, "\x01cursor {s}", .{name});
+        try self.add("", own_name, .{ .variable = variable, .type = known.plain });
+        const reference = try gpa.create(Expr);
+        reference.* = .{ .column_ref = .{ .name = own_name } };
+        return reference;
     }
 
     /// `place + 1`

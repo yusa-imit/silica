@@ -168,6 +168,7 @@ pub const timestamp = 1114;
 pub const timestamptz = 1184;
 pub const interval = 1186;
 pub const numeric = 1700;
+pub const refcursor = 1790;
 pub const record = 2249;
 pub const void_type = 2278;
 pub const trigger = 2279;
@@ -205,6 +206,7 @@ pub const types = [_]Type{
     .of(timestamptz, "timestamptz", "timestamp with time zone", 8, 'D', 1185, 'd'),
     .of(interval, "interval", "interval", 16, 'T', 1187, 'd'),
     .of(numeric, "numeric", "numeric", -1, 'N', 1231, 'i'),
+    .of(refcursor, "refcursor", "refcursor", -1, 'U', 2201, 'i'),
     .of(2202, "regprocedure", "regprocedure", 4, 'N', 2207, 'i'),
     .of(2205, "regclass", "regclass", 4, 'N', 2210, 'i'),
     .of(2206, "regtype", "regtype", 4, 'N', 2211, 'i'),
@@ -284,6 +286,7 @@ pub fn numberOf(target: Target) ?u32 {
             TypeModifier.name => name,
             TypeModifier.code => code,
             TypeModifier.place => tid,
+            TypeModifier.cursor => refcursor,
             else => text,
         },
         .blob => bytea,
