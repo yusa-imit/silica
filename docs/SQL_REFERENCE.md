@@ -1826,6 +1826,8 @@ Texts have the order of their bytes, which is the one of `COLLATE "C"`. This is 
 | `\|\|` | Joins two objects or arrays (JSONB only). For a key in both, the right value counts |
 | `-` | Without a key, without the keys of an array, or without an element (JSONB only) |
 | `#-` | Without the part at a path (JSONB only) |
+| `@?` | Does a [JSONPATH](#jsonpath) lead to something (JSONB only) |
+| `@@` | Is the condition of a [JSONPATH](#jsonpath) true (JSONB only) |
 
 A part that is not there is `NULL`. `?` stands for a parameter where a value can be, and for the
 operator after a value.
@@ -2078,6 +2080,53 @@ These functions give rows. They stand in `FROM`:
 ```sql
 SELECT id, value FROM users, LATERAL jsonb_array_elements_text(profile->'tags') AS tag;
 ```
+
+### JSONPATH
+
+A path into a JSONB, with conditions. It begins at the document, `$`, and each step leads on from there.
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, data JSONB);
+INSERT INTO orders VALUES
+    (1, '{"by": "Kim", "items": [{"name": "pen", "price": 2, "tags": ["new"]}, {"name": "desk", "price": 80}]}');
+
+SELECT jsonb_path_query(data, '$.items[*] ? (@.price < 10).name') FROM orders;  -- "pen"
+SELECT id FROM orders WHERE data @? '$.items[*].tags[*] ? (@ == "new")';
+SELECT id FROM orders WHERE data @@ '$.items[*].price > 50';
+SELECT jsonb_path_query_array(data, '$.items[*] ? (@.price > $min).name', '{"min": 1}') FROM orders;
+```
+
+| Step | Leads to |
+|------|----------|
+| `$`, `@`, `$name` | The document, the item that the condition is about, a value of `vars` |
+| `.name`, `."a name"`, `.*` | The value of a key, all values |
+| `[0]`, `[1 to last]`, `[0, last - 1]`, `[*]` | Elements. The first one is 0 |
+| `.**`, `.**{2}`, `.**{1 to last}` | Everything below, or what is so many levels below |
+| `? (condition)` | The same item if the condition is true |
+| `.size()`, `.type()`, `.keyvalue()` | How many elements, the name of the type, an object for each key |
+| `.abs()`, `.floor()`, `.ceiling()`, `.double()` | A number |
+| `.datetime()`, `.datetime("DD/MM/YYYY")` | A date, a time or both, which can be compared |
+
+A condition has `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `exists (path)`, `starts with "text"`,
+`like_regex "pattern" flag "i"` and `(condition) is unknown`. Numbers have `+`, `-`, `*`, `/` and `%`.
+
+A path is `lax` if it does not say `strict` in front. Then a step for keys takes the elements of an array one by
+one, and what is not there is no error. In a `strict` path it is one.
+
+| Function | Gives |
+|----------|-------|
+| `jsonb_path_query(json, path [, vars [, silent]])` | A row for each item |
+| `jsonb_path_query_array(...)`, `jsonb_path_query_first(...)` | All of them as an array, the first one |
+| `jsonb_path_exists(...)` | Whether there is one, as `@?` |
+| `jsonb_path_match(...)` | The boolean that the path leads to, as `@@` |
+
+`silent => true` makes NULL or no row of an error, as the operators do. The functions whose names end in `_tz` can
+compare a time that has a zone with one that has none, which counts as one in the zone of the session.
+
+`JSON_VALUE(json, path)`, `JSON_QUERY(json, path)` and `JSON_EXISTS(json, path)` take such a path too. They give a
+value as a text, an object or array as JSONB, and whether there is something.
+
+A GIN index on the column finds the rows for `@?` and `@@` if the path has keys, or values behind `==`.
 
 ### Full-Text Search
 
@@ -3018,7 +3067,7 @@ other in a circle after CREATE OR REPLACE VIEW.
 ## Performance Tips
 
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
-   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>` and `@@`.
+   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@` and `@?`.
    ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
 2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,

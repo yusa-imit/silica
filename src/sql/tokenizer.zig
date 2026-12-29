@@ -203,6 +203,7 @@ pub const TokenType = enum {
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
     network_operator, // <<= and >>=
+    path_exists, // @?
     query_not, // !!
 
     // Punctuation
@@ -720,6 +721,10 @@ pub const Tokenizer = struct {
                         '@' => {
                             self.pos += 1;
                             return .{ .type = .ts_match, .start = start, .len = 2 };
+                        },
+                        '?' => {
+                            self.pos += 1;
+                            return .{ .type = .path_exists, .start = start, .len = 2 };
                         },
                         else => {},
                     }

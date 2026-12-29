@@ -22,10 +22,13 @@ const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const PlanNode = @import("planner.zig").PlanNode;
 const privilege_function = @import("privilege_function.zig");
+const json_path_function = @import("json_path_function.zig");
 const json_record = @import("json_record.zig");
 const record_mod = @import("record.zig");
 const regexp_function = @import("regexp_function.zig");
-const Target = @import("cast.zig").Target;
+const cast = @import("cast.zig");
+const Argument = @import("function.zig").Argument;
+const Target = cast.Target;
 const typing = @import("typing.zig");
 const TableFunction = @import("json_function.zig").TableFunction;
 
@@ -37,6 +40,8 @@ pub const Function = struct {
     /// The types of these columns, if `rows` gives the rows.
     types: []const Target = &.{},
     rows: ?Rows = null,
+    /// What `rows` takes, if it does not look itself.
+    arguments: []const Argument = &.{},
     /// Whether the statement says which columns it has: `AS t (id INTEGER, name TEXT)`.
     needs_columns: bool = false,
     stands_for: StandsFor = .itself,
@@ -83,6 +88,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_each", Function.pairs },
     .{ "jsonb_each_text", Function.pairs },
     .{ "jsonb_object_keys", Function{} },
+    .{ "jsonb_path_query", json_path_function.query_function },
+    .{ "jsonb_path_query_tz", json_path_function.query_function_tz },
     .{ "jsonb_to_record", Function.record },
     .{ "jsonb_to_recordset", Function.record },
     // No table has partitions here.
@@ -193,6 +200,15 @@ pub fn rowsOf(
         const value = executor.evalExpr(db.io, arena, expr, row, &db.catalog) catch |err|
             return engine.evalError(err);
         argument.* = value.plain();
+    }
+    for (function.arguments[0..@min(arguments.len, function.arguments.len)], 0..) |wanted, i| {
+        const own = arguments[i];
+        if (own == .null_value) return &.{};
+        const target = wanted.typeOfValue(cast.typeOf(own)) orelse
+            (if (own == .text) wanted.typeOfText(.untyped) else null) orelse continue;
+        arguments[i] = cast.cast(arena, own, target, .assignment) catch |err|
+            return engine.evalError(err);
+        if (!wanted.takes(cast.typeOf(arguments[i]))) return engine.evalError(error.TypeError);
     }
     const given = function.rows.?(db, arena, arguments) catch |err| return engine.evalError(err);
     const rows = try gpa.alloc([]Value, given.len);

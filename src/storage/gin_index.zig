@@ -648,14 +648,48 @@ pub const JsonbOpsOpClass = struct {
         key: ?[]const u8,
         scalar: ?[]const u8,
     ) OpClassError!void {
+        const bytes = try entryOf(gpa, shape, key, scalar);
+        errdefer gpa.free(bytes);
+        try entries.append(gpa, bytes);
+    }
+
+    fn entryOf(
+        gpa: Allocator,
+        shape: u8,
+        key: ?[]const u8,
+        scalar: ?[]const u8,
+    ) OpClassError![]const u8 {
         var entry: std.ArrayList(u8) = .empty;
-        defer entry.deinit(gpa);
+        errdefer entry.deinit(gpa);
         try entry.append(gpa, shape);
         if (key) |string| try appendString(gpa, &entry, string);
         if (scalar) |text| try scalarEncode(gpa, &entry, text);
-        const bytes = try entry.toOwnedSlice(gpa);
-        errdefer gpa.free(bytes);
-        try entries.append(gpa, bytes);
+        return entry.toOwnedSlice(gpa);
+    }
+
+    /// The entry of the documents that have this key somewhere.
+    pub fn keyEntry(arena: Allocator, key: []const u8) OpClassError![]const u8 {
+        return entryOf(arena, 0x01, try quoted(arena, key), null);
+    }
+
+    /// The entry of those where the value of the key is this null, boolean, number or string.
+    pub fn memberEntry(
+        arena: Allocator,
+        key: []const u8,
+        scalar: []const u8,
+    ) OpClassError![]const u8 {
+        return entryOf(arena, 0x02, try quoted(arena, key), scalar);
+    }
+
+    /// The entry of those that have such a value in an array, or are one.
+    pub fn elementEntry(arena: Allocator, scalar: []const u8) OpClassError![]const u8 {
+        return entryOf(arena, 0x03, null, scalar);
+    }
+
+    fn quoted(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+        var writer: std.Io.Writer.Allocating = .init(arena);
+        json.writeString(&writer.writer, bytes) catch return error.OutOfMemory;
+        return writer.toOwnedSlice();
     }
 
     /// Append the entries for every key, member and array element at every depth. A scalar alone

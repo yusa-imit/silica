@@ -11,6 +11,7 @@ const TokenType = tokenizer.TokenType;
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const rewrite = @import("rewrite.zig");
 const Tokenizer = tokenizer.Tokenizer;
+const argument_names = @import("argument_names.zig");
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const CopyFormat = ast.CopyFormat;
@@ -23,6 +24,7 @@ const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
+const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
@@ -3232,6 +3234,7 @@ pub const Parser = struct {
         .{ "timestamptz", .type_timestamptz },
         .{ "inet", .type_inet },
         .{ "cidr", .type_cidr },
+        .{ "jsonpath", .type_jsonpath },
     });
 
     /// The types of the columns of the system tables.
@@ -3290,6 +3293,7 @@ pub const Parser = struct {
         .{ "cidr", .type_cidr },
         .{ "json", .type_json },
         .{ "jsonb", .type_jsonb },
+        .{ "jsonpath", .type_jsonpath },
         .{ "tsvector", .type_tsvector },
         .{ "tsquery", .type_tsquery },
     };
@@ -3300,7 +3304,7 @@ pub const Parser = struct {
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
         const names = "timetz money bit varbit xml xid pg_lsn regoperator " ++
-            "macaddr macaddr8 jsonpath point line lseg box path polygon circle " ++
+            "macaddr macaddr8 point line lseg box path polygon circle " ++
             "int4range int8range numrange daterange tsrange tstzrange void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
@@ -6433,6 +6437,7 @@ pub const Parser = struct {
                 .followed_by => "tsquery_phrase",
                 .trigram_operator => trigram_function.functionOf(self.lexeme(self.peek())),
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
+                .path_exists => json_path_function.exists_operator,
                 else => null,
             };
             if (function) |name| {
@@ -7095,7 +7100,7 @@ pub const Parser = struct {
         const length = self.namedArgumentSign() orelse return false;
         const name = try self.expectIdentifier();
         for (0..length) |_| _ = self.advance();
-        if (self.catalog == null and !std.ascii.eqlIgnoreCase(function, "make_interval")) {
+        if (self.catalog == null and argument_names.find(function) == null) {
             // Only the catalog has the names. The statement is read again with it.
             self.names_own_type = true;
             try args.append(self.alloc(), try self.parseExpr(0));
@@ -7128,12 +7133,9 @@ pub const Parser = struct {
     }
 
     fn parameterPlace(self: *Parser, function: []const u8, name: []const u8) Error!?usize {
-        if (std.ascii.eqlIgnoreCase(function, "make_interval")) {
-            const names = [_][]const u8{
-                "years", "months", "weeks", "days", "hours", "mins", "secs",
-            };
-            return for (names, 0..) |known, i| {
-                if (std.ascii.eqlIgnoreCase(known, name)) break i;
+        if (argument_names.find(function)) |parameters| {
+            return for (parameters, 0..) |parameter, i| {
+                if (std.ascii.eqlIgnoreCase(parameter.name, name)) break i;
             } else null;
         }
         const own = try self.ownFunction(function) orelse return null;
@@ -7178,13 +7180,15 @@ pub const Parser = struct {
     ) Error!void {
         for (args, 0..) |*arg, i| {
             if (arg.* != &absent_argument) continue;
-            const own = try self.ownFunction(function) orelse {
-                arg.* = try self.arena.create(ast.Expr, .{ .integer_literal = 0 });
+            const text = "function {s} needs a value for \"{s}\"";
+            if (argument_names.find(function)) |parameters| {
+                arg.* = parameters[i].default orelse
+                    return self.refuse(token, "42883", text, .{ function, parameters[i].name });
                 continue;
-            };
+            }
+            const own = (try self.ownFunction(function)).?; // Only one with names gets here.
             const parameter = &own.arguments()[i];
             if (parameter.default_sql.len == 0) {
-                const text = "function {s} needs a value for \"{s}\"";
                 return self.refuse(token, "42883", text, .{ function, parameter.name });
             }
             var stored: Parser = try .init(self.alloc(), parameter.default_sql, self.arena);
@@ -7743,7 +7747,7 @@ pub const Parser = struct {
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
-            .trigram_operator, .network_operator => precedence.other,
+            .trigram_operator, .network_operator, .path_exists => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))
                 precedence.zone

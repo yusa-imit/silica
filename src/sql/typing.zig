@@ -28,6 +28,7 @@ const network_function = @import("network_function.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
+const json_path = @import("json_path.zig");
 const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
@@ -1779,6 +1780,13 @@ const Typing = struct {
         const types = try self.typesOf(args, scope);
         if (args.len == 0) return types;
         if (set_function.documentType(name)) |document| self.giveParameter(args[0], document);
+        // One of the user has types of its own, see `ownFunctionType`.
+        const function = set_function.find(name) orelse return types;
+        const count = @min(args.len, function.arguments.len);
+        for (args[0..count], function.arguments[0..count]) |arg, wanted| {
+            if (wanted.typeOfText(.untyped)) |target| self.giveParameter(arg, target);
+            if (wanted == .path) try self.checkPath(arg);
+        }
         return types;
     }
 
@@ -2621,7 +2629,9 @@ const Typing = struct {
                 return plain(.boolean);
             },
             .ts_match => {
-                try self.giveSearch(left, a, right, b);
+                if (a.column_type == .jsonb or b.column_type == .jsonpath) {
+                    try self.givePath(left, a, right, b);
+                } else try self.giveSearch(left, a, right, b);
                 return plain(.boolean);
             },
         }
@@ -2664,6 +2674,34 @@ const Typing = struct {
         self.giveParameter(right, plain(wanted_right));
         if (wanted_left == .tsquery) try self.checkSearchText(left, wanted_left);
         if (wanted_right != .text) try self.checkSearchText(right, wanted_right);
+    }
+
+    /// `document @@ path`.
+    fn givePath(
+        self: *Typing,
+        left: *const Expr,
+        a: Target,
+        right: *const Expr,
+        b: Target,
+    ) Error!void {
+        for ([_]Target{ a, b }, [_]ColumnType{ .jsonb, .jsonpath }) |own, wanted| {
+            if (isTyped(own) and own.column_type != wanted) return error.NoOperator;
+        }
+        self.giveParameter(left, plain(.jsonb));
+        self.giveParameter(right, plain(.jsonpath));
+        try self.checkPath(right);
+    }
+
+    /// As `checkSearchText`, for a JSONPATH.
+    fn checkPath(self: *Typing, expr: *const Expr) Error!void {
+        const text = switch (rewrite.bare(expr).*) {
+            .string_literal => |text| text,
+            else => return,
+        };
+        _ = json_path.parse(self.arena.allocator(), text) catch |err| {
+            reason.pointAt(err, text);
+            return err;
+        };
     }
 
     /// A text of the statement has to be a value of the type, also if there is no row.
@@ -2711,6 +2749,7 @@ const Typing = struct {
         const has_moment = std.mem.findScalar(ColumnType, own_types, .timestamptz) != null;
         for (args, types, 0..) |arg, arg_type, i| {
             const argument = function.argument(i) orelse return;
+            if (argument == .path) try self.checkPath(arg);
             if (argument == .moment_in_zone or (argument == .moment and has_moment)) {
                 try self.noteMoment(arg, plain(.timestamptz));
             }
@@ -3513,7 +3552,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "json_object", gives(.json) },
     .{ "json_pretty", gives(.text) },
     .{ "row_to_jsonb", gives(.jsonb) },
-    .{ "json_query", gives(.json) },
+    .{ "json_query", gives(.jsonb) },
     .{ "json_exists", gives(.boolean) },
     .{ "json_insert", gives(.jsonb) },
     .{ "json_set", gives(.jsonb) },
@@ -3528,6 +3567,16 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "jsonb_extract_path_text", gives(.text) },
     .{ "jsonb_insert", gives(.jsonb) },
     .{ "jsonb_object", gives(.jsonb) },
+    .{ "jsonb_path_exists", gives(.boolean) },
+    .{ "jsonb_path_exists_opr", gives(.boolean) },
+    .{ "jsonb_path_exists_tz", gives(.boolean) },
+    .{ "jsonb_path_match", gives(.boolean) },
+    .{ "jsonb_path_match_opr", gives(.boolean) },
+    .{ "jsonb_path_match_tz", gives(.boolean) },
+    .{ "jsonb_path_query_array", gives(.jsonb) },
+    .{ "jsonb_path_query_array_tz", gives(.jsonb) },
+    .{ "jsonb_path_query_first", gives(.jsonb) },
+    .{ "jsonb_path_query_first_tz", gives(.jsonb) },
     .{ "jsonb_pretty", gives(.text) },
     .{ "jsonb_set", gives(.jsonb) },
     .{ "jsonb_set_lax", gives(.jsonb) },

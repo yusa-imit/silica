@@ -7,6 +7,7 @@ const std = @import("std");
 
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
+const reason = @import("reason.zig");
 const time_format = @import("time_format.zig");
 const time_template = @import("time_template.zig");
 const time_zone = @import("time_zone.zig");
@@ -18,7 +19,7 @@ const Token = time_template.Token;
 
 /// Microseconds since 1970-01-01 in UTC.
 pub fn timestampOf(text: []const u8, template: []const u8) Error!i64 {
-    const found = try scan(text, template);
+    const found = try scan(text, template, .what_is_there);
     const parts = try found.toParts();
     const local = try parts.toTimestamp();
     if (found.zone_sign == 0) return time_zone.instantOf(local);
@@ -27,9 +28,42 @@ pub fn timestampOf(text: []const u8, template: []const u8) Error!i64 {
 }
 
 pub fn dateOf(text: []const u8, template: []const u8) Error!i32 {
-    const found = try scan(text, template);
+    const found = try scan(text, template, .what_is_there);
     const parts = try found.toParts();
     return parts.date();
+}
+
+pub const Reading = struct {
+    parts: Parts,
+    has_date: bool = false,
+    has_time: bool = false,
+    /// Seconds ahead of UTC.
+    offset_s: ?i32 = null,
+};
+
+/// Reads a text that has all that the template has and nothing more, as JSONPATH wants it.
+pub fn readAll(text: []const u8, template_text: []const u8) Error!Reading {
+    var reading: Reading = .{ .parts = .{} };
+    var template: Template = .{ .text = template_text };
+    while (try template.next()) |token| {
+        if (token != .field) continue;
+        switch (token.field.pattern) {
+            .zone_hours, .zone_minutes => reading.offset_s = 0,
+            .fx => {},
+            .half_day, .half_day_points, .hh24, .hh12, .mi, .ss, .ssss, .ms, .us => {
+                reading.has_time = true;
+            },
+            .ff1, .ff2, .ff3, .ff4, .ff5, .ff6 => reading.has_time = true,
+            else => reading.has_date = true,
+        }
+    }
+    var found = try scan(text, template_text, .all);
+    if (!reading.has_date) found.year = 1;
+    reading.parts = try found.toParts();
+    if (reading.offset_s != null) {
+        reading.offset_s = @intCast(@divTrunc(found.zoneMicros(), calendar.micros_per_second));
+    }
+    return reading;
 }
 
 /// What the text has for the patterns. 0 stands for a pattern that is not there, as in PostgreSQL.
@@ -146,13 +180,19 @@ fn partsOfDay(days: i32) Parts {
     return .{ .year = date.year, .month = date.month, .day = date.day };
 }
 
-fn scan(text: []const u8, template_text: []const u8) Error!Found {
+const Wanted = enum { what_is_there, all };
+
+fn scan(text: []const u8, template_text: []const u8, wanted: Wanted) Error!Found {
     var found: Found = .{};
     var template: Template = .{ .text = template_text };
     var scanner: Scanner = .{ .text = text };
     var is_first = true;
     while (try template.next()) |token| {
-        if (scanner.isAtEnd()) break;
+        if (scanner.isAtEnd()) {
+            if (wanted == .what_is_there) return found;
+            const format = "input string is too short for datetime format";
+            return reason.give(error.InvalidValue, "22007", format, .{});
+        }
         const is_fx = token == .field and token.field.pattern == .fx;
         // Without FX, blanks before a field do not count.
         if (!scanner.is_exact and !is_fx and (token == .field or is_first)) {
@@ -160,7 +200,10 @@ fn scan(text: []const u8, template_text: []const u8) Error!Found {
         }
         is_first = false;
         switch (token) {
-            .space, .separator => scanner.passSeparator(),
+            .space, .separator => |separator| {
+                if (wanted == .all and token == .separator) try scanner.expect(separator);
+                scanner.passSeparator();
+            },
             .character => if (!scanner.is_exact and scanner.skipped > 0) {
                 scanner.skipped -= 1;
             } else scanner.passCharacter(),
@@ -173,6 +216,11 @@ fn scan(text: []const u8, template_text: []const u8) Error!Found {
                 scanner.skipped = scanner.skipBlanks();
             },
         }
+    }
+    _ = scanner.skipBlanks();
+    if (wanted == .all and !scanner.isAtEnd()) {
+        const format = "trailing characters remain in input string after datetime format";
+        return reason.give(error.InvalidValue, "22007", format, .{});
     }
     return found;
 }
@@ -219,6 +267,12 @@ const Scanner = struct {
         const is_separator = std.ascii.isWhitespace(character) or
             (std.ascii.isPrint(character) and !std.ascii.isAlphanumeric(character));
         if (is_separator) self.at += 1 else self.skipped -= 1;
+    }
+
+    fn expect(self: *const Scanner, separator: []const u8) Error!void {
+        if (std.mem.startsWith(u8, self.text[self.at..], separator)) return;
+        const format = "unmatched format separator \"{s}\"";
+        return reason.give(error.InvalidValue, "22007", format, .{separator});
     }
 
     const Number = struct {
