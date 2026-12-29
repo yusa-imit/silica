@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const default_privilege = @import("default_privilege.zig");
 const Dependents = @import("dependents.zig").Dependents;
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -101,6 +102,8 @@ fn createFunction(
     const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
         return Database.catalogError(err);
     if (of_extension != null) return nameIsTaken(db, stmt.name);
+    const is_new = !(db.catalog.hasEntry(.function, stmt.name) catch |err|
+        return Database.catalogError(err));
     db.catalog.createFunction(stmt) catch |err| return switch (err) {
         error.TableAlreadyExists => exists: {
             const old = db.catalog.getFunction(stmt.name) catch |failed| {
@@ -112,6 +115,7 @@ fn createFunction(
         },
         else => Database.catalogError(err),
     };
+    if (is_new) try default_privilege.apply(db, &.{ .kind = .function, .name = stmt.name });
 }
 
 fn nameIsTaken(db: *Database, name: []const u8) EngineError {
@@ -277,12 +281,20 @@ const Wanted = struct {
 
     fn refuse(self: *const Wanted, db: *Database, arena: Allocator) EngineError {
         const kind = self.shownKind();
-        if (self.parameters != null) {
-            const text = "{t} {s} does not exist";
-            return db.refuse("42883", self.name, text, .{ kind, try self.sign(arena) });
+        if (self.parameters == null) {
+            const text = "could not find a {t} named \"{s}\"";
+            return db.refuse("42883", self.name, text, .{ kind, schema.asked(self.name) });
         }
-        const text = "could not find a {t} named \"{s}\"";
-        return db.refuse("42883", self.name, text, .{ kind, schema.asked(self.name) });
+        const sign_text = try self.sign(arena);
+        const other: Wanted = .{
+            .kind = if (kind == .function) .procedure else .function,
+            .name = self.name,
+            .parameters = self.parameters,
+        };
+        if (try other.isThere(db, arena)) {
+            return db.refuse("42809", self.name, "{s} is not a {t}", .{ sign_text, kind });
+        }
+        return db.refuse("42883", self.name, "{t} {s} does not exist", .{ kind, sign_text });
     }
 };
 
@@ -292,15 +304,23 @@ pub fn checkThere(
     arena: Allocator,
     stmt: *const ast.CommentStmt,
 ) EngineError!void {
-    const wanted: Wanted = .{
-        .kind = switch (stmt.kind) {
-            .function => .function,
-            .procedure => .procedure,
-            else => .routine,
-        },
-        .name = stmt.name,
-        .parameters = stmt.parameters,
+    const kind: ast.RoutineKind = switch (stmt.kind) {
+        .function => .function,
+        .procedure => .procedure,
+        else => .routine,
     };
+    return checkNamed(db, arena, kind, stmt.name, stmt.parameters);
+}
+
+/// `parameters` is null if the statement has none.
+pub fn checkNamed(
+    db: *Database,
+    arena: Allocator,
+    kind: ast.RoutineKind,
+    name: []const u8,
+    parameters: ?[]const ast.FunctionParam,
+) EngineError!void {
+    const wanted: Wanted = .{ .kind = kind, .name = name, .parameters = parameters };
     if (!try wanted.isThere(db, arena)) return wanted.refuse(db, arena);
 }
 

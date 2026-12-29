@@ -15,18 +15,30 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const OperatorChain = engine.OperatorChain;
 const executor = @import("executor.zig");
+const EvalError = executor.EvalError;
 const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const PlanNode = @import("planner.zig").PlanNode;
+const privilege_function = @import("privilege_function.zig");
+const Target = @import("cast.zig").Target;
 
 pub const Function = struct {
     args_min: usize = 1,
     args_max: usize = 1,
-    /// Whether its rows have a key and a value.
-    is_pairs: bool = false,
+    /// The names of its columns if they do not depend on the statement.
+    columns: []const []const u8 = &.{},
+    /// The types of these columns, if `rows` gives the rows.
+    types: []const Target = &.{},
+    rows: ?Rows = null,
     stands_for: StandsFor = .itself,
+
+    /// Gets the arguments, and an arena for the values.
+    const Rows = *const fn (*Database, Allocator, []const Value) EvalError![]const []const Value;
+
+    const pairs: Function = .{ .columns = &.{ "key", "value" } };
+    const elements: Function = .{ .columns = &.{"value"} };
 
     const StandsFor = union(enum) {
         itself,
@@ -44,21 +56,22 @@ pub const Function = struct {
 };
 
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
+    .{ "aclexplode", privilege_function.explode },
     .{ "generate_series", Function{ .args_min = 2, .args_max = 3 } },
     .{ "generate_subscripts", Function{
         .args_min = 2,
         .args_max = 2,
         .stands_for = .subscripts,
     } },
-    .{ "json_array_elements", Function{} },
-    .{ "json_array_elements_text", Function{} },
-    .{ "json_each", Function{ .is_pairs = true } },
-    .{ "json_each_text", Function{ .is_pairs = true } },
+    .{ "json_array_elements", Function.elements },
+    .{ "json_array_elements_text", Function.elements },
+    .{ "json_each", Function.pairs },
+    .{ "json_each_text", Function.pairs },
     .{ "json_object_keys", Function{} },
-    .{ "jsonb_array_elements", Function{} },
-    .{ "jsonb_array_elements_text", Function{} },
-    .{ "jsonb_each", Function{ .is_pairs = true } },
-    .{ "jsonb_each_text", Function{ .is_pairs = true } },
+    .{ "jsonb_array_elements", Function.elements },
+    .{ "jsonb_array_elements_text", Function.elements },
+    .{ "jsonb_each", Function.pairs },
+    .{ "jsonb_each_text", Function.pairs },
     .{ "jsonb_object_keys", Function{} },
     // No table has partitions here.
     .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
@@ -118,6 +131,41 @@ fn exprOf(arena: Allocator, call: Call) Allocator.Error!*const Expr {
     const expr = try arena.create(Expr);
     expr.* = .{ .function_call = .{ .name = call.name, .args = call.args } };
     return expr;
+}
+
+/// The rows of a call of a function that has `rows`. `gpa` owns them. The arguments can read `row`.
+pub fn rowsOf(
+    db: *Database,
+    gpa: Allocator,
+    function: *const Function,
+    scan: *const PlanNode.TableFunctionScan,
+    row: *const Row,
+) engine.EngineError![][]Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = try arena.alloc(Value, scan.args.len);
+    for (arguments, scan.args) |*argument, expr| {
+        argument.* = executor.evalExpr(db.io, arena, expr, row, &db.catalog) catch |err|
+            return engine.evalError(err);
+    }
+    const given = function.rows.?(db, arena, arguments) catch |err| return engine.evalError(err);
+    const rows = try gpa.alloc([]Value, given.len);
+    var count: usize = 0;
+    errdefer {
+        for (rows[0..count]) |values| engine.freeValues(gpa, values);
+        gpa.free(rows);
+    }
+    for (rows, given, 1..) |*to, values, number| {
+        const copy = try gpa.alloc(Value, values.len + @intFromBool(scan.with_ordinality));
+        @memset(copy, .null_value);
+        errdefer engine.freeValues(gpa, copy);
+        for (copy[0..values.len], values) |*value, from| value.* = try from.dupe(gpa);
+        if (scan.with_ordinality) copy[values.len] = .{ .integer = @intCast(number) };
+        to.* = copy;
+        count += 1;
+    }
+    return rows;
 }
 
 /// Gives the rows of its input once for each row of the sets that belong to them.

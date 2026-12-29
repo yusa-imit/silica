@@ -20,6 +20,7 @@ follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what 
 - [Functions](#functions)
 - [Extensions](#extensions)
 - [Row Level Security](#row-level-security)
+- [Roles and Privileges](#roles-and-privileges)
 - [System Catalog](#system-catalog)
 - [Limits](#limits)
 
@@ -2676,7 +2677,7 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
 - The policies hold for everybody, also for whoever made the table. So `FORCE ROW LEVEL SECURITY` and
-  `NO FORCE` change nothing.
+  `NO FORCE` change nothing, and `TO` before USING takes only PUBLIC and CURRENT_USER.
 
 A policy often asks for whom the connection works, which the application says in a
 [setting](CONFIGURATION.md#the-statements) with a dot in its name:
@@ -2695,6 +2696,57 @@ COMMIT;
 ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
 DROP POLICY [IF EXISTS] policy_name ON table_name;
 ```
+
+## Roles and Privileges
+
+**No statement is refused because of a privilege.** Every session has the same user, `silica`, who may do
+everything. Silica keeps what the statements below say, and shows it, so that the migrations of other programs work
+and a dump has all of it.
+
+```text
+CREATE {ROLE | USER | GROUP} name [WITH] [option ...];
+ALTER {ROLE | USER | GROUP} name {[WITH] option ... | RENAME TO new_name};
+DROP {ROLE | USER | GROUP} [IF EXISTS] name [, ...];
+
+GRANT {privilege [(column, ...)] [, ...] | ALL} ON object [, ...]
+    TO {role | PUBLIC} [, ...] [WITH GRANT OPTION];
+REVOKE [GRANT OPTION FOR] {privilege [, ...] | ALL} ON object [, ...] FROM {role | PUBLIC} [, ...];
+
+GRANT role [, ...] TO role [, ...] [WITH ADMIN OPTION];
+REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...];
+
+ALTER DEFAULT PRIVILEGES [FOR ROLE role] [IN SCHEMA schema]
+    {GRANT ... ON kind TO ... | REVOKE ... ON kind FROM ...};
+```
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT);
+CREATE ROLE reader;
+CREATE USER app WITH PASSWORD 'secret' IN ROLE reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader;
+GRANT UPDATE (status) ON orders TO app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO reader;
+SELECT has_table_privilege('app', 'orders', 'SELECT');
+```
+
+- An object is a table or a view with or without `TABLE`, `SEQUENCE`, `FUNCTION`, `PROCEDURE`, `ROUTINE`, `TYPE`,
+  `DOMAIN`, `SCHEMA`, `DATABASE`, `LANGUAGE`, `TABLESPACE`, or `ALL TABLES IN SCHEMA` and the same for sequences and
+  functions. The object and the roles have to be there. The database has whatever name the statement gives it.
+- The options of a role are `LOGIN`, `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `INHERIT`, `REPLICATION` and `BYPASSRLS`,
+  each also with `NO` before it, `CONNECTION LIMIT`, `PASSWORD`, `VALID UNTIL`, `IN ROLE`, `ROLE` and `ADMIN`. CREATE
+  USER gives `LOGIN`. Of a password, only that there is one is kept.
+- A role that something still names cannot be dropped. `DROP OWNED BY role` takes all that GRANT has given it.
+  Nothing has an owner, so `REASSIGN OWNED` changes nothing.
+- `SET ROLE NONE` and `SET SESSION AUTHORIZATION DEFAULT` work. Another role is an error, since the statements after it
+  could still do everything.
+
+| Function | What it gives |
+|---|---|
+| `has_table_privilege([role,] table, 'SELECT')` | Whether a role may do something, by itself, as a member of another one or as everybody. A role with SUPERUSER may do everything |
+| `has_column_privilege`, `has_any_column_privilege`, `has_schema_privilege`, `has_function_privilege`, `has_sequence_privilege`, `has_type_privilege`, `has_database_privilege`, `has_language_privilege`, `has_tablespace_privilege` | The same for other objects |
+| `pg_has_role([role,] role, 'MEMBER')` | Whether a role belongs to another one |
+| `aclexplode(relacl)`, in FROM | A row for each privilege in a list of `pg_class` and its like |
+| `acldefault('r', relowner)` | The list that an object has without a GRANT |
 
 ## System Catalog
 
@@ -2723,7 +2775,8 @@ sees its own changes there.
 | `pg_constraint`, `pg_depend`, `pg_trigger`, `pg_policy` | Constraints, what belongs to what, triggers and policies |
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
-| `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
+| `pg_namespace`, `pg_database`, `pg_settings`, `pg_tablespace` | Schemas, the database and settings |
+| `pg_roles`, `pg_user`, `pg_auth_members`, `pg_default_acl` | [Roles and privileges](#roles-and-privileges) |
 | `pg_extension`, `pg_available_extensions` | [Extensions](#extensions) |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
@@ -2751,7 +2804,7 @@ ORDER BY ordinal_position;
 | `table_constraints`, `key_column_usage`, `referential_constraints`, `check_constraints`, `constraint_column_usage`, `constraint_table_usage` | Constraints. A NOT NULL is one of `check_constraints` |
 | `sequences`, `routines`, `parameters`, `triggers` | Sequences, functions and triggers |
 | `schemata`, `information_schema_catalog_name`, `enabled_roles` | Schemas, the database and roles |
-| `table_privileges`, `role_table_grants`, `column_privileges` | Who may do what: the owner everything |
+| `table_privileges`, `column_privileges`, `routine_privileges`, `usage_privileges`, `role_table_grants` and its like, `applicable_roles` | What [GRANT](#roles-and-privileges) has given |
 
 `'users'::regclass` is the number of a table, and shows its name. `regtype`, `regproc`, `regprocedure`,
 `regnamespace` and `regrole` do the same for other things. `to_regclass('users')` and its like give NULL

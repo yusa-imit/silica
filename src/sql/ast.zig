@@ -1542,8 +1542,18 @@ pub const RoleOptions = struct {
     createdb: ?bool = null, // CREATEDB or NOCREATEDB
     createrole: ?bool = null, // CREATEROLE or NOCREATEROLE
     inherit: ?bool = null, // INHERIT or NOINHERIT
-    password: ?[]const u8 = null, // PASSWORD 'password'
+    replication: ?bool = null, // REPLICATION or NOREPLICATION
+    bypassrls: ?bool = null, // BYPASSRLS or NOBYPASSRLS
+    connection_limit: ?i32 = null, // CONNECTION LIMIT count
+    /// PASSWORD 'password'. The text goes nowhere, because nothing asks for it.
+    password: ?[]const u8 = null,
+    has_no_password: bool = false, // PASSWORD NULL
     valid_until: ?[]const u8 = null, // VALID UNTIL 'timestamp'
+
+    /// The roles that a new one belongs to, and those that belong to it.
+    in_roles: ?[]const []const u8 = null,
+    members: ?[]const []const u8 = null,
+    admins: ?[]const []const u8 = null,
 };
 
 /// CREATE ROLE statement.
@@ -1553,9 +1563,9 @@ pub const CreateRoleStmt = struct {
     or_replace: bool = false,
 };
 
-/// DROP ROLE statement.
+/// DROP ROLE, DROP USER or DROP GROUP.
 pub const DropRoleStmt = struct {
-    name: []const u8,
+    names: []const []const u8,
     if_exists: bool = false,
 };
 
@@ -1563,54 +1573,78 @@ pub const DropRoleStmt = struct {
 pub const AlterRoleStmt = struct {
     name: []const u8,
     options: RoleOptions = .{},
+    new_name: ?[]const u8 = null,
 };
 
-/// Privilege type for GRANT/REVOKE.
-pub const Privilege = enum {
-    select,
-    insert,
-    update,
-    delete,
-    all,
-};
-
-/// Object type for GRANT/REVOKE.
-pub const ObjectType = enum {
-    table,
-    schema,
-    function,
-    sequence,
-    database,
-};
-
-/// GRANT statement.
+/// GRANT and REVOKE for something of the database. An empty name of a role is PUBLIC.
 pub const GrantStmt = struct {
+    is_grant: bool,
     privileges: []const Privilege,
-    object_type: ObjectType,
-    object_name: []const u8,
-    grantee: []const u8, // role name
-    with_grant_option: bool = false,
+    target: GrantTarget,
+    grantees: []const []const u8,
+    /// GRANT ... WITH GRANT OPTION, or REVOKE GRANT OPTION FOR.
+    is_for_option: bool = false,
+    granted_by: ?[]const u8 = null,
+
+    pub const Privilege = struct {
+        /// Empty for ALL.
+        name: []const u8,
+        /// Those of a table. Without them, it is for the object.
+        columns: ?[]const []const u8 = null,
+    };
 };
 
-/// REVOKE statement.
-pub const RevokeStmt = struct {
-    privileges: []const Privilege,
-    object_type: ObjectType,
-    object_name: []const u8,
-    grantee: []const u8, // role name
+pub const GrantTarget = struct {
+    kind: Kind,
+    /// ALL TABLES IN SCHEMA and the like. The names are those of the schemas then.
+    is_whole_schema: bool = false,
+    objects: []const Object,
+
+    pub const Kind = enum {
+        table,
+        sequence,
+        database,
+        domain,
+        type,
+        function,
+        procedure,
+        routine,
+        language,
+        schema,
+        tablespace,
+    };
+
+    pub const Object = struct {
+        name: []const u8,
+        /// Of a function, if they stand there.
+        parameters: ?[]const FunctionParam = null,
+    };
 };
 
-/// GRANT role membership statement: GRANT role TO member
+/// GRANT role TO member, and REVOKE role FROM member.
 pub const GrantRoleStmt = struct {
-    role: []const u8, // role being granted
-    members: []const []const u8, // users/roles receiving the role
-    with_admin_option: bool = false,
+    is_grant: bool,
+    roles: []const []const u8,
+    members: []const []const u8,
+    /// WITH ADMIN, or REVOKE ADMIN OPTION FOR.
+    admin: ?bool = null,
+    granted_by: ?[]const u8 = null,
+    /// Whether it is an ALTER GROUP.
+    is_alter: bool = false,
 };
 
-/// REVOKE role membership statement: REVOKE role FROM member
-pub const RevokeRoleStmt = struct {
-    role: []const u8, // role being revoked
-    members: []const []const u8, // users/roles losing the role
+/// ALTER DEFAULT PRIVILEGES. The target of `grant` has a kind, but no objects.
+pub const DefaultPrivilegesStmt = struct {
+    /// Whose new objects it is about. Without them, those of the user.
+    roles: []const []const u8 = &.{},
+    schemas: []const []const u8 = &.{},
+    grant: GrantStmt,
+};
+
+/// DROP OWNED BY, or with a new role, REASSIGN OWNED BY.
+pub const OwnedStmt = struct {
+    roles: []const []const u8,
+    new_role: ?[]const u8 = null,
 };
 
 /// Policy command type for CREATE POLICY
@@ -1921,9 +1955,9 @@ pub const Stmt = union(enum) {
     drop_role: DropRoleStmt,
     alter_role: AlterRoleStmt,
     grant: GrantStmt,
-    revoke: RevokeStmt,
     grant_role: GrantRoleStmt,
-    revoke_role: RevokeRoleStmt,
+    default_privileges: DefaultPrivilegesStmt,
+    owned: OwnedStmt,
     create_policy: CreatePolicyStmt,
     drop_policy: DropPolicyStmt,
     alter_table: AlterTableStmt,
@@ -2271,201 +2305,6 @@ test "AlterTriggerStmt ENABLE" {
 
     try std.testing.expectEqualStrings("check_constraint", stmt.name);
     try std.testing.expect(stmt.enable);
-}
-
-test "CreateRoleStmt basic" {
-    const stmt = CreateRoleStmt{
-        .name = "admin",
-        .options = .{
-            .login = true,
-            .superuser = true,
-        },
-    };
-
-    try std.testing.expectEqualStrings("admin", stmt.name);
-    try std.testing.expectEqual(true, stmt.options.login.?);
-    try std.testing.expectEqual(true, stmt.options.superuser.?);
-}
-
-test "CreateRoleStmt with password" {
-    const stmt = CreateRoleStmt{
-        .name = "app_user",
-        .options = .{
-            .login = true,
-            .password = "secret123",
-            .valid_until = "2025-12-31",
-        },
-    };
-
-    try std.testing.expectEqualStrings("app_user", stmt.name);
-    try std.testing.expectEqualStrings("secret123", stmt.options.password.?);
-    try std.testing.expectEqualStrings("2025-12-31", stmt.options.valid_until.?);
-}
-
-test "CreateRoleStmt with all options" {
-    const stmt = CreateRoleStmt{
-        .name = "test_role",
-        .options = .{
-            .login = true,
-            .superuser = false,
-            .createdb = true,
-            .createrole = false,
-            .inherit = true,
-            .password = "pass",
-            .valid_until = "2026-01-01",
-        },
-        .or_replace = true,
-    };
-
-    try std.testing.expectEqualStrings("test_role", stmt.name);
-    try std.testing.expectEqual(true, stmt.options.login.?);
-    try std.testing.expectEqual(false, stmt.options.superuser.?);
-    try std.testing.expectEqual(true, stmt.options.createdb.?);
-    try std.testing.expectEqual(false, stmt.options.createrole.?);
-    try std.testing.expectEqual(true, stmt.options.inherit.?);
-    try std.testing.expect(stmt.or_replace);
-}
-
-test "DropRoleStmt basic" {
-    const stmt = DropRoleStmt{
-        .name = "old_user",
-    };
-
-    try std.testing.expectEqualStrings("old_user", stmt.name);
-    try std.testing.expectEqual(false, stmt.if_exists);
-}
-
-test "DropRoleStmt with IF EXISTS" {
-    const stmt = DropRoleStmt{
-        .name = "maybe_role",
-        .if_exists = true,
-    };
-
-    try std.testing.expectEqualStrings("maybe_role", stmt.name);
-    try std.testing.expect(stmt.if_exists);
-}
-
-test "AlterRoleStmt modify options" {
-    const stmt = AlterRoleStmt{
-        .name = "user1",
-        .options = .{
-            .login = false,
-            .password = "new_pass",
-        },
-    };
-
-    try std.testing.expectEqualStrings("user1", stmt.name);
-    try std.testing.expectEqual(false, stmt.options.login.?);
-    try std.testing.expectEqualStrings("new_pass", stmt.options.password.?);
-}
-
-test "GrantStmt SELECT on table" {
-    const privileges = [_]Privilege{.select};
-    const stmt = GrantStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "users",
-        .grantee = "alice",
-        .with_grant_option = false,
-    };
-
-    try std.testing.expectEqual(@as(usize, 1), stmt.privileges.len);
-    try std.testing.expectEqual(Privilege.select, stmt.privileges[0]);
-    try std.testing.expectEqual(ObjectType.table, stmt.object_type);
-    try std.testing.expectEqualStrings("users", stmt.object_name);
-    try std.testing.expectEqualStrings("alice", stmt.grantee);
-    try std.testing.expectEqual(false, stmt.with_grant_option);
-}
-
-test "GrantStmt ALL PRIVILEGES with grant option" {
-    const privileges = [_]Privilege{.all};
-    const stmt = GrantStmt{
-        .privileges = &privileges,
-        .object_type = .database,
-        .object_name = "mydb",
-        .grantee = "admin",
-        .with_grant_option = true,
-    };
-
-    try std.testing.expectEqual(@as(usize, 1), stmt.privileges.len);
-    try std.testing.expectEqual(Privilege.all, stmt.privileges[0]);
-    try std.testing.expectEqual(ObjectType.database, stmt.object_type);
-    try std.testing.expectEqualStrings("mydb", stmt.object_name);
-    try std.testing.expectEqualStrings("admin", stmt.grantee);
-    try std.testing.expectEqual(true, stmt.with_grant_option);
-}
-
-test "RevokeStmt multiple privileges" {
-    const privileges = [_]Privilege{ .select, .insert, .update };
-    const stmt = RevokeStmt{
-        .privileges = &privileges,
-        .object_type = .table,
-        .object_name = "orders",
-        .grantee = "bob",
-    };
-
-    try std.testing.expectEqual(@as(usize, 3), stmt.privileges.len);
-    try std.testing.expectEqual(Privilege.select, stmt.privileges[0]);
-    try std.testing.expectEqual(Privilege.insert, stmt.privileges[1]);
-    try std.testing.expectEqual(Privilege.update, stmt.privileges[2]);
-    try std.testing.expectEqual(ObjectType.table, stmt.object_type);
-    try std.testing.expectEqualStrings("orders", stmt.object_name);
-    try std.testing.expectEqualStrings("bob", stmt.grantee);
-}
-
-test "GrantRoleStmt single member" {
-    const members = [_][]const u8{"user1"};
-    const stmt = GrantRoleStmt{
-        .role = "admin",
-        .members = &members,
-        .with_admin_option = false,
-    };
-
-    try std.testing.expectEqualStrings("admin", stmt.role);
-    try std.testing.expectEqual(@as(usize, 1), stmt.members.len);
-    try std.testing.expectEqualStrings("user1", stmt.members[0]);
-    try std.testing.expect(!stmt.with_admin_option);
-}
-
-test "GrantRoleStmt multiple members with admin option" {
-    const members = [_][]const u8{ "user1", "user2", "user3" };
-    const stmt = GrantRoleStmt{
-        .role = "editor",
-        .members = &members,
-        .with_admin_option = true,
-    };
-
-    try std.testing.expectEqualStrings("editor", stmt.role);
-    try std.testing.expectEqual(@as(usize, 3), stmt.members.len);
-    try std.testing.expectEqualStrings("user1", stmt.members[0]);
-    try std.testing.expectEqualStrings("user2", stmt.members[1]);
-    try std.testing.expectEqualStrings("user3", stmt.members[2]);
-    try std.testing.expect(stmt.with_admin_option);
-}
-
-test "RevokeRoleStmt single member" {
-    const members = [_][]const u8{"user1"};
-    const stmt = RevokeRoleStmt{
-        .role = "admin",
-        .members = &members,
-    };
-
-    try std.testing.expectEqualStrings("admin", stmt.role);
-    try std.testing.expectEqual(@as(usize, 1), stmt.members.len);
-    try std.testing.expectEqualStrings("user1", stmt.members[0]);
-}
-
-test "RevokeRoleStmt multiple members" {
-    const members = [_][]const u8{ "alice", "bob" };
-    const stmt = RevokeRoleStmt{
-        .role = "viewer",
-        .members = &members,
-    };
-
-    try std.testing.expectEqualStrings("viewer", stmt.role);
-    try std.testing.expectEqual(@as(usize, 2), stmt.members.len);
-    try std.testing.expectEqualStrings("alice", stmt.members[0]);
-    try std.testing.expectEqualStrings("bob", stmt.members[1]);
 }
 
 test "CreatePolicyStmt default permissive all" {

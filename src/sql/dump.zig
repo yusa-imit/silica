@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
 const domain_mod = @import("domain.zig");
@@ -85,8 +86,11 @@ pub const Dump = struct {
             },
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
             .domain => for (try self.domains()) |domain| try self.writeDomain(domain),
-            .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
-            .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
+            .role => for (try self.entries(kind)) |entry| {
+                self.object = entry.name;
+                try privilege_dump.writeRole(self, entry.name);
+            },
+            .role_member => try privilege_dump.writeMembers(self),
             .sequence => for (sequences) |*lone| try self.writeSequence(lone),
             .function => {
                 const functions = try self.entries(kind);
@@ -119,7 +123,10 @@ pub const Dump = struct {
                     if (needed == .materialized_view) try self.writeFunction(entry.name);
                 }
             },
-            .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
+            .permission => {
+                try privilege_dump.writeLists(self);
+                try privilege_dump.writeDefaults(self);
+            },
             // Only after all rows, because they apply to INSERT.
             .policy => for (tables) |entry| try self.writePolicies(entry.name),
             .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
@@ -945,48 +952,6 @@ pub const Dump = struct {
         try self.out.writeAll(" ");
     }
 
-    fn writeRole(self: *Dump, name: []const u8) !void {
-        self.object = name;
-        const info = try self.db.catalog.getRole(name);
-        defer info.deinit();
-        try self.out.writeAll("\n");
-        if (info.password != null) {
-            // It stands in the file as it is, and people pass on a dump more easily than the file.
-            self.passwords_left_out += 1;
-            try self.out.writeAll("-- The password of the next role is not in this dump.\n");
-        }
-        try self.out.writeAll("CREATE ROLE ");
-        try self.writeName(name);
-        try self.out.writeAll(" WITH");
-        const options = [_]struct { bool, []const u8 }{
-            .{ info.login, "LOGIN" },
-            .{ info.superuser, "SUPERUSER" },
-            .{ info.createdb, "CREATEDB" },
-            .{ info.createrole, "CREATEROLE" },
-            .{ info.inherit, "INHERIT" },
-        };
-        for (options) |option| {
-            try self.out.writeAll(if (option[0]) " " else " NO");
-            try self.out.writeAll(option[1]);
-        }
-        if (info.valid_until) |until| {
-            try self.out.writeAll(" VALID UNTIL ");
-            try self.writeStoredLiteral(until);
-        }
-        try self.out.writeAll(";\n");
-    }
-
-    fn writeRoleMember(self: *Dump, entry: Catalog.Entry) !void {
-        self.object = entry.name;
-        const role, const member = try splitName(entry.name);
-        if (entry.value.len != 1) return error.InvalidSchemaData;
-        try self.out.writeAll("GRANT ");
-        try self.writeName(role);
-        try self.out.writeAll(" TO ");
-        try self.writeName(member);
-        try self.out.writeAll(if (entry.value[0] != 0) " WITH ADMIN OPTION;\n" else ";\n");
-    }
-
     fn writeFunction(self: *Dump, name: []const u8) !void {
         try self.out.writeAll("\n");
         try self.writeFunctionStatement(name);
@@ -1147,32 +1112,6 @@ pub const Dump = struct {
         try self.out.writeAll("REFRESH MATERIALIZED VIEW ");
         try self.writeFullName(name);
         try self.out.writeAll(";\n");
-    }
-
-    fn writePermission(self: *Dump, entry: Catalog.Entry) !void {
-        self.object = entry.name;
-        const kind, const names = std.mem.cutScalar(u8, entry.name, ':') orelse
-            return error.InvalidSchemaData;
-        // Of the kinds of objects that the catalog knows, GRANT takes only tables.
-        if (!std.mem.eql(u8, kind, "t")) return error.InvalidSchemaData;
-        if (entry.value.len != 2) return error.InvalidSchemaData;
-        const table, const grantee = try splitName(names);
-        if (temporary.isName(table) or self.broken_views.contains(table)) return;
-        const privileges = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "ALL" };
-        const bits: std.bit_set.IntegerBitSet(8) = .{ .mask = entry.value[0] };
-        try self.out.writeAll("GRANT ");
-        var is_first = true;
-        for (privileges, 0..) |privilege, i| {
-            if (!bits.isSet(i)) continue;
-            if (!is_first) try self.out.writeAll(", ");
-            is_first = false;
-            try self.out.writeAll(privilege);
-        }
-        try self.out.writeAll(" ON TABLE ");
-        try self.writeFullName(table);
-        try self.out.writeAll(" TO ");
-        try self.writeName(grantee);
-        try self.out.writeAll(if (entry.value[1] != 0) " WITH GRANT OPTION;\n" else ";\n");
     }
 
     fn writePolicies(self: *Dump, table: []const u8) !void {
@@ -1346,15 +1285,8 @@ pub const Dump = struct {
         return self.out.print("{f}", .{schema_mod.Shown{ .name = place }});
     }
 
-    fn writeText(self: *Dump, text: []const u8) !void {
+    pub fn writeText(self: *Dump, text: []const u8) !void {
         return writeLiteral(self.out, text);
-    }
-
-    /// The options of a role are stored with their quotes.
-    fn writeStoredLiteral(self: *Dump, literal: []const u8) !void {
-        const has_quotes = literal.len >= 2 and literal[0] == '\'' and
-            literal[literal.len - 1] == '\'';
-        if (has_quotes) try self.out.writeAll(literal) else try self.writeText(literal);
     }
 
     fn writeDataType(self: *Dump, data_type: ast.DataType) !void {
@@ -1448,15 +1380,6 @@ fn writeLiteral(out: *Writer, text: []const u8) Writer.Error!void {
 
 fn writeUpper(out: *Writer, text: []const u8) Writer.Error!void {
     for (text) |byte| try out.writeByte(std.ascii.toUpper(byte));
-}
-
-/// The two names of an entry for a pair of objects.
-fn splitName(pair: []const u8) ![2][]const u8 {
-    const first, const second = std.mem.cutScalar(u8, pair, ':') orelse
-        return error.InvalidSchemaData;
-    // One of the names has a colon, and nothing tells which.
-    if (std.mem.findScalar(u8, second, ':') != null) return error.NameNotSupported;
-    return .{ first, second };
 }
 
 /// Whether an expression is one token or stands in parentheses.
@@ -1881,6 +1804,47 @@ test "a dump makes everything beside the tables again" {
     );
 }
 
+test "a dump makes roles and privileges again" {
+    try expectRoundTrip(
+        \\CREATE ROLE reader;
+        \\CREATE ROLE "g odd" LOGIN REPLICATION BYPASSRLS CONNECTION LIMIT 4 VALID UNTIL
+        \\  '2030-01-01';
+        \\CREATE ROLE late VALID UNTIL 'infinity' NOINHERIT;
+        \\GRANT reader TO "g odd" WITH ADMIN OPTION;
+        \\GRANT reader TO CURRENT_USER;
+        \\CREATE SCHEMA app;
+        \\CREATE TABLE t (id serial, name text, "My col" int);
+        \\CREATE TABLE app.t (id int);
+        \\CREATE VIEW v AS SELECT 1 AS x;
+        \\CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+        \\CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';
+        \\CREATE TYPE mood AS ENUM ('a');
+        \\CREATE DOMAIN whole AS int;
+        \\CREATE SEQUENCE s;
+        \\GRANT SELECT, INSERT ON t TO reader;
+        \\GRANT UPDATE ON t TO reader WITH GRANT OPTION;
+        \\GRANT ALL ON app.t TO "g odd";
+        \\GRANT SELECT (name), INSERT (name, "My col") ON t TO late;
+        \\REVOKE DELETE ON t FROM CURRENT_USER;
+        \\GRANT SELECT ON v TO PUBLIC;
+        \\GRANT USAGE ON SEQUENCE s, t_id_seq TO reader;
+        \\REVOKE ALL ON FUNCTION f FROM PUBLIC;
+        \\GRANT EXECUTE ON PROCEDURE p TO reader WITH GRANT OPTION;
+        \\REVOKE USAGE ON TYPE mood FROM PUBLIC;
+        \\GRANT USAGE ON DOMAIN whole TO reader;
+        \\GRANT USAGE ON SCHEMA app TO reader;
+        \\REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        \\REVOKE CONNECT ON DATABASE silica FROM PUBLIC;
+        \\GRANT CREATE, TEMP ON DATABASE silica TO reader;
+        \\REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC;
+        \\GRANT CREATE ON TABLESPACE pg_default TO reader;
+        \\ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO reader;
+        \\ALTER DEFAULT PRIVILEGES FOR ROLE "g odd" IN SCHEMA app GRANT ALL ON SEQUENCES
+        \\  TO reader WITH GRANT OPTION;
+        \\ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    );
+}
+
 test "what GRANT has given goes with the table" {
     var db = try openTest();
     defer db.close();
@@ -1891,6 +1855,7 @@ test "what GRANT has given goes with the table" {
         \\CREATE VIEW v AS SELECT 1 AS one;
         \\GRANT SELECT ON a TO reader;
         \\GRANT INSERT ON b TO reader;
+        \\GRANT SELECT (id) ON b TO reader;
         \\GRANT SELECT ON v TO reader;
         \\DROP TABLE a;
         \\DROP VIEW v;
@@ -1901,8 +1866,9 @@ test "what GRANT has given goes with the table" {
     );
     const text = try dumpText(&db);
     defer testing.allocator.free(text);
-    try testing.expectEqual(1, std.mem.count(u8, text, "GRANT"));
+    try testing.expectEqual(2, std.mem.count(u8, text, "GRANT"));
     try testing.expect(std.mem.find(u8, text, "GRANT INSERT ON TABLE c TO reader;") != null);
+    try testing.expect(std.mem.find(u8, text, "GRANT SELECT (id) ON TABLE c TO reader;") != null);
 }
 
 test "a dump makes functions that give rows, and those that name tables, again" {

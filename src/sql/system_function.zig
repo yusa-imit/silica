@@ -28,6 +28,7 @@ const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const interrupt = @import("interrupt.zig");
 const Parser = @import("parser.zig").Parser;
+const privilege_function = @import("privilege_function.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const Snapshot = system_catalog.Snapshot;
@@ -48,6 +49,7 @@ const smallint: Target = .{ .column_type = .integer, .modifier = .{ .precision =
 const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
 const bigint: Target = .{ .column_type = .integer };
 const boolean: Target = .{ .column_type = .boolean };
+const text_list: Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
 const double: Target = .{ .column_type = .real };
 const interval: Target = .{ .column_type = .interval };
 const blob: Target = .{ .column_type = .blob };
@@ -89,8 +91,11 @@ pub const Kind = union(enum) {
     is_visible,
     description,
     column_description,
-    /// Whether the user may do something. There is only one, who may do everything.
-    allowed,
+    /// Whether a role may do something.
+    allowed: privilege_function.Question,
+    has_role,
+    /// The list that an object has without a GRANT.
+    initial_privileges,
     schema,
     schemas,
     size: enum { table, indexes, all, one },
@@ -162,10 +167,11 @@ fn visible() Function {
     return call(.is_visible, &.{number_oid}, 1, boolean);
 }
 
-/// `count` is the number of arguments without the name of a role, which can come first.
-fn privilege(comptime count: u8) Function {
+/// The name of a role can stand before the other arguments.
+fn privilege(comptime question: privilege_function.Question) Function {
+    const count = question.argumentCount();
     const arguments: [count + 1]Target = @splat(anything);
-    return call(.allowed, &arguments, count, boolean);
+    return call(.{ .allowed = question }, &arguments, count, boolean);
 }
 
 const absent = Function{
@@ -208,6 +214,7 @@ pub fn changing(
 }
 
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
+    .{ "acldefault", call(.initial_privileges, &.{ plain_text, number_oid }, 2, text_list) },
     .{ "col_description", call(.column_description, &.{ number_oid, integer }, 2, plain_text) },
     .{ "convert", fixed(encoding.convert, &.{ blob, plain_text, plain_text }, blob) },
     .{ "convert_from", fixed(encoding.from, &.{ blob, plain_text }, plain_text) },
@@ -225,16 +232,16 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         .is_strict = false,
     } },
     .{ "getdatabaseencoding", call(.own_encoding, &.{}, 0, own_name) },
-    .{ "has_any_column_privilege", privilege(2) },
-    .{ "has_column_privilege", privilege(3) },
-    .{ "has_database_privilege", privilege(2) },
-    .{ "has_function_privilege", privilege(2) },
-    .{ "has_language_privilege", privilege(2) },
-    .{ "has_schema_privilege", privilege(2) },
-    .{ "has_sequence_privilege", privilege(2) },
-    .{ "has_table_privilege", privilege(2) },
-    .{ "has_tablespace_privilege", privilege(2) },
-    .{ "has_type_privilege", privilege(2) },
+    .{ "has_any_column_privilege", privilege(.any_column) },
+    .{ "has_column_privilege", privilege(.column) },
+    .{ "has_database_privilege", privilege(.database) },
+    .{ "has_function_privilege", privilege(.function) },
+    .{ "has_language_privilege", privilege(.language) },
+    .{ "has_schema_privilege", privilege(.schema) },
+    .{ "has_sequence_privilege", privilege(.sequence) },
+    .{ "has_table_privilege", privilege(.table) },
+    .{ "has_tablespace_privilege", privilege(.tablespace) },
+    .{ "has_type_privilege", privilege(.type) },
     .{ "int2vectorout", call(.vector_text, &.{anything}, 1, plain_text) },
     .{ "obj_description", call(.description, &.{ number_oid, own_name }, 1, plain_text) },
     .{ "oidvectorout", call(.vector_text, &.{anything}, 1, plain_text) },
@@ -276,7 +283,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_get_triggerdef", definition(.trigger) },
     .{ "pg_get_userbyid", call(.{ .name_of = .regrole }, &.{number_oid}, 1, own_name) },
     .{ "pg_get_viewdef", call(.view, &.{ relation, anything }, 1, plain_text) },
-    .{ "pg_has_role", privilege(2) },
+    .{ "pg_has_role", call(.has_role, &.{ anything, anything, anything }, 2, boolean) },
     .{ "pg_indexes_size", sizeOf(.{ .size = .indexes }) },
     .{ "pg_opclass_is_visible", visible() },
     .{ "pg_operator_is_visible", visible() },
@@ -392,6 +399,7 @@ pub fn run(
         .arena = arena_state.allocator(),
         .snapshot = snapshot,
         .arguments = undefined,
+        .count = values.len,
         .out = .init(arena_state.allocator()),
     };
     var arguments: [arguments_max]Value = @splat(.null_value);
@@ -572,19 +580,21 @@ fn advisoryError(db: *Database, err: advisory_lock.Error) EvalError {
     return error.LockConflict;
 }
 
-fn evalError(db: *Database, err: EngineError) EvalError {
+pub fn evalError(db: *Database, err: EngineError) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     // An expression has no error of its own for most of them.
     db.detail.rename(err, error.InvalidArgument);
     return if (err == error.StorageError) error.StorageError else error.InvalidArgument;
 }
 
-const Call = struct {
+pub const Call = struct {
     db: *Database,
     arena: Allocator,
     snapshot: *Snapshot,
     /// The ones that are not there are NULL.
     arguments: []const Value,
+    /// How many of them came.
+    count: usize,
     out: Writer.Allocating,
 
     fn argument(self: *Call, value: Value, wanted: Target) EvalError!Value {
@@ -599,7 +609,7 @@ const Call = struct {
         return cast.cast(self.arena, value, wanted, .assignment);
     }
 
-    fn numberAt(self: *const Call, place: usize) u32 {
+    pub fn numberAt(self: *const Call, place: usize) u32 {
         return switch (self.arguments[place]) {
             .integer => |found| std.math.cast(u32, found) orelse 0,
             else => 0,
@@ -705,7 +715,9 @@ const Call = struct {
             .is_visible => return self.isVisible(),
             .description => return self.comment(self.numberAt(0), ""),
             .column_description => return self.columnComment(),
-            .allowed => return .{ .boolean = true },
+            .allowed => |question| return privilege_function.answer(self, question),
+            .has_role => return privilege_function.hasRole(self),
+            .initial_privileges => return privilege_function.initial(self),
             .schema => {
                 const found = try schema_mod.reached(self.db, self.arena);
                 return if (found.len == 0) .null_value else .{ .text = found[0] };
@@ -785,7 +797,7 @@ const Call = struct {
     // ── Objects by their names ──
 
     /// Null if there is no such object and `is_needed` is false.
-    fn numberNamed(
+    pub fn numberNamed(
         self: *Call,
         object: ObjectType,
         text: []const u8,

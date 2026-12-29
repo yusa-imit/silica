@@ -1333,34 +1333,19 @@ fn printStmtInfoAccess(writer: anytype, stmt: silica.ast.Stmt) void {
             writer.print("Parsed: CREATE ROLE {s}\n", .{r.name}) catch {};
         },
         .drop_role => |r| {
-            writer.print("Parsed: DROP ROLE {s}\n", .{r.name}) catch {};
+            writer.print("Parsed: DROP ROLE {s}\n", .{r.names[0]}) catch {};
         },
         .alter_role => |r| {
             writer.print("Parsed: ALTER ROLE {s}\n", .{r.name}) catch {};
         },
         .grant => |g| {
-            writer.print(
-                "Parsed: GRANT {d} privilege(s) ON {s} TO {s}\n",
-                .{ g.privileges.len, g.object_name, g.grantee },
-            ) catch {};
-        },
-        .revoke => |r| {
-            writer.print(
-                "Parsed: REVOKE {d} privilege(s) ON {s} FROM {s}\n",
-                .{ r.privileges.len, r.object_name, r.grantee },
-            ) catch {};
+            const word = if (g.is_grant) "GRANT" else "REVOKE";
+            const count = g.target.objects.len;
+            writer.print("Parsed: {s} on {d} object(s)\n", .{ word, count }) catch {};
         },
         .grant_role => |g| {
-            writer.print(
-                "Parsed: GRANT {s} TO {d} member(s)\n",
-                .{ g.role, g.members.len },
-            ) catch {};
-        },
-        .revoke_role => |r| {
-            writer.print(
-                "Parsed: REVOKE {s} FROM {d} member(s)\n",
-                .{ r.role, r.members.len },
-            ) catch {};
+            const word = if (g.is_grant) "GRANT" else "REVOKE";
+            writer.print("Parsed: {s} {s}\n", .{ word, g.roles[0] }) catch {};
         },
         .create_policy => |p| {
             writer.print(

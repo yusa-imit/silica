@@ -1049,151 +1049,65 @@ while (retries < max_retries) : (retries += 1) {
 
 ## Security Best Practices
 
-### 1. Authentication
+The server has no passwords, no TLS and no privileges. **Whoever reaches its port can read and change
+everything.** So what keeps the data safe is who can reach it.
 
-**Use strong authentication:**
+### 1. The Port
 
-```ini
-# Require encrypted passwords (SCRAM-SHA-256)
-password_encryption = scram-sha-256
-
-# Disable trust authentication in production
-# pg_hba.conf:
-host all all 0.0.0.0/0 scram-sha-256  # NOT trust
-```
-
-**Create role-based users:**
-
-```sql
--- Create read-only user
-CREATE USER readonly WITH PASSWORD 'strong_password';
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO readonly;
-
--- Create application user
-CREATE USER appuser WITH PASSWORD 'strong_password';
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO appuser;
-
--- Revoke public access
-REVOKE ALL ON DATABASE mydb FROM PUBLIC;
-```
-
-### 2. Network Security
-
-**Bind to specific interfaces:**
-
-```ini
-# Listen only on private network (NOT 0.0.0.0)
-listen_addresses = '192.168.1.10'
-```
-
-**Enable TLS encryption:**
-
-```ini
-ssl = on
-ssl_cert_file = '/etc/silica/server.crt'
-ssl_key_file = '/etc/silica/server.key'
-ssl_ca_file = '/etc/silica/root.crt'
-```
-
-**Firewall rules:**
+The server listens on 127.0.0.1, where only programs on the same machine reach it. `--host` gives it another
+address. Do that only in a network that you trust, and let the firewall name the machines that may connect:
 
 ```bash
-# Allow Silica port only from application servers
-sudo ufw allow from 192.168.1.0/24 to any port 5433
-sudo ufw deny 5433
+sudo ufw allow from 192.168.1.10 to any port 5433 proto tcp
+sudo ufw deny 5433/tcp
 ```
 
-### 3. Data Encryption
-
-**Encrypted connections:**
+What goes over the network is not encrypted. Between machines, use a tunnel:
 
 ```bash
-# Client must use SSL
-psql "sslmode=require host=db.example.com port=5433 dbname=mydb"
+# On the machine of the client. psql then connects to its own port 5433.
+ssh -N -L 5433:127.0.0.1:5433 db.example.com
 ```
 
-**Transparent data encryption (future):**
+### 2. The Files
 
-```ini
-# Encrypt data at rest
-data_encryption = on
-encryption_key_file = '/etc/silica/encryption.key'
-```
-
-### 4. Audit Logging
-
-**Enable comprehensive logging:**
-
-```ini
-# Log all connections and disconnections
-log_connections = on
-log_disconnections = on
-
-# Log all DDL statements (CREATE, ALTER, DROP)
-log_statement = 'ddl'
-
-# Log slow queries (> 1 second)
-log_min_duration_statement = 1000
-
-# Log authentication failures
-log_failed_logins = on
-```
-
-**Review logs regularly:**
+The database and its log hold everything as it is. Only the user who runs the server needs them:
 
 ```bash
-# Monitor authentication failures
-grep "FAILED" /var/log/silica/silica.log
-
-# Monitor privilege escalation attempts
-grep "permission denied" /var/log/silica/silica.log
+chmod 700 /var/lib/silica
 ```
 
-### 5. Principle of Least Privilege
+A disk that has to be encrypted needs that from the system, such as LUKS.
 
-**Grant minimal permissions:**
+### 3. Roles and Privileges
 
-```sql
--- Bad: Grant all privileges
-GRANT ALL PRIVILEGES ON DATABASE mydb TO appuser;
+CREATE ROLE, GRANT and REVOKE keep what they say, and the system tables and a dump show it. That makes the
+migrations of other programs work, but **no statement is refused because of a privilege**. Every session has the
+same user. See "Roles and Privileges" in the SQL reference.
 
--- Good: Grant only needed privileges
-GRANT SELECT, INSERT ON orders TO appuser;
-GRANT UPDATE (status) ON orders TO appuser;  -- Column-level
-```
+### 4. Row-Level Security
 
-**Use row-level security (RLS):**
+A policy holds for every session, so it can keep the rows of one customer from the queries that an application
+runs for another one. The application says for whom it works in a setting:
 
 ```sql
--- Enable RLS
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-
--- Policy: Orders of closed accounts are not visible
-CREATE POLICY open_orders ON orders
-    FOR SELECT
-    USING (account_id IN (SELECT id FROM accounts WHERE is_open));
+CREATE POLICY own ON orders
+    USING (customer_id = nullif(current_setting('app.customer', true), '')::INTEGER);
 ```
 
-The policies hold for everybody, also for whoever made the table. Without a policy for a command, the
-command reaches no row. See "Row Level Security" in the SQL reference.
+This guards against a forgotten WHERE. It does not guard against somebody who can send statements of their own,
+since they can set the setting too.
 
-### 6. Backup Security
+### 5. Backups
 
-**Encrypt backups:**
+A backup holds everything too. Encrypt it before it leaves the machine:
 
 ```bash
-# Encrypt backup with GPG
-silica-dump mydb | gzip | gpg -e -r admin@example.com > backup.sql.gz.gpg
-
-# Decrypt and restore
-gpg -d backup.sql.gz.gpg | gunzip | psql mydb
+echo .dump | silica mydb.db | gzip | gpg -e -r admin@example.com > backup.sql.gz.gpg
 ```
 
-**Store backups securely:**
-
-- Use encrypted storage (AWS S3 with SSE, Azure Blob with encryption)
-- Restrict access (IAM policies, signed URLs)
-- Test restore procedures regularly
+Try from time to time whether you can restore one.
 
 ---
 

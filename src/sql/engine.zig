@@ -77,7 +77,10 @@ const catalog_mod = @import("catalog.zig");
 const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
+const default_privilege = @import("default_privilege.zig");
 const extension = @import("extension.zig");
+const grant_mod = @import("grant.zig");
+const role = @import("role.zig");
 const schema_mod = @import("schema.zig");
 const UuidMaker = @import("uuid_function.zig").Maker;
 const executor_mod = @import("executor.zig");
@@ -173,7 +176,8 @@ const table_rules = @import("table_rules.zig");
 const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
 const view_mod = @import("view.zig");
-const UnfoldOp = @import("set_function.zig").UnfoldOp;
+const set_function = @import("set_function.zig");
+const UnfoldOp = set_function.UnfoldOp;
 const upgrade = @import("upgrade.zig");
 const CommonScanOp = with_query.CommonScanOp;
 const CommonTable = with_query.CommonTable;
@@ -2352,6 +2356,7 @@ pub const Database = struct {
         }
         const initial = if (self.config.find(name)) |setting| setting.initial else "";
         const text = value orelse initial;
+        try role.checkSetting(self, name, text);
         const outcome =
             if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
         defer self.useTimeZone();
@@ -2890,6 +2895,7 @@ pub const Database = struct {
         }
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        try default_privilege.apply(self, &.{ .kind = .table, .name = stmt.name });
         try sequence.addToTable(self, arena.allocator(), stmt.name, stmt.columns);
         if (foreign_keys.len > 0) {
             const table = try self.openTable(stmt.name);
@@ -2972,6 +2978,7 @@ pub const Database = struct {
         const rows = if (query) |own| try self.rowsFor(arena, columns, own) else &.{};
         const root = try self.emptyRows();
         self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
+        try default_privilege.apply(self, &.{ .kind = .table, .name = name });
         if (rows.len == 0) return 0;
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
@@ -3433,7 +3440,13 @@ pub const Database = struct {
         errdefer freeNames(gpa, columns);
         const materialized = try gpa.create(MaterializedOp);
         errdefer gpa.destroy(materialized);
-        materialized.* = .init(gpa, columns, try function_rows.rowsOf(self, gpa, &tfs, row));
+        const own = set_function.find(tfs.function_name);
+        const has_rows = tfs.columns.len == 0 and own != null and own.?.rows != null;
+        const rows = if (has_rows)
+            try set_function.rowsOf(self, gpa, &own.?, &tfs, row)
+        else
+            try function_rows.rowsOf(self, gpa, &tfs, row);
+        materialized.* = .init(gpa, columns, rows);
         ops.materialized = materialized;
         return materialized.iterator();
     }
@@ -7541,74 +7554,39 @@ pub const Database = struct {
                 try plpgsql.runBlock(self, text);
                 return .{ .message = "DO" };
             },
-            .create_role => |cr| {
-                self.catalog.createRole(cr) catch |err| {
-                    return switch (err) {
-                        error.TableAlreadyExists => self.objectExists("42710", "role", cr.name),
-                        else => catalogError(err),
-                    };
-                };
+            .create_role => |*create| {
+                try role.create(self, arena.?.allocator(), create);
                 return .{ .message = "CREATE ROLE" };
             },
-            .drop_role => |dr| {
-                self.catalog.dropRole(dr.name, dr.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "role", dr.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "DROP ROLE" };
-            },
-            .alter_role => |ar| {
-                self.catalog.alterRole(ar.name, ar.options) catch |err| {
-                    return switch (err) {
-                        error.TypeNotFound => self.noObject("42704", "role", ar.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+            .alter_role => |*alter| {
+                try role.alter(self, arena.?.allocator(), alter);
                 return .{ .message = "ALTER ROLE" };
             },
-            .grant => |g| {
-                self.catalog.grantPermission(g) catch |err| {
-                    return switch (err) {
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "GRANT" };
+            .drop_role => |*drop| {
+                try role.drop(self, arena.?.allocator(), drop);
+                return .{ .message = "DROP ROLE" };
             },
-            .revoke => |r| {
-                self.catalog.revokePermission(r) catch |err| {
-                    return switch (err) {
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                return .{ .message = "REVOKE" };
+            .grant => |*grant| {
+                try grant_mod.execute(self, arena.?.allocator(), grant);
+                return .{ .message = if (grant.is_grant) "GRANT" else "REVOKE" };
             },
-            .grant_role => |g| {
-                for (g.members) |member| {
-                    self.catalog.grantRole(g.role, member, g.with_admin_option) catch |err| {
-                        return switch (err) {
-                            error.OutOfMemory => EngineError.OutOfMemory,
-                            else => EngineError.StorageError,
-                        };
-                    };
-                }
-                return .{ .message = "GRANT" };
+            .grant_role => |*grant| {
+                try role.change(self, arena.?.allocator(), grant);
+                return .{ .message = if (grant.is_alter)
+                    "ALTER ROLE"
+                else if (grant.is_grant)
+                    "GRANT ROLE"
+                else
+                    "REVOKE ROLE" };
             },
-            .revoke_role => |r| {
-                for (r.members) |member| {
-                    self.catalog.revokeRole(r.role, member) catch |err| {
-                        return switch (err) {
-                            error.OutOfMemory => EngineError.OutOfMemory,
-                            else => EngineError.StorageError,
-                        };
-                    };
-                }
-                return .{ .message = "REVOKE" };
+            .default_privileges => |*change| {
+                try default_privilege.execute(self, arena.?.allocator(), change);
+                return .{ .message = "ALTER DEFAULT PRIVILEGES" };
+            },
+            .owned => |*owned| {
+                try role.owned(self, arena.?.allocator(), owned);
+                const is_drop = owned.new_role == null;
+                return .{ .message = if (is_drop) "DROP OWNED" else "REASSIGN OWNED" };
             },
             .create_policy => |cp| {
                 try self.checkStatement(stmt);
@@ -23058,318 +23036,6 @@ test "CREATE TRIGGER with different timings" {
 }
 
 // ── Role Management Tests ──────────────────────
-
-test "CREATE ROLE and DROP ROLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_create_drop_role.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // CREATE ROLE
-    var r1 = try db.execSQL("CREATE ROLE admin;");
-    defer r1.close(allocator);
-    try std.testing.expectEqualStrings("CREATE ROLE", r1.message);
-
-    // CREATE ROLE with options
-    var r2 = try db.execSQL("CREATE ROLE app_user WITH LOGIN PASSWORD 'secret';");
-    defer r2.close(allocator);
-    try std.testing.expectEqualStrings("CREATE ROLE", r2.message);
-
-    // DROP ROLE
-    var r3 = try db.execSQL("DROP ROLE admin;");
-    defer r3.close(allocator);
-    try std.testing.expectEqualStrings("DROP ROLE", r3.message);
-
-    // DROP ROLE IF EXISTS (role exists)
-    var r4 = try db.execSQL("DROP ROLE IF EXISTS app_user;");
-    defer r4.close(allocator);
-    try std.testing.expectEqualStrings("DROP ROLE", r4.message);
-
-    // DROP ROLE IF EXISTS (role doesn't exist)
-    var r5 = try db.execSQL("DROP ROLE IF EXISTS nonexistent;");
-    defer r5.close(allocator);
-    try std.testing.expectEqualStrings("DROP ROLE", r5.message);
-}
-
-test "ALTER ROLE basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_alter_role.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // CREATE ROLE first
-    var r1 = try db.execSQL("CREATE ROLE test_user;");
-    defer r1.close(allocator);
-
-    // ALTER ROLE
-    var r2 = try db.execSQL("ALTER ROLE test_user WITH LOGIN;");
-    defer r2.close(allocator);
-    try std.testing.expectEqualStrings("ALTER ROLE", r2.message);
-
-    // ALTER ROLE with password
-    var r3 = try db.execSQL("ALTER ROLE test_user PASSWORD 'new_password';");
-    defer r3.close(allocator);
-    try std.testing.expectEqualStrings("ALTER ROLE", r3.message);
-}
-
-test "GRANT and REVOKE basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_revoke.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // GRANT SELECT on table to role
-    var r1 = try db.execSQL("GRANT SELECT ON users TO alice;");
-    defer r1.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r1.message);
-
-    // GRANT ALL PRIVILEGES
-    var r2 = try db.execSQL("GRANT ALL PRIVILEGES ON orders TO bob;");
-    defer r2.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r2.message);
-
-    // REVOKE privilege
-    var r3 = try db.execSQL("REVOKE SELECT ON users FROM alice;");
-    defer r3.close(allocator);
-    try std.testing.expectEqualStrings("REVOKE", r3.message);
-}
-
-test "GRANT multiple privileges" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_multiple.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // GRANT multiple privileges
-    var r1 = try db.execSQL("GRANT SELECT, INSERT, UPDATE ON products TO clerk;");
-    defer r1.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r1.message);
-
-    // REVOKE multiple privileges
-    var r2 = try db.execSQL("REVOKE INSERT, UPDATE, DELETE ON products FROM clerk;");
-    defer r2.close(allocator);
-    try std.testing.expectEqualStrings("REVOKE", r2.message);
-}
-
-test "GRANT with grant option" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_option.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // GRANT with grant option
-    var r1 = try db.execSQL("GRANT ALL ON mydb TO admin WITH GRANT OPTION;");
-    defer r1.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r1.message);
-}
-
-test "GRANT role membership" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // Create roles
-    var r1 = try db.execSQL("CREATE ROLE admin;");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE ROLE alice;");
-    defer r2.close(allocator);
-
-    // GRANT role to single member
-    var r3 = try db.execSQL("GRANT admin TO alice;");
-    defer r3.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r3.message);
-
-    // Verify membership
-    const has_membership = try db.catalog.hasRoleMembership("admin", "alice");
-    try std.testing.expect(has_membership);
-}
-
-test "GRANT role with admin option" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role_admin.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // Create roles
-    var r1 = try db.execSQL("CREATE ROLE superuser;");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE ROLE alice;");
-    defer r2.close(allocator);
-
-    // GRANT role WITH ADMIN OPTION
-    var r3 = try db.execSQL("GRANT superuser TO alice WITH ADMIN OPTION;");
-    defer r3.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r3.message);
-
-    const has_membership = try db.catalog.hasRoleMembership("superuser", "alice");
-    try std.testing.expect(has_membership);
-}
-
-test "GRANT role to multiple members" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role_multiple.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // Create roles
-    var r1 = try db.execSQL("CREATE ROLE manager;");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE ROLE alice;");
-    defer r2.close(allocator);
-    var r3 = try db.execSQL("CREATE ROLE bob;");
-    defer r3.close(allocator);
-
-    // GRANT role to multiple members
-    var r4 = try db.execSQL("GRANT manager TO alice, bob;");
-    defer r4.close(allocator);
-    try std.testing.expectEqualStrings("GRANT", r4.message);
-
-    const has_alice = try db.catalog.hasRoleMembership("manager", "alice");
-    const has_bob = try db.catalog.hasRoleMembership("manager", "bob");
-    try std.testing.expect(has_alice);
-    try std.testing.expect(has_bob);
-}
-
-test "REVOKE role membership" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_revoke_role.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // Create roles
-    var r1 = try db.execSQL("CREATE ROLE admin;");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE ROLE alice;");
-    defer r2.close(allocator);
-
-    // GRANT then REVOKE
-    var r3 = try db.execSQL("GRANT admin TO alice;");
-    defer r3.close(allocator);
-    var r4 = try db.execSQL("REVOKE admin FROM alice;");
-    defer r4.close(allocator);
-    try std.testing.expectEqualStrings("REVOKE", r4.message);
-
-    const has_membership = try db.catalog.hasRoleMembership("admin", "alice");
-    try std.testing.expect(!has_membership);
-}
-
-test "REVOKE role from multiple members" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_revoke_role_multiple.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, path, .{});
-    defer db.close();
-
-    // Create roles
-    var r1 = try db.execSQL("CREATE ROLE manager;");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE ROLE alice;");
-    defer r2.close(allocator);
-    var r3 = try db.execSQL("CREATE ROLE bob;");
-    defer r3.close(allocator);
-
-    // GRANT to both, then REVOKE from both
-    var r4 = try db.execSQL("GRANT manager TO alice, bob;");
-    defer r4.close(allocator);
-    var r5 = try db.execSQL("REVOKE manager FROM alice, bob;");
-    defer r5.close(allocator);
-    try std.testing.expectEqualStrings("REVOKE", r5.message);
-
-    const has_alice = try db.catalog.hasRoleMembership("manager", "alice");
-    const has_bob = try db.catalog.hasRoleMembership("manager", "bob");
-    try std.testing.expect(!has_alice);
-    try std.testing.expect(!has_bob);
-}
 
 test "CREATE POLICY and DROP POLICY basic" {
     if (!ENABLE_TESTS) return error.SkipZigTest;

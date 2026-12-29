@@ -241,10 +241,23 @@ pub const all = [_]Definition{
         .description = "No effect: policies are always applied",
     },
     .{
+        .name = "role",
+        .kind = .text,
+        .default = "none",
+        .description = "The role whose privileges count, which is always the one of the session",
+    },
+    .{
         .name = "search_path",
         .kind = .names,
         .default = "public",
         .description = "The schemas in which a name without one is looked for",
+    },
+    .{
+        .name = "session_authorization",
+        .kind = .text,
+        .default = "silica",
+        .description = "The user of the session, which is the same in every one",
+        .is_reported = true,
     },
     .{
         .name = "synchronous_commit",

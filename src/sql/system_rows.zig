@@ -13,11 +13,14 @@ const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
 const Domain = @import("domain.zig").Domain;
+const default_privilege = @import("default_privilege.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
+const privilege = @import("privilege.zig");
+const role_mod = @import("role.zig");
 const settings = @import("../config/parameters.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const system_catalog = @import("system_catalog.zig");
@@ -59,6 +62,7 @@ const Rows = struct {
             .pg_collation => try self.addCollations(),
             .pg_constraint => try self.addConstraints(),
             .pg_database => try self.addDatabase(),
+            .pg_default_acl => try self.addDefaultPrivileges(),
             .pg_depend => try self.addDependencies(),
             .pg_description => try self.addDescriptions(),
             .pg_enum => try self.addLabels(),
@@ -80,6 +84,7 @@ const Rows = struct {
                         .oid = number,
                         .spcname = name,
                         .spcowner = system_catalog.owner,
+                        .spcacl = try self.privilegesOf(.tablespace, "", name),
                     });
                 }
             },
@@ -165,6 +170,18 @@ const Rows = struct {
         }
     }
 
+    /// The list of an object, or null for one that is as it was in the beginning.
+    fn privilegesOf(
+        self: *Rows,
+        kind: privilege.Kind,
+        owner: []const u8,
+        name: []const u8,
+    ) !?[]const []const u8 {
+        const place: privilege.Place = .{ .kind = kind, .owner = owner, .name = name };
+        const list = try self.snapshot.privilegesOf(&place) orelse return null;
+        return try list.texts(self.arena);
+    }
+
     // ── Relations ──
 
     fn addClasses(self: *Rows) !void {
@@ -197,6 +214,7 @@ const Rows = struct {
                 .relhasrules = true,
                 .relhastriggers = try self.hasTriggers(relation.name),
                 .relispopulated = true,
+                .relacl = try self.privilegesOf(.table, "", relation.name),
                 .reloptions = @as(?[]const []const u8, switch (view.info.check_option) {
                     0 => null,
                     1 => &.{"check_option=local"},
@@ -214,6 +232,7 @@ const Rows = struct {
                 .relnatts = 3,
                 .reltuples = 1.0,
                 .relispopulated = true,
+                .relacl = try self.privilegesOf(.sequence, "", relation.name),
             }),
             .system_view => |view| try self.add(.pg_class, .{
                 .oid = relation.number,
@@ -277,6 +296,7 @@ const Rows = struct {
             .relrowsecurity = try self.snapshot.catalog.isRLSEnabled(table.name),
             .relhasrules = table.isView(),
             .relispopulated = table.is_filled orelse true,
+            .relacl = try self.privilegesOf(.table, "", table.name),
         });
     }
 
@@ -296,6 +316,7 @@ const Rows = struct {
                         .by_default => "d",
                     } else "",
                     .generated = if (column.flags.is_generated) "s" else "",
+                    .privileges = try self.privilegesOf(.column, table.name, column.name),
                 });
             },
             .index => |index| {
@@ -311,7 +332,9 @@ const Rows = struct {
                 }
             },
             .view => |view| for (view.columns, 1..) |*column, number| {
-                try self.addAttribute(relation.number, number, column.name, column.type, .{});
+                try self.addAttribute(relation.number, number, column.name, column.type, .{
+                    .privileges = try self.privilegesOf(.column, relation.name, column.name),
+                });
             },
             .sequence => {
                 const number = relation.number;
@@ -342,6 +365,7 @@ const Rows = struct {
         has_default: bool = false,
         identity: []const u8 = "",
         generated: []const u8 = "",
+        privileges: ?[]const []const u8 = null,
     };
 
     fn addAttribute(
@@ -377,6 +401,7 @@ const Rows = struct {
             .attislocal = true,
             .attstattarget = -1,
             .attcollation = shape.collation,
+            .attacl = flags.privileges,
         });
     }
 
@@ -832,6 +857,8 @@ const Rows = struct {
             .typalign = if (is_row) "d" else "i",
             .typstorage = if (is_row) "x" else "p",
             .typtypmod = -1,
+            // GRANT does not know the type of the rows of a table.
+            .typacl = if (is_row) null else try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
         try self.addArrayType(own.array, name, own.schema, own.number);
@@ -879,6 +906,7 @@ const Rows = struct {
             .typcollation = shape.collation,
             .typdefaultbin = default,
             .typdefault = default,
+            .typacl = try self.privilegesOf(.type, "", own.name),
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
         try self.addArrayType(own.array, name, own.schema, own.number);
@@ -1016,6 +1044,7 @@ const Rows = struct {
             .proargmodes = if (has_modes) @as(?[]const []const u8, modes) else null,
             .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
             .prosrc = info.body,
+            .proacl = try self.privilegesOf(.function, "", info.name),
         });
     }
 
@@ -1105,33 +1134,46 @@ const Rows = struct {
             .rolreplication = true,
             .rolconnlimit = -1,
             .rolpassword = "********",
-            .rolbypassrls = false,
+            .rolbypassrls = true,
             .oid = system_catalog.owner,
         });
-        var entries = self.snapshot.roles.iterator();
-        while (entries.next()) |entry| try self.add(.pg_roles, .{
-            .rolname = entry.value_ptr.name,
-            .rolsuper = entry.value_ptr.superuser,
-            .rolinherit = entry.value_ptr.inherit,
-            .rolcreaterole = entry.value_ptr.createrole,
-            .rolcreatedb = entry.value_ptr.createdb,
-            .rolcanlogin = entry.value_ptr.login,
-            .rolreplication = false,
-            .rolconnlimit = -1,
+        const roles = &self.snapshot.roles;
+        for (roles.keys(), roles.values()) |number, *role| try self.add(.pg_roles, .{
+            .rolname = role.name,
+            .rolsuper = role.superuser,
+            .rolinherit = role.inherit,
+            .rolcreaterole = role.createrole,
+            .rolcreatedb = role.createdb,
+            .rolcanlogin = role.login,
+            .rolreplication = role.replication,
+            .rolconnlimit = role.connection_limit,
             .rolpassword = "********",
-            .rolbypassrls = false,
-            .oid = entry.key_ptr.*,
+            .rolvaliduntil = try self.endOf(role),
+            .rolbypassrls = role.bypassrls,
+            .oid = number,
         });
     }
 
+    /// The moment from which a password is not good any more.
+    fn endOf(self: *Rows, role: *const Catalog.RoleInfo) !?Value {
+        const stored = role.valid_until orelse return null;
+        const text = try role_mod.endOf(self.arena, stored) orelse return null;
+        const moment: cast.Target = .{ .column_type = .timestamptz };
+        return cast.cast(self.arena, .{ .text = text }, moment, .explicit) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else null; // It can be `infinity`.
+    }
+
     fn addMembers(self: *Rows) !void {
-        for (self.snapshot.roles.keys(), self.snapshot.roles.values()) |number, *role| {
-            const members = try self.snapshot.catalog.getRoleMembers(self.arena, role.name);
-            for (members) |name| try self.add(.pg_auth_members, .{
-                .oid = try self.snapshot.numberFor("member", role.name, name),
-                .roleid = number,
-                .member = system_text.roleNamed(self.snapshot, name) orelse continue,
+        for (try role_mod.memberships(self.snapshot.db, self.arena)) |*membership| {
+            const role = system_text.roleNamed(self.snapshot, membership.role) orelse continue;
+            const member = system_text.roleNamed(self.snapshot, membership.member) orelse continue;
+            const names = .{ membership.role, membership.member };
+            try self.add(.pg_auth_members, .{
+                .oid = try self.snapshot.numberFor("member", names[0], names[1]),
+                .roleid = role,
+                .member = member,
                 .grantor = system_catalog.owner,
+                .admin_option = membership.is_admin,
                 .inherit_option = true,
                 .set_option = true,
             });
@@ -1146,7 +1188,25 @@ const Rows = struct {
             .oid = number,
             .nspname = name,
             .nspowner = system_catalog.owner,
+            .nspacl = try self.privilegesOf(.schema, "", name),
         });
+    }
+
+    fn addDefaultPrivileges(self: *Rows) !void {
+        for (try default_privilege.all(self.snapshot.db, self.arena)) |*known| {
+            const letter = try self.arena.dupe(u8, &.{default_privilege.letterOf(known.kind)});
+            const place = try std.mem.concat(self.arena, u8, &.{ known.schema, "\x00", letter });
+            try self.add(.pg_default_acl, .{
+                .oid = try self.snapshot.numberFor("default privilege", known.owner, place),
+                .defaclrole = system_text.roleNamed(self.snapshot, known.owner) orelse continue,
+                .defaclnamespace = if (known.schema.len > 0)
+                    self.snapshot.findSchema(known.schema) orelse continue
+                else
+                    0,
+                .defaclobjtype = letter,
+                .defaclacl = try known.list.texts(self.arena),
+            });
+        }
     }
 
     fn addDatabase(self: *Rows) !void {
@@ -1161,6 +1221,7 @@ const Rows = struct {
             .dattablespace = 1663,
             .datcollate = "C",
             .datctype = "C",
+            .datacl = try self.privilegesOf(.database, "", system_catalog.own_name),
         });
     }
 
@@ -1230,6 +1291,7 @@ const Rows = struct {
             .lanname = "sql",
             .lanowner = system_catalog.owner,
             .lanpltrusted = true,
+            .lanacl = try self.privilegesOf(.language, "", "sql"),
         });
         try self.add(.pg_language, .{
             .oid = plpgsql_language,
@@ -1237,6 +1299,7 @@ const Rows = struct {
             .lanowner = system_catalog.owner,
             .lanispl = true,
             .lanpltrusted = true,
+            .lanacl = try self.privilegesOf(.language, "", "plpgsql"),
         });
     }
 

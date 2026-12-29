@@ -8,6 +8,9 @@ const View = @import("system_views.zig").View;
 pub const views = [_]View.Entry{
     View.standard("information_schema_catalog_name", "catalog_name: current_database()", ""),
     View.standard("enabled_roles", "role_name: rolname", "FROM pg_roles"),
+    View.standard("applicable_roles", memberships, all_memberships),
+    View.standard("administrable_role_authorizations", memberships, all_memberships ++
+        " WHERE m.admin_option"),
     View.standard("schemata",
         \\catalog_name: current_database()
         \\schema_name: n.nspname
@@ -326,21 +329,12 @@ pub const views = [_]View.Entry{
     ),
     View.standard("table_privileges", table_grants, granted_tables),
     View.standard("role_table_grants", table_grants, granted_tables),
-    View.standard("column_privileges",
-        \\grantor, grantee: pg_get_userbyid(c.relowner)
-        \\table_catalog: current_database()
-        \\table_schema: n.nspname
-        \\table_name: c.relname
-        \\column_name: a.attname
-        \\privilege_type: p.name
-        \\is_grantable: 'YES'
-    ,
-        \\FROM pg_attribute a
-        \\JOIN pg_class c ON c.oid = a.attrelid
-        \\JOIN pg_namespace n ON n.oid = c.relnamespace
-        \\CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) AS p (name)
-        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
-    ),
+    View.standard("column_privileges", column_grants, granted_columns),
+    View.standard("role_column_grants", column_grants, granted_columns),
+    View.standard("routine_privileges", routine_grants, granted_routines),
+    View.standard("role_routine_grants", routine_grants, granted_routines),
+    View.standard("usage_privileges", usage_grants, granted_usages),
+    View.standard("role_usage_grants", usage_grants, granted_usages),
     View.standard("domains", domain_name ++ data_type ++ character_limits ++ collation ++
         number_limits ++ "domain_default: o.typdefault\n" ++ type_name ++ no_scope ++
         "dtd_identifier: '1'", domains ++
@@ -517,21 +511,99 @@ fn hasTrigger(comptime bits: []const u8) []const u8 {
         " AND tgtype & " ++ bits ++ " = " ++ bits ++ ") THEN 'YES' ELSE 'NO' END";
 }
 
-const table_grants =
-    \\grantor, grantee: pg_get_userbyid(c.relowner)
+const memberships =
+    \\grantee: pg_get_userbyid(m.member)
+    \\role_name: pg_get_userbyid(m.roleid)
+    \\is_grantable: CASE WHEN m.admin_option THEN 'YES' ELSE 'NO' END
+;
+const all_memberships = "FROM pg_auth_members m";
+
+/// Of a row `g` of `aclexplode`.
+const grant_roles =
+    \\grantor: pg_get_userbyid(g.grantor)
+    \\grantee: CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(g.grantee) END
+    \\
+;
+
+/// Whoever is the owner can always give a privilege to others.
+fn isGrantable(comptime owner: []const u8) []const u8 {
+    return "is_grantable: CASE WHEN g.is_grantable OR g.grantee = " ++ owner ++
+        " OR pg_has_role(g.grantee, " ++ owner ++ ", 'USAGE') THEN 'YES' ELSE 'NO' END";
+}
+
+const table_grants = grant_roles ++
     \\table_catalog: current_database()
     \\table_schema: n.nspname
     \\table_name: c.relname
-    \\privilege_type: p.name
-    \\is_grantable: 'YES'
-    \\with_hierarchy: CASE p.name WHEN 'SELECT' THEN 'YES' ELSE 'NO' END
+    \\privilege_type: g.privilege_type
+    \\
+++ isGrantable("c.relowner") ++
+    \\
+    \\with_hierarchy: CASE g.privilege_type WHEN 'SELECT' THEN 'YES' ELSE 'NO' END
 ;
 const granted_tables =
     \\FROM pg_class c
     \\JOIN pg_namespace n ON n.oid = c.relnamespace
-    \\CROSS JOIN (
-    \\    VALUES ('INSERT'), ('SELECT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'),
-    \\        ('TRIGGER')
-    \\) AS p (name)
+    \\CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) AS g
     \\WHERE c.relkind IN ('r', 'v')
+;
+
+const column_grants = grant_roles ++
+    \\table_catalog: current_database()
+    \\table_schema: n.nspname
+    \\table_name: c.relname
+    \\column_name: a.attname
+    \\privilege_type: g.privilege_type
+    \\
+++ isGrantable("c.relowner");
+/// A column has the privileges of its table and those of its own.
+const granted_columns =
+    \\FROM pg_attribute a
+    \\JOIN pg_class c ON c.oid = a.attrelid
+    \\JOIN pg_namespace n ON n.oid = c.relnamespace
+    \\CROSS JOIN LATERAL (
+    \\    SELECT * FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner)))
+    \\    UNION SELECT * FROM aclexplode(a.attacl)
+    \\) AS g
+    \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+    \\    AND g.privilege_type IN ('INSERT', 'SELECT', 'UPDATE', 'REFERENCES')
+;
+
+const routine_grants = grant_roles ++
+    \\specific_catalog: current_database()
+    \\specific_schema: n.nspname
+    \\specific_name: p.proname || '_' || p.oid
+    \\routine_catalog: current_database()
+    \\routine_schema: n.nspname
+    \\routine_name: p.proname
+    \\privilege_type: 'EXECUTE'
+    \\
+++ isGrantable("p.proowner");
+const granted_routines =
+    \\FROM pg_proc p
+    \\JOIN pg_namespace n ON n.oid = p.pronamespace
+    \\CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS g
+;
+
+/// Of domains and sequences.
+const usage_grants = grant_roles ++
+    \\object_catalog: current_database()
+    \\object_schema: n.nspname
+    \\object_name: o.name
+    \\object_type: o.kind
+    \\privilege_type: 'USAGE'
+    \\
+++ isGrantable("o.owner");
+const granted_usages =
+    \\FROM (
+    \\    SELECT typname, typnamespace, typowner, 'DOMAIN',
+    \\        coalesce(typacl, acldefault('T', typowner))
+    \\    FROM pg_type WHERE typtype = 'd'
+    \\    UNION ALL SELECT relname, relnamespace, relowner, 'SEQUENCE',
+    \\        coalesce(relacl, acldefault('s', relowner))
+    \\    FROM pg_class WHERE relkind = 'S'
+    \\) AS o (name, schema, owner, kind, privileges)
+    \\JOIN pg_namespace n ON n.oid = o.schema
+    \\CROSS JOIN LATERAL aclexplode(o.privileges) AS g
+    \\WHERE g.privilege_type = 'USAGE'
 ;

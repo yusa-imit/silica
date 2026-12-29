@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
 - **`CREATE MATERIALIZED VIEW`** and `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, with indexes, `WITH NO DATA`,
   `pg_matviews`, and the ones in the files of `pg_dump`. A trigger can call REFRESH.
+- **All of GRANT and REVOKE**: for sequences, functions, types, schemas, columns, the database and `ALL TABLES IN
+  SCHEMA`, for several objects and roles, `PUBLIC` and `GRANTED BY`. `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED`,
+  `DROP OWNED`. `relacl` and its like, `pg_default_acl`, `aclexplode`, `has_table_privilege` and its like and the views
+  of the information schema tell what was given, and a dump has it. **No statement is refused because of a privilege,
+  as before.**
+- `CREATE USER` and `CREATE GROUP`, and for a role `CONNECTION LIMIT`, `REPLICATION`, `BYPASSRLS`, `IN ROLE`, `ROLE`,
+  `ADMIN`, `ENCRYPTED PASSWORD` and `RENAME TO`. `SET ROLE NONE`, `RESET ROLE` and `CREATE POLICY ... TO PUBLIC`.
 - **What tools write to choose how a table is stored**: `WITH (fillfactor = 70)`, `TABLESPACE pg_default`,
   `USING heap`, `SET STATISTICS`, `SET STORAGE`, `REPLICA IDENTITY`, `CLUSTER ON` and the options of VACUUM, ANALYZE,
   REINDEX and EXPLAIN. Silica checks them and stores rows as before.
@@ -349,7 +356,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Functions and triggers can call themselves as deep as 4 MB of the stack last, which is some hundred calls. The
   limits were 64 and 32. The error behind it is `stack depth limit exceeded` (54001).
 - `DROP FUNCTION f(INTEGER)` leaves an `f` with other parameters alone. It dropped it.
-- v2.0.0 cannot read the functions and triggers that a later version has made. This one reads the old ones.
+- v2.0.0 cannot read the functions and triggers that a later version has made, nor write a dump with what its GRANT
+  has given. This one reads the old ones.
+- A role from `CREATE ROLE` cannot log in unless the statement says `LOGIN`, as in PostgreSQL. Nothing depends on it.
+- GRANT for a table or a role that is not there is an error. It was taken.
 - The text of a DOUBLE PRECISION has an exponent from 1e+15 on and below 0.0001, as in PostgreSQL: `1e+20` and not
   `100000000000000000000`.
 - **`to_tsvector` gives other words than before, and their places.** A TSVECTOR that is stored in a table keeps the old

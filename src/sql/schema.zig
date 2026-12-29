@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Database = @import("engine.zig").Database;
+const default_privilege = @import("default_privilege.zig");
 const domain_type = @import("domain_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
@@ -508,6 +509,7 @@ fn create(
         return notice.tell(db, why ++ ", skipping", .{name});
     }
     db.catalog.createSchema(name) catch |err| return Database.catalogError(err);
+    try default_privilege.apply(db, &.{ .kind = .schema, .name = name });
 }
 
 fn checkNewName(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
@@ -550,6 +552,7 @@ fn rename(db: *Database, arena: Allocator, names: *const ast.NewName) EngineErro
         &.{ .kind = .schema, .name = old_name },
         &.{ .kind = .schema, .name = new_name },
     ) catch |err| return Database.catalogError(err);
+    try default_privilege.moveSchema(db, arena, old_name, new_name);
 }
 
 fn isOfSystem(db: *Database, name: []const u8) EngineError {
@@ -656,9 +659,10 @@ fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineEr
         const members: Members = try .of(db, gpa, name);
         if (!members.isEmpty() and !stmt.cascade) return refuseToDrop(db, gpa, name, &members);
         try dropMembers(db, arena, name);
-        db.catalog.describe(&.{ .kind = .schema, .name = name }, "") catch |err|
+        db.catalog.forget(&.{ .kind = .schema, .name = name }) catch |err|
             return Database.catalogError(err);
         db.catalog.dropSchema(name) catch |err| return Database.catalogError(err);
+        try default_privilege.moveSchema(db, gpa, name, null);
     }
 }
 
