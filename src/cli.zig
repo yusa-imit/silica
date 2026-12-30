@@ -10,6 +10,7 @@ const silica = @import("silica");
 const tui_mod = @import("tui.zig");
 const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
+const stop_signal = @import("server/stop_signal.zig");
 const raft_flags = @import("server/raft_flags.zig");
 
 const version = silica.version;
@@ -115,9 +116,10 @@ fn runServer(
     stdout.writeAll("Press Ctrl+C to stop.\n\n") catch {};
     stdout.flush() catch {};
 
-    // Start server (blocks until shutdown)
+    stop_signal.endOnSignal(&server);
     server.start() catch |err| exitWith(stderr, switch (err) {
         error.AddressInUse => "Another server listens on the port for the others of the group",
+        error.ClientsStay => "A statement does not stop. The next start reads the log",
         else => "Server error",
     });
 }

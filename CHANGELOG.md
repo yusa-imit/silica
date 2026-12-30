@@ -335,6 +335,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- `SIGTERM` and Ctrl+C ended the server in the middle of what it did. No commit was lost, but the clients saw a broken
+  connection, and the log stayed. Now they get the error 57P01 of PostgreSQL, and the database is closed.
 - **A long statement could take more memory with every row**, although it had given all of it back: a join of
   2,000,000 rows that needs 15 MB got to 620 MB. The program has its own allocator now. The one of the standard
   library put the memory where it did not look for it.

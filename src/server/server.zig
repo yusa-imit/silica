@@ -29,11 +29,17 @@ const connections_waiting_max = 128;
 /// once, and those that say nothing would keep the others out.
 const login_time_max: Io.Duration = .fromSeconds(60);
 
+/// How long the clients have to leave when the server ends, in milliseconds. What they do can take
+/// a moment to stop. After that, the server does not wait for them to read their answers.
+const leave_time_max = 5_000;
+
 /// The clients that are connected.
 const Clients = struct {
     io: Io,
     mutex: Io.Mutex = .init,
     list: std.DoublyLinkedList = .{},
+    /// Whether the server ends.
+    is_closed: bool = false,
 
     /// Of the thread that serves it.
     const Client = struct {
@@ -91,6 +97,22 @@ const Clients = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.list.append(&client.node);
+        if (self.is_closed) Client.wake(client);
+    }
+
+    /// Each client has to leave, and hears why. What its transaction has done is taken back.
+    fn sendAway(self: *Clients, sessions: *silica.advisory_lock.Locks) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.is_closed = true;
+        var next = self.list.first;
+        while (next) |node| : (next = node.next) {
+            const client: *Client = @alignCast(@fieldParentPtr("node", node));
+            const has_session = client.key.number != 0;
+            if (!has_session or !sessions.ask(self.io, client.key.number, .leave)) {
+                Client.wake(client); // It is not logged in yet, or leaves.
+            }
+        }
     }
 
     /// Before the stream is closed.
@@ -264,6 +286,8 @@ pub const Server = struct {
     clients: *Clients,
     /// Set when `start` has to return.
     ended: *Io.Event,
+    /// Whether the clients have to leave before that, see `end`.
+    is_ending: std.atomic.Value(bool) = .init(false),
     environ_map: ?*const std.process.Environ.Map,
     running: bool,
     max_connections: usize,
@@ -354,7 +378,9 @@ pub const Server = struct {
         self.allocator.destroy(self.ended);
     }
 
-    /// Serves clients until `stop`. `GroupFailed`: the server cannot be one of its group any more.
+    /// Serves clients until `stop` or `end`. `GroupFailed`: the server cannot be one of its group
+    /// any more. `ClientsStay`: `end` could not stop what a client does, so the database cannot be
+    /// closed.
     pub fn start(self: *Self) !void {
         self.running = true;
         if (self.group) |group| try group.start();
@@ -365,6 +391,18 @@ pub const Server = struct {
         self.warnOfLogins();
         try self.ended.wait(self.io);
         if (self.group) |group| if (group.failure.load(.acquire)) return error.GroupFailed;
+        if (!self.is_ending.load(.acquire)) return;
+        _ = accepting.cancel(self.io) catch {};
+        log.info("the server ends: its clients have to leave", .{});
+        if (!self.sendClientsAway()) return error.ClientsStay;
+    }
+
+    /// Returns whether all of them have gone.
+    fn sendClientsAway(self: *Self) bool {
+        self.clients.sendAway(self.database.advisory_locks.locks);
+        if (self.waitForConnections(leave_time_max)) return true;
+        Clients.drop(self.clients, .now);
+        return self.waitForConnections(leave_time_max);
     }
 
     fn warnOfLogins(self: *Self) void {
@@ -413,6 +451,12 @@ pub const Server = struct {
             const thread = try std.Thread.spawn(.{}, handleConnection, .{ self, client });
             thread.detach();
         }
+    }
+
+    /// Lets `start` return after all clients have left. Can be called from the handler of a signal.
+    pub fn end(self: *Self) void {
+        self.is_ending.store(true, .release);
+        self.ended.set(self.io);
     }
 
     /// Lets `start` return. The clients that are there go on.
