@@ -170,6 +170,14 @@ pub fn shortened(text: []const u8) []const u8 {
     return line[0..after(line, 0, 40)];
 }
 
+/// The whole characters in the first `bytes_max` bytes.
+pub fn clipped(text: []const u8, bytes_max: usize) []const u8 {
+    if (text.len <= bytes_max) return text;
+    var end = bytes_max;
+    while (end > 0 and isContinuation(text[end])) end -= 1;
+    return text[0..end];
+}
+
 /// The byte of `statement` where `name` begins, or null if it is no part of it. The names of a
 /// parsed statement are parts of its text, and so are its literals, but without their quotes.
 pub fn positionOf(statement: []const u8, name: []const u8) ?usize {

@@ -600,13 +600,29 @@ const RowValues = struct {
 };
 
 /// What of a trigger can name a column. What stands before its statements says when they run.
-pub const Parts = enum { conditions, all };
+pub const Parts = enum { conditions, statements, all };
 
-/// Whether a trigger of a table needs one of its columns by name.
-pub fn namesColumn(
+/// The triggers of a table that need one of its columns by name.
+pub fn readersOf(
     db: *Database,
     arena: *ast.AstArena,
     table: []const u8,
+    column: []const u8,
+    parts: Parts,
+) EngineError![]const *const StoredTrigger {
+    const gpa = arena.allocator();
+    const stored = db.catalog.triggersOf(gpa, table) catch |err| return storageError(err);
+    var readers: std.ArrayList(*const StoredTrigger) = .empty;
+    for (stored) |own| {
+        if (try namesColumn(db, arena, own, column, parts)) try readers.append(gpa, own);
+    }
+    return readers.items;
+}
+
+fn namesColumn(
+    db: *Database,
+    arena: *ast.AstArena,
+    trigger: *const StoredTrigger,
     column: []const u8,
     parts: Parts,
 ) EngineError!bool {
@@ -621,19 +637,17 @@ pub fn namesColumn(
         }
     };
     const reference: Reference = .{ .column = column };
-    const stored = db.catalog.triggersOf(arena.allocator(), table) catch |err|
-        return storageError(err);
-    for (stored) |trigger| {
+    if (parts != .statements) {
         if (indexOf(trigger.update_columns, column) != null) return true;
         if (trigger.when_sql.len > 0) {
-            const condition = db.parseStoredExpr(arena, trigger.when_sql) catch continue;
+            const condition = db.parseStoredExpr(arena, trigger.when_sql) catch return false;
             if (rewrite.any(reference, *const Expr, condition)) return true;
         }
-        // A function looks its names up when it runs, as in PostgreSQL.
-        if (parts == .conditions or trigger.action == .function) continue;
-        const body = parseBody(db, arena, trigger.action.statements) catch continue;
-        for (body) |statement| if (rewrite.any(reference, ast.Stmt, statement)) return true;
     }
+    // A function looks its names up when it runs, as in PostgreSQL.
+    if (parts == .conditions or trigger.action == .function) return false;
+    const body = parseBody(db, arena, trigger.action.statements) catch return false;
+    for (body) |statement| if (rewrite.any(reference, ast.Stmt, statement)) return true;
     return false;
 }
 

@@ -107,6 +107,7 @@ const explain_statement = @import("explain_statement.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
+const list_entries = @import("list_entries.zig");
 const list_search = @import("list_search.zig");
 const index_join = @import("index_join.zig");
 const join_key = @import("join_key.zig");
@@ -158,6 +159,7 @@ const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
+const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
 const IsolationLevel = mvcc_mod.IsolationLevel;
@@ -246,7 +248,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => search_entries.class,
         .trgm_ops => trigram.class,
-        .none, .range_ops => unreachable,
+        .none, .range_ops, .several_ops => unreachable,
     };
 }
 
@@ -374,6 +376,10 @@ pub const OpenOptions = struct {
     /// change it with SET. With 0, the statement does not wait at all.
     lock_timeout_ms: ?u32 = null,
     standby_mode: StandbyMode = .disabled,
+    /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
+    /// ... SET` have stored. A server that has to ask for the user first calls
+    /// `useStoredSettings` later.
+    has_stored_settings: bool = true,
     /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
     /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
     environ_map: ?*const std.process.Environ.Map = null,
@@ -512,6 +518,27 @@ pub const KeyText = struct {
         }
     }
 };
+
+/// The values of a row for a message, each with 64 bytes at most, as PostgreSQL shows them.
+fn rowText(arena: Allocator, values: []const Value) Allocator.Error![]const u8 {
+    const row_max = 640; // What `failure.Detail` has room for, with the names beside it.
+    var text: std.ArrayList(u8) = .empty;
+    for (values, 0..) |value, i| {
+        if (i > 0) try text.appendSlice(arena, ", ");
+        if (text.items.len > row_max) {
+            try text.appendSlice(arena, "...");
+            break;
+        }
+        const own = switch (value) {
+            .null_value => "null",
+            .boolean => |is_true| if (is_true) "t" else "f",
+            else => try cast.format(arena, value),
+        };
+        const shown = failure_mod.clipped(own, 64);
+        try text.print(arena, "{s}{s}", .{ shown, if (shown.len < own.len) "..." else "" });
+    }
+    return text.items;
+}
 
 /// The error of a statement for an error in one of its expressions.
 pub fn evalError(err: executor_mod.EvalError) EngineError {
@@ -1507,8 +1534,29 @@ pub const Database = struct {
             .is_exclusive = opts.exclusive,
             .write_back_pages = opts.write_back_pages,
         });
-        errdefer storage.close(io);
-        return ofStorage(io, allocator, storage, opts);
+        return begin(io, allocator, storage, opts);
+    }
+
+    /// A session with its settings. The storage closes if this fails.
+    fn begin(io: Io, allocator: Allocator, storage: *Storage, opts: OpenOptions) !Database {
+        var db = ofStorage(io, allocator, storage, opts) catch |err| {
+            storage.close(io);
+            return err;
+        };
+        errdefer db.close();
+        // What cannot be read is an error of the first statement.
+        if (opts.has_stored_settings) db.useStoredSettings() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        };
+        const wait_ms = opts.lock_timeout_ms orelse return db;
+        // For SET and SHOW, 0 is no limit.
+        var buffer: [16]u8 = undefined;
+        // SAFETY: a u32 has 10 digits at most.
+        const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
+        try db.config.setInitial("lock_timeout", text);
+        db.applySettings();
+        db.lock_timeout_ms = wait_ms;
+        return db;
     }
 
     /// Open one more session on the database of this one: it sees what others have committed, and
@@ -1517,13 +1565,11 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode` and `environ_map`.
+    /// an effect: `lock_timeout_ms`, `standby_mode`, `has_stored_settings` and `environ_map`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        const storage = self.storage.share(self.io);
-        errdefer storage.close(self.io);
-        return ofStorage(self.io, allocator, storage, opts);
+        return begin(self.io, allocator, self.storage.share(self.io), opts);
     }
 
     /// The caller closes the storage if this fails.
@@ -1540,13 +1586,6 @@ pub const Database = struct {
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
         try showStorage(&config, storage);
-        if (opts.lock_timeout_ms) |wait_ms| {
-            // For SET and SHOW, 0 is no limit.
-            var buffer: [16]u8 = undefined;
-            // SAFETY: a u32 has 10 digits at most.
-            const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
-            try config.setInitial("lock_timeout", text);
-        }
         const advisory_locks = try storage.advisory_locks.join(io, allocator);
         errdefer advisory_locks.leave(io);
         const temporary_name = try temporary.nameFor(allocator, advisory_locks.place);
@@ -1575,7 +1614,6 @@ pub const Database = struct {
         };
         db.catalog.temporary.name = temporary_name;
         db.applySettings();
-        if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
         return db;
     }
 
@@ -2653,7 +2691,30 @@ pub const Database = struct {
         const outcome =
             if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
         defer self.useTimeZone();
-        outcome catch |err| switch (err) {
+        outcome catch |err| return self.failedSetting(name, text, err);
+        if (!self.config.find(name).?.definition.is_user) return;
+        // Another user of the session begins without another role.
+        if (!std.ascii.eqlIgnoreCase(name, "role")) try self.setSetting("role", "none", is_local);
+        try self.useUser();
+        try self.noteSuperuser();
+    }
+
+    /// Refuses a value that SET would not take. The result is the name as SHOW ALL has it.
+    pub fn checkSettingValue(
+        self: *Database,
+        name: []const u8,
+        text: []const u8,
+    ) EngineError![]const u8 {
+        return self.config.check(name, text) catch |err| self.failedSetting(name, text, err);
+    }
+
+    fn failedSetting(
+        self: *Database,
+        name: []const u8,
+        text: []const u8,
+        err: config_mod.ConfigError,
+    ) EngineError {
+        switch (err) {
             error.UnknownParameter => return self.unknownSetting(name),
             error.InvalidParameterName => {
                 const code = EngineError.InvalidParameterName;
@@ -2666,10 +2727,31 @@ pub const Database = struct {
             error.InvalidParameterValue => return self.wrongSetting(name, text),
             error.FixedParameter => return self.fixedSetting(name),
             else => return settingError(err),
-        };
-        if (!self.config.find(name).?.definition.is_user) return;
-        // Another user of the session begins without another role.
-        if (!std.ascii.eqlIgnoreCase(name, "role")) try self.setSetting("role", "none", is_local);
+        }
+    }
+
+    /// Gives a new session the settings that the database has stored for its user, see
+    /// `OpenOptions.has_stored_settings`. The startup message of a client can change them again.
+    pub fn useStoredSettings(self: *Database) EngineError!void {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        // Nobody has sent a statement, so `pg_stat_activity` has none to show.
+        assert(self.statement == null);
+        self.statement = "";
+        defer self.statement = null;
+        var scope = self.enter("");
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const user = self.config.get("session_authorization").?;
+        try stored_setting.apply(self, arena.allocator(), user);
+        self.applySettings();
+    }
+
+    /// The role that the session begins with, and that RESET ROLE goes back to.
+    pub fn beginWithRole(self: *Database, name: []const u8) EngineError!void {
+        self.config.setRole(name) catch |err| return settingError(err);
         try self.useUser();
         try self.noteSuperuser();
     }
@@ -2705,7 +2787,7 @@ pub const Database = struct {
         return self.failAs("22023", err, given, text, .{ own_name, given });
     }
 
-    fn unknownSetting(self: *Database, name: []const u8) EngineError {
+    pub fn unknownSetting(self: *Database, name: []const u8) EngineError {
         const text = "unrecognized configuration parameter \"{s}\"";
         return self.fail(EngineError.UnknownParameter, "", text, .{name});
     }
@@ -6336,19 +6418,23 @@ pub const Database = struct {
         }
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
-                return self.isNull(table.name, column.name);
+                const err = self.isNull(table.name, column.name);
+                return self.withRow(table, values, err);
             }
         }
         for (target.checks) |check| {
             // Unknown is no violation, as in the SQL standard.
             if (try self.truthOf(gpa, check.expr, &row) == false) {
-                return self.breaksCheck(table.name, check.name);
+                const err = self.breaksCheck(table.name, check.name);
+                return self.withRow(table, values, err);
             }
         }
         if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) {
                 const text = "new row violates check option for view \"{s}\"";
-                return self.fail(EngineError.CheckOptionViolation, "", text, .{target.named});
+                const code = EngineError.CheckOptionViolation;
+                const err = self.fail(code, "", text, .{target.named});
+                return self.withRow(table, values, err);
             }
         };
         try self.checkPolicies(gpa, target, target.row_policies, values);
@@ -6362,6 +6448,24 @@ pub const Database = struct {
             .{ column, schema_mod.ownName(table) },
         );
         self.detail.about(.{ .table = table, .column = column });
+        return err;
+    }
+
+    /// Says in the failure `err` which row could not be written, if the user may see all of it.
+    pub fn withRow(
+        self: *Database,
+        table: *const TableInfo,
+        values: []const Value,
+        err: EngineError,
+    ) EngineError {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const names = try arena.allocator().alloc([]const u8, table.columns.len);
+        for (names, table.columns) |*name, *column| name.* = column.name;
+        if (try access_mod.mayShow(self, table, .{ .columns = names })) {
+            const text = try rowText(arena.allocator(), values);
+            self.detail.explain("Failing row contains ({s}).", .{text});
+        }
         return err;
     }
 
@@ -6643,10 +6747,13 @@ pub const Database = struct {
         switch (idx.entries()) {
             .rows => {},
             .lists => {
-                // NULL contains nothing that the index could list.
-                if (values[0] == .null_value) return;
                 try self.renewList(table_info, idx);
-                return self.changeList(.insert, idx, values[0], row_key[0..8]);
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                defer arena.deinit();
+                const own = arena.allocator();
+                const elements = try list_entries.elementsOf(self, own, table_info, idx, values);
+                const root = idx.root_page_id;
+                return gin_index_mod.insertRow(self.pages, root, elements, row_key[0..8]);
             },
             .ranges => {
                 var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -6817,26 +6924,6 @@ pub const Database = struct {
         return index_entry_mod.encodeIndexEntry(self.allocator, row_key, header, values);
     }
 
-    /// Add a row to an index that lists what is in the values, or remove it.
-    fn changeList(
-        self: *Database,
-        change: enum { insert, delete },
-        idx: *const catalog_mod.IndexInfo,
-        val: Value,
-        row_key: *const gin_index_mod.RowKey,
-    ) !void {
-        assert(idx.entries() == .lists);
-        const bytes = try executor_mod.serializeValueBytes(self.allocator, val);
-        defer self.allocator.free(bytes);
-        const implementation = ginOpClassImpl(idx.gin_opclass);
-        var gin: gin_index_mod.GIN =
-            .init(self.allocator, self.pages, idx.root_page_id, implementation);
-        switch (change) {
-            .insert => try gin.insert(bytes, row_key),
-            .delete => try gin.delete(bytes, row_key),
-        }
-    }
-
     /// Build a GIN index again if it still has the form of Silica 2.0.
     fn renewList(
         self: *Database,
@@ -6881,9 +6968,10 @@ pub const Database = struct {
         switch (idx.entries()) {
             .rows => {},
             .lists => {
-                if (values[0] == .null_value) return;
                 try self.renewList(table_info, idx);
-                return self.changeList(.delete, idx, values[0], row_key[0..8]);
+                const elements = try list_entries.elementsOf(self, gpa, table_info, idx, values);
+                const root = idx.root_page_id;
+                return gin_index_mod.deleteRow(self.pages, root, elements, row_key[0..8]);
             },
             .ranges => {
                 const keys = try range_entries.keysFor(self, gpa, table_info, idx, values);
@@ -8127,6 +8215,7 @@ pub const Database = struct {
             const why = try parser.failure(parser.arena.allocator());
             const code = EngineError.ParseError;
             self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
+            if (why.hint.len > 0) self.detail.suggest("{s}", .{why.hint});
             return code;
         };
         return stmt orelse self.fail(EngineError.ParseError, "", "there is no statement", .{});
@@ -8775,6 +8864,12 @@ pub const Database = struct {
             .alter_role => |*alter| {
                 try role.alter(self, arena.?.allocator(), alter);
                 return .{ .message = "ALTER ROLE" };
+            },
+            .stored_setting => |*setting| {
+                try stored_setting.execute(self, arena.?.allocator(), setting);
+                const message =
+                    if (setting.alters_database) "ALTER DATABASE" else "ALTER ROLE";
+                return .{ .message = message };
             },
             .drop_role => |*drop| {
                 try role.drop(self, arena.?.allocator(), drop);
@@ -25670,7 +25765,14 @@ test "REINDEX skips the row that a rejected INSERT left behind" {
     }
     const mail_index = table_info.findIndex("mail").?;
     const values = [_]Value{.{ .text = "a@x" }};
-    try index_check.expectIndexPointsAt(&fixture.db, &mail_index, &values, &@as([8]u8, @splat(0)));
+    const row_key: [8]u8 = @splat(0);
+    try index_check.expectIndexPointsAt(
+        &fixture.db,
+        &table_info,
+        &mail_index,
+        &values,
+        &row_key,
+    );
 }
 
 test "REINDEX INDEX builds a new index and leaves the others alone" {

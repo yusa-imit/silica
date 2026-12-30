@@ -306,7 +306,7 @@ pub const OwnBound = struct {
         const own = schema.ownName(table.name);
         const err = db.failAs("23514", EngineError.CheckConstraintViolation, "", text, .{own});
         db.detail.about(.{ .table = table.name });
-        return err;
+        return db.withRow(table, row, err);
     }
 };
 

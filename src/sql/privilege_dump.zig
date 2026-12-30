@@ -16,6 +16,7 @@ const Set = privilege.Set;
 const relation = @import("relation.zig");
 const role = @import("role.zig");
 const sequence = @import("sequence.zig");
+const stored_setting = @import("stored_setting.zig");
 const temporary = @import("temporary.zig");
 
 pub fn writeRole(dump: *Dump, name: []const u8) !void {
@@ -70,6 +71,32 @@ pub fn writeMembers(dump: *Dump) !void {
         try dump.out.writeAll(" TO ");
         try dump.writeName(membership.member);
         try dump.out.writeAll(if (membership.is_admin) " WITH ADMIN OPTION;\n" else ";\n");
+    }
+}
+
+/// ALTER ROLE ... SET and ALTER DATABASE ... SET
+pub fn writeSettings(dump: *Dump) !void {
+    for (try stored_setting.all(&dump.db.catalog, dump.arena.allocator())) |*own| {
+        const place = &own.place;
+        dump.object = place.role;
+        for (own.settings) |text| {
+            const setting = stored_setting.split(text);
+            const out = dump.out;
+            if (place.role.len > 0) {
+                try out.writeAll("ALTER ROLE ");
+                try dump.writeName(place.role);
+                if (place.is_of_database) try out.writeAll(" IN DATABASE " ++ privilege.own_name);
+            } else if (place.is_of_database) {
+                try out.writeAll("ALTER DATABASE " ++ privilege.own_name);
+            } else try out.writeAll("ALTER ROLE ALL");
+            try out.writeAll(" SET ");
+            try stored_setting.writeName(out, setting.name);
+            try out.writeAll(" TO ");
+            if (std.mem.eql(u8, setting.name, "search_path") and setting.value.len > 0) {
+                try out.writeAll(setting.value); // Its names have their quotes.
+            } else try dump.writeText(setting.value);
+            try out.writeAll(";\n");
+        }
     }
 }
 

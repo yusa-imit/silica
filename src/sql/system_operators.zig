@@ -12,6 +12,7 @@ const IndexType = @import("catalog.zig").IndexType;
 const system_types = @import("system_types.zig");
 
 /// The extension with the classes for a GiST index of numbers, texts and so on.
+pub const btree_gin = "btree_gin";
 pub const btree_gist = "btree_gist";
 
 pub const Class = struct {
@@ -53,6 +54,10 @@ pub const Class = struct {
         return Class.of(.gist, name, number, name, number + 1, of_type, 0).with(btree_gist);
     }
 
+    fn ofBtreeGin(name: []const u8, number: u32, of_type: u32) Class {
+        return Class.of(.gin, name, number, name, number + 1, of_type, 0).with(btree_gin);
+    }
+
     fn with(self: Class, extension: []const u8) Class {
         var result = self;
         result.extension = extension;
@@ -61,7 +66,11 @@ pub const Class = struct {
 
     /// Whether an index has it if nobody names one.
     pub fn isDefault(self: *const Class) bool {
-        if (self.extension) |extension| if (!std.mem.eql(u8, extension, btree_gist)) return false;
+        if (self.extension) |extension| {
+            const is_of_btree = std.mem.eql(u8, extension, btree_gin) or
+                std.mem.eql(u8, extension, btree_gist);
+            if (!is_of_btree) return false;
+        }
         return !std.mem.eql(u8, self.name, "varchar_ops") and
             !std.mem.endsWith(u8, self.name, "cidr_ops") and
             !std.mem.endsWith(u8, self.name, "_pattern_ops") and
@@ -178,6 +187,27 @@ pub const classes = [_]Class{
     .ofBtreeGist("gist_timestamp_ops", 13_648, 1114),
     .ofBtreeGist("gist_timestamptz_ops", 13_650, 1184),
     .ofBtreeGist("gist_uuid_ops", 13_652, 2950),
+    .ofBtreeGin("bool_ops", 13_654, 16),
+    .ofBtreeGin("bpchar_ops", 13_656, 1042),
+    .ofBtreeGin("bytea_ops", 13_658, 17),
+    .ofBtreeGin("cidr_ops", 13_660, 869),
+    .ofBtreeGin("date_ops", 13_662, 1082),
+    .ofBtreeGin("enum_ops", 13_664, 3500),
+    .ofBtreeGin("float4_ops", 13_666, 700),
+    .ofBtreeGin("float8_ops", 13_668, 701),
+    .ofBtreeGin("inet_ops", 13_670, 869),
+    .ofBtreeGin("int2_ops", 13_672, 21),
+    .ofBtreeGin("int4_ops", 13_674, 23),
+    .ofBtreeGin("int8_ops", 13_676, 20),
+    .ofBtreeGin("interval_ops", 13_678, 1186),
+    .ofBtreeGin("numeric_ops", 13_680, 1700),
+    .ofBtreeGin("oid_ops", 13_682, 26),
+    .ofBtreeGin("text_ops", 13_684, 25),
+    .ofBtreeGin("time_ops", 13_686, 1083),
+    .ofBtreeGin("timestamp_ops", 13_688, 1114),
+    .ofBtreeGin("timestamptz_ops", 13_690, 1184),
+    .ofBtreeGin("uuid_ops", 13_692, 2950),
+    .ofBtreeGin("varchar_ops", 13_694, 25),
 };
 
 const any_array = 2277;
@@ -235,6 +265,6 @@ test numberFor {
     try expect(10078, numberFor(.gist, 3904));
     try expect(find(.gist, "gist_int4_ops").?.number, numberFor(.gist, system_types.int4));
     try expect(10090, numberFor(.gin, system_types.jsonb));
-    try expect(0, numberFor(.gin, system_types.int4));
-    try expect(0, numberFor(.gin, system_types.text));
+    try expect(13_674, numberFor(.gin, system_types.int4));
+    try expect(13_684, numberFor(.gin, system_types.varchar));
 }

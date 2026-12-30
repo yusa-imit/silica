@@ -113,28 +113,26 @@ pub const GIN = struct {
         return tree.listPages(gpa);
     }
 
-    /// Add the elements of a value of a row. It is no error if some are there already.
+    /// Add the elements of a value of a row.
     pub fn insert(self: *GIN, value: []const u8, row: *const RowKey) !void {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        var tree: BTree = .init(self.pages, self.root_page_id);
-        for (try self.opclass.extractValue(arena.allocator(), value)) |element| {
-            var entry: Entry = .of(element);
-            tree.insert(entry.withRow(row), "") catch |err|
-                if (err != error.DuplicateKey) return err;
-        }
+        return self.change(insertRow, value, row);
     }
 
-    /// Remove the elements of a value of a row. It is no error if some are not there.
+    /// Remove the elements of a value of a row.
     pub fn delete(self: *GIN, value: []const u8, row: *const RowKey) !void {
+        return self.change(deleteRow, value, row);
+    }
+
+    fn change(
+        self: *GIN,
+        comptime change_index: @TypeOf(insertRow),
+        value: []const u8,
+        row: *const RowKey,
+    ) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        var tree: BTree = .init(self.pages, self.root_page_id);
-        for (try self.opclass.extractValue(arena.allocator(), value)) |element| {
-            var entry: Entry = .of(element);
-            tree.delete(entry.withRow(row)) catch |err|
-                if (err != error.KeyNotFound) return err;
-        }
+        const elements = try self.opclass.extractValue(arena.allocator(), value);
+        return change_index(self.pages, self.root_page_id, elements, row);
     }
 
     /// The rows that have what a query wants, in the order of their keys. The caller owns them.
@@ -153,6 +151,36 @@ pub const GIN = struct {
         });
     }
 };
+
+/// Add the elements of a row to an index. It is no error if some are there already.
+pub fn insertRow(
+    pages: *Pages,
+    root_page_id: u32,
+    elements: []const []const u8,
+    row: *const RowKey,
+) anyerror!void {
+    var tree: BTree = .init(pages, root_page_id);
+    for (elements) |element| {
+        var entry: Entry = .of(element);
+        tree.insert(entry.withRow(row), "") catch |err|
+            if (err != error.DuplicateKey) return err;
+    }
+}
+
+/// Remove the elements of a row from an index. It is no error if some are not there.
+pub fn deleteRow(
+    pages: *Pages,
+    root_page_id: u32,
+    elements: []const []const u8,
+    row: *const RowKey,
+) anyerror!void {
+    var tree: BTree = .init(pages, root_page_id);
+    for (elements) |element| {
+        var entry: Entry = .of(element);
+        tree.delete(entry.withRow(row)) catch |err|
+            if (err != error.KeyNotFound) return err;
+    }
+}
 
 /// What a condition wants of one or more indexes of a table. No list is empty.
 pub const Search = union(enum) {
@@ -208,15 +236,9 @@ fn sourceOfSearch(arena: Allocator, gpa: Allocator, pages: *Pages, search: Searc
     }
 }
 
-/// Collects the entries that `insert` would make.
-pub fn collect(
-    arena: Allocator,
-    class: OpClass,
-    value: []const u8,
-    row: *const RowKey,
-    batch: *EntryBatch,
-) !void {
-    for (try class.extractValue(arena, value)) |element| {
+/// Collects the entries that `insertRow` would make.
+pub fn collect(elements: []const []const u8, row: *const RowKey, batch: *EntryBatch) !void {
+    for (elements) |element| {
         const entry: Entry = .of(element);
         try batch.add(.{ entry.elementPart(), row }, "", false);
     }
@@ -552,6 +574,30 @@ pub const Wanted = union(enum) {
     /// At least so many of the parts.
     some: struct { count: usize, parts: []const Wanted },
 
+    /// The same of the elements that have `mark` before them.
+    pub fn behind(self: Wanted, arena: Allocator, mark: u8) Allocator.Error!Wanted {
+        return switch (self) {
+            .element => |element| .{ .element = try marked(arena, mark, element) },
+            .start => |start| .{ .start = try marked(arena, mark, start) },
+            .all => |parts| .{ .all = try allBehind(parts, arena, mark) },
+            .any => |parts| .{ .any = try allBehind(parts, arena, mark) },
+            .some => |some| .{ .some = .{
+                .count = some.count,
+                .parts = try allBehind(some.parts, arena, mark),
+            } },
+        };
+    }
+
+    fn allBehind(
+        parts: []const Wanted,
+        arena: Allocator,
+        mark: u8,
+    ) Allocator.Error![]const Wanted {
+        const result = try arena.alloc(Wanted, parts.len);
+        for (result, parts) |*own, part| own.* = try part.behind(arena, mark);
+        return result;
+    }
+
     /// All of these elements, or null if there are none.
     pub fn allOf(arena: Allocator, elements: []const []const u8) Allocator.Error!?Wanted {
         if (elements.len == 0) return null;
@@ -560,6 +606,11 @@ pub const Wanted = union(enum) {
         return .{ .all = parts };
     }
 };
+
+/// An element of an index that has those of more than one column.
+pub fn marked(arena: Allocator, mark: u8, element: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(arena, u8, &.{ &.{mark}, element });
+}
 
 // ── Real-world Operator Class: JsonbOpsOpClass ───────────────
 

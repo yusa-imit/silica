@@ -1874,7 +1874,7 @@ pub const DropTriggerStmt = struct {
 pub const AlterTriggerStmt = struct {
     name: []const u8,
     table_name: ?[]const u8 = null,
-    enable: bool, // true = ENABLE, false = DISABLE
+    change: union(enum) { enable, disable, rename: []const u8 },
 };
 
 /// Role options for CREATE/ALTER ROLE.
@@ -1916,6 +1916,22 @@ pub const AlterRoleStmt = struct {
     name: []const u8,
     options: RoleOptions = .{},
     new_name: ?[]const u8 = null,
+};
+
+/// ALTER ROLE ... {SET | RESET} and ALTER DATABASE ... {SET | RESET}
+pub const StoredSettingStmt = struct {
+    /// Null for ALL and for ALTER DATABASE.
+    role: ?[]const u8,
+    /// The one that the statement names, if it does.
+    database: ?[]const u8 = null,
+    alters_database: bool = false,
+    change: union(enum) {
+        set: SetStmt,
+        /// The setting that takes the value that it has in the session.
+        from_current: []const u8,
+        /// RESET, or null for RESET ALL.
+        reset: ?[]const u8,
+    },
 };
 
 /// GRANT and REVOKE for something of the database. An empty name of a role is PUBLIC.
@@ -2314,6 +2330,7 @@ pub const Stmt = union(enum) {
     create_role: CreateRoleStmt,
     drop_role: DropRoleStmt,
     alter_role: AlterRoleStmt,
+    stored_setting: StoredSettingStmt,
     grant: GrantStmt,
     grant_role: GrantRoleStmt,
     default_privileges: DefaultPrivilegesStmt,
@@ -2670,11 +2687,11 @@ test "AlterTriggerStmt ENABLE" {
     const stmt = AlterTriggerStmt{
         .name = "check_constraint",
         .table_name = "orders",
-        .enable = true,
+        .change = .enable,
     };
 
     try std.testing.expectEqualStrings("check_constraint", stmt.name);
-    try std.testing.expect(stmt.enable);
+    try std.testing.expect(stmt.change == .enable);
 }
 
 test "CreatePolicyStmt default permissive all" {

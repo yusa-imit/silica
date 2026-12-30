@@ -41,6 +41,7 @@ pub fn close(self: *Database) void
 | `exclusive` | `true` | Whether `open` fails if the file is open already. If all of a process say `false`, they share it |
 | `write_back_pages` | 1000 | How many changed pages can be in the log until a commit copies them to the file |
 | `lock_timeout_ms` | `null` | How long a change waits for the transaction of another session: what `silica.conf` says, or 5 seconds |
+| `has_stored_settings` | `true` | The session begins with what [ALTER ROLE and ALTER DATABASE](CONFIGURATION.md#the-statements) have stored |
 | `environ_map` | `null` | Finds `~/.config/silica/silica.conf`. Pass `init.environ_map` if the program wants it |
 
 It fails with `error.FileLocked` if the file is open already, with `error.InvalidMagic` or `error.Corrupted` if it is no
@@ -228,10 +229,10 @@ pub fn acquire(self: *Database) Exclusive
 pub fn release(self: Exclusive) void
 ```
 
-**Give each thread a session of its own** with `openSession`. It has transactions and settings of its own, sees what the
-others have committed, and never waits to read. That also works for `:memory:` and with `exclusive = true`. Of the
-options, only `lock_timeout_ms` and `environ_map` have an effect. Close each session, in any order. The allocator of the
-first session has to be safe for all threads.
+**Give each thread a session of its own** with `openSession`. It has transactions and settings of its own, sees what
+the others have committed, and never waits to read. That also works for `:memory:` and with `exclusive = true`. Of the
+options, only `lock_timeout_ms`, `has_stored_settings` and `environ_map` have an effect. Close each session, in any
+order. The allocator of the first session has to be safe for all threads.
 
 Threads can share one `Database` too. Then `acquire` holds it from a statement until its rows are read, as
 [Getting Started](GETTING_STARTED.md#in-a-program) shows. While it is held, use the functions `execSQL`, `prepare` and
@@ -295,7 +296,7 @@ The error itself is one of `EngineError`, and `failure` says the rest, until the
 |---|---|
 | `sqlstate` | The code of PostgreSQL, such as `23505` |
 | `message` | `duplicate key value violates unique constraint "users_pkey"` |
-| `detail`, `hint` | `Key (id)=(1) already exists.`, and what to do about it. Empty if there is none |
+| `detail`, `hint` | `Key (id)=(1) already exists.` or `Failing row contains (1, null).`, and what to do about it. Empty if there is none |
 | `position` | The byte of the statement where the mistake is, or null |
 | `context` | The lines of the functions where it happened |
 | `object` | The names of the `table`, the `column` and the `constraint` |

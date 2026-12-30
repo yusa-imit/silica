@@ -143,10 +143,10 @@ pub fn add(
     index.index_name = try schema.beside(gpa, table.name, constraint.name);
     index.index_type = method;
     index.included_columns = stmt.included_columns;
-    index.gin_opclass = .ofIndex(method, made.types, made.index.classes);
-    if (index.gin_opclass != .none) {
-        try index_rule.checkForParts(db, stmt, method, index.gin_opclass);
-    }
+    const class: catalog.GinOpClass = .ofIndex(method, made.types, made.index.classes);
+    // An index of trigrams does not know which texts are equal, so this one has the texts.
+    index.gin_opclass = if (class == .range_ops) class else .none;
+    if (class != .none) try index_rule.checkForParts(db, stmt, method, class);
     index = try db.emptyIndex(index);
 
     var altered = table.*;

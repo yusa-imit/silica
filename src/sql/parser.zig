@@ -43,6 +43,7 @@ const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const partition_syntax = @import("partition_syntax.zig");
 const storage_option = @import("storage_option.zig");
+const stored_setting = @import("stored_setting.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -56,6 +57,7 @@ pub const ParseError = struct {
     message: []const u8,
     token: Token,
     sqlstate: *const [5:0]u8 = syntax_error,
+    hint: []const u8 = "",
 };
 
 const syntax_error = "42601";
@@ -441,6 +443,7 @@ pub const Parser = struct {
             .sqlstate = last.sqlstate,
             .message = try gpa.dupe(u8, last.message),
             .position = position,
+            .hint = last.hint,
         };
 
         if (last.token.type == .eof) return .{
@@ -1286,6 +1289,16 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
+    /// `LIMIT 10, 5` of MySQL and SQLite. The first number is the one of OFFSET.
+    fn refuseLimitPair(self: *Parser) Error {
+        self.errors.append(self.infra_alloc, .{
+            .message = "LIMIT #,# syntax is not supported",
+            .token = self.peek(),
+            .hint = "Use separate LIMIT and OFFSET clauses.",
+        }) catch return error.OutOfMemory;
+        return error.ParseFailed;
+    }
+
     /// Parse LIMIT n, OFFSET n and FETCH FIRST n ROWS, each at most once, in any order.
     fn parseSelectLimit(self: *Parser, stmt: *ast.SelectStmt) Error!void {
         while (true) {
@@ -1295,6 +1308,7 @@ pub const Parser = struct {
                     try self.arena.create(ast.Expr, .null_literal)
                 else
                     try self.parseExpr(0);
+                if (self.check(.comma)) return self.refuseLimitPair();
             } else if (stmt.offset == null and self.match(.kw_offset)) {
                 stmt.offset = try self.parseExpr(0);
                 if (!self.match(.kw_row)) _ = self.match(.kw_rows);
@@ -4471,7 +4485,7 @@ pub const Parser = struct {
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseAlterSchema();
-        if (self.matchWord("database")) return self.parseNewOwner(.database);
+        if (self.matchWord("database")) return self.parseAlterDatabase();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
         if (self.match(.kw_policy)) return .{ .alter_policy = try policy_mod.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
@@ -4514,6 +4528,19 @@ pub const Parser = struct {
         _ = try self.expect(.kw_to);
         const new_name = try self.expectIdentifier();
         return .{ .schema = .{ .rename = .{ .old_name = name, .new_name = new_name } } };
+    }
+
+    fn parseAlterDatabase(self: *Parser) Error!ast.Stmt {
+        const start = self.pos;
+        const name = try self.expectIdentifier();
+        if (try stored_setting.parseChange(self)) |change| return .{ .stored_setting = .{
+            .role = null,
+            .database = name,
+            .alters_database = true,
+            .change = change,
+        } };
+        self.pos = start;
+        return self.parseNewOwner(.database);
     }
 
     fn parseAlterFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
@@ -4914,21 +4941,18 @@ pub const Parser = struct {
             table_name = try self.expectRelation();
         }
 
-        // Parse ENABLE or DISABLE
-        const enable: bool = if (self.match(.kw_enable))
-            true
+        const change: @FieldType(ast.AlterTriggerStmt, "change") = if (self.match(.kw_enable))
+            .enable
         else if (self.match(.kw_disable))
-            false
-        else {
-            try self.addError(self.peek(), "expected ENABLE or DISABLE");
+            .disable
+        else if (table_name != null and self.match(.kw_rename)) renamed: {
+            _ = try self.expect(.kw_to);
+            break :renamed .{ .rename = try self.expectIdentifier() };
+        } else {
+            try self.addError(self.peek(), "expected ENABLE, DISABLE or RENAME");
             return error.ParseFailed;
         };
-
-        return .{
-            .name = name,
-            .table_name = table_name,
-            .enable = enable,
-        };
+        return .{ .name = name, .table_name = table_name, .change = change };
     }
 
     // ── CREATE ROLE / DROP ROLE / ALTER ROLE ────────────────
@@ -6263,7 +6287,7 @@ pub const Parser = struct {
     // ── Configuration statements ────────────────────
 
     /// SET [SESSION | LOCAL] name {= | TO} value, and the forms of it that have words of their own.
-    fn parseSet(self: *Parser) Error!ast.Stmt {
+    pub fn parseSet(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_set);
         if (self.match(.kw_transaction)) {
             return .{ .transaction = .{ .set = try self.parseCharacteristics() } };
@@ -6407,7 +6431,7 @@ pub const Parser = struct {
     }
 
     /// The name of a setting after SHOW or RESET. Some have two or three words.
-    fn parseSettingName(self: *Parser, comptime message: []const u8) Error![]const u8 {
+    pub fn parseSettingName(self: *Parser, comptime message: []const u8) Error![]const u8 {
         const t = self.peek();
         if (self.match(.kw_transaction)) {
             _ = try self.expect(.kw_isolation);
@@ -6449,7 +6473,7 @@ pub const Parser = struct {
         ) };
     }
 
-    fn parseReset(self: *Parser) Error!ast.ResetStmt {
+    pub fn parseReset(self: *Parser) Error!ast.ResetStmt {
         _ = self.advance(); // consume RESET keyword
 
         // Check for RESET ALL
@@ -10224,7 +10248,7 @@ test "parse ALTER TRIGGER ENABLE" {
     try std.testing.expect(r.stmt == .alter_trigger);
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("check_constraint", trig.name);
-    try std.testing.expect(trig.enable);
+    try std.testing.expect(trig.change == .enable);
     try std.testing.expect(trig.table_name == null);
 }
 
@@ -10234,7 +10258,7 @@ test "parse ALTER TRIGGER DISABLE" {
     try std.testing.expect(r.stmt == .alter_trigger);
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("audit_log", trig.name);
-    try std.testing.expect(!trig.enable);
+    try std.testing.expect(trig.change == .disable);
     try std.testing.expect(trig.table_name == null);
 }
 
@@ -10245,7 +10269,7 @@ test "parse ALTER TRIGGER ENABLE with table name" {
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("check_constraint", trig.name);
     try std.testing.expectEqualStrings("orders", trig.table_name.?);
-    try std.testing.expect(trig.enable);
+    try std.testing.expect(trig.change == .enable);
 }
 
 test "parse ALTER TRIGGER DISABLE with table name" {
@@ -10255,7 +10279,7 @@ test "parse ALTER TRIGGER DISABLE with table name" {
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("audit_log", trig.name);
     try std.testing.expectEqualStrings("users", trig.table_name.?);
-    try std.testing.expect(!trig.enable);
+    try std.testing.expect(trig.change == .disable);
 }
 
 // ── Row-Level Security Tests ─────────────────────

@@ -22,6 +22,28 @@ SHOW ALL;
   SET as a function.
 - A name that does not exist is an error (42704), and so is a value that the setting cannot have (22023).
 
+A session can begin with settings that the database keeps:
+
+```sql
+CREATE ROLE reports LOGIN PASSWORD 'secret';
+ALTER ROLE reports SET statement_timeout = '1min';
+ALTER ROLE reports SET search_path = reporting, public;
+ALTER DATABASE shop SET timezone = 'Asia/Seoul';
+ALTER ROLE reports RESET statement_timeout;
+ALTER ROLE ALL RESET ALL;
+SELECT setrole::regrole, setconfig FROM pg_db_role_setting;
+```
+
+- They are for the sessions that begin later, and `RESET` goes back to them. The user of a session is the role that has
+  logged in. `SET ROLE` changes no settings.
+- `ALTER ROLE ALL` is for everybody. `ALTER DATABASE name` wins over it, `ALTER ROLE name` over both, and `ALTER ROLE
+  name IN DATABASE name` over all. A file is one database, so any name stands for it.
+- The library, the shell and a server without `--auth` have the user `silica`, so they take what is for all, for the
+  database and for `silica`. `OpenOptions.has_stored_settings` turns this off.
+- `SET role = 'owner'` for a role that belongs to `owner` lets it begin with this one, so that everything it makes
+  belongs to `owner`.
+- `SET name FROM CURRENT` stores the value that the session has.
+
 An application can have settings of its own, with a dot in their names:
 
 ```sql
@@ -95,8 +117,8 @@ The first of these files that exists is read when a session is opened:
 3. `/etc/silica/silica.conf`
 
 A line with a value that a setting cannot have is left out with a warning, and a name that silica does not know
-is left out. `OpenOptions.lock_timeout_ms` wins over the file. The settings that a client of the server sends
-when it connects win over both.
+is left out. What [ALTER ROLE and ALTER DATABASE](#the-statements) have stored wins over the file, and
+`OpenOptions.lock_timeout_ms` over both. The settings that a client of the server sends when it connects win over all.
 
 ```ini
 lock_timeout = 10s

@@ -22,9 +22,11 @@ const gin_index = @import("../storage/gin_index.zig");
 const Search = gin_index.Search;
 const Wanted = gin_index.Wanted;
 const Condition = @import("index_lookup.zig").Condition;
+const index_search = @import("index_search.zig");
 const json_path = @import("json_path.zig");
 const json_path_function = @import("json_path_function.zig");
 const json_path_index = @import("json_path_index.zig");
+const list_entries = @import("list_entries.zig");
 const regex = @import("../util/regex.zig");
 const rewrite = @import("rewrite.zig");
 const trigram = @import("trigram.zig");
@@ -65,10 +67,12 @@ fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search
                     try contained(condition, .tsvector_ops, right, left) orelse
                     fitting(condition, left, right, json_path_index.matching),
                 .equal => try textLike(condition, left, right, .equal) orelse
-                    textLike(condition, right, left, .equal),
+                    try textLike(condition, right, left, .equal) orelse
+                    oneOf(condition, part),
                 else => null,
             };
         },
+        .in_list, .any => return oneOf(condition, part),
         .like => |like| {
             if (like.negated or like.similar) return null;
             return textLike(condition, like.expr, like.pattern, .like);
@@ -126,7 +130,7 @@ fn contained(
     const bytes = try executor.serializeValueBytes(gpa, query);
     const parts = engine.ginOpClassImpl(class).wantedBy(gpa, bytes) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
-    return searchIn(place.index, parts);
+    return searchIn(condition, place, parts);
 }
 
 /// `documents @? path` and `documents @@ path`
@@ -147,7 +151,7 @@ fn fitting(
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const parts = wantedBy(gpa, path) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
-    return searchIn(place.index, parts);
+    return searchIn(condition, place, parts);
 }
 
 /// A condition for a text that an index has the trigrams of.
@@ -161,7 +165,22 @@ fn textLike(
     const given = try condition.valueOfConstant(wanted) orelse return null;
     if (given != .text) return null;
     const parts = try trigram.wantedFor(condition.arena.allocator(), use, given.text);
-    return searchIn(place.index, parts);
+    return searchIn(condition, place, parts);
+}
+
+/// `value = 1` and `value IN (1, 2)` for a column of an index of several that has the values.
+fn oneOf(condition: *const Condition, part: *const Expr) EngineError!?Search {
+    const arena = condition.arena.allocator();
+    for (condition.table.indexes) |*index| {
+        if (index.state != .valid or index.gin_opclass != .several_ops) continue;
+        for (0..index.columnCount()) |i| {
+            const values = try index_search.valuesFor(condition, index, i, part) orelse continue;
+            const place: Place = .{ .index = index, .column = i, .type = values.type };
+            if (index.listClass(i, place.type.column_type) != .none) continue;
+            return searchIn(condition, place, try list_entries.wantedValues(arena, values.list));
+        }
+    }
+    return null;
 }
 
 /// `regexp_like(texts, pattern [, flags])`, which `texts ~ pattern` is too.
@@ -174,19 +193,24 @@ fn matching(condition: *const Condition, args: []const *const Expr) EngineError!
     var options: regex.Options = .{};
     if (letters) |flags| for (flags.text) |letter| options.set(letter) catch return null;
     const gpa = condition.arena.allocator();
-    return searchIn(place.index, try trigram.wantedForRegex(gpa, pattern.text, options));
+    const wanted = try trigram.wantedForRegex(gpa, pattern.text, options);
+    return searchIn(condition, place, wanted);
 }
 
-fn searchIn(index: *const IndexInfo, wanted: ?Wanted) ?Search {
+fn searchIn(condition: *const Condition, place: Place, wanted: ?Wanted) EngineError!?Search {
+    const own = wanted orelse return null;
+    const arena = condition.arena.allocator();
     return .{ .index = .{
-        .root_page_id = index.root_page_id,
-        .wanted = wanted orelse return null,
+        .root_page_id = place.index.root_page_id,
+        .wanted = try list_entries.wantedAt(arena, place.index, place.column, own),
     } };
 }
 
 const Place = struct {
     index: *const IndexInfo,
-    /// The type of the values that it has lists of.
+    /// Which of its columns.
+    column: usize,
+    /// The type of the values of the column.
     type: cast.Target,
 };
 
@@ -196,12 +220,16 @@ fn findIndex(
     values: *const Expr,
 ) EngineError!?Place {
     for (condition.table.indexes) |*index| {
-        if (index.state != .valid or index.gin_opclass != class) continue;
-        const target = try condition.listedType(index, values) orelse continue;
+        if (index.state != .valid) continue;
+        if (index.gin_opclass != class and index.gin_opclass != .several_ops) continue;
+        const column, const target = for (0..index.columnCount()) |i| {
+            const target = try condition.typeIn(index, i, values) orelse continue;
+            if (index.listClass(i, target.column_type) == class) break .{ i, target };
+        } else continue;
         // The first change of the table makes a new one of it.
         const is_old = gin_index.isOld(condition.db.pages, index.root_page_id) catch
             return error.StorageError;
-        if (!is_old) return .{ .index = index, .type = target };
+        if (!is_old) return .{ .index = index, .column = column, .type = target };
     }
     return null;
 }

@@ -292,6 +292,10 @@ test "roles" {
     try expectAnswers("role");
 }
 
+test "ALTER ROLE ... SET" {
+    try expectAnswers("stored_setting");
+}
+
 test "the cases of letters beyond ASCII" {
     try expectAnswers("letters");
 }
@@ -528,6 +532,10 @@ test "rows that exclude each other" {
     try expectAnswers("exclusion");
 }
 
+test "GIN indexes of several columns" {
+    try expectAnswers("gin_columns");
+}
+
 test "channels that a session listens to" {
     try expectAnswers("channel");
 }
@@ -566,6 +574,18 @@ test "privileges for the tables of a policy, of subqueries and of other statemen
 
 test "policies for some roles, ALTER POLICY and row_security" {
     try expectAnswers("policy_role");
+}
+
+test "policies and triggers follow a table and a column to another name" {
+    try expectAnswers("rule_rename");
+}
+
+test "a policy has found the tables and functions in it" {
+    try expectAnswers("policy_schema");
+}
+
+test "a table and a column that a policy or a trigger needs" {
+    try expectAnswers("policy_need");
 }
 
 test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {

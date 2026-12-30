@@ -159,7 +159,7 @@ test "a policy can ask other tables" {
     try session.run("ALTER TABLE u ENABLE ROW LEVEL SECURITY");
     try session.expect("SELECT * FROM t ORDER BY id", "2|2;3|3");
     try session.run("CREATE POLICY loops ON t FOR SELECT USING (k IN (SELECT k FROM t))");
-    try session.expectError(error.UnsupportedExpression, "SELECT * FROM t ORDER BY id");
+    try session.expectError(error.FunctionFailed, "SELECT * FROM t ORDER BY id");
     try session.run("DROP POLICY loops ON t");
     try session.run("DROP POLICY via ON t");
     try session.run("CREATE POLICY pairs ON t FOR SELECT USING (EXISTS (SELECT 1 FROM u " ++

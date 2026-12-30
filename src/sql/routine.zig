@@ -675,11 +675,46 @@ fn alterTrigger(
     arena: Allocator,
     stmt: *const ast.AlterTriggerStmt,
 ) EngineError!void {
-    const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
-        const table = stmt.table_name orelse return noTrigger(db, stmt.name, null);
-        return enableTriggers(db, arena, table, stmt.name, stmt.enable);
-    };
-    try enableTriggers(db, arena, found.table, stmt.name, stmt.enable);
+    if (stmt.table_name) |table| {
+        const info = try db.openTable(table);
+        info.deinit(db.allocator);
+    }
+    const found = try findTrigger(db, arena, stmt.name, stmt.table_name);
+    if (stmt.change == .rename) {
+        const own = found orelse {
+            const table = stmt.table_name orelse return noTrigger(db, stmt.name, null);
+            const of_parent = try partition_trigger.inherited(db, arena, table, stmt.name);
+            if (of_parent == null) return noTrigger(db, stmt.name, table);
+            return partition_trigger.refuseRename(db, arena, table, stmt.name);
+        };
+        return renameTrigger(db, arena, own, stmt.change.rename);
+    }
+    const table = if (found) |own| own.table else stmt.table_name orelse
+        return noTrigger(db, stmt.name, null);
+    try enableTriggers(db, arena, table, stmt.name, stmt.change == .enable);
+}
+
+fn renameTrigger(
+    db: *Database,
+    arena: Allocator,
+    own: *const StoredTrigger,
+    name: []const u8,
+) EngineError!void {
+    const table = own.table;
+    if (std.mem.eql(u8, own.name, name)) return;
+    if (try findTrigger(db, arena, name, table) != null) {
+        return partition_trigger.isTaken(db, table, name);
+    }
+    try partition_trigger.checkName(db, arena, table, name, own.level);
+    var renamed = own.*;
+    renamed.name = name;
+    db.catalog.changeTrigger(own, &renamed) catch |err| return Database.catalogError(err);
+    db.catalog.moveDescription(
+        &.{ .kind = .trigger, .owner = table, .name = own.name },
+        &.{ .kind = .trigger, .owner = table, .name = name },
+    ) catch |err| return Database.catalogError(err);
+    if (own.level != .row) return;
+    try partition_trigger.renameBelow(db, arena, table, own.name, name);
 }
 
 /// ALTER TABLE ... ENABLE or DISABLE TRIGGER. Without a name, for all of them.

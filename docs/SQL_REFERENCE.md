@@ -334,8 +334,12 @@ their order in the statement: first what goes, then new types, new columns, NOT 
 other constraints and defaults. So a constraint can be about a column that comes behind it.
 
 `ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
-column that a foreign key names or that a view or a generated column reads can be dropped only with `CASCADE`, and
-these go with it. If a column of a foreign key itself goes, so does the foreign key.
+column that a foreign key names or that a view, a generated column, a policy or a trigger reads can be dropped only
+with `CASCADE`, and these go with it. If a column of a foreign key itself goes, so does the foreign key.
+
+What names the table or a column follows `RENAME`: views, foreign keys, CHECKs, policies and triggers, also the policies
+of other tables. The body of a function does not, as in PostgreSQL. A policy or a view that could mean something else
+with the new name stops the RENAME with an error.
 
 `DROP EXPRESSION` makes a usual column of a generated one, with the values that it has.
 
@@ -532,8 +536,7 @@ What else to know:
 
 - `DROP SCHEMA` is an error as long as something is in the schema. `CASCADE` drops all of it, with what needs it in
   other schemas.
-- `SET SCHEMA` takes the indexes of a table and the sequences of its columns with it. A table cannot move while it
-  has a trigger or a policy.
+- `SET SCHEMA` takes the indexes of a table, the sequences of its columns, its triggers and its policies with it.
 - Only an empty schema can get another name.
 - `FROM users, app.users` needs an alias for one of them, because both are called `users`.
 - The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
@@ -2802,9 +2805,9 @@ an aggregate function, `now()`, `random()` and a function of your own that is no
 
 **An index with a WHERE** has the rows for which the condition is true, and a UNIQUE one keeps only those apart.
 A query uses it if its own condition says that no other row fits: `WHERE email = 'a@b.c' AND deleted_at IS NULL`
-for an index with `WHERE deleted_at IS NULL`. The condition can be there in the same words, or follow from the
-value of a column: `n = 5` is enough for an index with `WHERE n > 3`, and `n > 5` is not. Any comparison of `n`
-is enough for `WHERE n IS NOT NULL`.
+for an index with `WHERE deleted_at IS NULL`. The condition can be there in the same words, or follow from what
+the query says about the column: `n = 5`, `n > 5` and `n IN (4, 5)` are enough for an index with `WHERE n > 3`, and
+`n > 2` is not. Any comparison of `n` is enough for `WHERE n IS NOT NULL`.
 
 ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
 
@@ -2817,7 +2820,10 @@ ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and ch
   and `CREATE EXTENSION btree_gist`, which PostgreSQL needs for them, brings the names of the operator classes
 - `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, for `@@` of full-text search, and for LIKE with the
   operator class [`gin_trgm_ops`](#pg_trgm). It has an entry for each element of each row, so it can be larger than
-  the table. It is for one column or expression
+  the table. An index of several columns finds rows by any of them, and by several at once: `USING gin (first
+  gin_trgm_ops, last gin_trgm_ops)`. It can have columns such as an INTEGER beside those, which it finds by one value or
+  a list: `USING gin (tenant_id, tags)` for `tenant_id = 5 AND tags @> '{new}'`. PostgreSQL needs `CREATE EXTENSION
+  btree_gin` for that
 
 **Examples:**
 ```sql
@@ -2909,7 +2915,7 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
   their names.
 - A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
 - `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
-- A trigger, a policy and the body of a function do not follow. A view with a trigger keeps its name.
+- The body of a function does not follow.
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
   [Indexes](#create-index-1).
 
@@ -3022,11 +3028,14 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
 - A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are. Without an end, it is
   the error `stack depth limit exceeded` (54001).
 - Without FOR EACH, a trigger is for each statement.
-- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported. ALTER TABLE does not rename or drop a column that a
-  trigger names, nor DROP FUNCTION a function that one calls.
+- A trigger goes with its table to another name or schema, and its `UPDATE OF` and `WHEN` follow a column. A column that
+  they name, and the function of a trigger, can be dropped only with `CASCADE`, which drops the trigger too. The names
+  in a function do not follow, nor those in the statements behind `AS`, whose columns cannot get another name.
+- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported.
 
 `ALTER TABLE table_name {ENABLE | DISABLE} TRIGGER {trigger_name | ALL}` turns triggers on and off, and so does
-`ALTER TRIGGER trigger_name {ENABLE | DISABLE}`.
+`ALTER TRIGGER trigger_name {ENABLE | DISABLE}`. `ALTER TRIGGER trigger_name ON table_name RENAME TO new_name` gives one
+another name.
 
 ### DROP TRIGGER
 
@@ -3340,10 +3349,10 @@ ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
 DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gist`, and
-`plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP
-EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of its functions or
-operators, and with CASCADE it drops those too.
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
+`btree_gist`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
+extension. DROP EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of
+its functions or operators, and with CASCADE it drops those too.
 
 ### uuid-ossp
 
@@ -3491,7 +3500,11 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
   a permissive policy, no row is allowed.
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
-- A condition can ask other tables. A policy that asks its own table is an error when it is used.
+- A condition can ask other tables. A policy that asks its own table is an error when it is used. A role needs the
+  right to read these tables, but not to use their schemas.
+- As a view, a policy keeps the tables and columns that it has found when it was made, and follows them to another name.
+  They can be dropped only with `CASCADE`, which drops the policy too. A table without policies whose row security is on
+  shows no rows.
 - `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
   Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
 - **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a
@@ -3527,6 +3540,9 @@ there.**
 ```text
 CREATE {ROLE | USER | GROUP} name [WITH] [option ...];
 ALTER {ROLE | USER | GROUP} name {[WITH] option ... | RENAME TO new_name};
+ALTER {ROLE | USER} {name | ALL} [IN DATABASE name]
+    {SET setting {TO | =} {value | DEFAULT} | SET setting FROM CURRENT | RESET {setting | ALL}};
+ALTER DATABASE name {SET ... | RESET ...};
 DROP {ROLE | USER | GROUP} [IF EXISTS] name [, ...];
 
 GRANT {privilege [(column, ...)] [, ...] | ALL} ON object [, ...]
@@ -3571,7 +3587,10 @@ table orders`, with the SQLSTATE 42501.
   tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
   password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
 - `ALTER ROLE silica PASSWORD '...'` gives one to the user that every database has. Nothing else about that user can
-  change. The options that it has can be named, as `pg_dumpall` does.
+  change but its settings. The options that it has can be named, as `pg_dumpall` does.
+- `ALTER ROLE ... SET` and `ALTER DATABASE ... SET` keep a setting for the sessions that begin later, see
+  [Configuration](CONFIGURATION.md#the-statements). A role may change its own, the owner those of the database, and
+  only a superuser those of `ALL` and those with a dot in their names.
 - The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
 - A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
   belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.

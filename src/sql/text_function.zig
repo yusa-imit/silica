@@ -12,6 +12,7 @@ const cast = @import("cast.zig");
 const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
+const reason = @import("reason.zig");
 const regexp_function = @import("regexp_function.zig");
 const range_function = @import("range_function.zig");
 const search_function = @import("search_function.zig");
@@ -243,7 +244,10 @@ fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
     }
     const start: i128 = arguments[1].integer;
     const count: i128 = if (arguments.len == 3) arguments[2].integer else std.math.maxInt(i64);
-    if (count < 0) return error.InvalidArgument;
+    if (count < 0) {
+        const text = "negative substring length not allowed";
+        return reason.give(error.InvalidArgument, "22011", text, .{});
+    }
     const whole = bytesOf(arguments[0]);
     const from = clamped(start - 1, whole.len);
     const to = @max(from, clamped(start - 1 + count, whole.len));

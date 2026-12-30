@@ -14,6 +14,7 @@ const EngineError = engine.EngineError;
 const privilege = @import("privilege.zig");
 const role = @import("role.zig");
 const schema = @import("schema.zig");
+const stored_setting = @import("stored_setting.zig");
 
 pub fn check(
     db: *Database,
@@ -35,7 +36,8 @@ pub fn check(
         },
         .owned => |*owned| try own.mayEmpty(owned),
         .default_privileges => |*defaults| try own.mayChangeDefaults(defaults),
-        else => unreachable, // SAFETY: `access_object.check` calls this for these six.
+        .stored_setting => |*setting| try own.mayStore(setting),
+        else => unreachable, // SAFETY: `access_object.check` calls this for these seven.
     }
 }
 
@@ -137,6 +139,26 @@ const Check = struct {
                 return self.refuse("alter role", change, .{ word, word });
             }
         }
+    }
+
+    /// ALTER ROLE ... SET and ALTER DATABASE ... SET
+    fn mayStore(self: *const Check, stmt: *const ast.StoredSettingStmt) EngineError!void {
+        const db = self.db;
+        if (stmt.role) |name| {
+            const is_own = std.mem.eql(u8, name, db.catalog.user.current);
+            // To anybody else, it says what ALTER ROLE does.
+            if (!is_own) try self.mayAlter(name, &.{ .inherit = true });
+        } else if (stmt.database == null) return self.refuse("alter setting", "Only roles with " ++
+            "the SUPERUSER attribute may alter settings globally.", .{});
+        if (stmt.role == null) {
+            const place: privilege.Place = .{ .kind = .database, .name = privilege.own_name };
+            const owns_it = try self.asker.owns(db, self.arena, &place);
+            if (!owns_it) return access.notOwner(db, "database", place.name);
+        }
+        if (stmt.change != .set) return;
+        const name = stmt.change.set.parameter;
+        if (!stored_setting.isCustom(name)) return;
+        return access.refuse(db, "", "permission denied to set parameter \"{s}\"", .{name});
     }
 
     /// Everybody can give itself another password.

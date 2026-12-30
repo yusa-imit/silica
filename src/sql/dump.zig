@@ -98,6 +98,7 @@ pub const Dump = struct {
                 try privilege_dump.writeRole(self, entry.name);
             },
             .role_member => try privilege_dump.writeMembers(self),
+            .setting => try privilege_dump.writeSettings(self),
             .sequence => for (sequences) |*lone| try self.writeSequence(lone),
             .function => {
                 const functions = try self.entries(kind);
@@ -2092,6 +2093,18 @@ test "a dump makes everything beside the tables again" {
         \\ALTER TRIGGER off DISABLE;
         \\GRANT SELECT, INSERT ON TABLE guarded TO reader;
         \\GRANT ALL ON TABLE seen TO boss WITH GRANT OPTION;
+    );
+}
+
+test "a dump makes the settings of roles again" {
+    try expectRoundTrip(
+        \\CREATE ROLE "Ann B";
+        \\ALTER ROLE "Ann B" SET search_path TO app, "My app";
+        \\ALTER ROLE "Ann B" SET role = 'x''y';
+        \\ALTER ROLE "Ann B" IN DATABASE silica SET app.user_id = '5=6';
+        \\ALTER ROLE ALL SET datestyle = ISO, MDY;
+        \\ALTER DATABASE silica SET search_path = '';
+        \\ALTER DATABASE silica SET statement_timeout = 5000;
     );
 }
 

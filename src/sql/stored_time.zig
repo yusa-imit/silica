@@ -18,6 +18,7 @@ const catalog = @import("catalog.zig");
 const TableInfo = catalog.TableInfo;
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const rule_text = @import("rule_text.zig");
 const stored_text = @import("stored_text.zig");
 const typing = @import("typing.zig");
 
@@ -72,7 +73,8 @@ pub fn settledPolicy(
     const boolean: cast.Target = .{ .column_type = .boolean };
     for ([_]*?[]const u8{ &policy.using_expr_sql, &policy.with_check_expr_sql }) |sql| {
         const text = sql.* orelse continue;
-        sql.* = try settledExpr(db, arena, columns, text, boolean);
+        const timed = try settledExpr(db, arena, columns, text, boolean);
+        sql.* = try rule_text.settled(db, arena, table.name, timed);
     }
     return policy;
 }

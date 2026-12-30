@@ -142,6 +142,52 @@ test "wal_sync_method says whether a commit waits for the cache of the drive" {
     try third.expect("SHOW wal_sync_method", "fsync_writethrough");
 }
 
+test "a session begins with what ALTER ROLE and ALTER DATABASE have stored" {
+    var first = try Session.init(&.{
+        "CREATE ROLE writer",
+        "ALTER ROLE ALL SET timezone = 'Asia/Seoul'",
+        "ALTER ROLE ALL SET statement_timeout = '5s'",
+        "ALTER ROLE ALL SET lock_timeout = '3s'",
+        "ALTER DATABASE shop SET statement_timeout = '6s'",
+        "ALTER DATABASE shop SET app.name = 'shop'",
+        "ALTER ROLE silica SET statement_timeout = '7s'",
+        "ALTER ROLE silica SET search_path = app, public",
+        "ALTER ROLE silica IN DATABASE shop SET statement_timeout = '8s'",
+        "ALTER ROLE writer SET work_mem = '9MB'",
+    });
+    defer first.deinit();
+    // The settings are for the sessions that come.
+    try first.expect("SHOW statement_timeout", "0");
+    const gpa = std.testing.allocator;
+    var second: Session = .{ .db = try first.db.openSession(gpa, .{ .lock_timeout_ms = 4000 }) };
+    defer second.deinit();
+    const timeout = "SHOW statement_timeout";
+    try second.expect(timeout, "8s");
+    try second.expect("SHOW timezone", "Asia/Seoul");
+    try second.expect("SHOW app.name", "shop");
+    try second.expect("SHOW search_path", "app, public");
+    try second.expect("SHOW lock_timeout", "4s");
+    try second.expect("SHOW work_mem", "4MB");
+    try second.run("SET statement_timeout = '1min'");
+    try second.run("RESET statement_timeout");
+    try second.expect(timeout, "8s");
+    try second.run("ALTER ROLE silica SET role = 'writer'");
+
+    var third: Session = .{ .db = try first.db.openSession(gpa, .{}) };
+    defer third.deinit();
+    try third.expect("SELECT current_user, session_user", "writer|silica");
+    try third.expect("SHOW lock_timeout", "3s");
+    try third.run("SET ROLE none");
+    try third.expect("SELECT current_user", "silica");
+    try third.run("ALTER ROLE silica RESET ALL");
+    try third.run("DROP ROLE writer");
+
+    const without: OpenOptions = .{ .has_stored_settings = false };
+    var fourth: Session = .{ .db = try first.db.openSession(gpa, without) };
+    defer fourth.deinit();
+    try fourth.expect(timeout, "0");
+}
+
 test "pg_settings has numbers and what they count" {
     var session = try Session.init(&.{});
     defer session.deinit();

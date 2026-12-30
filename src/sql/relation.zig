@@ -23,11 +23,13 @@ const partition_attach = @import("partition_attach.zig");
 const partition_define = @import("partition_define.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
+const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const stored_text = @import("stored_text.zig");
 const system_catalog = @import("system_catalog.zig");
+const trigger = @import("trigger.zig");
 const TableInfo = catalog.TableInfo;
 const typing = @import("typing.zig");
 const view_text = @import("view_text.zig");
@@ -214,8 +216,9 @@ const Going = struct {
     tables: std.ArrayList([]const u8) = .empty,
     views: std.ArrayList([]const u8) = .empty,
     foreign_keys: std.ArrayList(foreign_key.Needing) = .empty,
-    /// What names the types that the rows of the tables have, apart from views.
-    typed: std.ArrayList(stored_text.Owner) = .empty,
+    /// The policies and triggers that need them, and what names the types that the rows of the
+    /// tables have.
+    others: std.ArrayList(stored_text.Owner) = .empty,
     /// Why each of them goes that the statement does not name.
     reasons: std.ArrayList([]const u8) = .empty,
 
@@ -257,6 +260,38 @@ const Going = struct {
         for (tables) |name| try self.addTyped(all_views, name);
         for (tables) |name| try self.addReaders(all_views, name);
         for (views) |name| try self.addReaders(all_views, name);
+        for (self.tables.items) |name| try self.addPoliciesOver(name, null);
+        for (self.views.items) |name| try self.addPoliciesOver(name, null);
+    }
+
+    /// Adds the policies of other tables that read a table, a view or a column.
+    fn addPoliciesOver(self: *Going, name: []const u8, column: ?[]const u8) EngineError!void {
+        const kind = try kindOf(self.db, name) orelse .table;
+        for (try rule_text.readersOf(self.db, self.arena, name, column)) |*policy| {
+            if (hasName(self.tables.items, policy.table_name)) continue;
+            const place: stored_text.Owner.OfTable = .{
+                .table = policy.table_name,
+                .name = policy.policy_name,
+            };
+            const is_known = for (self.others.items) |other| {
+                if (other == .policy and isSamePlace(&other.policy, &place)) break true;
+            } else false;
+            if (is_known) continue;
+            try self.others.append(self.arena.allocator(), .{ .policy = place });
+            const own = .{ policy.policy_name, schema.shown(policy.table_name) };
+            const from = schema.shown(name);
+            if (column) |wanted| {
+                const text = "policy {s} on table {f} depends on column {s} of {t} {f}";
+                try self.addReason(text, own ++ .{ wanted, kind, from });
+            } else {
+                const text = "policy {s} on table {f} depends on {t} {f}";
+                try self.addReason(text, own ++ .{ kind, from });
+            }
+        }
+    }
+
+    fn isSamePlace(a: *const stored_text.Owner.OfTable, b: *const stored_text.Owner.OfTable) bool {
+        return std.mem.eql(u8, a.table, b.table) and std.mem.eql(u8, a.name, b.name);
     }
 
     /// Adds the foreign keys that name a column and the views that read it.
@@ -278,6 +313,14 @@ const Going = struct {
             if (view.kind != .view) try self.addTyped(all_views, view.name);
             try self.addReaders(all_views, view.name);
         }
+        for (try trigger.readersOf(db, self.arena, table.name, column, .all)) |own| {
+            try self.others.append(gpa, .{ .trigger = own });
+            const text = "trigger {s} on table {f} depends on column {s} of table {f}";
+            try self.addReason(text, .{ own.name, name, column, name });
+        }
+        try self.addPoliciesOver(table.name, column);
+        for (self.tables.items) |other| try self.addPoliciesOver(other, null);
+        for (self.views.items) |other| try self.addPoliciesOver(other, null);
     }
 
     /// Adds what names the type that the rows of a table have, such as a function that takes one.
@@ -296,13 +339,13 @@ const Going = struct {
                     try self.addReaders(all_views, view);
                 },
                 else => {
-                    const is_known = for (self.typed.items) |known| {
+                    const is_known = for (self.others.items) |known| {
                         if (std.meta.eql(known, owner)) break true;
                     } else false;
                     const table = owner.tableName();
                     const is_own = table != null and hasName(self.tables.items, table.?);
                     if (is_known or is_own) continue;
-                    try self.typed.append(gpa, owner);
+                    try self.others.append(gpa, owner);
                 },
             }
             try self.reasons.append(gpa, why);
@@ -394,8 +437,8 @@ const Going = struct {
         for (self.views.items) |name| {
             db.catalog.dropView(name) catch |err| return Database.catalogError(err);
         }
-        if (self.typed.items.len > 0) {
-            var others: Dependents = .{ .db = db, .arena = self.arena, .texts = self.typed };
+        if (self.others.items.len > 0) {
+            var others: Dependents = .{ .db = db, .arena = self.arena, .texts = self.others };
             try others.drop();
         }
         for (self.tables.items) |name| {
@@ -487,15 +530,6 @@ const ViewOrder = struct {
         self.found.appendAssumeCapacity(view.*);
     }
 };
-
-/// Triggers and policies name their table, which would lose its rules with another name.
-pub fn checkRules(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
-    const has_rules = db.catalog.hasRules(arena, name) catch |err|
-        return Database.catalogError(err);
-    if (!has_rules) return;
-    const text = "\"{s}\" has a trigger or a policy, drop them first";
-    return db.refuse("2BP01", "", text, .{name});
-}
 
 pub const others_depend = " because other objects depend on ";
 

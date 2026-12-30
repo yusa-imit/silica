@@ -472,6 +472,52 @@ fn isExact(condition: *const Condition, index: *const IndexInfo) bool {
         condition.known[index.columnAt(0)] != null;
 }
 
+/// The values that column `i` of the index can have if `part` is true, without NULL, and their
+/// type. Null if there can be others.
+pub fn valuesFor(
+    condition: *const Condition,
+    index: *const IndexInfo,
+    i: usize,
+    part: *const Expr,
+) EngineError!?struct { list: []const Value, type: cast.Target } {
+    const rule = try ruleOf(condition, index);
+    defer if (rule) |opened| opened.release();
+    if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
+    const indexed: Indexed = .of(condition, index, rule, i);
+    var values: std.ArrayList(Value) = .empty;
+    if (!try indexed.addValues(condition, part, &values)) return null;
+    return .{ .list = values.items, .type = indexed.type };
+}
+
+/// Whether all values that the condition leaves a column are among those that `wanted` allows,
+/// which compares it with constants: `price > 100` leaves none that `price > 0` does not allow.
+pub fn isWithin(condition: *const Condition, wanted: *const Expr) EngineError!bool {
+    const left, const right = switch (wanted.*) {
+        .binary_op => |operation| .{ operation.left, operation.right },
+        .between => |range| .{ range.expr, null },
+        .in_list => |list| .{ list.expr, null },
+        else => return false,
+    };
+    const place = condition.placeOf(left) orelse
+        condition.placeOf(right orelse return false) orelse return false;
+    const column: Indexed = .{
+        .place = place,
+        .expr = null,
+        .type = .ofColumn(&condition.table.columns[place]),
+    };
+    const given = try column.limits(condition);
+    if (given.isNone()) return false;
+    if (wanted.* == .binary_op and wanted.binary_op.op == .not_equal) {
+        const constant = if (condition.placeOf(left) != null) right.? else left;
+        return given.leavesOut(try column.valueOf(condition, constant) orelse return false);
+    }
+    var allowed: Limits = .{};
+    try column.addLimits(condition, wanted, &allowed);
+    // An end that the type of the column does not have is missing there.
+    if (wanted.* == .between and (allowed.low == null or allowed.high == null)) return false;
+    return given.areWithin(&allowed);
+}
+
 /// A column of the table or an expression that an index has the values of.
 const Indexed = struct {
     place: ?u16,
@@ -734,6 +780,56 @@ const Limits = struct {
             if (is_wider or (order == .eq and range.is_included)) return;
         }
         place.* = bound;
+    }
+
+    /// Whether no value within these limits is outside of the others.
+    fn areWithin(self: *const Limits, others: *const Limits) bool {
+        if (self.values) |values| {
+            return for (values) |value| {
+                if (!others.allow(value)) break false;
+            } else true;
+        }
+        if (others.values != null or (others.low == null and others.high == null)) return false;
+        if (others.low) |outer| {
+            const own = self.low orelse return false;
+            const order = own.value.compare(outer.value);
+            const is_in = outer.is_included or !own.is_included;
+            if (order == .lt or (order == .eq and !is_in)) return false;
+        }
+        if (others.high) |outer| {
+            const own = self.high orelse return false;
+            const order = own.value.compare(outer.value);
+            const is_in = outer.is_included or !own.is_included;
+            if (order == .gt or (order == .eq and !is_in)) return false;
+        }
+        return true;
+    }
+
+    /// Whether no row within these limits has this value or NULL.
+    fn leavesOut(self: *const Limits, value: Value) bool {
+        if (self.values) |values| {
+            return for (values) |own| {
+                if (own == .null_value or own.compare(value) == .eq) break false;
+            } else true;
+        }
+        return self.hasNoNull() and !self.allow(value);
+    }
+
+    /// Whether a value is within the limits that a comparison has set.
+    fn allow(self: *const Limits, value: Value) bool {
+        if (value == .null_value or self.isNone()) return false;
+        if (self.values) |values| return for (values) |own| {
+            if (own != .null_value and own.compare(value) == .eq) break true;
+        } else false;
+        if (self.low) |low| {
+            const order = value.compare(low.value);
+            if (order == .lt or (order == .eq and !low.is_included)) return false;
+        }
+        if (self.high) |high| {
+            const order = value.compare(high.value);
+            if (order == .gt or (order == .eq and !high.is_included)) return false;
+        }
+        return true;
     }
 
     /// All entries behind `group` that have such a value next.

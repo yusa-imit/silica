@@ -57,10 +57,6 @@ test "SET ROLE" {
     try session.expect("SELECT current_user", "reader");
     try session.run("COMMIT");
     try session.expect("SELECT current_user", "silica");
-
-    const settings = "a role cannot have settings of its own";
-    try expectRefused(&session, settings, "ALTER ROLE reader SET search_path = app");
-    try expectRefused(&session, settings, "ALTER ROLE reader IN DATABASE x RESET ALL");
 }
 
 test "GRANT ON DATABASE takes any name" {

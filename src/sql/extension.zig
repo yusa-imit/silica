@@ -50,8 +50,14 @@ const Entry = struct { []const u8, Function };
 /// In the order of their names.
 pub const all = [_]Extension{
     .{
-        // A GiST index of numbers has the entries of a B+Tree, so there is nothing to add but the
-        // names of the operator classes.
+        // An index of numbers needs nothing more than one of texts, so there is nothing to add but
+        // the names of the operator classes.
+        .name = system_operators.btree_gin,
+        .version = "1.3",
+        .description = "support for indexing common datatypes in GIN",
+    },
+    .{
+        // As with `btree_gin`.
         .name = system_operators.btree_gist,
         .version = "1.7",
         .description = "support for indexing common datatypes in GiST",
@@ -427,8 +433,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has btree_gist, citext, pg_trgm, pgcrypto, unaccent and " ++
-            "uuid-ossp, and PL/pgSQL without one.";
+        const others = "Silica has btree_gin, btree_gist, citext, pg_trgm, pgcrypto, " ++
+            "unaccent and uuid-ossp, and PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };

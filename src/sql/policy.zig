@@ -498,7 +498,7 @@ pub const PolicyOp = struct {
         if (db.policy_depth == depth_max) {
             const text = "infinite recursion detected in policy for relation \"{s}\"";
             const name = schema.ownName(self.scan.named());
-            return reason.give(error.UnsupportedExpression, "42P17", text, .{name});
+            return reason.give(error.FunctionFailed, "42P17", text, .{name});
         }
         db.policy_depth += 1;
         defer db.policy_depth -= 1;

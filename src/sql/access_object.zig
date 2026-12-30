@@ -91,7 +91,10 @@ pub fn check(db: *Database, arena: Allocator, stmt: *const ast.Stmt) EngineError
         .vacuum, .analyze, .lock => {},
         .select, .insert, .update, .delete, .merge, .explain, .execute, .call => {},
         .declare_cursor, .fetch, .close_cursor, .prepare, .deallocate => {},
-        .create_role, .alter_role, .drop_role, .grant_role, .owned, .default_privileges => {
+        .create_role, .alter_role, .drop_role, .grant_role => {
+            try access_role.check(db, arena, &asker, stmt);
+        },
+        .owned, .default_privileges, .stored_setting => {
             try access_role.check(db, arena, &asker, stmt);
         },
         .grant => {},
