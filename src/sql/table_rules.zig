@@ -210,24 +210,36 @@ pub fn typedDefault(
         return db.typingError(err);
     // A user's function can do anything, such as add rows. It must not run before there is a row.
     if (rewrite.any(OwnCall{ .db = db }, *const ast.Expr, expr)) {
-        const own_type = typing.typeIn(arena, db.typeSource(), expr, &no_table) catch |err|
-            return db.typingError(err);
-        if (cast.isAssignable(own_type, .ofColumn(column))) return expr;
-        const text = "column \"{s}\" is of type {f} but default expression is of type {f}";
-        const wanted: cast_failure.TypeName = .{ .target = .ofColumn(column) };
-        const own: cast_failure.TypeName = .{ .target = own_type };
-        const args = .{ column.name, wanted, own };
-        return db.fail(error.TypeMismatch, "", text, args);
+        try checkDefaultType(db, arena, column, expr);
+        return expr;
     }
     db.sequences.is_trial = true;
     defer db.sequences.is_trial = false;
     const value = db.columnValueOf(gpa, column, expr, &Database.no_columns) catch |err| {
+        if (err == error.TypeMismatch) try checkDefaultType(db, arena, column, expr);
         if (err != error.ExecutionError) return err;
         const text = "the DEFAULT of column \"{s}\" has no value without a row";
         return db.refuse("0A000", column.name, text, .{column.name});
     };
     value.free(gpa);
     return expr;
+}
+
+/// Refuses a DEFAULT whose type has no conversion to that of the column.
+fn checkDefaultType(
+    db: *Database,
+    arena: *ast.AstArena,
+    column: *const ColumnInfo,
+    expr: *const ast.Expr,
+) EngineError!void {
+    const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
+    const own_type = typing.typeIn(arena, db.typeSource(), expr, &no_table) catch |err|
+        return db.typingError(err);
+    if (cast.isAssignable(own_type, .ofColumn(column))) return;
+    const text = "column \"{s}\" is of type {f} but default expression is of type {f}";
+    const wanted: cast_failure.TypeName = .{ .target = .ofColumn(column) };
+    const own: cast_failure.TypeName = .{ .target = own_type };
+    return db.fail(error.TypeMismatch, "", text, .{ column.name, wanted, own });
 }
 
 /// There is no row yet that the expression of a DEFAULT could read.

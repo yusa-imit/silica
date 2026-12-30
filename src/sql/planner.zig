@@ -89,7 +89,7 @@ pub const ValueType = enum {
             .tsquery => .tsquery,
             .@"enum" => .@"enum",
             .record => .record,
-            .untyped => .text, // default untyped to text
+            .untyped => .null_type,
         };
     }
 
@@ -2459,7 +2459,7 @@ test "ValueType.fromColumnType" {
     try testing.expectEqual(ValueType.text, ValueType.fromColumnType(.text));
     try testing.expectEqual(ValueType.blob, ValueType.fromColumnType(.blob));
     try testing.expectEqual(ValueType.boolean, ValueType.fromColumnType(.boolean));
-    try testing.expectEqual(ValueType.text, ValueType.fromColumnType(.untyped));
+    try testing.expectEqual(ValueType.null_type, ValueType.fromColumnType(.untyped));
 }
 
 test "ValueType.toColumnType" {
@@ -2478,8 +2478,8 @@ test "ValueType fromColumnType and toColumnType roundtrip" {
     try testing.expectEqual(ColumnType.text, ValueType.fromColumnType(.text).toColumnType());
     try testing.expectEqual(ColumnType.blob, ValueType.fromColumnType(.blob).toColumnType());
     try testing.expectEqual(ColumnType.boolean, ValueType.fromColumnType(.boolean).toColumnType());
-    // untyped -> text -> text (not a round-trip back to untyped, by design)
-    try testing.expectEqual(ColumnType.text, ValueType.fromColumnType(.untyped).toColumnType());
+    // What has no type yet does not become a text on the way.
+    try testing.expectEqual(ColumnType.untyped, ValueType.fromColumnType(.untyped).toColumnType());
 }
 
 test "aggFuncFromName" {

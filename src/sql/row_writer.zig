@@ -127,6 +127,7 @@ pub const RowWriter = struct {
         try db.completeRow(gpa, target, values);
         const turn = self.nextTurn();
         const header = try db.newRowHeader();
+        try db.checkViews(gpa, target, values, &.{ .key = old.key, .header = header });
         try self.updates.append(gpa, .{
             .key = old.key,
             .old_data = old.data,

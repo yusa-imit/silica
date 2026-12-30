@@ -499,7 +499,8 @@ pub const Dependents = struct {
             .index => |of| .{ .table = of.table },
             .partition_key => |of| .{ .table = of.table },
             .trigger => |trigger| .{ .table = trigger.table, .row_names = &.{ "new", "old" } },
-            .view, .materialized_view, .function, .domain_default, .domain_check => null,
+            .view, .view_default, .materialized_view => null,
+            .function, .domain_default, .domain_check => null,
         };
     }
 
@@ -645,7 +646,7 @@ pub const Dependents = struct {
                 const stmt: ast.DropStmt = .{ .names = names, .if_exists = true, .cascade = true };
                 try relation.drop(db, self.arena, .table, &stmt);
             },
-            .default, .domain_check, .domain_default => {
+            .default, .view_default, .domain_check, .domain_default => {
                 stored_text.replace(&db.catalog, gpa, owner, "") catch |err|
                     return Database.catalogError(err);
             },

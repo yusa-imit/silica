@@ -29,7 +29,7 @@ test "parameters take the types of the columns beside them" {
     );
 }
 
-test "a view takes another name, but no tables beside it" {
+test "a view takes another name and tables beside it" {
     var session = try Session.init(&.{
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, kind TEXT)",
         "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')",
@@ -40,16 +40,18 @@ test "a view takes another name, but no tables beside it" {
         "UPDATE v AS w SET a = w.twice + 1 WHERE w.k > 0 RETURNING w.*",
         "1|42|21",
     );
-    for ([_][]const u8{
-        "UPDATE v SET a = 1 FROM t WHERE t.id = v.k",
-        "DELETE FROM v USING t WHERE t.id = v.k",
-    }) |sql| try session.expectError(error.ViewNotUpdatable, sql);
-    try session.expect("SELECT a FROM t ORDER BY id", "21;20");
+    try session.expect(
+        "UPDATE v SET a = t.a + 1 FROM t WHERE t.id = v.k RETURNING v.a, t.a",
+        "22|21",
+    );
+    try session.expect("SELECT a FROM t ORDER BY id", "22;20");
     // A view can stand beside the table.
     try session.expect(
         "UPDATE t SET a = twice FROM v WHERE v.k = t.id RETURNING t.id, t.a",
-        "1|42",
+        "1|44",
     );
+    try session.expect("DELETE FROM v USING t WHERE t.id = v.k RETURNING k, kind", "1|x");
+    try session.expect("SELECT id FROM t", "2");
 }
 
 test "UPDATE reads other tables in FROM" {

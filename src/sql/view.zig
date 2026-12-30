@@ -6,20 +6,24 @@ const assert = std.debug.assert;
 const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const ColumnInfo = @import("catalog.zig").ColumnInfo;
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const default_privilege = @import("default_privilege.zig");
 const dump = @import("dump.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
+const instead_of = @import("instead_of.zig");
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
+const rewrite = @import("rewrite.zig");
 const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const stored_time = @import("stored_time.zig");
 const system_catalog = @import("system_catalog.zig");
+const table_rules = @import("table_rules.zig");
 const temporary = @import("temporary.zig");
 const typing = @import("typing.zig");
 const view_text = @import("view_text.zig");
@@ -144,9 +148,46 @@ pub fn alter(
             },
             .rename_column => |*names| try renameColumn(db, arena, stmt.table_name, names),
             .set_view_options => |*change| try setOptions(db, stmt.table_name, change),
+            .alter_column => |*change| switch (change.action) {
+                .set_default => |*default| {
+                    try setDefault(db, arena, stmt.table_name, change.col_name, default);
+                },
+                .drop_default => {
+                    try setDefault(db, arena, stmt.table_name, change.col_name, null);
+                },
+                else => {},
+            },
             else => {},
         }
     }
+}
+
+/// What an INSERT through the view gives a column that it does not name. Without one, the column
+/// has the default of what the view reads.
+fn setDefault(
+    db: *Database,
+    arena: *ast.AstArena,
+    view: []const u8,
+    name: []const u8,
+    default: ?*const ast.SqlExpr,
+) EngineError!void {
+    const column = for (try instead_of.typesOf(db, arena, view)) |*column| {
+        if (std.ascii.eqlIgnoreCase(column.name, name)) break column;
+    } else return db.noColumn(view, name);
+    const sql = if (default) |given| sql: {
+        const own: ColumnInfo = .{
+            .name = column.name,
+            .column_type = column.type.column_type,
+            .flags = .{},
+            .modifier = column.type.modifier,
+        };
+        _ = try table_rules.typedDefault(db, arena, &own, given.expr);
+        // As in PostgreSQL, NULL is no default.
+        if (rewrite.bare(given.expr).* == .null_literal) break :sql "";
+        break :sql try stored_time.settledExpr(db, arena, &.{}, given.sql, column.type);
+    } else "";
+    db.catalog.setViewDefault(view, column.name, sql) catch |err|
+        return Database.catalogError(err);
 }
 
 fn setOptions(db: *Database, name: []const u8, change: *const ast.ViewChange) EngineError!void {

@@ -164,6 +164,7 @@ pub const alter_table = @import("sql/alter_table.zig");
 pub const array_entries = @import("sql/array_entries.zig");
 pub const domain = @import("sql/domain.zig");
 pub const domain_test = @import("sql/domain_test.zig");
+pub const uuid_function_test = @import("sql/uuid_function_test.zig");
 pub const privilege_test = @import("sql/privilege_test.zig");
 pub const partition_test = @import("sql/partition_test.zig");
 pub const composite = @import("sql/composite.zig");

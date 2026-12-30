@@ -183,9 +183,11 @@ pub fn checkAction(
         },
         .alter_column => |*change| switch (change.action) {
             .no_change => return,
+            .set_default, .drop_default => if (kind == .view) return else switch (change.action) {
+                .set_default => "ALTER COLUMN ... SET DEFAULT",
+                else => "ALTER COLUMN ... DROP DEFAULT",
+            },
             .set_type => "ALTER COLUMN ... SET DATA TYPE",
-            .set_default => "ALTER COLUMN ... SET DEFAULT",
-            .drop_default => "ALTER COLUMN ... DROP DEFAULT",
             .set_not_null => "ALTER COLUMN ... SET NOT NULL",
             .drop_not_null => "ALTER COLUMN ... DROP NOT NULL",
             .drop_expression => "ALTER COLUMN ... DROP EXPRESSION",

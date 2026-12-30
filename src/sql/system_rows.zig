@@ -500,10 +500,18 @@ const Rows = struct {
                     try self.addAttribute(relation.number, number, name, .ofColumn(column), .{});
                 }
             },
-            .view => |view| for (view.columns, 1..) |*column, number| {
-                try self.addAttribute(relation.number, number, column.name, column.type, .{
-                    .privileges = try self.privilegesOf(.column, relation.name, column.name),
-                });
+            .view => |view| {
+                const defaults =
+                    try self.snapshot.catalog.viewDefaults(self.arena, relation.name);
+                for (view.columns, 1..) |*column, number| {
+                    const has_default = for (defaults) |default| {
+                        if (std.mem.eql(u8, default.name, column.name)) break true;
+                    } else false;
+                    try self.addAttribute(relation.number, number, column.name, column.type, .{
+                        .has_default = has_default,
+                        .privileges = try self.privilegesOf(.column, relation.name, column.name),
+                    });
+                }
             },
             .sequence => {
                 const number = relation.number;
@@ -578,6 +586,7 @@ const Rows = struct {
 
     fn addDefaults(self: *Rows) !void {
         for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind == .view) try self.addViewDefaults(relation);
             if (relation.kind != .table) continue;
             const table = relation.kind.table;
             for (table.columns, 1..) |*column, number| {
@@ -588,6 +597,20 @@ const Rows = struct {
                     .adrelid = relation.number,
                     .adnum = number,
                     .adbin = text,
+                });
+            }
+        }
+    }
+
+    fn addViewDefaults(self: *Rows, view: *const Relation) !void {
+        for (try self.snapshot.catalog.viewDefaults(self.arena, view.name)) |default| {
+            for (view.kind.view.columns, 1..) |*column, number| {
+                if (!std.mem.eql(u8, column.name, default.name)) continue;
+                try self.add(.pg_attrdef, .{
+                    .oid = try self.snapshot.numberFor("default", view.name, column.name),
+                    .adrelid = view.number,
+                    .adnum = number,
+                    .adbin = try system_text.defaultText(self.snapshot, default.value, column.type),
                 });
             }
         }

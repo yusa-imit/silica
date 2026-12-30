@@ -898,6 +898,11 @@ pub const Tokenizer = struct {
             'e', 'E' => if (std.mem.startsWith(u8, self.source[start + 1 ..], "'")) {
                 return self.scanEscapeString();
             },
+            // The SQL standard has it for texts in a national character set. All are UTF-8 here.
+            'n', 'N' => if (std.mem.startsWith(u8, self.source[start + 1 ..], "'")) {
+                self.pos += 1;
+                return self.scanString();
+            },
             '"' => return self.scanQuotedIdentifier(),
             else => {},
         }

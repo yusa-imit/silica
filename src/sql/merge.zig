@@ -177,7 +177,7 @@ pub const Merge = struct {
             name.* = assignment.column;
             value.* = .{ .expr = assignment.value, .alias = assignment.column };
         }
-        const columns = try self.db.assignedColumns(gpa, self.target, names);
+        const columns = try self.db.assignedColumns(gpa, self.target, names, .update);
         for (columns, assignments) |index, assignment| {
             try sequence.checkAssigned(self.db, &self.target.table, index, assignment.value);
         }

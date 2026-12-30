@@ -201,7 +201,9 @@ const List = struct {
         const snapshot = self.snapshot;
         const object = try self.objectOf(&text.owner) orelse return;
         switch (text.owner) {
-            .default, .generated => |of| try self.addPartOf(object, of.table, of.name),
+            .default, .generated, .view_default => |of| {
+                try self.addPartOf(object, of.table, of.name);
+            },
             .policy => |of| try self.addPartOf(object, of.table, null),
             else => {},
         }
@@ -268,7 +270,7 @@ const List = struct {
     fn objectOf(self: *List, owner: *const stored_text.Owner) !?Object {
         const snapshot = self.snapshot;
         return switch (owner.*) {
-            .default, .generated => |of| .{
+            .default, .generated, .view_default => |of| .{
                 .class = .pg_attrdef,
                 .number = try snapshot.numberFor("default", of.table, of.name),
             },

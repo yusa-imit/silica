@@ -13,6 +13,7 @@ const domain_type = @import("domain_type.zig");
 const dump = @import("dump.zig");
 const EngineError = @import("engine.zig").EngineError;
 const Expr = ast.Expr;
+const instead_of = @import("instead_of.zig");
 const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
 const text_style = @import("text_style.zig");
@@ -90,6 +91,18 @@ fn findValues(
             const table = domain_type.tableOf(&columns);
             var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
             if (text.owner == .domain_default) typed = try castTo(arena, typed, base, finder.how);
+            _ = rewrite.any(finder, *const Expr, typed);
+        },
+        .view_default => |of| {
+            var typed = try db.typedRowExpr(arena, &.{
+                .name = "",
+                .columns = &.{},
+                .constraints = &.{},
+            }, &.{}, parsed.root.expr);
+            for (try instead_of.typesOf(db, arena, of.table)) |*column| {
+                if (!std.mem.eql(u8, column.name, of.name)) continue;
+                typed = try castTo(arena, typed, column.type, finder.how);
+            }
             _ = rewrite.any(finder, *const Expr, typed);
         },
         inline .default, .generated, .check, .index => |of| {

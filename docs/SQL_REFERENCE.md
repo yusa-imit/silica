@@ -1718,6 +1718,7 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 |---------|---|
 | `'it''s'` | A text. A backslash is a backslash. It can go on in the next line, in quotes of its own |
 | `E'one\ntwo'` | A text with escapes: `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'`, the bytes `\101` and `\x41`, and the characters `\u0041` and `\U0001F600` |
+| `N'text'` | The same as `'text'` |
 | `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
 | `42`, `1_000_000`, `0x1F`, `0o17`, `0b101` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
 | `1.5`, `.5`, `1e3` | A NUMERIC |
@@ -2867,7 +2868,10 @@ the session that is changing something, and fails in a transaction that is READ 
 | `version()` | Database version | `version()` → 'Silica 0.3.0' |
 | `current_user` | Current username | `current_user` → 'postgres' |
 | `current_database()` | Current database | `current_database()` → 'mydb' |
-| `gen_random_uuid()` | Generate UUID | `gen_random_uuid()` → 'a0eebc99-...' |
+| `gen_random_uuid()`, `uuidv4()` | A random UUID | `gen_random_uuid()` → 'a0eebc99-...' |
+| `uuidv7([shift])` | A UUID that begins with the time, so that new keys go to the end of an index | `uuidv7()` → '019b6f1c-...' |
+| `uuid_extract_timestamp(uuid)` | The time in a UUID of the version 1 or 7 | `uuid_extract_timestamp(uuidv7())` → 2026-12-30 ... |
+| `uuid_extract_version(uuid)` | The version of a UUID | `uuid_extract_version(uuidv7())` → 7 |
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
 | `pg_backend_pid()` | The number of the session, as in `pg_locks`, for [stopping its statement](#stopping-a-statement) | `pg_backend_pid()` → 3 |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
@@ -3041,6 +3045,7 @@ CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] [WITH (option [= value] 
 ALTER VIEW [IF EXISTS] view_name { SET (option [= value] [, ...]) | RESET (option [, ...]) };
 ALTER VIEW [IF EXISTS] view_name RENAME TO new_name;
 ALTER VIEW [IF EXISTS] view_name RENAME [COLUMN] old_name TO new_name;
+ALTER VIEW [IF EXISTS] view_name ALTER [COLUMN] column_name { SET DEFAULT expression | DROP DEFAULT };
 ALTER VIEW [IF EXISTS] view_name SET SCHEMA schema_name;
 ```
 
@@ -3071,8 +3076,24 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 
 `INSERT`, `UPDATE`, `DELETE` and `COPY FROM` take a view that reads one table, without `WITH`, `DISTINCT`, `GROUP BY`,
 `HAVING`, `LIMIT`, `OFFSET`, `UNION` and the like, and without aggregates, window functions and functions that give
-several rows in its columns. They change the table. A column of the view that is computed can only be read, and a view
-over another view changes nothing. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not take such a view.
+several rows in its columns. They change the table. The view can also read another view of this kind. `MERGE` does not
+take a view, as in PostgreSQL 16.
+
+- A column of the view that is computed can only be read.
+- `UPDATE` and `DELETE` find only the rows that the view shows. An `INSERT` can write a row that the view does not show,
+  unless it has `WITH CHECK OPTION`. `LOCAL` asks for the condition of the view itself, and `CASCADED`, which is the
+  usual one, also for those of the views that it reads.
+- `INSERT ... ON CONFLICT DO UPDATE` is an error if the row that is there is none that the view shows.
+- A column that an `INSERT` does not name gets the default that `ALTER VIEW` has given the column of the view, and
+  otherwise that of the column behind it.
+- Whoever owns a view needs the privileges for what it reads, and the user of the statement only those for the view.
+
+```sql
+CREATE VIEW published AS
+SELECT id, user_id, title, status FROM posts WHERE status = 'published' WITH CHECK OPTION;
+ALTER VIEW published ALTER COLUMN status SET DEFAULT 'published';
+INSERT INTO published (id, user_id, title) VALUES (100, 1, 'Right away');
+```
 
 For any other view, and for what should happen instead, there are
 [INSTEAD OF triggers](#triggers-that-do-the-work-of-a-statement).
@@ -3276,6 +3297,7 @@ UPDATE members SET team = 'red' WHERE name = 'Ann' RETURNING *;
 - `UPDATE ... FROM`, `DELETE ... USING` and `COPY FROM` take the view too. `MERGE` does not, and `ON CONFLICT` can only
   be `DO NOTHING` without columns.
 - Such a trigger has no `WHEN` and no `UPDATE OF`. Who changes the view needs only the privilege for the view.
+- A view that reads one with such a trigger cannot be changed itself, unless it has a trigger of its own.
 
 #### Changing a trigger
 

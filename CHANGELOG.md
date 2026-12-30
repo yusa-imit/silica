@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Writing through a view on top of a view.** `INSERT`, `UPDATE` and `DELETE` go down to the table, with the
+  conditions, the check options and the owner of each view on the way. They were errors.
+- `UPDATE view SET ... FROM ...` and `DELETE FROM view USING ...`.
+- `ALTER VIEW ... ALTER COLUMN ... SET DEFAULT`, for what an INSERT through the view gives the column.
+- `INSERT INTO view ... ON CONFLICT (column)` with the columns of the view.
+- **`uuidv7()`**, whose values come in the order of their time, so that the index of a key stays small and fast. Also
+  `uuidv4()`, `uuid_extract_timestamp` and `uuid_extract_version`, which are new in PostgreSQL 17 and 18.
+- `N'text'` for `'text'`, as SQL Server and many schemas write it.
 - **EXPLAIN and SHOW in PL/pgSQL**: `EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan`, `FOR line IN EXPLAIN ...`,
   `RETURN QUERY EXPLAIN ...` and `SHOW work_mem INTO text`. Functions that estimate the number of rows of a query from
   its plan need the first one.
@@ -439,6 +447,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- A computed column of a view, read through another view, was a text for the statement around it: `WHERE total > 20` was
+  the error `operator does not exist: text > integer`.
+- `INSERT ... ON CONFLICT DO UPDATE` through a view is an error if the row that is there is none that the view shows, as
+  in the newest releases of PostgreSQL.
+- An `INSERT ... ON CONFLICT` through a view with a check option looks at the row only if it writes it, and the error of
+  a unique index comes before that of the check option.
 - **EXPLAIN ANALYZE of a query with a function that writes** ended the whole server.
 - `string_agg` of a BYTEA gave the text `\xff\xaa` and not the bytes `\xffaa`.
 - The errors of `format` say what is wrong: `too few arguments for format()` and not
@@ -579,6 +593,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an array that is NULL gave NULL, and not `{1}`.
 - **`a JOIN b ON lower(a.name) = lower(b.name)` compared every pair of rows**, as did all joins on something else
   than plain columns, such as `a.id::text = b.ref` or `a.day = b.at::date`. Two tables with 100,000 rows took hours.
+- `FROM a, b WHERE b.id = a.id + 1`, and an `UPDATE ... FROM` with such a condition, compared every pair of rows. An
+  equality of values that are computed and can fail finds the rows by an index or a hash now, too.
 - **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
   table. A join of 50,000 rows with 1,000 took 21 seconds, and takes 0.02 now, as with JOIN ... ON. Each part of
   WHERE goes to the first table or join that has what it reads, and tables that equal columns tie together are
