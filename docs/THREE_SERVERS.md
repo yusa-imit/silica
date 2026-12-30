@@ -49,8 +49,8 @@ psql "host=10.0.0.1,10.0.0.2,10.0.0.3 port=5433 target_session_attrs=read-write"
   roles, and then start one server after the other with `--auth scram-sha-256`.
 - **A large transaction needs room on all servers.** What one has changed goes to the others in parts, and
   each server keeps the parts in `app.db-raft` until the last one is there. No other change is committed
-  meanwhile, so copy much data in several transactions if others are to write. After one that has changed
-  hundreds of megabytes, a server can be busy for longer than `--raft-timeout`, and another one leads then.
+  meanwhile, so copy much data in several transactions if others are to write. One that changes gigabytes can
+  keep a server busy for longer than `--raft-timeout`, and another one leads then.
 - **A commit waits for two disks and the network, and a read for the network**, as the table shows. In a group there
   is one commit at a time, so more clients do not make more commits. Put what belongs together into one transaction.
 - **Settings** are those of each server. Give all of them the same `silica.conf`.

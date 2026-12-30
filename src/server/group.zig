@@ -150,6 +150,8 @@ pub const Group = struct {
     tasks: Io.Group = .init,
     /// The log or the database has failed, so the server has to end.
     failure: std.atomic.Value(bool) = .init(false),
+    /// Set by a commit after which `writeBack` has something to do.
+    log_is_long: Io.Event = .unset,
 
     /// Held during `sync`, which the host and `tidyUp` call.
     syncing: Io.Mutex = .init,
@@ -419,6 +421,7 @@ pub const Group = struct {
         try self.tasks.concurrent(io, run, .{self});
         try self.tasks.concurrent(io, followLeadership, .{self});
         try self.tasks.concurrent(io, tidyUp, .{self});
+        try self.tasks.concurrent(io, writeBack, .{self});
         try self.transport.start(&self.listener, self.host.receiver());
     }
 
@@ -833,6 +836,16 @@ pub const Group = struct {
         }
     }
 
+    /// Moves what the log of the database has into its file. A commit does not do that itself here,
+    /// as the whole group waits for it, and a leader that is busy for long is taken for gone.
+    fn writeBack(self: *Group) Io.Cancelable!void {
+        while (true) {
+            try self.log_is_long.wait(self.io);
+            self.log_is_long.reset();
+            self.storage.store.write_back_log(self.io);
+        }
+    }
+
     /// Goes by what the database says now. Precondition: `mutex` held.
     fn followServers(self: *Group) !void {
         var pages: Pages = .ofStore(self.gpa, self.io, &self.storage.store);
@@ -984,6 +997,7 @@ pub const Group = struct {
         self.committed = at;
         self.has = at;
         self.parts.noteCommit();
+        if (self.storage.store.is_write_back_due()) self.log_is_long.set(self.io);
         self.followServers() catch |err| {
             log.err("could not follow a change of the servers: {t}", .{err});
             return error.StateMachineFailed;
@@ -1142,6 +1156,7 @@ fn testGroup(storage: *Storage, dir: Io.Dir) !Group {
     group.term_over = .zero;
     group.pending = null;
     group.is_following = false;
+    group.log_is_long = .unset;
     group.committed = try Group.readPosition(io, storage);
     group.parts = try .open(group.gpa, io, dir, true, group.committed);
     group.has = group.parts.position() orelse group.committed;
@@ -1271,6 +1286,50 @@ const TestLeader = struct {
         try Group.commitWith(io, &transaction, self.at);
     }
 };
+
+test "a commit of the group leaves its log to another task" {
+    const io = std.testing.io;
+    var leader: TestLeader = try .init(5);
+    defer leader.deinit();
+    for (0..40) |_| try leader.commit(3, false, false);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined; // SAFETY: `realPath` writes it.
+    const root = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    const path = try Io.Dir.path.join(std.testing.allocator, &.{ root, "app.db" });
+    defer std.testing.allocator.free(path);
+    var database: silica.engine.Database = try .open(io, std.testing.allocator, path, .{
+        .is_of_group = true,
+        .write_back_pages = 16,
+    });
+    defer database.close();
+    const store = &database.storage.store;
+    var group = try testGroup(database.storage, tmp.dir);
+    defer group.parts.close();
+    var task: ?Io.Future(Io.Cancelable!void) = null;
+    defer if (task) |*future| future.cancel(io) catch {};
+
+    for (leader.records.items, 0..) |record, number| {
+        const write_backs = store.stats.write_backs;
+        Group.enter(&group);
+        defer Group.leave(&group);
+        try Group.apply(&group, record.bytes, record.at);
+        if (task != null) continue;
+        try std.testing.expectEqual(write_backs, store.stats.write_backs);
+        // By now the log is long, and nobody has done anything about it.
+        if (number < 20) continue;
+        try std.testing.expect(group.log_is_long.isSet());
+        task = try io.concurrent(Group.writeBack, .{&group});
+    }
+    while (store.is_write_back_due() or group.log_is_long.isSet())
+        try io.sleep(.fromMilliseconds(1), .awake);
+    const result = task.?.cancel(io);
+    task = null;
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expect(store.stats.write_backs >= 1);
+    try std.testing.expectEqual(null, store.stats.write_back_error);
+}
 
 /// The bytes of the whole database.
 fn testCopy(arena: Allocator, storage: *Storage) ![]const u8 {
