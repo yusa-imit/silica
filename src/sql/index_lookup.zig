@@ -15,6 +15,7 @@ const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const Row = executor.Row;
 const Value = executor.Value;
+const index_search = @import("index_search.zig");
 const rewrite = @import("rewrite.zig");
 const time_zone = @import("time_zone.zig");
 const stability = @import("stability.zig");
@@ -274,26 +275,27 @@ pub const Condition = struct {
         return .{ .columns = names, .values = values, .allocator = gpa, .outer = outer };
     }
 
-    /// The type of `expr` if the index has lists of its values for all rows that the condition
-    /// wants.
-    pub fn listedType(
+    /// The type of `expr` if it is the column `i` of the index, and the index has all rows that the
+    /// condition wants.
+    pub fn typeIn(
         self: *const Condition,
         index: *const IndexInfo,
+        i: usize,
         expr: *const Expr,
     ) EngineError!?cast.Target {
         if (index.isPlain()) {
             const place = self.placeOf(expr) orelse return null;
-            if (place != index.columnAt(0)) return null;
+            if (place != index.columnAt(i)) return null;
             return .ofColumn(&self.table.columns[place]);
         }
         const rule = try self.db.index_rules.of(self.db, self.table, index);
         defer rule.release();
         if (!try self.impliesAll(rule.condition)) return null;
-        if (rule.expressions[0]) |typed| {
+        if (rule.expressions[i]) |typed| {
             return if (self.same(typed.expr, expr)) typed.type else null;
         }
         const place = self.placeOf(expr) orelse return null;
-        return if (place == index.columnAt(0)) .ofColumn(&self.table.columns[place]) else null;
+        return if (place == index.columnAt(i)) .ofColumn(&self.table.columns[place]) else null;
     }
 
     // ── What follows from the condition ──
@@ -337,7 +339,7 @@ pub const Condition = struct {
             if (try self.impliesAll(wanted.binary_op.left)) return true;
             if (try self.impliesAll(wanted.binary_op.right)) return true;
         }
-        return self.isTrueForKnown(wanted);
+        return try self.isTrueForKnown(wanted) or try index_search.isWithin(self, wanted);
     }
 
     /// Whether a part of the condition is not true for a row where `indexed` is NULL.

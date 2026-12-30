@@ -7,6 +7,7 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const gin_index = @import("../storage/gin_index.zig");
 const index_rule = @import("index_rule.zig");
+const list_entries = @import("list_entries.zig");
 const stored_row = @import("stored_row.zig");
 const range_entries = @import("range_entries.zig");
 const table_index = @import("table_index.zig");
@@ -51,7 +52,7 @@ pub fn expectIndexesMatchTable(db: *Database, table_name: []const u8) !u32 {
                 continue;
             }
             entry_count += 1;
-            try expectIndexPointsAt(db, index, indexed, entry.key);
+            try expectIndexPointsAt(db, &table, index, indexed, entry.key);
         }
         if (index.entries() != .lists) {
             try std.testing.expectEqual(entry_count, try countEntries(db, index.root_page_id));
@@ -77,20 +78,20 @@ pub fn countEntries(db: *Database, root_page_id: u32) !u32 {
 /// `row_key`.
 pub fn expectIndexPointsAt(
     db: *Database,
+    table: *const catalog.TableInfo,
     index: *const catalog.IndexInfo,
     values: []const executor.Value,
     row_key: []const u8,
 ) !void {
-    if (index.gin_opclass != .none) {
-        if (values[0] == .null_value) return; // It has no elements.
+    if (index.entries() == .lists) {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
-        const value = try executor.serializeValueBytes(arena.allocator(), values[0]);
-        const class = engine.ginOpClassImpl(index.gin_opclass);
-        const elements = try class.extractValue(arena.allocator(), value);
+        const elements =
+            try list_entries.elementsOf(db, arena.allocator(), table, index, values);
         const wanted = try gin_index.Wanted.allOf(arena.allocator(), elements) orelse return;
-        var gin: gin_index.GIN = .init(allocator, db.pages, index.root_page_id, class);
-        const found = try gin.find(wanted);
+        const search: gin_index.Search =
+            .{ .index = .{ .root_page_id = index.root_page_id, .wanted = wanted } };
+        const found = try gin_index.findRows(allocator, db.pages, search);
         defer allocator.free(found);
         for (found) |*row| if (std.mem.eql(u8, row, row_key)) return;
         return error.TestIndexEntryMissing;

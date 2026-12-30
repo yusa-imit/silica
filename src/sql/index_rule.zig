@@ -297,10 +297,8 @@ pub fn checkForParts(
         "ASC/DESC options"
     else if (has_nulls)
         "NULLS FIRST/LAST options"
-    else if (stmt.columns.len > 1 and class != .range_ops) {
-        const text = "a GIN index of more than one column is not supported";
-        return db.refuse("0A000", "", text, .{});
-    } else return;
+    else
+        return;
     const text = "access method \"{t}\" does not support {s}";
     return db.refuse("0A000", "", text, .{ method, what });
 }

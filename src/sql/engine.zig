@@ -107,6 +107,7 @@ const explain_statement = @import("explain_statement.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
+const list_entries = @import("list_entries.zig");
 const list_search = @import("list_search.zig");
 const index_join = @import("index_join.zig");
 const join_key = @import("join_key.zig");
@@ -247,7 +248,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => search_entries.class,
         .trgm_ops => trigram.class,
-        .none, .range_ops => unreachable,
+        .none, .range_ops, .several_ops => unreachable,
     };
 }
 
@@ -6746,10 +6747,13 @@ pub const Database = struct {
         switch (idx.entries()) {
             .rows => {},
             .lists => {
-                // NULL contains nothing that the index could list.
-                if (values[0] == .null_value) return;
                 try self.renewList(table_info, idx);
-                return self.changeList(.insert, idx, values[0], row_key[0..8]);
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                defer arena.deinit();
+                const own = arena.allocator();
+                const elements = try list_entries.elementsOf(self, own, table_info, idx, values);
+                const root = idx.root_page_id;
+                return gin_index_mod.insertRow(self.pages, root, elements, row_key[0..8]);
             },
             .ranges => {
                 var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -6920,26 +6924,6 @@ pub const Database = struct {
         return index_entry_mod.encodeIndexEntry(self.allocator, row_key, header, values);
     }
 
-    /// Add a row to an index that lists what is in the values, or remove it.
-    fn changeList(
-        self: *Database,
-        change: enum { insert, delete },
-        idx: *const catalog_mod.IndexInfo,
-        val: Value,
-        row_key: *const gin_index_mod.RowKey,
-    ) !void {
-        assert(idx.entries() == .lists);
-        const bytes = try executor_mod.serializeValueBytes(self.allocator, val);
-        defer self.allocator.free(bytes);
-        const implementation = ginOpClassImpl(idx.gin_opclass);
-        var gin: gin_index_mod.GIN =
-            .init(self.allocator, self.pages, idx.root_page_id, implementation);
-        switch (change) {
-            .insert => try gin.insert(bytes, row_key),
-            .delete => try gin.delete(bytes, row_key),
-        }
-    }
-
     /// Build a GIN index again if it still has the form of Silica 2.0.
     fn renewList(
         self: *Database,
@@ -6984,9 +6968,10 @@ pub const Database = struct {
         switch (idx.entries()) {
             .rows => {},
             .lists => {
-                if (values[0] == .null_value) return;
                 try self.renewList(table_info, idx);
-                return self.changeList(.delete, idx, values[0], row_key[0..8]);
+                const elements = try list_entries.elementsOf(self, gpa, table_info, idx, values);
+                const root = idx.root_page_id;
+                return gin_index_mod.deleteRow(self.pages, root, elements, row_key[0..8]);
             },
             .ranges => {
                 const keys = try range_entries.keysFor(self, gpa, table_info, idx, values);
@@ -25780,7 +25765,14 @@ test "REINDEX skips the row that a rejected INSERT left behind" {
     }
     const mail_index = table_info.findIndex("mail").?;
     const values = [_]Value{.{ .text = "a@x" }};
-    try index_check.expectIndexPointsAt(&fixture.db, &mail_index, &values, &@as([8]u8, @splat(0)));
+    const row_key: [8]u8 = @splat(0);
+    try index_check.expectIndexPointsAt(
+        &fixture.db,
+        &table_info,
+        &mail_index,
+        &values,
+        &row_key,
+    );
 }
 
 test "REINDEX INDEX builds a new index and leaves the others alone" {

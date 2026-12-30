@@ -73,6 +73,8 @@ pub const GinOpClass = enum(u8) {
     trgm_ops = 4,
     /// Of a GiST index: the ranges that have a value in them.
     range_ops = 5,
+    /// Of an index of more than one column: each has its own, see `IndexInfo.listClass`.
+    several_ops = 6,
 
     /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
     pub fn of(column_type: ColumnType) GinOpClass {
@@ -93,9 +95,20 @@ pub const GinOpClass = enum(u8) {
         if (index_type == .gist) for (column_types) |column_type| {
             if (column_type == .range or column_type == .multirange) return .range_ops;
         };
+        const first = ofPart(index_type, column_types[0], if (classes.len > 0) classes[0] else "");
+        if (column_types.len == 1) return first;
+        for (column_types, 0..) |column_type, i| {
+            const class = if (i < classes.len) classes[i] else "";
+            if (ofPart(index_type, column_type, class) != .none) return .several_ops;
+        }
+        return .none;
+    }
+
+    /// The one for one of the columns.
+    fn ofPart(index_type: IndexType, column_type: ColumnType, class: []const u8) GinOpClass {
         // GiST has another way to find the same rows.
-        if (classes.len > 0 and std.mem.endsWith(u8, classes[0], "_trgm_ops")) return .trgm_ops;
-        return if (index_type == .gin) .of(column_types[0]) else .none;
+        if (std.mem.endsWith(u8, class, "_trgm_ops")) return .trgm_ops;
+        return if (index_type == .gin) .of(column_type) else .none;
     }
 };
 
@@ -507,6 +520,13 @@ pub const IndexInfo = struct {
             .range_ops => .ranges,
             else => .lists,
         };
+    }
+
+    /// What an index of lists has of the values of a column with this type. With `.none`, that is
+    /// the value itself.
+    pub fn listClass(self: *const IndexInfo, i: usize, column_type: ColumnType) GinOpClass {
+        if (self.gin_opclass != .several_ops) return self.gin_opclass;
+        return .ofPart(self.index_type, column_type, self.classAt(i) orelse "");
     }
 
     pub fn hasRowEntries(self: *const IndexInfo) bool {

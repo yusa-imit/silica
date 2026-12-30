@@ -1,5 +1,7 @@
 # GIN Index Architectural Redesign
 
+This plan is from before v2.0.0 and is kept for its history. `src/storage/gin_index.zig` says how the index works now.
+
 ## Problem Statement
 
 Currently, 5 out of 27 GIN index tests are skipped with "TODO: GIN architectural issues - needs redesign". The primary issue is that **search operations return empty results** even when matching tuples exist.

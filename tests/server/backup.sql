@@ -11,6 +11,7 @@ CREATE EXTENSION citext;
 CREATE EXTENSION pg_trgm;
 CREATE EXTENSION pgcrypto;
 CREATE EXTENSION btree_gist;
+CREATE EXTENSION btree_gin;
 CREATE SCHEMA app;
 COMMENT ON SCHEMA app IS 'it''s the other one';
 
@@ -81,6 +82,7 @@ COMMENT ON CONSTRAINT "a b" ON app."Odd Name" IS 'odd';
 CREATE INDEX posts_author ON posts (author) WHERE id > 0;
 CREATE INDEX posts_data ON posts USING gin (data jsonb_path_ops);
 CREATE INDEX posts_words ON posts USING gin (body gin_trgm_ops);
+CREATE INDEX posts_several ON posts USING gin (author, body gin_trgm_ops, data);
 CREATE INDEX posts_long ON posts ((length(body) + 1), (lower(body)) DESC, is_short(body)) WHERE (is_short(body));
 CREATE UNIQUE INDEX posts_both ON posts (body, author DESC NULLS LAST) INCLUDE (price);
 CREATE INDEX users_sad ON users ((mood = 'sad'::mood));

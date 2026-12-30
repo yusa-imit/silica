@@ -216,6 +216,7 @@ pub const list_search = @import("sql/list_search.zig");
 pub const trigram = @import("sql/trigram.zig");
 pub const trigram_function = @import("sql/trigram_function.zig");
 pub const trigram_test = @import("sql/trigram_test.zig");
+pub const list_search_test = @import("sql/list_search_test.zig");
 pub const json_path_test = @import("sql/json_path_test.zig");
 pub const index_join = @import("sql/index_join.zig");
 pub const needed_columns = @import("sql/needed_columns.zig");

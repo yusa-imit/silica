@@ -20,6 +20,7 @@ const gin_index = @import("../storage/gin_index.zig");
 const index_rule = @import("index_rule.zig");
 const interrupt = @import("interrupt.zig");
 const StoredRow = engine.StoredRow;
+const list_entries = @import("list_entries.zig");
 const range_entries = @import("range_entries.zig");
 const table_index = @import("table_index.zig");
 
@@ -101,11 +102,8 @@ const Builder = struct {
             return;
         }
         if (!self.index.hasRowEntries()) {
-            // NULL contains nothing that the index could list.
-            if (values[0] == .null_value) return;
-            const bytes = try executor.serializeValueBytes(gpa, values[0]);
-            const class = engine.ginOpClassImpl(self.index.gin_opclass);
-            return gin_index.collect(gpa, class, bytes, row_key[0..8], &self.batch);
+            const elements = try list_entries.elementsOf(db, gpa, self.table, self.index, values);
+            return gin_index.collect(elements, row_key[0..8], &self.batch);
         }
         const key = try table_index.keyOf(gpa, db.pages, values, values.len);
         const covered = if (self.index.isCovering())

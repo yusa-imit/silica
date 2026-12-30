@@ -532,6 +532,10 @@ test "rows that exclude each other" {
     try expectAnswers("exclusion");
 }
 
+test "GIN indexes of several columns" {
+    try expectAnswers("gin_columns");
+}
+
 test "channels that a session listens to" {
     try expectAnswers("channel");
 }

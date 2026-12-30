@@ -910,6 +910,9 @@ fn knowsTypes(index: *const IndexInfo, types: []const catalog.ColumnType) bool {
     return switch (index.gin_opclass) {
         .none => true,
         .trgm_ops => types[0] == .text,
+        .several_ops => for (types, 0..) |column_type, i| {
+            if (index.listClass(i, column_type) == .trgm_ops and column_type != .text) break false;
+        } else true,
         .range_ops => for (types) |column_type| {
             if (column_type == .range or column_type == .multirange) break true;
         } else false,

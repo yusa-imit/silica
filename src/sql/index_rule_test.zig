@@ -287,7 +287,8 @@ test "a condition finds the index of its expression, and the one whose rows are 
         .{ "SELECT id FROM t WHERE d = '2024-01-01' AND n = 1", null },
         .{ "SELECT id FROM t WHERE d = '2024-01-01' AND n = 1 AND coalesce(a, 'x') = 'x'", null },
         .{ "SELECT id FROM t WHERE m = 2 AND m > 1.0", "some_m" },
-        .{ "SELECT id FROM t WHERE m = 2", null },
+        .{ "SELECT id FROM t WHERE m = 2", "some_m" },
+        .{ "SELECT id FROM t WHERE m = 1", null },
         .{ "SELECT id FROM t WHERE n = 3 AND b = false", "not_b" },
         .{ "SELECT id FROM t WHERE n = 3 AND d IS NULL", "not_b" },
         .{ "SELECT id FROM t WHERE n = 3 AND b", null },
@@ -297,6 +298,66 @@ test "a condition finds the index of its expression, and the one whose rows are 
         const used = try usedIndex(&session, sql);
         defer if (used) |name| allocator.free(name);
         try std.testing.expectEqualDeep(expected, used);
+    }
+}
+
+test "a condition with other limits than the index" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER, n INTEGER, state TEXT, w NUMERIC(6, 2))",
+        "INSERT INTO t SELECT i, nullif(i % 50, 0), 's' || i % 4, i / 4.0 " ++
+            "FROM generate_series(1, 2000) AS i",
+        "CREATE INDEX above ON t (id) WHERE n > 10",
+        "CREATE INDEX other ON t (id) WHERE state <> 's2'",
+        "CREATE INDEX within ON t (id) WHERE w BETWEEN 10 AND 100",
+        "CREATE INDEX listed ON t (id) WHERE n IN (3, 5, 7)",
+    });
+    defer session.deinit();
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "n > 10", "above" },
+        .{ "n > 11", "above" },
+        .{ "11 <= n", "above" },
+        .{ "n >= 10", null },
+        .{ "n > 9", null },
+        .{ "n < 11", null },
+        .{ "n = 12", "above" },
+        .{ "n IN (12, 13)", "above" },
+        .{ "n IN (10, 13)", null },
+        .{ "n = ANY ('{12,13}')", "above" },
+        .{ "n BETWEEN 11 AND 12", "above" },
+        .{ "n > 10.5", null }, // It is not looked at as 11.
+        .{ "n IS NOT NULL", null },
+        .{ "n IS NULL", null },
+        .{ "n > (SELECT 20)", "above" },
+        .{ "state = 's1'", "other" },
+        .{ "state IN ('s1', 's3')", "other" },
+        .{ "state IN ('s1', 's2')", null },
+        .{ "state > 's2'", "other" },
+        .{ "state >= 's2'", null },
+        .{ "state < 's2'", "other" },
+        .{ "state LIKE 's1%'", null },
+        .{ "(state = 's1' OR state IS NULL)", null },
+        .{ "w = 50.25", "within" },
+        .{ "w > 10 AND w < 11", "within" },
+        .{ "w >= 10 AND w <= 100", "within" },
+        .{ "w >= 10", null },
+        .{ "w BETWEEN 9 AND 20", null },
+        .{ "n = 5", "listed" },
+        .{ "n IN (7, 3)", "listed" },
+        .{ "n IN (3, 4)", null },
+        .{ "n > 3 AND n < 5", null },
+    }) |case| {
+        errdefer std.log.err("{s}", .{case[0]});
+        var buffer: [200]u8 = undefined;
+        const query = "SELECT id FROM t WHERE {s} BETWEEN 201 AND 215 AND {s} ORDER BY id";
+        const sql = try std.fmt.bufPrint(&buffer, query, .{ "id", case[0] });
+        const used = try usedIndex(&session, sql);
+        defer if (used) |name| allocator.free(name);
+        try std.testing.expectEqualDeep(case[1], used);
+
+        const found = try session.answerOf(sql);
+        defer allocator.free(found);
+        const plain = try std.fmt.bufPrint(&buffer, query, .{ "id + 0", case[0] });
+        try session.expect(plain, found);
     }
 }
 

@@ -2805,9 +2805,9 @@ an aggregate function, `now()`, `random()` and a function of your own that is no
 
 **An index with a WHERE** has the rows for which the condition is true, and a UNIQUE one keeps only those apart.
 A query uses it if its own condition says that no other row fits: `WHERE email = 'a@b.c' AND deleted_at IS NULL`
-for an index with `WHERE deleted_at IS NULL`. The condition can be there in the same words, or follow from the
-value of a column: `n = 5` is enough for an index with `WHERE n > 3`, and `n > 5` is not. Any comparison of `n`
-is enough for `WHERE n IS NOT NULL`.
+for an index with `WHERE deleted_at IS NULL`. The condition can be there in the same words, or follow from what
+the query says about the column: `n = 5`, `n > 5` and `n IN (4, 5)` are enough for an index with `WHERE n > 3`, and
+`n > 2` is not. Any comparison of `n` is enough for `WHERE n IS NOT NULL`.
 
 ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
 
@@ -2820,7 +2820,10 @@ ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and ch
   and `CREATE EXTENSION btree_gist`, which PostgreSQL needs for them, brings the names of the operator classes
 - `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, for `@@` of full-text search, and for LIKE with the
   operator class [`gin_trgm_ops`](#pg_trgm). It has an entry for each element of each row, so it can be larger than
-  the table. It is for one column or expression
+  the table. An index of several columns finds rows by any of them, and by several at once: `USING gin (first
+  gin_trgm_ops, last gin_trgm_ops)`. It can have columns such as an INTEGER beside those, which it finds by one value or
+  a list: `USING gin (tenant_id, tags)` for `tenant_id = 5 AND tags @> '{new}'`. PostgreSQL needs `CREATE EXTENSION
+  btree_gin` for that
 
 **Examples:**
 ```sql
@@ -3346,10 +3349,10 @@ ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
 DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
-`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gist`, and
-`plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP
-EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of its functions or
-operators, and with CASCADE it drops those too.
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
+`btree_gist`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
+extension. DROP EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of
+its functions or operators, and with CASCADE it drops those too.
 
 ### uuid-ossp
 

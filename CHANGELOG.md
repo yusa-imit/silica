@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER ROLE ... SET`** and `ALTER DATABASE ... SET` keep a setting such as `search_path` or `statement_timeout`
   for the sessions that begin later. `pg_db_role_setting`, `\drds` of psql, `pg_dumpall` and `.dump` have them. See
   [Configuration](docs/CONFIGURATION.md#the-statements).
+- **GIN indexes of several columns:** `USING gin (first gin_trgm_ops, last gin_trgm_ops)` and, with an INTEGER beside an
+  array, `USING gin (tenant_id, tags)`. `CREATE EXTENSION btree_gin` has the operator classes that PostgreSQL needs for
+  the second one.
+- An index with a WHERE is used if the query has narrower limits: `price > 100` for `WHERE price > 0`, and
+  `state IN ('new', 'open')` for `WHERE state <> 'closed'`.
 - The error for a row that breaks a NOT NULL, a CHECK or the CHECK OPTION of a view shows the row, as the DETAIL of
   PostgreSQL does: `Failing row contains (1, null, 10).` Only who may read the whole table is shown it.
 - **Tables with triggers or policies can get another name or schema**, and so can the columns that these name. The
