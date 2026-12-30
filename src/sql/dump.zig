@@ -54,6 +54,8 @@ pub const Dump = struct {
     column_sequences: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The views that nobody can read any more. An earlier version let the tables of a view go.
     broken_views: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The views of extensions.
+    brought_views: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The tables, and the functions with their rows, that are not in the text yet.
     tables_left: std.StringArrayHashMapUnmanaged(void) = .empty,
     functions_left: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -210,12 +212,21 @@ pub const Dump = struct {
         return tables.items;
     }
 
+    pub fn leavesOut(self: *const Dump, view: []const u8) bool {
+        return self.broken_views.contains(view) or self.brought_views.contains(view);
+    }
+
     fn viewsInOrder(self: *Dump) ![]const relation.View {
         const arena = self.arena.allocator();
         var tree: ast.AstArena = .init(arena); // Goes with the arena.
         var lasting: std.ArrayList(relation.View) = .empty;
         for (try relation.viewsInOrder(self.db, &tree)) |view| {
-            if (!temporary.isName(view.name)) try lasting.append(arena, view);
+            if (temporary.isName(view.name)) continue;
+            // CREATE EXTENSION makes them.
+            const is_brought = try extension.ofView(&self.db.catalog, view.name) != null;
+            if (is_brought) {
+                try self.brought_views.put(arena, view.name, {});
+            } else try lasting.append(arena, view);
         }
         return lasting.items;
     }
@@ -612,14 +623,14 @@ pub const Dump = struct {
 
     fn writeComments(self: *Dump) anyerror!void {
         for (try self.entries(.table)) |entry| {
-            if (self.broken_views.contains(entry.name)) continue;
+            if (self.leavesOut(entry.name)) continue;
             self.object = entry.name;
             const table = try self.db.catalog.getTable(entry.name);
             defer table.deinit(self.db.allocator);
             try self.writeCommentsOf(&table);
         }
         for (try self.entries(.view)) |entry| {
-            if (self.broken_views.contains(entry.name)) continue;
+            if (self.leavesOut(entry.name)) continue;
             self.object = entry.name;
             try self.writeComment("VIEW", entry.name, "");
             var arena: ast.AstArena = .init(self.db.allocator);
@@ -1373,7 +1384,7 @@ pub const Dump = struct {
             try self.out.writeAll("\n");
             const has_target = try self.db.catalog.tableExists(trigger.table) or
                 try self.db.catalog.viewExists(trigger.table);
-            if (!has_target or self.broken_views.contains(trigger.table)) {
+            if (!has_target or self.leavesOut(trigger.table)) {
                 // DROP TABLE of an earlier version kept them.
                 try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
                 continue;

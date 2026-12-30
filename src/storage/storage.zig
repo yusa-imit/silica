@@ -17,6 +17,7 @@ const Channels = @import("../tx/notification.zig").Channels;
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
 const quorum_mod = @import("quorum.zig");
+const Statistics = @import("../tx/statement_statistics.zig").Statistics;
 
 const Allocator = std.mem.Allocator;
 const FileInfo = file_info.FileInfo;
@@ -71,6 +72,8 @@ pub const Storage = struct {
     advisory_locks: AdvisoryLocks = .{},
     /// For LISTEN and NOTIFY.
     channels: Channels = .{},
+    /// For `pg_stat_statements`.
+    statistics: Statistics = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
     quorum: ?Quorum = null,
 
@@ -211,6 +214,7 @@ pub const Storage = struct {
 
     fn destroy(self: *Storage, io: Io) void {
         const gpa = self.gpa;
+        self.statistics.deinit(gpa);
         self.store.close(io);
         if (self.dir) |dir| dir.close(io);
         gpa.free(self.path);

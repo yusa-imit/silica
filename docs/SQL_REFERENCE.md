@@ -3418,7 +3418,7 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
+`btree_gist`, `pg_stat_statements`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
 extension. DROP EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of
 its functions or operators, and with CASCADE it drops those too.
 
@@ -3446,6 +3446,34 @@ its functions or operators, and with CASCADE it drops those too.
 Each round more takes `crypt` twice as long, which is what protects a password: 6 is the default as in
 PostgreSQL, and 10 to 12 is what most programs use today. Passwords with DES (`gen_salt('des')`) and the PGP
 functions such as `pgp_sym_encrypt` are missing.
+
+### pg_stat_statements
+
+Which statements take the most time. As long as the database has the extension, Silica counts each statement of all
+sessions. Statements that differ only in their constants count as one, with `$1`, `$2` and so on in their place.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+SELECT calls, round(total_exec_time) AS total_ms, mean_exec_time AS mean_ms, rows, query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+| Name | Description |
+|------|-------------|
+| `pg_stat_statements` | A view with the columns of version 1.10: `userid`, `dbid`, `queryid`, `query`, `calls`, `rows`, and `total_exec_time`, `min_exec_time`, `max_exec_time`, `mean_exec_time` and `stddev_exec_time` in milliseconds. The ones about plans, pages, the log and the compiler are 0 |
+| `pg_stat_statements_info` | `stats_reset` is when the counting began, and `dealloc` how often there was no room for all |
+| `pg_stat_statements_reset([userid, dbid, queryid])` | Begins again, for a role, for a statement, or for all. Only a superuser can |
+
+The time is from the beginning of a statement until its last row has been read, with the time for its plan. A statement
+that fails counts for nothing, and neither do those inside of functions. A role sees only the texts of its own
+statements, and a superuser all of them. The password in `ALTER ROLE ... PASSWORD` is never there.
+
+Unlike PostgreSQL, nothing has to be in `shared_preload_libraries`. The numbers are only in memory, so they are gone
+when the server stops, and each server of a group has its own. There is room for 5000 statements and 16 MiB of text;
+after that, the ones that are used least go first.
 
 ### pg_trgm
 

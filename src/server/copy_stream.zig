@@ -199,6 +199,8 @@ pub fn writeRows(db: *Database, sql: []const u8, writer: *Writer) !u64 {
     const options = &prepared.stmt.options;
     const is_binary = options.format == .binary;
 
+    db.copied_text = sql;
+    defer db.copied_text = null;
     errdefer db.detail.moveBy(prepared.query.start);
     var result = try db.execSQL(prepared.query.sql);
     defer result.close(db.allocator);

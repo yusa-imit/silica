@@ -1757,7 +1757,8 @@ const Rows = struct {
         });
     }
 
-    /// What the schemas allow in a new database. pg_dump writes only what differs from it.
+    /// What the schemas allow in a new database, and the views of an extension. pg_dump writes only
+    /// what differs from it.
     fn addFirstPrivileges(self: *Rows) !void {
         for ([_]Schema{ .pg_catalog, .public }) |schema| {
             const place: privilege.Place = .{ .kind = .schema, .name = @tagName(schema) };
@@ -1768,6 +1769,19 @@ const Rows = struct {
                 .objoid = @backingInt(schema),
                 .classoid = numberOfTable(.pg_namespace),
                 .privtype = "i",
+                .initprivs = try list.texts(self.arena),
+            });
+        }
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .view) continue;
+            if (try extension_mod.ofView(&self.snapshot.catalog, relation.name) == null) continue;
+            const place: privilege.Place = .{ .kind = .table, .name = relation.name };
+            const known = try self.snapshot.privilegesOf(&place) orelse continue;
+            const list = try extension_mod.firstPrivileges(self.arena, known.owner);
+            try self.add(.pg_init_privs, .{
+                .objoid = relation.number,
+                .classoid = numberOfTable(.pg_class),
+                .privtype = "e",
                 .initprivs = try list.texts(self.arena),
             });
         }

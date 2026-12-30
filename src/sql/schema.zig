@@ -621,7 +621,7 @@ const Members = struct {
     fn of(db: *Database, arena: Allocator, schema: []const u8) EngineError!Members {
         return .{
             .tables = try tablesIn(db, arena, schema),
-            .views = try named(db, arena, schema, .view),
+            .views = try viewsIn(db, arena, schema),
             .materialized_views = try named(db, arena, schema, .materialized_view),
             .sequences = try named(db, arena, schema, .sequence),
             .functions = try named(db, arena, schema, .function),
@@ -641,6 +641,21 @@ const Members = struct {
             const is_view = db.catalog.hasEntry(.materialized_view, name) catch |err|
                 return Database.catalogError(err);
             if (!is_view) try names.append(arena, name);
+        }
+        return names.items;
+    }
+
+    /// Without those that go with an extension.
+    fn viewsIn(
+        db: *Database,
+        arena: Allocator,
+        schema: []const u8,
+    ) EngineError![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (try named(db, arena, schema, .view)) |name| {
+            const of_extension = extension.ofView(&db.catalog, name) catch |err|
+                return Database.catalogError(err);
+            if (of_extension == null) try names.append(arena, name);
         }
         return names.items;
     }

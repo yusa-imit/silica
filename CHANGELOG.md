@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`CREATE EXTENSION pg_stat_statements`** says which statements take the most time: how often each one ran, how long it
+  took and how many rows it had, with `$1` in the place of its constants. Many schemas of Rails and others have it, so
+  they could not be loaded.
 - **NUMERIC without the limit of 38 digits.** A number can have 131072 digits before the point and 16383 behind it, and
   a type 1000 digits, as in PostgreSQL. Prisma makes `DECIMAL(65, 30)` for each `Decimal`, which was an error. The
   numbers of up to 38 digits are as fast as before, and a file of an older version stays as it is. `NaN`, `Infinity` and

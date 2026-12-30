@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const default_privilege = @import("default_privilege.zig");
 const Dump = @import("dump.zig").Dump;
+const extension = @import("extension.zig");
 const grant = @import("grant.zig");
 const privilege = @import("privilege.zig");
 const Kind = privilege.Kind;
@@ -123,7 +124,11 @@ pub fn writeLists(dump: *Dump) !void {
             .target = .{ .object = .{ .word = word, .place = &own_place } },
         };
         const owner = known.list.owner;
-        try writer.write(&known.list, &try .initialOf(arena, &own_place, owner));
+        const first: privilege.List = if (dump.brought_views.contains(place.name))
+            try extension.firstPrivileges(arena, owner)
+        else
+            try .initialOf(arena, &own_place, owner);
+        try writer.write(&known.list, &first);
     }
 }
 
@@ -135,7 +140,7 @@ pub fn writeOwners(dump: *Dump) !void {
         const is_own = std.mem.eql(u8, owner, privilege.own_name);
         if (is_own or place.kind == .column or temporary.isName(place.name)) continue;
         dump.object = place.name;
-        if (place.kind == .table and dump.broken_views.contains(place.name)) continue;
+        if (place.kind == .table and dump.leavesOut(place.name)) continue;
         const word = try wordOf(dump, place) orelse continue;
         // The sequence of a column goes with its table.
         const is_linked = place.kind == .table and

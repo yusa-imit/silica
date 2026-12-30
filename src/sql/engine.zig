@@ -162,6 +162,9 @@ const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
+const statement_shape = @import("statement_shape.zig");
+const StatementKey = @import("../tx/statement_statistics.zig").Key;
+const statistics_function = @import("statistics_function.zig");
 const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
@@ -714,6 +717,12 @@ pub const QueryResult = struct {
     /// The rows are those of a BINARY cursor.
     is_binary: bool = false,
 
+    /// How many rows a statement has that has kept them all.
+    fn keptCount(self: *const QueryResult) u64 {
+        const kept = (self._ops orelse return 0).materialized orelse return 0;
+        return kept.rows.len;
+    }
+
     pub fn close(self: *QueryResult, allocator: Allocator) void {
         if (self.rows) |r| r.close();
         if (self._ops) |ops| ops.deinit(allocator);
@@ -738,8 +747,9 @@ pub const PreparedStatement = struct {
     /// Parameter count (number of ? placeholders).
     param_count: usize,
     access: Database.Access,
-    /// The text of a statement that has no plan to execute, such as CREATE VIEW.
-    text: ?[]const u8 = null,
+    text: []const u8,
+    /// Whether `plan` runs it. Others, such as CREATE VIEW, run from their text.
+    has_plan: bool,
     /// Bound parameter values (indexed by position).
     bound_params: []?Value,
     /// Track which parameters have been bound (for validation).
@@ -771,7 +781,7 @@ pub const PreparedStatement = struct {
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         if (self.db.isTransactionFailed()) return error.TransactionError;
         for (self.bound_flags) |is_bound| if (!is_bound) return error.UnboundParameter;
-        if (self.text) |sql| return self.db.execWith(sql, self.bound_params);
+        if (!self.has_plan) return self.db.execWith(self.text, self.bound_params);
 
         // Create a fresh execution arena for this execution.
         // This arena is used for parameter substitution (creating new AST nodes)
@@ -787,6 +797,7 @@ pub const PreparedStatement = struct {
         // error.
         return self.db.executePlanWithParams(
             execution_arena,
+            self.text,
             self.plan,
             self.access,
             self.bound_params,
@@ -1042,6 +1053,12 @@ const OpenRows = struct {
     deadline: ?interrupt.Deadline,
     /// `Database.statement`. The rows need it anyway: their plan has parts of it.
     statement: ?[]const u8,
+    /// `Database.Scope.text` and `Database.statement_began_at`
+    text: []const u8 = "",
+    began_at: Io.Timestamp,
+    /// How many have been read, unless they are not those of a table: EXPLAIN and SHOW.
+    count: u64 = 0,
+    counts_rows: bool = true,
 
     /// What the session was doing.
     const Outer = struct {
@@ -1061,6 +1078,7 @@ const OpenRows = struct {
             .source = source,
             .deadline = db.deadline,
             .statement = db.statement,
+            .began_at = db.statement_began_at,
         };
     }
 
@@ -1082,13 +1100,16 @@ const OpenRows = struct {
         self.db.useTimeZone();
         if (self.kept_count < self.kept.items.len) {
             defer self.kept_count += 1;
+            self.count += 1;
             return self.kept.items[self.kept_count];
         }
         if (self.is_read) return self.failure orelse null;
         const outer = self.enter();
         defer self.leave(&outer);
         errdefer self.has_failed = true;
-        return nextOf(self.rows) catch |err| self.causeOf(err);
+        const row = nextOf(self.rows) catch |err| return self.causeOf(err);
+        self.count += @intFromBool(row != null);
+        return row;
     }
 
     /// See `Database.causeOf`.
@@ -1141,6 +1162,8 @@ const OpenRows = struct {
         self.source = .idle;
         if (self.is_statement) {
             self.db.endStatement(self.has_failed);
+            const count = if (self.counts_rows) self.count else 0;
+            if (!self.has_failed) self.db.countStatement(self.text, self.began_at, count);
             self.db.endQuery();
         }
         self.is_statement = false;
@@ -1509,8 +1532,14 @@ pub const Database = struct {
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
-    /// The text that is running, null between two of them. Empty for a plan without its text.
+    /// The text that is running, null between two of them.
     statement: ?[]const u8 = null,
+    statement_began_at: Io.Timestamp = .zero,
+    /// The COPY that the statements belong to that run for it.
+    copied_text: ?[]const u8 = null,
+    /// Whether the database had `pg_stat_statements` at the last look, and which commit that was.
+    is_counting: bool = false,
+    counting_commit: ?u64 = null,
     /// Of `execDescribed`, while it runs.
     described_rows: ?*DescribedRows = null,
     /// See `failure`.
@@ -1863,11 +1892,11 @@ pub const Database = struct {
         const param_count = countParameters(&stmt);
         const plan = try self.planOf(arena, stmt, types);
 
-        const text: ?[]const u8 = switch (plan.plan_type) {
-            .select_query, .insert, .update, .delete, .merge, .call => null,
-            else => try arena.allocator().dupe(u8, sql),
+        const has_plan = switch (plan.plan_type) {
+            .select_query, .insert, .update, .delete, .merge, .call => true,
+            else => false,
         };
-        const takes_parameters = text == null or stmt == .explain or stmt.ownQuery() != null;
+        const takes_parameters = has_plan or stmt == .explain or stmt.ownQuery() != null;
         if (param_count > 0 and !takes_parameters) {
             const message = "a statement of this kind takes no parameters";
             return self.fail(EngineError.UnboundParameter, "", message, .{});
@@ -1889,7 +1918,8 @@ pub const Database = struct {
             .template_arena = arena,
             .plan = plan,
             .param_count = param_count,
-            .text = text,
+            .text = try arena.allocator().dupe(u8, sql),
+            .has_plan = has_plan,
             .bound_params = bound_params,
             .bound_flags = bound_flags,
         };
@@ -2114,6 +2144,7 @@ pub const Database = struct {
     fn executePlanWithParams(
         self: *Database,
         execution_arena: *AstArena,
+        text: []const u8,
         plan: LogicalPlan,
         access: Access,
         params: []const ?Value,
@@ -2130,7 +2161,7 @@ pub const Database = struct {
             else
                 EngineError.ExecutionError;
         };
-        var scope = self.enter("");
+        var scope = self.enter(text);
         defer self.leave(&scope);
         self.startStatement(&scope, access) catch |err| {
             execution_arena.deinit();
@@ -2998,6 +3029,8 @@ pub const Database = struct {
     /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
     /// inside another one has a scope of its own.
     pub const Scope = struct {
+        /// As the caller has it. `Database.statement` can be gone before the end.
+        text: []const u8,
         /// The text of the statement around this one, if there is one.
         outer_statement: ?[]const u8,
         /// What the statement around this one reads.
@@ -3030,6 +3063,7 @@ pub const Database = struct {
     fn enter(self: *Database, statement: []const u8) Scope {
         self.useTimeZone();
         const scope: Scope = .{
+            .text = statement,
             .outer_statement = self.statement,
             .outer_source = self.pages.source,
             .outer_watched = interrupt.begin(self),
@@ -3038,6 +3072,7 @@ pub const Database = struct {
             .cursors = self.cursors.mark(),
         };
         if (self.statement == null) {
+            self.statement_began_at = Io.Clock.awake.now(self.io);
             self.detail = .{};
             self.index_rules.forget();
             self.partition_routes.forget();
@@ -3168,14 +3203,18 @@ pub const Database = struct {
             return cause;
         };
         errdefer result.close(self.allocator);
+        if (is_statement and scope.access != .none) self.noteCounting();
         if (scope.access != .write) {
             if (result.rows != null) {
                 const open_rows = try self.keepReading(&result);
                 open_rows.skips_all = scope.skips_all;
                 open_rows.is_statement = is_statement;
+                open_rows.text = scope.text;
+                open_rows.counts_rows = countsRows(&result);
                 scope.has_rows = true;
             } else if (is_statement) {
                 self.endStatement(false);
+                self.countResult(scope.text, &result);
             }
             return result;
         }
@@ -3198,7 +3237,53 @@ pub const Database = struct {
         } else if (scope.savepoint) |number| {
             if (self.pages.is_writing) self.endSavepoint(number);
         }
+        if (is_statement) self.countResult(scope.text, &result);
         return result;
+    }
+
+    // ── For pg_stat_statements ──
+
+    /// Finds out whether the database has the extension. The statement still has its pages.
+    fn noteCounting(self: *Database) void {
+        const commit = self.commitRead();
+        if (commit != null and commit == self.counting_commit) return;
+        self.is_counting = self.catalog.hasEntry(.extension, statistics_function.name) catch return;
+        self.counting_commit = commit;
+    }
+
+    fn countResult(self: *Database, text: []const u8, result: *const QueryResult) void {
+        const rows = if (!countsRows(result))
+            0
+        else if (result.rows != null and result.rows_affected == 0)
+            result.keptCount()
+        else
+            result.rows_affected;
+        self.countStatement(text, self.statement_began_at, rows);
+    }
+
+    fn countsRows(result: *const QueryResult) bool {
+        for ([_][]const u8{ "EXPLAIN", "SHOW" }) |word| {
+            if (std.mem.startsWith(u8, result.message, word)) return false;
+        }
+        return true;
+    }
+
+    /// A statement has ended without an error. Whether there is memory for its numbers is none of
+    /// its business.
+    fn countStatement(self: *Database, text: []const u8, began_at: Io.Timestamp, rows: u64) void {
+        if (!self.is_counting) return;
+        const counted = named_statement.countedText(self, self.copied_text orelse text) orelse
+            return;
+        const time = began_at.durationTo(Io.Clock.awake.now(self.io));
+        const statistics = &self.storage.statistics;
+        const user = self.chosen_user;
+        const key: StatementKey = .of(user, statement_shape.numberOf(counted, self.pathKey()));
+        if (!statistics.has(self.io, key)) {
+            const shape = statement_shape.textOf(self.allocator, counted) catch return;
+            defer self.allocator.free(shape);
+            statistics.add(self.io, self.storage.gpa, key, user, shape) catch return;
+        }
+        statistics.count(self.io, key, time, rows);
     }
 
     /// What to say of an error of the open transaction. If another server leads now, it all comes
