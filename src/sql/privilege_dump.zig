@@ -117,7 +117,8 @@ pub fn writeOwners(dump: *Dump) !void {
         const out = dump.out;
         try out.print("ALTER {s} ", .{word});
         switch (place.kind) {
-            .table, .sequence, .function, .type => try dump.writeFullName(place.name),
+            .function => try dump.writeFunctionName(place.name),
+            .table, .sequence, .type => try dump.writeFullName(place.name),
             else => try dump.writeName(place.name),
         }
         try out.writeAll(" OWNER TO ");
@@ -216,9 +217,8 @@ const ListWriter = struct {
                 const place = object.place;
                 switch (place.kind) {
                     .column => try self.dump.writeFullName(place.owner),
-                    .table, .sequence, .function, .type => {
-                        try self.dump.writeFullName(place.name);
-                    },
+                    .function => try self.dump.writeFunctionName(place.name),
+                    .table, .sequence, .type => try self.dump.writeFullName(place.name),
                     else => try self.dump.writeName(place.name),
                 }
             },

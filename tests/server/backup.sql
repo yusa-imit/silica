@@ -22,6 +22,10 @@ CREATE FUNCTION is_short(value text) RETURNS boolean LANGUAGE sql IMMUTABLE
     AS 'SELECT length($1) < 100';
 CREATE FUNCTION app.is_good(value text DEFAULT 'it''s') RETURNS boolean LANGUAGE sql IMMUTABLE
     AS 'SELECT $1 <> ''bad''';
+CREATE FUNCTION app.is_good(value integer, mood mood) RETURNS boolean LANGUAGE sql IMMUTABLE
+    AS 'SELECT $1 > 0';
+CREATE FUNCTION app.is_good(sizes app.size[]) RETURNS boolean LANGUAGE sql IMMUTABLE
+    AS 'SELECT true';
 CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
 CREATE DOMAIN app.word AS text DEFAULT 'x' NOT NULL
     CONSTRAINT word_is_short CHECK (is_short(VALUE) AND app.is_good(VALUE));
@@ -110,7 +114,10 @@ CREATE PROCEDURE app.rename(who integer, INOUT name text) LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE users SET name = rename.name WHERE id = who RETURNING users.name INTO rename.name;
 END $$;
+CREATE PROCEDURE app.rename(who text) LANGUAGE sql AS 'SELECT 1';
 COMMENT ON FUNCTION upper_name() IS 'for a trigger';
+COMMENT ON FUNCTION app.is_good(integer, mood) IS 'a number';
+COMMENT ON PROCEDURE app.rename(integer, text) IS 'one user';
 CREATE VIEW from_function AS SELECT id, name FROM all_users();
 CREATE TRIGGER in_capitals BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION upper_name();
 CREATE TRIGGER on_change AFTER DELETE OR UPDATE OF name, mail ON users FOR EACH ROW
@@ -148,6 +155,8 @@ GRANT USAGE ON SCHEMA app TO reader;
 GRANT USAGE ON SEQUENCE tickets TO writer;
 REVOKE ALL ON FUNCTION app.is_good(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.is_good(text) TO reader;
+REVOKE ALL ON FUNCTION app.is_good(app.size[]) FROM PUBLIC;
+ALTER PROCEDURE app.rename(text) OWNER TO writer;
 REVOKE USAGE ON TYPE mood FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO reader;
 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;

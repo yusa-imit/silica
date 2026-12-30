@@ -19,6 +19,7 @@ const Domain = @import("domain.zig").Domain;
 const hasInside = composite_mod.hasInside;
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
+const overload = @import("overload.zig");
 const plpgsql = @import("plpgsql.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
@@ -163,6 +164,8 @@ pub const Dependents = struct {
     columns: std.ArrayList(UsingColumn) = .empty,
     /// Fields of composite types.
     fields: std.ArrayList(Field) = .empty,
+    /// The functions that the DROP names. None of them keeps another one.
+    functions: []const []const u8 = &.{},
     texts: std.ArrayList(stored_text.Owner) = .empty,
     reasons: std.ArrayList([]const u8) = .empty,
 
@@ -259,7 +262,7 @@ pub const Dependents = struct {
         const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(name)});
         const function = self.db.catalog.getFunction(name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else shown;
-        return plpgsql.signOf(gpa, shown, function.parameters);
+        return plpgsql.signOf(gpa, shown, function.arguments());
     }
 
     fn addTypedText(
@@ -306,30 +309,72 @@ pub const Dependents = struct {
             if (text.owner == .function and !text.is_expression) continue;
             const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
                 continue;
-            const calls = switch (parsed.root) {
-                .expr => |expr| rewrite.any(Calls{ .name = name }, *const ast.Expr, expr),
-                .stmts => |stmts| rewrite.any(Calls{ .name = name }, []const ast.Stmt, stmts),
-            };
-            if (calls) try self.addText(text.owner, sign);
+            if (try callsIt(self.db, self.arena, text, &parsed, name)) {
+                try self.addText(text.owner, sign);
+            }
         }
     }
 
-    const Calls = struct {
+    fn callsIt(
+        db: *Database,
+        arena: *ast.AstArena,
+        text: *const StoredText,
+        parsed: *const stored_text.Parsed,
         name: []const u8,
+    ) EngineError!bool {
+        var is_open = false;
+        const search: Calls = .{ .name = name, .is_open = &is_open };
+        const is_found = switch (parsed.root) {
+            .expr => |expr| rewrite.any(search, *const ast.Expr, expr),
+            .stmts => |stmts| rewrite.any(search, []const ast.Stmt, stmts),
+        };
+        if (is_found or !is_open) return is_found;
+        return for (try callsIn(db, arena, text, parsed)) |*call| {
+            if (std.mem.eql(u8, call.function, name)) break true;
+        } else false;
+    }
+
+    /// The functions of a user that a text calls.
+    pub fn callsIn(
+        db: *Database,
+        arena: *ast.AstArena,
+        text: *const StoredText,
+        parsed: *const stored_text.Parsed,
+    ) EngineError![]const typing.Uses.Call {
+        var uses: typing.Uses = .{};
+        var source = db.typeSource();
+        source.uses = &uses;
+        try read(db, arena, text, parsed, source);
+        return uses.calls.items;
+    }
+
+    const Calls = struct {
+        /// The one in the catalog.
+        name: []const u8,
+        /// Gets true for a call that means one of several functions with the name.
+        is_open: *bool,
 
         pub const enters_queries = true;
 
         pub fn holds(self: Calls, expr: *const ast.Expr) ?bool {
-            const called = switch (expr.*) {
-                .function_call => |*call| call.name,
-                else => return null,
+            return switch (expr.*) {
+                .function_call => |*call| self.isIt(call.name, call.overload),
+                else => null,
             };
-            return if (std.ascii.eqlIgnoreCase(called, self.name)) true else null;
         }
 
         pub fn holdsForTable(self: Calls, table: *const ast.TableRef) ?bool {
-            if (table.* != .table_function) return null;
-            const is_it = std.ascii.eqlIgnoreCase(table.table_function.name, self.name);
+            return switch (table.*) {
+                .table_function => |*call| self.isIt(call.name, call.overload),
+                else => null,
+            };
+        }
+
+        fn isIt(self: Calls, called: []const u8, chosen: ast.Overload) ?bool {
+            if (!std.ascii.eqlIgnoreCase(called, overload.nameOf(self.name))) return null;
+            if (chosen == .open) self.is_open.* = true;
+            const is_it = chosen != .open and
+                std.ascii.eqlIgnoreCase(chosen.nameFor(called), self.name);
             return if (is_it) true else null;
         }
     };
@@ -337,9 +382,14 @@ pub const Dependents = struct {
     pub fn addText(self: *Dependents, owner: stored_text.Owner, sign: []const u8) EngineError!void {
         const gpa = self.arena.allocator();
         for (self.texts.items) |known| if (std.meta.eql(known, owner)) return;
+        if (owner == .function and hasName(self.functions, owner.function)) return;
         try self.texts.append(gpa, owner);
-        const reason = "{f} depends on function {s}";
-        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ owner, sign }));
+        const own = if (owner == .function)
+            try std.fmt.allocPrint(gpa, "function {s}", .{try self.signOf(owner.function)})
+        else
+            try std.fmt.allocPrint(gpa, "{f}", .{owner});
+        const reason = "{s} depends on function {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ own, sign }));
     }
 
     /// The texts with an operator of `pg_trgm`. Only the types tell what `%` and `<->` are.

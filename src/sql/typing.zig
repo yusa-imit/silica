@@ -40,6 +40,8 @@ const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
 const json_fields = @import("json_fields.zig");
 const json_path = @import("json_path.zig");
+const overload = @import("overload.zig");
+const own_function = @import("own_function.zig");
 const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
@@ -106,6 +108,11 @@ pub const Uses = struct {
     fields: std.ArrayList(Field) = .empty,
     /// The names in `u.full_name` and `(home).label` that are those of functions.
     row_calls: std.ArrayList([]const u8) = .empty,
+    /// The functions of a user.
+    calls: std.ArrayList(Call) = .empty,
+
+    /// The first name is the one in the statement, and the second that of the catalog.
+    pub const Call = struct { name: []const u8, function: []const u8 };
 
     /// A `.name` behind a row. The name is the one in the expression.
     pub const Field = struct { of: []const u8, name: []const u8 };
@@ -286,6 +293,8 @@ pub const Known = struct {
     outer: []const Column = &.{},
     /// Those of the parameters, as far as they are known. The others get theirs here.
     parameters: []Target = &.{},
+    /// Those that the client has declared. They say which one of several functions a call means.
+    declared: []const Target = &.{},
     /// Whether a client gets the rows, and with them the name of a `regclass` and not its number.
     /// A view and a new table keep the number.
     shows_names: bool = true,
@@ -365,6 +374,7 @@ pub fn shareTypes(
         .arena = arena,
         .source = source,
         .parameters = known.parameters,
+        .declared = known.declared,
         .shared = &shared,
         .outer = .{ .columns = known.outer },
     };
@@ -492,6 +502,17 @@ pub fn typeIn(
     return typing.typeOf(expr, &.{ .columns = columns });
 }
 
+/// The type of an expression that can read `columns`.
+pub fn typeWith(
+    arena: *ast.AstArena,
+    source: Source,
+    expr: *const Expr,
+    columns: []const Column,
+) Error!Target {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    return typing.typeOf(expr, &.{ .columns = columns });
+}
+
 /// Looks for the types of the expressions in `source.sought`.
 pub fn findTypesIn(
     arena: *ast.AstArena,
@@ -528,6 +549,45 @@ pub fn noteZones(
 pub fn noteZonesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!void {
     var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
     _ = try typing.statement(stmt);
+}
+
+/// The procedure that a CALL means. Null if there is none with the name.
+pub fn procedureOf(
+    arena: *ast.AstArena,
+    source: Source,
+    call: *const ast.CallStmt,
+    parameters: []Target,
+) Error!?*const StoredFunction {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = parameters };
+    const types = try typing.typesOf(call.args, &.{});
+    return typing.functionFor(call, &.ofStatement(call), types);
+}
+
+/// A statement in which each call in FROM means one function. Only the types of its arguments can
+/// tell that, and a name in the statement can be a column of its rows. Returns the statement as it
+/// is if something in it is wrong: others say what.
+pub fn withTables(
+    arena: *ast.AstArena,
+    source: Source,
+    stmt: ast.Stmt,
+    /// The types of the parameters, as far as the client has declared them.
+    declared: []const Target,
+) Allocator.Error!ast.Stmt {
+    if (!rewrite.any(OpenTables{}, ast.Stmt, stmt)) return stmt;
+    var shared: Shared = .{ .arena = arena.allocator() };
+    var typing: Typing = .{
+        .arena = arena,
+        .source = source,
+        .parameters = &.{},
+        .declared = declared,
+        .shared = &shared,
+    };
+    _ = typing.statement(stmt) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return stmt;
+    };
+    var tables: SettledTables = .{ .arena = shared.arena, .settled = &shared.settled };
+    return rewrite.map(shared.arena, &tables, ast.Stmt, stmt);
 }
 
 /// Goes through an expression for what `source` notes, such as `operators` and `uses`.
@@ -587,6 +647,48 @@ const RowNames = struct {
     }
 };
 
+const CallInFrom = @FieldType(ast.TableRef, "table_function");
+
+/// The calls in FROM that can mean more than one function.
+const OpenTables = struct {
+    pub const enters_queries = true;
+
+    pub fn holds(_: OpenTables, _: *const Expr) ?bool {
+        return null;
+    }
+
+    pub fn holdsForTable(_: OpenTables, table: *const ast.TableRef) ?bool {
+        if (table.* != .table_function) return null;
+        return if (table.table_function.overload == .open) true else null;
+    }
+};
+
+/// Puts the functions into those calls.
+const SettledTables = struct {
+    arena: Allocator,
+    settled: *const std.AutoHashMapUnmanaged(*const ast.TableRef, CallInFrom),
+
+    pub const Error = Allocator.Error;
+    pub const enters_queries = true;
+
+    pub fn expr(self: *SettledTables, from: *const Expr) Allocator.Error!*const Expr {
+        return rewrite.children(self.arena, self, from);
+    }
+
+    pub fn tableRef(
+        self: *SettledTables,
+        from: *const ast.TableRef,
+        mapped: *const ast.TableRef,
+    ) Allocator.Error!*const ast.TableRef {
+        const call = self.settled.get(from) orelse return mapped;
+        const copy = try self.arena.create(ast.TableRef);
+        copy.* = mapped.*;
+        copy.table_function.overload = call.overload;
+        copy.table_function.columns = call.columns;
+        return copy;
+    }
+};
+
 /// Finds the places whose values share a type.
 const SharedPlaces = struct {
     pub const enters_queries = true;
@@ -620,6 +722,7 @@ const SharedPlaces = struct {
                 else => {},
             },
             .function_call => |call| {
+                if (call.overload == .open) return true;
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
                 if (json_fields.Function.find(call.name) != null) return true;
@@ -635,6 +738,10 @@ const SharedPlaces = struct {
             else => {},
         }
         return null;
+    }
+
+    pub fn holdsForTable(_: SharedPlaces, table: *const ast.TableRef) ?bool {
+        return OpenTables.holdsForTable(.{}, table);
     }
 
     pub fn holdsFor(_: SharedPlaces, comptime T: type) bool {
@@ -698,6 +805,10 @@ const Shared = struct {
     moments: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The calls of functions that `caseless.zig` has for a CITEXT.
     caseless: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The names in the catalog of the functions that calls with more than one choice mean.
+    chosen: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
+    /// Such calls in FROM, with the function and its columns.
+    settled: std.AutoHashMapUnmanaged(*const ast.TableRef, CallInFrom) = .empty,
     /// The `IN` whose query has a CITEXT in some columns, where a text is compared with it.
     text_lists: std.AutoHashMapUnmanaged(*const Expr, []const bool) = .empty,
     /// The fields for the stars behind rows, by their items in the list of a query.
@@ -899,7 +1010,13 @@ const Shared = struct {
 
     fn callOfRow(self: *Shared, from: *const Expr) Shared.Error!?*const Expr {
         const known = self.row_calls.get(from) orelse return null;
-        return try self.callOf(known.name, try self.expr(known.row));
+        const name = overload.nameOf(known.name);
+        const call = try self.callOf(name, try self.expr(known.row));
+        if (name.len == known.name.len) return call;
+        const own = try self.arena.create(Expr);
+        own.* = call.*;
+        own.function_call.overload = .{ .one = known.name };
+        return own;
     }
 
     /// The expression itself with what its own types make of it.
@@ -961,6 +1078,12 @@ const Shared = struct {
             return call;
         }
         if (self.caseless.contains(from)) return caseless.standFor(self.arena, copy);
+        if (self.chosen.get(from)) |name| {
+            const call = try self.arena.create(Expr);
+            call.* = copy.*;
+            call.function_call.overload = .{ .one = name };
+            return call;
+        }
         if (self.text_lists.get(from)) |columns| return self.withTextList(copy, columns);
         return copy;
     }
@@ -1080,7 +1203,11 @@ const Shared = struct {
         mapped: *const ast.TableRef,
     ) Shared.Error!*const ast.TableRef {
         const known = self.unnested.get(from);
-        const copy = if (known) |columns| try self.withFields(mapped, columns) else mapped;
+        var copy = if (known) |columns| try self.withFields(mapped, columns) else mapped;
+        if (self.settled.contains(from)) {
+            var tables: SettledTables = .{ .arena = self.arena, .settled = &self.settled };
+            copy = try tables.tableRef(from, copy);
+        }
         const whole = self.wholes.get(from);
         if (whole == null and !self.marked.contains(from)) return copy;
         const alias = switch (from.*) {
@@ -1339,6 +1466,8 @@ const Typing = struct {
     arena: *ast.AstArena,
     source: Source,
     parameters: []Target,
+    /// See `Known`.
+    declared: []const Target = &.{},
     /// The WITH queries that can be read, the inner ones last.
     ctes: std.ArrayList(Cte) = .empty,
     /// The windows of the query that have names.
@@ -1422,10 +1551,9 @@ const Typing = struct {
 
     /// The columns that a procedure gives, or null if it gives none.
     fn outputsOf(self: *Typing, call: *const ast.CallStmt) Error!?[]const Column {
-        _ = try self.typesOf(call.args, &self.outer);
+        const types = try self.typesOf(call.args, &self.outer);
         const own = self.source.catalog;
-        const procedure = own.getFunction(call.name) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const procedure = try self.functionFor(call, &.ofStatement(call), types) orelse return null;
         const parameters = procedure.arguments();
         const count = @min(call.args.len, parameters.len);
         for (call.args[0..count], parameters[0..count]) |arg, *parameter| {
@@ -2082,10 +2210,15 @@ const Typing = struct {
                 const columns = try self.query(subquery.select, outer);
                 return self.withTable(columns, subquery.alias, subquery.column_names);
             },
-            .table_function => |function| {
+            .table_function => {
+                const function = try self.settledCall(ref, scope);
                 var row_type: []const u8 = "";
                 if (function.columns.len > 0) {
-                    const own = try self.ownFunctionType(function.name, function.args, scope);
+                    const own = try self.ownFunctionType(ref, &.{
+                        .name = function.name,
+                        .args = function.args,
+                        .overload = function.overload,
+                    }, scope);
                     const has_row = own.column_type == .record and !function.with_ordinality;
                     if (has_row) if (own.modifier.composite) |row| {
                         row_type = row.name;
@@ -2332,6 +2465,24 @@ const Typing = struct {
         }
     }
 
+    /// The call with the function that it means, and the columns of that one.
+    fn settledCall(self: *Typing, ref: *const ast.TableRef, scope: *const Scope) Error!CallInFrom {
+        var call = ref.table_function;
+        if (call.overload != .open) return call;
+        const own: OwnCall = .{ .name = call.name, .args = call.args, .overload = .open };
+        const function = try self.functionFor(ref, &own, try self.typesOf(call.args, scope)) orelse
+            return call;
+        call.overload = .{ .one = function.name };
+        const arena = self.arena.allocator();
+        const known = function_rows.columnsOf(self.source.catalog, arena, function) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else null;
+        if (known) |columns| {
+            call.columns = try own_function.written(arena, function, columns, call.alias);
+        }
+        if (self.shared) |shared| try shared.settled.put(shared.arena, ref, call);
+        return call;
+    }
+
     /// The columns of `unnest` for arrays of rows. Null if there are none.
     fn unnestedRows(
         self: *Typing,
@@ -2364,7 +2515,7 @@ const Typing = struct {
         arguments: []const Target,
     ) Error![]Column {
         const arena = self.arena.allocator();
-        const table = scan.alias orelse scan.function_name;
+        const table = scan.alias orelse overload.nameOf(scan.function_name);
         const names = try planner.tableFunctionColumns(arena, scan);
         const columns = try arena.alloc(Column, names.len);
         for (columns, names, 0..) |*column, name, i| {
@@ -2387,13 +2538,18 @@ const Typing = struct {
     /// arguments get the types of its own.
     fn ownFunctionType(
         self: *Typing,
-        name: []const u8,
-        args: []const *const Expr,
+        /// The expression or the table with the call.
+        from: *const anyopaque,
+        call: *const OwnCall,
         scope: *const Scope,
     ) Error!Target {
+        const name, const args = .{ call.name, call.args };
         const given = try self.typesOf(args, scope);
-        const function = self.source.catalog.getFunction(name) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else untyped;
+        const function = try self.functionFor(from, call, given) orelse return untyped;
+        if (self.source.uses) |uses| {
+            const own_call: Uses.Call = .{ .name = name, .function = function.name };
+            try uses.calls.append(self.arena.allocator(), own_call);
+        }
         if (self.source.reads) |reads| try reads.functions.put(reads.arena, function.name, {});
         const count = @min(args.len, function.parameters.len);
         for (args[0..count], given[0..count], function.parameters[0..count]) |arg, own, *wanted| {
@@ -2403,6 +2559,113 @@ const Typing = struct {
             self.giveParameter(arg, wanted.type);
         }
         return self.resultOf(function);
+    }
+
+    const OwnCall = struct {
+        name: []const u8,
+        args: []const *const Expr,
+        overload: ast.Overload,
+        is_procedure: bool = false,
+
+        /// Of a call in an expression.
+        fn of(expr: *const Expr) OwnCall {
+            return switch (rewrite.bare(expr).*) {
+                .function_call => |*call| .{
+                    .name = call.name,
+                    .args = call.args,
+                    .overload = call.overload,
+                },
+                .window_function => |*call| .{
+                    .name = call.name,
+                    .args = call.args,
+                    .overload = .only,
+                },
+                else => unreachable, // SAFETY: `functionType` is only for these.
+            };
+        }
+
+        fn ofStatement(call: *const ast.CallStmt) OwnCall {
+            return .{
+                .name = call.name,
+                .args = call.args,
+                .overload = call.overload,
+                .is_procedure = true,
+            };
+        }
+    };
+
+    /// The function of the user that a call with arguments of these types means. Null if there is
+    /// none, which the analyzer says.
+    fn functionFor(
+        self: *Typing,
+        from: *const anyopaque,
+        call: *const OwnCall,
+        given: []const Target,
+    ) Error!?*const StoredFunction {
+        const own = self.source.catalog;
+        if (call.overload != .open) {
+            const known = own.getFunction(call.overload.nameFor(call.name)) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            if (known.is_procedure != call.is_procedure) return refuseKind(call, given);
+            return known;
+        }
+        const arena = self.arena.allocator();
+        const types = try self.withDeclared(call.args, given);
+        const functions = overload.all(own, arena, call.name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const shown = schema.ownName(call.name);
+        const function = switch (try overload.choose(arena, functions, types)) {
+            .one => |function| function,
+            .none => return call_failure.tellMissing(@as(Error, error.InvalidValue), &.{
+                .is_procedure = call.is_procedure,
+                .name = shown,
+                .types = types,
+            }),
+            .many => {
+                const wrong: call_failure.NotUnique = .{
+                    .is_procedure = call.is_procedure,
+                    .name = shown,
+                    .types = types,
+                };
+                const err = reason.give(@as(Error, error.InvalidValue), "42725", "{f}", .{wrong});
+                reason.suggest(call_failure.NotUnique.hint, .{});
+                reason.pointAt(err, shown);
+                return err;
+            },
+        };
+        if (function.is_procedure != call.is_procedure) return refuseKind(call, types);
+        if (self.shared) |shared| try shared.chosen.put(shared.arena, from, function.name);
+        return function;
+    }
+
+    /// The types of the arguments with those that the client has declared for its parameters.
+    fn withDeclared(
+        self: *Typing,
+        args: []const *const Expr,
+        types: []const Target,
+    ) Allocator.Error![]const Target {
+        if (self.declared.len == 0) return types;
+        const own = try self.arena.allocator().dupe(Target, types);
+        for (own, args) |*to, arg| {
+            const inner = rewrite.bare(arg);
+            if (isTyped(to.*) or inner.* != .bind_parameter) continue;
+            if (inner.bind_parameter < self.declared.len) {
+                to.* = self.declared[inner.bind_parameter];
+            }
+        }
+        return own;
+    }
+
+    fn refuseKind(call: *const OwnCall, types: []const Target) Error {
+        const wrong: call_failure.OtherKind = .{
+            .wants_procedure = call.is_procedure,
+            .name = schema.ownName(call.name),
+            .types = types,
+        };
+        const err = reason.give(@as(Error, error.InvalidValue), "42809", "{f}", .{wrong});
+        reason.suggest("{s}", .{wrong.hint()});
+        reason.pointAt(err, wrong.name);
+        return err;
     }
 
     /// The type of what a function of the user gives.
@@ -2849,7 +3112,7 @@ const Typing = struct {
         const own = self.source.catalog;
         const found = schema.findOfRow(own, self.arena.allocator(), name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        const function = found orelse return null;
+        if (found.len == 0) return null;
         const uses = self.source.uses;
         const given = given: {
             self.source.uses = null; // What the row names has been noted.
@@ -2857,7 +3120,9 @@ const Typing = struct {
             break :given try self.typeOf(row, scope);
         };
         if (given.column_type != .record or given.modifier.composite == null) return null;
-        if (given.isOtherOwn(function.parameters[0].type)) return null;
+        const function = for (found) |function| {
+            if (!given.isOtherOwn(function.parameters[0].type)) break function;
+        } else return null;
         if (uses) |all| {
             // `nameType` has noted it as the name of a column.
             for (all.names.items, 0..) |use, i| if (use.name == expr) {
@@ -2963,8 +3228,9 @@ const Typing = struct {
             .function_call => |call| {
                 if (try set_function.fieldsOf(arena, call.name)) |fields| return fields;
                 const functions = self.source.catalog;
-                const function = functions.getFunction(call.name) catch |err|
-                    return if (err == error.OutOfMemory) error.OutOfMemory else null;
+                const is_open = call.overload == .open;
+                const types = if (is_open) try self.typesOf(call.args, scope) else &.{};
+                const function = try self.functionFor(expr, &.of(expr), types) orelse return null;
                 if (!function.givesRows()) return null;
                 return function_rows.columnsOf(functions, arena, function) catch |err|
                     if (err == error.OutOfMemory) error.OutOfMemory else null;
@@ -3954,7 +4220,7 @@ const Typing = struct {
         if (of_extension) |function| return self.catalogType(function, args, scope);
         if (range_mod.Kind.find(lower) != null) return self.newRange(lower, args, scope);
         const result = function_results.get(lower) orelse {
-            return self.ownFunctionType(name, args, scope);
+            return self.ownFunctionType(call, &.of(call), scope);
         };
         if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
         if (args.len == 2 and SharedPlaces.isNullIf(name)) return self.nullIfType(args, scope);

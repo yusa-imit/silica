@@ -3052,7 +3052,7 @@ AS 'body';
 ```
 
 The parts behind RETURNS can have any order. A body with quotes in it reads best between dollars, as in
-`AS $$ ... $$`. A function has one name: another one with the same name and other parameters is an error.
+`AS $$ ... $$`. Several functions can have one name, see [below](#several-functions-with-one-name).
 
 - A call gives the arguments by their place or by name, as in `add(1, b => 2)`. Those with a DEFAULT can be
   left out.
@@ -3067,7 +3067,29 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
 - `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
   it. `SET search_path` gives it a path of its own.
-- Several functions with one name are not supported yet.
+- A function with the name of a [built-in one](#built-in-functions) can be made, and nothing calls it.
+
+#### Several functions with one name
+
+Functions with one name have other types of parameters. A call takes the one that fits its arguments:
+
+```sql
+CREATE FUNCTION describe(value INTEGER) RETURNS TEXT LANGUAGE sql AS $$ SELECT 'number ' || value $$;
+CREATE FUNCTION describe(value DATE) RETURNS TEXT LANGUAGE sql AS $$ SELECT 'day ' || value $$;
+
+SELECT describe(5), describe(DATE '2026-01-01');
+```
+
+- It is chosen as in PostgreSQL: the one with exactly these types, or else the one that needs the fewest changes
+  of them. If none fits, the call is the error `function describe(boolean) does not exist` (42883), and if several fit
+  equally well, `function describe(unknown) is not unique` (42725). A cast such as `'5'::integer` settles it.
+- The parameters behind OUT and the result make no difference. CREATE OR REPLACE changes the one with the same types,
+  and makes another one if there is none.
+- ALTER, DROP, COMMENT and GRANT need the types, as in `DROP FUNCTION describe(DATE)`, if there are several.
+- A trigger calls the one without parameters.
+- If several schemas of `search_path` have functions with the name, only those of the first schema count.
+- What a view or a DEFAULT calls is chosen each time that it is read. So a function that somebody makes later and that
+  fits better takes the place of the other.
 
 #### In SQL
 
@@ -3245,7 +3267,7 @@ ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
 ### DROP FUNCTION
 
 ```text
-DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name[(type, ...)];
+DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name[(type, ...)], ... [CASCADE | RESTRICT];
 ```
 
 ### CREATE PROCEDURE
@@ -3288,7 +3310,7 @@ CALL delete_old_events(30);
 - `COMMIT AND CHAIN` keeps the isolation level for the next transaction.
 - OUT and INOUT parameters are the columns of the row that CALL gives. OUT parameters have an argument too, whose value
   nobody reads: `CALL p(1, NULL)`. In PL/pgSQL that is the variable which gets the value.
-- A function and a procedure cannot have the same name.
+- A function and a procedure can have the same name if their types differ.
 
 ## Extensions
 

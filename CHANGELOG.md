@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Several functions with one name**, as `describe(INTEGER)` and `describe(DATE)`, and the same for procedures. A call
+  takes the one that fits its arguments, by the rules of PostgreSQL. ALTER, DROP, COMMENT, GRANT and `pg_dump` tell
+  them apart by their types. See
+  [Several functions with one name](docs/SQL_REFERENCE.md#several-functions-with-one-name).
+- `DROP FUNCTION a, b(INTEGER)` takes several names.
 - **Partitions**: `CREATE TABLE ... PARTITION BY RANGE`, `LIST` and `HASH`, and `PARTITION OF`. A row goes to the
   partition that takes it, also with COPY and MERGE, and moves when an UPDATE changes its key. A query reads only the
   partitions that can have what it looks for. Keys, indexes, checks, foreign keys and triggers of the table count for
@@ -348,6 +353,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- `pg_typeof(n)` in a function in SQL gave `bigint` for each INTEGER and SMALLINT parameter, and so did
+  `EXECUTE ... USING n` in PL/pgSQL.
+- A function with an INET parameter did not take a CIDR.
+- `SELECT p(1)` for a procedure and `CALL f(1)` for a function say it in the words of PostgreSQL.
 - **`ANALYZE` kept a copy of every value of the table in memory**, and sorted the bytes of numbers instead of the
   numbers. Now it looks at 30,000 rows, chosen by chance: with 2,000,000 rows it takes 0.6 seconds. The statistics of a
   table or a column stayed behind when it got another name, for whoever took the old one.

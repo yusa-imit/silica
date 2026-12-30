@@ -28,7 +28,7 @@ pub fn execute(
     arena: Allocator,
     stmt: *const ast.AlterOwnerStmt,
 ) EngineError!void {
-    const place = try placeOf(db, stmt) orelse return;
+    const place = try placeOf(db, arena, stmt) orelse return;
     const name = stmt.name;
     if (!try role.exists(db, stmt.owner)) {
         // A dump of PostgreSQL names somebody who does not have to be here.
@@ -49,7 +49,11 @@ pub fn execute(
 }
 
 /// Null if there is nothing to do. An index has the owner of its table.
-fn placeOf(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!?Place {
+fn placeOf(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.AlterOwnerStmt,
+) EngineError!?Place {
     const name = stmt.name;
     const wanted: relation.Kind = switch (stmt.kind) {
         .table => .table,
@@ -64,8 +68,8 @@ fn placeOf(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!?Place {
         // A file has only one, and it has any name that a client connects with.
         .database => return .{ .kind = .database, .name = privilege.own_name },
         .function, .procedure, .routine => {
-            if (!try routine.isThere(db, stmt)) return null;
-            return .{ .kind = .function, .name = name };
+            const own = try routine.owned(db, arena, stmt) orelse return null;
+            return .{ .kind = .function, .name = own };
         },
         .type, .domain => {
             const is_there = switch (stmt.kind) {
@@ -177,7 +181,7 @@ pub fn drop(
             .sequence => try sequence.drop(db, arena, &.{ .names = names, .cascade = cascade }),
             .function => for (names) |name| try routine.dropFunction(db, tree, &.{
                 .kind = .routine,
-                .name = name,
+                .functions = &.{.{ .name = name, .is_exact = true }},
                 .if_exists = true,
                 .is_cascade = cascade,
             }),

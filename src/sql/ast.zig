@@ -323,6 +323,7 @@ pub const TableRef = union(enum) {
         column_names: []const []const u8 = &.{},
         /// The columns of the rows of a function that a user has made. Empty for the others.
         columns: []const FunctionParam = &.{},
+        overload: Overload = .only,
     },
     /// VALUES table expression in FROM clause:
     /// (VALUES (r1c1, r1c2), (r2c1, r2c2)) AS alias(col1, col2)
@@ -523,6 +524,7 @@ pub const Expr = union(enum) {
         written: ?[]const u8 = null,
         /// The type of the row that a function of `json_fields.zig` makes.
         row_type: ?*const Composite = null,
+        overload: Overload = .only,
     },
     /// expr BETWEEN low AND high
     between: struct {
@@ -1517,6 +1519,8 @@ pub const AlterIndexStmt = struct {
 pub const AlterOwnerStmt = struct {
     kind: Kind,
     name: []const u8,
+    /// Those of a function, if the statement names them.
+    parameters: ?[]const FunctionParam = null,
     if_exists: bool = false,
     owner: []const u8,
 
@@ -1747,6 +1751,23 @@ pub const CallStmt = struct {
     name: []const u8,
     /// For the first parameters of the procedure, those with OUT too.
     args: []const *const Expr,
+    overload: Overload = .only,
+};
+
+/// Which one of the functions of a user with a name a call means, see `overload.zig`.
+pub const Overload = union(enum) {
+    /// There is only one, or it is none of a user.
+    only,
+    /// The types of the arguments decide it.
+    open,
+    /// The name in the catalog.
+    one: []const u8,
+
+    /// The name in the catalog of the function that a call with the name means, as far as it is
+    /// known.
+    pub fn nameFor(self: Overload, name: []const u8) []const u8 {
+        return if (self == .one) self.one else name;
+    }
 };
 
 /// What DROP FUNCTION and the like name.
@@ -1760,11 +1781,17 @@ pub const RoutineKind = enum {
 /// DROP FUNCTION, DROP PROCEDURE and DROP ROUTINE
 pub const DropFunctionStmt = struct {
     kind: RoutineKind = .function,
-    name: []const u8,
-    /// Null if the statement does not have them.
-    parameters: ?[]const FunctionParam = null,
+    functions: []const Named,
     if_exists: bool = false,
     is_cascade: bool = false,
+
+    pub const Named = struct {
+        name: []const u8,
+        /// Null if the statement does not have them.
+        parameters: ?[]const FunctionParam = null,
+        /// `name` is the one in the catalog, see `overload.zig`.
+        is_exact: bool = false,
+    };
 };
 
 /// ALTER FUNCTION, PROCEDURE or ROUTINE, apart from OWNER TO.

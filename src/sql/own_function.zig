@@ -11,6 +11,7 @@ const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const executor = @import("executor.zig");
 const function_rows = @import("function_rows.zig");
+const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const set_function = @import("set_function.zig");
@@ -25,46 +26,126 @@ const known_columns_text = "a column definition list is redundant for a function
 pub const no_columns_text = "a column definition list is only allowed for functions returning " ++
     "\"record\"";
 
-/// The function that a user has made with this name. Null if there is none, or no catalog.
-pub fn find(parser: *Parser, name: []const u8) Parser.Error!?*const StoredFunction {
-    if (isBuiltin(name)) return null;
+/// The functions that users have made with this name. None if there is no catalog.
+pub fn findAll(parser: *Parser, name: []const u8) Parser.Error![]const *const StoredFunction {
+    if (isBuiltin(name)) return &.{};
     const catalog = parser.catalog orelse {
         parser.names_own_type = true;
-        return null;
+        return &.{};
     };
-    return catalog.getFunction(name) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return overload.all(catalog, parser.arena.allocator(), name) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else &.{};
 }
 
-/// The function of the user that an expression calls, or FROM.
+/// The function of the user that a call means.
+pub const Called = struct {
+    /// Null if it is none of a user. If `overload` is `open`, one with the shape of those that the
+    /// call can mean: how many arguments it has, whether it gives a set, and which columns.
+    function: ?*const StoredFunction = null,
+    overload: ast.Overload = .only,
+
+    pub fn isSet(self: *const Called) bool {
+        return if (self.function) |function| function.result.is_set else false;
+    }
+};
+
+/// The function of the user that an expression calls, or FROM. Puts the arguments for a VARIADIC
+/// parameter together.
 pub fn findCalled(
     parser: *Parser,
     start: Token,
     name: []const u8,
-) Parser.Error!?*const StoredFunction {
-    const function = try find(parser, name) orelse return null;
-    if (!function.is_procedure) return function;
-    return parser.refuse(start, "42809", "{s} is a procedure: use CALL", .{name});
+    args: *std.ArrayListUnmanaged(*const Expr),
+    /// The call has the word VARIADIC, and the array itself.
+    is_spread: bool,
+) Parser.Error!Called {
+    const called = try search(parser, name, args.items, is_spread, .function);
+    const function = called.function orelse return called;
+    try fitArguments(parser, start, function, args, is_spread);
+    return called;
+}
+
+fn search(
+    parser: *Parser,
+    name: []const u8,
+    args: []const *const Expr,
+    is_spread: bool,
+    wanted: enum { function, procedure },
+) Parser.Error!Called {
+    const arena = parser.arena.allocator();
+    const functions = try findAll(parser, name);
+    if (functions.len == 0) return .{};
+    if (functions.len == 1 and !overload.isChosen(functions[0].name)) {
+        return .{ .function = functions[0] };
+    }
+    var fits: std.ArrayList(*const StoredFunction) = .empty;
+    for (functions) |function| {
+        if (!function.takesCount(args.len)) continue;
+        if (is_spread and (!function.isVariadic() or args.len < function.arguments().len)) continue;
+        try fits.append(arena, function);
+    }
+    if (fits.items.len == 0 and !is_spread) {
+        for (functions) |function| {
+            if (!function.isVariadic() or args.len < function.arguments().len) continue;
+            try fits.append(arena, function);
+        }
+    }
+    if (fits.items.len == 0) return chosen(functions[0]);
+    if (fits.items.len == 1) {
+        const function = fits.items[0];
+        const is_wanted = function.is_procedure == (wanted == .procedure);
+        return if (is_wanted) chosen(function) else .{ .function = function, .overload = .open };
+    }
+    const types = try arena.alloc(cast.Target, args.len);
+    var are_known = true;
+    for (types, args) |*to, arg| to.* = typeOf(arg) orelse unknown: {
+        are_known = false;
+        break :unknown .{ .column_type = .untyped };
+    };
+    return switch (try overload.choose(arena, fits.items, types)) {
+        // `typing.zig` says that it is of the other kind.
+        .one => |function| if (are_known and function.is_procedure == (wanted == .procedure))
+            chosen(function)
+        else
+            .{ .function = function, .overload = .open },
+        // `typing.zig` says what is wrong if it stays so.
+        .none, .many => .{ .function = fits.items[0], .overload = .open },
+    };
+}
+
+fn chosen(function: *const StoredFunction) Called {
+    return .{ .function = function, .overload = .{ .one = function.name } };
+}
+
+/// The type of an argument, if that needs no table and no other function.
+fn typeOf(expr: *const Expr) ?cast.Target {
+    return switch (expr.*) {
+        .string_literal, .null_literal => .{ .column_type = .untyped },
+        .boolean_literal => .{ .column_type = .boolean },
+        .numeric_literal => .{ .column_type = .numeric },
+        .integer_literal => |number| .{
+            .column_type = .integer,
+            .modifier = .{ .precision = if (std.math.cast(i32, number) != null) 4 else 0 },
+        },
+        .cast => |*own| .fromAst(own.target_type, own.modifier),
+        .paren => |inner| typeOf(inner),
+        else => null,
+    };
 }
 
 /// CALL, behind that word.
 pub fn parseCall(parser: *Parser) Parser.Error!ast.CallStmt {
     const start = parser.peek();
     const name = try parser.expectName(.function);
-    if (isBuiltin(name)) {
-        return parser.refuse(start, "42809", "{s} is not a procedure: use SELECT", .{name});
-    }
     _ = try parser.expect(.left_paren);
     var args: std.ArrayListUnmanaged(*const Expr) = .empty;
     const is_spread = try parser.parseArguments(start, name, &args);
     _ = try parser.expect(.right_paren);
-    if (try find(parser, name)) |function| {
-        if (!function.is_procedure) {
-            return parser.refuse(start, "42809", "{s} is not a procedure: use SELECT", .{name});
-        }
+    const called = try search(parser, name, args.items, is_spread, .procedure);
+    if (called.function) |function| {
         try fitArguments(parser, start, function, &args, is_spread);
     }
-    return .{ .name = name, .args = args.items };
+    return .{ .name = name, .args = args.items, .overload = called.overload };
 }
 
 pub fn isBuiltin(name: []const u8) bool {
@@ -74,7 +155,7 @@ pub fn isBuiltin(name: []const u8) bool {
 
 /// Puts the last arguments into an array for a VARIADIC parameter. The analyzer refuses a call with
 /// too many or too few of them.
-pub fn fitArguments(
+fn fitArguments(
     parser: *Parser,
     start: Token,
     function: *const StoredFunction,
@@ -94,7 +175,7 @@ pub fn fitArguments(
     if (takes_word) return;
     const text = "{s} {s} has no VARIADIC parameter at this place";
     const kind = if (function.is_procedure) "procedure" else "function";
-    return parser.refuse(start, "42883", text, .{ kind, function.name });
+    return parser.refuse(start, "42883", text, .{ kind, overload.nameOf(function.name) });
 }
 
 /// Texts of the statement get the type of the parameter, as they do in a list of arguments.
@@ -153,6 +234,16 @@ pub fn columnsOf(
             "composite type",
         else => no_columns_text,
     }});
+    return written(arena, function, columns, alias);
+}
+
+/// The columns of `columnsOf` for the rows that `function_rows.columnsOf` knows.
+pub fn written(
+    arena: Allocator,
+    function: *const StoredFunction,
+    columns: []const typing.Column,
+    alias: ?[]const u8,
+) Allocator.Error![]const ast.FunctionParam {
     const result = try arena.alloc(ast.FunctionParam, columns.len);
     for (result, columns) |*to, *column| to.* = .{
         .name = column.name,
@@ -160,7 +251,7 @@ pub fn columnsOf(
     };
     const is_named = function.outputs.len > 0 or function.result.kind != .value;
     // `FROM names(1) AS n` has a column `n`.
-    if (!is_named) result[0].name = alias orelse function.name;
+    if (!is_named) result[0].name = alias orelse overload.nameOf(function.name);
     return result;
 }
 
@@ -178,7 +269,7 @@ pub fn checkField(
         return; // `typing.zig` has the columns of the others.
     }
     for (columns orelse return) |*column| if (std.mem.eql(u8, column.name, name)) return;
-    if (try find(parser, row.function_call.name)) |function| if (function.result.kind == .row) {
+    if (try findOf(parser, row)) |function| if (function.result.kind == .row) {
         const text = "column \"{s}\" not found in data type {s}";
         return parser.refuse(start, "42703", text, .{ name, function.result.kind.row });
     };
@@ -201,11 +292,19 @@ pub fn addFields(
     return true;
 }
 
+/// The function that a call means, or one like it.
+fn findOf(parser: *Parser, expr: *const Expr) Parser.Error!?*const StoredFunction {
+    const call = &expr.function_call;
+    const functions = try findAll(parser, call.overload.nameFor(call.name));
+    for (functions) |function| if (function.takesCount(call.args.len)) return function;
+    return if (functions.len == 0) null else functions[0];
+}
+
 fn fieldsOf(parser: *Parser, row: *const Expr) Parser.Error!?[]const typing.Column {
     if (row.* != .function_call) return null;
     const name = row.function_call.name;
     if (try set_function.fieldsOf(parser.arena.allocator(), name)) |fields| return fields;
-    const function = try find(parser, name) orelse return null;
+    const function = try findOf(parser, row) orelse return null;
     if (!function.givesRows()) return null;
     // SAFETY: `find` has found the function there.
     const catalog = parser.catalog.?;

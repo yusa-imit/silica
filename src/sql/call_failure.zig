@@ -20,13 +20,8 @@ pub const NoFunction = struct {
 
     pub fn format(self: NoFunction, writer: *Writer) Writer.Error!void {
         const kind = if (self.is_procedure) "procedure" else "function";
-        try writer.print("{s} {s}(", .{ kind, self.name });
-        for (self.types, 0..) |target, i| {
-            if (i > 0) try writer.writeAll(", ");
-            const name: cast_failure.TypeName = .{ .target = target };
-            try writer.print("{f}", .{name});
-        }
-        try writer.writeAll(") does not exist");
+        const call: Call = .{ .name = self.name, .types = self.types };
+        try writer.print("{s} {f} does not exist", .{ kind, call });
     }
 
     pub fn hint(self: NoFunction) []const u8 {
@@ -36,6 +31,59 @@ pub const NoFunction = struct {
         else
             "No function matches the given name and argument types. You might need to add " ++
                 "explicit type casts.";
+    }
+};
+
+/// `function f(unknown) is not unique`
+pub const NotUnique = struct {
+    is_procedure: bool = false,
+    name: []const u8,
+    types: []const Target,
+
+    pub fn format(self: NotUnique, writer: *Writer) Writer.Error!void {
+        const call: Call = .{ .name = self.name, .types = self.types };
+        const kind = if (self.is_procedure) "procedure" else "function";
+        try writer.print("{s} {f} is not unique", .{ kind, call });
+    }
+
+    pub const hint = "Could not choose a best candidate function. " ++
+        "You might need to add explicit type casts.";
+};
+
+/// `f(integer) is a procedure`
+pub const OtherKind = struct {
+    /// What the statement can call.
+    wants_procedure: bool,
+    name: []const u8,
+    types: []const Target,
+
+    pub fn format(self: OtherKind, writer: *Writer) Writer.Error!void {
+        const call: Call = .{ .name = self.name, .types = self.types };
+        const kind = if (self.wants_procedure) "not a procedure" else "a procedure";
+        try writer.print("{f} is {s}", .{ call, kind });
+    }
+
+    pub fn hint(self: OtherKind) []const u8 {
+        return if (self.wants_procedure)
+            "To call a function, use SELECT."
+        else
+            "To call a procedure, use CALL.";
+    }
+};
+
+/// `lower(integer)`
+pub const Call = struct {
+    name: []const u8,
+    types: []const Target,
+
+    pub fn format(self: Call, writer: *Writer) Writer.Error!void {
+        try writer.print("{s}(", .{self.name});
+        for (self.types, 0..) |target, i| {
+            if (i > 0) try writer.writeAll(", ");
+            const name: cast_failure.TypeName = .{ .target = target };
+            try writer.print("{f}", .{name});
+        }
+        try writer.writeAll(")");
     }
 };
 
@@ -60,9 +108,13 @@ pub fn tell(
 }
 
 pub fn tellTypes(err: anytype, name: []const u8, types: []const Target) @TypeOf(err) {
-    const wrong: NoFunction = .{ .name = name, .types = types };
-    const refused = reason.give(err, "42883", "{f}", .{wrong});
+    return tellMissing(err, &.{ .name = name, .types = types });
+}
+
+pub fn tellMissing(err: anytype, wrong: *const NoFunction) @TypeOf(err) {
+    const refused = reason.give(err, "42883", "{f}", .{wrong.*});
     reason.suggest("{s}", .{wrong.hint()});
+    reason.pointAt(refused, wrong.name);
     return refused;
 }
 

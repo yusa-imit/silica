@@ -1302,7 +1302,7 @@ pub const Planner = struct {
             },
             .table_function => |tf| {
                 return self.createNode(.{ .table_function_scan = .{
-                    .function_name = tf.name,
+                    .function_name = tf.overload.nameFor(tf.name),
                     .args = tf.args,
                     .alias = tf.alias,
                     .with_ordinality = tf.with_ordinality,

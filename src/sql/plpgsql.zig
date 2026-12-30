@@ -36,6 +36,7 @@ const names_mod = @import("plpgsql_names.zig");
 const Found = names_mod.Found;
 const Known = names_mod.Known;
 const Pages = @import("../storage/pages.zig").Pages;
+const overload = @import("overload.zig");
 const parser_mod = @import("parser.zig");
 const part_change = @import("part_change.zig");
 const Parser = parser_mod.Parser;
@@ -276,7 +277,7 @@ pub fn signOf(
 ) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, name, block_name)) return name;
     var sign: std.ArrayList(u8) = .empty;
-    try sign.print(arena, "{s}(", .{name});
+    try sign.print(arena, "{s}(", .{overload.nameOf(name)});
     for (parameters, 0..) |*parameter, i| {
         const separator = if (i > 0) "," else "";
         try sign.print(arena, "{s}{s}", .{ separator, try typeNameAlone(arena, parameter.type) });
@@ -353,7 +354,7 @@ pub fn check(db: *Database, function: *const StoredFunction) EngineError!void {
     const body = try readBody(db, &arena, function.name, function.body, setting, &given);
     // The tables whose rows and columns the variables have.
     for (body.variables) |*variable| _ = try knownOf(db, arena.allocator(), variable);
-    if (setting.is_sql) try checkCalls(db, &arena, &body);
+    if (setting.is_sql) try checkCalls(db, &arena, &body, function);
     if (!setting.is_sql or function.result.kind == .nothing) return;
     const list = body.main.action.block.statements;
     if (list.len > 0 and canGiveRows(list[list.len - 1].action.run.sql)) {
@@ -369,12 +370,19 @@ const no_outputs_in_sql =
     "calling procedures with output arguments is not supported in SQL functions";
 
 /// Refuses CALL in a function in SQL for a procedure whose result nothing there could take.
-fn checkCalls(db: *Database, arena: *ast.AstArena, body: *const tree.Body) EngineError!void {
+fn checkCalls(
+    db: *Database,
+    arena: *ast.AstArena,
+    body: *const tree.Body,
+    function: *const StoredFunction,
+) EngineError!void {
+    const types = try arena.allocator().alloc(Target, function.parameters.len);
+    for (types, function.parameters) |*to, *parameter| to.* = parameter.type;
     for (body.main.action.block.statements) |*statement| {
         const sql = statement.action.run.sql;
         if (!Run.isCall(sql)) continue;
         const stmt = try inside.parse(db, arena, sql.text);
-        const procedure = try routine.procedureCalled(db, &stmt.call);
+        const procedure = try routine.procedureCalled(db, &stmt.call, types);
         if (procedure.outputs.len > 0) return db.refuse("0A000", "", no_outputs_in_sql, .{});
     }
 }
@@ -2151,7 +2159,7 @@ const Run = struct {
         self.sql = sql.text;
         const found = (try self.ready(sql)).*;
         const stmt = try self.statementOf(sql);
-        const procedure = try routine.procedureCalled(self.db, &stmt.call);
+        const procedure = try routine.procedureCalled(self.db, &stmt.call, &.{});
         const scratch = self.scratch.allocator();
         var places: std.ArrayList(u32) = .empty;
         const named = found.code.statement.call.args;
@@ -2390,13 +2398,13 @@ const Run = struct {
         const sql = try cast.format(scratch, value);
         const values = try scratch.alloc(Value, dynamic.arguments.len);
         const types = try scratch.alloc(Target, dynamic.arguments.len);
-        for (values, types, dynamic.arguments) |*to, *target, argument| {
-            to.* = try self.plainValue(argument);
-            target.* = .ofValue(to.*);
-            if (to.* == .@"enum") target.* = .{ .column_type = .text };
-        }
         const arena = try scratch.create(ast.AstArena);
         arena.* = .init(scratch);
+        for (values, types, dynamic.arguments) |*to, *target, argument| {
+            to.* = try self.plainValue(argument);
+            const found = (try self.ready(argument)).*;
+            target.* = try names_mod.typeOf(db, arena, &found, to.*);
+        }
         const stmt = try inside.parse(db, arena, sql);
         switch (stmt) {
             .select, .insert, .update, .delete, .merge, .call => {},
@@ -2478,7 +2486,7 @@ const Run = struct {
     ) EngineError!void {
         const db = self.db;
         const scratch = self.scratch.allocator();
-        const procedure = try routine.procedureCalled(db, stmt);
+        const procedure = try routine.procedureCalled(db, stmt, &.{});
         const values = try routine.readArguments(db, scratch, procedure, stmt.args);
         const outputs = try callProcedure(db, scratch, procedure, values, .never);
         self.sql = "";

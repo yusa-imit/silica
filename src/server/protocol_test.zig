@@ -1238,6 +1238,39 @@ test "a parameter has the type of its argument" {
     );
 }
 
+test "the types of the parameters choose one of several functions" {
+    try expectTranscript(
+        \\Q CREATE FUNCTION f(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'int' $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\Q CREATE FUNCTION f(bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'bigint' $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\Q CREATE FUNCTION f(text) RETURNS text LANGUAGE sql AS $$ SELECT 'text' $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\Q CREATE FUNCTION f(date) RETURNS text LANGUAGE sql AS $$ SELECT 'date' $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\Q CREATE FUNCTION f(boolean) RETURNS text LANGUAGE sql AS $$ SELECT 'bool' $$
+        \\=> C CREATE FUNCTION ; Z I
+        \\Q CREATE FUNCTION f(text, integer, OUT c text, OUT d int) LANGUAGE sql AS 'SELECT $1, $2'
+        \\=> C CREATE FUNCTION ; Z I
+        \\P a~SELECT f($1), f($2), f($3), f($4), f($5)~23,20,16,1082
+        \\D S a
+        \\B ~a~~1,2,t,2026-01-01,x~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 20 16 1082 25 ; T f:25 f:25 f:25 f:25 f:25 ; 2 ; D int|bigint|bool|date|text
+        \\.. ; C SELECT 1 ; Z I
+        \\P b~SELECT q.d, q.c FROM f($1, $2) q WHERE q.d = $3~
+        \\D S b
+        \\B ~b~~x,4,4~
+        \\E 
+        \\S
+        \\=> 1 ; t 25 23 23 ; T d:23 c:25 ; 2 ; D 4|x ; C SELECT 1 ; Z I
+        \\P c~SELECT f($1)~1700
+        \\S
+        \\=> E 42883 at 8 ; Z I
+    );
+}
+
 test "a CHAR has spaces at its end for a client" {
     try expectTranscript(
         \\Q CREATE TABLE t (c CHAR(4), v VARCHAR(4), x VARCHAR, a CHAR(2)[], r REAL)

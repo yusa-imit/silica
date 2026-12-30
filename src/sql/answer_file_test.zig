@@ -659,3 +659,39 @@ test "partitions have the row triggers of their parents" {
 test "privileges and policies of partitions" {
     try expectAnswers("partition_access");
 }
+
+test "which one of several functions with a name a call means" {
+    try expectAnswers("overload");
+}
+
+test "the types that choose one of several functions" {
+    try expectAnswers("overload_type");
+}
+
+test "functions with the same name in FROM and in other functions" {
+    try expectAnswers("overload_place");
+}
+
+test "functions with the same name in what belongs to a table" {
+    try expectAnswers("overload_table");
+}
+
+test "CREATE, ALTER and DROP for one of several functions" {
+    try expectAnswers("overload_change");
+}
+
+test "several functions with a name in statements and in PL/pgSQL" {
+    try expectAnswers("overload_statement");
+}
+
+test "ALTER FUNCTION for one of several functions" {
+    try expectAnswers("overload_alter");
+}
+
+test "what depends on one of several functions" {
+    try expectAnswers("overload_catalog");
+}
+
+test "privileges and owners of functions with the same name" {
+    try expectAnswers("overload_access");
+}
