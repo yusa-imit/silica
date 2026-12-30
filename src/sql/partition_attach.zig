@@ -321,7 +321,7 @@ pub fn attachIndex(
     const found = (try db.findNamedIndex(name)).?;
     const parent = &found.table;
     defer parent.deinit(db.allocator);
-    const index = &parent.indexes[found.place];
+    const index = found.index;
     if (!parent.isPartitioned()) {
         const text = "ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"";
         const err = db.refuse(wrong_kind, "", text, .{own_name(name)});
@@ -332,7 +332,7 @@ pub fn attachIndex(
     const part = (try db.findNamedIndex(part_name)).?;
     const table = &part.table;
     defer table.deinit(db.allocator);
-    const own = &table.indexes[part.place];
+    const own = part.index;
     if (std.mem.eql(u8, own.parent, index.index_name)) return;
     if (own.parent.len > 0) {
         const why = "Index \"{s}\" is already attached to another index.";

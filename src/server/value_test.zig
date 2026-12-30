@@ -211,6 +211,18 @@ test "the number of a type leads back to it" {
             try std.testing.expectEqual(column_type, back.column_type);
             try std.testing.expectEqual(ColumnType.jsonpath, back.modifier.element);
         },
+        .extended => for (std.enums.values(silica.extended.Kind)) |kind| {
+            const target = kind.target(0);
+            const back = value.typeOf(value.oidOf(target));
+            try std.testing.expectEqual(kind, back.extendedKind());
+            const own = target.modifier.precision;
+            const list = value.typeOf(value.oidOf(.{
+                .column_type = .array,
+                .modifier = .{ .element = .extended, .precision = own },
+            }));
+            try std.testing.expectEqual(ColumnType.extended, list.modifier.element);
+            try std.testing.expectEqual(own, list.modifier.precision);
+        },
         else => {
             const back = value.typeOf(value.oidOf(.{ .column_type = column_type }));
             try std.testing.expectEqual(column_type, back.column_type);

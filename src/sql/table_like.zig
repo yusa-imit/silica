@@ -234,11 +234,11 @@ pub fn finish(
             }
         }
         if (!like.including.indexes) continue;
-        for (table.indexes) |*index| {
+        for (table.indexLists()) |indexes| for (indexes) |*index| {
             const name = try copyIndex(db, arena, table, index, stmt.name) orelse continue;
             if (!like.including.comments) continue;
             try copyComment(db, .{ .name = index.index_name }, .{ .name = name });
-        }
+        };
     }
 }
 

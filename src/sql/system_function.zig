@@ -25,6 +25,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
+const extended = @import("extended.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const schema_mod = @import("schema.zig");
 const Span = @import("stability.zig").Span;
@@ -558,6 +559,10 @@ fn runPlain(
     for (arguments[0..values.len], values, function.arguments[0..values.len]) |*to, value, wanted| {
         if (wanted.column_type == .untyped) {
             to.* = value;
+        } else if (wanted.column_type == .extended) {
+            const kind = extended.Kind.of(wanted.modifier.precision) orelse
+                extended.Kind.ofValues(values);
+            to.* = try vectorOf(arena, value, kind);
         } else if (value == .text and wanted.objectType() == .regclass) {
             to.* = try numberOfRelation(db, arena, value);
         } else {
@@ -566,6 +571,16 @@ fn runPlain(
     }
     const result = try own(db, arena, arguments[0..values.len]);
     return result.dupe(gpa);
+}
+
+/// Only a text of the statement becomes a vector here, and one with numbers of another size.
+fn vectorOf(arena: Allocator, value: Value, kind: extended.Kind) EvalError!Value {
+    switch (value) {
+        .extended => |bytes| if (extended.Kind.ofValue(bytes) == kind) return value,
+        .text => {},
+        else => return error.TypeError,
+    }
+    return cast.cast(arena, value, kind.target(0), .assignment);
 }
 
 /// A text is the name of a table, an index, a view or a sequence.

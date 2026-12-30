@@ -410,6 +410,7 @@ fn exprsEqual(a: *const ast.Expr, b: *const ast.Expr) bool {
         .float_literal => |av| av == b.float_literal,
         .numeric_literal => |av| std.mem.eql(u8, av, b.numeric_literal),
         .string_literal => |av| std.mem.eql(u8, av, b.string_literal),
+        .extended_literal => |av| std.mem.eql(u8, av, b.extended_literal),
         .boolean_literal => |av| av == b.boolean_literal,
         .null_literal => true,
         .column_ref => |av| {

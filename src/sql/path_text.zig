@@ -66,7 +66,7 @@ pub fn of(
     }) orelse return sql;
     var changes: Changes = .{ .snapshot = snapshot, .arena = arena, .sql = sql };
     for (parsed.parts.types.items) |*part| {
-        if (extension.find(part.text)) |known| {
+        if (extension.ofType(part.text)) |known| {
             try changes.addExtended(.type, part.token, known);
         } else if (snapshot.type_numbers.get(part.text)) |number| {
             if (snapshot.types.getPtr(number)) |found| try changes.add(.type, part.token, found);

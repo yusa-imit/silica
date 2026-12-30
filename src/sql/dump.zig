@@ -565,7 +565,7 @@ pub const Dump = struct {
         table: *const TableInfo,
         scope: enum { with_partitions, without_partitions },
     ) !void {
-        for (table.indexes) |index| {
+        for (table.indexLists()) |indexes| for (indexes) |index| {
             // PRIMARY KEY and UNIQUE make theirs.
             if (table.isOfConstraint(&index)) continue;
             try self.out.writeAll(if (index.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
@@ -581,7 +581,7 @@ pub const Dump = struct {
             if (index.are_nulls_equal) try self.out.writeAll(" NULLS NOT DISTINCT");
             try self.writeExpression(" WHERE ", index.condition, "");
             try self.out.writeAll(";\n");
-        }
+        };
     }
 
     /// `signs` are the operators of an EXCLUDE.
@@ -695,7 +695,9 @@ pub const Dump = struct {
         const kind = if (table.isView()) "MATERIALIZED VIEW" else "TABLE";
         try self.writeComment(kind, table.name, "");
         for (table.columns) |*column| try self.writeComment("COLUMN", table.name, column.name);
-        for (table.indexes) |*index| try self.writeComment("INDEX", index.index_name, "");
+        for (table.indexLists()) |indexes| {
+            for (indexes) |*index| try self.writeComment("INDEX", index.index_name, "");
+        }
     }
 
     fn writeComment(
@@ -1659,6 +1661,10 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         },
         .range => try writeUpper(out, target.rangeKind().?.name()),
         .multirange => try writeUpper(out, target.rangeKind().?.multirangeName()),
+        .extended => {
+            try writeUpper(out, target.extendedKind().?.name());
+            if (modifier.length > 0) try out.print("({d})", .{modifier.length});
+        },
         // Of a function.
         .untyped => try out.writeAll(polymorphic.Kind.of(target).?.name()),
         else => |found| try writeUpper(out, @tagName(found)),
@@ -1868,6 +1874,26 @@ test "a dump makes texts without case again" {
         \\CREATE VIEW v AS SELECT id FROM a WHERE word = 'it''s' AND id <> 'x'::citext;
         \\CREATE FUNCTION f(a CITEXT, b CITEXT[]) RETURNS CITEXT LANGUAGE sql AS 'SELECT a';
         \\INSERT INTO a (id, of_domain) VALUES ('Ab', 'C@d');
+        \\
+    );
+}
+
+test "a dump makes vectors and their indexes again" {
+    try expectRoundTrip(
+        \\CREATE EXTENSION vector;
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, v VECTOR(3) DEFAULT '[0,0,1]', h HALFVEC(2),
+        \\  any_length VECTOR, list VECTOR(2)[], CHECK (v <-> '[0,0,0]' < 100), day DATE);
+        \\CREATE INDEX near ON a USING hnsw (v vector_l2_ops) WITH (m = 8);
+        \\CREATE INDEX ON a USING ivfflat (h halfvec_cosine_ops);
+        \\CREATE INDEX ON a USING hnsw ((any_length::vector(3)) vector_ip_ops) WHERE id > 5;
+        \\CREATE INDEX of_day ON a USING brin (day, id int4_bloom_ops);
+        \\CREATE UNIQUE INDEX ON a (v);
+        \\COMMENT ON INDEX near IS 'for similar ones';
+        \\CREATE VIEW b AS SELECT id, v <=> '[1,1,1]'::vector AS far, sum(h) OVER () FROM a;
+        \\CREATE FUNCTION f(a VECTOR, b HALFVEC[]) RETURNS VECTOR LANGUAGE sql AS 'SELECT a';
+        \\CREATE MATERIALIZED VIEW c AS SELECT avg(v) AS v FROM a;
+        \\CREATE INDEX ON c USING hnsw ((v::vector(3)) vector_l2_ops);
+        \\INSERT INTO a VALUES (1, '[1,2.5,-3e-7]', '[0.1,2]', '[1,2,3,4]', '{"[1,2]",NULL}');
         \\
     );
 }

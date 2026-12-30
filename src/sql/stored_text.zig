@@ -223,7 +223,7 @@ fn addOfTable(
         const own: Owner.OfTable = .{ .table = name, .name = try arena.dupe(u8, constraint.name) };
         try add(arena, texts, constraint.rule.check, .{ .check = own });
     }
-    for (table.indexes) |*index| {
+    for (table.indexLists()) |indexes| for (indexes) |*index| {
         if (index.isPlain()) continue;
         const own = try arena.dupe(u8, index.index_name);
         for (index.expressions, 0..) |sql, i| {
@@ -232,7 +232,7 @@ fn addOfTable(
         }
         const place: Owner.OfIndex = .{ .table = name, .name = own, .expression = null };
         try add(arena, texts, index.condition, .{ .index = place });
-    }
+    };
     if (table.partitioning) |*own| for (own.key.expressions, 0..) |sql, i| {
         const owner: Owner = .{ .partition_key = .{ .table = name, .expression = i } };
         try add(arena, texts, sql, owner);
@@ -298,20 +298,7 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             altered.constraints = constraints;
             try catalog.replaceTable(&altered);
         },
-        .index => |of| {
-            const table = try catalog.getTable(of.table);
-            defer table.deinit(catalog.allocator);
-            const indexes = try arena.dupe(catalog_mod.IndexInfo, table.indexes);
-            for (indexes) |*index| {
-                if (!std.mem.eql(u8, index.index_name, of.name)) continue;
-                const expressions = try arena.dupe([]const u8, index.expressions);
-                if (of.expression) |i| expressions[i] = sql else index.condition = sql;
-                index.expressions = expressions;
-            }
-            var altered = table;
-            altered.indexes = indexes;
-            try catalog.replaceTable(&altered);
-        },
+        .index => |of| try replaceInIndex(catalog, arena, &of, sql),
         .partition_key => |of| {
             const table = try catalog.getTable(of.table);
             defer table.deinit(catalog.allocator);
@@ -333,6 +320,29 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
         },
         .policy, .trigger, .function => unreachable,
     }
+}
+
+fn replaceInIndex(
+    catalog: *Catalog,
+    arena: Allocator,
+    of: *const Owner.OfIndex,
+    sql: []const u8,
+) !void {
+    const table = try catalog.getTable(of.table);
+    defer table.deinit(catalog.allocator);
+    var altered = table;
+    const lists = [_]*[]const catalog_mod.IndexInfo{ &altered.indexes, &altered.idle_indexes };
+    for (lists) |list| {
+        const indexes = try arena.dupe(catalog_mod.IndexInfo, list.*);
+        for (indexes) |*index| {
+            if (!std.mem.eql(u8, index.index_name, of.name)) continue;
+            const expressions = try arena.dupe([]const u8, index.expressions);
+            if (of.expression) |i| expressions[i] = sql else index.condition = sql;
+            index.expressions = expressions;
+        }
+        list.* = indexes;
+    }
+    try catalog.replaceTable(&altered);
 }
 
 /// The conditions of a domain with another text for one of them, or without it.

@@ -20,6 +20,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
 const Domain = @import("domain.zig").Domain;
+const extended = @import("extended.zig");
 const extension = @import("extension.zig");
 const Composite = @import("composite.zig").Composite;
 const Enumeration = enumeration.Enumeration;
@@ -121,8 +122,7 @@ pub const OwnType = struct {
         row_of: u32,
         /// The number of the relation that has its fields.
         composite: u32,
-        /// The type CITEXT of the extension with this name.
-        caseless,
+        of_extension: *const extension.Extension,
     },
 };
 
@@ -144,8 +144,8 @@ pub const Snapshot = struct {
     /// That of `search_path`, because some rows have names that depend on it.
     path_key: u64,
     user_count: u32 = 1,
-    /// The number of the type CITEXT, or 0.
-    caseless_type: u32 = 0,
+    /// The numbers of the types of the extensions that the database has.
+    extension_types: std.StringArrayHashMapUnmanaged(u32) = .empty,
     /// The names of the schemas.
     schemas: std.AutoArrayHashMapUnmanaged(u32, []const u8) = .empty,
     relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
@@ -293,6 +293,11 @@ pub const Snapshot = struct {
 
     fn read(self: *Snapshot) EngineError!void {
         self.readSchemas() catch |err| return Database.catalogError(err);
+        for (std.enums.values(extended.Kind)) |kind| {
+            const numbers = kind.numbers();
+            try self.taken.put(self.arena.allocator(), numbers.type, {});
+            try self.taken.put(self.arena.allocator(), numbers.array, {});
+        }
         for (&system_tables.tables) |*table| {
             try self.addRelation(.{
                 .number = table.number,
@@ -337,7 +342,7 @@ pub const Snapshot = struct {
         for (try self.entriesOf(.type)) |entry| try self.addType(entry.name);
         for (try self.entriesOf(.domain)) |entry| try self.addType(entry.name);
         for (try self.entriesOf(.composite)) |entry| try self.addComposite(entry.name);
-        try self.addCaseless();
+        try self.addTypesOfExtensions();
         for (try self.entriesOf(.table)) |entry| try self.addTable(entry.name);
         for (try self.entriesOf(.sequence)) |entry| {
             const counter = try arena.create(Counter);
@@ -447,22 +452,34 @@ pub const Snapshot = struct {
         try self.type_numbers.put(arena, name, number);
     }
 
-    /// The type of the extension `citext`, if the database has it.
-    fn addCaseless(self: *Snapshot) !void {
+    fn addTypesOfExtensions(self: *Snapshot) !void {
         const arena = self.arena.allocator();
-        const own = extension.caseless_name;
-        const entry = try self.catalog.getEntry(arena, .extension, own) orelse return;
-        const name = try schema_mod.join(arena, extension.schemaIn(entry), own);
-        const place = self.placeOf(name);
-        self.caseless_type = try self.numberFor("type", name, "");
-        try self.types.put(arena, self.caseless_type, .{
-            .number = self.caseless_type,
-            .array = try self.numberFor("type", name, "[]"),
-            .name = name,
-            .own = place.own,
-            .schema = place.schema,
-            .kind = .caseless,
-        });
+        for (&extension.all) |*brought| {
+            if (brought.types.len == 0) continue;
+            const found = try self.catalog.getEntry(arena, .extension, brought.name);
+            const entry = found orelse continue;
+            for (brought.types) |*own| {
+                const name = try schema_mod.join(arena, extension.schemaIn(entry), own.name);
+                const place = self.placeOf(name);
+                const kind = extended.Kind.ofName(own.name);
+                const number = if (kind) |known|
+                    known.numbers().type
+                else
+                    try self.numberFor("type", name, "");
+                try self.extension_types.put(arena, own.name, number);
+                try self.types.put(arena, number, .{
+                    .number = number,
+                    .array = if (kind) |known|
+                        known.numbers().array
+                    else
+                        try self.numberFor("type", name, "[]"),
+                    .name = name,
+                    .own = place.own,
+                    .schema = place.schema,
+                    .kind = .{ .of_extension = brought },
+                });
+            }
+        }
     }
 
     fn addTable(self: *Snapshot, name: []const u8) !void {
@@ -470,13 +487,13 @@ pub const Snapshot = struct {
         const table = try arena.create(TableInfo);
         table.* = try self.catalog.getTable(name);
         const number = try self.addNamed(name, .{ .table = table });
-        for (table.indexes) |*index| {
+        for (table.indexLists()) |indexes| for (indexes) |*index| {
             _ = try self.addNamed(index.index_name, .{ .index = .{
                 .table = table,
                 .table_number = number,
                 .info = index,
             } });
-        }
+        };
         for (table.columns) |*column| {
             if (!column.flags.autoincrement or column.numbering.sequence.len > 0) continue;
             // It has no entry of its own yet.
@@ -622,8 +639,8 @@ pub const Snapshot = struct {
         if (target.modifier.domain) |domain| return self.type_numbers.get(domain.name) orelse 0;
         const row = target.modifier.composite;
         if (row == null) if (system_types.numberOf(target)) |number| return number;
-        const number = if (target.isCaseless())
-            self.caseless_type
+        const number = if (target.nameInExtension()) |name|
+            self.extension_types.get(name) orelse 0
         else if (row != null and row.?.is_of_table)
             if (self.findRelation(row.?.name)) |relation| relation.row_type else 0
         else

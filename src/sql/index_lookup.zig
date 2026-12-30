@@ -625,6 +625,7 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
             const own = constant.plain();
             return if (own == .text) .{ .citext = own.text } else null;
         },
+        .extended => return if (constant == .extended) constant else null,
         .@"enum" => return if (constant == .@"enum") constant else null,
         .range => return if (constant == .range) constant else null,
         .multirange => return if (constant == .multirange) constant else null,

@@ -81,7 +81,7 @@ pub fn list(snapshot: *Snapshot, arena: Allocator) ![]const Dependency {
         const object: Object = .{ .class = .pg_type, .number = own.number };
         switch (own.kind) {
             .domain => |domain| try all.addType(object, 0, domain.base),
-            .caseless => try all.addToExtension(object, extension.caseless_name),
+            .of_extension => |brought| try all.addToExtension(object, brought.name),
             .enumeration, .row_of, .composite => {},
         }
     }

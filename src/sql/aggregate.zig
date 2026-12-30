@@ -31,6 +31,7 @@ const reason = @import("reason.zig");
 const sort_key = @import("sort_key.zig");
 const stable_sort = @import("stable_sort.zig");
 const Evaluator = sort_key.Evaluator;
+const VectorSum = @import("vector_sum.zig").VectorSum;
 
 pub const Error = executor.EvalError;
 
@@ -60,6 +61,7 @@ pub const Accumulator = struct {
     is_blob: bool = false,
     /// The keys of the object, if there can be no two of the same.
     keys: ?*json_function.Keys = null,
+    vectors: ?*VectorSum = null,
 
     pub fn deinit(self: *Accumulator) void {
         self.sum.deinit(self.gpa);
@@ -74,6 +76,10 @@ pub const Accumulator = struct {
         if (self.keys) |keys| {
             keys.deinit(self.gpa);
             self.gpa.destroy(keys);
+        }
+        if (self.vectors) |vectors| {
+            vectors.deinit(self.gpa);
+            self.gpa.destroy(vectors);
         }
     }
 
@@ -96,7 +102,10 @@ pub const Accumulator = struct {
         if (!takes_null) for (args) |arg| if (arg == .null_value) return;
         switch (self.func) {
             .count, .count_star => {},
-            .sum, .avg => try self.sum.add(self.gpa, args[0]),
+            .sum, .avg => if (args[0] == .extended)
+                try self.addVector(args[0].extended)
+            else
+                try self.sum.add(self.gpa, args[0]),
             .min => try self.keepBest(args[0], .lt),
             .max => try self.keepBest(args[0], .gt),
             .bool_and, .every => self.truth = try truthOf(args[0]) and self.truth orelse true,
@@ -246,8 +255,12 @@ pub const Accumulator = struct {
         };
         return switch (func) {
             .count, .count_star, .regr_count => .{ .integer = self.count },
-            .sum => self.sum.total(self.gpa),
-            .avg => self.sum.average(self.gpa, self.count),
+            .sum, .avg => if (self.vectors) |vectors|
+                .{ .extended = try vectors.result(self.gpa, self.count) }
+            else if (func == .sum)
+                self.sum.total(self.gpa)
+            else
+                self.sum.average(self.gpa, self.count),
             .min, .max, .any_value, .range_intersect_agg => try self.best.dupe(self.gpa),
             .range_agg => {
                 const ranges = try self.gpa.alloc(range_mod.Range, self.elements.items.len);
@@ -271,6 +284,16 @@ pub const Accumulator = struct {
             else
                 .null_value,
         };
+    }
+
+    fn addVector(self: *Accumulator, value: []const u8) Error!void {
+        const vectors = self.vectors orelse created: {
+            const vectors = try self.gpa.create(VectorSum);
+            vectors.* = .init(if (self.func == .sum) .sum else .avg);
+            self.vectors = vectors;
+            break :created vectors;
+        };
+        try vectors.add(self.gpa, value);
     }
 
     /// For a variance. PostgreSQL gives the one of exact numbers as an exact number.

@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const extended = @import("extended.zig");
 const executor = @import("executor.zig");
 const HiddenValues = executor.HiddenValues;
 const index_row = @import("index_row.zig");
@@ -124,6 +125,10 @@ fn lendValue(
             .place = std.mem.readInt(u64, bytes[1..9], .little),
             .text = bytes[13..],
         } },
+        0x1D => if (extended.isValid(bytes[5..]))
+            .{ .extended = bytes[5..] }
+        else
+            return error.InvalidRowData,
         0x1C => .{ .numeric = numeric.load(bytes[5..]) orelse return error.InvalidRowData },
         else => (try executor.deserializeValue(arena, data, start)).value,
     };

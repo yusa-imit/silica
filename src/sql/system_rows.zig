@@ -394,7 +394,7 @@ const Rows = struct {
             .relpartbound = try self.bounds.textOf(self.arena, self.snapshot, table),
             .relpersistence = self.persistenceOf(relation),
             .relreplident = "d",
-            .relhasindex = table.indexes.len > 0,
+            .relhasindex = table.indexes.len + table.idle_indexes.len > 0,
             .relnatts = table.columns.len,
             .relchecks = checks_count,
             // As in PostgreSQL, a foreign key is kept by triggers.
@@ -1231,7 +1231,7 @@ const Rows = struct {
 
     fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
         if (own.kind == .domain) return self.addDomain(own, own.kind.domain);
-        if (own.kind == .caseless) return self.addCaseless(own);
+        if (own.kind == .of_extension) return self.addTypeOfExtension(own);
         const is_row = own.kind == .row_of or own.kind == .composite;
         const owner = try self.ownerOf(if (own.kind == .row_of) .table else .type, own.name);
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
@@ -1275,10 +1275,11 @@ const Rows = struct {
         });
     }
 
-    /// The type CITEXT, which is stored and read as a text.
-    fn addCaseless(self: *Rows, own: *const system_catalog.OwnType) !void {
-        const functions = system_text.ownFunctionNumber("text");
-        const shape: Shape = .of(system_types.text);
+    /// The type CITEXT is stored and read as a text.
+    fn addTypeOfExtension(self: *Rows, own: *const system_catalog.OwnType) !void {
+        const is_text = std.mem.eql(u8, own.own, "citext");
+        const functions = system_text.ownFunctionNumber(if (is_text) "text" else "enum");
+        const shape: Shape = if (is_text) .of(system_types.text) else .long;
         try self.add(.pg_type, .{
             .oid = own.number,
             .typname = own.own,
@@ -1286,7 +1287,7 @@ const Rows = struct {
             .typowner = system_catalog.owner,
             .typlen = shape.size,
             .typtype = "b",
-            .typcategory = "S",
+            .typcategory = if (is_text) "S" else "U",
             .typisdefined = true,
             .typdelim = ",",
             .typarray = own.array,
@@ -1323,6 +1324,7 @@ const Rows = struct {
             .@"enum" => "E",
             .array => "A",
             .citext => "S",
+            .extended => "U",
             else => if (system_types.find(self.snapshot.typeNumber(values))) |found|
                 try self.arena.dupe(u8, &.{found.type.category})
             else
@@ -1377,7 +1379,8 @@ const Rows = struct {
     fn addArray(self: *Rows, array: *const Array) !void {
         const element = array.element;
         const functions = system_text.ownFunctionNumber("array");
-        const is_caseless = element != 0 and element == self.snapshot.caseless_type;
+        const caseless = self.snapshot.extension_types.get("citext");
+        const is_caseless = element != 0 and element == caseless;
         const collation = Shape.of(if (is_caseless) system_types.text else element).collation;
         try self.add(.pg_type, .{
             .oid = array.number,
@@ -1890,11 +1893,17 @@ const Rows = struct {
 
     fn addAccessMethods(self: *Rows) !void {
         try self.add(.pg_am, .{ .oid = heap, .amname = "heap", .amtype = "t" });
-        for (std.enums.values(catalog.IndexType)) |index_type| try self.add(.pg_am, .{
-            .oid = numberOfMethod(index_type),
-            .amname = @tagName(index_type),
-            .amtype = "i",
-        });
+        for (std.enums.values(catalog.IndexType)) |index_type| {
+            if (index_type.extension()) |name| {
+                const entry = try self.snapshot.catalog.getEntry(self.arena, .extension, name);
+                if (entry == null) continue;
+            }
+            try self.add(.pg_am, .{
+                .oid = numberOfMethod(index_type),
+                .amname = @tagName(index_type),
+                .amtype = "i",
+            });
+        }
     }
 
     fn addOperatorClasses(self: *Rows) !void {
@@ -2211,6 +2220,7 @@ const Shape = struct {
         // An array of a type that somebody has made is like an array of numbers.
         const is_array = target.column_type == .array and system_types.find(number) == null;
         if (target.modifier.composite != null) return row;
+        if (target.column_type == .extended) return long;
         return .of(if (is_array) system_types.integer_array else number);
     }
 
@@ -2220,6 +2230,15 @@ const Shape = struct {
         .alignment = "d",
         .collation = 0,
         .storage = "x",
+        .is_by_value = false,
+    };
+
+    /// Of a type of an extension, as `vector` has it.
+    const long: Shape = .{
+        .size = -1,
+        .alignment = "i",
+        .collation = 0,
+        .storage = "e",
         .is_by_value = false,
     };
 
@@ -2269,6 +2288,9 @@ fn numberOfMethod(index_type: catalog.IndexType) u32 {
         .hash => 405,
         .gist => 783,
         .gin => 2742,
+        .brin => 3580,
+        .hnsw => 13_696,
+        .ivfflat => 13_697,
     };
 }
 

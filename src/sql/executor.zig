@@ -34,6 +34,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
 const array_function = @import("array_function.zig");
+const extended = @import("extended.zig");
 const function_mod = @import("function.zig");
 const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
@@ -64,6 +65,7 @@ const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
 const network_function = @import("network_function.zig");
+const vector_function = @import("vector_function.zig");
 const numeric_math = @import("numeric.zig");
 const search_function = @import("search_function.zig");
 const select_plan = @import("select_plan.zig");
@@ -172,6 +174,8 @@ pub const Value = union(enum) {
     real: f64,
     text: []const u8,
     citext: []const u8,
+    /// One of another type of an extension, see `extended.zig`.
+    extended: []const u8,
     blob: []const u8,
     boolean: bool,
     date: i32, // days since epoch (1970-01-01)
@@ -235,6 +239,10 @@ pub const Value = union(enum) {
             .citext => |av| switch (b) {
                 .citext => |bv| letters.orderOfSmall(av, bv),
                 .text => |bv| std.mem.order(u8, av, bv),
+                else => .gt,
+            },
+            .extended => |av| switch (b) {
+                .extended => |bv| extended.order(av, bv),
                 else => .gt,
             },
             .blob => |av| switch (b) {
@@ -410,6 +418,7 @@ pub const Value = union(enum) {
         return switch (self) {
             .text => |v| .{ .text = try allocator.dupe(u8, v) },
             .citext => |v| .{ .citext = try allocator.dupe(u8, v) },
+            .extended => |v| .{ .extended = try allocator.dupe(u8, v) },
             .blob => |v| .{ .blob = try allocator.dupe(u8, v) },
             .array => |v| {
                 const elems = try allocator.alloc(Value, v.len);
@@ -438,7 +447,7 @@ pub const Value = union(enum) {
     /// Free heap-allocated value data.
     pub fn free(self: Value, allocator: Allocator) void {
         switch (self) {
-            .text, .citext => |v| allocator.free(v),
+            .text, .citext, .extended => |v| allocator.free(v),
             .blob => |v| allocator.free(v),
             .array => |v| {
                 for (v) |elem| elem.free(allocator);
@@ -665,7 +674,7 @@ pub fn serializedValueSize(v: Value) usize {
     switch (v) {
         .integer => s += 8,
         .real => s += 8,
-        .text, .citext => |t| s += 4 + t.len,
+        .text, .citext, .extended => |t| s += 4 + t.len,
         .blob => |b| s += 4 + b.len,
         .boolean => s += 1,
         .date => s += 4,
@@ -717,6 +726,7 @@ fn bytesTag(value: Value) u8 {
         .jsonb => 0x12,
         .citext => 0x18,
         .jsonpath => 0x19,
+        .extended => 0x1D,
         else => unreachable, // The other values are not stored that way.
     };
 }
@@ -755,15 +765,13 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
     switch (v) {
         .integer => |i| {
             buf[pos] = 0x01;
-            pos += 1;
-            std.mem.writeInt(i64, buf[pos..][0..8], i, .little);
-            pos += 8;
+            std.mem.writeInt(i64, buf[pos + 1 ..][0..8], i, .little);
+            pos += 9;
         },
         .real => |r| {
             buf[pos] = 0x02;
-            pos += 1;
-            std.mem.writeInt(u64, buf[pos..][0..8], @bitCast(r), .little);
-            pos += 8;
+            std.mem.writeInt(u64, buf[pos + 1 ..][0..8], @bitCast(r), .little);
+            pos += 9;
         },
         .boolean => |b| {
             buf[pos] = 0x05;
@@ -773,9 +781,8 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
         },
         .date => |d| {
             buf[pos] = 0x06;
-            pos += 1;
-            std.mem.writeInt(i32, buf[pos..][0..4], d, .little);
-            pos += 4;
+            std.mem.writeInt(i32, buf[pos + 1 ..][0..4], d, .little);
+            pos += 5;
         },
         .time, .timestamp, .timestamptz => |micros| {
             buf[pos] = if (v == .time) 0x07 else if (v == .timestamp) 0x08 else 0x13;
@@ -793,9 +800,8 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
         .numeric => |number| pos = serializeNumeric(buf, pos, number),
         .uuid => |u| {
             buf[pos] = 0x0B;
-            pos += 1;
-            @memcpy(buf[pos..][0..16], &u);
-            pos += 16;
+            @memcpy(buf[pos + 1 ..][0..16], &u);
+            pos += 17;
         },
         .inet, .cidr => |network| {
             buf[pos] = if (v == .inet) 0x16 else 0x17;
@@ -813,6 +819,10 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos = serializeValues(buf, pos, record.values);
         },
         .text, .citext, .blob, .tsvector, .tsquery, .json, .jsonb, .jsonpath => |bytes| {
+            buf[pos] = bytesTag(v);
+            pos = appendCounted(buf, pos + 1, bytes);
+        },
+        .extended => |bytes| {
             buf[pos] = bytesTag(v);
             pos = appendCounted(buf, pos + 1, bytes);
         },
@@ -1018,6 +1028,12 @@ fn deserializeOther(gpa: Allocator, tag: u8, data: []const u8) !DeserializeResul
             const number = try lent.dupe(gpa);
             return .{ .value = .{ .numeric = number }, .bytes_read = 5 + length };
         },
+        0x1D => {
+            const stored = try readLenPrefixed(gpa, data, 0);
+            errdefer gpa.free(stored.bytes);
+            if (!extended.isValid(stored.bytes)) return error.InvalidRowData;
+            return .{ .value = .{ .extended = stored.bytes }, .bytes_read = 1 + stored.end };
+        },
         else => return deserializeNetwork(tag, data),
     }
 }
@@ -1201,7 +1217,7 @@ pub inline fn sizeAt(data: []const u8, start: usize) error{InvalidRowData}!usize
 fn sizeOfValue(data: []const u8, start: usize) error{InvalidRowData}!usize {
     if (start >= data.len) return error.InvalidRowData;
     const size: usize = switch (data[start]) {
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1C => {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1C, 0x1D => {
             const size = 5 + @as(usize, try readLength(data, start + 1));
             return if (size > data.len - start) error.InvalidRowData else size;
         },
@@ -1671,6 +1687,9 @@ noinline fn evalOperands(
             return network_function.apply(gpa, sign, left.value, right.value);
         }
     }
+    if (vector_function.isBeside(left.value, right.value)) {
+        if (try vector_function.apply(gpa, op, left.value, right.value)) |value| return value;
+    }
     const operator = arithmeticOperator(op) orelse {
         const has_text = left.isUntyped() != right.isUntyped();
         if (has_text and isBitwise(op)) return evalBitsOfText(gpa, op, left.value, right.value);
@@ -1704,6 +1723,10 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
         .array, .blob, .jsonb, .tsvector, .tsquery => break true,
         else => {},
     } else false;
+    if (vector_function.isBeside(left.value, right.value)) {
+        const own = try vector_function.apply(gpa, .concat, left.value, right.value);
+        if (own) |value| return value;
+    }
     if (!has_typed) return joining.join(gpa, left.value, right.value);
     const a = try left.valueBeside(gpa, right.value);
     defer a.free(gpa);
@@ -1982,6 +2005,7 @@ pub fn evalExpr(
         .numeric_literal => |v| return .{ .numeric = try cast.parseNumeric(allocator, v) },
         .string_literal => |v| return .{ .text = try allocator.dupe(u8, v) },
         .blob_literal => |v| return .{ .blob = try allocator.dupe(u8, v) },
+        .extended_literal => |v| return .{ .extended = try allocator.dupe(u8, v) },
         .boolean_literal => |v| return .{ .boolean = v },
         .null_literal => return .null_value,
         .column_default => return EvalError.UnsupportedExpression, // The engine puts it in.
@@ -2359,6 +2383,7 @@ pub fn lentValue(row: *const Row, expr: *const ast.Expr) ?Value {
     return switch (bare.*) {
         .column_ref => |name| row.get(name),
         .string_literal => |text| .{ .text = text },
+        .extended_literal => |bytes| .{ .extended = bytes },
         else => null,
     };
 }
@@ -3026,10 +3051,15 @@ noinline fn catalogFunction(
 ) EvalError!Value {
     if (args.len > system_function.arguments_max) return error.TypeError;
     var values: [system_function.arguments_max]Value = undefined;
+    var are_lent: [system_function.arguments_max]bool = undefined;
     var count: usize = 0;
-    defer for (values[0..count]) |value| value.free(allocator);
+    defer for (values[0..count], are_lent[0..count]) |value, is_lent| {
+        if (!is_lent) value.free(allocator);
+    };
     for (args) |arg| {
-        values[count] = try evalExpr(io, allocator, arg, row, catalog);
+        const lent = lentValue(row, arg);
+        values[count] = lent orelse try evalExpr(io, allocator, arg, row, catalog);
+        are_lent[count] = lent != null;
         count += 1;
     }
     const evaluator = try SubqueryEvaluator.of(catalog);
@@ -3128,6 +3158,9 @@ fn evalBuiltin(
     row: *const Row,
     catalog: ?*Catalog,
 ) (EvalError || error{UnknownFunction})!Value {
+    if (@hasField(@TypeOf(fc), "of_extension")) if (fc.of_extension) |function| {
+        return catalogFunction(io, allocator, fc.name, function, fc.args, row, catalog);
+    };
     if (function_mod.find(fc.name)) |function| {
         if (fc.args.len == 1 and std.ascii.eqlIgnoreCase(fc.name, "age")) {
             const today: ast.Expr = .{ .function_call = .{ .name = "current_date", .args = &.{} } };
@@ -3270,6 +3303,7 @@ noinline fn evalSpecial(
             .range => "range",
             .multirange => "multirange",
             .citext => "citext",
+            .extended => |bytes| extended.Kind.ofValue(bytes).name(),
             .array => "array",
             .record => "record",
             .tsvector => "tsvector",
@@ -5996,6 +6030,7 @@ pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
         },
         .text, .blob, .tsvector, .tsquery, .json, .jsonpath => |bytes| hasher.update(bytes),
         .citext => |text| letters.hashSmall(hasher, text),
+        .extended => |bytes| extended.hash(hasher, bytes),
         .jsonb => |text| json.hash(hasher, text),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),

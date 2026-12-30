@@ -116,6 +116,9 @@ So are those for the planner of PostgreSQL: the ones that begin with `enable_`, 
 `recursive_worktable_factor` and `temp_buffers`. Silica finds its plans without them, so `SET enable_seqscan = off` does
 not make it use an index. [EXPLAIN](SQL_REFERENCE.md#explain) shows what it does.
 
+The settings of the extension [`vector`](SQL_REFERENCE.md#vector) that begin with `hnsw.` and `ivfflat.` change nothing
+either, because a query for the nearest vectors reads all of them.
+
 A commit waits for the disk whatever `synchronous_commit` says.
 
 ## The File `silica.conf`

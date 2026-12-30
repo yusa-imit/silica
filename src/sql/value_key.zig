@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const extended = @import("extended.zig");
 const executor = @import("executor.zig");
 const json = @import("json.zig");
 const letters = @import("../util/letters.zig");
@@ -59,6 +60,7 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
             }
             try key.appendSlice(gpa, &.{ 0, 0 });
         },
+        .extended => |bytes| try extended.appendKey(gpa, key, bytes),
         .@"enum" => |label| {
             std.mem.writeInt(u64, try key.addManyAsArray(gpa, 8), label.place, .big);
         },

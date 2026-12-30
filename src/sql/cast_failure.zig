@@ -10,6 +10,7 @@ const TypeModifier = catalog.TypeModifier;
 const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
 const numeric = @import("numeric.zig");
+const extended = @import("extended.zig");
 const range = @import("range.zig");
 const reason = @import("reason.zig");
 const system_types = @import("system_types.zig");
@@ -215,6 +216,9 @@ pub fn typeOf(value: Value) Target {
     if (range.isValue(number)) {
         if (range.kindOf(number)) |kind| target.modifier.precision = @backingInt(kind);
     }
+    if (number == .extended) {
+        target.modifier.precision = @backingInt(extended.Kind.ofValue(number.extended));
+    }
     if (number != .integer) return target;
     if (std.math.cast(i32, number.integer) != null) target.modifier.precision = 4;
     return target;
@@ -235,9 +239,9 @@ pub const TypeName = struct {
             if (self.target.column_type == .array) try writer.writeAll("[]");
             return;
         }
-        if (self.target.isCaseless()) {
-            const is_array = self.target.column_type == .array;
-            return writer.writeAll(if (is_array) "citext[]" else "citext");
+        if (self.target.nameInExtension()) |name| {
+            try writer.writeAll(name);
+            return if (self.target.column_type == .array) writer.writeAll("[]");
         }
         const is_list = self.target.column_type == .array;
         // The texts in a list become TEXT if nothing else is known.

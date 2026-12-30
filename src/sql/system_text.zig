@@ -12,6 +12,7 @@ const ColumnInfo = catalog.ColumnInfo;
 const column_names = @import("column_names.zig");
 const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
+const extended = @import("extended.zig");
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
 const path_text = @import("path_text.zig");
@@ -238,6 +239,8 @@ pub fn writeType(
     for (snapshot.types.values()) |*own| {
         if (own.number != number and own.array != number) continue;
         try writePlaced(out, snapshot, .type, own);
+        const is_extended = extended.Kind.ofNumber(own.number) != null;
+        if (is_extended) if (limits) |length| if (length > 0) try out.print("({d})", .{length});
         if (own.array == number) try out.writeAll("[]");
         return true;
     }

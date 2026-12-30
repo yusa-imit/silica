@@ -288,6 +288,12 @@ test "how similar texts are, and indexes of trigrams" {
     try expectAnswers("trigram");
 }
 
+// These answers are from silica itself, because PostgreSQL comes without pgvector. They have been
+// compared with those that the tests of pgvector 0.8.1 expect.
+test "vectors, and indexes that are only names" {
+    try expectAnswers("vector");
+}
+
 test "values that do not fit, and what the errors say" {
     try expectAnswers("values_that_do_not_fit");
 }

@@ -5,6 +5,7 @@ const std = @import("std");
 const cast = @import("cast.zig");
 const range_function = @import("range_function.zig");
 const trigram_function = @import("trigram_function.zig");
+const vector_function = @import("vector_function.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -244,6 +245,7 @@ pub const TokenType = enum {
     followed_by, // <->
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
+    vector_operator, // <=>
     network_operator, // <<= and >>=
     /// `^@`
     begins_with,
@@ -743,6 +745,10 @@ pub const Tokenizer = struct {
             },
             '<' => {
                 if (self.trigramOperator()) |token| return token;
+                if (vector_function.signAt(self.source[start..])) |sign| {
+                    self.pos += @intCast(sign.len);
+                    return .{ .type = .vector_operator, .start = start, .len = 3 };
+                }
                 self.pos += 1;
                 if (std.mem.startsWith(u8, self.source[start..], "<->")) {
                     self.pos += 2;

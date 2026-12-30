@@ -929,7 +929,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
         .array => |v| executor.formatArray(allocator, v) catch null,
-        .record, .inet, .cidr, .citext => cast.format(allocator, val) catch null,
+        .record, .inet, .cidr, .citext, .extended => cast.format(allocator, val) catch null,
         .range, .multirange => cast.format(allocator, val) catch null,
         .tsvector => |v| allocator.dupe(u8, v) catch null,
         .tsquery, .json, .jsonb, .jsonpath => |v| allocator.dupe(u8, v) catch null,
@@ -1146,7 +1146,7 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
-        .array, .record, .inet, .cidr, .citext, .range, .multirange => {
+        .array, .record, .inet, .cidr, .citext, .extended, .range, .multirange => {
             const s = cast.format(allocator, val) catch return;
             defer allocator.free(s);
             obj.addString(key, s) catch {};
@@ -1587,12 +1587,14 @@ fn showTableIndexes(db: *Database, table_name: []const u8, stdout: anytype, stde
     };
     defer table_info.deinit(catalog.allocator);
 
-    if (table_info.indexes.len == 0) {
+    if (table_info.indexes.len + table_info.idle_indexes.len == 0) {
         stdout.print("No indexes found for table '{s}'.\n", .{trimmed}) catch {};
         return;
     }
 
-    for (table_info.indexes) |idx| printIndexLine(stdout, &table_info, &idx);
+    for (table_info.indexLists()) |indexes| {
+        for (indexes) |idx| printIndexLine(stdout, &table_info, &idx);
+    }
 }
 
 /// Show indexes for every table, sorted by table name.
@@ -1638,10 +1640,10 @@ fn showAllIndexes(
         };
         defer table_info.deinit(catalog.allocator);
 
-        if (table_info.indexes.len == 0) continue;
-
-        has_indexes = true;
-        for (table_info.indexes) |idx| printIndexLine(stdout, &table_info, &idx);
+        for (table_info.indexLists()) |indexes| for (indexes) |idx| {
+            has_indexes = true;
+            printIndexLine(stdout, &table_info, &idx);
+        };
     }
 
     if (!has_indexes) {
