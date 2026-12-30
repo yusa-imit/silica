@@ -177,7 +177,8 @@ test "what is temporary stays out of a dump and out of the next opening" {
     var session: Session = .{ .db = try Database.open(io, testing.allocator, path, .{}) };
     defer session.deinit();
     try testing.expectEqual([2]usize{ 0, 0 }, try countLeft(&session));
-    try session.expect("SELECT relname FROM pg_class WHERE relname ~ 'ing$'", "lasting");
+    try session.expect("SELECT tablename FROM pg_tables " ++
+        "WHERE tablename ~ 'ing$' AND schemaname <> 'pg_catalog'", "lasting");
 }
 
 test "a session that ends in a transaction or was told to stop drops its tables" {

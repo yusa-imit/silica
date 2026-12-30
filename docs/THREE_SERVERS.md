@@ -122,5 +122,7 @@ silica --raft-leave app.db
 
 That is for good. If the server is to be one of the group again, delete the database and `app.db-raft`, and add
 it with a new number.
-So for a backup, stop one of the servers, copy `app.db` and `app.db-wal` to another place, start the server
-again, and use `--raft-leave` on the copy.
+
+**For a backup**, take [pg_dump](OPERATIONS_GUIDE.md#pg_dump-a-backup-of-a-running-server) from any of the servers,
+while all of them go on. One that does not lead can be a little behind. The file goes into a new database, or with
+psql into the group, through the server that leads.

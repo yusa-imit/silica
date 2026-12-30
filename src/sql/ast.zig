@@ -1478,6 +1478,7 @@ pub const AlterOwnerStmt = struct {
         type,
         domain,
         schema,
+        database,
     };
 };
 

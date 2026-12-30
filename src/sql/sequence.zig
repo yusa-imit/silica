@@ -35,10 +35,12 @@ const EvalError = executor.EvalError;
 const Value = executor.Value;
 const Options = ast.SequenceOptions;
 const Owner = ast.SequenceOwner;
+const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const Session = @import("sequence_session.zig").Session;
 const TableInfo = catalog_mod.TableInfo;
+const view_text = @import("view_text.zig");
 
 /// What the catalog has under the name of a sequence.
 pub const Sequence = struct {
@@ -195,6 +197,40 @@ fn findOld(db: *Database, gpa: Allocator, name: []const u8) EngineError!?Found {
         }
     }
     return null;
+}
+
+/// Whether it is the name that the numbers of a column get when somebody asks for them. Until then
+/// a column of an earlier version has them without a name. As `peek`, but it needs no statement.
+pub fn isOfOldColumn(catalog: *Catalog, gpa: Allocator, name: []const u8) !bool {
+    if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, name, "0123456789"), "_seq")) return false;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (try catalog.listTables(arena)) |table_name| {
+        const table = catalog.getTable(table_name) catch continue; // Damaged.
+        defer table.deinit(catalog.allocator);
+        for (table.columns) |*column| {
+            if (!column.flags.autoincrement or column.numbering.sequence.len > 0) continue;
+            var number: usize = 0;
+            while (true) : (number += 1) {
+                const made = try madeName(arena, table.name, column.name, number);
+                if (std.mem.eql(u8, made, name)) return true;
+                if (!try isTaken(catalog, arena, made)) break;
+            }
+        }
+    }
+    return false;
+}
+
+fn isTaken(catalog: *Catalog, arena: Allocator, name: []const u8) !bool {
+    if (try catalog.hasEntry(.sequence, name)) return true;
+    if (try catalog.tableExists(name) or try catalog.viewExists(name)) return true;
+    for (try catalog.listTables(arena)) |table_name| {
+        const table = catalog.getTable(table_name) catch continue;
+        defer table.deinit(catalog.allocator);
+        for (table.indexes) |*index| if (std.mem.eql(u8, index.index_name, name)) return true;
+    }
+    return false;
 }
 
 /// The names in it are `table` and `column`. It has the same ID each time, because a rollback can
@@ -597,6 +633,9 @@ fn rename(
     new_name: []const u8,
 ) EngineError!void {
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
+    var tree: ast.AstArena = .init(db.allocator);
+    defer tree.deinit();
+    const texts: view_text.Renaming = try .ofTable(db, &tree, found.name, new_name);
     for (try usersOf(db, arena, found.name)) |user| switch (user.kind) {
         .identity, .serial => try setNumbering(db, user.table, user.column, .{
             .identity = user.identity,
@@ -617,6 +656,7 @@ fn rename(
     db.catalog.movePrivilegesOf(found.name, new_name) catch |err|
         return Database.catalogError(err);
     try storeAltered(db, new_name, &found.sequence);
+    try texts.finish();
 }
 
 pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropSequenceStmt) EngineError!void {
@@ -644,6 +684,7 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropSequenceStmt) 
             if (!stmt.cascade) return neededByDefault(db, "sequence", name, name, users);
             for (users) |user| try dropDefault(db, arena, user);
         }
+        try dropReaders(db, "sequence", found.name, found.name, stmt.cascade);
         try remove(db, found.name, &found.sequence);
     }
 }
@@ -707,6 +748,37 @@ fn neededByDefault(
     db.detail.explain(detail, .{ users[0].column, users[0].table, name });
     db.detail.suggest("Use DROP ... CASCADE to drop the dependent objects too.", .{});
     return err;
+}
+
+/// Drops the views that read a sequence for a CASCADE, or says that there are some.
+fn dropReaders(
+    db: *Database,
+    kind: []const u8,
+    what: []const u8,
+    name: []const u8,
+    cascade: bool,
+) EngineError!void {
+    var arena: ast.AstArena = .init(db.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var names: std.ArrayList([]const u8) = .empty;
+    for (try relation.viewsOf(db, &arena)) |*view| {
+        if (view.reads(name)) try names.append(gpa, view.name);
+    }
+    if (names.items.len == 0) return;
+    if (!cascade) {
+        const text = "cannot drop {s} {s} because other objects depend on it";
+        const err = db.refuse("2BP01", what, text, .{ kind, schema.ownName(what) });
+        const view = schema.shown(names.items[0]);
+        db.detail.explain("view {f} depends on sequence {f}", .{ view, schema.shown(name) });
+        db.detail.suggest("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+        return err;
+    }
+    for (names.items) |view| {
+        const shown = schema.shown(view);
+        try notice.tellCascade(db, try std.fmt.allocPrint(gpa, "view {f}", .{shown}));
+    }
+    try relation.dropViews(db, &arena, names.items);
 }
 
 /// The column goes on without the numbers.
@@ -868,6 +940,11 @@ pub fn dropOf(
             }
             for (others.items) |user| try dropDefault(db, arena, user);
         }
+        const kind, const what = if (column == null)
+            .{ "table", owner.table }
+        else
+            .{ "column", owner.column };
+        try dropReaders(db, kind, what, found.name, cascade);
         try remove(db, found.name, &found.sequence);
     }
 }
@@ -1082,7 +1159,7 @@ pub fn fillSerial(
     try storeAltered(db, found.name, &found.sequence);
 }
 
-/// Refuse the values that a statement has for columns that are GENERATED ALWAYS AS IDENTITY.
+/// Refuse the values that a statement has for columns that are GENERATED ALWAYS.
 /// `targets` are the places of the columns that it names.
 pub fn checkInserted(
     db: *Database,
@@ -1091,18 +1168,19 @@ pub fn checkInserted(
     rows: []const []const *const ast.Expr,
     has_query: bool,
 ) EngineError!void {
-    if (target.overriding != .nothing) return;
     const table = &target.table;
     for (targets, 0..) |place, i| {
         const column = &table.columns[place];
-        if (column.numbering.identity != .always) continue;
+        const is_generated = column.flags.is_generated;
+        const is_always = column.numbering.identity == .always and target.overriding == .nothing;
+        if (!is_generated and !is_always) continue;
         const has_value = for (rows) |row| {
             if (i < row.len and row[i].* != .column_default) break true;
         } else has_query;
         if (!has_value) continue;
         const text = "cannot insert a non-DEFAULT value into column \"{s}\"";
-        const err = db.refuse("428C9", column.name, text, .{column.name});
-        explainAlways(db, column.name);
+        const err = takesNoValue(db, column, text);
+        if (is_generated) return err;
         db.detail.suggest("Use OVERRIDING SYSTEM VALUE to override.", .{});
         return err;
     }
@@ -1116,16 +1194,28 @@ pub fn checkAssigned(
     value: *const ast.Expr,
 ) EngineError!void {
     const column = &table.columns[place];
-    if (column.numbering.identity != .always or value.* == .column_default) return;
+    if (value.* == .column_default) return;
+    if (column.numbering.identity != .always and !column.flags.is_generated) return;
     const text = "column \"{s}\" can only be updated to DEFAULT";
-    const err = db.refuse("428C9", column.name, text, .{column.name});
-    explainAlways(db, column.name);
-    return err;
+    return takesNoValue(db, column, text);
 }
 
-fn explainAlways(db: *Database, column: []const u8) void {
+/// `text` has the place of the name.
+fn takesNoValue(
+    db: *Database,
+    column: *const ColumnInfo,
+    comptime text: []const u8,
+) EngineError {
+    const name = column.name;
+    if (column.flags.is_generated) {
+        const err = db.fail(EngineError.GeneratedColumnViolation, name, text, .{name});
+        db.detail.explain("Column \"{s}\" is a generated column.", .{name});
+        return err;
+    }
+    const err = db.refuse("428C9", name, text, .{name});
     const detail = "Column \"{s}\" is an identity column defined as GENERATED ALWAYS.";
-    db.detail.explain(detail, .{column});
+    db.detail.explain(detail, .{name});
+    return err;
 }
 
 // ── Functions ──

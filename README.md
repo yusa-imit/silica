@@ -20,7 +20,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 
 - **Statements**: SELECT with inner and outer joins, subqueries, recursive CTEs, window functions,
   GROUPING SETS, UNION, INTERSECT and EXCEPT. INSERT with ON CONFLICT and RETURNING, UPDATE, DELETE,
-  MERGE, COPY from and to files and clients. The files of `pg_dump` can be read.
+  MERGE, COPY from and to files and clients. Files that `pg_dump` made of PostgreSQL can be read.
 - **Types**: SMALLINT, INTEGER, BIGINT, REAL, DOUBLE PRECISION, NUMERIC, BOOLEAN, TEXT, VARCHAR, CHAR,
   BLOB, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, UUID, INET, CIDR, JSON, JSONB, TSVECTOR, TSQUERY,
   ranges such as TSTZRANGE, multiranges, arrays, and enums, domains and composite types of your own.
@@ -36,6 +36,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   they are.
 - **Server**: version 3 of PostgreSQL's protocol, with psql and the drivers for Python. See
   [What the Server Supports](docs/GETTING_STARTED.md#what-the-server-supports).
+- **Backups** of a running server with `pg_dump`, `pg_dumpall` and `pg_restore`. See
+  [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
 - **Three servers** with the same database, that go on without one of them and lose no commit. See
   [Three Servers](docs/THREE_SERVERS.md).
 - **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`, and a browser with
@@ -168,7 +170,7 @@ the default settings:
   cache without a battery.
 - `mydb.db` and `mydb.db-wal` belong together. After a crash, the last commits are in the log until the
   next `open`, which puts them into the file. A clean close deletes the log. Do not delete or move only
-  one of them, and use `.backup` or `Database.backup` to copy a database that is open.
+  one of them, and use `pg_dump`, `.backup` or `Database.backup` to copy a database that is open.
 - One process can have a file open at a time. Others get `error.FileLocked`.
 
 ### What It Costs

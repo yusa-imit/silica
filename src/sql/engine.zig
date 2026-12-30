@@ -597,6 +597,7 @@ pub const Savepoint = struct {
 pub const TransactionContext = struct {
     allocator: Allocator,
     isolation: IsolationLevel,
+    began_at: Io.Timestamp,
     /// What tells the rows of this transaction from all others. 0 until the first
     /// statement that changes something: from then on, the pages have a transaction too, and other
     /// sessions wait before they change anything.
@@ -978,7 +979,7 @@ const OpenRows = struct {
     is_statement: bool = false,
     has_failed: bool = false,
     /// `Database.deadline` of the statement.
-    deadline: ?Io.Timestamp,
+    deadline: ?interrupt.Deadline,
     /// `Database.statement`. The rows need it anyway: their plan has parts of it.
     statement: ?[]const u8,
 
@@ -986,7 +987,7 @@ const OpenRows = struct {
     const Outer = struct {
         source: Pages.Source,
         watched: ?*Database,
-        deadline: ?Io.Timestamp,
+        deadline: ?interrupt.Deadline,
         statement: ?[]const u8,
     };
 
@@ -1395,8 +1396,7 @@ pub const Database = struct {
     functions: plpgsql.Functions = .{},
     /// What functions have told the user since the last statement began.
     notices: Notices,
-    /// When the statement has to stop, by statement_timeout.
-    deadline: ?Io.Timestamp = null,
+    deadline: ?interrupt.Deadline = null,
     /// How many views are being read, each in the query of the one before.
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
@@ -2098,6 +2098,7 @@ pub const Database = struct {
         var txn: TransactionContext = .{
             .allocator = self.allocator,
             .isolation = isolation,
+            .began_at = Io.Clock.awake.now(self.io),
             .is_read_only = self.is_read_only,
             .deferred = .init(self.allocator),
         };
@@ -2882,9 +2883,7 @@ pub const Database = struct {
     /// A statement begins. Whoever wanted another one to stop did not mean this one.
     fn beginWork(self: *Database) void {
         self.advisory_locks.goOn();
-        const limit_ms = self.config.milliseconds("statement_timeout");
-        self.deadline = if (limit_ms == 0) null else Io.Clock.awake.now(self.io)
-            .addDuration(.fromMilliseconds(@intCast(limit_ms)));
+        self.deadline = interrupt.deadlineOf(self);
     }
 
     /// Tells the user something, unless client_min_messages says that they do not want it.
@@ -5730,10 +5729,6 @@ pub const Database = struct {
                 const text = "column \"{s}\" specified more than once";
                 return self.refuse("42701", name, text, .{name});
             }
-            if (target.table.columns[index.*].flags.is_generated) {
-                const text = "column \"{s}\" is a generated column, which takes no value";
-                return self.fail(EngineError.GeneratedColumnViolation, name, text, .{name});
-            }
         }
         return indexes;
     }
@@ -5751,8 +5746,8 @@ pub const Database = struct {
     }
 
     /// Without a column list, the values are for the columns in their order. Rows can leave out
-    /// the columns that fill themselves. If none of these comes before the last value, they can
-    /// leave out all behind it, as in PostgreSQL.
+    /// the columns that fill themselves. If none of these comes before the last value, or if there
+    /// are too many values for that, they can leave out only what is behind, as in PostgreSQL.
     fn insertTargetsByPosition(
         self: *Database,
         arena: Allocator,
@@ -5760,26 +5755,20 @@ pub const Database = struct {
         columns: []const TargetColumn,
         values_count: usize,
     ) EngineError![]const u16 {
-        const has_serial_values = values_count >= columns.len;
+        const all = try arena.alloc(u16, columns.len);
         // How many columns come before the first that fills itself.
         var plain_count: usize = columns.len;
-        var targets: std.ArrayList(u16) = .empty;
-        for (columns, 0..) |wanted, place| {
-            const index = wanted.index orelse return self.computedColumn(wanted.name);
-            const column = &table.columns[index];
+        var others: std.ArrayList(u16) = .empty;
+        for (columns, all, 0..) |wanted, *index, place| {
+            index.* = wanted.index orelse return self.computedColumn(wanted.name);
+            const column = &table.columns[index.*];
             if (column.flags.is_generated or column.isSerial()) {
                 plain_count = @min(plain_count, place);
-            }
-            if (column.flags.is_generated) continue;
-            if (column.isSerial() and !has_serial_values) continue;
-            try targets.append(arena, index);
+            } else try others.append(arena, index.*);
         }
-        const count = targets.items.len;
-        if (values_count > count and values_count <= columns.len) {
-            const text = "a generated column of \"{s}\" takes no value, name the other columns";
-            return self.fail(EngineError.GeneratedColumnViolation, "", text, .{table.name});
-        }
-        return if (values_count > plain_count) targets.items else targets.items[0..values_count];
+        const leaves_out = values_count > plain_count and values_count <= others.items.len;
+        if (leaves_out) return others.items;
+        return all[0..@min(values_count, all.len)];
     }
 
     pub fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {
@@ -6879,6 +6868,9 @@ pub const Database = struct {
             value.* = .{ .expr = assignment.value, .alias = assignment.column };
         }
         const columns = try self.assignedColumns(arena, target, names);
+        for (columns, assignments) |index, assignment| {
+            try sequence.checkAssigned(self, &target.table, index, assignment.value);
+        }
         return self.assignValues(arena, target, values, columns, existing, both);
     }
 
@@ -8525,6 +8517,7 @@ pub const Database = struct {
                     .type => "ALTER TYPE",
                     .domain => "ALTER DOMAIN",
                     .schema => "ALTER SCHEMA",
+                    .database => "ALTER DATABASE",
                 } };
             },
             .comment => |co| {
@@ -9626,7 +9619,7 @@ pub const Database = struct {
                 .getTable = @ptrCast(&catalogGetTable),
                 .getColumnType = @ptrCast(&catalogGetColumnType),
                 .tableExists = @ptrCast(&catalogTableExists),
-                .hasNoRows = @ptrCast(&catalogHasNoRows),
+                .findOther = @ptrCast(&catalogFindOther),
                 .findRowType = @ptrCast(&catalogFindRowType),
                 .findFunction = @ptrCast(&catalogFindFunction),
                 .hasFunctionOfRow = @ptrCast(&catalogHasFunctionOfRow),
@@ -9669,9 +9662,10 @@ pub const Database = struct {
         return self.catalog.findRowType(name) catch null; // Whoever reads the table says why.
     }
 
-    fn catalogHasNoRows(self: *Database, name: []const u8) bool {
-        const kind = relation.kindOf(self, name) catch return false;
-        return relation.hasNoRows(kind);
+    fn catalogFindOther(self: *Database, name: []const u8) SchemaProvider.Other {
+        const kind = relation.kindOf(self, name) catch return .nothing;
+        if (kind == .sequence) return .sequence;
+        return if (relation.hasNoRows(kind)) .no_rows else .nothing;
     }
 
     /// A plan has the names of the columns, so its arena owns the result.

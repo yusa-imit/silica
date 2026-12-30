@@ -361,6 +361,17 @@ pub fn enterFunction(db: *Database, function: *const StoredFunction) EngineError
     return outer;
 }
 
+/// Everybody can read a table of the system, but for the one with the passwords.
+fn checkSystem(db: *Database, table: []const u8) EngineError!void {
+    const name = schema.ownName(table);
+    if (std.mem.eql(u8, name, "pg_authid")) {
+        return refuse(db, table, "permission denied for table pg_authid", .{});
+    }
+    if (std.mem.eql(u8, name, "pg_shadow")) {
+        return refuse(db, table, "permission denied for view pg_shadow", .{});
+    }
+}
+
 fn checkRead(
     db: *Database,
     arena: Allocator,
@@ -368,8 +379,7 @@ fn checkRead(
     table: []const u8,
     columns: []const []const u8,
 ) EngineError!void {
-    // Everybody can read a table of the system.
-    if (try relation.kindOf(db, table) == null) return;
+    if (try relation.kindOf(db, table) == null) return checkSystem(db, table);
     try checkSchemaOf(db, arena, asker, table);
     if (!try asker.hasColumns(db, arena, table, columns, .select)) {
         return denied(db, &.{ .kind = .table, .name = table });
@@ -569,9 +579,7 @@ const Scans = struct {
         const db = self.db;
         if (db.access.isApproved(self.asker.name, table)) return;
         const place: Place = .{ .kind = .table, .name = table };
-        if (try relation.kindOf(db, table) == null) {
-            return; // A table of the system, which everybody can read.
-        }
+        if (try relation.kindOf(db, table) == null) return checkSystem(db, table);
         if (!try self.asker.has(db, self.arena, &place, .select)) return denied(db, &place);
     }
 };

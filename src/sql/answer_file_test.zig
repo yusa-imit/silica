@@ -571,3 +571,19 @@ test "policies for some roles, ALTER POLICY and row_security" {
 test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {
     try expectAnswers("definer");
 }
+
+test "DEFAULT for a generated column, and values that it does not take" {
+    try expectAnswers("generated_value");
+}
+
+test "a sequence read like a table, and what then needs it" {
+    try expectAnswers("sequence_table");
+}
+
+test "the texts of definitions, when the path finds nothing" {
+    try expectAnswers("empty_path");
+}
+
+test "what pg_depend and pg_rewrite say about what needs what" {
+    try expectAnswers("dependency");
+}

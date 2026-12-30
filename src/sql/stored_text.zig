@@ -16,6 +16,7 @@ const Parser = @import("parser.zig").Parser;
 const sql_function = @import("sql_function.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const Token = @import("tokenizer.zig").Token;
+const with_query = @import("with_query.zig");
 
 pub const StoredText = struct {
     sql: []const u8,
@@ -320,6 +321,21 @@ pub const Parsed = struct {
     root: union(enum) { expr: *const ast.Expr, stmts: []const ast.Stmt },
     /// The names of types and the string literals. An expression of `root` has the same slices.
     parts: Parser.Parts,
+
+    /// Whether the text reads a table there, and not a query of a WITH that has its name.
+    pub fn readsTable(self: *const Parsed, part: *const Parser.TablePart) bool {
+        switch (self.root) {
+            .expr => |expr| return with_query.isTable(*const ast.Expr, expr, part.name),
+            .stmts => |stmts| for (stmts) |*stmt| {
+                const holds = if (stmt.* == .select)
+                    with_query.isTable(*const ast.SelectStmt, &stmt.select, part.name)
+                else
+                    with_query.isTable(ast.Stmt, stmt.*, part.name);
+                if (holds) return true;
+            },
+        }
+        return false;
+    }
 };
 
 /// Null for a text that does not parse. Nobody can use what has it.

@@ -537,8 +537,8 @@ test "a row that breaks a rule is named" {
         .{
             "INSERT INTO g (a, b) VALUES (1, 2)",
             "428C9",
-            "column \"b\" is a generated column, which takes no value",
-            "b) VALUES (1, 2)",
+            "cannot insert a non-DEFAULT value into column \"b\"",
+            null,
         },
         .{
             "UPDATE v SET price = 100",

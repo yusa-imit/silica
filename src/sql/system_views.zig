@@ -119,6 +119,13 @@ const own = [_]View.Entry{
         \\WHERE c.relkind = 'm'
         ,
     ),
+    View.of(
+        "pg_seclabels",
+        "objoid, classoid, objsubid, objtype, objnamespace, objname, provider, label",
+        \\SELECT objoid, classoid, objsubid, ''::text, 0::oid, ''::text, provider, label
+        \\FROM pg_seclabel
+        ,
+    ),
     View.of("pg_sequences",
         \\schemaname, sequencename, sequenceowner, data_type, start_value, min_value, max_value,
         \\increment_by, cycle, cache_size, last_value
@@ -151,6 +158,20 @@ const own = [_]View.Entry{
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
         \\LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
         \\WHERE c.relkind IN ('r', 'p')
+    ),
+    View.of("pg_group", "groname, grosysid, grolist",
+        \\SELECT rolname, oid, ARRAY(SELECT member FROM pg_auth_members m WHERE m.roleid = r.oid)
+        \\FROM pg_roles r
+        \\WHERE NOT rolcanlogin
+    ),
+    View.of("pg_shadow",
+        \\usename, usesysid, usecreatedb, usesuper, userepl, usebypassrls, passwd, valuntil,
+        \\useconfig
+    ,
+        \\SELECT rolname, oid, rolcreatedb, rolsuper, rolreplication, rolbypassrls, rolpassword,
+        \\    rolvaliduntil, NULL::text[]
+        \\FROM pg_authid
+        \\WHERE rolcanlogin
     ),
     View.of("pg_user",
         \\usename, usesysid, usecreatedb, usesuper, userepl, usebypassrls, passwd, valuntil,

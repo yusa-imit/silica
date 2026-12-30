@@ -25,6 +25,8 @@ import threading
 import time
 from concurrent import futures
 
+from backup import check_backup
+
 TEXT, BINARY = 0, 1
 IDLE, IN_TRANSACTION, FAILED = 0, 2, 3
 ROWS, DONE, ERROR, PIPELINE_SYNC = 2, 1, 7, 10
@@ -872,6 +874,16 @@ def check_ended_sessions(server):
         time.sleep(0.3)
         reason = "idle-in-transaction timeout"
         expect_end(client, lambda: client.query("SELECT 1"), reason)
+    for sql in ["", "SELECT pg_sleep(1000)", "SELECT count(*) FROM generate_series(1, 1000000000)"]:
+        with server.connect() as client:
+            client.query("SET transaction_timeout = 200")
+            client.query("SELECT pg_sleep(0.1)")
+            client.query("BEGIN")
+            client.query("SELECT pg_sleep(0.01)")
+            if not sql:
+                time.sleep(0.3)
+            ask = lambda: client.query(sql or "SELECT 1")
+            expect_end(client, ask, "transaction timeout")
 
 
 def check_activity(server):
@@ -1345,6 +1357,10 @@ def check_passwords(silica_exe, directory):
         server.stop()
 
 
+def check_backups(silica_exe, directory):
+    check_backup(lambda path: Server(silica_exe, path), directory)
+
+
 def check_privileges(server):
     """What a role may do that has logged in, in both protocols and with COPY."""
     with server.connect("silica", "own") as owner, server.connect("app", "new") as client:
@@ -1485,11 +1501,12 @@ def main():
     arguments = parser.parse_args()
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
-        try:
-            check_passwords(arguments.silica_exe, directory)
-        except (AssertionError, SqlError, OSError) as error:
-            failures += 1
-            print(f"check_passwords: {error}")
+        for check in [check_passwords, check_backups]:
+            try:
+                check(arguments.silica_exe, directory)
+            except (AssertionError, SqlError, OSError) as error:
+                failures += 1
+                print(f"{check.__name__}: {error}")
         server = Server(arguments.silica_exe, os.path.join(directory, "test.db"))
         try:
             for check in CHECKS:

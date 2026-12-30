@@ -473,6 +473,13 @@ const Check = struct {
                 try self.ownsSchema(name);
                 break :named .schema;
             },
+            .database => {
+                try self.owns(.database, "database", name);
+                try self.maySetRole(alter.owner);
+                if (self.asker.attributes.createdb) return;
+                const text = "permission denied to change owner of database";
+                return access.refuse(db, name, text, .{});
+            },
         };
         try self.mayGiveTo(&.{ .kind = kind, .name = name }, alter.owner);
     }

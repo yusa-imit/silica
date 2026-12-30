@@ -1,5 +1,6 @@
 //! Lets a statement stop long before its end: because its client or another session asks for that,
-//! or because it has run for longer than `statement_timeout`.
+//! or because it has run for longer than `statement_timeout`, or its transaction for longer than
+//! `transaction_timeout`.
 //!
 //! What reads and changes rows says with each of them that it goes on. It does not know for whom it
 //! works, so that is the session whose statement this thread runs.
@@ -14,6 +15,36 @@ pub const Error = error{
     /// The statement has to stop. Its database knows why.
     Stopped,
 };
+
+/// When a statement has to stop, and why.
+pub const Deadline = struct {
+    at: Io.Timestamp,
+    of: enum { statement, transaction },
+};
+
+/// The one of a statement that begins now.
+pub fn deadlineOf(db: *const Database) ?Deadline {
+    const now = Io.Clock.awake.now(db.io);
+    const own = timeOf(db, "statement_timeout", now);
+    const last = transactionEnd(db) orelse timeOf(db, "transaction_timeout", now) orelse {
+        return if (own) |at| .{ .at = at, .of = .statement } else null;
+    };
+    if (own) |at| if (at.nanoseconds < last.nanoseconds) return .{ .at = at, .of = .statement };
+    return .{ .at = last, .of = .transaction };
+}
+
+/// When the open transaction has to end. Null if there is none, or no `transaction_timeout`.
+pub fn transactionEnd(db: *const Database) ?Io.Timestamp {
+    const txn = &(db.current_txn orelse return null);
+    return timeOf(db, "transaction_timeout", txn.began_at);
+}
+
+/// The time after `start` that a setting says. Null if that is no limit.
+fn timeOf(db: *const Database, setting: []const u8, start: Io.Timestamp) ?Io.Timestamp {
+    const limit_ms = db.config.milliseconds(setting);
+    if (limit_ms == 0) return null;
+    return start.addDuration(.fromMilliseconds(@intCast(limit_ms)));
+}
 
 /// A look at the clock costs more than many rows do.
 const rows_between_looks = 64;
@@ -74,17 +105,32 @@ pub fn look() Error!void {
         },
     }
     const deadline = db.deadline orelse return;
-    if (Io.Clock.awake.now(db.io).nanoseconds < deadline.nanoseconds) return;
-    return stop(db, "57014", "canceling statement due to statement timeout");
+    if (Io.Clock.awake.now(db.io).nanoseconds < deadline.at.nanoseconds) return;
+    return switch (deadline.of) {
+        .statement => stop(db, "57014", "canceling statement due to statement timeout"),
+        .transaction => stop(db, transaction_over.sqlstate, transaction_over.text),
+    };
+}
+
+/// What a server says to a client whose transaction has taken too long, before it ends the
+/// session.
+pub const transaction_over = struct {
+    pub const sqlstate = "25P04";
+    pub const text = "terminating connection due to transaction timeout";
+};
+
+/// Whether the last statement had to stop because of `transaction_timeout`.
+pub fn isTransactionOver(db: *const Database) bool {
+    return std.mem.eql(u8, &db.detail.sqlstate, transaction_over.sqlstate);
 }
 
 /// For what the statement waits for: `timeout`, or the time that is left for the statement if that
 /// is less.
 pub fn timeoutFor(db: *const Database, timeout: Io.Timeout) Io.Timeout {
     const deadline = db.deadline orelse return timeout;
-    const own: Io.Timeout = .{ .deadline = .{ .raw = deadline, .clock = .awake } };
+    const own: Io.Timeout = .{ .deadline = .{ .raw = deadline.at, .clock = .awake } };
     const given = timeout.toTimestamp(db.io) orelse return own;
-    return if (given.raw.nanoseconds < deadline.nanoseconds) .{ .deadline = given } else own;
+    return if (given.raw.nanoseconds < deadline.at.nanoseconds) .{ .deadline = given } else own;
 }
 
 fn stop(db: *Database, sqlstate: *const [5:0]u8, text: []const u8) Error {

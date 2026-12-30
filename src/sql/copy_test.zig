@@ -70,6 +70,20 @@ test "COPY ... FROM STDIN takes the format of pg_dump" {
     );
 }
 
+test "COPY FROM reads the names of tables and types into their numbers" {
+    var session: Session = try .init(&.{"CREATE TABLE t (a REGCLASS, b REGTYPE)"});
+    defer session.deinit();
+    const count = try copyIn(&session, "COPY t FROM STDIN", "t\tinteger\npublic.t\t\\N\n");
+    try testing.expectEqual(2, count);
+    try session.expect("SELECT a, b, a::oid = 't'::regclass FROM t", "t|integer|t;t|NULL|t");
+    try expectOut(&session, "COPY t TO STDOUT", "t\tinteger\nt\t\\N\n");
+    try expectFailure(&session, "COPY t FROM STDIN", "nothing\tinteger\n", .{
+        .sqlstate = "42P01",
+        .message = "relation \"nothing\" does not exist",
+        .context = "COPY t, line 1, column a: \"nothing\"",
+    });
+}
+
 test "the options of a CSV" {
     var session = try Session.init(&.{
         "CREATE TABLE t (id INTEGER, name TEXT, note TEXT)",

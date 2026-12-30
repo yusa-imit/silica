@@ -94,6 +94,12 @@ pub const all = [_]Definition{
         .default = "0",
         .description = "How long a statement may take, 0 for no limit",
     },
+    .{
+        .name = "transaction_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "How long a transaction may take, 0 for no limit",
+    },
 
     // Of the extension `pg_trgm`.
     .{
@@ -301,6 +307,12 @@ pub const all = [_]Definition{
         .description = "The user of the session",
         .is_user = true,
         .is_reported = true,
+    },
+    .{
+        .name = "synchronize_seqscans",
+        .kind = .boolean,
+        .default = "on",
+        .description = "No effect: a table is always read from its beginning",
     },
     .{
         .name = "synchronous_commit",

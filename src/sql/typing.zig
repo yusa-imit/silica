@@ -685,6 +685,8 @@ const Shared = struct {
     type_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The elements of an `int2vector` and an `oidvector`, which begin at 0.
     subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// Those of a NAME, see `isLetter`.
+    letters: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// What the changes in a part of a value have to know of its type, for each step.
     part_changes: std.AutoHashMapUnmanaged(*const Expr, []const PartKind) = .empty,
     /// The calls that give the places of such elements.
@@ -784,7 +786,7 @@ const Shared = struct {
     /// A text or a parameter beside the value of an enum, a CHAR, a CITEXT or a `tid`.
     fn addText(self: *Shared, value: *const Expr, target: Target) Allocator.Error!void {
         const is_place = target.objectType() == .tid;
-        if (!is_place) if (inputFunction(target)) |name| {
+        if (!is_place) if (system_function.inputFunction(target)) |name| {
             if (rewrite.bare(value).* == .string_literal) {
                 try self.names.put(self.arena, value, name);
             }
@@ -929,6 +931,7 @@ const Shared = struct {
             return call;
         }
         if (self.subscripts.contains(from)) return self.fromOne(copy);
+        if (self.letters.contains(from)) return self.letterOf(copy);
         if (self.part_changes.get(from)) |kinds| {
             const steps = try self.arena.dupe(ast.PartStep, copy.part_change.steps);
             for (steps, kinds) |*step, kind| switch (kind) {
@@ -994,7 +997,7 @@ const Shared = struct {
     ) Allocator.Error!*const Expr {
         if (value.* == .string_literal) {
             const wanted: Target = .fromAst(target.data_type, target.modifier);
-            if (inputFunction(wanted)) |name| return self.callOf(name, value);
+            if (system_function.inputFunction(wanted)) |name| return self.callOf(name, value);
         }
         const conversion = try self.arena.create(Expr);
         conversion.* = .{ .cast = .{
@@ -1015,6 +1018,17 @@ const Shared = struct {
             if (place.last) |last| place.last = try self.moved(.add, last);
         }
         result.* = .{ .array_subscript = .{ .array = written.array, .places = places } };
+        return result;
+    }
+
+    fn letterOf(self: *Shared, subscript: *const Expr) Allocator.Error!*const Expr {
+        const written = subscript.array_subscript;
+        const one = try self.arena.create(Expr);
+        one.* = .{ .integer_literal = 1 };
+        const place = try self.moved(.add, written.places[0].last.?);
+        const result = try self.arena.create(Expr);
+        const arguments = try self.arena.dupe(*const Expr, &.{ written.array, place, one });
+        result.* = .{ .function_call = .{ .name = "substr", .args = arguments } };
         return result;
     }
 
@@ -3079,7 +3093,7 @@ const Typing = struct {
                 try self.checkText(conversion.expr, target);
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
-                if (inputFunction(target)) |name| {
+                if (system_function.inputFunction(target)) |name| {
                     const is_place = target.objectType() == .tid;
                     self.giveParameter(conversion.expr, if (is_place) target else plain(.text));
                     const is_text = !isTyped(own) or own.column_type == .text;
@@ -3144,8 +3158,13 @@ const Typing = struct {
                     try self.typeSteps(subscript.places, scope);
                     return plain(.jsonb);
                 }
-                try checkArray(array);
+                const is_letter = isLetter(array, subscript.places);
+                if (!is_letter) try checkArray(array);
                 const has_slice = try self.typePlaces(subscript.places, scope);
+                if (is_letter) {
+                    if (self.shared) |shared| try shared.letters.put(shared.arena, expr, {});
+                    return plain(.text);
+                }
                 if (self.shared) |shared| if (array.isVector()) {
                     try shared.subscripts.put(shared.arena, expr, {});
                 };
@@ -3901,7 +3920,8 @@ const Typing = struct {
             const own = try self.typeOf(arg, scope);
             if (i == function.arguments.len) break;
             const wanted = function.arguments[i];
-            self.giveParameter(arg, if (inputFunction(wanted) == null) wanted else plain(.text));
+            const is_name = system_function.inputFunction(wanted) != null;
+            self.giveParameter(arg, if (is_name) plain(.text) else wanted);
             if (wanted.column_type != .text) continue;
             if (self.shared) |shared| try shared.addName(arg, own);
         }
@@ -4052,21 +4072,6 @@ fn keepsMoments(name: []const u8, types: []const Target) bool {
 
 // ── Types ──
 
-/// The function that finds the object with a name, for a type such as `regclass`.
-fn inputFunction(target: Target) ?[]const u8 {
-    if (target.column_type != .integer) return null;
-    return switch (target.objectType() orelse return null) {
-        .oid, .xid, .cid => null,
-        .tid => "tidin",
-        .regclass => "regclassin",
-        .regnamespace => "regnamespacein",
-        .regproc => "regprocin",
-        .regprocedure => "regprocedurein",
-        .regrole => "regrolein",
-        .regtype => "regtypein",
-    };
-}
-
 fn isTyped(target: Target) bool {
     return target.column_type != .untyped;
 }
@@ -4093,6 +4098,11 @@ fn isNumber(column_type: ColumnType) bool {
         .integer, .numeric, .real => true,
         else => false,
     };
+}
+
+/// `typname[0]`, the first letter of a NAME.
+fn isLetter(array: Target, places: []const ast.ArrayPlace) bool {
+    return array.isName() and places.len == 1 and !places[0].is_slice;
 }
 
 fn checkArray(array: Target) Error!void {

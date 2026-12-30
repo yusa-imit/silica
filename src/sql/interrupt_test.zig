@@ -223,6 +223,22 @@ test "statement_timeout" {
     try session.expect("SELECT count(*) FROM log", "9");
 }
 
+test "transaction_timeout" {
+    var session = try Session.init(&schema);
+    defer session.deinit();
+    try session.run("SET transaction_timeout = 20");
+    try session.run("SET statement_timeout = '1h'");
+    try session.expectError(error.Stopped, "SELECT pg_sleep(1000)");
+    try testing.expect(interrupt.isTransactionOver(&session.db));
+    try session.run("BEGIN");
+    try session.expectError(error.Stopped, "DO $$ BEGIN LOOP BEGIN PERFORM pg_sleep(0.001); " ++
+        "EXCEPTION WHEN OTHERS OR SQLSTATE '25P04' THEN END; END LOOP; END $$");
+    try testing.expect(interrupt.isTransactionOver(&session.db));
+    try session.run("ROLLBACK");
+    // Outside of a transaction, each statement is one.
+    for (0..4) |_| try session.run("SELECT pg_sleep(0.01)");
+}
+
 test "others can stop the statement of a session" {
     var session = try Session.init(&schema);
     defer session.deinit();

@@ -16,6 +16,7 @@ const PlanNode = @import("planner.zig").PlanNode;
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const stored_time = @import("stored_time.zig");
+const view_text = @import("view_text.zig");
 
 /// Makes a view of the new table that has the rows of its query.
 pub fn finish(
@@ -28,7 +29,8 @@ pub fn finish(
     var view = table;
     view.is_filled = stmt.has_data;
     db.catalog.storeTable(&view) catch |err| return Database.catalogError(err);
-    const text = try stored_time.settledView(db, arena, stmt.view_text);
+    const settled = try stored_time.settledView(db, arena, stmt.view_text);
+    const text = try view_text.settled(db, arena, settled);
     db.catalog.setEntry(.materialized_view, stmt.name, text) catch |err|
         return Database.catalogError(err);
 }

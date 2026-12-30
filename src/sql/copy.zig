@@ -24,6 +24,7 @@ const materialized_view = @import("materialized_view.zig");
 const Parser = @import("parser.zig").Parser;
 const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
+const system_function = @import("system_function.zig");
 const table_rules = @import("table_rules.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const trigger = @import("trigger.zig");
@@ -184,6 +185,14 @@ pub fn write(
     const given = stmt.source.table.columns;
     const columns = if (given.len > 0) given else try copiedColumns(db, gpa, &target);
     const targets = try db.insertTargets(gpa, &target, columns, columns.len);
+    for (targets) |index| {
+        const column = &target.table.columns[index];
+        if (!column.flags.is_generated) continue;
+        const text = "column \"{s}\" is a generated column";
+        const err = db.refuse("42P10", column.name, text, .{column.name});
+        db.detail.explain("Generated columns cannot be used in COPY.", .{});
+        return err;
+    }
     const triggers: Triggers = try .load(db, arena, &target, .{ .insert = true });
     var rows: Rows = .{
         .db = db,
@@ -371,7 +380,7 @@ const Rows = struct {
             return self.at(line, null, null, err);
         }
         const values = try arena.alloc(Value, record.len);
-        for (values, record, self.columns) |*value, field, column| {
+        for (values, record, self.columns, self.targets) |*value, field, column, place| {
             const text = field orelse {
                 value.* = .null_value;
                 continue;
@@ -383,6 +392,11 @@ const Rows = struct {
                 return self.at(line, column, null, err);
             }
             value.* = .{ .text = text };
+            const target: cast.Target = .ofColumn(&self.target.table.columns[place]);
+            const reader = system_function.inputFunction(target) orelse continue;
+            const function = system_function.find(reader).?;
+            value.* = system_function.run(db, arena, function, &.{value.*}) catch |err|
+                return self.at(line, column, value.*, engine.evalError(err));
         }
         return values;
     }

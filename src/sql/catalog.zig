@@ -18,6 +18,7 @@ const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
+const sequence_view = @import("sequence_view.zig");
 const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
 const temporary_mod = @import("temporary.zig");
@@ -1841,22 +1842,28 @@ pub const Catalog = struct {
         };
     }
 
+    /// A view of the system, or a sequence.
     fn getSystemView(self: *Catalog, name: []const u8) !ViewInfo {
-        const view = system_views.find(name) orelse return CatalogError.ViewNotFound;
         const gpa = self.allocator;
-        const names = try gpa.alloc([]const u8, view.columns.len);
+        const columns: []const []const u8, const sql: []const u8 =
+            if (system_views.find(name)) |view|
+                .{ view.columns, try gpa.dupe(u8, view.query) }
+            else if (try sequence_view.queryOf(self, gpa, name)) |query|
+                .{ &sequence_view.columns, query }
+            else
+                return CatalogError.ViewNotFound;
+        errdefer gpa.free(sql);
+        const names = try gpa.alloc([]const u8, columns.len);
         var count: usize = 0;
         errdefer {
             for (names[0..count]) |column| gpa.free(column);
             gpa.free(names);
         }
-        for (names, view.columns) |*to, column| {
+        for (names, columns) |*to, column| {
             to.* = try gpa.dupe(u8, column);
             count += 1;
         }
         const own_name = try gpa.dupe(u8, name);
-        errdefer gpa.free(own_name);
-        const sql = try gpa.dupe(u8, view.query);
         return .{
             .name = own_name,
             .sql = sql,
