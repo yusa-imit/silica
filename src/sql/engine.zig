@@ -119,6 +119,7 @@ const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const query_once = @import("query_once.zig");
 const grouped_query = @import("grouped_query.zig");
+const random_function = @import("random_function.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
@@ -1466,6 +1467,10 @@ pub const Database = struct {
     recursion_rows_max: usize = 1_000_000,
     /// How many conditions of policies are evaluated inside each other.
     policy_depth: u8 = 0,
+    /// What SYSTEM_USER says, one of `user_names`. Null if the client has not shown who it is.
+    login: ?[]const u8 = null,
+    /// What `random()` goes on with. Null before the first call.
+    random: ?random_function.Generator = null,
     /// How many triggers are running, each fired by a statement of the one before.
     trigger_depth: u32 = 0,
     /// How many statements are changing rows, each in a function or a trigger of the one before.
@@ -3898,15 +3903,15 @@ pub const Database = struct {
         return condition;
     }
 
-    /// generate_series(start, stop [, step]) with the values of a row for its arguments.
+    /// generate_series(start, stop [, step [, zone]]) with the values of a row for its arguments.
     fn buildSeries(
         self: *Database,
         tfs: PlanNode.TableFunctionScan,
         row: *const Row,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        if (tfs.args.len < 2 or tfs.args.len > 3) return EngineError.TypeMismatch;
-        var values = [_]Value{ .null_value, .null_value, .{ .integer = 1 } };
+        if (tfs.args.len < 2 or tfs.args.len > 4) return EngineError.TypeMismatch;
+        var values = [_]Value{ .null_value, .null_value, .{ .integer = 1 }, .null_value };
         defer for (values) |value| value.free(self.allocator);
         for (tfs.args, 0..) |arg, i| {
             const catalog = &self.catalog;
@@ -3914,9 +3919,10 @@ pub const Database = struct {
                 return evalError(err);
         }
         const step = if (tfs.args.len > 2) values[2] else null;
+        const zone = if (tfs.args.len > 3) values[3] else null;
         const reasons = reason.total();
         const gpa = self.allocator;
-        const series = series_mod.Series.init(gpa, values[0], values[1], step) catch |err| {
+        const series = series_mod.Series.init(gpa, values[0], values[1], step, zone) catch |err| {
             if (err != error.TypeError or reason.total() != reasons) return evalError(err);
             const given = values[0..tfs.args.len];
             const name = tfs.function_name;
@@ -4213,12 +4219,26 @@ pub const Database = struct {
         return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), place));
     }
 
-    /// Lets the tables that a view reads be read for its owner. Gives the one for whom they were
-    /// read before, for `leaveView`.
+    /// For whom a view reads and changes its tables: for its owner, or with `security_invoker` for
+    /// the user of the statement, also if another view is what names it.
+    pub fn actorOf(self: *Database, view: []const u8) EngineError![]const u8 {
+        const info = self.catalog.getView(view) catch |err| switch (err) {
+            error.ViewNotFound => return self.ownerOf(&.{ .kind = .table, .name = view }),
+            else => return catalogError(err),
+        };
+        defer info.deinit();
+        if (info.options.security_invoker != .on) {
+            return self.ownerOf(&.{ .kind = .table, .name = view });
+        }
+        return self.keepUser(self.catalog.user.current);
+    }
+
+    /// Lets the tables that a view reads be read for the one of `actorOf`. Gives the one for whom
+    /// they were read before, for `leaveView`.
     pub fn enterView(self: *Database, name: []const u8) EngineError!?[]const u8 {
         if (self.view_depth == view_depth_max) return self.tooManyViews();
         const reader = self.acting;
-        self.acting = try self.ownerOf(&.{ .kind = .table, .name = name });
+        self.acting = try self.actorOf(name);
         self.view_depth += 1;
         return reader;
     }
@@ -5880,7 +5900,7 @@ pub const Database = struct {
         };
     }
 
-    /// Those of the owner of the view, if `named` is one on top of the table.
+    /// Those of the one of `actorOf`, if `named` is a view on top of the table.
     fn writePolicies(
         self: *Database,
         arena: *AstArena,
@@ -5891,7 +5911,7 @@ pub const Database = struct {
         const reader = self.acting;
         defer self.acting = reader;
         if (!std.mem.eql(u8, table.name, named)) {
-            self.acting = try self.ownerOf(&.{ .kind = .table, .name = named });
+            self.acting = try self.actorOf(named);
         }
         return policy_mod.forWrite(self, arena, table.name, command);
     }
@@ -6345,7 +6365,7 @@ pub const Database = struct {
                 return self.withRow(table, values, err);
             }
         }
-        if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
+        if (target.view) |view| if (view.check_option != .none) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) {
                 const text = "new row violates check option for view \"{s}\"";
                 const code = EngineError.CheckOptionViolation;
@@ -6707,14 +6727,14 @@ pub const Database = struct {
         return true;
     }
 
-    /// The key of a row that has these values in the columns of an index, or null. No row has
-    /// them if one is NULL, because NULL is not equal to NULL. Caller owns the returned slice.
+    /// The key of a row that has these values in the columns of an index, or null if there is none
+    /// or that does not matter. Caller owns the returned slice.
     fn findEqualRow(
         self: *Database,
         idx: *const catalog_mod.IndexInfo,
         values: []const Value,
     ) !?[]u8 {
-        for (values) |value| if (value == .null_value) return null;
+        if (idx.isFree(values)) return null;
         const key = try self.indexKey(values);
         defer self.allocator.free(key);
         return table_index.findRow(self.allocator, self.pages, idx.root_page_id, key);
@@ -6809,9 +6829,9 @@ pub const Database = struct {
             if (!try self.isTarget(&arena, table_info, idx, target)) continue;
             return if (deferrable_key.isIndex(table_info, idx)) self.noArbiter() else {};
         }
-        const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
-        const part = rewrite.nameIn(target.index.items[0].expr) orelse "";
-        return self.refuse("42P10", part, text, .{table_info.name});
+        const text = "there is no unique or exclusion constraint matching the ON CONFLICT " ++
+            "specification";
+        return self.refuse("42P10", "", text, .{});
     }
 
     fn noArbiter(self: *Database) EngineError {
@@ -8234,11 +8254,15 @@ pub const Database = struct {
         const chosen = self.config.get("role").?;
         const has_role = !std.mem.eql(u8, chosen, "none");
         self.chosen_user = if (has_role) try self.keepUser(chosen) else session;
-        self.catalog.user = .{ .session = session, .current = self.currentUser() };
+        self.catalog.user = .{
+            .session = session,
+            .current = self.currentUser(),
+            .login = self.login,
+        };
     }
 
     /// The names stay until the end of the session, whoever still knows one.
-    fn keepUser(self: *Database, name: []const u8) Allocator.Error![]const u8 {
+    pub fn keepUser(self: *Database, name: []const u8) Allocator.Error![]const u8 {
         if (std.mem.eql(u8, name, privilege.own_name)) return privilege.own_name;
         const entry = try self.user_names.getOrPut(self.allocator, name);
         if (!entry.found_existing) {
@@ -9347,13 +9371,15 @@ pub const Database = struct {
             try index_rule.methodNamed(self, name)
         else
             .btree;
-        try self.checkIndexWidth(stmt.columns.len);
+        try self.checkIndexWidth(stmt.columns.len + stmt.included_columns.len);
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         const definition =
             try index_rule.define(self, &arena, &table_info, stmt, index_type, .expression);
         for (stmt.included_columns) |name| {
-            if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
+            if (table_info.columnIndex(name) != null) continue;
+            const text = "column \"{s}\" does not exist";
+            return self.fail(EngineError.ColumnNotFound, name, text, .{name});
         }
         const gin_opclass: catalog_mod.GinOpClass =
             .ofIndex(index_type, definition.types, definition.index.classes);
@@ -9364,6 +9390,7 @@ pub const Database = struct {
         index.included_columns = stmt.included_columns;
         index.index_type = index_type;
         index.is_unique = stmt.unique;
+        index.are_nulls_equal = stmt.are_nulls_equal;
         index.gin_opclass = gin_opclass;
         if (table_info.isPartitioned()) {
             if (stmt.concurrently) {
@@ -9766,8 +9793,7 @@ pub const Database = struct {
         /// For simple views (SELECT * or SELECT col1, col2), these are
         /// the column expressions from the SELECT.
         view_columns: []const ast_mod.ResultColumn,
-        /// WITH CHECK OPTION type (0=none, 1=local, 2=cascaded).
-        check_option: u8,
+        check_option: ast_mod.CheckOption,
         /// The names that `CREATE VIEW v (a, b)` gives to the columns, or none.
         column_names: []const []const u8,
     };
@@ -9797,7 +9823,7 @@ pub const Database = struct {
         for (own_names, view_info.column_names) |*copy, name| {
             copy.* = infra_arena.allocator().dupe(u8, name) catch return null;
         }
-        const check_opt = view_info.check_option;
+        const check_opt = view_info.options.check;
 
         var p = Parser.init(infra_arena.allocator(), duped_sql, view_arena) catch return null;
         defer p.deinit();
@@ -18455,7 +18481,7 @@ test "WITH CHECK OPTION catalog roundtrip" {
     // Verify check_option is stored
     const info = try db.catalog.getView("v1");
     defer info.deinit();
-    try testing.expectEqual(@as(u8, 1), info.check_option); // 1 = local
+    try testing.expectEqual(.local, info.options.check);
 }
 
 // ── Stabilization: LIKE edge case tests ──────────────────
@@ -35213,7 +35239,7 @@ test "num_nonnulls with mixed NULL and non-NULL" {
     }
 }
 
-test "setseed with valid seed returns NULL" {
+test "setseed gives a value of the type void" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -35225,7 +35251,7 @@ test "setseed with valid seed returns NULL" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .null_value);
+        try testing.expectEqualStrings("", row.values[0].text);
     } else {
         return error.TestUnexpectedResult;
     }
@@ -36409,7 +36435,7 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
     try testing.expectEqual(@as(usize, 2), count);
 }
 
-test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
+test "JSON_OBJECTAGG gives what json_object_agg gives" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -36418,7 +36444,7 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     _ = try db.exec("CREATE TABLE kv_std (k TEXT, v INTEGER)");
     _ = try db.exec("INSERT INTO kv_std VALUES ('foo', 42), ('bar', 99)");
 
-    var r = try db.exec("SELECT JSON_OBJECTAGG(k, v) AS result FROM kv_std");
+    var r = try db.exec("SELECT JSON_OBJECTAGG(k: v) AS result FROM kv_std");
     defer r.close(allocator);
 
     if (try r.rows.?.next()) |*row_ptr| {
@@ -36431,7 +36457,7 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     } else return error.TestUnexpectedResult;
 }
 
-test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
+test "JSON_ARRAYAGG gives what json_agg gives" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -41412,13 +41438,13 @@ test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
     }
 }
 
-test "IS JSON: non-string operand (integer) returns FALSE" {
+test "IS JSON: an integer has no documents" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
-    try expectBooleanResult(&db, "SELECT 42 IS JSON as result", false);
+    try testing.expectError(error.InvalidValue, db.execSQL("SELECT 42 IS JSON as result"));
 }
 
 test "IS JSON: filters rows in WHERE clause" {

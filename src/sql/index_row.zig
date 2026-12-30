@@ -137,7 +137,7 @@ fn kindOf(column: *const ColumnInfo) ?value_key.Kind {
         .integer => .integer,
         // Without a scale, 1.5 and 1.50 can both be in the column.
         .numeric => if (modifier.precision > 0)
-            .{ .numeric = modifier.scale }
+            .{ .numeric = @intCast(@max(modifier.scale, 0)) }
         else
             .{ .unknown = .number },
         .boolean => .boolean,

@@ -38,7 +38,9 @@ const part_change = @import("part_change.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
+const json_constructor = @import("json_constructor.zig");
 const json_fields = @import("json_fields.zig");
+const json_function = @import("json_function.zig");
 const json_path = @import("json_path.zig");
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
@@ -722,7 +724,7 @@ const SharedPlaces = struct {
                 else => {},
             },
             .function_call => |call| {
-                if (call.overload == .open) return true;
+                if (call.overload == .open or call.is_open_json) return true;
                 if (isShared(call.name) or isNullIf(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
                 if (json_fields.Function.find(call.name) != null) return true;
@@ -733,8 +735,9 @@ const SharedPlaces = struct {
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
             },
             .window_function => |call| {
-                if (takesDefault(call.name) or isSum(call.name)) return true;
+                if (takesDefault(call.name) or isSum(call.name) or call.is_open_json) return true;
             },
+            .is_json => return true,
             else => {},
         }
         return null;
@@ -805,6 +808,8 @@ const Shared = struct {
     moments: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The calls of functions that `caseless.zig` has for a CITEXT.
     caseless: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The calls of `json_constructor.zig` whose result is a JSONB.
+    binary_json: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The names in the catalog of the functions that calls with more than one choice mean.
     chosen: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
     /// Such calls in FROM, with the function and its columns.
@@ -1078,6 +1083,7 @@ const Shared = struct {
             return call;
         }
         if (self.caseless.contains(from)) return caseless.standFor(self.arena, copy);
+        if (self.binary_json.contains(from)) return json_constructor.withBinary(self.arena, copy);
         if (self.chosen.get(from)) |name| {
             const call = try self.arena.create(Expr);
             call.* = copy.*;
@@ -2461,7 +2467,8 @@ const Typing = struct {
         if (!isTyped(own)) return;
         for (args, 0..) |arg, i| {
             const is_step = i == 2 and isMoment(own.column_type);
-            self.giveParameter(arg, if (is_step) plain(.interval) else own);
+            const target = if (i == 3) plain(.text) else if (is_step) plain(.interval) else own;
+            self.giveParameter(arg, target);
         }
     }
 
@@ -3544,7 +3551,15 @@ const Typing = struct {
             },
             .is_null => |is_null| _ = try self.typeOf(is_null.expr, scope),
             .is_distinct_from => |two| _ = try self.oneType(&.{ two.left, two.right }, scope),
-            .is_json => |is_json| try self.want(is_json.expr, scope, plain(.text)),
+            .is_json => |is_json| {
+                const own = try self.typeOf(is_json.expr, scope);
+                self.giveParameter(is_json.expr, plain(.text));
+                if (isTyped(own) and !json_function.isDocumentType(own.column_type)) {
+                    const text = "cannot use type {f} in IS JSON predicate";
+                    const name: TypeName = .{ .target = own };
+                    return reason.give(error.InvalidValue, "42804", text, .{name});
+                }
+            },
             .like => |like| {
                 try self.want(like.expr, scope, plain(.text));
                 const pattern = try self.typeOf(like.pattern, scope);
@@ -4126,6 +4141,14 @@ const Typing = struct {
         .{"to_jsonb"},
     });
 
+    /// Whether a function shows a value of any type as a text. Those of `json_constructor.zig` have
+    /// a word behind the name, or a rule at its end.
+    fn takesTexts(name: []const u8) bool {
+        if (functions_of_texts.has(std.mem.sliceTo(name, ' '))) return true;
+        const func = planner.aggFuncFromName(name) orelse return false;
+        return func.jsonRules() != null;
+    }
+
     /// The type of a call of a function, an aggregate or a window function.
     fn callType(
         self: *Typing,
@@ -4219,7 +4242,8 @@ const Typing = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory else null; // A call says it.
         if (of_extension) |function| return self.catalogType(function, args, scope);
         if (range_mod.Kind.find(lower) != null) return self.newRange(lower, args, scope);
-        const result = function_results.get(lower) orelse {
+        const own_name = std.mem.sliceTo(lower, ' '); // Behind it stands a rule for the function.
+        const result = function_results.get(lower) orelse function_results.get(own_name) orelse {
             return self.ownFunctionType(call, &.of(call), scope);
         };
         if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
@@ -4231,7 +4255,30 @@ const Typing = struct {
         }
         const types = try self.typesOf(args, scope);
         try self.noteCaseless(call, lower, args, types);
-        return self.resultType(lower, result, args, types);
+        const own_type = try self.resultType(lower, result, args, types);
+        return if (try self.isBinaryJson(call, types)) plain(.jsonb) else own_type;
+    }
+
+    /// Whether the call is one like `JSON_ARRAY(document)` whose result is a JSONB.
+    fn isBinaryJson(
+        self: *Typing,
+        call: *const Expr,
+        types: []const Target,
+    ) Allocator.Error!bool {
+        const is_open = switch (call.*) {
+            .function_call => |*own| own.is_open_json,
+            .window_function => |*own| own.is_open_json,
+            else => false,
+        };
+        if (!is_open) return false;
+        const has_rows = call.* == .function_call and call.function_call.args.len == 1 and
+            call.function_call.args[0].* == .array_subquery;
+        for (types) |*own| {
+            const target = if (has_rows) own.element() else own.*;
+            if (target.column_type == .jsonb) break;
+        } else return false;
+        if (self.shared) |shared| try shared.binary_json.put(shared.arena, call, {});
+        return true;
     }
 
     /// Notes a call of a function that `caseless.zig` has for these types.
@@ -4277,7 +4324,7 @@ const Typing = struct {
             } else result == .plain and result.plain.column_type == .timestamptz;
             if (has_zone and !keepsMoments(lower, types)) use.changes_value = true;
         }
-        if (self.shared) |shared| if (functions_of_texts.has(lower)) {
+        if (self.shared) |shared| if (takesTexts(lower)) {
             for (args, types) |arg, own| try shared.addName(arg, own);
         };
         const first = if (types.len > 0) types[0] else untyped;
@@ -4591,7 +4638,9 @@ fn isDuration(column_type: ColumnType) bool {
 
 fn seriesType(arguments: []const Target) Target {
     var target = untyped;
-    for (arguments) |argument| target = common(target, withoutLimits(argument));
+    const numbers = arguments[0..@min(arguments.len, 3)]; // Behind them stands a time zone.
+    for (numbers) |argument| target = common(target, withoutLimits(argument));
+    if (arguments.len == 4) return plain(.timestamptz);
     return if (isMoment(target.column_type)) plain(instantOf(target.column_type)) else target;
 }
 
@@ -4663,9 +4712,17 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "first_value", .first },
     .{ "grouping", gives_integer },
     .{ "json_agg", gives(.json) },
-    .{ "jsonb_agg", gives(.jsonb) },
-    .{ "jsonb_object_agg", gives(.jsonb) },
+    .{ "json_agg_strict", gives(.json) },
     .{ "json_object_agg", gives(.json) },
+    .{ "json_object_agg_strict", gives(.json) },
+    .{ "json_object_agg_unique", gives(.json) },
+    .{ "json_object_agg_unique_strict", gives(.json) },
+    .{ "jsonb_agg", gives(.jsonb) },
+    .{ "jsonb_agg_strict", gives(.jsonb) },
+    .{ "jsonb_object_agg", gives(.jsonb) },
+    .{ "jsonb_object_agg_strict", gives(.jsonb) },
+    .{ "jsonb_object_agg_unique", gives(.jsonb) },
+    .{ "jsonb_object_agg_unique_strict", gives(.jsonb) },
     .{ "lag", .first },
     .{ "last_value", .first },
     .{ "lead", .first },
@@ -4719,6 +4776,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "ceil", .rounded },
     .{ "ceiling", .rounded },
     .{ "cos", gives(.real) },
+    .{ "erf", gives(.real) },
+    .{ "erfc", gives(.real) },
     .{ "cosd", gives(.real) },
     .{ "cosh", gives(.real) },
     .{ "cot", gives(.real) },
@@ -4739,7 +4798,6 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "pow", gives(.real) },
     .{ "power", gives(.real) },
     .{ "radians", gives(.real) },
-    .{ "random", gives(.real) },
     .{ "round", .rounded },
     .{ "sign", .rounded },
     .{ "scale", gives_integer },
@@ -4756,7 +4814,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "width_bucket", gives_integer },
     // Text
     .{ "ascii", gives_integer },
-    .{ "btrim", gives(.text) },
+    .{ "btrim", .text_or_bytes },
     .{ "char_length", gives_integer },
     .{ "character_length", gives_integer },
     .{ "chr", gives(.text) },
@@ -4787,7 +4845,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "multirange", .first },
     .{ "range_merge", .first },
     .{ "lpad", gives(.text) },
-    .{ "ltrim", gives(.text) },
+    .{ "ltrim", .text_or_bytes },
     .{ "md5", gives(.text) },
     .{ "octet_length", gives_integer },
     .{ "overlay", gives(.text) },
@@ -4809,7 +4867,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "reverse", gives(.text) },
     .{ "right", gives(.text) },
     .{ "rpad", gives(.text) },
-    .{ "rtrim", gives(.text) },
+    .{ "rtrim", .text_or_bytes },
     .{ "split_part", gives(.text) },
     .{ "starts_with", gives(.boolean) },
     .{ "string_to_array", .text_array },
@@ -4821,7 +4879,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "to_char", gives(.text) },
     .{ "to_hex", gives(.text) },
     .{ "translate", gives(.text) },
-    .{ "trim", gives(.text) },
+    .{ "trim", .text_or_bytes },
     .{ "upper", gives(.text) },
     .{ "upper_inc", gives(.boolean) },
     .{ "upper_inf", gives(.boolean) },
@@ -4880,6 +4938,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "set_masklen", .first },
     // Arrays
     .{ "trim_array", .first },
+    .{ "array_sample", .first },
+    .{ "array_shuffle", .first },
     .{ "array_append", .first },
     .{ "enum_first of", .element_of_first },
     .{ "enum_last of", .element_of_first },
@@ -4971,6 +5031,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "current_role", gives(.text) },
     .{ "current_user", gives(.text) },
     .{ "session_user", gives(.text) },
+    .{ "system_user", gives(.text) },
     .{ "gen_random_uuid", gives(.uuid) },
     .{ "num_nonnulls", gives_integer },
     .{ "num_nulls", gives_integer },

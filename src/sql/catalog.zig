@@ -31,6 +31,7 @@ const stored_policy = @import("stored_policy.zig");
 const StoredPolicy = stored_policy.StoredPolicy;
 const stored_trigger = @import("stored_trigger.zig");
 const StoredTrigger = stored_trigger.StoredTrigger;
+const Value = @import("executor.zig").Value;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -269,8 +270,8 @@ pub const TypeModifier = struct {
     /// For a text, 0 is a TEXT, and the others are below. A `real` is a DOUBLE PRECISION under
     /// another name.
     precision: u8 = 0,
-    /// For an array of INTEGERs, `vector` or 0.
-    scale: u8 = 0,
+    /// For an array of INTEGERs, `vector` or 0. For a NUMERIC less than 0 if it has only hundreds.
+    scale: i8 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
     enumeration: ?*const Enumeration = null,
@@ -345,7 +346,7 @@ pub const TypeModifier = struct {
         var bytes: [size]u8 = undefined;
         std.mem.writeInt(u32, bytes[0..4], modifier.length, .little);
         bytes[4] = modifier.precision;
-        bytes[5] = modifier.scale;
+        bytes[5] = @bitCast(modifier.scale);
         bytes[6] = @backingInt(modifier.element);
         return bytes;
     }
@@ -358,7 +359,7 @@ pub const TypeModifier = struct {
             .length = length,
             // Silica 2.0 had one text with a length, and no name for it.
             .precision = if (length > 0 and bytes[4] == 0) varchar else bytes[4],
-            .scale = bytes[5],
+            .scale = @bitCast(bytes[5]),
             .element = std.enums.fromInt(ColumnType, bytes[6]) orelse
                 return error.InvalidSchemaData,
         };
@@ -470,6 +471,8 @@ pub const IndexInfo = struct {
     index_type: IndexType = .btree,
     /// Whether this is a unique index
     is_unique: bool = false,
+    /// NULLS NOT DISTINCT: for a unique index NULL is a value like any other.
+    are_nulls_equal: bool = false,
     /// Index build state (building, valid, invalid)
     state: IndexState = .valid,
     /// Native GIN storage strategy (`.none` for non-GIN or legacy B+Tree-fallback GIN indexes)
@@ -543,6 +546,14 @@ pub const IndexInfo = struct {
     pub fn allowsOne(self: *const IndexInfo) bool {
         // CREATE INDEX of today refuses a unique index that only lists what is in the values.
         return self.is_unique and self.hasRowEntries();
+    }
+
+    /// Whether a unique index lets rows with these values in, however many there are. NULL is not
+    /// equal to NULL.
+    pub fn isFree(self: *const IndexInfo, values: []const Value) bool {
+        if (self.are_nulls_equal) return false;
+        for (values) |value| if (value == .null_value) return true;
+        return false;
     }
 
     /// Whether it has all rows, and columns of the table alone.
@@ -727,6 +738,23 @@ pub const TableInfo = struct {
             if (self.isNamedLike(index, constraint.name)) return constraint;
         }
         return null;
+    }
+
+    /// The index of a PRIMARY KEY, a UNIQUE or an EXCLUDE.
+    pub fn indexOf(self: *const TableInfo, constraint: *const Constraint) ?*const IndexInfo {
+        for (self.indexes) |*index| {
+            if (self.isNamedLike(index, constraint.name)) return index;
+        }
+        return null;
+    }
+
+    /// What the index of a key has besides its columns, also if it is not there yet.
+    pub fn keyIndexOf(self: *const TableInfo, constraint: *const Constraint) ast.KeyIndex {
+        const index = self.indexOf(constraint) orelse return constraint.index;
+        return .{
+            .included_columns = index.included_columns,
+            .are_nulls_equal = index.are_nulls_equal,
+        };
     }
 
     /// The index of a constraint has the same name. In the catalog, that of the index has the
@@ -1745,7 +1773,7 @@ pub const Catalog = struct {
         or_replace: bool,
         if_not_exists: bool,
         column_names: []const []const u8,
-        check_option: u8,
+        options: ast.ViewOptions,
     ) !void {
         const key = try self.makeViewKey(name);
         defer self.allocator.free(key);
@@ -1769,12 +1797,12 @@ pub const Catalog = struct {
             return CatalogError.TableAlreadyExists;
         }
 
-        // Serialize: [col_count: u16][col_names...][check_option: u8][sql_text]
+        // Serialize: [col_count: u16][col_names...][options: u8][sql_text]
         var buf_size: usize = 2; // col_count
         for (column_names) |cn| {
             buf_size += 2 + cn.len; // len_prefix + name
         }
-        buf_size += 1; // check_option
+        buf_size += 1; // options
         buf_size += sql.len;
 
         const value = try self.allocator.alloc(u8, buf_size);
@@ -1789,7 +1817,7 @@ pub const Catalog = struct {
             @memcpy(value[offset..][0..cn.len], cn);
             offset += cn.len;
         }
-        value[offset] = check_option;
+        value[offset] = @bitCast(options);
         offset += 1;
         @memcpy(value[offset..], sql);
 
@@ -1801,7 +1829,7 @@ pub const Catalog = struct {
         const view = try self.getView(old_name);
         defer view.deinit();
         const names = view.column_names;
-        try self.createView(new_name, view.sql, false, false, names, view.check_option);
+        try self.createView(new_name, view.sql, false, false, names, view.options);
         try self.removeEntry(.view, old_name);
         try self.moveColumnComments(old_name, new_name);
         try self.movePrivilegesOf(old_name, new_name);
@@ -1822,7 +1850,7 @@ pub const Catalog = struct {
     pub fn renameViewColumns(self: *Catalog, name: []const u8, columns: []const []const u8) !void {
         const view = try self.getView(name);
         defer view.deinit();
-        try self.createView(name, view.sql, true, false, columns, view.check_option);
+        try self.createView(name, view.sql, true, false, columns, view.options);
     }
 
     pub fn dropView(self: *Catalog, name: []const u8) !void {
@@ -1839,8 +1867,7 @@ pub const Catalog = struct {
         name: []const u8,
         sql: []const u8,
         column_names: []const []const u8,
-        /// 0 = none, 1 = local, 2 = cascaded
-        check_option: u8 = 0,
+        options: ast.ViewOptions = .{},
         allocator: Allocator,
 
         pub fn deinit(self: ViewInfo) void {
@@ -1860,7 +1887,7 @@ pub const Catalog = struct {
             return self.getSystemView(name);
         defer self.allocator.free(value);
 
-        // Deserialize: [col_count: u16][col_names...][check_option: u8][sql_text]
+        // Deserialize: [col_count: u16][col_names...][options: u8][sql_text]
         if (value.len < 2) return CatalogError.InvalidSchemaData;
 
         var offset: usize = 0;
@@ -1882,9 +1909,9 @@ pub const Catalog = struct {
             offset += cn_len;
         }
 
-        // Read check_option byte (0=none, 1=local, 2=cascaded)
         if (offset >= value.len) return CatalogError.InvalidSchemaData;
-        const check_opt = value[offset];
+        const options = ast.ViewOptions.ofByte(value[offset]) orelse
+            return CatalogError.InvalidSchemaData;
         offset += 1;
 
         const sql_text = try self.allocator.dupe(u8, value[offset..]);
@@ -1895,7 +1922,7 @@ pub const Catalog = struct {
             .name = try self.allocator.dupe(u8, name),
             .sql = sql_text,
             .column_names = col_names,
-            .check_option = check_opt,
+            .options = options,
             .allocator = self.allocator,
         };
     }
@@ -1926,7 +1953,6 @@ pub const Catalog = struct {
             .name = own_name,
             .sql = sql,
             .column_names = names,
-            .check_option = 0,
             .allocator = gpa,
         };
     }
@@ -3212,7 +3238,7 @@ test "ConstraintFlags from AST constraints" {
 
     const flags2 = constraintFlagsFromAst(&.{
         .{ .rule = .not_null },
-        .{ .rule = .unique },
+        .{ .rule = .{ .unique = .{} } },
     });
     try std.testing.expectEqual(ConstraintFlags{ .not_null = true }, flags2);
 }
@@ -3379,6 +3405,8 @@ test "serialize and deserialize index with INCLUDE columns" {
             .column_index = 1,
             .root_page_id = 100,
             .included_columns = &included_cols,
+            .is_unique = true,
+            .are_nulls_equal = true,
         },
     };
 
@@ -3408,6 +3436,8 @@ test "serialize and deserialize index with INCLUDE columns" {
     try std.testing.expectEqual(@as(usize, 2), idx.included_columns.len);
     try std.testing.expectEqualStrings("email", idx.included_columns[0]);
     try std.testing.expectEqualStrings("phone", idx.included_columns[1]);
+    try std.testing.expect(idx.is_unique);
+    try std.testing.expect(idx.are_nulls_equal);
 }
 
 test "serialize and deserialize hash index" {
@@ -3880,7 +3910,7 @@ test "Catalog listTables returns nothing but tables" {
     try tc.catalog.createTable("t", &.{
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
-    try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, 0);
+    try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, .{});
     try tc.catalog.storeColumnEntries("t", &.{
         .name = "id",
         .column_type = .integer,
@@ -3958,7 +3988,7 @@ test "Catalog createTableFromAst" {
                 .name = "email",
                 .data_type = .type_varchar,
                 .constraints = &.{
-                    .{ .rule = .unique },
+                    .{ .rule = .{ .unique = .{} } },
                 },
             },
         },
@@ -4125,7 +4155,7 @@ test "Catalog createView and getView" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT * FROM t1", false, false, &.{ "a", "b" }, 0);
+    try tc.catalog.createView("v1", "SELECT * FROM t1", false, false, &.{ "a", "b" }, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4142,7 +4172,7 @@ test "Catalog createView with no column names" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4156,10 +4186,10 @@ test "Catalog createView duplicate error" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expectError(
         CatalogError.ViewAlreadyExists,
-        tc.catalog.createView("v1", "SELECT 2", false, false, &.{}, 0),
+        tc.catalog.createView("v1", "SELECT 2", false, false, &.{}, .{}),
     );
 }
 
@@ -4168,8 +4198,8 @@ test "Catalog createView OR REPLACE overwrites" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 2", true, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("v1", "SELECT 2", true, false, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4181,8 +4211,8 @@ test "Catalog createView IF NOT EXISTS skips existing" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 2", false, true, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("v1", "SELECT 2", false, true, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4200,7 +4230,7 @@ test "Catalog createView name collision with table" {
 
     try std.testing.expectError(
         CatalogError.TableAlreadyExists,
-        tc.catalog.createView("t1", "SELECT 1", false, false, &.{}, 0),
+        tc.catalog.createView("t1", "SELECT 1", false, false, &.{}, .{}),
     );
 }
 
@@ -4209,7 +4239,7 @@ test "Catalog dropView" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expect(try tc.catalog.viewExists("v1"));
 
     try tc.catalog.dropView("v1");
@@ -4230,7 +4260,7 @@ test "Catalog viewExists" {
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.viewExists("v1"));
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expect(try tc.catalog.viewExists("v1"));
 }
 
@@ -4253,8 +4283,8 @@ test "Catalog listViews" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 
     // Create views
-    try tc.catalog.createView("alpha_view", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("beta_view", "SELECT 2", false, false, &.{}, 0);
+    try tc.catalog.createView("alpha_view", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("beta_view", "SELECT 2", false, false, &.{}, .{});
 
     const views = try tc.catalog.listViews(allocator);
     defer {
@@ -4273,7 +4303,7 @@ test "Catalog listViews does not include tables" {
     try tc.catalog.createTable("t1", &.{
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
 
     const views = try tc.catalog.listViews(allocator);
     defer {
@@ -4302,7 +4332,7 @@ test "Catalog view serialization roundtrip with many columns" {
 
     const col_names = [_][]const u8{ "col_a", "col_b", "col_c", "col_d", "col_e" };
     const sql = "SELECT col_a, col_b, col_c, col_d, col_e FROM wide_table";
-    try tc.catalog.createView("wide_view", sql, false, false, &col_names, 0);
+    try tc.catalog.createView("wide_view", sql, false, false, &col_names, .{});
 
     const info = try tc.catalog.getView("wide_view");
     defer info.deinit();
@@ -4601,7 +4631,7 @@ test "Catalog listEnumTypes excludes tables and views" {
     }, &.{}, 0);
 
     const empty_cols: []const []const u8 = &.{};
-    try tc.catalog.createView("my_view", "SELECT 1", false, false, empty_cols, 0);
+    try tc.catalog.createView("my_view", "SELECT 1", false, false, empty_cols, .{});
 
     // Create enum types
     const values1 = [_][]const u8{ "a", "b" };

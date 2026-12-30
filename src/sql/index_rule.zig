@@ -273,7 +273,9 @@ pub fn namesOf(arena: Allocator, stmt: *const ast.CreateIndexStmt) Allocator.Err
         const name = ast.indexedName(item.expr);
         try names.append(arena, try uniqueName(arena, names.items, name));
     }
-    try names.appendSlice(arena, stmt.included_columns);
+    for (stmt.included_columns) |name| {
+        try names.append(arena, try uniqueName(arena, names.items, name));
+    }
     return names.items;
 }
 
@@ -436,6 +438,7 @@ pub fn statementOf(
         .unique = index.is_unique,
         .columns = items,
         .included_columns = included,
+        .are_nulls_equal = index.are_nulls_equal,
         .index_type = @tagName(index.index_type),
         .condition = if (sql.len == 0)
             null

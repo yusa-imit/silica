@@ -139,7 +139,7 @@ pub fn clockOf(value: Value) Error!time_zone.Clock {
 
 /// The zone that an argument names: a text, or hours and minutes to the east. The name of a clock,
 /// such as EST, is one of this time.
-fn zoneOf(value: Value, time_s: i64, sight: abbreviations.Sight) Error!Zone {
+pub fn zoneOf(value: Value, time_s: i64, sight: abbreviations.Sight) Error!Zone {
     if (value == .interval) {
         const interval = value.interval;
         if (interval.months != 0 or interval.days != 0) return error.InvalidArgument;

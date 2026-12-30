@@ -433,9 +433,9 @@ fn giveIndex(
         try constraint_mod.add(db, arena, &table, &.{
             .name = null,
             .rule = if (own.rule == .primary_key)
-                .{ .primary_key = .{ .columns = names } }
+                .{ .primary_key = .{ .columns = names, .index = parent.keyIndexOf(own) } }
             else
-                .{ .unique = .{ .columns = names } },
+                .{ .unique = .{ .columns = names, .index = parent.keyIndexOf(own) } },
             .flags = own.flags,
         });
         const new = try db.openTable(name);
@@ -464,6 +464,7 @@ pub fn isLike(
         if (std.meta.activeTag(found.rule) != wanted.rule) return false;
     }
     if (index.is_unique != own.is_unique or index.index_type != own.index_type) return false;
+    if (index.are_nulls_equal != own.are_nulls_equal) return false;
     if (index.columnCount() != own.columnCount()) return false;
     if (index.included_columns.len != own.included_columns.len) return false;
     if (index.gin_opclass != own.gin_opclass) return false;

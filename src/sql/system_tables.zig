@@ -157,6 +157,7 @@ pub const Id = enum {
     pg_opclass,
     pg_operator,
     pg_opfamily,
+    pg_parameter_acl,
     pg_partitioned_table,
     pg_policy,
     pg_proc,
@@ -346,6 +347,9 @@ pub const tables = [_]Table{
     ),
     .of(.pg_opfamily, 2753,
         \\oid oid, opfmethod oid, opfname name, opfnamespace oid, opfowner oid
+    ),
+    .of(.pg_parameter_acl, 6243,
+        \\oid oid, parname text, paracl text[]?
     ),
     .of(.pg_partitioned_table, 3350,
         \\partrelid oid, partstrat char, partnatts int2, partdefid oid, partattrs int2vector,

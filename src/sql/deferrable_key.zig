@@ -92,8 +92,7 @@ fn isTwice(
     index: *const IndexInfo,
     values: []const Value,
 ) EngineError!bool {
-    // NULL is not equal to NULL.
-    for (values) |value| if (value == .null_value) return false;
+    if (index.isFree(values)) return false;
     const key = table_index.keyOf(scratch, db.pages, values, values.len) catch |err|
         return Database.rowWriteError(err);
     const rows = table_index.findRows(scratch, db.pages, index.root_page_id, key, 2) catch |err|

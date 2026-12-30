@@ -35,11 +35,12 @@ const changing_functions = std.StaticStringMapWithEql(
     .{ "now", .in_statement },
     .{ "session_user", .in_statement },
     .{ "statement_timestamp", .in_statement },
+    .{ "system_user", .in_statement },
     .{ "transaction_timestamp", .in_statement },
     .{ "gen_random_uuid", null },
     .{ "pg_database_size", null },
-    .{ "random", null },
-    .{ "setseed", null },
+    .{ "array_sample", null },
+    .{ "array_shuffle", null },
 });
 
 /// The name of a function in the expression whose answers can change within the span, or null if

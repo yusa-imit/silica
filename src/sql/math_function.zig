@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 
 const arithmetic = @import("arithmetic.zig");
 const cast = @import("cast.zig");
+const error_function = @import("error_function.zig");
 const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
 const Argument = function_mod.Argument;
@@ -38,6 +39,8 @@ pub const functions = [_]Entry{
     .{ "ceil", numeral(&.{.number}, 1, ceil) },
     .{ "ceiling", numeral(&.{.number}, 1, ceil) },
     .{ "cos", ofReal(cos) },
+    .{ "erf", ofReal(erf) },
+    .{ "erfc", ofReal(erfc) },
     .{ "cosd", ofReal(angle_in_degrees.cos) },
     .{ "cosh", ofReal(cosh) },
     .{ "cot", ofReal(cot) },
@@ -265,6 +268,14 @@ fn pi(arguments: []const Value) Error!Value {
 
 fn sqrt(number: f64) Error!f64 {
     return if (number < 0) error.InvalidArgument else @sqrt(number);
+}
+
+fn erf(x: f64) Error!f64 {
+    return error_function.erf(x);
+}
+
+fn erfc(x: f64) Error!f64 {
+    return error_function.erfc(x);
 }
 
 fn cbrt(number: f64) Error!f64 {

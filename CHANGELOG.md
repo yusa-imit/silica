@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The server says that it is PostgreSQL 16**, and no longer 14, for which support has ended. Programs that want 15 or
+  later connect, such as new versions of Django, and `pg_dump` and psql ask for what these have. What was missing of
+  15 and 16 is there now:
+  - `JSON_OBJECT('id': id ABSENT ON NULL RETURNING JSONB)`, `JSON_ARRAY(...)`, `JSON_OBJECTAGG(...)` and
+    `JSON_ARRAYAGG(...)` with all that the standard lets them say, `IS JSON WITH UNIQUE KEYS`, and `json_agg_strict`,
+    `json_object_agg_unique` and those between.
+  - `ON DELETE SET NULL (author_id)` and `SET DEFAULT (author_id)` for a part of a foreign key.
+  - Numbers such as `0b101`, `0o17` and `1_000`, also in texts that become numbers, and `NUMERIC(3, -2)`.
+  - `array_sample`, `array_shuffle`, `random_normal`, `erf`, `erfc`, `pg_input_is_valid`, `pg_input_error_info`,
+    `has_parameter_privilege`, `SYSTEM_USER`, `generate_series` with a time zone, `ltrim` and `rtrim` for a BYTEA, and
+    the operator `^@`.
+- **`security_invoker` for a view**: `CREATE VIEW ... WITH (security_invoker = true)` and `ALTER VIEW ... SET`. The view
+  then reads its tables with the privileges and the policies of whoever asks it, and not with those of its owner.
+  `security_barrier` is kept too, and `pg_dump` and `.dump` write both.
+- **`UNIQUE NULLS NOT DISTINCT`**, for a constraint and an index: a NULL is then a value like any other, so that only
+  one row can have it.
+- `PRIMARY KEY (id) INCLUDE (name)` and `UNIQUE (email) INCLUDE (name)`: the index of a key has more columns, and a
+  query for these does not read the table.
 - The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
   [Architecture Guide](docs/ARCHITECTURE_GUIDE.md) say what is there, and no longer what was planned. The SQL reference
   has a page for those who come [from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database).
@@ -188,7 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `USING heap`, `SET STATISTICS`, `SET STORAGE`, `REPLICA IDENTITY`, `CLUSTER ON` and the options of VACUUM, ANALYZE,
   REINDEX and EXPLAIN. Silica checks them and stores rows as before.
 - `ADD CONSTRAINT ... UNIQUE USING INDEX` and `PRIMARY KEY USING INDEX`, with which a migration builds the index of a
-  constraint first. `LOCK TABLE`, `CLUSTER`, and `security_invoker` and `check_option` for a view.
+  constraint first. `LOCK TABLE`, `CLUSTER`, and `check_option` for a view.
 - `EXISTS (SELECT FROM users WHERE ...)`, a SELECT without columns. `FETCH FIRST ROW ONLY`.
 - Aliases that are keywords without AS, as in `SELECT 1 value, 'a' type`, and `if` as a name.
 - `ALTER VIEW ... RENAME TO`, `RENAME COLUMN` and `SET SCHEMA`, and `COMMENT ON COLUMN` for a view.
@@ -375,6 +393,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- `0x1F / 2` was 15.5: a number of base 16 was a REAL.
+- `setseed` did nothing. After it, `random()` gives the same numbers again, and the same as in PostgreSQL.
+- `JSON_ARRAYAGG` leaves NULL out, as the standard and PostgreSQL say, unless there is `NULL ON NULL`.
+- A text such as `1__0` or `1_` became an INTEGER.
 - **With three servers, one that lost the lead and got it back within ten seconds could take no more changes.** The
   servers between which the lead had gone had lost one of its commits, and nothing had been written since, so this one
   waited for that commit for as long as it led. All other sessions waited behind it, until no connection was free. The
@@ -574,6 +596,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- A foreign key that cannot be, and an ON CONFLICT without a key that fits, have the errors of PostgreSQL, such as
+  `there is no unique constraint matching given keys for referenced table "users"`.
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
   of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
   joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.

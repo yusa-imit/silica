@@ -250,7 +250,7 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
         .view => |name| {
             const view = try catalog.getView(name);
             defer view.deinit();
-            try catalog.createView(name, sql, true, false, view.column_names, view.check_option);
+            try catalog.createView(name, sql, true, false, view.column_names, view.options);
         },
         .materialized_view => |name| try catalog.setEntry(.materialized_view, name, sql),
         .default, .generated => |of| {

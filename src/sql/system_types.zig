@@ -324,7 +324,7 @@ pub fn limitsOf(target: Target) i32 {
     return switch (kind) {
         .text => if (modifier.length > 0) @intCast(header + modifier.length) else -1,
         .numeric => if (has_precision)
-            header + (@as(i32, modifier.precision) << 16 | modifier.scale)
+            header + (@as(i32, modifier.precision) << 16 | (@as(i32, modifier.scale) & 0x7ff))
         else
             -1,
         .time, .timestamp, .timestamptz => if (has_precision) modifier.scale else -1,
@@ -347,7 +347,8 @@ pub fn write(out: *std.Io.Writer, number: u32, limits: ?i32) std.Io.Writer.Error
         bpchar, varchar => if (limit > header) try out.print("({d})", .{limit - header}),
         numeric => if (limit >= header) {
             const both = limit - header;
-            try out.print("({d},{d})", .{ both >> 16 & 0xffff, both & 0x7ff });
+            const scale: i11 = @bitCast(@as(u11, @truncate(@as(u32, @bitCast(both)))));
+            try out.print("({d},{d})", .{ both >> 16 & 0xffff, scale });
         },
         interval => if (limit & 0xffff != 0xffff) try out.print("({d})", .{limit & 0xffff}),
         time, timestamp, timestamptz => {}, // `writeName` has it before the zone.

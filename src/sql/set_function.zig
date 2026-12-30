@@ -17,6 +17,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const OperatorChain = engine.OperatorChain;
 const executor = @import("executor.zig");
+const input_check = @import("input_check.zig");
 const EvalError = executor.EvalError;
 const ExecError = executor.ExecError;
 const Row = executor.Row;
@@ -73,7 +74,7 @@ pub const Function = struct {
 
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
     .{ "aclexplode", privilege_function.explode },
-    .{ "generate_series", Function{ .args_min = 2, .args_max = 3 } },
+    .{ "generate_series", Function{ .args_min = 2, .args_max = 4 } },
     .{ "generate_subscripts", Function{
         .args_min = 2,
         .args_max = 2,
@@ -98,6 +99,13 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "jsonb_to_record", Function.record },
     .{ "jsonb_to_recordset", Function.record },
     .{ "pg_get_sequence_data", @import("sequence_view.zig").data_function },
+    .{ "pg_input_error_info", Function{
+        .args_min = 2,
+        .args_max = 2,
+        .columns = &.{ "message", "detail", "hint", "sql_error_code" },
+        .types = &@as([4]cast.Target, @splat(.{ .column_type = .text })),
+        .rows = input_check.errorRows,
+    } },
     .{ "pg_listening_channels", channel.listening_function },
     .{ "pg_options_to_table", Function{
         .columns = &.{ "option_name", "option_value" },

@@ -283,7 +283,7 @@ const Check = struct {
             .rename_to, .set_schema => |new_name| try self.mayCreate(new_name),
             .owner => |owner| try self.mayGiveTo(&.{ .kind = .table, .name = name }, owner),
             .drop_column, .drop_constraint, .validate_constraint, .alter_constraint => {},
-            .row_security, .trigger, .no_change, .check_index, .set_check_option => {},
+            .row_security, .trigger, .no_change, .check_index, .set_view_options => {},
             .add_key, .rename_column, .rename_constraint => {},
             .attach_partition => |*own| try self.ownsRelation(own.name),
             .detach_partition => |*own| try self.ownsRelation(own.name),

@@ -38,7 +38,7 @@ pub const functions = [_]Entry{
     .{ "ascii", fixed(&.{.text}, ascii) },
     .{ "bit_count", fixed(&.{.bytes}, bitCount) },
     .{ "bit_length", fixed(&.{.text_or_bytes}, bitLength) },
-    .{ "btrim", optional(&.{ .text, .text }, 1, trimBoth) },
+    .{ "btrim", trimmer(trimBoth, std.mem.trim) },
     .{ "char_length", fixed(&.{.text}, length) },
     .{ "character_length", fixed(&.{.text}, length) },
     .{ "chr", fixed(&.{.integer}, chr) },
@@ -68,7 +68,7 @@ pub const functions = [_]Entry{
     .{ "lower", withRange(fixed(&.{.text}, lower), range_function.lower) },
     .{ "like_escape", fixed(&.{ .text, .text }, likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
-    .{ "ltrim", optional(&.{ .text, .text }, 1, trimStart) },
+    .{ "ltrim", trimmer(trimStart, std.mem.trimStart) },
     .{ "md5", fixed(&.{.text_or_bytes}, md5) },
     .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
     .{ "overlay", optional(&.{ .text, .text, .integer, .integer }, 3, overlay) },
@@ -92,7 +92,7 @@ pub const functions = [_]Entry{
     .{ "reverse", fixed(&.{.text}, reverse) },
     .{ "right", fixed(&.{ .text, .integer }, right) },
     .{ "rpad", optional(&.{ .text, .integer, .text }, 2, padRight) },
-    .{ "rtrim", optional(&.{ .text, .text }, 1, trimEnd) },
+    .{ "rtrim", trimmer(trimEnd, std.mem.trimEnd) },
     .{ "set_bit", fixed(&.{ .bytes, .integer, .integer }, setBit) },
     .{ "set_byte", fixed(&.{ .bytes, .integer, .integer }, setByte) },
     .{ "sha224", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha224)) },
@@ -112,7 +112,7 @@ pub const functions = [_]Entry{
     .{ "substring", optional(&.{ .text_or_bytes, .place_or_pattern, .integer }, 2, substring) },
     .{ "to_hex", fixed(&.{.integer}, toHex) },
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
-    .{ "trim", optional(&.{ .text, .text }, 1, trimBoth) },
+    .{ "trim", trimmer(trimBoth, std.mem.trim) },
     .{ "unistr", fixed(&.{.text}, unescaped) },
     .{ "upper", withRange(fixed(&.{.text}, upper), range_function.upper) },
 };
@@ -127,6 +127,26 @@ fn withRange(comptime function: Function, comptime of_range: Function) Function 
     var result = function;
     result.others = &.{of_range};
     return result;
+}
+
+/// A trim of texts, and the same one of bytes. For these, the call has to say which go away.
+fn trimmer(
+    comptime of_texts: Call,
+    comptime trim: fn (type, []const u8, []const u8) []const u8,
+) Function {
+    const of_bytes: Function = .{
+        .arguments = &.{ .bytes, .bytes },
+        .required = 2,
+        .call = struct {
+            fn call(gpa: Allocator, arguments: []const Value) Error!Value {
+                const kept = trim(u8, arguments[0].blob, arguments[1].blob);
+                return .{ .blob = try gpa.dupe(u8, kept) };
+            }
+        }.call,
+    };
+    var function = optional(&.{ .text, .text }, 1, of_texts);
+    function.others = &.{of_bytes};
+    return function;
 }
 
 fn optional(

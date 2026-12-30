@@ -137,12 +137,16 @@ fn writeTable(out: *Writer, snapshot: *const Snapshot, name: []const u8) Writer.
 
 pub fn roleName(snapshot: *const Snapshot, number: u32) ?[]const u8 {
     if (number == system_catalog.owner) return system_catalog.own_name;
+    if (number == system_catalog.database_owner) return system_catalog.database_owner_name;
     const role = snapshot.roles.getPtr(number) orelse return null;
     return role.name;
 }
 
 pub fn roleNamed(snapshot: *const Snapshot, name: []const u8) ?u32 {
     if (std.mem.eql(u8, name, system_catalog.own_name)) return system_catalog.owner;
+    if (std.mem.eql(u8, name, system_catalog.database_owner_name)) {
+        return system_catalog.database_owner;
+    }
     for (snapshot.roles.keys(), snapshot.roles.values()) |number, *role| {
         if (std.mem.eql(u8, role.name, name)) return number;
     }
@@ -342,10 +346,14 @@ pub fn writeConstraint(
 ) Writer.Error!void {
     switch (constraint.rule) {
         .primary_key, .unique => |names| {
+            const index = table.?.keyIndexOf(constraint);
             const is_primary = constraint.rule == .primary_key;
-            try out.writeAll(if (is_primary) "PRIMARY KEY (" else "UNIQUE (");
+            try out.writeAll(if (is_primary) "PRIMARY KEY " else "UNIQUE ");
+            if (index.are_nulls_equal) try out.writeAll("NULLS NOT DISTINCT ");
+            try out.writeAll("(");
             try writeNames(out, names);
             try out.writeAll(")");
+            try writeIncluded(out, index.included_columns);
         },
         .check => |sql| {
             const shown: Shown = .{ .snapshot = snapshot, .sql = sql };
@@ -363,6 +371,11 @@ pub fn writeConstraint(
             try out.writeAll(")");
             try writeAction(out, " ON UPDATE ", key.on_update);
             try writeAction(out, " ON DELETE ", key.on_delete);
+            if (key.cleared_columns.len > 0) {
+                try out.writeAll(" (");
+                try writeNames(out, key.cleared_columns);
+                try out.writeAll(")");
+            }
         },
         .exclusion => |signs| {
             try writeExclusion(out, snapshot, table.?, constraint.name, signs, is_pretty);
@@ -439,6 +452,7 @@ pub fn writeIndex(
     }
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
     try writeParts(out, snapshot, index, null, is_pretty);
+    if (info.are_nulls_equal) try out.writeAll(" NULLS NOT DISTINCT");
     if (info.condition.len == 0) return;
     try out.writeAll(" WHERE ");
     const shown: Shown = .{ .snapshot = snapshot, .sql = info.condition };
@@ -465,9 +479,13 @@ pub fn writeParts(
         if (signs) |texts| try out.print(" WITH {s}", .{texts[i]});
     }
     try out.writeAll(")");
-    if (info.included_columns.len == 0) return;
+    try writeIncluded(out, info.included_columns);
+}
+
+fn writeIncluded(out: *Writer, names: []const []const u8) Writer.Error!void {
+    if (names.len == 0) return;
     try out.writeAll(" INCLUDE (");
-    try writeNames(out, info.included_columns);
+    try writeNames(out, names);
     try out.writeAll(")");
 }
 
@@ -568,7 +586,7 @@ pub fn writeView(
     snapshot: *const Snapshot,
     info: *const catalog.Catalog.ViewInfo,
 ) Writer.Error!void {
-    const query = view_text.queryOf(info.sql, info.check_option);
+    const query = view_text.queryOf(info.sql, info.options);
     try writeQuery(out, snapshot, query, info.column_names);
 }
 

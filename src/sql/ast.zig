@@ -98,7 +98,7 @@ pub const TypeModifier = struct {
     element: ?DataType = null,
     length: u32 = 0,
     precision: u8 = 0,
-    scale: u8 = 0,
+    scale: i8 = 0,
     /// Null in a statement that the parser has read without a catalog.
     enumeration: ?*const Enumeration = null,
     /// The domain that is named. The rest is the type of its values.
@@ -150,7 +150,7 @@ pub const ColumnRule = union(enum) {
         autoincrement: bool = false,
     },
     not_null,
-    unique,
+    unique: KeyIndex,
     default: struct {
         expr: *const Expr,
         sql: []const u8,
@@ -166,6 +166,8 @@ pub const References = struct {
     columns: []const []const u8 = &.{},
     on_delete: ForeignKeyAction = .no_action,
     on_update: ForeignKeyAction = .no_action,
+    /// The columns that `ON DELETE SET NULL (column)` changes. Empty for all of the key.
+    cleared_columns: []const []const u8 = &.{},
 };
 
 /// What becomes of the rows that name a row when it goes or gets another key. The numbers are in
@@ -220,15 +222,25 @@ pub const TableConstraint = struct {
 };
 
 pub const TableRule = union(enum) {
-    primary_key: struct {
-        columns: []const []const u8,
-    },
-    unique: struct {
-        columns: []const []const u8,
-    },
+    primary_key: Key,
+    unique: Key,
     check: Check,
     foreign_key: ForeignKey,
     exclusion: Exclusion,
+};
+
+/// The columns whose values may be in one row only.
+pub const Key = struct {
+    columns: []const []const u8,
+    index: KeyIndex = .{},
+};
+
+/// What a key says about its index.
+pub const KeyIndex = struct {
+    /// INCLUDE: columns that are in the index too, and do not belong to the key.
+    included_columns: []const []const u8 = &.{},
+    /// NULLS NOT DISTINCT: two rows cannot both have a NULL there.
+    are_nulls_equal: bool = false,
 };
 
 /// EXCLUDE: an index that has no name and no table yet, and the operator of each of its columns.
@@ -399,7 +411,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
             null
         else
             call.written orelse schema.ownName(call.name),
-        .window_function => |call| call.name,
+        .window_function => |call| call.written orelse call.name,
         .ordered_set_agg => |call| call.name,
         .cast => |conversion| conversion.function orelse ownName(conversion.expr),
         .array_subscript => |subscript| ownName(subscript.array),
@@ -459,6 +471,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
 pub const WindowFunctionExpr = struct {
     /// Function name (e.g., "row_number", "rank", "sum")
     name: []const u8,
+    /// The name in the statement, if it is not `name` that does what it says.
+    written: ?[]const u8 = null,
+    /// As in a call without OVER.
+    is_open_json: bool = false,
     /// Function arguments (empty for ROW_NUMBER, RANK, etc.)
     args: []const *const Expr = &.{},
     /// DISTINCT in function args (e.g., COUNT(DISTINCT x) OVER ...)
@@ -522,6 +538,8 @@ pub const Expr = union(enum) {
         is_set: bool = false,
         /// The name in the statement, if it is not `name` that does what it says.
         written: ?[]const u8 = null,
+        /// The function gives a JSONB if one of its arguments is one. See `json_constructor.zig`.
+        is_open_json: bool = false,
         /// The type of the row that a function of `json_fields.zig` makes.
         row_type: ?*const Composite = null,
         overload: Overload = .only,
@@ -556,6 +574,7 @@ pub const Expr = union(enum) {
         expr: *const Expr,
         negated: bool = false,
         json_type: JsonTypeCheck = .value,
+        has_unique_keys: bool = false,
     },
     /// expr LIKE pattern
     like: struct {
@@ -1361,6 +1380,8 @@ pub const CreateIndexStmt = struct {
     columns: []const IndexItem = &.{},
     /// Non-indexed columns included in the index for covering (index-only) scans
     included_columns: []const []const u8 = &.{},
+    /// NULLS NOT DISTINCT: a unique index takes NULL as a value like any other.
+    are_nulls_equal: bool = false,
     /// WHERE: only the rows that meet it are in the index.
     condition: ?Check = null,
     /// Index type: "btree" or "hash" (null means default to btree)
@@ -1482,10 +1503,43 @@ pub const ReindexStmt = union(enum) {
 };
 
 /// WITH CHECK OPTION type for updatable views.
-pub const CheckOption = enum {
-    none,
-    local,
-    cascaded,
+pub const CheckOption = enum(u2) {
+    none = 0,
+    local = 1,
+    cascaded = 2,
+};
+
+/// What `WITH (...)` and WITH CHECK OPTION say about a view. The bits are in the database file.
+pub const ViewOptions = packed struct(u8) {
+    check: CheckOption = .none,
+    /// The conditions of a query cannot look at rows that the view leaves out. That is so for
+    /// every view here, see `push_down.isSafe`.
+    security_barrier: Choice = .usual,
+    /// The view reads its tables for whoever reads the view, and not for its owner.
+    security_invoker: Choice = .usual,
+    _: u2 = 0,
+
+    pub const Choice = enum(u2) { usual = 0, off = 1, on = 2 };
+
+    /// Null if no version wrote such a byte.
+    pub fn ofByte(byte: u8) ?ViewOptions {
+        const parts: [4]u2 = @bitCast(byte);
+        for (parts[0..3]) |part| if (part == 3) return null;
+        return if (parts[3] == 0) @bitCast(byte) else null;
+    }
+};
+
+/// The options that a list names, each with what it gets.
+pub const ViewChange = struct {
+    check: ?CheckOption = null,
+    security_barrier: ?ViewOptions.Choice = null,
+    security_invoker: ?ViewOptions.Choice = null,
+
+    pub fn applyTo(self: *const ViewChange, options: *ViewOptions) void {
+        inline for (@typeInfo(ViewChange).@"struct".field_names) |name| {
+            if (@field(self, name)) |wanted| @field(options, name) = wanted;
+        }
+    }
 };
 
 /// CREATE VIEW statement.
@@ -1500,7 +1554,7 @@ pub const CreateViewStmt = struct {
     /// Optional column aliases for the view.
     column_names: []const []const u8 = &.{},
     /// WITH [LOCAL | CASCADED] CHECK OPTION
-    check_option: CheckOption = .none,
+    options: ViewOptions = .{},
     /// Whether it is a temporary one only because it reads something temporary.
     becomes_temporary: bool = false,
 };
@@ -2168,7 +2222,7 @@ pub const AlterTableAction = union(enum) {
     /// The index that PostgreSQL shall use for its storage has to be there.
     check_index: struct { name: []const u8, is_unique: bool = false },
     /// Of a view: `SET (check_option = local)`.
-    set_check_option: CheckOption,
+    set_view_options: ViewChange,
     add_key: KeyOfIndex,
     rename_column: NewName,
     rename_constraint: NewName,
@@ -2621,7 +2675,7 @@ test "WindowDef named window" {
 test "ColumnRule variants" {
     const c1: ColumnRule = .{ .primary_key = .{ .autoincrement = true } };
     const c2: ColumnRule = .not_null;
-    const c3: ColumnRule = .unique;
+    const c3: ColumnRule = .{ .unique = .{} };
 
     switch (c1) {
         .primary_key => |pk| try std.testing.expect(pk.autoincrement),

@@ -156,7 +156,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
         },
         .add_key => .add_key,
         .validate_constraint, .alter_constraint, .row_security, .trigger, .owner => .others,
-        .no_change, .check_index, .set_check_option => .others,
+        .no_change, .check_index, .set_view_options => .others,
         // Alone in their statement.
         .rename_column, .rename_constraint, .rename_to, .set_schema => .others,
         .attach_partition, .detach_partition => .others,
@@ -224,7 +224,7 @@ fn alterTable(
         .check_index => |own| try relation.checkIndexOf(db, table, own.name, own.is_unique),
         .attach_partition => |*own| partition_attach.attach(db, arena, table, own),
         .detach_partition => |*own| partition_attach.detach(db, arena, table, own),
-        .set_check_option => {}, // See `view.alter`.
+        .set_view_options => {}, // See `view.alter`.
         .owner, .no_change => {},
     };
 }
@@ -1118,7 +1118,9 @@ fn renameColumn(
         },
         .check => |*sql| sql.* = try column_names.renamedInSql(gpa, sql.*, old_name, new_name),
         .foreign_key => |*key| {
-            key.columns = try column_names.renamed(gpa, key.columns, old_name, new_name);
+            for ([_]*[]const []const u8{ &key.columns, &key.cleared_columns }) |own| {
+                own.* = try column_names.renamed(gpa, own.*, old_name, new_name);
+            }
         },
         .exclusion => {},
     };

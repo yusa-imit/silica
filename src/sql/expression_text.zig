@@ -9,6 +9,7 @@ const Expr = ast.Expr;
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const cursor = @import("cursor.zig");
+const json_constructor = @import("json_constructor.zig");
 const json_path_function = @import("json_path_function.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
@@ -117,6 +118,7 @@ pub const Printer = struct {
                 try self.write(is.expr);
                 try out.writeAll(if (is.negated) " IS NOT JSON" else " IS JSON");
                 if (is.json_type != .value) try self.upper(@tagName(is.json_type));
+                if (is.has_unique_keys) try out.writeAll(" WITH UNIQUE KEYS");
                 try out.writeAll(")");
             },
             .like => |like| {
@@ -170,6 +172,7 @@ pub const Printer = struct {
                 if (call.is_operator) if (signOf(call.name, call.args.len)) |sign| {
                     return self.operator(call.args[0], sign, call.args[1]);
                 };
+                if (try json_constructor.write(self, expr)) return self.filter(call.filter_clause);
                 if (inputType(call.name)) |type_name| {
                     try self.write(call.args[0]);
                     return out.print("::{s}", .{type_name});
@@ -193,10 +196,12 @@ pub const Printer = struct {
                 try self.filter(call.filter_clause);
             },
             .window_function => |*call| {
-                try out.print("{s}(", .{call.name});
-                if (call.distinct) try out.writeAll("DISTINCT ");
-                try self.items(call.args);
-                try out.writeAll(")");
+                if (!try json_constructor.write(self, expr)) {
+                    try out.print("{s}(", .{call.name});
+                    if (call.distinct) try out.writeAll("DISTINCT ");
+                    try self.items(call.args);
+                    try out.writeAll(")");
+                }
                 try self.filter(call.filter_clause);
                 try out.writeAll(" OVER (?)");
             },
@@ -456,6 +461,7 @@ fn signOf(name: []const u8, argument_count: usize) ?[]const u8 {
         .{ "array_cat", "||" },
         .{ "arrayoverlap", "&&" },
         .{ "power", "^" },
+        .{ "starts_with", "^@" },
         .{ "tsquery_phrase", "<->" },
         .{ "network_subeq", "<<=" },
         .{ "network_supeq", ">>=" },

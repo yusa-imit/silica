@@ -22,7 +22,7 @@ const typing = @import("typing.zig");
 
 /// The query of a view as the catalog has it. A view of an earlier version has its whole statement
 /// there, from CREATE on.
-pub fn queryOf(sql: []const u8, check_option: u8) []const u8 {
+pub fn queryOf(sql: []const u8, options: ast.ViewOptions) []const u8 {
     var tokens: tokenizer.Tokenizer = .init(sql);
     if (tokens.next().type != .kw_create) return sql;
     var depth: u32 = 0;
@@ -41,7 +41,7 @@ pub fn queryOf(sql: []const u8, check_option: u8) []const u8 {
     while (true) {
         const token = tokens.next();
         if (token.type == .eof or token.type == .semicolon) break;
-        if (token.type == .kw_with and check_option != 0) {
+        if (token.type == .kw_with and options.check != .none) {
             var ahead = tokens;
             const next = ahead.next().lexeme(sql);
             const is_option = for ([_][]const u8{ "local", "cascaded", "check" }) |word| {
@@ -596,7 +596,7 @@ pub fn textOf(
     if (view.kind == .view) {
         const info = catalog.getView(view.name) catch |err| return Database.catalogError(err);
         defer info.deinit();
-        return gpa.dupe(u8, queryOf(info.sql, info.check_option));
+        return gpa.dupe(u8, queryOf(info.sql, info.options));
     }
     const text = catalog.getEntry(gpa, .materialized_view, view.name) catch |err|
         return Database.catalogError(err);

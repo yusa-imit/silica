@@ -95,7 +95,7 @@ how values are written.
 | `integer_datetimes` | `on` |
 | `password_encryption` | `scram-sha-256` |
 | `IntervalStyle` | `postgres` |
-| `server_version`, `server_version_num` | `14.0`, `140000`: the PostgreSQL that the server is most like |
+| `server_version`, `server_version_num` | `16.0`, `160000`: the PostgreSQL that the server is most like |
 | `standard_conforming_strings` | `on` |
 | `wal_sync_method` | `fsync`, or `fsync_writethrough` if the database was opened with `--full-fsync` |
 

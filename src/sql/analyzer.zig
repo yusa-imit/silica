@@ -1729,21 +1729,13 @@ pub const Analyzer = struct {
         // Validate table constraint column references
         for (stmt.table_constraints) |tc| {
             switch (tc.rule) {
-                .primary_key => |pk| {
-                    for (pk.columns) |pk_col| {
-                        if (!columnExistsInDef(stmt.columns, pk_col)) {
-                            const text = "column \"{s}\" named in key does not exist";
-                            self.addErrorAt(pk_col, .column_not_found, text, .{pk_col});
-                        }
-                    }
-                },
-                .unique => |uq| {
-                    for (uq.columns) |uq_col| {
-                        if (!columnExistsInDef(stmt.columns, uq_col)) {
-                            const text = "column \"{s}\" named in key does not exist";
-                            self.addErrorAt(uq_col, .column_not_found, text, .{uq_col});
-                        }
-                    }
+                .primary_key, .unique => |key| {
+                    const lists = [_][]const []const u8{ key.columns, key.index.included_columns };
+                    for (lists) |names| for (names) |name| {
+                        if (columnExistsInDef(stmt.columns, name)) continue;
+                        const text = "column \"{s}\" named in key does not exist";
+                        self.addErrorAt(name, .column_not_found, text, .{name});
+                    };
                 },
                 .check => {}, // See `table_rules.zig`.
                 .foreign_key => {}, // See `foreign_key.zig`.

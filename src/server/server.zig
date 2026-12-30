@@ -743,6 +743,9 @@ pub const Server = struct {
                 return error.Refused;
             }
             try session.config.setUser(name);
+            const way = "{t}:{s}";
+            const login = try std.fmt.allocPrint(arena.allocator(), way, .{ self.login, name });
+            session.login = try session.keepUser(login);
             try session.config.setFixed("is_superuser", if (known.is_superuser) "on" else "off");
         }
         try (wire.Authentication{ .kind = .ok }).write(out);

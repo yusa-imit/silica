@@ -124,7 +124,7 @@ pub fn originOf(
     constraint: *const Constraint,
 ) ?*const Constraint {
     if (constraint.hasIndex()) {
-        const index = indexOf(table, constraint) orelse return null;
+        const index = table.indexOf(constraint) orelse return null;
         for (parent.indexes) |*own| {
             if (std.mem.eql(u8, own.index_name, index.parent)) return parent.constraintOf(own);
         }
@@ -132,13 +132,6 @@ pub fn originOf(
     }
     const found = parent.findConstraint(constraint.name) orelse return null;
     return if (std.meta.activeTag(found.rule) == constraint.rule) found else null;
-}
-
-pub fn indexOf(table: *const TableInfo, constraint: *const Constraint) ?*const IndexInfo {
-    for (table.indexes) |*index| {
-        if (table.constraintOf(index) == constraint) return index;
-    }
-    return null;
 }
 
 /// Where a row belongs must not change.
@@ -329,7 +322,7 @@ const Change = struct {
                 try self.append(action.*);
             },
             .row_security, .trigger, .owner, .no_change, .check_index => {},
-            .set_check_option, .add_key, .rename_to, .set_schema => {},
+            .set_view_options, .add_key, .rename_to, .set_schema => {},
             .attach_partition, .detach_partition => {},
         }
     }
@@ -377,6 +370,7 @@ const Change = struct {
                         .columns = key.parent_columns,
                         .on_delete = key.on_delete,
                         .on_update = key.on_update,
+                        .cleared_columns = key.cleared_columns,
                     },
                 } },
             } });

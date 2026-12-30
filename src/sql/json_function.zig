@@ -30,7 +30,15 @@ pub const functions = [_]Entry{
     } },
     .{ "json_array_length", .{ .arguments = &.{.json}, .required = 1, .call = arrayLength } },
     .{ "json_build_array", builder(buildArray, .json) },
-    .{ "json_build_object", builder(buildObject(.json), .json) },
+    .{ "json_build_array rows strict", arrayOfRows(.json) },
+    .{ "json_build_array strict", builder(buildArrayStrict, .json) },
+    .{ "json_build_object", builder(buildObject(.json, .{}), .json) },
+    .{ "json_build_object strict", builder(buildObject(.json, .{ .is_strict = true }), .json) },
+    .{ "json_build_object unique", builder(buildObject(.json, .{ .is_unique = true }), .json) },
+    .{
+        "json_build_object unique strict",
+        builder(buildObject(.json, .{ .is_strict = true, .is_unique = true }), .json),
+    },
     .{ "json_exists", .{
         .arguments = &.{ .jsonb, .text },
         .required = 2,
@@ -55,7 +63,15 @@ pub const functions = [_]Entry{
     .{ "json_value", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = pathValue } },
     .{ "jsonb_array_length", .{ .arguments = &.{.jsonb}, .required = 1, .call = arrayLength } },
     .{ "jsonb_build_array", builder(buildArray, .jsonb) },
-    .{ "jsonb_build_object", builder(buildObject(.jsonb), .jsonb) },
+    .{ "jsonb_build_array rows strict", arrayOfRows(.jsonb) },
+    .{ "jsonb_build_array strict", builder(buildArrayStrict, .jsonb) },
+    .{ "jsonb_build_object", builder(buildObject(.jsonb, .{}), .jsonb) },
+    .{ "jsonb_build_object strict", builder(buildObject(.jsonb, .{ .is_strict = true }), .jsonb) },
+    .{ "jsonb_build_object unique", builder(buildObject(.jsonb, .{ .is_unique = true }), .jsonb) },
+    .{
+        "jsonb_build_object unique strict",
+        builder(buildObject(.jsonb, .{ .is_strict = true, .is_unique = true }), .jsonb),
+    },
     .{ "jsonb_exists", .{ .arguments = &.{ .jsonb, .text }, .required = 2, .call = keyExists } },
     .{ "jsonb_extract_path", extractor(.jsonb, extractPath) },
     .{ "jsonb_extract_path_text", extractor(.jsonb, extractPathText) },
@@ -269,7 +285,60 @@ fn buildArray(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Erro
     try writer.writeByte(']');
 }
 
-fn buildObject(comptime kind: Kind) WriteFn {
+fn buildArrayStrict(
+    gpa: Allocator,
+    writer: *Writer,
+    args: []const Value,
+) (Writer.Error || Error)!void {
+    try writer.writeByte('[');
+    var is_first = true;
+    for (args) |value| {
+        if (value == .null_value) continue;
+        if (!is_first) try writer.writeAll(", ");
+        is_first = false;
+        try writeValue(gpa, writer, value);
+    }
+    try writer.writeByte(']');
+}
+
+/// `JSON_ARRAY(query)`, whose rows come as an array. NULL if there are none, as in PostgreSQL.
+fn arrayOfRows(comptime kind: Kind) function.Function {
+    return .{
+        .arguments = &.{.array},
+        .required = 1,
+        .call = struct {
+            fn call(gpa: Allocator, args: []const Value) Error!Value {
+                if (args[0] != .array) return error.TypeError;
+                if (args[0].array.len == 0) return .null_value;
+                return Built(writeRows, kind).call(gpa, args[0].array);
+            }
+
+            fn writeRows(
+                gpa: Allocator,
+                writer: *Writer,
+                values: []const Value,
+            ) (Writer.Error || Error)!void {
+                try writer.writeByte('[');
+                var is_first = true;
+                for (values) |value| {
+                    if (value == .null_value) continue;
+                    if (!is_first) try writer.writeAll(", ");
+                    // As in PostgreSQL, what has parts gets a line of its own.
+                    const has_parts = value == .array or value == .record;
+                    if (!is_first and has_parts) try writer.writeAll("\n ");
+                    is_first = false;
+                    try writeValue(gpa, writer, value);
+                }
+                try writer.writeByte(']');
+            }
+        }.call,
+    };
+}
+
+/// What an object keeps of its members.
+const ObjectRules = struct { is_strict: bool = false, is_unique: bool = false };
+
+fn buildObject(comptime kind: Kind, comptime rules: ObjectRules) WriteFn {
     return struct {
         fn write(
             gpa: Allocator,
@@ -283,19 +352,52 @@ fn buildObject(comptime kind: Kind) WriteFn {
                 reason.suggest(hint, .{kind});
                 return err;
             }
+            var keys: Keys = .{};
+            defer keys.deinit(gpa);
             try writer.writeByte('{');
+            var is_first = true;
             var i: usize = 0;
             while (i < args.len) : (i += 2) {
-                if (i > 0) try writer.writeAll(", ");
                 if (kind == .jsonb and args[i] == .null_value) {
                     return refuse("argument {d}: key must not be null", .{i + 1});
                 }
+                const is_left_out = rules.is_strict and args[i + 1] == .null_value;
+                if (is_left_out and !rules.is_unique) continue;
+                if (rules.is_unique) try keys.add(gpa, args[i], kind == .jsonb);
+                if (is_left_out) continue;
+                if (!is_first) try writer.writeAll(", ");
+                is_first = false;
                 try writeMember(gpa, writer, args[i], args[i + 1]);
             }
             try writer.writeByte('}');
         }
     }.write;
 }
+
+/// The keys that an object has, if there can be no two of the same.
+pub const Keys = struct {
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn deinit(self: *Keys, gpa: Allocator) void {
+        var names = self.names.keyIterator();
+        while (names.next()) |name| gpa.free(name.*);
+        self.names.deinit(gpa);
+    }
+
+    pub fn add(self: *Keys, gpa: Allocator, key: Value, is_binary: bool) Error!void {
+        if (key == .null_value) return noKey();
+        const name = try cast.format(gpa, key);
+        errdefer gpa.free(name);
+        const place = try self.names.getOrPut(gpa, name);
+        if (!place.found_existing) return;
+        const text = "duplicate JSON object key value";
+        if (is_binary) return reason.give(Error.InvalidArgument, "22030", text, .{});
+        var shown: Writer.Allocating = .init(gpa);
+        defer shown.deinit();
+        json.writeString(&shown.writer, name) catch return error.OutOfMemory;
+        return reason.give(Error.InvalidArgument, "22030", text ++ ": {s}", .{shown.written()});
+    }
+};
 
 /// The statement fails and says this.
 pub fn refuse(comptime format: []const u8, args: anytype) Error {
@@ -323,7 +425,7 @@ pub fn writeMember(
     try writeValue(gpa, writer, value);
 }
 
-fn noKey() Error {
+pub fn noKey() Error {
     const text = "null value not allowed for object key";
     return reason.give(Error.InvalidArgument, "22004", text, .{});
 }
@@ -879,16 +981,51 @@ fn pathExists(gpa: Allocator, args: []const Value) Error!Value {
     return .{ .boolean = leads };
 }
 
+/// Whether `IS JSON` takes values of a type.
+pub fn isDocumentType(column_type: catalog.ColumnType) bool {
+    return switch (column_type) {
+        .text, .citext, .blob, .json, .jsonb => true,
+        else => false,
+    };
+}
+
 /// Whether a value is JSON of a kind, for `IS JSON`.
-pub fn isJson(value: Value, wanted: ast.JsonTypeCheck) bool {
-    const text = documentOf(value) catch return false;
+pub fn isJson(
+    gpa: Allocator,
+    value: Value,
+    wanted: *const @FieldType(ast.Expr, "is_json"),
+) Error!bool {
+    const text = documentOf(if (value == .blob) .{ .text = value.blob } else value) catch
+        return false;
     const kind = json.kindOf(text);
-    return switch (wanted) {
+    const is_wanted = switch (wanted.json_type) {
         .value => true,
         .object => kind == .object,
         .array => kind == .array,
         .scalar => kind != .object and kind != .array,
     };
+    if (!is_wanted or !wanted.has_unique_keys or value == .jsonb) return is_wanted;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    return hasUniqueKeys(arena.allocator(), try json.parse(arena.allocator(), text));
+}
+
+/// Whether no object in the document has two members with the same key.
+fn hasUniqueKeys(arena: Allocator, node: Node) Allocator.Error!bool {
+    switch (node) {
+        .array => |elements| for (elements) |element| {
+            if (!try hasUniqueKeys(arena, element)) return false;
+        },
+        .object => |pairs| {
+            var names: std.StringHashMapUnmanaged(void) = .empty;
+            for (pairs) |pair| {
+                const place = try names.getOrPut(arena, pair.key);
+                if (place.found_existing or !try hasUniqueKeys(arena, pair.value)) return false;
+            }
+        },
+        else => {},
+    }
+    return true;
 }
 
 // ── Table functions ──

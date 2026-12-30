@@ -63,6 +63,10 @@ pub const Schema = enum(u32) {
 
 /// The number of the role that every database has.
 pub const owner = 10;
+/// The role that stands for whoever owns the database. The schema `public` belongs to it, so
+/// pg_dump finds nothing about its owner that it would have to write.
+pub const database_owner = 6171;
+pub const database_owner_name = "pg_database_owner";
 /// The one database that a file is.
 pub const database_number = 5;
 /// The name of that role, and of the database.

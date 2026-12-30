@@ -47,9 +47,9 @@ pub fn checkTable(
     for (stmt.table_constraints) |constraint| switch (constraint.rule) {
         .primary_key => |key| {
             primary_key_count += 1;
-            try checkKey(db, &table, key.columns);
+            try checkKey(db, &table, &key);
         },
-        .unique => |key| try checkKey(db, &table, key.columns),
+        .unique => |key| try checkKey(db, &table, &key),
         .check => |check| try checkCondition(db, arena, &table, check.sql),
         .foreign_key => {}, // See `foreign_key.zig`.
         .exclusion => {}, // See `exclusion.zig`.
@@ -100,18 +100,27 @@ pub fn hasPrimaryKey(db: *Database, table: []const u8) EngineError {
 pub fn checkKey(
     db: *Database,
     table: *const TableInfo,
+    key: *const ast.Key,
+) EngineError!void {
+    const included = key.index.included_columns;
+    try db.checkIndexWidth(key.columns.len + included.len);
+    try checkKeyColumns(db, table, key.columns);
+    for (key.columns, 0..) |name, i| for (key.columns[0..i]) |other| {
+        if (!std.ascii.eqlIgnoreCase(name, other)) continue;
+        return db.refuse("42701", name, "column \"{s}\" appears twice in a key", .{name});
+    };
+    try checkKeyColumns(db, table, included);
+}
+
+pub fn checkKeyColumns(
+    db: *Database,
+    table: *const TableInfo,
     names: []const []const u8,
 ) EngineError!void {
-    try db.checkIndexWidth(names.len);
-    for (names, 0..) |name, i| {
-        if (table.columnIndex(name) == null) {
-            const text = "column \"{s}\" named in key does not exist";
-            return db.fail(EngineError.ColumnNotFound, name, text, .{name});
-        }
-        for (names[0..i]) |other| {
-            if (!std.ascii.eqlIgnoreCase(name, other)) continue;
-            return db.refuse("42701", name, "column \"{s}\" appears twice in a key", .{name});
-        }
+    for (names) |name| {
+        if (table.columnIndex(name) != null) continue;
+        const text = "column \"{s}\" named in key does not exist";
+        return db.fail(EngineError.ColumnNotFound, name, text, .{name});
     }
 }
 

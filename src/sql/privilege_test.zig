@@ -367,7 +367,7 @@ test "a VALID UNTIL of an earlier version" {
     try catalog.createRole(.{ .name = "two", .options = .{ .valid_until = "'some day'" } });
     try session.run("COMMIT");
     try session.expect(
-        "SELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname <> 'silica' ORDER BY 1",
+        "SELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname IN ('one', 'two') ORDER BY 1",
         "one|2030-01-01 00:00:00+00;two|NULL",
     );
     const text = try dumpOf(&session);
@@ -449,7 +449,7 @@ test "the password of the user that every session has" {
     // The user is still there once, and the same.
     try session.expect(
         "SELECT rolname, rolsuper, rolcanlogin, rolbypassrls FROM pg_roles ORDER BY 1",
-        "app|f|t|f;silica|t|t|t",
+        "app|f|t|f;pg_database_owner|f|f|f;silica|t|t|t",
     );
     const only = "of the user that every session has, only the password can change";
     try expectRefused(&session, only, "ALTER ROLE silica NOLOGIN");

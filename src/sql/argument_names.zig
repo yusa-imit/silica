@@ -15,6 +15,7 @@ pub fn find(function: []const u8) ?[]const Parameter {
 }
 
 const zero: Expr = .{ .integer_literal = 0 };
+const one: Expr = .{ .integer_literal = 1 };
 const yes: Expr = .{ .boolean_literal = true };
 const no: Expr = .{ .boolean_literal = false };
 const empty_object: Expr = .{ .string_literal = "{}" };
@@ -34,6 +35,10 @@ const time = [_]Parameter{ .{ .name = "hour" }, .{ .name = "min" }, .{ .name = "
 const timestamp = [_]Parameter{
     .{ .name = "year" }, .{ .name = "month" }, .{ .name = "mday" },
 } ++ time;
+const normal = [_]Parameter{
+    .{ .name = "mean", .default = &zero },
+    .{ .name = "stddev", .default = &one },
+};
 const change = [_]Parameter{
     .{ .name = "jsonb_in" },
     .{ .name = "path" },
@@ -70,5 +75,6 @@ const functions = std.StaticStringMapWithEql(
     .{ "make_interval", &interval },
     .{ "make_time", &time },
     .{ "make_timestamp", &timestamp },
+    .{ "random_normal", &normal },
     .{ "make_timestamptz", &timestamp ++ .{Parameter{ .name = "timezone" }} },
 });

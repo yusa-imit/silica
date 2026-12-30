@@ -187,6 +187,39 @@ pub const AggFunc = enum {
     json_object_agg,
     jsonb_agg,
     jsonb_object_agg,
+    json_agg_strict,
+    jsonb_agg_strict,
+    json_object_agg_strict,
+    jsonb_object_agg_strict,
+    json_object_agg_unique,
+    jsonb_object_agg_unique,
+    json_object_agg_unique_strict,
+    jsonb_object_agg_unique_strict,
+
+    /// What a function that makes a JSON document does with its values.
+    pub const JsonRules = struct {
+        is_object: bool = false,
+        is_binary: bool = false,
+        /// Leaves out values that are NULL.
+        is_strict: bool = false,
+        has_unique_keys: bool = false,
+    };
+
+    /// Null if the function makes no JSON document. Its name says what it does.
+    pub fn jsonRules(self: AggFunc) ?JsonRules {
+        return switch (self) {
+            inline else => |func| comptime rules: {
+                const name = @tagName(func);
+                if (!std.mem.startsWith(u8, name, "json")) break :rules null;
+                break :rules .{
+                    .is_object = std.mem.find(u8, name, "_object_") != null,
+                    .is_binary = std.mem.startsWith(u8, name, "jsonb_"),
+                    .is_strict = std.mem.endsWith(u8, name, "_strict"),
+                    .has_unique_keys = std.mem.find(u8, name, "_unique") != null,
+                };
+            },
+        };
+    }
 
     /// How many arguments a call has in its parentheses. Null if it is not called that way.
     pub fn argsLen(self: AggFunc) ?usize {
@@ -204,11 +237,9 @@ pub const AggFunc = enum {
             .regr_syy,
             .regr_sxy,
             .string_agg,
-            .json_object_agg,
-            .jsonb_object_agg,
             => 2,
             .count_star, .percentile_cont, .percentile_disc, .mode, .grouping => null,
-            else => 1,
+            else => if (self.jsonRules()) |rules| if (rules.is_object) 2 else 1 else 1,
         };
     }
 
@@ -1591,7 +1622,6 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
     .{ "min", .min },
     .{ "max", .max },
     .{ "json_agg", .json_agg },
-    .{ "json_arrayagg", .json_agg },
     .{ "array_agg", .array_agg },
     .{ "string_agg", .string_agg },
     .{ "bool_and", .bool_and },
@@ -1626,14 +1656,21 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
     .{ "mode", .mode },
     .{ "grouping", .grouping },
     .{ "json_object_agg", .json_object_agg },
-    .{ "json_objectagg", .json_object_agg },
     .{ "jsonb_agg", .jsonb_agg },
     .{ "jsonb_object_agg", .jsonb_object_agg },
+    .{ "json_agg_strict", .json_agg_strict },
+    .{ "jsonb_agg_strict", .jsonb_agg_strict },
+    .{ "json_object_agg_strict", .json_object_agg_strict },
+    .{ "jsonb_object_agg_strict", .jsonb_object_agg_strict },
+    .{ "json_object_agg_unique", .json_object_agg_unique },
+    .{ "jsonb_object_agg_unique", .jsonb_object_agg_unique },
+    .{ "json_object_agg_unique_strict", .json_object_agg_unique_strict },
+    .{ "jsonb_object_agg_unique_strict", .jsonb_object_agg_unique_strict },
 });
 
 /// The aggregate with this name, in any case.
 pub fn aggFuncFromName(name: []const u8) ?AggFunc {
-    var buffer: [20]u8 = undefined;
+    var buffer: [30]u8 = undefined;
     comptime std.debug.assert(agg_func_names.max_len <= buffer.len);
     if (name.len > buffer.len) return null;
     return agg_func_names.get(std.ascii.lowerString(&buffer, name));
@@ -2449,16 +2486,10 @@ test "aggFuncFromName" {
     try testing.expect(aggFuncFromName("unknown") == null);
 }
 
-test "aggFuncFromName SQL:2016 JSON_ARRAYAGG alias" {
-    try testing.expectEqual(AggFunc.json_agg, aggFuncFromName("json_arrayagg").?);
-    try testing.expectEqual(AggFunc.json_agg, aggFuncFromName("JSON_ARRAYAGG").?);
-    try testing.expectEqual(AggFunc.json_agg, aggFuncFromName("Json_Arrayagg").?);
-}
-
-test "aggFuncFromName SQL:2016 JSON_OBJECTAGG alias" {
-    try testing.expectEqual(AggFunc.json_object_agg, aggFuncFromName("json_objectagg").?);
-    try testing.expectEqual(AggFunc.json_object_agg, aggFuncFromName("JSON_OBJECTAGG").?);
-    try testing.expectEqual(AggFunc.json_object_agg, aggFuncFromName("Json_Objectagg").?);
+test "aggFuncFromName: the aggregates of the SQL standard have a syntax of their own" {
+    try testing.expectEqual(AggFunc.json_agg_strict, aggFuncFromName("Json_Agg_Strict").?);
+    try testing.expect(aggFuncFromName("json_arrayagg") == null);
+    try testing.expect(aggFuncFromName("JSON_OBJECTAGG") == null);
 }
 
 test "Scan with schema columns" {

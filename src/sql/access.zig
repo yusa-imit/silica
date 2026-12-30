@@ -459,11 +459,11 @@ const Change = struct {
         try self.checkAs(self.asker, name, wanted, columns);
         try db.access.approve(self.asker.name, name);
         if (try relation.kindOf(db, name) != .view) return;
-        // What a view stands for is read and changed with the privileges of its owner.
+        // What a view stands for is read and changed with the privileges of its owner, or with
+        // `security_invoker` with those of whoever names it.
         const changed = try db.changedByView(self.arena, name, columns orelse &.{}) orelse return;
         try db.access.approve(self.asker.name, changed.table);
-        const place: Place = .{ .kind = .table, .name = name };
-        const owner = try Asker.ofRole(db, try grant.ownerOf(db, self.arena, &place)) orelse return;
+        const owner = try Asker.ofRole(db, try db.actorOf(name)) orelse return;
         const own_columns = if (columns == null) null else changed.columns;
         try self.checkAs(&owner, changed.table, wanted, own_columns);
         const read_columns = self.reads.tables.getPtr(name) orelse return;

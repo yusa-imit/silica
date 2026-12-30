@@ -43,7 +43,7 @@ CREATE TABLE table_name (
 **Column constraints:**
 - `PRIMARY KEY` — Unique identifier, creates B+Tree index
 - `NOT NULL` — Disallow NULL values
-- `UNIQUE` — Unique constraint, creates B+Tree index
+- `UNIQUE [NULLS [NOT] DISTINCT]` — Unique constraint, creates B+Tree index
 - `CHECK (expression)` — A condition that no row may break. It can name the columns of the row, and no
   subquery or aggregate. NULL is no violation. A column can have several.
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
@@ -54,10 +54,12 @@ CREATE TABLE table_name (
   column of a row of the other table, see "Foreign keys"
 
 **Table constraints**, which stand behind the columns or between them:
-- `PRIMARY KEY (col1, col2, ...)` — No two rows have the same values in all of these columns, and none
-  has NULL in one of them
-- `UNIQUE (col1, col2, ...)` — No two rows have the same values in all of these columns. A row with
-  NULL in one of them is like no other row.
+- `PRIMARY KEY (col1, col2, ...) [INCLUDE (column, ...)]` — No two rows have the same values in all of these
+  columns, and none has NULL in one of them
+- `UNIQUE [NULLS [NOT] DISTINCT] (col1, col2, ...) [INCLUDE (column, ...)]` — No two rows have the same values in all
+  of these columns. A row with NULL in one of them is like no other row, but with `NULLS NOT DISTINCT` a NULL is a
+  value like any other: `UNIQUE NULLS NOT DISTINCT (user_id, deleted_at)` lets one row of a user in that is not deleted.
+  The columns of INCLUDE do not belong to the key, and are in its [index](#create-index) too.
 - `CHECK (expression)` — Table-level check
 - `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
   same for several columns together
@@ -88,6 +90,9 @@ What happens to the rows that name a row, if it is deleted or gets another key:
 | `CASCADE` | They are deleted too, or get the new key |
 | `SET NULL` | Their columns get NULL |
 | `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
+
+`ON DELETE SET NULL (author_id)` and `ON DELETE SET DEFAULT (author_id)` change only the named ones of several columns.
+So `FOREIGN KEY (tenant_id, author_id) REFERENCES users ON DELETE SET NULL (author_id)` leaves a post with its tenant.
 
 All is checked at the end of a statement, so a row can name one that the same statement writes. A
 COPY is one too, however long its data is. An action fires the triggers of the other table, and row
@@ -319,7 +324,8 @@ ALTER [COLUMN] column_name ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(opt
 ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | RESTART [WITH number] } ...
 ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
 ALTER [COLUMN] column_name DROP EXPRESSION [IF EXISTS]
-ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
+ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) [INCLUDE (column_name, ...)]
+    | UNIQUE [NULLS [NOT] DISTINCT] (column_name, ...) [INCLUDE (column_name, ...)]
     | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ...
     | EXCLUDE [USING method] (column_name WITH operator, ...) ... } [NOT VALID]
 ADD [CONSTRAINT name] {PRIMARY KEY | UNIQUE} USING INDEX index_name
@@ -918,7 +924,7 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 
 | Function | Rows |
 |----------|------|
-| `generate_series(first, last [, step])` | Numbers or times. For two times, the step is an INTERVAL |
+| `generate_series(first, last [, step [, zone]])` | Numbers or times. For two times, the step is an INTERVAL, whose days are those of the time zone |
 | `generate_subscripts(array, 1)` | The places in an array: 1, 2 and so on |
 | `unnest(array [, array ...])` | The elements, with a column for each array |
 | `string_to_table(text, sep [, null])` | The parts of a text |
@@ -1692,7 +1698,7 @@ number: `INTERVAL '3' DAY`.
 | `'it''s'` | A text. A backslash is a backslash. |
 | `E'one\ntwo'` | A text with escapes: `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'`, the bytes `\101` and `\x41`, and the characters `\u0041` and `\U0001F600` |
 | `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
-| `42`, `1_000_000`, `0x1F` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
+| `42`, `1_000_000`, `0x1F`, `0o17`, `0b101` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
 | `1.5`, `.5`, `1e3` | A NUMERIC |
 | `X'48656C'` | A BLOB. In PostgreSQL this is a bit string. |
 | `TRUE`, `FALSE`, `NULL` | |
@@ -1733,6 +1739,9 @@ CREATE TABLE products (
 A number with a point or an exponent, such as `1.50` or `1e3`, is a NUMERIC with all of its digits:
 `0.1 + 0.2` is `0.3`. A NUMERIC has 38 digits at most. A number that is too large or too small for
 that, such as `1e300`, is a DOUBLE PRECISION.
+
+A NUMERIC has 38 digits at most. `NUMERIC(3, 5)` has zeros behind its point, up to 0.00999, and `NUMERIC(3, -2)` is
+rounded to hundreds: 12345 becomes 12300.
 
 A REAL of PostgreSQL has 4 bytes, and so 6 digits. Here it keeps all digits of a DOUBLE PRECISION: only the name of
 the column is another one.
@@ -2301,6 +2310,7 @@ A TEXT column does not: `CAST(name AS INTEGER) + 1`.
 | Operator | Description |
 |----------|-------------|
 | `||` | Concatenation |
+| `^@` | Whether the text begins with the other one, as `starts_with` |
 
 One side has to be a text. The other can have any type but an array. Two BLOBs give a BLOB.
 
@@ -2469,7 +2479,10 @@ in `ln(0)` or `sqrt(-1)`, is an error.
 | `sinh(x)`, `cosh(x)`, `tanh(x)`, `asinh(x)`, `acosh(x)`, `atanh(x)` | Hyperbolic functions | `cosh(0)` → 1 |
 | `scale(x)`, `min_scale(x)` | How many decimals x has, and how many it needs | `scale(1.50)` → 2 |
 | `trim_scale(x)` | Without zeros at the end | `trim_scale(1.50)` → 1.5 |
+| `erf(x)`, `erfc(x)` | The error function, and 1 without it | `erf(1)` → 0.8427007929497149 |
 | `random()` | Random [0, 1) | `random()` → 0.73829... |
+| `random_normal(mean, stddev)` | Random, with a normal distribution. 0 and 1 if left out | `random_normal(170, 10)` → 163.2... |
+| `setseed(x)` | `random()` and `random_normal()` of this session go on from here. `x` is from -1 to 1 | `setseed(0.5)` |
 | `greatest(x, y, ...)` | Maximum | `greatest(1, 5, 3)` → 5 |
 | `least(x, y, ...)` | Minimum | `least(1, 5, 3)` → 1 |
 
@@ -2540,6 +2553,7 @@ A NULL array counts as an empty one in `array_append`, `array_prepend` and `arra
 | `array_position(array, value, start)` | Index of the first, or NULL | `array_position(ARRAY[5,6], 6)` → 2 |
 | `array_positions(array, value)` | All indexes | `array_positions(ARRAY[5,6,5], 5)` → {1,3} |
 | `array_remove(array, value)` | Without a value | `array_remove(ARRAY[5,6,5], 5)` → {6} |
+| `array_shuffle(array)`, `array_sample(array, n)` | All elements, or `n` of them, in a random order | `array_sample(ARRAY[5,6,7], 2)` → {7,5} |
 | `array_replace(array, from, to)` | With another value | `array_replace(ARRAY[5,6], 5, 7)` → {7,6} |
 | `enum_range(value)` | All values of the enum | `enum_range(NULL::status)` → {open,running,done} |
 | `enum_range(from, to)` | Those between two, NULL for no limit | `enum_range(NULL, 'running'::status)` → {open,running} |
@@ -2559,6 +2573,8 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `json_build_object(key, value, ...)` | An object | `jsonb_build_object('a', 1)` → `{"a": 1}` |
 | `json_build_array(value, ...)` | An array | `json_build_array(1, 'x')` → `[1, "x"]` |
 | `json_object(texts)`, `json_object(keys, values)` | An object of strings | `jsonb_object('{a,1}')` → `{"a": "1"}` |
+| `JSON_OBJECT(key: value, ...)` | An object, see below | `JSON_OBJECT('id': 1)` → `{"id" : 1}` |
+| `JSON_ARRAY(value, ...)`, `JSON_ARRAY(query)` | An array, see below | `JSON_ARRAY(1, 'x', NULL)` → `[1, "x"]` |
 | `row_to_json(row)` | A row as an object, as `to_json(row)` | `SELECT row_to_json(t) FROM t` |
 | `array_to_json(array)` | An array, as `to_json(array)` | `array_to_json(ARRAY[1,2])` → `[1,2]` |
 | `json_typeof(json)` | `object`, `array`, `string`, `number`, `boolean` or `null` | `jsonb_typeof('[1]')` → `array` |
@@ -2569,6 +2585,25 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `jsonb_insert(json, path, new, after)` | With a new element in an array, or a new key | `jsonb_insert('[1,3]', '{1}', '2')` → `[1, 2, 3]` |
 | `json_strip_nulls(json)` | Without the fields that are null | `jsonb_strip_nulls('{"a":null}')` → `{}` |
 | `jsonb_pretty(json)` | With one element in a line | |
+
+`JSON_OBJECT`, `JSON_ARRAY` and the aggregates `JSON_OBJECTAGG` and `JSON_ARRAYAGG` are those of the SQL standard, and
+take more than values:
+
+```sql
+CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, email TEXT);
+SELECT JSON_OBJECT('id': id, 'name' VALUE name, 'email': email ABSENT ON NULL RETURNING JSONB) FROM members;
+SELECT JSON_ARRAYAGG(name ORDER BY id), JSON_OBJECTAGG(id: name WITH UNIQUE KEYS) FROM members;
+SELECT JSON_ARRAY(SELECT name FROM members ORDER BY id);
+```
+
+- `ABSENT ON NULL` leaves values out that are NULL, as the arrays do without a word. `NULL ON NULL` keeps them, as the
+  objects do.
+- `WITH UNIQUE KEYS` makes it an error if an object has a key twice.
+- `RETURNING` says the type: JSON, JSONB or a text. Without it, the result is a JSON, or a JSONB if one of the values
+  is one.
+- `value FORMAT JSON` takes a text for a document, and not for a string.
+- `value IS JSON`, `IS JSON OBJECT`, `ARRAY` or `SCALAR` says whether a text is a document. `IS JSON WITH UNIQUE KEYS`
+  looks at the keys too.
 
 These functions give rows. They stand in `FROM`:
 
@@ -2715,8 +2750,9 @@ too many digits for the template is shown as `#`.
 | `max(expr)` | Maximum | `SELECT max(score) FROM games` |
 | `string_agg(expr, delim)` | Concat strings | `SELECT string_agg(name, ', ') FROM users` |
 | `array_agg(expr)` | Collect array | `SELECT array_agg(tag) FROM tags` |
-| `json_agg(expr)`, `jsonb_agg(expr)` | JSON array | `SELECT json_agg(tag) FROM tags` |
-| `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
+| `json_agg(expr)`, `jsonb_agg(expr)` | JSON array. `json_agg_strict` leaves NULL out | `SELECT json_agg(tag) FROM tags` |
+| `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object. With `_strict` behind the name, it leaves values out that are NULL, with `_unique` a key cannot be there twice, and `_unique_strict` does both | `SELECT json_object_agg(name, age) FROM users` |
+| `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key: value)` | The same in the words of the standard, see [JSON Functions](#json-functions) | `SELECT JSON_ARRAYAGG(tag) FROM tags` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 | `bit_and(expr)`, `bit_or(expr)`, `bit_xor(expr)` | Of the bits of whole numbers | `SELECT bit_or(flags) FROM users` |
@@ -2760,7 +2796,7 @@ the session that is changing something, and fails in a transaction that is READ 
 CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] index_name]
 ON table_name [USING method] (
     {column | function(...) | (expression)} [ASC | DESC] [NULLS {FIRST | LAST}], ...
-) [INCLUDE (column, ...)] [WHERE condition];
+) [INCLUDE (column, ...)] [NULLS [NOT] DISTINCT] [WHERE condition];
 ```
 
 An index finds the rows for these conditions, in WHERE of a SELECT, an UPDATE and a DELETE:
@@ -2823,7 +2859,10 @@ for an index with `WHERE deleted_at IS NULL`. The condition can be there in the 
 the query says about the column: `n = 5`, `n > 5` and `n IN (4, 5)` are enough for an index with `WHERE n > 3`, and
 `n > 2` is not. Any comparison of `n` is enough for `WHERE n IS NOT NULL`.
 
-ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
+A UNIQUE index lets any number of rows with NULL in, because a NULL is not equal to another one. With `NULLS NOT
+DISTINCT` it is.
+
+ASC, DESC, NULLS FIRST and LAST, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
@@ -2908,7 +2947,9 @@ transaction, as in PostgreSQL.
 ### CREATE VIEW
 
 ```text
-CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] AS query [WITH [LOCAL | CASCADED] CHECK OPTION];
+CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] [WITH (option [= value] [, ...])]
+    AS query [WITH [LOCAL | CASCADED] CHECK OPTION];
+ALTER VIEW [IF EXISTS] view_name { SET (option [= value] [, ...]) | RESET (option [, ...]) };
 ALTER VIEW [IF EXISTS] view_name RENAME TO new_name;
 ALTER VIEW [IF EXISTS] view_name RENAME [COLUMN] old_name TO new_name;
 ALTER VIEW [IF EXISTS] view_name SET SCHEMA schema_name;
@@ -2928,6 +2969,10 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 - If a table, a column or another view in the query gets another name, the view follows, and its own columns keep
   their names.
 - A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
+- The options are `security_invoker`, `security_barrier` and `check_option`, which is `local` or `cascaded`. With
+  `security_invoker = true` the view reads and changes its tables with the privileges and the
+  [policies](#row-level-security) of the user of the statement, and not with those of its owner. Each view is a
+  `security_barrier`: what a query adds sees no rows that the view leaves out. The option is only kept.
 - `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
 - The body of a function does not follow.
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
@@ -3520,7 +3565,8 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
   They can be dropped only with `CASCADE`, which drops the policy too. A table without policies whose row security is on
   shows no rows.
 - `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
-  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
+  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it, unless
+  the view has `security_invoker`.
 - **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a
   superuser, those of all roles count. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing.
 - After `SET row_security = off`, a superuser sees and writes all rows. Another role gets an error instead of a part of
@@ -3627,7 +3673,8 @@ table orders`, with the SQLSTATE 42501.
 | Stop another session, or see its query | To belong to its role |
 | Connect | `CONNECT` on the database, which everybody has at first |
 
-- A view reads its tables with the privileges of its owner, and a function works with those of whoever calls it. So a
+- A view reads its tables with the privileges of its owner, or with [`security_invoker`](#create-view) with those of
+  the user of the statement, and a function works with those of whoever calls it. So a
   view can show some columns and rows of a table that the user cannot read. A function can do more than whoever calls it
   if it has `SECURITY DEFINER`: then it works with the privileges of its owner, who is the `current_user` in it.
   Take `EXECUTE` from `PUBLIC` if not everybody may call it, and give it a `SET search_path` of its own.
@@ -3729,6 +3776,9 @@ and no error if there is no such thing.
 | `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | Whether the search path finds something without its schema |
 | `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
+| `pg_input_is_valid('2024-02-30', 'date')` | Whether a type takes a text, without an error if not |
+| `pg_input_error_info(text, type)`, in FROM | The `message`, `detail`, `hint` and `sql_error_code` of that error, or NULLs |
+| `SYSTEM_USER` | How the client has shown who it is, such as `scram-sha-256:ann`. NULL if nobody has asked |
 | `pg_size_bytes(text)` | A size such as `1.5 GB` as a number of bytes |
 
 The texts of these functions, the `pg_get_...`, name what the search path of the session does not find with its

@@ -1997,7 +1997,7 @@ pub fn evalExpr(
             // Per SQL:2016 / PostgreSQL: a NULL operand makes the predicate unknown (NULL),
             // not false — even under IS NOT JSON.
             if (val == .null_value) return .null_value;
-            const result = json_function.isJson(val, ij.json_type);
+            const result = try json_function.isJson(allocator, val, &ij);
             return .{ .boolean = if (ij.negated) !result else result };
         },
 
@@ -2751,6 +2751,7 @@ const SystemFunction = enum {
     session_user,
     set_config,
     statement_timestamp,
+    system_user,
     txid_current,
     version,
 };
@@ -2786,6 +2787,11 @@ fn systemFunction(
             const user: privilege.User = if (catalog) |own| own.user else .{};
             const name = if (function == .session_user) user.session else user.current;
             return .{ .text = try allocator.dupe(u8, name) };
+        },
+        .system_user => {
+            const user: privilege.User = if (catalog) |own| own.user else .{};
+            const login = user.login orelse return .null_value;
+            return .{ .text = try allocator.dupe(u8, login) };
         },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         .statement_timestamp => .{
@@ -2963,8 +2969,6 @@ const special_functions = std.StaticStringMapWithEql(
     .{ "num_nonnulls", .{ 1, any_count } },
     .{ "num_nulls", .{ 1, any_count } },
     .{ "pg_database_size", .{ 1, 1 } },
-    .{ "random", .{ 0, 0 } },
-    .{ "setseed", .{ 1, 1 } },
     .{ "transaction_timestamp", .{ 0, 0 } },
     .{ "typeof", .{ 1, 1 } },
 });
@@ -3211,19 +3215,6 @@ noinline fn evalSpecial(
         return Value{ .integer = count };
     }
 
-    if (std.ascii.eqlIgnoreCase(fc.name, "setseed")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const seed_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer seed_val.free(allocator);
-        const seed: f64 = switch (seed_val) {
-            .real, .integer, .numeric => try cast.toReal(seed_val),
-            .null_value => return Value.null_value,
-            else => return EvalError.TypeError,
-        };
-        if (seed < -1.0 or seed > 1.0) return EvalError.TypeError;
-        return Value.null_value;
-    }
-
     if (std.ascii.eqlIgnoreCase(fc.name, "pg_database_size")) {
         if (fc.args.len != 1) return EvalError.TypeError;
         const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
@@ -3240,11 +3231,6 @@ noinline fn evalSpecial(
     // UUID generation
     if (std.ascii.eqlIgnoreCase(fc.name, "gen_random_uuid")) {
         return Value{ .uuid = generateUuidV4(io) };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };
     }
 
     return error.UnknownFunction;
@@ -12687,20 +12673,6 @@ test "trunc(x, scale) truncates to decimal places" {
     try std.testing.expectApproxEqAbs(@as(f64, 3.78), result.real, 1e-9);
 }
 
-test "random returns value in [0, 1)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // random() should return a float in [0, 1)
-    const args = [_]*const ast.Expr{};
-    const fc = .{ .name = "random", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .real);
-    try std.testing.expect(result.real >= 0.0 and result.real < 1.0);
-}
-
 test "sin(0) returns 0" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -15807,58 +15779,6 @@ test "num_nonnulls with all NULL values" {
 
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
-}
-
-test "setseed accepts valid seed value and returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const seed = ast.Expr{ .float_literal = 0.5 };
-    const args = [_]*const ast.Expr{&seed};
-    const fc = .{ .name = "setseed", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .null_value);
-}
-
-test "setseed accepts seed in range [-1.0, 1.0]" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const seed = ast.Expr{ .float_literal = -0.999 };
-    const args = [_]*const ast.Expr{&seed};
-    const fc = .{ .name = "setseed", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .null_value);
-}
-
-test "setseed rejects seed outside valid range" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const seed = ast.Expr{ .float_literal = 1.5 };
-    const args = [_]*const ast.Expr{&seed};
-    const fc = .{ .name = "setseed", .args = &args, .distinct = false };
-
-    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    try std.testing.expect(result == error.TypeError);
-}
-
-test "setseed rejects negative seed outside valid range" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const seed = ast.Expr{ .float_literal = -1.5 };
-    const args = [_]*const ast.Expr{&seed};
-    const fc = .{ .name = "setseed", .args = &args, .distinct = false };
-
-    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    try std.testing.expect(result == error.TypeError);
 }
 
 // ── json_object_agg Tests ──────────────────────

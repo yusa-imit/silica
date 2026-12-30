@@ -723,3 +723,31 @@ test "what depends on one of several functions" {
 test "privileges and owners of functions with the same name" {
     try expectAnswers("overload_access");
 }
+
+test "NULLS NOT DISTINCT, and INCLUDE behind a key" {
+    try expectAnswers("key_indexes");
+}
+
+test "foreign keys that cannot be" {
+    try expectAnswers("foreign_key_error");
+}
+
+test "a view that reads its tables for whoever reads the view" {
+    try expectAnswers("view_invoker");
+}
+
+test "JSON_OBJECT, JSON_ARRAY and their aggregates" {
+    try expectAnswers("json_constructor");
+}
+
+test "numbers of other bases, with _ between digits, and NUMERIC with any scale" {
+    try expectAnswers("number_literal");
+}
+
+test "functions that PostgreSQL has since version 15 or 16" {
+    try expectAnswers("later_function");
+}
+
+test "ON DELETE SET NULL and SET DEFAULT for a part of the key" {
+    try expectAnswers("foreign_key_clear");
+}
