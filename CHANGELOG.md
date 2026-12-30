@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The rows of a view as a type:** `CREATE FUNCTION label(c customers)`, `RETURNS SETOF customers`, `c.label`,
+  `NULL::customers` and `DECLARE c customers%ROWTYPE` take a view `customers`, as they take a table.
 - **`CREATE EXTENSION hstore`**: the type `HSTORE` for keys with values in one column, with its operators and functions,
   `h['key']` to read and to write a value, casts to JSON, the binary format, and GIN indexes for `@>`, `?`, `?&` and
   `?|`. See [hstore](docs/SQL_REFERENCE.md#hstore).

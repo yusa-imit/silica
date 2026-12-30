@@ -1142,7 +1142,8 @@ SELECT DISTINCT u FROM users u;
 - `ROW(u.*, 1)` and `VALUES (u.*)` take the columns one by one.
 - CHECK, generated columns and indexes take columns only, and not the row as a whole.
 
-The name of a table is the type of its rows, as if `CREATE TYPE` had made it with the columns that the table has now:
+The name of a table or a view is the type of its rows, as if `CREATE TYPE` had made it with the columns that there are
+now:
 
 ```sql
 SELECT (3, 'eve')::users;
@@ -1159,7 +1160,9 @@ SELECT u.full_name FROM users u;                         -- the same
 
 - `users[]` is an array of them, and `array_agg(u)` makes one. `unnest` gives a table again.
 - A row of another table does not fit, even if its columns are the same. `ROW(u.*)::people` makes one that does.
-- A column of a table, a field of a composite type and a domain cannot have such a type yet, and a view has none.
+- A column of a table, a field of a composite type and a domain cannot have such a type yet.
+- The query of a view cannot need the type of the view's own rows, as with `CREATE OR REPLACE VIEW` and a function that
+  takes them. PostgreSQL allows it.
 
 ### Hidden Columns
 
@@ -3411,7 +3414,7 @@ SELECT name, open_orders(id) FROM customers;
 
 #### Functions with Many Rows
 
-`RETURNS TABLE (...)` gives any number of rows with these columns, `RETURNS SETOF users` rows of a table, and
+`RETURNS TABLE (...)` gives any number of rows with these columns, `RETURNS SETOF users` rows of a table or a view, and
 `RETURNS SETOF text` single values. The function stands in FROM like a table, and can read the tables before it:
 
 ```sql

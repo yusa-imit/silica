@@ -2523,7 +2523,11 @@ const Typing = struct {
         const info = self.source.catalog.getTable(name) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (try self.viewColumns(name)) |found| {
-                const columns = try self.withTable(found, alias orelse name, &.{});
+                const columns = try self.arena.allocator().dupe(
+                    Column,
+                    try self.withTable(found, alias orelse name, &.{}),
+                );
+                for (columns) |*column| column.of_table = name;
                 return self.withOrigin(columns, name);
             }
             const table = system_tables.find(name) orelse return &.{};

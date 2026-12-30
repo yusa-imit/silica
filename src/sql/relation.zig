@@ -254,8 +254,7 @@ const Going = struct {
     tables: std.ArrayList([]const u8) = .empty,
     views: std.ArrayList([]const u8) = .empty,
     foreign_keys: std.ArrayList(foreign_key.Needing) = .empty,
-    /// The policies and triggers that need them, and what names the types that the rows of the
-    /// tables have.
+    /// The policies and triggers that need them, and what names the types that their rows have.
     others: std.ArrayList(stored_text.Owner) = .empty,
     /// Why each of them goes that the statement does not name.
     reasons: std.ArrayList([]const u8) = .empty,
@@ -296,6 +295,7 @@ const Going = struct {
         // Nothing else depends on a foreign key.
         for (tables) |name| try self.addForeignKeys(name);
         for (tables) |name| try self.addTyped(all_views, name);
+        for (views) |name| try self.addTyped(all_views, name);
         for (tables) |name| try self.addReaders(all_views, name);
         for (views) |name| try self.addReaders(all_views, name);
         for (self.tables.items) |name| try self.addPoliciesOver(name, null);
@@ -348,7 +348,7 @@ const Going = struct {
             if (!try self.add(names, view.name)) continue;
             const args = .{ view.kind, schema.shown(view.name), column, name };
             try self.addReason("{t} {f} depends on column {s} of table {f}", args);
-            if (view.kind != .view) try self.addTyped(all_views, view.name);
+            try self.addTyped(all_views, view.name);
             try self.addReaders(all_views, view.name);
         }
         for (try trigger.readersOf(db, self.arena, table.name, column, .all)) |own| {
@@ -361,7 +361,8 @@ const Going = struct {
         for (self.views.items) |other| try self.addPoliciesOver(other, null);
     }
 
-    /// Adds what names the type that the rows of a table have, such as a function that takes one.
+    /// Adds what names the type that the rows of a table or a view have, such as a function that
+    /// takes one.
     fn addTyped(self: *Going, all_views: []const View, name: []const u8) EngineError!void {
         const gpa = self.arena.allocator();
         var others: Dependents = .{ .db = self.db, .arena = self.arena };
@@ -373,7 +374,7 @@ const Going = struct {
                 .view, .materialized_view => |view| {
                     const names = if (owner == .view) &self.views else &self.tables;
                     if (!try self.add(names, view)) continue;
-                    if (owner != .view) try self.addTyped(all_views, view);
+                    try self.addTyped(all_views, view);
                     try self.addReaders(all_views, view);
                 },
                 else => {
@@ -432,7 +433,7 @@ const Going = struct {
             const kind = try kindOf(self.db, name) orelse .table;
             const args = .{ view.kind, schema.shown(view.name), kind, schema.shown(name) };
             try self.addReason("{t} {f} depends on {t} {f}", args);
-            if (view.kind != .view) try self.addTyped(all_views, view.name);
+            try self.addTyped(all_views, view.name);
             try self.addReaders(all_views, view.name);
         }
     }
@@ -493,6 +494,11 @@ pub const View = struct {
 
     pub fn reads(self: *const View, name: []const u8) bool {
         return if (self.query) |query| with_query.readsTable(query, name) else false;
+    }
+
+    /// Whether it can only be there behind the other one.
+    pub fn needs(self: *const View, other: []const u8) bool {
+        return self.reads(other) or self.namesRowsOf(other);
     }
 
     /// Whether it names the type that the rows of a table have, as in `NULL::users`.
@@ -563,7 +569,7 @@ const ViewOrder = struct {
         self.is_seen[place] = true;
         const view = &self.all[place];
         for (self.all, 0..) |*other, i| {
-            if (!self.is_seen[i] and view.reads(other.name)) self.add(i);
+            if (!self.is_seen[i] and view.needs(other.name)) self.add(i);
         }
         self.found.appendAssumeCapacity(view.*);
     }

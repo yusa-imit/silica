@@ -1681,6 +1681,7 @@ pub const Database = struct {
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
+        db.catalog.columnsOfView = &columnsOfOwnView;
         db.applySettings();
         return db;
     }
@@ -8653,6 +8654,37 @@ pub const Database = struct {
         // SAFETY: the setting takes nothing else.
         self.setPath(path orelse unreachable);
         self.path_setting = setting;
+    }
+
+    /// See `Catalog.ColumnsOfView`.
+    fn columnsOfOwnView(
+        catalog: *Catalog,
+        arena: Allocator,
+        name: []const u8,
+    ) anyerror!?[]Composite.Field {
+        const self: *Database = @alignCast(@fieldParentPtr("catalog", catalog));
+        return self.fieldsOfView(arena, name);
+    }
+
+    pub fn fieldsOfView(
+        self: *Database,
+        arena: Allocator,
+        name: []const u8,
+    ) Allocator.Error!?[]Composite.Field {
+        var tree: AstArena = .init(self.allocator);
+        defer tree.deinit();
+        const columns = typing.columnsOfView(&tree, self.typeSource(), name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (columns.len == 0) return null;
+        const fields = try arena.alloc(Composite.Field, columns.len);
+        for (fields, columns) |*field, *column| {
+            const is_known = column.type.column_type != .untyped;
+            field.* = .{
+                .name = try arena.dupe(u8, column.name),
+                .type = if (is_known) column.type else .{ .column_type = .text },
+            };
+        }
+        return fields;
     }
 
     fn useUser(self: *Database) Allocator.Error!void {

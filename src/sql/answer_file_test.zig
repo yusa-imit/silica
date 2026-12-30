@@ -302,6 +302,10 @@ test "tables, indexes, triggers and functions with hstore" {
     try expectAnswers("hstore_use");
 }
 
+test "the rows of a view as a type" {
+    try expectAnswers("view_rows");
+}
+
 test "values that do not fit, and what the errors say" {
     try expectAnswers("values_that_do_not_fit");
 }
