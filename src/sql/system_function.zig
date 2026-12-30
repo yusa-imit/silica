@@ -41,6 +41,7 @@ const partition_system = @import("partition_system.zig");
 const privilege_function = @import("privilege_function.zig");
 const random_function = @import("random_function.zig");
 const object_names = @import("object_names.zig");
+const operator_function = @import("operator_function.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
@@ -454,7 +455,7 @@ pub fn withNumbers(
 }
 
 pub fn find(name: []const u8) ?*const Function {
-    const place = functions.getIndex(name) orelse return null;
+    const place = functions.getIndex(name) orelse return operator_function.find(name);
     return &functions.kvs.values[place];
 }
 
@@ -1268,7 +1269,13 @@ pub const Call = struct {
         const placed = snapshot.functions.getPtr(wanted) orelse return .null_value;
         const function = placed.info;
         switch (kind) {
-            .function => try system_text.writeFunction(out, snapshot, placed),
+            .function => {
+                if (function.aggregate != null) {
+                    const text = "\"{s}\" is an aggregate function";
+                    return refuse(self.db, "42809", text, .{placed.own});
+                }
+                try system_text.writeFunction(out, snapshot, placed);
+            },
             .function_arguments, .function_identity => {
                 const own_kind = system_text.kindOf(function);
                 const defaults: system_text.Defaults =

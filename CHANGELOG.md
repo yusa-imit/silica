@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`CREATE AGGREGATE`**: an aggregate from functions of your own or from those of PostgreSQL behind its operators, such
+  as `int4pl` and `jsonb_concat`. It works with GROUP BY, DISTINCT, ORDER BY, FILTER and OVER, and `pg_dump` and
+  `.dump` keep it. See [CREATE AGGREGATE](docs/SQL_REFERENCE.md#create-aggregate).
+- PostgreSQL's own names of array types, such as `_text` and `_int4`, and `array_larger` and `array_smaller`.
 - **The rows of a view as a type:** `CREATE FUNCTION label(c customers)`, `RETURNS SETOF customers`, `c.label`,
   `NULL::customers` and `DECLARE c customers%ROWTYPE` take a view `customers`, as they take a table.
 - **`CREATE EXTENSION hstore`**: the type `HSTORE` for keys with values in one column, with its operators and functions,

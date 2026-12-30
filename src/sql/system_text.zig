@@ -13,6 +13,8 @@ const column_names = @import("column_names.zig");
 const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
 const extended = @import("extended.zig");
+const function_mod = @import("function.zig");
+const operator_function = @import("operator_function.zig");
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
 const path_text = @import("path_text.zig");
@@ -93,8 +95,8 @@ pub fn writeObject(
         .regnamespace => if (snapshot.schemas.get(number)) |name| return writeName(out, name),
         .regproc, .regprocedure => {
             if (snapshot.functions.getPtr(number)) |function| {
+                if (object_type == .regproc) return writeFunctionName(out, snapshot, function);
                 try writePlaced(out, snapshot, .function, function);
-                if (object_type == .regproc) return;
                 try out.writeAll("(");
                 for (function.info.parameters, 0..) |*parameter, i| {
                     if (i > 0) try out.writeAll(",");
@@ -103,11 +105,29 @@ pub fn writeObject(
                 return out.writeAll(")");
             }
             if (ownFunctionName(number)) |own| return own.write(out);
+            if (operatorFunctionName(number)) |own| return out.writeAll(own);
         },
         .regrole => if (roleName(snapshot, number)) |name| return writeName(out, name),
         .regtype => if (try writeType(out, snapshot, number, null)) return,
     }
     try out.print("{d}", .{number});
+}
+
+/// The name alone, with its schema if there are other functions with it.
+fn writeFunctionName(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    function: *const system_catalog.Function,
+) Writer.Error!void {
+    var count: usize = 0;
+    for (snapshot.functions.values()) |*other| {
+        if (!std.mem.eql(u8, other.own, function.own)) continue;
+        if (snapshot.isVisible(.function, other.schema, other.own)) count += 1;
+    }
+    if (count > 1 and snapshot.isVisible(.function, function.schema, function.own)) {
+        try writeSchema(out, snapshot, function.schema);
+    }
+    return writePlaced(out, snapshot, .function, function);
 }
 
 /// The name of a relation, a type or a function, with its schema if a statement would not find it
@@ -212,6 +232,25 @@ pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!?struct { u32
     const function = ownFunction(place);
     const parts = [_][]const u8{ function.prefix, function.separator, function.last };
     return .{ @intCast(own_function_min + place), try std.mem.concat(gpa, u8, &parts) };
+}
+
+/// The functions of `operator_function.zig`, and behind them those of `function.zig`.
+const operator_function_min = 15_000;
+
+fn operatorFunctionName(number: u32) ?[]const u8 {
+    if (number < operator_function_min) return null;
+    const place = number - operator_function_min;
+    if (place < operator_function.count) return operator_function.nameAt(place);
+    return function_mod.nameAt(place - operator_function.count);
+}
+
+/// The number of a function of Silica, for a table of the system that names it.
+pub fn numberOfBuiltin(name: []const u8) ?u32 {
+    const place = operator_function.placeOf(name) orelse place: {
+        const place = function_mod.placeOf(name) orelse return findOwnFunction(name);
+        break :place operator_function.count + place;
+    };
+    return @intCast(operator_function_min + place);
 }
 
 pub fn findOwnFunction(name: []const u8) ?u32 {

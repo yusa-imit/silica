@@ -836,7 +836,7 @@ const Run = struct {
         function: *const StoredFunction,
         rows: ?*function_rows.Rows,
     ) EngineError!void {
-        try access.checkExecute(db, function);
+        try access.checkCall(db, function);
         const outer_call = try db.enterFunction(function);
         errdefer db.leaveCall(outer_call);
         const compiled = db.functions.get(db, function, false) catch |err|

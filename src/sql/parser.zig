@@ -38,6 +38,7 @@ const network_function = @import("network_function.zig");
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
+const own_aggregate = @import("own_aggregate.zig");
 const own_function = @import("own_function.zig");
 const spread_function = @import("spread_function.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -3079,6 +3080,10 @@ pub const Parser = struct {
             if (self.checkAhead(.kw_function, 2) or self.wordsAhead(&.{"procedure"}, 2)) {
                 return .{ .create_function = try self.parseCreateFunction(true) };
             }
+            if (self.wordsAhead(&.{"aggregate"}, 2)) {
+                self.pos += 3;
+                return .{ .create_function = try own_aggregate.parse(self, true) };
+            }
             if (self.checkAhead(.kw_trigger, 2) or self.checkAhead(.kw_constraint, 2)) {
                 return .{ .create_trigger = try self.parseCreateTrigger(true) };
             }
@@ -3097,6 +3102,9 @@ pub const Parser = struct {
         }
         if (self.check(.kw_function) or self.checkWord("procedure")) {
             return .{ .create_function = try self.parseCreateFunction(false) };
+        }
+        if (self.matchWord("aggregate")) {
+            return .{ .create_function = try own_aggregate.parse(self, false) };
         }
         if (self.match(.kw_unique)) {
             return .{ .create_index = try self.parseCreateIndex(true) };
@@ -3484,7 +3492,9 @@ pub const Parser = struct {
             return null;
         };
         const is_domain = modifier.domain != null;
-        if (data_type == .type_array and !is_domain) return .{ .data_type = .type_array };
+        if (data_type == .type_array and !is_domain) {
+            return .{ .data_type = .type_array, .modifier = modifier };
+        }
 
         const is_unknown = data_type == .type_enum and self.catalog == null;
         if (self.check(.left_paren) and (is_unknown or data_type == .type_extended)) {
@@ -3589,7 +3599,10 @@ pub const Parser = struct {
             .type_name
         else if (std.mem.eql(u8, name, "regconfig") or std.mem.eql(u8, name, "regdictionary"))
             .type_text // The functions of full-text search take the name.
-        else if (range_mod.Kind.find(name)) |found| range: {
+        else if (arrayNamed(name)) |element| array: {
+            modifier.element = element;
+            break :array .type_array;
+        } else if (range_mod.Kind.find(name)) |found| range: {
             modifier.precision = @backingInt(found[0]);
             break :range if (found[1] == .range) .type_range else .type_multirange;
         } else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
@@ -3598,6 +3611,16 @@ pub const Parser = struct {
         } else return null;
         _ = self.advance();
         return data_type;
+    }
+
+    /// PostgreSQL's own name of an array type is `_int4` for INTEGER[].
+    fn arrayNamed(name: []const u8) ?ast.DataType {
+        const element = std.mem.cutPrefix(u8, name, "_") orelse return null;
+        const data_type = quoted_types.get(element) orelse return null;
+        return switch (data_type) {
+            .type_smallserial, .type_serial, .type_bigserial => null, // No types of their own.
+            else => data_type,
+        };
     }
 
     /// The types that can also be written as a function, such as `date(at)`.
@@ -4484,6 +4507,7 @@ pub const Parser = struct {
         if (self.check(.kw_domain)) return .{ .drop_domain = try self.parseDropDomain() };
         if (self.match(.kw_function)) return self.parseDropFunction(.function);
         if (self.matchWord("procedure")) return self.parseDropFunction(.procedure);
+        if (self.matchWord("aggregate")) return self.parseDropFunction(.aggregate);
         if (self.matchWord("routine")) return self.parseDropFunction(.routine);
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
         if (role.matchKind(self) != null) return .{ .drop_role = try role.parseDrop(self) };
@@ -4608,6 +4632,7 @@ pub const Parser = struct {
         if (self.match(.kw_view)) return self.parseAlterTable(.view);
         if (self.match(.kw_function)) return self.parseAlterFunction(.function);
         if (self.matchWord("procedure")) return self.parseAlterFunction(.procedure);
+        if (self.matchWord("aggregate")) return self.parseAlterFunction(.aggregate);
         if (self.matchWord("routine")) return self.parseAlterFunction(.routine);
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
@@ -4674,7 +4699,7 @@ pub const Parser = struct {
         const start = self.pos;
         const if_exists = try self.matchIfExists();
         const name = try self.expectName(.routine);
-        const parameters = try self.parseNamedParameters();
+        const parameters = try self.parseParametersOf(kind);
         if (if_exists or self.checkWord("owner")) {
             self.pos = start;
             return self.parseNewOwner(switch (kind) {
@@ -4694,12 +4719,13 @@ pub const Parser = struct {
         const if_exists = try self.matchIfExists();
         const name = switch (kind) {
             .schema, .database => try self.expectIdentifier(),
-            .function, .procedure, .routine => try self.expectName(.routine),
+            .function, .procedure, .aggregate, .routine => try self.expectName(.routine),
             .type, .domain => try self.expectName(.type),
             .table, .view, .materialized_view, .index, .sequence => try self.expectRelation(),
         };
         const parameters = switch (kind) {
             .function, .procedure, .routine => try self.parseNamedParameters(),
+            .aggregate => try self.parseParametersOf(.aggregate),
             else => null,
         };
         if (!self.matchOwner()) {
@@ -4845,6 +4871,10 @@ pub const Parser = struct {
             .function, .procedure, .routine => {
                 comment.name = try self.expectName(.routine);
                 comment.parameters = try self.parseNamedParameters();
+            },
+            .aggregate => {
+                comment.name = try self.expectName(.routine);
+                comment.parameters = try self.parseParametersOf(.aggregate);
             },
             .type, .domain => comment.name = try self.expectName(.type),
             .extension, .schema => comment.name = try self.expectIdentifier(),
@@ -5852,7 +5882,7 @@ pub const Parser = struct {
     }
 
     /// A name with a type, or only a type. IN, OUT or their like stands before it or in it.
-    fn parseFunctionParameter(self: *Parser) Error!ast.FunctionParam {
+    pub fn parseFunctionParameter(self: *Parser) Error!ast.FunctionParam {
         const first_mode = self.matchParameterMode();
         const token = self.peek();
         const next: TokenType = if (self.pos + 1 < self.tokens.len)
@@ -5861,7 +5891,7 @@ pub const Parser = struct {
             .eof;
         const has_name = isName(token) and switch (next) {
             .comma, .right_paren, .left_paren, .left_bracket, .dot => false,
-            .equals, .kw_default, .kw_array, .eof => false,
+            .equals, .kw_default, .kw_array, .kw_order, .eof => false,
             // DOUBLE PRECISION, CHARACTER VARYING, TIMESTAMP WITH TIME ZONE
             else => !self.beginsLongType(),
         };
@@ -5874,7 +5904,7 @@ pub const Parser = struct {
 
     /// The type of a parameter or of a result. It has no limits, as in PostgreSQL: `VARCHAR(3)` is
     /// any VARCHAR.
-    fn parseParameterType(self: *Parser) Error!?ast.TypeName {
+    pub fn parseParameterType(self: *Parser) Error!?ast.TypeName {
         if (try self.matchPolymorphic()) |own| return own;
         var own = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse return null;
         switch (own.modifier.element orelse own.data_type) {
@@ -6158,7 +6188,7 @@ pub const Parser = struct {
         var functions: std.ArrayList(ast.DropFunctionStmt.Named) = .empty;
         while (true) {
             const name = try self.expectName(.routine);
-            const parameters = try self.parseNamedParameters();
+            const parameters = try self.parseParametersOf(kind);
             const own: ast.DropFunctionStmt.Named = .{ .name = name, .parameters = parameters };
             try functions.append(self.alloc(), own);
             if (!try self.matchComma()) break;
@@ -6171,6 +6201,12 @@ pub const Parser = struct {
             .if_exists = if_exists,
             .is_cascade = is_cascade,
         } };
+    }
+
+    /// As `parseNamedParameters`, for one that can be an aggregate. That always has them.
+    fn parseParametersOf(self: *Parser, kind: ast.RoutineKind) Error!?[]const ast.FunctionParam {
+        if (kind == .aggregate) return try own_aggregate.parseSignature(self);
+        return self.parseNamedParameters();
     }
 
     /// The parameters that say which function a statement means, or null if it has none.
@@ -7825,6 +7861,7 @@ pub const Parser = struct {
 
         var agg_order_by: []const ast.OrderByItem = &.{};
         var is_spread = false;
+        const has_star = self.check(.star);
 
         if (self.match(.star)) {
             const star_expr = self.arena.create(
@@ -7866,7 +7903,7 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.right_paren);
-        const own = try own_function.findCalled(self, start, name, &args, is_spread);
+        const own = try self.findCalled(start, name, &args, has_star, is_spread);
         if (own.function == null and is_spread and self.catalog != null) {
             const spread = spread_function.nameOf(name) orelse {
                 const text = "function {s} does not take VARIADIC";
@@ -7912,6 +7949,8 @@ pub const Parser = struct {
             return self.arena.create(ast.Expr, .{
                 .window_function = try self.parseWindowSpec(.{
                     .name = name,
+                    .is_own_aggregate = own.isAggregate(),
+                    .overload = own.overload,
                     .args = call_args,
                     .distinct = distinct,
                     .filter_clause = filter_clause,
@@ -7943,6 +7982,7 @@ pub const Parser = struct {
         return self.arena.create(ast.Expr, .{ .function_call = .{
             .name = call.name,
             .is_set = own.isSet(),
+            .is_own_aggregate = own.isAggregate(),
             .overload = own.overload,
             .written = if (call.name.ptr == name.ptr) null else name,
             .args = call.args,
@@ -7950,6 +7990,26 @@ pub const Parser = struct {
             .filter_clause = filter_clause,
             .order_by = agg_order_by,
         } }) catch return error.OutOfMemory;
+    }
+
+    /// As `own_function.findCalled`. The star of a call stands for no arguments if the function is
+    /// an aggregate, and only an aggregate without any has to have it.
+    fn findCalled(
+        self: *Parser,
+        start: Token,
+        name: []const u8,
+        args: *std.ArrayListUnmanaged(*const ast.Expr),
+        has_star: bool,
+        is_spread: bool,
+    ) Error!own_function.Called {
+        var none: std.ArrayListUnmanaged(*const ast.Expr) = .empty;
+        const given = if (has_star) &none else args;
+        const own = try own_function.findCalled(self, start, name, given, is_spread);
+        if (!own.isAggregate()) return own;
+        if (has_star) args.clearRetainingCapacity();
+        if (has_star or args.items.len > 0 or own.function.?.parameters.len > 0) return own;
+        const text = "{s}(*) must be used to call a parameterless aggregate function";
+        return self.refuse(start, "42809", text, .{schema_mod.ownName(name)});
     }
 
     /// `days => 3` in `make_interval(days => 3)`, at the place that it has without the name. Those

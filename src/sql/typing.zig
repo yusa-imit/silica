@@ -1234,7 +1234,10 @@ const Shared = struct {
         if (self.chosen.get(from)) |name| {
             const call = try self.arena.create(Expr);
             call.* = copy.*;
-            call.function_call.overload = .{ .one = name };
+            switch (call.*) {
+                inline .function_call, .window_function => |*own| own.overload = .{ .one = name },
+                else => unreachable, // SAFETY: `functionFor` is for calls.
+            }
             return call;
         }
         if (self.of_extensions.get(from)) |function| {
@@ -2783,6 +2786,7 @@ const Typing = struct {
             try reads.functions.put(reads.arena, function.keptName(), {});
         }
         const count = @min(args.len, function.parameters.len);
+        if (function.aggregate != null) try checkTaken(function, schema.ownName(name), given);
         for (args[0..count], given[0..count], function.parameters[0..count]) |arg, own, *wanted| {
             if (own.isOtherOwn(wanted.type)) {
                 return call_failure.tellTypes(@as(Error, error.InvalidValue), name, given);
@@ -2791,6 +2795,20 @@ const Typing = struct {
             if (wanted.type.objectType() != null) try self.readNames(arg, own, wanted.type);
         }
         return self.resultOf(function);
+    }
+
+    /// An aggregate gets no text for a number, not even one that says a number.
+    fn checkTaken(
+        function: *const StoredFunction,
+        name: []const u8,
+        given: []const Target,
+    ) Error!void {
+        const count = @min(given.len, function.parameters.len);
+        for (given[0..count], function.parameters[0..count]) |own, *wanted| {
+            if (!isTyped(own) or overload.becomes(own, wanted.type)) continue;
+            const wrong: call_failure.NoFunction = .{ .name = name, .types = given };
+            return call_failure.tellMissing(@as(Error, error.InvalidValue), &wrong);
+        }
     }
 
     const OwnCall = struct {
@@ -2810,7 +2828,7 @@ const Typing = struct {
                 .window_function => |*call| .{
                     .name = call.name,
                     .args = call.args,
-                    .overload = .only,
+                    .overload = call.overload,
                 },
                 else => unreachable, // SAFETY: `functionType` is only for these.
             };
@@ -5595,6 +5613,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "enum_range of", .first },
     .{ "arrayoverlap", .overlap },
     .{ "array_cat", .first },
+    .{ "array_larger", .first },
+    .{ "array_smaller", .first },
     .{ "array_dims", gives(.text) },
     .{ "array_fill", .array_of_first },
     .{ "array_length", gives_integer },

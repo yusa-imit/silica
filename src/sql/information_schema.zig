@@ -214,7 +214,7 @@ pub const views = [_]View.Entry{
         \\routine_catalog: current_database()
         \\routine_schema: n.nspname
         \\routine_name: p.proname
-        \\routine_type: CASE WHEN p.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END
+        \\routine_type: CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'f' THEN 'FUNCTION' END
         \\module_catalog, module_schema, module_name, udt_catalog, udt_schema, udt_name: NULL
         \\data_type: CASE WHEN p.prokind = 'p' THEN NULL
         \\    WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'

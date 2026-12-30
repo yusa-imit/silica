@@ -71,8 +71,10 @@ pub fn create(
     };
     if (is_new) return default_privilege.apply(db, &.{ .kind = .table, .name = name });
     // Functions and other views can name the type of its rows, and its own query can call them.
+    db.catalog.has_typed_itself = false;
     const row = db.catalog.findRowType(name) catch |err| return Database.catalogError(err);
-    if (row != null) return;
+    // Views that only read each other in a circle are for the statement that reads them.
+    if (row != null or !db.catalog.has_typed_itself) return;
     const text_of_cycle = "the query of view \"{s}\" needs the type of the view's own rows";
     return db.refuse("0A000", "", text_of_cycle, .{schema.ownName(name)});
 }

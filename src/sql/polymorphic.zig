@@ -67,7 +67,7 @@ pub const Kind = enum(u8) {
         return kind == .array or kind == .compatible_array;
     }
 
-    fn isCompatible(kind: Kind) bool {
+    pub fn isCompatible(kind: Kind) bool {
         return @backingInt(kind) >= @backingInt(Kind.compatible);
     }
 
@@ -102,7 +102,8 @@ pub fn unknownResult(function: *const StoredFunction) ?Kind {
     return if (isTold(function, kind)) null else kind;
 }
 
-fn isTold(function: *const StoredFunction, wanted: Kind) bool {
+/// Whether an argument tells what this one stands for.
+pub fn isTold(function: *const StoredFunction, wanted: Kind) bool {
     const needs_range = wanted.isRange() or wanted.isMultirange();
     return for (function.parameters) |*parameter| {
         const kind = Kind.of(parameter.type) orelse continue;
@@ -278,6 +279,7 @@ pub fn apply(function: *StoredFunction, declared: []Parameter, types: *const Typ
         parameter.polymorphic = Kind.of(parameter.type) orelse continue;
         parameter.type = types.of(parameter.type) orelse continue;
     }
+    if (function.aggregate) |*own| own.state = types.of(own.state) orelse own.state;
     if (function.result.kind != .value) return;
     const result = &function.result.kind.value;
     result.* = types.of(result.*) orelse return;

@@ -9380,6 +9380,7 @@ pub const Database = struct {
                     .index => "ALTER INDEX",
                     .function => "ALTER FUNCTION",
                     .procedure => "ALTER PROCEDURE",
+                    .aggregate => "ALTER AGGREGATE",
                     .routine => "ALTER ROUTINE",
                     .type => "ALTER TYPE",
                     .domain => "ALTER DOMAIN",
@@ -10124,6 +10125,7 @@ pub const Database = struct {
             return .function;
         var found: SchemaProvider.Found = .other_arguments;
         for (functions) |own| if (own.takesCount(count)) {
+            if (own.aggregate != null) return .aggregate;
             if (!own.is_procedure) return .function;
             found = .procedure;
         };

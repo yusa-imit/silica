@@ -48,6 +48,10 @@ pub const Called = struct {
     pub fn isSet(self: *const Called) bool {
         return if (self.function) |function| function.result.is_set else false;
     }
+
+    pub fn isAggregate(self: *const Called) bool {
+        return if (self.function) |function| function.aggregate != null else false;
+    }
 };
 
 /// The function of the user that an expression calls, or FROM. Puts the arguments for a VARIADIC

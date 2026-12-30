@@ -5,6 +5,9 @@
 //!   0xffff: u16, version: u8, flags: u8, language, body
 //!   count: u16, parameters: mode: u8, name, type, DEFAULT
 //!   whether the result is a set: u8, its kind: u8, and its type, or the name of its table
+//!   the path of its own, if it has one
+//!   of an aggregate: SFUNC, STYPE, FINALFUNC, its flags: u8, INITCOND if it has one,
+//!   count: u16, the options that change nothing: name, value
 //!
 //! A type has the number of its `ColumnType`, the bytes of its modifier, and its name if the user
 //! has made it. Older records begin with the number of their parameters, and their types are only
@@ -51,6 +54,36 @@ pub const StoredFunction = struct {
     path_text: []const u8 = "",
     /// SECURITY DEFINER: it works with the privileges of its owner.
     is_definer: bool = false,
+    /// What CREATE AGGREGATE has made it of. Such a function has neither a language nor a body.
+    aggregate: ?Aggregate = null,
+
+    /// See `own_aggregate.zig`. The names are those of the catalog.
+    pub const Aggregate = struct {
+        /// SFUNC
+        step: []const u8,
+        /// STYPE
+        state: cast.Target,
+        /// FINALFUNC. Empty if the last state is the result.
+        final: []const u8 = "",
+        /// INITCOND
+        initial: ?[]const u8 = null,
+        /// FINALFUNC_EXTRA
+        has_extra: bool = false,
+        final_changes: ast.AggregateDefinition.FinalChanges = .none,
+        others: []const ast.AggregateDefinition.Option = &.{},
+
+        /// What the statement says of a part that Silica only keeps.
+        pub fn option(self: *const Aggregate, name: []const u8) ?[]const u8 {
+            return for (self.others) |*own| {
+                if (std.mem.eql(u8, own.name, name)) break own.value;
+            } else null;
+        }
+
+        /// Whether it calls the function with this name in the catalog.
+        pub fn calls(self: *const Aggregate, name: []const u8) bool {
+            return std.mem.eql(u8, self.step, name) or std.mem.eql(u8, self.final, name);
+        }
+    };
 
     /// Its name in the catalog.
     pub fn keptName(self: *const StoredFunction) []const u8 {
@@ -163,7 +196,15 @@ const Flags = packed struct(u8) {
     is_procedure: bool,
     has_path: bool = false,
     is_definer: bool = false,
-    _: u2 = 0,
+    is_aggregate: bool = false,
+    _: u1 = 0,
+};
+
+const AggregateFlags = packed struct(u8) {
+    has_initial: bool,
+    has_extra: bool,
+    final_changes: enum(u2) { none, shareable, all },
+    _: u4 = 0,
 };
 
 /// The kinds of `Result`, as a record has them.
@@ -201,6 +242,7 @@ fn writeRecord(
         .is_procedure = function.is_procedure,
         .has_path = function.path != null,
         .is_definer = function.is_definer,
+        .is_aggregate = function.aggregate != null,
     };
     try out.writeAll(&.{ version_now, @bitCast(flags) });
     try writeText(out, function.language_name);
@@ -223,6 +265,31 @@ fn writeRecord(
         .record, .nothing, .trigger => {},
     }
     if (function.path != null) try writeText(out, function.path_text);
+    if (function.aggregate) |*aggregate| try writeAggregate(out, aggregate);
+}
+
+fn writeAggregate(
+    out: *Writer,
+    aggregate: *const StoredFunction.Aggregate,
+) (Writer.Error || error{DefinitionTooLarge})!void {
+    try writeText(out, aggregate.step);
+    try writeType(out, aggregate.state);
+    try writeText(out, aggregate.final);
+    const Changes = @FieldType(AggregateFlags, "final_changes");
+    const flags: AggregateFlags = .{
+        .has_initial = aggregate.initial != null,
+        .has_extra = aggregate.has_extra,
+        .final_changes = switch (aggregate.final_changes) {
+            inline else => |changes| @field(Changes, @tagName(changes)),
+        },
+    };
+    try out.writeByte(@bitCast(flags));
+    if (aggregate.initial) |text| try writeText(out, text);
+    try out.writeInt(u16, try count16(aggregate.others.len), .little);
+    for (aggregate.others) |*option| {
+        try writeText(out, option.name);
+        try writeText(out, option.value);
+    }
 }
 
 fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
@@ -396,7 +463,39 @@ const Reader = struct {
             .is_definer = flags.is_definer,
         };
         if (flags.has_path) try function.setPath(self.arena, try self.text(u32));
+        if (flags.is_aggregate) function.aggregate = try self.readAggregate(types);
         return function;
+    }
+
+    fn readAggregate(self: *Reader, types: anytype) !StoredFunction.Aggregate {
+        const step = try self.text(u32);
+        const state = try self.target(types);
+        const final = try self.text(u32);
+        const byte = try self.number(u8);
+        if (byte >> 2 & 3 == 3) return error.InvalidSchemaData;
+        const flags: AggregateFlags = @bitCast(byte);
+        const initial = if (flags.has_initial) try self.text(u32) else null;
+        const others = try self.arena.alloc(
+            ast.AggregateDefinition.Option,
+            try self.number(u16),
+        );
+        for (others) |*option| option.* = .{
+            .name = try self.text(u32),
+            .value = try self.text(u32),
+        };
+        return .{
+            .step = step,
+            .state = state,
+            .final = final,
+            .initial = initial,
+            .has_extra = flags.has_extra,
+            .final_changes = switch (flags.final_changes) {
+                .none => .none,
+                .shareable => .shareable,
+                .all => .all,
+            },
+            .others = others,
+        };
     }
 
     fn oneOf(self: *Reader, comptime Kind: type) Error!Kind {

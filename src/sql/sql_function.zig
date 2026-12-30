@@ -41,6 +41,10 @@ pub fn call(
     arguments: []const *const ast.Expr,
     row: *const Row,
 ) EvalError!Value {
+    if (function.aggregate != null) {
+        const text = "aggregate functions are not allowed here";
+        return reason.give(@as(EvalError, error.UnsupportedExpression), "42803", text, .{});
+    }
     if (function.result.kind == .trigger or function.result.is_set) {
         const evaluator: *const executor_mod.SubqueryEvaluator = try .of(catalog);
         return evaluator.call_function_fn(evaluator.ptr, gpa, function, &.{}); // It refuses.

@@ -192,7 +192,7 @@ pub const SchemaProvider = struct {
     }
 
     /// What there is for a call of a function that CREATE FUNCTION or an extension has made.
-    pub const Found = enum { nothing, other_arguments, procedure, function };
+    pub const Found = enum { nothing, other_arguments, procedure, aggregate, function };
 
     pub fn findFunction(self: SchemaProvider, name: []const u8, args_count: usize) Found {
         return self.vtable.findFunction(self.ptr, name, args_count);
@@ -484,6 +484,10 @@ pub const Analyzer = struct {
                 .name = call.name,
                 .args = call.args,
             });
+            if (found == .aggregate) {
+                const wrong: call_place.Misplaced = .{ .call = .aggregate, .place = .from };
+                self.addErrorAt(call.name, .grouping, "{f}", .{wrong});
+            }
             return self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
         }
         const function = set_function.find(call.name).?; // The parser makes no others.
@@ -819,7 +823,7 @@ pub const Analyzer = struct {
                     is_fit
                 else switch (self.schema.findFunction(call.name, count)) {
                     .procedure => return,
-                    .function => true,
+                    .function, .aggregate => true,
                     .nothing, .other_arguments => own_function.isBuiltin(call.name),
                 };
                 self.noteWrongCall(.{
@@ -2340,7 +2344,7 @@ pub const Analyzer = struct {
                 const place = self.set_place;
                 self.set_place = place orelse if (std.ascii.eqlIgnoreCase(f.name, "coalesce"))
                     .coalesce
-                else if (planner.aggFuncFromName(f.name) != null)
+                else if (planner.aggregateOf(&f) != null)
                     .aggregate
                 else
                     null;
@@ -2511,6 +2515,10 @@ pub const Analyzer = struct {
         } else switch (self.schema.findFunction(name, count)) {
             // Its result can be a `regclass`, and a client gets the name of the table.
             .function => self.needs_types = true,
+            .aggregate => {
+                self.needs_types = true;
+                return self.checkPlace(.aggregate, written);
+            },
             .other_arguments => return self.noteWrongCall(wrong),
             .procedure => {
                 var other = wrong;
@@ -2571,7 +2579,7 @@ pub const Analyzer = struct {
 
     /// Only an aggregate reads rows that a call can choose or sort.
     fn checkKind(self: *Analyzer, call: *const @FieldType(ast.Expr, "function_call")) void {
-        if (planner.aggFuncFromName(call.name) != null) return;
+        if (planner.aggregateOf(call) != null) return;
         const what = if (call.distinct)
             "DISTINCT"
         else if (call.order_by.len > 0)
@@ -2602,6 +2610,11 @@ pub const Analyzer = struct {
             return;
         }
         const errors_len = self.errors.items.len;
+        const is_builtin = own_function.isBuiltin(name);
+        if (!is_builtin and self.schema.findFunction(name, count) == .aggregate) {
+            self.needs_types = true;
+            return;
+        }
         if (set_function.find(name) == null) self.checkFunction(name, name, args);
         if (self.errors.items.len > errors_len) return;
         const text = "OVER specified, but {s} is not a window function nor an aggregate function";

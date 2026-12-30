@@ -45,6 +45,9 @@ pub const Access = struct {
     askers: std.StringHashMapUnmanaged(?Asker) = .empty,
     /// The functions that a role may call: `role \x00 function`.
     functions: std.StringHashMapUnmanaged(void) = .empty,
+    /// An aggregate calls the next function. Who may call the aggregate need not have a right to
+    /// call its parts: whoever made it had one.
+    is_part: bool = false,
     /// Owns `approved`.
     arena: std.heap.ArenaAllocator,
     /// The tables of which `checkRead` has let a role read some columns, or `checkWrite` the ones
@@ -225,7 +228,9 @@ pub fn denied(db: *Database, place: *const Place) EngineError {
             return refuse(db, place.name, "permission denied for {t} {s}", args);
         },
         .function => if (db.catalog.getFunction(place.name)) |function|
-            if (function.is_procedure) "procedure" else "function"
+            if (function.aggregate != null)
+                "aggregate"
+            else if (function.is_procedure) "procedure" else "function"
         else |_|
             "function",
         else => @tagName(place.kind),
@@ -341,6 +346,13 @@ pub fn checkExecute(db: *Database, function: *const StoredFunction) EngineError!
     try db.access.functions.put(statement, key, {});
 }
 
+/// As `checkExecute`, for a function that begins to run.
+pub fn checkCall(db: *Database, function: *const StoredFunction) EngineError!void {
+    const is_part = db.access.is_part;
+    db.access.is_part = false;
+    if (!is_part) return checkExecute(db, function);
+}
+
 /// Whether the user of the session may use a sequence for one of `any`.
 pub fn checkSequence(
     db: *Database,
@@ -363,7 +375,7 @@ pub fn isRole(db: *Database, name: []const u8) EngineError!bool {
 
 /// Goes into a function in SQL. The caller puts the result back into `acting`.
 pub fn enterFunction(db: *Database, function: *const StoredFunction) EngineError!?[]const u8 {
-    try checkExecute(db, function);
+    try checkCall(db, function);
     const outer = db.acting;
     db.acting = null;
     return outer;

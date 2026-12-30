@@ -302,6 +302,15 @@ test "tables, indexes, triggers and functions with hstore" {
     try expectAnswers("hstore_use");
 }
 
+test "aggregates that a user makes" {
+    try expectAnswers("own_aggregate");
+    try expectAnswers("own_aggregate_use");
+}
+
+test "the functions behind the operators" {
+    try expectAnswers("operator_function");
+}
+
 test "the rows of a view as a type" {
     try expectAnswers("view_rows");
 }

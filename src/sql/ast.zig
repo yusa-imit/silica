@@ -486,6 +486,8 @@ pub const WindowFunctionExpr = struct {
     written: ?[]const u8 = null,
     /// As in a call without OVER.
     is_open_json: bool = false,
+    is_own_aggregate: bool = false,
+    overload: Overload = .only,
     /// Function arguments (empty for ROW_NUMBER, RANK, etc.)
     args: []const *const Expr = &.{},
     /// DISTINCT in function args (e.g., COUNT(DISTINCT x) OVER ...)
@@ -552,6 +554,8 @@ pub const Expr = union(enum) {
         is_operator: bool = false,
         /// A function of the user that gives any number of rows.
         is_set: bool = false,
+        /// A function that CREATE AGGREGATE has made.
+        is_own_aggregate: bool = false,
         /// The name in the statement, if it is not `name` that does what it says.
         written: ?[]const u8 = null,
         /// The function gives a JSONB if one of its arguments is one. See `json_constructor.zig`.
@@ -1622,7 +1626,8 @@ pub const AlterOwnerStmt = struct {
         index,
         function,
         procedure,
-        /// ALTER ROUTINE: a function or a procedure.
+        aggregate,
+        /// ALTER ROUTINE: any of these.
         routine,
         type,
         domain,
@@ -1654,6 +1659,7 @@ pub const CommentStmt = struct {
         schema,
         function,
         procedure,
+        aggregate,
         routine,
         type,
         domain,
@@ -1834,6 +1840,54 @@ pub const CreateFunctionStmt = struct {
     or_replace: bool = false,
     /// CREATE PROCEDURE. `returns` is a record if it has OUT parameters, and nothing otherwise.
     is_procedure: bool = false,
+    /// CREATE AGGREGATE, which has neither a body nor `returns`.
+    aggregate: ?*const AggregateDefinition = null,
+};
+
+/// What CREATE AGGREGATE says of a function. See `own_aggregate.zig`.
+pub const AggregateDefinition = struct {
+    /// SFUNC: gets the state and the arguments of a row, and gives the next state.
+    step: ?[]const u8 = null,
+    /// STYPE
+    state: ?TypeName = null,
+    /// FINALFUNC: makes the result of the last state.
+    final: ?[]const u8 = null,
+    /// FINALFUNC_EXTRA: the function gets a NULL for each argument too.
+    has_extra: bool = false,
+    final_changes: FinalChanges = .none,
+    /// INITCOND
+    initial: ?[]const u8 = null,
+    /// What changes nothing here, such as COMBINEFUNC.
+    others: []const Option = &.{},
+    /// The names of what nobody knows.
+    unknown: []const []const u8 = &.{},
+
+    pub const Option = struct { name: []const u8, value: []const u8 };
+
+    /// FINALFUNC_MODIFY: what the function does to the state.
+    pub const FinalChanges = enum {
+        none,
+        shareable,
+        all,
+
+        /// In the statement.
+        pub fn word(self: FinalChanges) []const u8 {
+            return switch (self) {
+                .none => "read_only",
+                .shareable => "shareable",
+                .all => "read_write",
+            };
+        }
+
+        /// In the system table `pg_aggregate`.
+        pub fn letter(self: FinalChanges) []const u8 {
+            return switch (self) {
+                .none => "r",
+                .shareable => "s",
+                .all => "w",
+            };
+        }
+    };
 };
 
 /// CALL
@@ -1864,8 +1918,10 @@ pub const Overload = union(enum) {
 
 /// What DROP FUNCTION and the like name.
 pub const RoutineKind = enum {
+    /// An aggregate too.
     function,
     procedure,
+    aggregate,
     /// Either of them.
     routine,
 };

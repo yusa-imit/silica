@@ -20,6 +20,7 @@ const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const text_style = @import("text_style.zig");
 const overload = @import("overload.zig");
+const own_function = @import("own_function.zig");
 const partition_dump = @import("partition_dump.zig");
 const polymorphic = @import("polymorphic.zig");
 const privilege_dump = @import("privilege_dump.zig");
@@ -112,9 +113,13 @@ pub const Dump = struct {
                 // PostgreSQL looks for the tables in the body of a function, and they come later.
                 const no_check = "SET LOCAL check_function_bodies = false;\n";
                 if (functions.len > 0) try self.out.writeAll(no_check);
-                for (functions) |entry| {
-                    if (try self.neededBy(entry.name) == null) try self.writeFunction(entry.name);
-                }
+                // An aggregate comes after the functions that it calls.
+                for ([_]bool{ false, true }) |is_wanted| for (functions) |entry| {
+                    if (try self.neededBy(entry.name) != null) continue;
+                    const function = try self.db.catalog.getFunction(entry.name);
+                    if ((function.aggregate != null) != is_wanted) continue;
+                    try self.writeFunction(entry.name);
+                };
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
             .table => {
@@ -270,6 +275,11 @@ pub const Dump = struct {
         };
         try self.writeTableInOrder(result);
         try self.writeViewInOrder(result);
+        if (function.aggregate) |*own| {
+            for ([_][]const u8{ own.step, own.final }) |other| {
+                try self.writeFunctionInOrder(other);
+            }
+        }
         try self.writeFunction(name);
     }
 
@@ -319,7 +329,10 @@ pub const Dump = struct {
         pub const enters_queries = true;
 
         pub fn holds(self: Called, expr: *const ast.Expr) ?bool {
-            return if (expr.* == .function_call) self.note(expr.function_call.name) else null;
+            return switch (expr.*) {
+                inline .function_call, .window_function => |*call| self.note(call.name),
+                else => null,
+            };
         }
 
         pub fn holdsForTable(self: Called, table: *const ast.TableRef) ?bool {
@@ -699,10 +712,11 @@ pub const Dump = struct {
         const name = described.name;
         const text = try own.descriptionOf(self.arena.allocator(), described) orelse return;
         try self.out.print("COMMENT ON {s} ", .{switch (described.kind) {
-            .function => if ((try own.getFunction(name)).is_procedure)
-                "PROCEDURE"
-            else
-                "FUNCTION",
+            .function => function: {
+                const function = try own.getFunction(name);
+                if (function.aggregate != null) break :function "AGGREGATE";
+                break :function if (function.is_procedure) "PROCEDURE" else "FUNCTION";
+            },
             .type => if (try own.domainExists(name)) "DOMAIN" else "TYPE",
             .constraint, .domain_check => "CONSTRAINT",
             .trigger => "TRIGGER",
@@ -711,7 +725,14 @@ pub const Dump = struct {
             .schema => "SCHEMA",
         }});
         switch (described.kind) {
-            .function => try self.writeFunctionName(name),
+            .function => {
+                const function = try own.getFunction(name);
+                if (function.aggregate != null) {
+                    try self.writeFullName(name);
+                    if (function.parameters.len == 0) try self.out.writeAll("(*)");
+                    if (function.parameters.len > 0) try self.writeParameterTypes(function);
+                } else try self.writeFunctionName(name);
+            },
             .type => try self.writeFullName(name),
             else => try self.writeName(name),
         }
@@ -1209,11 +1230,20 @@ pub const Dump = struct {
         try self.out.writeAll(";\n");
     }
 
+    const Needed = enum { table, view };
+
     /// The kind of what has the rows that a function takes or gives. It has to be there first.
-    fn neededBy(self: *Dump, name: []const u8) !?enum { table, view } {
+    fn neededBy(self: *Dump, name: []const u8) !?Needed {
         self.object = name;
         const function = try self.db.catalog.getFunction(name);
         var needs_table = false;
+        if (function.aggregate) |*own| for ([_][]const u8{ own.step, own.final }) |other| {
+            if (!try self.db.catalog.hasEntry(.function, other)) continue;
+            // The state is among what it takes. SAFETY: no aggregate calls another.
+            const needed = try @as(anyerror!?Needed, self.neededBy(other)) orelse continue;
+            if (needed == .view) return .view;
+            needs_table = true;
+        };
         for (function.declared) |*parameter| {
             const row = parameter.type.modifier.composite orelse continue;
             if (!row.is_of_table) continue;
@@ -1244,6 +1274,7 @@ pub const Dump = struct {
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
         const function = try self.db.catalog.getFunction(name);
+        if (function.aggregate) |*aggregate| return self.writeAggregate(function, aggregate);
         const word = if (function.is_procedure) "PROCEDURE" else "FUNCTION";
         try self.out.print("CREATE {s} ", .{word});
         try self.writeFullName(name);
@@ -1265,6 +1296,46 @@ pub const Dump = struct {
         // The names in the text of another language are not those of a statement.
         const is_sql = function.language == .sql;
         try self.writeText(if (is_sql) try self.withQuotes(function.body) else function.body);
+    }
+
+    fn writeAggregate(
+        self: *Dump,
+        function: *const StoredFunction,
+        aggregate: *const StoredFunction.Aggregate,
+    ) !void {
+        try self.out.writeAll("CREATE AGGREGATE ");
+        try self.writeFullName(function.name);
+        if (function.declared.len == 0) {
+            try self.out.writeAll("(*)");
+        } else try self.writeParameters("(", function.declared);
+        try self.out.writeAll(" (SFUNC = ");
+        try self.writeFunctionAlone(aggregate.step);
+        try self.out.writeAll(", STYPE = ");
+        try writeType(self.out, aggregate.state);
+        if (aggregate.final.len > 0) {
+            try self.out.writeAll(", FINALFUNC = ");
+            try self.writeFunctionAlone(aggregate.final);
+        }
+        if (aggregate.has_extra) try self.out.writeAll(", FINALFUNC_EXTRA");
+        if (aggregate.final_changes != .none) {
+            try self.out.print(", FINALFUNC_MODIFY = {s}", .{aggregate.final_changes.word()});
+        }
+        if (aggregate.initial) |text| {
+            try self.out.writeAll(", INITCOND = ");
+            try self.writeText(text);
+        }
+        for (aggregate.others) |*option| {
+            try self.out.writeAll(", ");
+            try writeUpper(self.out, option.name);
+            if (option.value.len > 0) try self.out.print(" = {s}", .{option.value});
+        }
+        try self.out.writeAll(")");
+    }
+
+    /// The name of a function that an aggregate calls. Its types say which one it is.
+    fn writeFunctionAlone(self: *Dump, full: []const u8) !void {
+        if (own_function.isBuiltin(full)) return self.out.writeAll(full);
+        return self.writeFullName(full);
     }
 
     fn writeReturns(
@@ -1625,9 +1696,11 @@ pub const Dump = struct {
         try self.writeFullName(full);
         const own = &self.db.catalog;
         const others = try own.overloadsOf(self.arena.allocator(), overload.nameOf(full));
-        if (others.len == 0) return;
+        if (others.len > 0) return self.writeParameterTypes(try own.getFunction(full));
+    }
+
+    fn writeParameterTypes(self: *Dump, function: *const StoredFunction) !void {
         try self.out.writeAll("(");
-        const function = try own.getFunction(full);
         for (function.arguments(), 0..) |*parameter, i| {
             if (i > 0) try self.out.writeAll(", ");
             try writeType(self.out, parameter.type);
@@ -1952,6 +2025,34 @@ test "a dump makes hstore columns, their functions and indexes again" {
         \\INSERT INTO a VALUES (1, 'kind=>x, "na me"=>"q\"''\\ ", e=>NULL',
         \\  ARRAY['a=>1'::hstore, NULL]);
         \\
+    );
+}
+
+test "a dump makes aggregates again, behind what they call" {
+    try expectRoundTrip(
+        \\CREATE SCHEMA s1;
+        \\CREATE TABLE z (id INTEGER, name TEXT);
+        \\CREATE TYPE pair AS (a INTEGER, b TEXT);
+        \\CREATE FUNCTION s1.z_step(pair, INTEGER) RETURNS pair LANGUAGE sql
+        \\  AS 'SELECT ROW(coalesce(($1).a, 0) + $2, ($1).b)::pair';
+        \\CREATE FUNCTION s1.z_end(pair) RETURNS TEXT LANGUAGE sql AS 'SELECT ($1).a::text';
+        \\CREATE AGGREGATE s1.pairs(INTEGER)
+        \\  (SFUNC = s1.z_step, STYPE = pair, FINALFUNC = s1.z_end, INITCOND = '(1,"x''y")');
+        \\CREATE FUNCTION last_of(z, z) RETURNS z LANGUAGE sql AS 'SELECT $2';
+        \\CREATE AGGREGATE last_of(z) (SFUNC = last_of, STYPE = z);
+        \\CREATE AGGREGATE rows_of(*) (SFUNC = int8inc, STYPE = BIGINT, INITCOND = 0);
+        \\CREATE AGGREGATE list_of(VARIADIC TEXT[])
+        \\  (SFUNC = array_cat, STYPE = TEXT[], SSPACE = 32, PARALLEL = safe);
+        \\CREATE AGGREGATE every_one(anycompatible) (SFUNC = array_append,
+        \\  STYPE = anycompatiblearray, INITCOND = '{}', FINALFUNC_MODIFY = read_only);
+        \\CREATE VIEW sums AS SELECT s1.pairs(id) AS p, rows_of(*) AS n FROM z;
+        \\CREATE VIEW running AS SELECT id, rows_of(*) OVER (ORDER BY id) AS n FROM z;
+        \\CREATE FUNCTION a_step(TEXT, INTEGER) RETURNS TEXT LANGUAGE sql AS 'SELECT $1 || $2';
+        \\CREATE FUNCTION z_extra(TEXT, INTEGER) RETURNS TEXT LANGUAGE sql AS 'SELECT $1';
+        \\CREATE AGGREGATE b_text(n INTEGER) (SFUNC = a_step, STYPE = TEXT, FINALFUNC = z_extra,
+        \\  FINALFUNC_EXTRA, FINALFUNC_MODIFY = shareable);
+        \\COMMENT ON AGGREGATE rows_of(*) IS 'counts';
+        \\COMMENT ON AGGREGATE s1.pairs(INTEGER) IS 'it''s';
     );
 }
 

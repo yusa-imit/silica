@@ -989,6 +989,8 @@ pub const Catalog = struct {
     columnsOfView: ?*const ColumnsOfView = null,
     /// The views whose rows get a type just now.
     typed_views: ?*const TypedView = null,
+    /// Set once the text of such a view has asked for the type of the view's own rows.
+    has_typed_itself: bool = false,
     /// As `enumerations`.
     functions: std.StringHashMapUnmanaged(KnownFunction) = .empty,
 
@@ -2399,7 +2401,9 @@ pub const Catalog = struct {
         // One whose text names this type has begun already.
         var outer = self.typed_views;
         while (outer) |view| : (outer = view.outer) {
-            if (std.mem.eql(u8, view.name, name)) return null;
+            if (!std.mem.eql(u8, view.name, name)) continue;
+            self.has_typed_itself = true;
+            return null;
         }
         const own: TypedView = .{ .name = name, .outer = self.typed_views };
         self.typed_views = &own;
@@ -2574,6 +2578,10 @@ pub const Catalog = struct {
             // Which one of several a call means depends on more than its text.
             const name = functions.keys()[next];
             for (try overload.all(self, arena.allocator(), name)) |function| {
+                if (function.aggregate) |*own| for ([_][]const u8{ own.step, own.final }) |called| {
+                    const base = try arena.allocator().dupe(u8, overload.nameOf(called));
+                    try functions.put(arena.allocator(), base, {});
+                };
                 const text = function.body;
                 if (function.canWrite() and sequence_text.mayChangeRows(text)) {
                     effects.calls_writer = true;
