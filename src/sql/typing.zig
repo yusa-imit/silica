@@ -3375,6 +3375,34 @@ const Typing = struct {
         return target;
     }
 
+    /// Each argument of `rank(...) WITHIN GROUP (ORDER BY ...)` gets a type with what it is
+    /// compared with.
+    fn placeType(
+        self: *Typing,
+        expr: *const Expr,
+        function: planner.AggFunc,
+        scope: *const Scope,
+    ) Error!Target {
+        const call = &expr.ordered_set_agg;
+        const count = @min(call.args.len, call.order_by.len);
+        for (call.args[0..count], call.order_by[0..count]) |arg, item| {
+            const own = try self.typeOf(item.expr, scope);
+            const given = try self.typeOf(arg, scope);
+            const both = common(own, given);
+            const are_like = overload.becomes(own, both) and overload.becomes(given, both);
+            if (!are_like and isTyped(own) and isTyped(given)) {
+                const text = "WITHIN GROUP types {f} and {f} cannot be matched";
+                const shown = .{ TypeName{ .target = own }, TypeName{ .target = given } };
+                return reason.give(@as(Error, error.InvalidValue), "42804", text, shown);
+            }
+            _ = try self.sharedType(&.{ item.expr, arg }, scope);
+        }
+        return switch (function) {
+            .rank, .dense_rank => bigint,
+            else => plain(.real),
+        };
+    }
+
     /// The type of a value. What an operator or a function makes of a NUMERIC(4, 2) or a VARCHAR(4)
     /// does not have to fit into it.
     fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
@@ -3833,13 +3861,24 @@ const Typing = struct {
             },
             .ordered_set_agg => |call| {
                 if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
+                for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 const types = try self.typesOf(call.args, scope);
+                if (planner.orderedSetFromName(call.name)) |function| {
+                    if (function.isHypothetical()) return self.placeType(expr, function, scope);
+                }
+                for (call.args, types) |arg, own| {
+                    if (isTyped(own)) continue;
+                    self.giveParameter(arg, plain(.real));
+                    try self.checkText(arg, plain(.real));
+                    if (self.shared) |shared| try shared.add(&.{arg}, &.{own}, plain(.real));
+                }
                 const key = if (call.order_by.len > 0)
                     try self.typeOf(call.order_by[0].expr, scope)
                 else
                     untyped;
                 const is_between = std.ascii.eqlIgnoreCase(call.name, "percentile_cont");
-                const result = if (is_between) plain(.real) else key;
+                const is_length = key.column_type == .interval;
+                const result = if (is_between and !is_length) plain(.real) else key;
                 // A list of parts gives a list of values.
                 const has_list = types.len > 0 and types[0].column_type == .array;
                 return if (has_list) arrayOf(result) else result;
@@ -4971,6 +5010,9 @@ const Typing = struct {
                 else => first,
             },
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
+            .document => for (types) |own| {
+                if (own.column_type == .json or own.column_type == .jsonb) break own;
+            } else plain(.text),
             .truncated => {
                 const time = if (types.len > 1) types[1].column_type else .untyped;
                 if (isDuration(time)) return plain(.interval);
@@ -5322,6 +5364,8 @@ const Result = union(enum) {
     common,
     /// A part of a text or of bytes.
     text_or_bytes,
+    /// The first JSON or JSONB among the arguments, or else a text.
+    document,
     /// A TIMESTAMP, or an INTERVAL if the second argument is a TIME or an INTERVAL.
     truncated,
     /// A time without a zone if the second argument has one, and the other way round.
@@ -5339,6 +5383,10 @@ fn gives(column_type: ColumnType) Result {
 
 const gives_integer: Result = .{ .plain = integer };
 const gives_bigint: Result = .{ .plain = bigint };
+const gives_short_real: Result = .{ .plain = .{
+    .column_type = .real,
+    .modifier = .{ .precision = catalog.TypeModifier.real },
+} };
 
 /// What a function gives. The ones that give what they find in a text are not here.
 const function_results = std.StaticStringMap(Result).initComptime(.{
@@ -5499,7 +5547,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "ltrim", .text_or_bytes },
     .{ "md5", gives(.text) },
     .{ "octet_length", gives_integer },
-    .{ "overlay", gives(.text) },
+    .{ "overlay", .text_or_bytes },
     .{ "parse_ident", .text_array },
     .{ "pg_size_bytes", gives_bigint },
     .{ "quote_ident", gives(.text) },
@@ -5540,7 +5588,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "string_to_array", .text_array },
     .{ "strpos", gives_integer },
     .{ "position", gives_integer },
-    .{ "like_escape", gives(.text) },
+    .{ "like_escape", .text_or_bytes },
     .{ "substr", .text_or_bytes },
     .{ "substring", .text_or_bytes },
     .{ "to_char", gives(.text) },
@@ -5685,9 +5733,12 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "to_tsvector", gives(.tsvector) },
     .{ "ts_delete", gives(.tsvector) },
     .{ "ts_filter", gives(.tsvector) },
-    .{ "ts_headline", gives(.text) },
-    .{ "ts_rank", gives(.real) },
-    .{ "ts_rank_cd", gives(.real) },
+    .{ "range_adjacent", gives(.boolean) },
+    .{ "range_overleft", gives(.boolean) },
+    .{ "range_overright", gives(.boolean) },
+    .{ "ts_headline", .document },
+    .{ "ts_rank", gives_short_real },
+    .{ "ts_rank_cd", gives_short_real },
     .{ "tsquery_and", gives(.tsquery) },
     .{ "tsquery_not", gives(.tsquery) },
     .{ "tsquery_phrase", gives(.tsquery) },

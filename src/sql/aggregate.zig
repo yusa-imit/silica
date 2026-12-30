@@ -183,6 +183,7 @@ pub const Accumulator = struct {
             => self.points.add(try realOf(args[0]), try realOf(args[1])),
             // `computeOrderedSet` and `AggregateOp` have these.
             .percentile_cont, .percentile_disc, .mode, .grouping => unreachable,
+            .rank, .dense_rank, .percent_rank, .cume_dist => unreachable, // SAFETY: the same.
             .own => unreachable, // SAFETY: `takeStep` is for these.
             else => {
                 // SAFETY: the others make JSON documents.
@@ -599,14 +600,15 @@ const Call = struct {
     entries: std.ArrayList(Entry) = .empty,
     /// The place of the last entry with a hash, for DISTINCT.
     places: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-    /// The argument of percentile_cont and percentile_disc.
-    fraction: Value = .null_value,
+    /// The arguments of an ordered-set aggregate beside what it sorts, once there is a row.
+    direct: []const Value = &.{},
 
     const Kind = enum { any_order, sorted, ordered_set };
 
     fn kindOf(expr: *const AggregateExpr) Kind {
         return switch (expr.func) {
             .percentile_cont, .percentile_disc, .mode => .ordered_set,
+            .rank, .dense_rank, .percent_rank, .cume_dist => .ordered_set,
             else => if (expr.distinct or expr.order_by.len > 0) .sorted else .any_order,
         };
     }
@@ -632,11 +634,8 @@ const Call = struct {
             const args = try in_kept.evalAll(expr.args, row);
             return self.entries.append(kept, .{ .args = args, .keys = keys });
         }
-        assert(keys.len == 1);
-        if (keys[0] == .null_value) return;
-        if (self.entries.items.len == 0 and expr.args.len > 0) {
-            self.fraction = try in_kept.eval(expr.args[0], row);
-        }
+        if (keys[0] == .null_value and !expr.func.isHypothetical()) return;
+        if (self.entries.items.len == 0) self.direct = try in_kept.evalAll(expr.args, row);
         try self.entries.append(kept, .{ .args = &.{}, .keys = keys });
     }
 
@@ -691,23 +690,68 @@ const Call = struct {
         }
     }
 
-    /// percentile_cont, percentile_disc and mode, which read the sorted values of the group.
+    /// The functions that read the sorted values of the group.
     fn valueOfSet(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
         const entries = self.entries.items;
+        if (expr.func.isHypothetical()) return self.placeOfRow(gpa, expr);
         if (entries.len == 0) return .null_value;
         try stable_sort.sort(Entry, gpa, entries, expr.order_by, Entry.lessThan);
         if (expr.func == .mode) return modeOf(entries).dupe(gpa);
+        return valuesAt(gpa, expr, entries, self.direct[0]);
+    }
 
-        if (self.fraction != .array) return valueAt(gpa, expr, entries, self.fraction);
-        const values = try gpa.alloc(Value, self.fraction.array.len);
+    /// The place that a row with the values `direct` would have among those of the group.
+    fn placeOfRow(self: *Call, gpa: Allocator, expr: *const AggregateExpr) Error!Value {
+        const entries = self.entries.items;
+        const items = expr.order_by;
+        var before: usize = 0;
+        var same: usize = 0;
+        for (entries) |*entry| switch (sort_key.compareAll(items, entry.keys, self.direct)) {
+            .lt => {
+                // The ones before it come together at the start.
+                std.mem.swap(Entry, &entries[before], entry);
+                before += 1;
+            },
+            .eq => same += 1,
+            .gt => {},
+        };
+        const count: f64 = @floatFromInt(entries.len);
+        const part: f64 = @floatFromInt(before);
+        switch (expr.func) {
+            .rank => return .{ .integer = @intCast(before + 1) },
+            .percent_rank => return .{ .real = if (entries.len == 0) 0 else part / count },
+            .cume_dist => {
+                const not_after: f64 = @floatFromInt(before + same + 1);
+                return .{ .real = not_after / (count + 1) };
+            },
+            else => assert(expr.func == .dense_rank),
+        }
+        const others = entries[0..before];
+        try stable_sort.sort(Entry, gpa, others, items, Entry.lessThan);
+        var place: i64 = 1;
+        for (others, 0..) |entry, i| {
+            const is_new = i == 0 or
+                sort_key.compareAll(items, others[i - 1].keys, entry.keys) != .eq;
+            place += @intFromBool(is_new);
+        }
+        return .{ .integer = place };
+    }
+
+    /// As `valueAt`. A list of parts gives a list of values.
+    fn valuesAt(
+        gpa: Allocator,
+        expr: *const AggregateExpr,
+        entries: []const Entry,
+        given: Value,
+    ) Error!Value {
+        if (given != .array) return valueAt(gpa, expr, entries, given);
+        const values = try gpa.alloc(Value, given.array.len);
         @memset(values, .null_value);
         errdefer {
             for (values) |value| value.free(gpa);
             gpa.free(values);
         }
-        for (values, self.fraction.array) |*value, fraction| {
-            value.* = try valueAt(gpa, expr, entries, fraction);
-        }
+        for (values, given.array) |*value, part| value.* = try valuesAt(gpa, expr, entries, part);
         return .{ .array = values };
     }
 
@@ -726,9 +770,8 @@ const Call = struct {
             return reason.give(err, "22003", text, .{fraction});
         }
         if (expr.func == .percentile_cont) {
-            const value = interpolated(entries, fraction) catch |err|
-                return noSet(gpa, expr, entries, given, err);
-            return .{ .real = value };
+            return interpolated(gpa, entries, fraction) catch |err|
+                noSet(gpa, expr, entries, given, err);
         }
         const count: f64 = @floatFromInt(entries.len);
         const place: usize = @intFromFloat(@max(@ceil(fraction * count), 1));
@@ -765,11 +808,18 @@ fn modeOf(entries: []const Entry) Value {
     return best;
 }
 
-fn interpolated(entries: []const Entry, fraction: f64) Error!f64 {
+fn interpolated(gpa: Allocator, entries: []const Entry, fraction: f64) Error!Value {
     const place = fraction * @as(f64, @floatFromInt(entries.len - 1));
-    const low = try realOf(entries[@intFromFloat(@floor(place))].keys[0]);
-    const high = try realOf(entries[@intFromFloat(@ceil(place))].keys[0]);
-    return low + (place - @floor(place)) * (high - low);
+    const part = place - @floor(place);
+    const from = entries[@intFromFloat(@floor(place))].keys[0];
+    const to = entries[@intFromFloat(@ceil(place))].keys[0];
+    if (from == .interval and to == .interval) {
+        const distance = try arithmetic.apply(gpa, .subtract, to, from);
+        const own_part = try arithmetic.apply(gpa, .multiply, distance, .{ .real = part });
+        return arithmetic.apply(gpa, .add, own_part, from);
+    }
+    const low = try realOf(from);
+    return .{ .real = low + part * (try realOf(to) - low) };
 }
 
 // ── Operator ───────────────────────

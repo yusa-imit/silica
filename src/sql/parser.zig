@@ -3593,30 +3593,38 @@ pub const Parser = struct {
         const is_quoted = token.type == .quoted_identifier;
         if (!is_quoted and token.type != .identifier) return null;
         const name = self.nameOf(token);
-        const data_type: ast.DataType = if (is_quoted and std.mem.eql(u8, name, "char"))
+        const is_code = is_quoted and std.mem.eql(u8, name, "char");
+        const data_type: ast.DataType = if (is_code)
             .type_code
-        else if (std.mem.eql(u8, name, "name"))
-            .type_name
         else if (std.mem.eql(u8, name, "regconfig") or std.mem.eql(u8, name, "regdictionary"))
             .type_text // The functions of full-text search take the name.
-        else if (arrayNamed(name)) |element| array: {
+        else if (systemTypeNamed(name, modifier)) |found|
+            found
+        else if (arrayNamed(name, modifier)) |element| array: {
             modifier.element = element;
             break :array .type_array;
-        } else if (range_mod.Kind.find(name)) |found| range: {
-            modifier.precision = @backingInt(found[0]);
-            break :range if (found[1] == .range) .type_range else .type_multirange;
-        } else if (std.meta.stringToEnum(ObjectType, name)) |object| object: {
-            modifier.precision = @backingInt(object);
-            break :object .type_object;
         } else return null;
         _ = self.advance();
         return data_type;
     }
 
-    /// PostgreSQL's own name of an array type is `_int4` for INTEGER[].
-    fn arrayNamed(name: []const u8) ?ast.DataType {
+    fn systemTypeNamed(name: []const u8, modifier: *ast.TypeModifier) ?ast.DataType {
+        if (std.mem.eql(u8, name, "name")) return .type_name;
+        if (range_mod.Kind.find(name)) |found| {
+            modifier.precision = @backingInt(found[0]);
+            return if (found[1] == .range) .type_range else .type_multirange;
+        }
+        const object = std.meta.stringToEnum(ObjectType, name) orelse return null;
+        modifier.precision = @backingInt(object);
+        return .type_object;
+    }
+
+    /// The type of the elements. PostgreSQL's own name of an array type is `_int4` for INTEGER[].
+    fn arrayNamed(name: []const u8, modifier: *ast.TypeModifier) ?ast.DataType {
         const element = std.mem.cutPrefix(u8, name, "_") orelse return null;
-        const data_type = quoted_types.get(element) orelse return null;
+        if (std.mem.eql(u8, element, "char")) return .type_code;
+        const data_type = quoted_types.get(element) orelse
+            return systemTypeNamed(element, modifier);
         return switch (data_type) {
             .type_smallserial, .type_serial, .type_bigserial => null, // No types of their own.
             else => data_type,
@@ -7903,6 +7911,15 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.right_paren);
+        if (self.check(.kw_within)) {
+            const wrong: ?[]const u8 = if (agg_order_by.len > 0)
+                "multiple ORDER BY clauses"
+            else if (distinct) "DISTINCT" else if (is_spread) "VARIADIC" else null;
+            if (wrong) |what| {
+                const text = "cannot use {s} with WITHIN GROUP";
+                return self.refuse(start, "42601", text, .{what});
+            }
+        }
         const own = try self.findCalled(start, name, &args, has_star, is_spread);
         if (own.function == null and is_spread and self.catalog != null) {
             const spread = spread_function.nameOf(name) orelse {

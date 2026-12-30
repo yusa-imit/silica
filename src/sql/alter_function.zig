@@ -144,6 +144,9 @@ fn rename(
         own.storeFunction(&changed) catch |err| return Database.catalogError(err);
     }
     own.renameFunction(function, new_name) catch |err| return Database.catalogError(err);
+    var renamed = function.*;
+    renamed.name = new_name;
+    try routine.warnOfBuiltin(db, gpa, &renamed);
 }
 
 fn checkNewName(

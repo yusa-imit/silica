@@ -5,9 +5,10 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 
 const function_mod = @import("function.zig");
+const cast = @import("cast.zig");
 const json = @import("json.zig");
 const search_headline = @import("search_headline.zig");
-const cast = @import("cast.zig");
+const reason = @import("reason.zig");
 const search_query = @import("search_query.zig");
 const search_rank = @import("search_rank.zig");
 const search_vector = @import("search_vector.zig");
@@ -37,7 +38,7 @@ pub const functions = [_]Entry{
     .{ "to_tsvector", inConfig(&.{.document}, 1, toVector) },
     .{ "ts_delete", deletion },
     .{ "ts_filter", strict(&.{ .search_vector, .texts }, 2, withWeights) },
-    .{ "ts_headline", inConfig(&.{ .text, .search_query, .text }, 2, headline) },
+    .{ "ts_headline", inConfig(&.{ .document, .search_query, .text }, 2, headline) },
     .{ "ts_rank", ranking(search_rank.rank) },
     .{ "ts_rank_cd", ranking(search_rank.rankByCovers) },
     .{ "tsquery_and", strict(&.{ .search_query, .search_query }, 2, bothOf) },
@@ -169,7 +170,10 @@ fn setWeight(arena: Allocator, values: []const Value) Error!Value {
 
 fn weightOf(name: Value) Error!Weight {
     if (name != .text or name.text.len == 0) return error.InvalidArgument;
-    return Weight.of(name.text[0]) orelse error.InvalidArgument;
+    return Weight.of(name.text[0]) orelse {
+        const text = "unrecognized weight: \"{s}\"";
+        return reason.give(@as(Error, error.InvalidArgument), "22023", text, .{name.text[0..1]});
+    };
 }
 
 fn checkTexts(texts: []const Value) Error!void {
@@ -202,7 +206,13 @@ fn withoutWords(arena: Allocator, values: []const Value) Error!Value {
 fn withWeights(arena: Allocator, values: []const Value) Error!Value {
     const vector: Vector = try .parse(arena, values[0].tsvector);
     var weights: search_query.Weights = .empty;
-    for (values[1].array) |name| weights.insert(try weightOf(name));
+    for (values[1].array) |name| {
+        if (name == .null_value) {
+            const text = "weight array may not contain nulls";
+            return reason.give(@as(Error, error.InvalidArgument), "22004", text, .{});
+        }
+        weights.insert(try weightOf(name));
+    }
     var kept: std.ArrayList(Word) = .empty;
     for (vector.words) |word| {
         var places: std.ArrayList(search_vector.Place) = .empty;
@@ -419,6 +429,56 @@ fn headline(arena: Allocator, config: Config, values: []const Value) Error!Value
         try .parse(arena, values[2].text)
     else
         .{};
-    const text = values[0].text;
-    return .{ .text = try search_headline.headline(arena, config, text, query, options) };
+    const Marked = struct {
+        arena: Allocator,
+        config: Config,
+        query: Query,
+        options: search_headline.Options,
+
+        fn of(self: *const @This(), text: []const u8) Error![]const u8 {
+            return search_headline.headline(
+                self.arena,
+                self.config,
+                text,
+                self.query,
+                self.options,
+            );
+        }
+
+        /// The strings that are values, as in `listStrings`.
+        fn node(self: *const @This(), from: json.Node) Error!json.Node {
+            switch (from) {
+                .null, .number, .boolean => return from,
+                .string => |text| return .{ .string = try self.of(text) },
+                .array => |items| {
+                    const own = try self.arena.dupe(json.Node, items);
+                    for (own) |*item| item.* = try self.node(item.*);
+                    return .{ .array = own };
+                },
+                .object => |pairs| {
+                    const own = try self.arena.dupe(json.Node.Pair, pairs);
+                    for (own) |*pair| pair.value = try self.node(pair.value);
+                    return .{ .object = own };
+                },
+            }
+        }
+    };
+    const marked: Marked = .{
+        .arena = arena,
+        .config = config,
+        .query = query,
+        .options = options,
+    };
+    switch (values[0]) {
+        .text => |text| return .{ .text = try marked.of(text) },
+        .json => |text| {
+            const node = try marked.node(try json.parse(arena, text));
+            return .{ .json = try json.print(arena, node, .compact) };
+        },
+        .jsonb => |text| {
+            const node = try marked.node(try json.parse(arena, text));
+            return .{ .jsonb = try json.print(arena, node, .jsonb) };
+        },
+        else => return error.TypeError,
+    }
 }

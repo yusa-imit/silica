@@ -29,7 +29,12 @@ pub const no_columns_text = "a column definition list is only allowed for functi
 
 /// The functions that users have made with this name. None if there is no catalog.
 pub fn findAll(parser: *Parser, name: []const u8) Parser.Error![]const *const StoredFunction {
-    if (isBuiltin(name)) return &.{};
+    return if (isBuiltin(name)) &.{} else allNamed(parser, name);
+}
+
+/// As `findAll`, also those that only CALL finds, because every database has a function with the
+/// name.
+fn allNamed(parser: *Parser, name: []const u8) Parser.Error![]const *const StoredFunction {
     const catalog = parser.catalog orelse {
         parser.names_own_type = true;
         return &.{};
@@ -78,7 +83,10 @@ fn search(
     wanted: enum { function, procedure },
 ) Parser.Error!Called {
     const arena = parser.arena.allocator();
-    const functions = try findAll(parser, name);
+    const functions = if (wanted == .procedure)
+        try allNamed(parser, name)
+    else
+        try findAll(parser, name);
     if (functions.len == 0) return .{};
     const is_only = functions.len == 1 and !overload.isChosen(functions[0].name);
     if (is_only and !polymorphic.has(functions[0])) return .{ .function = functions[0] };

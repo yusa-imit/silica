@@ -10,6 +10,7 @@ const base64 = std.base64.standard;
 
 const cast = @import("cast.zig");
 const characters_mod = @import("characters.zig");
+const CharacterEncoding = @import("encoding_function.zig").Encoding;
 const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
 const reason = @import("reason.zig");
@@ -64,15 +65,18 @@ pub const functions = [_]Entry{
         .arguments = &.{.text_or_bytes},
         .required = 1,
         .call = length,
-        .others = &.{search_function.length},
+        .others = &.{ search_function.length, fixed(&.{ .bytes, .text }, lengthIn) },
     } },
     .{ "lower", withRange(fixed(&.{.text}, lower), range_function.lower) },
-    .{ "like_escape", fixed(&.{ .text, .text }, likeEscape) },
+    .{ "like_escape", ofBoth(fixed(&.{ .text, .text }, likeEscape), likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
     .{ "ltrim", trimmer(trimStart, std.mem.trimStart) },
     .{ "md5", fixed(&.{.text_or_bytes}, md5) },
     .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
-    .{ "overlay", optional(&.{ .text, .text, .integer, .integer }, 3, overlay) },
+    .{ "overlay", ofBoth(
+        optional(&.{ .text, .text, .integer, .integer }, 3, overlay),
+        overlayBytes,
+    ) },
     .{ "position", fixed(&.{ .text, .text }, strpos) },
     .{ "parse_ident", .{
         .arguments = &.{ .text, .boolean },
@@ -133,6 +137,22 @@ const Call = fn (Allocator, []const Value) Error!Value;
 
 fn fixed(comptime arguments: []const Argument, comptime call: Call) Function {
     return .{ .arguments = arguments, .required = arguments.len, .call = call };
+}
+
+/// A function of texts that takes bytes in their places too.
+fn ofBoth(comptime function: Function, comptime of_bytes: Call) Function {
+    comptime var arguments: [function.arguments.len]Argument = function.arguments[0..].*;
+    for (&arguments) |*argument| if (argument.* == .text) {
+        argument.* = .bytes;
+    };
+    const kept = arguments;
+    var result = function;
+    result.others = &.{.{
+        .arguments = &kept,
+        .required = function.required,
+        .call = of_bytes,
+    }};
+    return result;
 }
 
 fn withRange(comptime function: Function, comptime of_range: Function) Function {
@@ -237,6 +257,22 @@ fn length(_: Allocator, arguments: []const Value) Error!Value {
     };
 }
 
+/// How many characters there are in bytes of an encoding.
+fn lengthIn(_: Allocator, arguments: []const Value) Error!Value {
+    const bytes = arguments[0].blob;
+    const encoding = CharacterEncoding.find(arguments[1].text) orelse {
+        const text = "invalid encoding name \"{s}\"";
+        const name = arguments[1].text;
+        return reason.give(@as(Error, error.InvalidArgument), "22023", text, .{name});
+    };
+    if (encoding.wrongPart(bytes)) |part| {
+        const wrong: CharacterEncoding.Wrong = .{ .encoding = encoding, .part = part };
+        return reason.give(@as(Error, error.InvalidArgument), "22021", "{f}", .{wrong});
+    }
+    const count = if (encoding == .utf8) countCharacters(bytes) else bytes.len;
+    return .{ .integer = @intCast(count) };
+}
+
 fn octetLength(_: Allocator, arguments: []const Value) Error!Value {
     return .{ .integer = @intCast(bytesOf(arguments[0]).len) };
 }
@@ -319,8 +355,9 @@ fn similarEscape(gpa: Allocator, arguments: []const Value) Error!Value {
 /// The pattern of LIKE with a backslash in the place of another escape character. An empty one
 /// leaves no way to take the meaning of `%` away.
 fn likeEscape(gpa: Allocator, arguments: []const Value) Error!Value {
-    const pattern = arguments[0].text;
-    const character = arguments[1].text;
+    const is_blob = arguments[0] == .blob;
+    const pattern = if (is_blob) arguments[0].blob else arguments[0].text;
+    const character = if (is_blob) arguments[1].blob else arguments[1].text;
     const is_one = character.len > 0 and characters_mod.lengthAt(character, 0) == character.len;
     if (character.len > 0 and !is_one) return pattern_mod.wrongEscape();
 
@@ -340,7 +377,8 @@ fn likeEscape(gpa: Allocator, arguments: []const Value) Error!Value {
         try result.appendSlice(gpa, next);
         is_escaped = false;
     }
-    return .{ .text = try result.toOwnedSlice(gpa) };
+    const own = try result.toOwnedSlice(gpa);
+    return if (is_blob) .{ .blob = own } else .{ .text = own };
 }
 
 /// `overlay(text, new, start, count)`: `new` in place of so many characters. Without a count, of as
@@ -354,6 +392,17 @@ fn overlay(gpa: Allocator, arguments: []const Value) Error!Value {
     const before = text[0..offsetOf(text, clamped(start - 1, text.len))];
     const after = text[offsetOf(text, clamped(start - 1 + count, text.len))..];
     return .{ .text = try std.mem.concat(gpa, u8, &.{ before, new, after }) };
+}
+
+fn overlayBytes(gpa: Allocator, arguments: []const Value) Error!Value {
+    const bytes = arguments[0].blob;
+    const new = arguments[1].blob;
+    const start: i128 = arguments[2].integer;
+    const count: i128 = if (arguments.len == 4) arguments[3].integer else @intCast(new.len);
+    if (start < 1) return error.InvalidArgument;
+    const before = bytes[0..clamped(start - 1, bytes.len)];
+    const after = bytes[clamped(start - 1 + count, bytes.len)..];
+    return .{ .blob = try std.mem.concat(gpa, u8, &.{ before, new, after }) };
 }
 
 fn strpos(_: Allocator, arguments: []const Value) Error!Value {

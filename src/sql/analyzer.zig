@@ -819,13 +819,14 @@ pub const Analyzer = struct {
             .call => |call| {
                 for (call.args) |arg| self.analyzeExpr(arg);
                 const count = call.args.len;
-                const is_function = if (executor.takesArguments(call.name, count)) |is_fit|
-                    is_fit
-                else switch (self.schema.findFunction(call.name, count)) {
-                    .procedure => return,
-                    .function, .aggregate => true,
-                    .nothing, .other_arguments => own_function.isBuiltin(call.name),
-                };
+                const found = self.schema.findFunction(call.name, count);
+                if (found == .procedure) return; // Also with the name of a built-in function.
+                const is_function = executor.takesArguments(call.name, count) orelse
+                    switch (found) {
+                        .procedure => unreachable, // SAFETY: see above.
+                        .function, .aggregate => true,
+                        .nothing, .other_arguments => own_function.isBuiltin(call.name),
+                    };
                 self.noteWrongCall(.{
                     .is_procedure = true,
                     .is_other_kind = is_function,
@@ -2526,7 +2527,10 @@ pub const Analyzer = struct {
                 return self.noteWrongCall(other);
             },
             .nothing => {
-                if (planner.WindowFunc.fromName(name) == null) return self.noteWrongCall(wrong);
+                const function = planner.WindowFunc.fromName(name) orelse
+                    return self.noteWrongCall(wrong);
+                if (self.lacksOrder(name, count)) return;
+                if (!function.takesCount(count)) return self.noteWrongCall(wrong);
                 const text = "window function {s} requires an OVER clause";
                 return self.addErrorAt(name, .wrong_function, text, .{name});
             },
@@ -2544,13 +2548,13 @@ pub const Analyzer = struct {
         has_star: bool,
     ) void {
         if (function == .grouping) return; // `select_plan.zig` knows the keys.
-        if (function.directArgsLen()) |direct| {
-            if (call.args.len != direct + 1) return self.noteWrongCall(call);
+        if (call.args.len > 0) if (function.takesDirect(call.args.len - 1, 1)) |is_right| {
+            if (!is_right) return self.noteWrongCall(call);
             const text = "WITHIN GROUP is required for ordered-set aggregate {s}";
             return self.addErrorAt(call.name, .wrong_function, text, .{call.name});
-        }
+        };
         if (has_star and function == .count) return;
-        if (call.args.len != function.argsLen().?) self.noteWrongCall(call);
+        if (call.args.len != function.argsLen()) self.noteWrongCall(call);
     }
 
     /// PostgreSQL looks for a function that takes the arguments and what is in WITHIN GROUP.
@@ -2559,9 +2563,14 @@ pub const Analyzer = struct {
         call: *const @FieldType(ast.Expr, "ordered_set_agg"),
     ) void {
         self.checkPlace(.aggregate, call.name);
-        const function = planner.aggFuncFromName(call.name);
-        const direct = if (function) |own| own.directArgsLen() else null;
-        if (direct != null and call.args.len == direct.? and call.order_by.len == 1) return;
+        // `rank('2')` compares a number with those that WITHIN GROUP orders.
+        self.needs_types = true;
+        const function = planner.orderedSetFromName(call.name);
+        const is_right = if (function) |own|
+            own.takesDirect(call.args.len, call.order_by.len)
+        else
+            null;
+        if (is_right == true) return;
         const args = self.arena.allocator().alloc(
             *const ast.Expr,
             call.args.len + call.order_by.len,
@@ -2569,7 +2578,7 @@ pub const Analyzer = struct {
         @memcpy(args[0..call.args.len], call.args);
         for (args[call.args.len..], call.order_by) |*to, item| to.* = item.expr;
         const errors_len = self.errors.items.len;
-        if (direct == null) {
+        if (is_right == null) {
             self.checkFunction(call.name, call.name, args);
         } else self.noteWrongCall(.{ .name = call.name, .args = args });
         if (self.errors.items.len > errors_len) return;
@@ -2593,6 +2602,14 @@ pub const Analyzer = struct {
         self.addErrorAt(name, .wrong_function, text, .{ what, name });
     }
 
+    /// Refuse `rank(2)`, which needs WITHIN GROUP. `rank()` is another function.
+    fn lacksOrder(self: *Analyzer, name: []const u8, args_len: usize) bool {
+        if (args_len == 0 or planner.orderedSetFromName(name) == null) return false;
+        const text = "WITHIN GROUP is required for ordered-set aggregate {s}";
+        self.addErrorAt(name, .wrong_function, text, .{name});
+        return true;
+    }
+
     fn checkWindowFunction(
         self: *Analyzer,
         name: []const u8,
@@ -2605,8 +2622,8 @@ pub const Analyzer = struct {
             if (function != .grouping) return self.checkAggregate(function, wrong, has_star);
         }
         if (planner.WindowFunc.fromName(name)) |function| {
-            const wanted = function.argsLen();
-            if (count < wanted.min or count > wanted.max) self.noteWrongCall(wrong);
+            if (self.lacksOrder(name, count)) return;
+            if (!function.takesCount(count)) self.noteWrongCall(wrong);
             return;
         }
         const errors_len = self.errors.items.len;

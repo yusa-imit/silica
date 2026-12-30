@@ -21,6 +21,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
+const function_list = @import("function_list.zig");
 const index_rule = @import("index_rule.zig");
 const IndexInfo = catalog.IndexInfo;
 const Network = @import("network.zig").Network;
@@ -1443,7 +1444,68 @@ const Rows = struct {
                 .prosrc = name,
             });
         }
+        var functions = function_list.all();
+        while (functions.next()) |*listed| try self.addListed(listed);
         for (self.snapshot.functions.values()) |*function| try self.addFunction(function);
+    }
+
+    /// A function that every database has.
+    fn addListed(self: *Rows, listed: *const function_list.Listed) !void {
+        const gpa = self.arena;
+        var types: std.ArrayList(u32) = .empty;
+        var all_types: std.ArrayList(u32) = .empty;
+        var modes: std.ArrayList([]const u8) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var has_names = false;
+        var has_modes = false;
+        var default_count: usize = 0;
+        var variadic: u32 = 0;
+        var arguments = listed.arguments();
+        while (arguments.next()) |argument| {
+            if (argument.mode.isInput()) try types.append(gpa, argument.type);
+            try all_types.append(gpa, argument.type);
+            try modes.append(gpa, argument.mode.letter());
+            try names.append(gpa, argument.name);
+            if (argument.name.len > 0) has_names = true;
+            if (argument.mode != .in) has_modes = true;
+            if (argument.default.len > 0) default_count += 1;
+            if (argument.mode == .variadic) variadic = elementOf(argument.type);
+        }
+        try self.add(.pg_proc, .{
+            .oid = listed.number,
+            .proname = listed.name,
+            .pronamespace = Schema.pg_catalog,
+            .proowner = system_catalog.owner,
+            .prolang = internal_language,
+            .procost = 1.0,
+            .prorows = @as(f64, if (listed.is_set) 1000 else 0),
+            .prokind = listed.kind.letter(),
+            .proisstrict = listed.is_strict,
+            .proretset = listed.is_set,
+            .provolatile = listed.volatility,
+            .proparallel = listed.parallel,
+            .pronargs = types.items.len,
+            .pronargdefaults = default_count,
+            .prorettype = listed.result,
+            .provariadic = variadic,
+            .proargtypes = types.items,
+            .proallargtypes = if (has_modes) @as(?[]const u32, all_types.items) else null,
+            .proargmodes = if (has_modes) @as(?[]const []const u8, modes.items) else null,
+            .proargnames = if (has_names) @as(?[]const []const u8, names.items) else null,
+            .prosrc = if (listed.kind == .aggregate) "aggregate_dummy" else listed.name,
+        });
+    }
+
+    /// The type of the elements that a VARIADIC parameter of the type takes one by one.
+    fn elementOf(number: u32) u32 {
+        const found = system_types.find(number) orelse return 0;
+        if (found.is_array) return found.type.number;
+        const kind: polymorphic.Kind = switch (number) {
+            polymorphic.Kind.array.number() => .element,
+            polymorphic.Kind.compatible_array.number() => .compatible,
+            else => return number, // `"any"`.
+        };
+        return kind.number();
     }
 
     /// The number of the type that the elements of a VARIADIC parameter have.
@@ -1559,7 +1621,9 @@ const Rows = struct {
         for (self.snapshot.functions.values()) |*found| {
             if (std.mem.eql(u8, found.info.name, name)) return found.number;
         }
-        if (system_text.numberOfBuiltin(name)) |number| return number;
+        if (function_list.numberOf(name) orelse system_text.findOwnFunction(name)) |number| {
+            return number;
+        }
         const wanted = schema_mod.split(name);
         for (self.snapshot.functions.values()) |*found| {
             const own = schema_mod.split(found.info.name);

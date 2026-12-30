@@ -186,6 +186,11 @@ pub const AggFunc = enum {
     percentile_cont,
     percentile_disc,
     mode,
+    // With WITHIN GROUP. The window functions with these names need OVER.
+    rank,
+    dense_rank,
+    percent_rank,
+    cume_dist,
     grouping,
     json_object_agg,
     jsonb_agg,
@@ -244,17 +249,27 @@ pub const AggFunc = enum {
             .string_agg,
             => 2,
             .count_star, .percentile_cont, .percentile_disc, .mode, .grouping, .own => null,
+            .rank, .dense_rank, .percent_rank, .cume_dist => null,
             else => if (self.jsonRules()) |rules| if (rules.is_object) 2 else 1 else 1,
         };
     }
 
-    /// How many arguments an ordered-set aggregate takes, beside the one in WITHIN GROUP. Null for
-    /// the other functions.
-    pub fn directArgsLen(self: AggFunc) ?usize {
+    /// Whether an ordered-set aggregate takes so many arguments beside so many items in WITHIN
+    /// GROUP. Null for the other functions.
+    pub fn takesDirect(self: AggFunc, args_len: usize, items_len: usize) ?bool {
         return switch (self) {
-            .mode => 0,
-            .percentile_cont, .percentile_disc => 1,
-            else => null,
+            .mode => args_len == 0 and items_len == 1,
+            .percentile_cont, .percentile_disc => args_len == 1 and items_len == 1,
+            else => if (self.isHypothetical()) args_len > 0 and args_len == items_len else null,
+        };
+    }
+
+    /// Whether the arguments are those of a row that is not there, and the function says which
+    /// place it would have among the others.
+    pub fn isHypothetical(self: AggFunc) bool {
+        return switch (self) {
+            .rank, .dense_rank, .percent_rank, .cume_dist => true,
+            else => false,
         };
     }
 };
@@ -288,6 +303,11 @@ pub const WindowFunc = enum {
             .lag, .lead => .{ .min = 1, .max = 3 },
             .nth_value => .{ .min = 2, .max = 2 },
         };
+    }
+
+    pub fn takesCount(self: WindowFunc, count: usize) bool {
+        const wanted = self.argsLen();
+        return wanted.min <= count and count <= wanted.max;
     }
 };
 
@@ -1686,6 +1706,19 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
 /// The aggregate that a call in an expression means. Null if it is none.
 pub fn aggregateOf(call: *const @FieldType(ast.Expr, "function_call")) ?AggFunc {
     return if (call.is_own_aggregate) .own else aggFuncFromName(call.name);
+}
+
+/// The function of a call with WITHIN GROUP. Null if there is none that can have it.
+pub fn orderedSetFromName(name: []const u8) ?AggFunc {
+    if (WindowFunc.fromName(name)) |function| return switch (function) {
+        .rank => .rank,
+        .dense_rank => .dense_rank,
+        .percent_rank => .percent_rank,
+        .cume_dist => .cume_dist,
+        else => null,
+    };
+    const function = aggFuncFromName(name) orelse return null;
+    return if (function.takesDirect(0, 0) == null) null else function;
 }
 
 pub fn aggFuncFromName(name: []const u8) ?AggFunc {

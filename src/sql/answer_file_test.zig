@@ -311,6 +311,18 @@ test "the functions behind the operators" {
     try expectAnswers("operator_function");
 }
 
+test "the place of a row that is not there" {
+    try expectAnswers("hypothetical_set");
+}
+
+test "functions for other arguments than the usual ones" {
+    try expectAnswers("function_form");
+}
+
+test "the list of the built-in functions" {
+    try expectAnswers("function_list");
+}
+
 test "the rows of a view as a type" {
     try expectAnswers("view_rows");
 }

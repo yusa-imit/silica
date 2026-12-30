@@ -15,7 +15,8 @@ test "a length counts characters, and only of a text or bytes" {
         .{ "length(5)", error.TypeError },
         .{ "length(CAST('2024-02-29' AS DATE))", error.TypeError },
         .{ "upper(5)", error.TypeError },
-        .{ "length('a', 'b')", error.AnalysisError },
+        .{ "length('a', 'b')", error.InvalidArgument }, // There is no encoding b.
+        .{ "length('a', 'b', 'c')", error.AnalysisError },
         .{ "length()", error.AnalysisError },
         .{ "length(NULL)", "NULL" },
     });

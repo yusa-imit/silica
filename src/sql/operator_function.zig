@@ -50,17 +50,6 @@ pub fn find(name: []const u8) ?*const Function {
     return &functions.kvs.values[place];
 }
 
-/// How many functions there are. Each has a place in a list.
-pub const count = functions.kvs.len;
-
-pub fn placeOf(name: []const u8) ?usize {
-    return functions.getIndex(name);
-}
-
-pub fn nameAt(place: usize) []const u8 {
-    return functions.kvs.keys[place];
-}
-
 // ── Numbers ──────────────────────────
 
 /// `a op b` for whole numbers of `size`.

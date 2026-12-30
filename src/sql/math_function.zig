@@ -80,7 +80,11 @@ pub const functions = [_]Entry{
     .{ "tanh", ofReal(tanh) },
     .{ "trim_scale", decimal(&.{.decimal}, 1, trimScale) },
     .{ "trunc", decimal(&.{ .number, .integer }, 1, trunc) },
-    .{ "width_bucket", decimal(&.{ .number, .number, .number, .integer }, 4, widthBucket) },
+    .{ "width_bucket", function: {
+        var function = decimal(&.{ .number, .number, .number, .integer }, 4, widthBucket);
+        function.others = &.{decimal(&.{ .element, .array }, 2, bucketAmong)};
+        break :function function;
+    } },
 };
 
 /// A function that needs no memory. The arguments after `required` can be left out.
@@ -599,6 +603,29 @@ fn widthBucket(gpa: Allocator, arguments: []const Value) Error!Value {
     if (number.compare(low) == direction) return .{ .integer = 0 };
     if (number.compare(high) != direction) return .{ .integer = count + 1 };
     return .{ .integer = 1 + @min(try partOf(gpa, number, low, high, count), count - 1) };
+}
+
+/// How many of the sorted values in an array the number is not below.
+fn bucketAmong(_: Allocator, arguments: []const Value) Error!Value {
+    const limits = arguments[1].array;
+    for (limits) |limit| {
+        if (limit == .array) {
+            const text = "thresholds must be one-dimensional array";
+            return reason.give(@as(Error, error.InvalidArgument), "2202E", text, .{});
+        }
+        if (limit == .null_value) {
+            const text = "thresholds array must not contain NULLs";
+            return reason.give(@as(Error, error.InvalidArgument), "22004", text, .{});
+        }
+        if (!cast.typeOf(limit).canShareWith(cast.typeOf(arguments[0]))) return error.TypeError;
+    }
+    var low: usize = 0;
+    var high: usize = limits.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (arguments[0].compare(limits[middle]) == .lt) high = middle else low = middle + 1;
+    }
+    return .{ .integer = @intCast(low) };
 }
 
 /// How many whole parts there are between `low` and `number`, which is not beyond `high`.
