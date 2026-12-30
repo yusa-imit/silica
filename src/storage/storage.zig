@@ -189,6 +189,7 @@ pub const Storage = struct {
             .sync_policy = syncPolicy(&options),
             .is_commit_synced = !options.is_of_group,
             .write_back_bytes = write_back_bytes,
+            .write_back_by = if (options.is_of_group) .caller else .committer,
             .log_segment_bytes_max = write_back_bytes,
         };
     }

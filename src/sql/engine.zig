@@ -381,9 +381,9 @@ pub const OpenOptions = struct {
     /// own. Another process can never open the file at the same time. The lock ends with `close` or
     /// with the process, also if it is killed.
     exclusive: bool = true,
-    /// With this many changed pages in the log, a commit copies them to the file. As in SQLite:
-    /// with more, the log grows and `open` after a crash takes longer; with less, more commits wait
-    /// for both.
+    /// With this many changed pages in the log, a commit copies them to the file, while others go
+    /// on writing. As in SQLite: with more, the log grows and `open` after a crash takes longer;
+    /// with less, more commits take the time for both.
     write_back_pages: u32 = 1000,
     /// How long a statement that changes something waits for the transaction of another session to
     /// end. Then it fails with `LockConflict`.

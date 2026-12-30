@@ -732,6 +732,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A small commit waits for the disk half as long.** The log has up to 1 MiB of zeros behind its end, so that an
   `fsync` has the pages to write and not the length of the file as well. One connection with one INSERT for each
   commit gets 5,000 per second instead of 3,100.
+- **Others go on writing while a commit copies the log to the file.** They waited for it each time that 4 MB had been
+  written, and longer after a large commit. 8 connections that write at the same time get 1.15 times as many commits,
+  and the slowest one in a hundred takes 8 ms instead of 16. In a group of three servers no commit waits for it any
+  more, and a transaction that changes hundreds of megabytes no longer makes another server lead because of it.
 - **`2147483647 + 1` is an error**, as in PostgreSQL: `integer out of range`. So is each other result of `+`, `-`, `*`,
   `/`, `abs`, `gcd` and `lcm` without room in the type of its arguments. It was a larger number, which the server could
   not send as the INTEGER that it had announced. Write `price::BIGINT * quantity` where the result can be large. In a

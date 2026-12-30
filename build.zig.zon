@@ -9,10 +9,11 @@
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .strata = .{
-            // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, and
-            // one sync for all commits that wait for it, into blocks that were written before
-            .url = "https://github.com/yusa-imit/strata/archive/d8912a0d587dc1e47d5066f726411244c7c417f8.tar.gz",
-            .hash = "strata-0.7.0-eginAcXAIQDzb6OwnYdNhJYxxMoNqd2vUI_4NpdabEG-",
+            // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, one
+            // sync for all commits that wait for it, into blocks that were written before, and writing
+            // back while others commit
+            .url = "https://github.com/yusa-imit/strata/archive/500fd9e3ffe4c9a50c98fb3f2662278cde3c19ee.tar.gz",
+            .hash = "strata-0.7.0-eginASP4IQAO1GogvAD0uwFznR3QtP6fz2bGZP2C1ART",
         },
         .synod = .{
             // v0.6.0, a new server that is a voter only when the group can go on with it, and one sync

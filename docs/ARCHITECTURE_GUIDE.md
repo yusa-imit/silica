@@ -186,7 +186,8 @@ change with the settings of a session, so it is written with full names before i
    is for all of them. Readers see a commit once it is on the disk. If the sync fails, all that wait for it
    fail with `StorageError`, and the next transaction goes on from the last commit that is on the disk.
 5. **A commit that finds `write_back_pages` pages in the log** copies them to the file, as they are at the
-   last commit or, if somebody still reads an older one, at that one.
+   last commit or, if somebody still reads an older one, at that one. It does so after it has let the next
+   session begin, so only its own client waits.
 
 A deleted row is gone from the tree at once: whoever still reads it has a snapshot with the old page. That
 is why nothing is left for VACUUM to clean up. DROP, TRUNCATE, REINDEX and an ALTER TABLE that writes the rows
@@ -255,7 +256,9 @@ gets 40001. If nobody here can know, it gets 08007.
 
 **The place in the log** is in the store, in a note of 32 bytes that a commit writes together with its pages.
 So a commit of the store need not wait for its disk: after a power cut, the server finds the note of an older
-commit, and applies the rest of the log again. The store waits for its disk before the log is cut off.
+commit, and applies the rest of the log again. The store waits for its disk before the log is cut off. And
+what the log of the store has goes to its file in a task of its own (`Group.writeBack`), because the whole
+group waits for a commit.
 
 **A snapshot** is a copy of the database at some moment. A server that was away for longer than the log goes
 back gets one, and `Transaction.replace_all` makes it the database, while sessions go on reading the old one.

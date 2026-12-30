@@ -39,7 +39,7 @@ pub fn close(self: *Database) void
 | `wal_mode` | `true` | Whether a commit waits for the disk: see [What a Commit Promises](../README.md#what-a-commit-promises) |
 | `full_fsync` | `false` | Whether it waits for the cache of the drive too, on macOS |
 | `exclusive` | `true` | Whether `open` fails if the file is open already. If all of a process say `false`, they share it |
-| `write_back_pages` | 1000 | How many changed pages can be in the log until a commit copies them to the file |
+| `write_back_pages` | 1000 | How many changed pages can be in the log until a commit copies them to the file, while others go on writing |
 | `lock_timeout_ms` | `null` | How long a change waits for the transaction of another session: what `silica.conf` says, or 5 seconds |
 | `has_stored_settings` | `true` | The session begins with what [ALTER ROLE and ALTER DATABASE](CONFIGURATION.md#the-statements) have stored |
 | `environ_map` | `null` | Finds `~/.config/silica/silica.conf`. Pass `init.environ_map` if the program wants it |
