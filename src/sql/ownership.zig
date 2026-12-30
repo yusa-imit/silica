@@ -67,7 +67,7 @@ fn placeOf(
         },
         // A file has only one, and it has any name that a client connects with.
         .database => return .{ .kind = .database, .name = privilege.own_name },
-        .function, .procedure, .routine => {
+        .function, .procedure, .aggregate, .routine => {
             const own = try routine.owned(db, arena, stmt) orelse return null;
             return .{ .kind = .function, .name = own };
         },

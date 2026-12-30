@@ -198,6 +198,8 @@ pub const AggFunc = enum {
     jsonb_object_agg_unique,
     json_object_agg_unique_strict,
     jsonb_object_agg_unique_strict,
+    /// One that a user has made with CREATE AGGREGATE.
+    own,
 
     /// What a function that makes a JSON document does with its values.
     pub const JsonRules = struct {
@@ -241,7 +243,7 @@ pub const AggFunc = enum {
             .regr_sxy,
             .string_agg,
             => 2,
-            .count_star, .percentile_cont, .percentile_disc, .mode, .grouping => null,
+            .count_star, .percentile_cont, .percentile_disc, .mode, .grouping, .own => null,
             else => if (self.jsonRules()) |rules| if (rules.is_object) 2 else 1 else 1,
         };
     }
@@ -487,6 +489,8 @@ pub const PlanNode = union(enum) {
 
     pub const AggregateExpr = struct {
         func: AggFunc,
+        /// The name in the catalog, if a user has made the function. It has the types of the call.
+        own_name: []const u8 = "",
         /// The arguments. The first is the value, for the regression functions Y.
         args: []const *const ast.Expr = &.{},
         distinct: bool = false,
@@ -1679,6 +1683,11 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
 });
 
 /// The aggregate with this name, in any case.
+/// The aggregate that a call in an expression means. Null if it is none.
+pub fn aggregateOf(call: *const @FieldType(ast.Expr, "function_call")) ?AggFunc {
+    return if (call.is_own_aggregate) .own else aggFuncFromName(call.name);
+}
+
 pub fn aggFuncFromName(name: []const u8) ?AggFunc {
     var buffer: [30]u8 = undefined;
     comptime std.debug.assert(agg_func_names.max_len <= buffer.len);

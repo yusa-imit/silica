@@ -13,6 +13,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
 const overload = @import("overload.zig");
+const own_aggregate = @import("own_aggregate.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
 const routine = @import("routine.zig");
@@ -85,6 +86,11 @@ pub fn execute(
     switch (stmt.action) {
         .rename => |name| try rename(db, arena, function, name),
         .change => |*change| {
+            if (function.aggregate != null) {
+                const own_name = schema.ownName(function.name);
+                const text = "\"{s}\" is an aggregate function";
+                return db.refuse("42809", "", text, .{overload.nameOf(own_name)});
+            }
             const has_kind = change.volatility != null or change.is_strict != null;
             if (function.is_procedure and has_kind) {
                 const text = "invalid attribute in procedure definition";
@@ -129,6 +135,14 @@ fn rename(
     }
     const new_name = overload.freeName(own, gpa, name) catch |err|
         return Database.catalogError(err);
+    for (try own_aggregate.callersOf(db, gpa, function.name)) |aggregate| {
+        var changed = aggregate.*;
+        const definition = &changed.aggregate.?;
+        for ([_]*[]const u8{ &definition.step, &definition.final }) |called| {
+            if (std.mem.eql(u8, called.*, function.name)) called.* = new_name;
+        }
+        own.storeFunction(&changed) catch |err| return Database.catalogError(err);
+    }
     own.renameFunction(function, new_name) catch |err| return Database.catalogError(err);
 }
 

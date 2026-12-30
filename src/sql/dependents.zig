@@ -358,7 +358,10 @@ pub const Dependents = struct {
 
         pub fn holds(self: Calls, expr: *const ast.Expr) ?bool {
             return switch (expr.*) {
-                .function_call => |*call| self.isIt(call.name, call.overload),
+                inline .function_call, .window_function => |*call| self.isIt(
+                    call.name,
+                    call.overload,
+                ),
                 else => null,
             };
         }

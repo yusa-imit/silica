@@ -28,7 +28,7 @@ pub fn execute(
         .table, .column, .view, .materialized_view, .index, .sequence => {
             return relation.comment(db, stmt);
         },
-        .function, .procedure, .routine => described: {
+        .function, .procedure, .aggregate, .routine => described: {
             const own = try routine.commented(db, arena.allocator(), stmt);
             break :described .{ .kind = .function, .name = own };
         },

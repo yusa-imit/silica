@@ -150,6 +150,7 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
             try add(arena, &texts, parameter.default_sql, owner);
             try addType(arena, &texts, parameter.type, owner);
         }
+        if (function.aggregate) |*own| try addType(arena, &texts, own.state, owner);
         switch (function.result.kind) {
             .value => |target| try addType(arena, &texts, target, owner),
             .row => |name| {

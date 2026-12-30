@@ -1142,7 +1142,8 @@ SELECT DISTINCT u FROM users u;
 - `ROW(u.*, 1)` and `VALUES (u.*)` take the columns one by one.
 - CHECK, generated columns and indexes take columns only, and not the row as a whole.
 
-The name of a table is the type of its rows, as if `CREATE TYPE` had made it with the columns that the table has now:
+The name of a table or a view is the type of its rows, as if `CREATE TYPE` had made it with the columns that there are
+now:
 
 ```sql
 SELECT (3, 'eve')::users;
@@ -1159,7 +1160,9 @@ SELECT u.full_name FROM users u;                         -- the same
 
 - `users[]` is an array of them, and `array_agg(u)` makes one. `unnest` gives a table again.
 - A row of another table does not fit, even if its columns are the same. `ROW(u.*)::people` makes one that does.
-- A column of a table, a field of a composite type and a domain cannot have such a type yet, and a view has none.
+- A column of a table, a field of a composite type and a domain cannot have such a type yet.
+- The query of a view cannot need the type of the view's own rows, as with `CREATE OR REPLACE VIEW` and a function that
+  takes them. PostgreSQL allows it.
 
 ### Hidden Columns
 
@@ -3411,7 +3414,7 @@ SELECT name, open_orders(id) FROM customers;
 
 #### Functions with Many Rows
 
-`RETURNS TABLE (...)` gives any number of rows with these columns, `RETURNS SETOF users` rows of a table, and
+`RETURNS TABLE (...)` gives any number of rows with these columns, `RETURNS SETOF users` rows of a table or a view, and
 `RETURNS SETOF text` single values. The function stands in FROM like a table, and can read the tables before it:
 
 ```sql
@@ -3575,6 +3578,42 @@ ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
 ```text
 DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name[(type, ...)], ... [CASCADE | RESTRICT];
 ```
+
+### CREATE AGGREGATE
+
+```text
+CREATE [OR REPLACE] AGGREGATE name({[parameter] type, ... | *}) (
+    SFUNC = function_name, STYPE = type
+    [, INITCOND = 'text']
+    [, FINALFUNC = function_name] [, FINALFUNC_EXTRA] [, FINALFUNC_MODIFY = {READ_ONLY | SHAREABLE | READ_WRITE}]
+);
+
+ALTER AGGREGATE name({type, ... | *}) {RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name};
+
+DROP AGGREGATE [IF EXISTS] name({type, ... | *}), ... [CASCADE | RESTRICT];
+```
+
+An aggregate that calls other functions. SFUNC gets the state so far and the arguments of a row, and gives the next
+state. STYPE is the type of the state, INITCOND the text of the first one, and FINALFUNC makes the result of the last
+one:
+
+```sql
+CREATE FUNCTION add_product(state NUMERIC, price NUMERIC, amount INTEGER) RETURNS NUMERIC
+LANGUAGE sql IMMUTABLE AS 'SELECT state + price * amount';
+
+CREATE AGGREGATE total_of(NUMERIC, INTEGER) (SFUNC = add_product, STYPE = NUMERIC, INITCOND = '0');
+
+SELECT total_of(price, amount) FROM (VALUES (2.5, 4), (10, 1)) AS lines (price, amount);
+```
+
+- It works wherever an aggregate does: with GROUP BY, DISTINCT, ORDER BY, FILTER and OVER.
+- Without INITCOND the first state is NULL. If SFUNC is STRICT, rows with a NULL are left out, and then the first value
+  is the first state.
+- The functions have to take the types as they are, as in PostgreSQL. The types can be `anyelement` and its like.
+- The functions behind the operators, such as `int4pl`, `float8larger`, `textcat` and `jsonb_concat`, can be an SFUNC.
+- FINALFUNC_EXTRA gives FINALFUNC a NULL for each argument, so that it can tell their types.
+- `COMBINEFUNC`, `SSPACE`, `PARALLEL`, `SORTOP` and the parts for moving frames are kept for a dump and change nothing.
+- Ordered-set aggregates and a state of the type `internal` are errors.
 
 ### CREATE PROCEDURE
 

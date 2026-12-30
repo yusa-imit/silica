@@ -383,16 +383,21 @@ const Check = struct {
         switch (stmt.*) {
             .create_function => |*create| {
                 try self.mayCreate(create.name);
-                try self.mayWriteIn(create.language);
+                if (create.aggregate == null) try self.mayWriteIn(create.language);
                 for (create.parameters) |*parameter| try self.mayUse(&parameter.type.modifier);
-                const kind: ast.RoutineKind = if (create.is_procedure) .procedure else .function;
+                const kind: ast.RoutineKind = if (create.aggregate != null)
+                    .aggregate
+                else if (create.is_procedure) .procedure else .function;
                 if (!create.or_replace) return;
                 try self.ownsFunction(kind, create.name, create.parameters);
             },
             .alter_function => |*alter| {
                 // As in PostgreSQL, also for a procedure.
                 const own = try self.findFunction(alter.kind, alter.name, alter.parameters);
-                if (own) |function| try self.owns(.function, "function", function.name);
+                if (own) |function| {
+                    const word = if (function.aggregate != null) "aggregate" else "function";
+                    try self.owns(.function, word, function.name);
+                }
                 if (alter.action == .rename) try self.mayCreate(alter.action.rename);
             },
             .drop_function => |*drop| {
@@ -495,10 +500,11 @@ const Check = struct {
                     .table, .view, .@"materialized view" => .table,
                 };
             },
-            .function, .procedure, .routine => {
+            .function, .procedure, .aggregate, .routine => {
                 const wanted: ast.RoutineKind = switch (alter.kind) {
                     .function => .function,
                     .procedure => .procedure,
+                    .aggregate => .aggregate,
                     else => .routine,
                 };
                 const own = try self.findFunction(wanted, name, alter.parameters) orelse return;
@@ -546,6 +552,7 @@ const Check = struct {
             .schema => try self.ownsSchema(name),
             .function => try self.ownsFunction(.function, name, comment.parameters),
             .procedure => try self.ownsFunction(.procedure, name, comment.parameters),
+            .aggregate => try self.ownsFunction(.aggregate, name, comment.parameters),
             .routine => try self.ownsFunction(.routine, name, comment.parameters),
             .type, .domain => try self.ownsType(name),
             .domain_constraint => try self.ownsType(comment.owner),

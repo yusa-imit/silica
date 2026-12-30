@@ -474,22 +474,17 @@ fn knownOf(
         .plain => |target| return knownAs(arena, target),
         .record => return .{ .record = null },
         .row => |name| {
-            const table = try db.openTable(name);
-            defer table.deinit(db.allocator);
-            const columns = try arena.alloc(typing.Column, table.columns.len);
-            for (columns, table.columns) |*to, *column| {
-                to.* = .{ .name = try arena.dupe(u8, column.name), .type = .ofColumn(column) };
-            }
-            return .{ .record = columns };
+            const row = try rowTypeOf(db, name) orelse return db.noTable(name);
+            return .{ .record = try function_rows.columnsOfType(arena, row) };
         },
         .column => |path| {
-            const table = try db.openTable(path.table);
-            defer table.deinit(db.allocator);
-            const place = table.columnIndex(path.name) orelse {
+            const row = try rowTypeOf(db, path.table) orelse return db.noTable(path.table);
+            for (row.fields) |*field| {
+                if (std.mem.eql(u8, field.name, path.name)) return knownAs(arena, field.type);
+            } else {
                 const text = "column \"{s}\" of relation \"{s}\" does not exist";
                 return db.refuse("42703", "", text, .{ path.name, schema.ownName(path.table) });
-            };
-            return knownAs(arena, .ofColumn(&table.columns[place]));
+            }
         },
     }
 }
@@ -841,7 +836,7 @@ const Run = struct {
         function: *const StoredFunction,
         rows: ?*function_rows.Rows,
     ) EngineError!void {
-        try access.checkExecute(db, function);
+        try access.checkCall(db, function);
         const outer_call = try db.enterFunction(function);
         errdefer db.leaveCall(outer_call);
         const compiled = db.functions.get(db, function, false) catch |err|

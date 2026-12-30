@@ -1681,6 +1681,7 @@ pub const Database = struct {
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
+        db.catalog.columnsOfView = &columnsOfOwnView;
         db.applySettings();
         return db;
     }
@@ -8655,6 +8656,37 @@ pub const Database = struct {
         self.path_setting = setting;
     }
 
+    /// See `Catalog.ColumnsOfView`.
+    fn columnsOfOwnView(
+        catalog: *Catalog,
+        arena: Allocator,
+        name: []const u8,
+    ) anyerror!?[]Composite.Field {
+        const self: *Database = @alignCast(@fieldParentPtr("catalog", catalog));
+        return self.fieldsOfView(arena, name);
+    }
+
+    pub fn fieldsOfView(
+        self: *Database,
+        arena: Allocator,
+        name: []const u8,
+    ) Allocator.Error!?[]Composite.Field {
+        var tree: AstArena = .init(self.allocator);
+        defer tree.deinit();
+        const columns = typing.columnsOfView(&tree, self.typeSource(), name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (columns.len == 0) return null;
+        const fields = try arena.alloc(Composite.Field, columns.len);
+        for (fields, columns) |*field, *column| {
+            const is_known = column.type.column_type != .untyped;
+            field.* = .{
+                .name = try arena.dupe(u8, column.name),
+                .type = if (is_known) column.type else .{ .column_type = .text },
+            };
+        }
+        return fields;
+    }
+
     fn useUser(self: *Database) Allocator.Error!void {
         const session = try self.keepUser(self.config.get("session_authorization").?);
         const chosen = self.config.get("role").?;
@@ -9348,6 +9380,7 @@ pub const Database = struct {
                     .index => "ALTER INDEX",
                     .function => "ALTER FUNCTION",
                     .procedure => "ALTER PROCEDURE",
+                    .aggregate => "ALTER AGGREGATE",
                     .routine => "ALTER ROUTINE",
                     .type => "ALTER TYPE",
                     .domain => "ALTER DOMAIN",
@@ -10092,6 +10125,7 @@ pub const Database = struct {
             return .function;
         var found: SchemaProvider.Found = .other_arguments;
         for (functions) |own| if (own.takesCount(count)) {
+            if (own.aggregate != null) return .aggregate;
             if (!own.is_procedure) return .function;
             found = .procedure;
         };

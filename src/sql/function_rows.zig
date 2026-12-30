@@ -59,7 +59,7 @@ pub fn columnsOf(
     }
 }
 
-/// The columns of a table, or of a composite type.
+/// The columns of a table, a view or a composite type.
 fn columnsOfTable(
     catalog: *Catalog,
     arena: Allocator,
@@ -68,17 +68,9 @@ fn columnsOfTable(
     const composite = catalog.findComposite(name) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
     if (composite) |own| return columnsOfType(arena, own);
-    const table = catalog.getTable(name) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TableNotFound => error.TableNotFound,
-        else => error.StorageError,
-    };
-    defer table.deinit(catalog.allocator);
-    const columns = try arena.alloc(typing.Column, table.columns.len);
-    for (columns, table.columns) |*to, *column| {
-        to.* = .{ .name = try arena.dupe(u8, column.name), .type = .ofColumn(column) };
-    }
-    return columns;
+    const row = catalog.findRowType(name) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+    return columnsOfType(arena, row orelse return error.TableNotFound);
 }
 
 pub fn columnsOfType(

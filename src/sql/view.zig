@@ -18,6 +18,7 @@ const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
+const routine = @import("routine.zig");
 const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
@@ -68,7 +69,14 @@ pub fn create(
         error.ViewAlreadyExists, error.TableAlreadyExists => db.tableExists(name),
         else => Database.catalogError(err),
     };
-    if (is_new) try default_privilege.apply(db, &.{ .kind = .table, .name = name });
+    if (is_new) return default_privilege.apply(db, &.{ .kind = .table, .name = name });
+    // Functions and other views can name the type of its rows, and its own query can call them.
+    db.catalog.has_typed_itself = false;
+    const row = db.catalog.findRowType(name) catch |err| return Database.catalogError(err);
+    // Views that only read each other in a circle are for the statement that reads them.
+    if (row != null or !db.catalog.has_typed_itself) return;
+    const text_of_cycle = "the query of view \"{s}\" needs the type of the view's own rows";
+    return db.refuse("0A000", "", text_of_cycle, .{schema.ownName(name)});
 }
 
 /// The columns of a view. The first ones get `names`.
@@ -207,9 +215,12 @@ fn rename(
 ) EngineError!void {
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
     try enum_type.checkTableName(db, new_name);
+    const functions: routine.Renaming = try .of(db, arena, old_name, new_name);
     const texts: view_text.Renaming = try .ofTable(db, arena, old_name, new_name);
     const rules: rule_text.Renaming = try .of(db, arena, &texts.change);
+    try enum_type.renameInTexts(db, arena, old_name, new_name, .without_views);
     db.catalog.renameView(old_name, new_name) catch |err| return Database.catalogError(err);
+    try functions.finish(new_name);
     try texts.finish();
     try rules.finish();
 }

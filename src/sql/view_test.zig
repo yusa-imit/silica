@@ -98,3 +98,17 @@ test "a dump has the views that nobody can read as comments" {
     try testing.expect(std.mem.find(u8, text.written(), wanted) != null);
     try testing.expect(std.mem.find(u8, text.written(), "COMMENT") == null);
 }
+
+test "a view cannot need the type of its own rows" {
+    var session: Session = try .init(&.{
+        "CREATE VIEW v AS SELECT 1 AS n",
+        "CREATE FUNCTION twice(r v) RETURNS INTEGER LANGUAGE sql AS 'SELECT r.n * 2'",
+    });
+    defer session.deinit();
+    const failure = try session.failureOf(
+        "CREATE OR REPLACE VIEW v AS SELECT twice(NULL::v) AS n",
+    );
+    const wanted = "the query of view \"v\" needs the type of the view's own rows";
+    try testing.expectEqualStrings(wanted, failure.message);
+    try session.expect("SELECT twice(v), n FROM v", "2|1");
+}

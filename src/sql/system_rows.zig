@@ -34,6 +34,7 @@ const polymorphic = @import("polymorphic.zig");
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
+const schema_mod = @import("schema.zig");
 const stored_setting = @import("stored_setting.zig");
 const Definition = @import("../config/manager.zig").Definition;
 const SettingShown = @import("../config/shown.zig").Shown;
@@ -120,8 +121,11 @@ const Rows = struct {
             },
             .pg_trigger => try self.addTriggers(),
             .pg_type => try self.addTypes(),
+            .pg_aggregate => for (self.snapshot.functions.values()) |*function| {
+                const own = &(function.info.aggregate orelse continue);
+                try self.addAggregate(function.number, function.info, own);
+            },
             // There are no such objects here.
-            .pg_aggregate,
             .pg_amop,
             .pg_amproc,
             .pg_cast,
@@ -1482,10 +1486,12 @@ const Rows = struct {
             .proname = function.own,
             .pronamespace = function.schema,
             .proowner = try self.ownerOf(.function, info.name),
-            .prolang = @as(u32, if (info.language == .plpgsql) plpgsql_language else sql_language),
+            .prolang = @as(u32, if (info.aggregate != null)
+                internal_language
+            else if (info.language == .plpgsql) plpgsql_language else sql_language),
             .procost = 100.0,
             .prorows = @as(f64, if (has_rows) 1000 else 0),
-            .prokind = if (info.is_procedure) "p" else "f",
+            .prokind = if (info.aggregate != null) "a" else if (info.is_procedure) "p" else "f",
             .prosecdef = info.is_definer,
             .proisstrict = info.is_strict,
             .proretset = has_rows,
@@ -1521,6 +1527,46 @@ const Rows = struct {
             .proconfig = if (info.path == null) null else try self.settingsOf(info),
             .proacl = try self.privilegesOf(.function, "", info.name),
         });
+    }
+
+    fn addAggregate(
+        self: *Rows,
+        number: u32,
+        function: *const StoredFunction,
+        aggregate: *const StoredFunction.Aggregate,
+    ) !void {
+        const combine = aggregate.option("combinefunc") orelse "";
+        const space = aggregate.option("sspace") orelse "";
+        try self.add(.pg_aggregate, .{
+            .aggfnoid = number,
+            .aggkind = "n",
+            .aggtransfn = self.functionNumber(aggregate.step, function.name),
+            .aggfinalfn = self.functionNumber(aggregate.final, function.name),
+            .aggcombinefn = self.functionNumber(combine, function.name),
+            .aggfinalextra = aggregate.has_extra,
+            .aggfinalmodify = aggregate.final_changes.letter(),
+            .aggmfinalmodify = "r",
+            .aggtranstype = self.snapshot.typeNumber(aggregate.state),
+            .aggtransspace = std.fmt.parseInt(i32, space, 10) catch 0,
+            .agginitval = aggregate.initial,
+        });
+    }
+
+    /// The number of a function by its name in the catalog, or by the one in a statement, which can
+    /// leave out the schema of the function `beside` it.
+    fn functionNumber(self: *Rows, name: []const u8, beside: []const u8) u32 {
+        if (name.len == 0) return 0;
+        for (self.snapshot.functions.values()) |*found| {
+            if (std.mem.eql(u8, found.info.name, name)) return found.number;
+        }
+        if (system_text.numberOfBuiltin(name)) |number| return number;
+        const wanted = schema_mod.split(name);
+        for (self.snapshot.functions.values()) |*found| {
+            const own = schema_mod.split(found.info.name);
+            if (!std.mem.eql(u8, own.own, wanted.own)) continue;
+            if (own.isIn(schema_mod.split(beside).schema)) return found.number;
+        }
+        return 0;
     }
 
     /// The settings of its own that a function has.

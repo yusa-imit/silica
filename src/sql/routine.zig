@@ -24,6 +24,7 @@ const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const overload = @import("overload.zig");
 const object_names = @import("object_names.zig");
+const own_aggregate = @import("own_aggregate.zig");
 const own_function = @import("own_function.zig");
 const polymorphic = @import("polymorphic.zig");
 const partition_trigger = @import("partition_trigger.zig");
@@ -46,15 +47,20 @@ pub fn execute(
     try db.checkWriteAllowed();
     switch (stmt.*) {
         .create_function => |*create| {
-            try createFunction(db, arena.allocator(), create);
-            const is_procedure = create.is_procedure;
-            return .{ .message = if (is_procedure) "CREATE PROCEDURE" else "CREATE FUNCTION" };
+            try createFunction(db, arena, create);
+            return .{ .message = if (create.aggregate != null)
+                "CREATE AGGREGATE"
+            else if (create.is_procedure)
+                "CREATE PROCEDURE"
+            else
+                "CREATE FUNCTION" };
         },
         .drop_function => |*drop| {
             try dropFunction(db, arena, drop);
             return .{ .message = switch (drop.kind) {
                 .function => "DROP FUNCTION",
                 .procedure => "DROP PROCEDURE",
+                .aggregate => "DROP AGGREGATE",
                 .routine => "DROP ROUTINE",
             } };
         },
@@ -63,6 +69,7 @@ pub fn execute(
             return .{ .message = switch (alter.kind) {
                 .function => "ALTER FUNCTION",
                 .procedure => "ALTER PROCEDURE",
+                .aggregate => "ALTER AGGREGATE",
                 .routine => "ALTER ROUTINE",
             } };
         },
@@ -86,10 +93,14 @@ pub fn execute(
 
 fn createFunction(
     db: *Database,
-    arena: Allocator,
+    tree: *ast.AstArena,
     stmt: *const ast.CreateFunctionStmt,
 ) EngineError!void {
-    const function: *const StoredFunction = try stored_function.ofStatement(arena, stmt);
+    const arena = tree.allocator();
+    const function: *const StoredFunction = if (stmt.aggregate != null)
+        try own_aggregate.define(db, tree, stmt)
+    else
+        try stored_function.ofStatement(arena, stmt);
     try checkNames(db, function.declared);
     const others = overload.all(&db.catalog, arena, stmt.name) catch |err|
         return Database.catalogError(err);
@@ -102,7 +113,9 @@ fn createFunction(
     }
     // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
     const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
-    try checkBody(db, arena, try stored_function.withExample(arena, function), is_checked);
+    if (stmt.aggregate == null) {
+        try checkBody(db, arena, try stored_function.withExample(arena, function), is_checked);
+    }
     const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
         return Database.catalogError(err);
     if (of_extension != null) return nameIsTaken(db, stmt.name);
@@ -194,6 +207,9 @@ pub const Renaming = struct {
     }
 
     fn hasType(function: *const StoredFunction, name: []const u8) bool {
+        if (function.aggregate) |*own| {
+            if (std.mem.eql(u8, own.state.modifier.typeName(), name)) return true;
+        }
         for (function.declared) |*parameter| {
             if (std.mem.eql(u8, parameter.type.modifier.typeName(), name)) return true;
         }
@@ -214,6 +230,7 @@ pub const Renaming = struct {
             for (@constCast(function.declared)) |*parameter| { // From `of`.
                 self.rename(&parameter.type.modifier, &renamed);
             }
+            if (function.aggregate) |*aggregate| self.rename(&aggregate.state.modifier, &renamed);
             switch (function.result.kind) {
                 .row => |*row| if (std.mem.eql(u8, row.*, self.old_name)) {
                     row.* = new_name;
@@ -261,9 +278,14 @@ fn checkReplaced(
     old: *const StoredFunction,
     new: *const StoredFunction,
 ) EngineError!void {
-    if (old.is_procedure != new.is_procedure) {
+    if (kindOf(old) != kindOf(new)) {
         const failed = db.refuse("42809", "", "cannot change routine kind", .{});
-        db.detail.explain("\"{s}\" is a {t}.", .{ schema.ownName(new.name), kindOf(old) });
+        const kind = switch (kindOf(old)) {
+            .aggregate => "an aggregate function",
+            .procedure => "a procedure",
+            .function, .routine => "a function",
+        };
+        db.detail.explain("\"{s}\" is {s}.", .{ schema.ownName(new.name), kind });
         return failed;
     }
     const gives_other = (old.result.kind == .nothing) != (new.result.kind == .nothing);
@@ -276,13 +298,18 @@ fn checkReplaced(
         const text = "cannot change name of input parameter \"{s}\"";
         break db.refuse("42P13", "", text, .{from.name});
     } else return;
-    const word = if (new.is_procedure) "PROCEDURE" else "FUNCTION";
+    const word = switch (kindOf(new)) {
+        .procedure => "PROCEDURE",
+        .aggregate => "AGGREGATE",
+        .function, .routine => "FUNCTION",
+    };
     const sign = try plpgsql.signOf(arena, new.name, new.parameters);
     db.detail.suggest("Use DROP {s} {s} first.", .{ word, sign });
     return failed;
 }
 
 fn kindOf(function: *const StoredFunction) ast.RoutineKind {
+    if (function.aggregate != null) return .aggregate;
     return if (function.is_procedure) .procedure else .function;
 }
 
@@ -319,11 +346,17 @@ pub fn dropFunction(
             .is_exact = own.is_exact,
         };
         const function = try wanted.find(db, gpa) orelse {
-            if (!stmt.if_exists) return wanted.refuse(db, gpa);
+            if (!stmt.if_exists or try wanted.isOtherKind(db, gpa)) return wanted.refuse(db, gpa);
             const args = .{ wanted.shownKind(), try wanted.sign(gpa) };
             try notice.skip(db, "00000", "{t} {s} does not exist", args);
             continue;
         };
+        if (stmt.kind == .function and function.aggregate != null) {
+            const text = "\"{s}\" is an aggregate function";
+            const failed = db.refuse("42809", "", text, .{schema.ownName(own.name)});
+            db.detail.suggest("Use DROP AGGREGATE to drop aggregate functions.", .{});
+            return failed;
+        }
         if (std.mem.findScalar(*const StoredFunction, functions.items, function) != null) continue;
         try functions.append(gpa, function);
         try names.append(gpa, function.name);
@@ -362,11 +395,23 @@ fn addUses(
         }
     }
     // Nothing calls it if there is a function of Silica with its name.
-    if (!executor.isBuiltin(name)) try others.addCallsOf(function.name, sign);
+    if (executor.isBuiltin(name)) return;
+    try others.addCallsOf(function.name, sign);
+    for (try own_aggregate.callersOf(db, arena, function.name)) |aggregate| {
+        try others.addText(.{ .function = aggregate.name }, sign);
+        // What calls the aggregate goes too.
+        const own_sign = try plpgsql.signOf(arena, aggregate.name, aggregate.arguments());
+        try others.addCallsOf(aggregate.name, own_sign);
+    }
 }
 
+/// As in PostgreSQL, an aggregate is a function too.
 fn isOfKind(function: *const StoredFunction, kind: ast.RoutineKind) bool {
-    return kind == .routine or kind == kindOf(function);
+    return switch (kind) {
+        .routine => true,
+        .function => !function.is_procedure,
+        .procedure, .aggregate => kind == kindOf(function),
+    };
 }
 
 /// The function that DROP or COMMENT ON names.
@@ -439,11 +484,20 @@ const Wanted = struct {
     }
 
     fn shownKind(self: *const Wanted) ast.RoutineKind {
-        return if (self.kind == .procedure) .procedure else .function;
+        return if (self.kind == .routine) .function else self.kind;
+    }
+
+    /// Whether the name is one of a function that is no aggregate, where an aggregate is wanted.
+    fn isOtherKind(self: *const Wanted, db: *Database, arena: Allocator) EngineError!bool {
+        if (self.kind != .aggregate) return false;
+        return try findNamed(db, arena, .routine, self.name, self.parameters) != null;
     }
 
     fn sign(self: *const Wanted, arena: Allocator) Allocator.Error![]const u8 {
         const types = try self.typesOf(arena, self.kind == .procedure);
+        if (self.kind == .aggregate and types.len == 0) {
+            return std.fmt.allocPrint(arena, "{s}(*)", .{schema.asked(self.name)});
+        }
         return plpgsql.signOf(arena, schema.asked(self.name), types);
     }
 
@@ -458,6 +512,18 @@ const Wanted = struct {
         for (targets, types) |*to, *own| to.* = own.type;
         const own_name = schema.asked(self.name);
         const wrong: call_failure.Call = .{ .name = own_name, .types = targets };
+        if (kind == .aggregate) {
+            if (try self.isOtherKind(db, arena)) {
+                const text = "function {f} is not an aggregate";
+                return db.refuse("42809", self.name, text, .{wrong});
+            }
+            if (types.len > 0) {
+                const text = "aggregate {f} does not exist";
+                return db.refuse("42883", self.name, text, .{wrong});
+            }
+            const text = "aggregate {s} does not exist";
+            return db.refuse("42883", self.name, text, .{try self.sign(arena)});
+        }
         const other: Wanted = .{
             .kind = if (kind == .function) .procedure else .function,
             .name = self.name,
@@ -479,6 +545,7 @@ pub fn commented(
     const kind: ast.RoutineKind = switch (stmt.kind) {
         .function => .function,
         .procedure => .procedure,
+        .aggregate => .aggregate,
         else => .routine,
     };
     return (try named(db, arena, kind, stmt.name, stmt.parameters)).name;
@@ -518,6 +585,7 @@ pub fn owned(
         .kind = switch (stmt.kind) {
             .function => .function,
             .procedure => .procedure,
+            .aggregate => .aggregate,
             else => .routine,
         },
         .name = stmt.name,

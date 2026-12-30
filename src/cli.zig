@@ -1345,7 +1345,9 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
             writer.print("Parsed: DROP DOMAIN {s}\n", .{d.names[0]}) catch {};
         },
         .create_function => |f| {
-            const kind = if (f.is_procedure) "PROCEDURE" else "FUNCTION";
+            const kind = if (f.aggregate != null)
+                "AGGREGATE"
+            else if (f.is_procedure) "PROCEDURE" else "FUNCTION";
             writer.print(
                 "Parsed: CREATE {s} {s} ({d} params)\n",
                 .{ kind, f.name, f.parameters.len },
@@ -1356,6 +1358,7 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
                 .function => "FUNCTION",
                 .procedure => "PROCEDURE",
                 .routine => "ROUTINE",
+                .aggregate => "AGGREGATE",
             };
             writer.print("Parsed: DROP {s} {s}\n", .{ kind, f.functions[0].name }) catch {};
         },

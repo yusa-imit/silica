@@ -985,8 +985,24 @@ pub const Catalog = struct {
     composites: std.StringHashMapUnmanaged(KnownComposite) = .empty,
     /// As `enumerations`, for the types that the rows of tables have.
     row_types: std.StringHashMapUnmanaged(*const Composite) = .empty,
+    /// Without it, the rows of a view have no type.
+    columnsOfView: ?*const ColumnsOfView = null,
+    /// The views whose rows get a type just now.
+    typed_views: ?*const TypedView = null,
+    /// Set once the text of such a view has asked for the type of the view's own rows.
+    has_typed_itself: bool = false,
     /// As `enumerations`.
     functions: std.StringHashMapUnmanaged(KnownFunction) = .empty,
+
+    /// Says what a view has, for which `typing.zig` needs the database. Null if its text does not
+    /// fit the tables.
+    pub const ColumnsOfView = fn (
+        self: *Catalog,
+        arena: Allocator,
+        name: []const u8,
+    ) anyerror!?[]Composite.Field;
+
+    const TypedView = struct { name: []const u8, outer: ?*const TypedView };
 
     const KnownType = struct { record: []const u8, enumeration: *const Enumeration };
     const KnownDomain = struct { record: []const u8, domain: *const Domain };
@@ -2365,17 +2381,44 @@ pub const Catalog = struct {
         return new;
     }
 
-    /// The type that the rows of a table have. Null if there is no such table. The result is valid
-    /// until `close`.
+    /// The type that the rows of a table or a view have. Null if there is none. The result is
+    /// valid until `close`.
     pub fn findRowType(self: *Catalog, name: []const u8) anyerror!?*const Composite {
         const table = self.getTable(name) catch |err|
-            return if (err == error.TableNotFound) null else err;
+            return if (err == error.TableNotFound) self.findRowTypeOfView(name) else err;
         defer table.deinit(self.allocator);
         const fields = try self.allocator.alloc(Composite.Field, table.columns.len);
         defer self.allocator.free(fields);
         for (fields, table.columns) |*field, *column| {
             field.* = .{ .name = column.name, .type = .ofColumn(column) };
         }
+        return try self.rowTypeOf(name, fields);
+    }
+
+    fn findRowTypeOfView(self: *Catalog, name: []const u8) anyerror!?*const Composite {
+        const columnsOfView = self.columnsOfView orelse return null;
+        if (!try self.viewExists(name)) return null;
+        // One whose text names this type has begun already.
+        var outer = self.typed_views;
+        while (outer) |view| : (outer = view.outer) {
+            if (!std.mem.eql(u8, view.name, name)) continue;
+            self.has_typed_itself = true;
+            return null;
+        }
+        const own: TypedView = .{ .name = name, .outer = self.typed_views };
+        self.typed_views = &own;
+        defer self.typed_views = own.outer;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const fields = try columnsOfView(self, arena.allocator(), name) orelse return null;
+        return try self.rowTypeOf(name, fields);
+    }
+
+    fn rowTypeOf(
+        self: *Catalog,
+        name: []const u8,
+        fields: []Composite.Field,
+    ) Allocator.Error!*const Composite {
         const known = self.row_types.get(name);
         if (known) |found| if (found.hasFields(fields)) return found;
         const arena = self.types_arena.allocator();
@@ -2535,6 +2578,10 @@ pub const Catalog = struct {
             // Which one of several a call means depends on more than its text.
             const name = functions.keys()[next];
             for (try overload.all(self, arena.allocator(), name)) |function| {
+                if (function.aggregate) |*own| for ([_][]const u8{ own.step, own.final }) |called| {
+                    const base = try arena.allocator().dupe(u8, overload.nameOf(called));
+                    try functions.put(arena.allocator(), base, {});
+                };
                 const text = function.body;
                 if (function.canWrite() and sequence_text.mayChangeRows(text)) {
                     effects.calls_writer = true;

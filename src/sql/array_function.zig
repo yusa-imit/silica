@@ -26,6 +26,7 @@ pub const functions = [_]Entry{
     .{ "array_cat", withNull(&.{ .array, .array }, 2, cat) },
     .{ "array_dims", strict(&.{.array}, 1, dims) },
     .{ "array_fill", withNull(&.{ .any, .array }, 2, fill) },
+    .{ "array_larger", strict(&.{ .array, .array }, 2, larger) },
     .{ "array_length", strict(&.{ .array, .integer }, 1, length) },
     .{ "array_lower", strict(&.{ .array, .integer }, 2, lower) },
     .{ "array_ndims", strict(&.{.array}, 1, ndims) },
@@ -36,6 +37,7 @@ pub const functions = [_]Entry{
     .{ "array_replace", withNull(&.{ .array, .element, .element }, 3, replace) },
     .{ "array_sample", strict(&.{ .array, .integer }, 2, random_function.sample) },
     .{ "array_shuffle", strict(&.{.array}, 1, random_function.shuffle) },
+    .{ "array_smaller", strict(&.{ .array, .array }, 2, smaller) },
     .{ "array_upper", strict(&.{ .array, .integer }, 2, length) },
     .{
         "arrayoverlap",
@@ -157,6 +159,16 @@ fn checkFlat(value: Value) Error!void {
 fn prepend(gpa: Allocator, values: []const Value) Error!Value {
     try checkFlat(values[1]);
     return joined(gpa, .{ .array = values[0..1] }, values[1]);
+}
+
+fn larger(gpa: Allocator, values: []const Value) Error!Value {
+    const place: usize = if (values[0].compare(values[1]) == .gt) 0 else 1;
+    return values[place].dupe(gpa);
+}
+
+fn smaller(gpa: Allocator, values: []const Value) Error!Value {
+    const place: usize = if (values[0].compare(values[1]) == .lt) 0 else 1;
+    return values[place].dupe(gpa);
 }
 
 fn cat(gpa: Allocator, values: []const Value) Error!Value {

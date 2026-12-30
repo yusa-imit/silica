@@ -216,10 +216,21 @@ pub const Snapshot = struct {
         };
         errdefer self.release();
         self.catalog = .open(self.arena.allocator(), db.pages);
+        self.catalog.columnsOfView = &columnsOfView;
         self.catalog.temporary = db.catalog.temporary;
         try self.read();
         db.system_snapshot = self.share();
         return self;
+    }
+
+    /// See `Catalog.ColumnsOfView`.
+    fn columnsOfView(
+        own: *Catalog,
+        arena: Allocator,
+        name: []const u8,
+    ) anyerror!?[]Composite.Field {
+        const self: *Snapshot = @alignCast(@fieldParentPtr("catalog", own));
+        return self.db.fieldsOfView(arena, name);
     }
 
     fn share(self: *Snapshot) *Snapshot {

@@ -1385,6 +1385,10 @@ pub const SubqueryEvaluator = struct {
         return @ptrCast(@alignCast(evaluator));
     }
 
+    pub fn database(self: *const SubqueryEvaluator) *@import("engine.zig").Database {
+        return @ptrCast(@alignCast(self.ptr));
+    }
+
     /// The value of a query, or NULL if it has no row.
     pub fn evalScalar(
         self: *const SubqueryEvaluator,
@@ -1421,7 +1425,7 @@ pub const SubqueryEvaluator = struct {
         value: Value,
         target: cast.Target,
     ) EvalError!Value {
-        const db: *@import("engine.zig").Database = @ptrCast(@alignCast(self.ptr));
+        const db = self.database();
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const own = try system_function.withNumbers(db, arena.allocator(), value, target);
@@ -2630,7 +2634,12 @@ fn unknownColumn(ref: *const ast.Name) EvalError {
     return reason.give(err, "42703", "column \"{s}\" does not exist", .{ref.name});
 }
 
-fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
+pub fn evalBinaryOp(
+    allocator: Allocator,
+    op: ast.BinaryOp,
+    left: Value,
+    right: Value,
+) EvalError!Value {
     return switch (op) {
         .@"and", .@"or" => {
             const a = try truthOf(allocator, .{ .value = left });

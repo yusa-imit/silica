@@ -21,6 +21,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const numeric = @import("numeric.zig");
+const OwnAggregate = @import("aggregate_step.zig").OwnAggregate;
 const rootOf = @import("numeric_function.zig").rootOf;
 const planner = @import("planner.zig");
 const range_mod = @import("range.zig");
@@ -35,7 +36,7 @@ const VectorSum = @import("vector_sum.zig").VectorSum;
 
 pub const Error = executor.EvalError;
 
-/// No function takes more values of a row.
+/// No function of Silica takes more values of a row.
 const args_max = 2;
 
 // ── Functions ───────────────────────
@@ -62,6 +63,8 @@ pub const Accumulator = struct {
     /// The keys of the object, if there can be no two of the same.
     keys: ?*json_function.Keys = null,
     vectors: ?*VectorSum = null,
+    /// What `func` runs if a user has made it. `best` is its state then.
+    own: ?*const OwnAggregate = null,
 
     pub fn deinit(self: *Accumulator) void {
         self.sum.deinit(self.gpa);
@@ -85,6 +88,7 @@ pub const Accumulator = struct {
 
     /// Take the arguments for one more row. The caller keeps them.
     pub fn add(self: *Accumulator, args: []const Value) Error!void {
+        if (self.own) |own| return self.takeStep(own, args);
         const reasons = reason.total();
         self.take(args) catch |err| {
             if (err != error.TypeError or reason.total() != reasons) return err;
@@ -92,6 +96,24 @@ pub const Accumulator = struct {
             for (operands[0..args.len], args) |*operand, arg| operand.* = .{ .value = arg };
             return call_failure.tell(err, self.gpa, @tagName(self.func), operands[0..args.len]);
         };
+    }
+
+    /// As PostgreSQL does it for a function with or without STRICT.
+    fn takeStep(self: *Accumulator, own: *const OwnAggregate, args: []const Value) Error!void {
+        const state = if (self.count == 0) own.initial else self.best;
+        if (own.is_strict) {
+            for (args) |arg| if (arg == .null_value) return;
+            if (state == .null_value) {
+                if (self.count > 0) return; // It stays NULL.
+                self.best = try args[0].dupe(self.gpa);
+                self.count = 1;
+                return;
+            }
+        }
+        const next = try own.next(self.gpa, state, args);
+        self.best.free(self.gpa);
+        self.best = next;
+        self.count += 1;
     }
 
     fn take(self: *Accumulator, args: []const Value) Error!void {
@@ -161,6 +183,7 @@ pub const Accumulator = struct {
             => self.points.add(try realOf(args[0]), try realOf(args[1])),
             // `computeOrderedSet` and `AggregateOp` have these.
             .percentile_cont, .percentile_disc, .mode, .grouping => unreachable,
+            .own => unreachable, // SAFETY: `takeStep` is for these.
             else => {
                 // SAFETY: the others make JSON documents.
                 const rules = self.func.jsonRules() orelse unreachable;
@@ -249,6 +272,9 @@ pub const Accumulator = struct {
     /// The value for what the function has taken. The caller owns it.
     pub fn result(self: *const Accumulator) Error!Value {
         const func = self.func;
+        if (self.own) |own| {
+            return own.finish(self.gpa, if (self.count == 0) own.initial else self.best);
+        }
         if (self.count == 0) return switch (func) {
             .count, .count_star, .regr_count => .{ .integer = 0 },
             else => .null_value,
@@ -528,7 +554,11 @@ pub fn addRow(
     row: *const Row,
 ) Error!void {
     if (!try evaluator.keeps(filter, row)) return;
-    assert(args.len <= args_max);
+    if (args.len > args_max) {
+        const values = try evaluator.evalAll(args, row);
+        defer sort_key.freeValues(evaluator.gpa, values);
+        return accumulator.add(values);
+    }
     // SAFETY: `look` writes those that it counts.
     var values: [args_max]Value = undefined;
     // SAFETY: the same.
@@ -804,6 +834,8 @@ pub const AggregateOp = struct {
     catalog: ?*Catalog = null,
     /// The names of the columns of the result. See `columns`.
     names: []const []const u8 = &.{},
+    /// What the functions of a user run, by the places of `aggregates`. Empty if there are none.
+    own: []const ?*const OwnAggregate = &.{},
     shared_names: SharedNames = .{},
     result_rows: std.ArrayList(Row) = .empty,
     index: usize = 0,
@@ -833,12 +865,15 @@ pub const AggregateOp = struct {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
+        // A group needs them.
+        try self.openOwn(arena, evaluator);
+        defer self.own = &.{};
         const groupings = try self.openGroupings(arena);
         defer for (groupings) |*grouping| for (grouping.groups.items) |group| {
             for (group.calls) |*call| call.accumulator.deinit();
         };
 
-        const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
         var glance: sort_key.Glance = .{
             .values = try arena.alloc(Value, self.group_by.len),
             .are_lent = try arena.alloc(bool, self.group_by.len),
@@ -864,6 +899,21 @@ pub const AggregateOp = struct {
             }
         }
         self.is_materialized = true;
+    }
+
+    fn openOwn(self: *AggregateOp, arena: Allocator, evaluator: Evaluator) ExecError!void {
+        const has_own = for (self.aggregates) |*expr| {
+            if (expr.func == .own) break true;
+        } else false;
+        if (!has_own) return;
+        const own = try arena.alloc(?*const OwnAggregate, self.aggregates.len);
+        for (own, self.aggregates) |*to, *expr| {
+            to.* = if (expr.func != .own)
+                null
+            else
+                try OwnAggregate.open(arena, evaluator, expr.own_name);
+        }
+        self.own = own;
     }
 
     fn openGroupings(self: *const AggregateOp, arena: Allocator) ExecError![]Grouping {
@@ -903,8 +953,9 @@ pub const AggregateOp = struct {
         const own_keys = try arena.alloc(Value, keys.len);
         for (own_keys, keys) |*to, from| to.* = try from.dupe(arena);
         const calls = try arena.alloc(Call, self.aggregates.len);
-        for (calls, self.aggregates) |*call, *expr| {
-            call.* = .{ .accumulator = .{ .gpa = self.allocator, .func = expr.func } };
+        for (calls, self.aggregates, 0..) |*call, *expr, i| {
+            const own = if (self.own.len > 0) self.own[i] else null;
+            call.* = .{ .accumulator = .{ .gpa = self.allocator, .func = expr.func, .own = own } };
         }
         const place = try grouping.places.getOrPut(arena, hash);
         const group = try arena.create(Group);

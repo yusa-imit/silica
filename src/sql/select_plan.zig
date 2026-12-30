@@ -738,7 +738,7 @@ const SelectPlan = struct {
         call: @FieldType(Expr, "function_call"),
         name: []const u8,
     ) PlanError!PlanNode.AggregateExpr {
-        const func = planner_mod.aggFuncFromName(call.name).?;
+        const func = planner_mod.aggregateOf(&call).?;
         if (func == .grouping) return self.groupingCall(call, name);
         if (call.args.len == 1 and isStar(call.args[0])) {
             // count(t.*) leaves out the rows that a LEFT JOIN has filled with NULL.
@@ -748,7 +748,8 @@ const SelectPlan = struct {
             }
             return .{ .func = .count_star, .alias = name, .filter = call.filter_clause };
         }
-        assert(call.args.len == func.argsLen().?); // The analyzer refuses others.
+        // The analyzer refuses others.
+        assert(func == .own or call.args.len == func.argsLen().?);
         for (call.args) |arg| if (isStar(arg)) return self.refuseStar(call.name);
         if (call.distinct) for (call.order_by) |item| {
             for (call.args) |arg| {
@@ -761,6 +762,7 @@ const SelectPlan = struct {
         };
         return .{
             .func = func,
+            .own_name = if (func == .own) call.overload.nameFor(call.name) else "",
             .args = call.args,
             .distinct = call.distinct,
             .order_by = call.order_by,
@@ -937,7 +939,7 @@ const SelectPlan = struct {
                 return select.keys.items[key].slot orelse select.keys.items[key].expr;
             }
             switch (from.*) {
-                .function_call => |call| if (planner_mod.aggFuncFromName(call.name) != null) {
+                .function_call => |*call| if (planner_mod.aggregateOf(call) != null) {
                     return select.addAggregate(from);
                 },
                 .ordered_set_agg => return select.addAggregate(from),
@@ -1064,6 +1066,7 @@ const SelectPlan = struct {
             const text = "DISTINCT is not implemented for window functions";
             return self.planner.refuse("0A000", call.name, text, .{});
         }
+        if (call.is_own_aggregate) return;
         const func = planner_mod.aggFuncFromName(call.name) orelse {
             // The analyzer has looked at the name and the arguments.
             if (call.filter_clause == null) return;
@@ -1437,7 +1440,7 @@ pub fn contains(call: Call, expr: *const Expr) bool {
         pub fn holds(context: @This(), inner: *const Expr) ?bool {
             const is_call = switch (inner.*) {
                 .function_call => |*function| switch (context.call) {
-                    .aggregate => planner_mod.aggFuncFromName(function.name) != null,
+                    .aggregate => planner_mod.aggregateOf(function) != null,
                     .set => set_function.isSet(function),
                     .window => false,
                 },

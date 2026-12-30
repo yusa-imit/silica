@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate.zig");
 const arithmetic = @import("arithmetic.zig");
 const Accumulator = aggregate.Accumulator;
+const OwnAggregate = @import("aggregate_step.zig").OwnAggregate;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -74,6 +75,11 @@ pub const WindowOp = struct {
 
     fn materialize(self: *WindowOp) ExecError!void {
         const gpa = self.allocator;
+        for (self.funcs) |func| {
+            const call = &func.window_function;
+            if (!call.is_own_aggregate) continue;
+            try OwnAggregate.checkWindow(self.catalog, call.overload.nameFor(call.name));
+        }
         const arena = self.store.arena.allocator();
         // All functions read the rows as they come in, without the results of the others.
         var input: ?Row = null;
@@ -253,24 +259,29 @@ fn computeFunction(
     results: []Value,
 ) Error!void {
     assert(members.len == results.len);
+    const own = if (call.is_own_aggregate)
+        try OwnAggregate.open(evaluator.gpa, evaluator, call.overload.nameFor(call.name))
+    else
+        null;
     var start: usize = 0;
     for (members, 0..) |member, i| {
         if (sort_key.equalAll(members[start].partition, member.partition)) continue;
-        try computePartition(evaluator, call, rows, members[start..i], results);
+        try computePartition(evaluator, call, own, rows, members[start..i], results);
         start = i;
     }
     if (start == members.len) return;
-    try computePartition(evaluator, call, rows, members[start..], results);
+    try computePartition(evaluator, call, own, rows, members[start..], results);
 }
 
 fn computePartition(
     evaluator: Evaluator,
     call: *const ast.WindowFunctionExpr,
+    own: ?*const OwnAggregate,
     rows: Rows,
     members: []const Member,
     results: []Value,
 ) Error!void {
-    const function = WindowFunc.fromName(call.name);
+    const function = if (own == null) WindowFunc.fromName(call.name) else null;
     if (function == .row_number) {
         for (members, 1..) |member, number| {
             results[member.place] = .{ .integer = @intCast(number) };
@@ -280,6 +291,7 @@ fn computePartition(
     var partition: Partition = .{
         .evaluator = evaluator,
         .call = call,
+        .own = own,
         .rows = rows,
         .members = members,
         .peers = try evaluator.gpa.alloc(Range, members.len),
@@ -304,6 +316,7 @@ const Range = struct {
 const Partition = struct {
     evaluator: Evaluator,
     call: *const ast.WindowFunctionExpr,
+    own: ?*const OwnAggregate,
     rows: Rows,
     members: []const Member,
     /// For each row the rows with the same key of ORDER BY.
@@ -428,18 +441,25 @@ const Partition = struct {
         const call = self.call;
         const is_count_star = call.args.len == 1 and call.args[0].* == .column_ref and
             std.mem.eql(u8, call.args[0].column_ref.name, "*");
-        const func = if (is_count_star) .count_star else planner.aggFuncFromName(call.name).?;
+        const func: planner.AggFunc = if (is_count_star)
+            .count_star
+        else if (call.is_own_aggregate)
+            .own
+        else
+            planner.aggFuncFromName(call.name).?;
         const args = if (is_count_star) &.{} else call.args;
         const has_exclusion = if (call.frame) |frame| frame.exclusion != .no_others else false;
 
-        var accumulator: Accumulator = .{ .gpa = self.evaluator.gpa, .func = func };
+        const gpa = self.evaluator.gpa;
+        const own = self.own;
+        var accumulator: Accumulator = .{ .gpa = gpa, .func = func, .own = own };
         var taken: Range = .{ .start = 0, .end = 0 };
         for (self.members, 0..) |member, i| {
             try interrupt.goOn();
             const frame = try self.frameOf(i);
             // A frame that only grows at its end keeps what the function has taken.
             if (has_exclusion or frame.start != taken.start or frame.end < taken.end) {
-                accumulator = .{ .gpa = self.evaluator.gpa, .func = func };
+                accumulator = .{ .gpa = gpa, .func = func, .own = own };
                 taken = .{ .start = frame.start, .end = frame.start };
             }
             for (taken.end..frame.end) |k| {
