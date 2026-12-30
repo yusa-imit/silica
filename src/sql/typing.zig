@@ -27,6 +27,8 @@ const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const hidden_column = @import("hidden_column.zig");
+const hstore = @import("hstore.zig");
+const hstore_function = @import("hstore_function.zig");
 const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
@@ -809,7 +811,7 @@ const SharedPlaces = struct {
                 if (system_function.find(call.name) != null) return true;
                 if (set_function.find(call.name)) |own| if (own.types.len > 0) return true;
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
-                if (vector_function.isFunction(call.name)) return true;
+                if (extension.isTyped(call.name)) return true;
             },
             .window_function => |call| {
                 if (takesDefault(call.name) or isSum(call.name) or call.is_open_json) return true;
@@ -928,6 +930,7 @@ const Shared = struct {
     const PartKind = union(enum) {
         elements,
         keys,
+        key,
         /// The names of all fields.
         field: []const u8,
     };
@@ -1206,6 +1209,10 @@ const Shared = struct {
                 .keys => {
                     const places = step.elements;
                     step.* = .{ .keys = places };
+                },
+                .key => {
+                    const places = step.elements;
+                    step.* = .{ .key = places };
                 },
                 .field => |names| step.field.names = names,
             };
@@ -2653,6 +2660,7 @@ const Typing = struct {
         if (set_function.documentType(name)) |document| self.giveParameter(args[0], document);
         // One of the user has types of its own, see `ownFunctionType`.
         const function = set_function.find(name) orelse return types;
+        if (function.takes_type) |target| try self.give(args[0], target);
         const count = @min(args.len, function.arguments.len);
         for (args[0..count], function.arguments[0..count]) |arg, wanted| {
             if (wanted.typeOfText(.untyped)) |target| self.giveParameter(arg, target);
@@ -2976,6 +2984,14 @@ const Typing = struct {
             }
             self.giveParameter(step, plain(.text));
         }
+    }
+
+    /// The only subscript of an `hstore`.
+    fn typeKey(self: *Typing, places: []const ast.ArrayPlace, scope: *const Scope) Error!void {
+        if (places.len != 1 or places[0].is_slice) return hstore.refuseSubscripts();
+        const key = places[0].last.?;
+        _ = try self.typeOf(key, scope); // Any value becomes a text here.
+        self.giveParameter(key, plain(.text));
     }
 
     /// The distances of a frame from the row. For ROWS and GROUPS they are numbers. For RANGE they
@@ -3813,6 +3829,10 @@ const Typing = struct {
                     try self.typeSteps(subscript.places, scope);
                     return plain(.jsonb);
                 }
+                if (hstore_function.isOwn(array)) {
+                    try self.typeKey(subscript.places, scope);
+                    return plain(.text);
+                }
                 const is_letter = isLetter(array, subscript.places);
                 if (!is_letter) try checkArray(array);
                 const has_slice = try self.typePlaces(subscript.places, scope);
@@ -3869,9 +3889,14 @@ const Typing = struct {
                 column = field.name;
                 target = own;
             },
-            .elements, .keys => |places| if (target.column_type == .jsonb) {
+            .elements, .keys, .key => |places| if (target.column_type == .jsonb) {
                 kind.* = .keys;
                 try self.typeSteps(places, scope);
+            } else if (hstore_function.isOwn(target)) {
+                kind.* = .key;
+                try self.typeKey(places, scope);
+                holder = .{ .column = column };
+                target = plain(.text);
             } else {
                 kind.* = .elements;
                 try checkArray(target);
@@ -4031,7 +4056,14 @@ const Typing = struct {
             return self.missingOperator(a, "||", b);
         }
         const sides: Sides = .{ .left = left, .right = right, .a = a, .b = b };
+        if (try self.hstoreType(.concat, &sides)) |own| return own;
         if (try self.vectorBeside(&sides)) |kind| return kind.target(0);
+        // Beside a text, any other value becomes one too.
+        for ([_]*const Expr{ left, right }, [_]Target{ a, b }) |side, own| {
+            const shared = self.shared orelse break;
+            if (own.column_type != .extended) continue;
+            try shared.exprs.put(shared.arena, side, plain(.text).toAst().?);
+        }
         self.noteMix(&.{ a, b, plain(.text) });
         const is_text = a.column_type != .blob and b.column_type != .blob;
         if (is_text) for ([_]Target{ a, b }) |own| self.noteStyle(own, plain(.text));
@@ -4111,6 +4143,7 @@ const Typing = struct {
             if (!isTyped(side)) continue;
             if (side.column_type != .extended) return null;
             const own = side.extendedKind() orelse return null;
+            if (!own.isVector()) return null;
             kind = if (kind) |other| own.beside(other) else own;
         }
         const own = kind orelse return null;
@@ -4118,7 +4151,28 @@ const Typing = struct {
         return own;
     }
 
-    /// The type of `a + b` and its like for vectors. Null for a comparison, and for other types.
+    /// The type of `h -> 'key'` and its like. Null if there is no such operator between the two, or
+    /// if none of them is an `hstore`.
+    fn hstoreType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
+        const operator = hstore_function.find(op, sides.a, sides.b) orelse return null;
+        try self.give(sides.left, operator.left);
+        try self.give(sides.right, operator.right);
+        return operator.result;
+    }
+
+    /// The type of an operator with a type of an extension at one side. Null for a comparison of
+    /// two that can be compared, and for other types.
+    fn extendedSignType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
+        const is_own = hstore_function.isOwn(sides.a) or hstore_function.isOwn(sides.b);
+        if (!is_own) return self.vectorSignType(op, sides);
+        if (op == .@"and" or op == .@"or") return null;
+        if (try self.hstoreType(op, sides)) |target| return target;
+        const is_equality = op == .equal or op == .not_equal;
+        if (is_equality and areComparable(sides.a, sides.b)) return null;
+        return self.missingOperator(sides.a, op.sign(), sides.b);
+    }
+
+    /// As `extendedSignType`, for vectors.
     fn vectorSignType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
         if (sides.a.column_type != .extended and sides.b.column_type != .extended) return null;
         switch (op) {
@@ -4135,7 +4189,8 @@ const Typing = struct {
                 const left = sides.a.extendedKind() orelse return null;
                 const right = sides.b.extendedKind() orelse return null;
                 const shared = self.shared orelse return null;
-                const target = left.beside(right).target(0).toAst().?;
+                const beside = left.beside(right) orelse return null;
+                const target = beside.target(0).toAst().?;
                 if (left == right) return null;
                 for ([_]*const Expr{ sides.left, sides.right }) |side| {
                     try shared.exprs.put(shared.arena, side, target);
@@ -4320,7 +4375,7 @@ const Typing = struct {
             const own = try self.trigramType(expr, "similarity_op", &sides, true);
             if (own) |target| return target;
         }
-        if (try self.vectorSignType(op, &sides)) |target| return target;
+        if (try self.extendedSignType(op, &sides)) |target| return target;
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
@@ -4485,11 +4540,12 @@ const Typing = struct {
         const call = &expr.function_call;
         const types = try self.typesOf(call.args, scope);
         if (types.len < 2) return untyped; // The analyzer has refused it.
-        const wanted = plain(if (function.is_jsonb) .jsonb else .json);
-        self.giveParameter(call.args[1], wanted);
+        const wanted = function.source();
+        try self.give(call.args[1], wanted);
         const name = call.written orelse call.name;
         const own = if (call.row_type) |known| known.target() else types[0];
-        if (isTyped(types[1]) and types[1].column_type != wanted.column_type) {
+        const is_other = types[1].column_type != wanted.column_type or types[1].isOtherOwn(wanted);
+        if (isTyped(types[1]) and is_other) {
             return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
         }
         if (own.column_type != .record) {
@@ -4723,6 +4779,7 @@ const Typing = struct {
             if (i == function.arguments.len) break;
             if (own.column_type != .extended) continue;
             const found = own.extendedKind() orelse continue;
+            if (!found.isVector()) continue;
             kind = if (kind) |other| found.beside(other) else found;
         }
         const either = (kind orelse extended.Kind.vector).target(0);

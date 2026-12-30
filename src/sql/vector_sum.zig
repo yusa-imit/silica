@@ -4,8 +4,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const extended = @import("extended.zig");
-const Kind = extended.Kind;
 const vector = @import("vector.zig");
+const Kind = vector.Kind;
 const Error = vector.Error;
 
 pub const VectorSum = struct {

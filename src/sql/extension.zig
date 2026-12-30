@@ -18,6 +18,7 @@ const dump = @import("dump.zig");
 const enum_type = @import("enum_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const extended = @import("extended.zig");
+const hstore = @import("hstore_function.zig");
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
 const privilege = @import("privilege.zig");
@@ -44,6 +45,7 @@ pub const Extension = struct {
     /// Whether each database has it from the start.
     is_given: bool = false,
     functions: []const Entry = &.{},
+    row_functions: []const RowFunction = &.{},
     views: []const View = &.{},
     types: []const Type = &.{},
 };
@@ -62,6 +64,15 @@ pub const Type = struct {
 const View = struct { name: []const u8, query: []const u8 };
 
 pub const Entry = struct { []const u8, Function };
+
+/// One that gives rows, or one of a type of rows, which the parser has to know.
+pub const RowFunction = struct {
+    name: []const u8,
+    /// Its name behind the parser, which nobody can write.
+    own: []const u8,
+    /// How DROP EXTENSION calls it.
+    sign: []const u8,
+};
 
 /// In the order of their names.
 pub const all = [_]Extension{
@@ -83,6 +94,14 @@ pub const all = [_]Extension{
         .version = "1.6",
         .description = "data type for case-insensitive character strings",
         .types = &.{.{ .name = "citext", .type = .{ .data_type = .type_citext } }},
+    },
+    .{
+        .name = hstore.name,
+        .version = "1.8",
+        .description = "data type for storing sets of (key, value) pairs",
+        .functions = &hstore.functions,
+        .row_functions = &hstore.row_functions,
+        .types = &.{.of(.hstore)},
     },
     .{
         .name = "pgcrypto",
@@ -291,6 +310,50 @@ pub fn functionNamed(full: []const u8) ?*const Function {
     return (places.get(schema.split(full).own) orelse return null).function;
 }
 
+/// Whether the database has an extension with this function.
+pub fn hasFunction(catalog: *Catalog, full: []const u8) !bool {
+    return try findFunction(catalog, full) != null or try findRowFunction(catalog, full) != null;
+}
+
+fn findRowFunction(catalog: *Catalog, full: []const u8) !?*const RowFunction {
+    const name = schema.split(full);
+    const extension, const function = rowFunctionNamed(name.own) orelse return null;
+    const gpa = catalog.allocator;
+    const entry = try catalog.getEntry(gpa, .extension, extension.name) orelse return null;
+    defer gpa.free(entry);
+    return if (name.isIn(schemaIn(entry))) function else null;
+}
+
+fn rowFunctionNamed(name: []const u8) ?struct { *const Extension, *const RowFunction } {
+    for (&all) |*extension| for (extension.row_functions) |*function| {
+        if (std.ascii.eqlIgnoreCase(function.name, name)) return .{ extension, function };
+    };
+    return null;
+}
+
+/// What the parser calls a function with this name: the name itself, or that of a `RowFunction` if
+/// the database has its extension.
+pub fn nameInParser(parser: *Parser, full: []const u8) Parser.Error![]const u8 {
+    if (rowFunctionNamed(schema.ownName(full)) == null) return full;
+    const catalog = parser.catalog orelse {
+        // The statement is read again with it.
+        parser.names_own_type = true;
+        return full;
+    };
+    const found = findRowFunction(catalog, full) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else full;
+    return if (found) |function| function.own else full;
+}
+
+/// Whether `typing.zig` has to look at the calls of a function: its arguments have a type of an
+/// extension.
+pub fn isTyped(name: []const u8) bool {
+    const place = places.get(schema.ownName(name)) orelse return false;
+    return for (place.function.arguments) |*argument| {
+        if (argument.column_type == .extended) break true;
+    } else place.function.result.column_type == .extended;
+}
+
 /// The schema of an extension that the database has, or null. The caller owns it.
 pub fn schemaNamed(catalog: *Catalog, gpa: Allocator, name: []const u8) !?[]const u8 {
     const entry = try catalog.getEntry(catalog.allocator, .extension, name) orelse return null;
@@ -475,6 +538,14 @@ fn checkNames(
         const why = "function \"{s}\" already exists with same argument types";
         return db.refuse("42723", entry[0], why, .{entry[0]});
     }
+    for (extension.row_functions) |*function| {
+        const name = try schema.join(arena, wanted, function.name);
+        const has_own = db.catalog.functionExists(name) catch |err|
+            return Database.catalogError(err);
+        if (!has_own) continue;
+        const why = "function \"{s}\" already exists with same argument types";
+        return db.refuse("42723", function.name, why, .{function.name});
+    }
     for (extension.types) |*own| {
         const name = try schema.join(arena, wanted, own.name);
         if (!try enum_type.exists(db, name)) continue;
@@ -490,8 +561,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has btree_gin, btree_gist, citext, pg_stat_statements, pg_trgm, " ++
-            "pgcrypto, unaccent, uuid-ossp and vector, and PL/pgSQL without one.";
+        const others = "Silica has btree_gin, btree_gist, citext, hstore, pg_stat_statements, " ++
+            "pg_trgm, pgcrypto, unaccent, uuid-ossp and vector, and PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };
@@ -588,6 +659,9 @@ fn addDependents(
     for (extension.functions) |*entry| {
         const name = try schema.join(gpa, own_schema, entry[0]);
         try others.addCallsOf(name, try signOf(gpa, entry));
+    }
+    for (extension.row_functions) |*function| {
+        try others.addCallsOf(function.own, function.sign);
     }
     for (extension.types) |*own| try others.addOfType(own.name);
 }

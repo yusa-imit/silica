@@ -228,7 +228,7 @@ pub const Printer = struct {
                 try self.write(change.whole);
                 for (change.steps) |step| switch (step) {
                     .field => |*field| try out.print(".{s}", .{field.name}),
-                    .elements, .keys => |places| try self.arrayPlaces(places),
+                    .elements, .keys, .key => |places| try self.arrayPlaces(places),
                 };
                 try out.writeAll(" := ");
                 try self.write(change.value);

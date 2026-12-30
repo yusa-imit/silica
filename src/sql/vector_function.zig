@@ -13,12 +13,12 @@ const Database = @import("engine.zig").Database;
 const EvalError = @import("executor.zig").EvalError;
 const extended = @import("extended.zig");
 const extension = @import("extension.zig");
-const Kind = extended.Kind;
 const system_function = @import("system_function.zig");
 const fixed = system_function.fixed;
 const Function = system_function.Function;
 const Value = @import("executor.zig").Value;
 const vector = @import("vector.zig");
+const Kind = vector.Kind;
 const Measure = vector.Measure;
 const Operation = vector.Operation;
 
@@ -28,8 +28,8 @@ const Run = *const fn (*Database, Allocator, []const Value) EvalError!Value;
 
 const real: Target = .{ .column_type = .real };
 const integer: Target = .{ .column_type = .integer, .modifier = .{ .precision = 4 } };
-const of_vector: Target = Kind.vector.target(0);
-const of_halfvec: Target = Kind.halfvec.target(0);
+const of_vector: Target = extended.Kind.vector.target(0);
+const of_halfvec: Target = extended.Kind.halfvec.target(0);
 /// One of the two, the same for all arguments and the result.
 const either: Target = .{ .column_type = .extended };
 
@@ -61,12 +61,6 @@ pub const functions = [_]extension.Entry{
     .{ "vector_spherical_distance", ofOne(.spherical, of_vector) },
     .{ "vector_sub", changed(.subtract, of_vector) },
 };
-
-pub fn isFunction(own_name: []const u8) bool {
-    return for (&functions) |*entry| {
-        if (std.ascii.eqlIgnoreCase(entry[0], own_name)) break true;
-    } else false;
-}
 
 // ── Functions ────────────────────────
 
@@ -186,7 +180,7 @@ pub fn signOfFunction(function: []const u8) ?[]const u8 {
 }
 
 /// The function for the distance between two of a type.
-pub fn distanceOf(sign: []const u8, kind: Kind) []const u8 {
+pub fn distanceOf(sign: []const u8, kind: extended.Kind) []const u8 {
     return for (&signs) |*own| {
         if (std.mem.eql(u8, own[0], sign)) break if (kind == .vector) own[1] else own[2];
     } else unreachable; // SAFETY: the caller has it from the list.
@@ -202,7 +196,7 @@ pub fn isBeside(left: Value, right: Value) bool {
 /// text is one of the statement. The caller owns the result.
 pub fn apply(gpa: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!?Value {
     for ([_]Value{ left, right }) |side| if (side != .extended and side != .text) return null;
-    const kind = Kind.ofValues(&.{ left, right });
+    const kind = extended.Kind.ofValues(&.{ left, right });
     const a = try cast.cast(gpa, left, kind.target(0), .assignment);
     defer a.free(gpa);
     const b = try cast.cast(gpa, right, kind.target(0), .assignment);

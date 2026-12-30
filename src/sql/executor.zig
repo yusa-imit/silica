@@ -40,6 +40,8 @@ const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const hidden_column = @import("hidden_column.zig");
+const hstore = @import("hstore.zig");
+const hstore_function = @import("hstore_function.zig");
 const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
@@ -1687,6 +1689,10 @@ noinline fn evalOperands(
             return network_function.apply(gpa, sign, left.value, right.value);
         }
     }
+    if (hstore_function.isBeside(left.value, right.value)) {
+        return try hstore_function.apply(gpa, op, left.value, right.value) orelse
+            missingOperator(op, left.value, right.value);
+    }
     if (vector_function.isBeside(left.value, right.value)) {
         if (try vector_function.apply(gpa, op, left.value, right.value)) |value| return value;
     }
@@ -1723,6 +1729,10 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
         .array, .blob, .jsonb, .tsvector, .tsquery => break true,
         else => {},
     } else false;
+    if (hstore_function.isBeside(left.value, right.value)) {
+        const own = try hstore_function.apply(gpa, .concat, left.value, right.value);
+        if (own) |value| return value;
+    }
     if (vector_function.isBeside(left.value, right.value)) {
         const own = try vector_function.apply(gpa, .concat, left.value, right.value);
         if (own) |value| return value;
@@ -2411,6 +2421,12 @@ noinline fn evalSubscript(
         defer (Value{ .array = steps }).free(gpa);
         return json_part.get(gpa, array.jsonb, steps);
     }
+    if (array == .extended and extended.Kind.ofValue(array.extended) == .hstore) {
+        const key = try evalKey(io, gpa, exprs, row, catalog) orelse return .null_value;
+        defer gpa.free(key);
+        const found = hstore.Pairs.of(array.extended).valueOf(key) orelse return .null_value;
+        return .{ .text = try gpa.dupe(u8, found) };
+    }
     const refused: EvalError = EvalError.TypeError;
     if (array != .array) return cast_failure.noSubscripts(refused, array);
     var buffer: [array_part.dimensions_max]array_part.Place = undefined;
@@ -2440,6 +2456,21 @@ fn evalPlaces(
         place.* = .{ .first = numbers[0], .last = numbers[1], .is_slice = expr.is_slice };
     }
     return if (has_null) null else buffer[0..exprs.len];
+}
+
+/// The key of a subscript of an `hstore`, or null if it is NULL. The caller owns it.
+fn evalKey(
+    io: Io,
+    gpa: Allocator,
+    exprs: []const ast.ArrayPlace,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!?[]const u8 {
+    if (exprs.len != 1 or exprs[0].is_slice) return hstore.refuseSubscripts();
+    const key = try evalExpr(io, gpa, exprs[0].last.?, row, catalog);
+    defer key.free(gpa);
+    if (key == .null_value) return null;
+    return (try cast.cast(gpa, key, .{ .column_type = .text }, .assignment)).text;
 }
 
 /// The keys and the places for a part of a JSONB. The caller owns them.
@@ -2488,11 +2519,16 @@ noinline fn evalPartChange(
             };
         } },
         .keys => |exprs| .{ .keys = try evalSteps(io, arena, exprs, row, catalog) },
+        .key => |exprs| .{ .key = try evalKey(io, arena, exprs, row, catalog) orelse {
+            const text = "hstore subscript in assignment must not be null";
+            return reason.give(@as(EvalError, EvalError.InvalidValue), "22004", text, .{});
+        } },
     };
     const value = try evalExpr(io, arena, change.value, row, catalog);
     const target: ?cast.Target = switch (steps[steps.len - 1]) {
         .field => null,
         .keys => .{ .column_type = .jsonb },
+        .key => .{ .column_type = .text },
         // The column knows the type of the elements, and gives it to all of them later.
         .elements => |places| if (value == .text and array_part.hasSlice(places))
             .{ .column_type = .array, .modifier = .{ .element = .text } }
@@ -3086,6 +3122,7 @@ const special_functions = std.StaticStringMapWithEql(
     .{ "json_populate_recordset of", .{ 2, 3 } },
     .{ "jsonb_populate_record", .{ 2, 2 } },
     .{ "jsonb_populate_recordset of", .{ 2, 2 } },
+    .{ "populate_record of hstore", .{ 2, 2 } },
     .{ "least", .{ 1, any_count } },
     .{ "localtimestamp", .{ 0, 1 } },
     .{ "now", .{ 0, 0 } },

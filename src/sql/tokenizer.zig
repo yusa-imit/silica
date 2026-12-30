@@ -252,6 +252,7 @@ pub const TokenType = enum {
     /// One that `range_function.signAt` finds.
     range_operator, // -|-
     path_exists, // @?
+    fields_from, // #=
     query_not, // !!
 
     // Punctuation
@@ -894,6 +895,10 @@ pub const Tokenizer = struct {
                         '-' => {
                             self.pos += 1;
                             return .{ .type = .json_delete_path, .start = start, .len = 2 };
+                        },
+                        '=' => {
+                            self.pos += 1;
+                            return .{ .type = .fields_from, .start = start, .len = 2 };
                         },
                         else => {},
                     }

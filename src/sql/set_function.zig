@@ -17,6 +17,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const OperatorChain = engine.OperatorChain;
 const executor = @import("executor.zig");
+const hstore_function = @import("hstore_function.zig");
 const input_check = @import("input_check.zig");
 const EvalError = executor.EvalError;
 const ExecError = executor.ExecError;
@@ -47,12 +48,15 @@ pub const Function = struct {
     rows: ?Rows = null,
     /// What `rows` takes, if it does not look itself.
     arguments: []const Argument = &.{},
+    /// The type of the only argument, if that is one of an extension.
+    takes_type: ?Target = null,
     /// Whether the statement says which columns it has: `AS t (id INTEGER, name TEXT)`.
     needs_columns: bool = false,
     stands_for: StandsFor = .itself,
 
     /// Gets the arguments, and an arena for the values.
-    const Rows = *const fn (*Database, Allocator, []const Value) EvalError![]const []const Value;
+    pub const Rows =
+        *const fn (*Database, Allocator, []const Value) EvalError![]const []const Value;
 
     const pairs: Function = .{ .columns = &.{ "key", "value" } };
     const elements: Function = .{ .columns = &.{"value"} };
@@ -75,6 +79,7 @@ pub const Function = struct {
 
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
     .{ "aclexplode", privilege_function.explode },
+    .{ "each of hstore", hstore_function.each_function },
     .{ "generate_series", Function{ .args_min = 2, .args_max = 4 } },
     .{ "generate_subscripts", Function{
         .args_min = 2,
@@ -123,11 +128,13 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         .args_max = 3,
         .stands_for = .{ .elements_of = "regexp_split_to_array" },
     } },
+    .{ "skeys of hstore", hstore_function.keys_function },
     .{ "string_to_table", Function{
         .args_min = 2,
         .args_max = 3,
         .stands_for = .{ .elements_of = "string_to_array" },
     } },
+    .{ "svals of hstore", hstore_function.values_function },
     .{ "unnest", Function{} },
 });
 
@@ -259,6 +266,11 @@ pub fn rowsOf(
         const value = executor.evalExpr(db.io, arena, expr, row, &db.catalog) catch |err|
             return engine.evalError(err);
         argument.* = value.plain();
+    }
+    if (function.takes_type) |target| {
+        if (arguments[0] == .null_value) return &.{};
+        arguments[0] = cast.cast(arena, arguments[0], target, .assignment) catch |err|
+            return engine.evalError(err);
     }
     for (function.arguments[0..@min(arguments.len, function.arguments.len)], 0..) |wanted, i| {
         const own = arguments[i];

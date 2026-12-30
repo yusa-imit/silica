@@ -15,10 +15,10 @@ fn usesList(session: *Session, sql: []const u8) !bool {
     return operators.gin_index_scan != null;
 }
 
-/// A condition for a column of `t (id, tenant, name, tags, doc)`.
+/// A condition for a column of `t (id, tenant, name, tags, doc, pairs)`.
 fn writePart(random: std.Random, writer: *std.Io.Writer) !void {
     const number = random.uintLessThan(u8, 6);
-    switch (random.uintLessThan(u8, 9)) {
+    switch (random.uintLessThan(u8, 16)) {
         0 => try writer.print("tenant = {d}", .{number}),
         1 => try writer.print("tenant IN ({d}, {d}, NULL)", .{ number, number + 2 }),
         2 => try writer.print("name LIKE '%me {d}%'", .{number}),
@@ -28,6 +28,13 @@ fn writePart(random: std.Random, writer: *std.Io.Writer) !void {
         6 => try writer.print("doc @> '{{\"a\": {d}}}'", .{number}),
         7 => try writer.print("lower(name) = 'name {d}'", .{number}),
         8 => try writer.print("'t{d}' = ANY (tags)", .{number}),
+        9 => try writer.print("doc ? 'k{d}'", .{number}),
+        10 => try writer.print("doc ?| ARRAY['k{d}', NULL, 'k{d}']", .{ number, number / 2 }),
+        11 => try writer.print("doc ?& ARRAY['k{d}', 'a']", .{number}),
+        12 => try writer.print("pairs ? 'k{d}'", .{number}),
+        13 => try writer.print("pairs ?| ARRAY['k{d}', NULL, 'k{d}']", .{ number, number / 2 }),
+        14 => try writer.print("pairs ?& ARRAY['k{d}', 'k{d}']", .{ number, number / 2 }),
+        15 => try writer.print("pairs @> 'k{d}=>{d}'", .{ number, number % 2 }),
         else => unreachable,
     }
 }
@@ -43,13 +50,19 @@ fn writeCondition(random: std.Random, writer: *std.Io.Writer) !void {
 test "an index with lists of several columns finds the rows of the condition" {
     var session: Session = try .init(&.{
         "CREATE EXTENSION pg_trgm",
-        "CREATE TABLE t (id INTEGER, tenant INTEGER, name TEXT, tags TEXT[], doc JSONB)",
+        "CREATE EXTENSION hstore",
+        "CREATE TABLE t (id INTEGER, tenant INTEGER, name TEXT, tags TEXT[], doc JSONB, " ++
+            "pairs HSTORE)",
         "INSERT INTO t SELECT i, i % 7, 'name ' || i % 50, " ++
-            "ARRAY['t' || i % 6, 't' || i % 5], jsonb_build_object('a', i % 9) " ++
+            "ARRAY['t' || i % 6, 't' || i % 5], " ++
+            "jsonb_build_object('a', i % 9, 'k' || i % 11, 1), " ++
+            "hstore('k' || i % 8, (i % 2)::text) || hstore('k' || i % 3, NULL) " ++
             "FROM generate_series(1, 400) AS i",
-        "INSERT INTO t VALUES (401, 3, NULL, NULL, NULL), (402, NULL, 'name 3', '{}', '{}'), " ++
-            "(403, NULL, NULL, NULL, NULL), (404, NULL, NULL, '{t3}', NULL)",
-        "CREATE INDEX several ON t USING gin (tenant, name gin_trgm_ops, tags, doc, lower(name))",
+        "INSERT INTO t VALUES (401, 3, NULL, NULL, '[\"k1\", [\"k2\"], {\"k3\": 1}]', ''), " ++
+            "(402, NULL, 'name 3', '{}', '{}', NULL), (403, NULL, NULL, NULL, NULL, NULL), " ++
+            "(404, NULL, NULL, '{t3}', '\"k4\"', 'k4=>0')",
+        "CREATE INDEX several ON t USING gin " ++
+            "(tenant, name gin_trgm_ops, tags, doc, lower(name), pairs)",
         "CREATE TABLE plain AS SELECT * FROM t",
     });
     defer session.deinit();
@@ -57,11 +70,11 @@ test "an index with lists of several columns finds the rows of the condition" {
     const random = random_state.random();
 
     var used_count: u32 = 0;
-    for (0..150) |i| {
+    for (0..250) |i| {
         if (i % 25 == 24) for ([_][]const u8{ "t", "plain" }) |table| {
             var buffer: [200]u8 = undefined;
             const change = "UPDATE {s} SET tenant = tenant + 1, tags = tags[2:2], " ++
-                "name = 'Name 7' WHERE id % 40 = {d}";
+                "pairs = pairs - 'k1'::text || 'k5=>1', name = 'Name 7' WHERE id % 40 = {d}";
             try session.run(try std.fmt.bufPrint(&buffer, change, .{ table, i % 40 }));
             const removal = "DELETE FROM {s} WHERE id % 45 = {d}";
             try session.run(try std.fmt.bufPrint(&buffer, removal, .{ table, i % 45 }));

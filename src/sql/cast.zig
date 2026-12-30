@@ -13,6 +13,7 @@ const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
 const extended = @import("extended.zig");
+const hstore = @import("hstore.zig");
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const infinity = @import("infinity.zig");
@@ -178,6 +179,11 @@ pub const Target = struct {
         return .of(target.modifier.precision);
     }
 
+    /// Whether it is a `vector` or its like.
+    fn isOfNumbers(target: Target) bool {
+        return (target.extendedKind() orelse return false).isVector();
+    }
+
     /// The name of the type if an extension has brought it, or if it is an array of one. Null for
     /// other types.
     pub fn nameInExtension(target: Target) ?[]const u8 {
@@ -242,6 +248,7 @@ pub const Target = struct {
     /// The type of a value, for a text that is compared with it. A label does not say which enum
     /// it is one of.
     pub fn ofValue(value: Value) Target {
+        if (value == .extended) return extended.Kind.ofValue(value.extended).target(0);
         if (value != .array) return .{ .column_type = typeOf(value) };
         const element_type = elementTypeOf(value.array);
         return .{ .column_type = .array, .modifier = .{ .element = element_type } };
@@ -352,10 +359,12 @@ pub fn isAssignable(from: Target, to: Target) bool {
     if (old == to.column_type) return !from.isOtherOwn(to);
     // PostgreSQL has these for an array of numbers and a vector.
     if (old == .array and to.column_type == .extended) return switch (from.modifier.element) {
-        .integer, .real, .numeric, .untyped => true,
+        .integer, .real, .numeric, .untyped => to.isOfNumbers(),
         else => false,
     };
-    if (old == .extended and to.column_type == .array) return to.modifier.element == .real;
+    if (old == .extended and to.column_type == .array) {
+        return to.modifier.element == .real and from.isOfNumbers();
+    }
     return switch (to.column_type) {
         .text, .citext => true,
         .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
@@ -907,6 +916,11 @@ fn toJson(gpa: Allocator, value: Value, context: Context) Error![]u8 {
         },
         .integer, .real, .numeric, .boolean => {
             return if (context == .explicit) try format(gpa, value) else Error.TypeError;
+        },
+        .extended => |bytes| {
+            const is_hstore = extended.Kind.ofValue(bytes) == .hstore;
+            if (!is_hstore or context != .explicit) return Error.TypeError;
+            return hstore.toJson(gpa, bytes, .texts);
         },
         else => return Error.TypeError,
     }

@@ -64,6 +64,12 @@ pub const Class = struct {
         return Class.of(method, name, number, name, number + 1, of_type, 0).with("vector");
     }
 
+    fn ofHstore(method: IndexType, name: []const u8, number: u32, key_type: u32) Class {
+        const of_type = extended.Kind.hstore.numbers().type;
+        const own = Class.of(method, name, number, name, number + 1, of_type, key_type);
+        return own.with("hstore");
+    }
+
     fn with(self: Class, extension: []const u8) Class {
         var result = self;
         result.extension = extension;
@@ -75,9 +81,9 @@ pub const Class = struct {
         if (self.extension) |extension| {
             const is_of_btree = std.mem.eql(u8, extension, btree_gin) or
                 std.mem.eql(u8, extension, btree_gist);
-            const is_of_vector = self.method == .btree or
+            const is_of_type = self.method == .btree or std.mem.eql(u8, extension, "hstore") or
                 self.method == .ivfflat and std.mem.endsWith(u8, self.name, "_l2_ops");
-            if (!is_of_btree and !is_of_vector) return false;
+            if (!is_of_btree and !is_of_type) return false;
         }
         if (self.method == .brin) return !std.mem.endsWith(u8, self.name, "_bloom_ops") and
             !std.mem.endsWith(u8, self.name, "_multi_ops") and
@@ -293,6 +299,10 @@ pub const classes = [_]Class{
     .ofVector(.ivfflat, "halfvec_l2_ops", 13_724, .halfvec),
     .ofVector(.ivfflat, "halfvec_ip_ops", 13_726, .halfvec),
     .ofVector(.ivfflat, "halfvec_cosine_ops", 13_728, .halfvec),
+    .ofHstore(.btree, "btree_hstore_ops", 13_730, 0),
+    .ofHstore(.hash, "hash_hstore_ops", 13_732, 0),
+    .ofHstore(.gist, "gist_hstore_ops", 13_734, 0),
+    .ofHstore(.gin, "gin_hstore_ops", 13_736, 25),
 };
 
 const any_array = 2277;

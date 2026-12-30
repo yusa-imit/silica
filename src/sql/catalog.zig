@@ -100,6 +100,7 @@ pub const GinOpClass = enum(u8) {
     range_ops = 5,
     /// Of an index of more than one column: each has its own, see `IndexInfo.listClass`.
     several_ops = 6,
+    hstore_ops = 7,
 
     /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
     pub fn of(column_type: ColumnType) GinOpClass {
@@ -107,6 +108,7 @@ pub const GinOpClass = enum(u8) {
             .array => .array_ops,
             .json, .jsonb => .jsonb_ops,
             .tsvector => .tsvector_ops,
+            .extended => .hstore_ops, // No other type of an extension can have such an index.
             else => .none,
         };
     }
@@ -133,6 +135,7 @@ pub const GinOpClass = enum(u8) {
     fn ofPart(index_type: IndexType, column_type: ColumnType, class: []const u8) GinOpClass {
         // GiST has another way to find the same rows.
         if (std.mem.endsWith(u8, class, "_trgm_ops")) return .trgm_ops;
+        if (index_type == .gist and column_type == .extended) return .hstore_ops;
         return if (index_type == .gin) .of(column_type) else .none;
     }
 };

@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 
 const cast = @import("cast.zig");
 const reason = @import("reason.zig");
+const hstore = @import("hstore.zig");
 const vector = @import("vector.zig");
 const Value = @import("executor.zig").Value;
 
@@ -20,6 +21,7 @@ pub const Error = vector.Error || error{TypeError};
 pub const Kind = enum(u8) {
     vector = 1,
     halfvec = 2,
+    hstore = 3,
 
     /// That of a modifier. Null if the record is damaged, or if a newer silica has written it.
     pub fn of(precision: u16) ?Kind {
@@ -38,16 +40,24 @@ pub const Kind = enum(u8) {
         return std.meta.stringToEnum(Kind, text);
     }
 
-    /// Whether there is a CAST from one to the other.
-    pub fn becomes(kind: Kind, other: Kind) bool {
+    /// Whether it is a list of numbers.
+    pub fn isVector(kind: Kind) bool {
         return switch (kind) {
-            .vector, .halfvec => other == .vector or other == .halfvec,
+            .vector, .halfvec => true,
+            .hstore => false,
         };
     }
 
-    /// The type of operators between the two: a `vector` becomes a `halfvec` beside one.
-    pub fn beside(kind: Kind, other: Kind) Kind {
-        return if (kind == other) kind else .halfvec;
+    /// Whether there is a CAST from one to the other.
+    pub fn becomes(kind: Kind, other: Kind) bool {
+        return kind == other or (kind.isVector() and other.isVector());
+    }
+
+    /// The type of operators between the two, or null if there are none. A `vector` becomes a
+    /// `halfvec` beside one.
+    pub fn beside(kind: Kind, other: Kind) ?Kind {
+        if (kind == other) return kind;
+        return if (kind.becomes(other)) .halfvec else null;
     }
 
     /// The type that all vectors among these values get.
@@ -55,6 +65,7 @@ pub const Kind = enum(u8) {
         var result: ?Kind = null;
         for (values) |value| if (value == .extended) {
             const kind = ofValue(value.extended);
+            if (!kind.isVector()) continue;
             result = if (result) |own| own.beside(kind) else kind;
         };
         return result orelse .vector;
@@ -82,11 +93,9 @@ pub const Kind = enum(u8) {
         } else null;
     }
 
-    /// The largest number in the parentheses.
-    pub fn lengthMax(kind: Kind) u32 {
-        return switch (kind) {
-            .vector, .halfvec => vector.dimensions_max,
-        };
+    /// The largest number in the parentheses, or null if there cannot be any.
+    pub fn lengthMax(kind: Kind) ?u32 {
+        return if (kind.isVector()) vector.dimensions_max else null;
     }
 };
 
@@ -96,13 +105,15 @@ pub fn isValid(value: []const u8) bool {
     return switch (std.enums.fromInt(Kind, value[0]) orelse return false) {
         .vector => (value.len - 1) % 4 == 0,
         .halfvec => (value.len - 1) % 2 == 0,
+        .hstore => hstore.isValid(value),
     };
 }
 
 /// The value as one of the type. The caller owns it. `length` is that of the type.
 pub fn convert(gpa: Allocator, value: Value, kind: Kind, length: u32) Error![]u8 {
     switch (kind) {
-        inline .vector, .halfvec => |own| {
+        inline .vector, .halfvec => |numbers_kind| {
+            const own = comptime numbersOf(numbers_kind);
             switch (value) {
                 .text => |text| return vector.read(own, gpa, text, length),
                 .array => |elements| {
@@ -112,17 +123,32 @@ pub fn convert(gpa: Allocator, value: Value, kind: Kind, length: u32) Error![]u8
                     return vector.ofNumbers(own, gpa, numbers, length);
                 },
                 .extended => |bytes| switch (Kind.ofValue(bytes)) {
-                    inline else => |from| {
+                    inline .vector, .halfvec => |other| {
+                        const from = comptime numbersOf(other);
                         const From = vector.Of(from);
                         try vector.expectDimensions(length, From.dimensionsOf(bytes));
-                        if (from == own) return gpa.dupe(u8, bytes);
+                        if (other == numbers_kind) return gpa.dupe(u8, bytes);
                         return vector.converted(from, gpa, bytes, own);
                     },
+                    .hstore => return error.TypeError,
                 },
                 else => return error.TypeError,
             }
         },
+        .hstore => return switch (value) {
+            .text => |text| hstore.read(gpa, text),
+            .array => |elements| hstore.ofArray(gpa, elements),
+            .extended => |bytes| if (Kind.ofValue(bytes) == .hstore)
+                gpa.dupe(u8, bytes)
+            else
+                error.TypeError,
+            else => error.TypeError,
+        },
     }
+}
+
+fn numbersOf(comptime kind: Kind) vector.Kind {
+    return @fromBackingInt(@backingInt(kind));
 }
 
 fn readNumbers(elements: []const Value, numbers: []f64) Error!void {
@@ -139,11 +165,12 @@ fn readNumbers(elements: []const Value, numbers: []f64) Error!void {
 }
 
 /// The elements as numbers of 8 bytes, which show the digits that those of 4 have. The caller owns
-/// them.
-pub fn toNumbers(gpa: Allocator, value: []const u8) Allocator.Error![]Value {
+/// them. Only a vector has some.
+pub fn toNumbers(gpa: Allocator, value: []const u8) error{ OutOfMemory, TypeError }![]Value {
     switch (Kind.ofValue(value)) {
+        .hstore => return error.TypeError,
         inline .vector, .halfvec => |kind| {
-            const Own = vector.Of(kind);
+            const Own = vector.Of(comptime numbersOf(kind));
             const numbers = try gpa.alloc(Value, Own.dimensionsOf(value));
             for (numbers, 0..) |*to, i| to.* = .{ .real = cast.ofShortReal(Own.at(value, i)) };
             return numbers;
@@ -157,7 +184,10 @@ pub const Text = struct {
 
     pub fn format(self: Text, out: *Writer) Writer.Error!void {
         switch (Kind.ofValue(self.value)) {
-            inline else => |kind| try vector.write(kind, out, self.value),
+            .hstore => try hstore.write(out, self.value),
+            inline .vector, .halfvec => |kind| {
+                try vector.write(comptime numbersOf(kind), out, self.value);
+            },
         }
     }
 };
@@ -175,14 +205,16 @@ pub fn format(gpa: Allocator, value: []const u8) Allocator.Error![]u8 {
 pub fn order(a: []const u8, b: []const u8) Order {
     if (a[0] != b[0]) return std.math.order(a[0], b[0]);
     return switch (Kind.ofValue(a)) {
-        inline else => |kind| vector.order(kind, a, b),
+        .hstore => hstore.order(a, b),
+        inline .vector, .halfvec => |kind| vector.order(comptime numbersOf(kind), a, b),
     };
 }
 
 /// Equal values have the same hash.
 pub fn hash(hasher: anytype, value: []const u8) void {
     switch (Kind.ofValue(value)) {
-        inline else => |kind| vector.hash(kind, hasher, value),
+        .hstore => hasher.update(value),
+        inline .vector, .halfvec => |kind| vector.hash(comptime numbersOf(kind), hasher, value),
     }
 }
 
@@ -193,20 +225,29 @@ pub fn appendKey(
     value: []const u8,
 ) Allocator.Error!void {
     switch (Kind.ofValue(value)) {
-        inline else => |kind| try vector.appendKey(kind, gpa, key, value),
+        .hstore => try hstore.appendKey(gpa, key, value),
+        inline .vector, .halfvec => |kind| {
+            try vector.appendKey(comptime numbersOf(kind), gpa, key, value);
+        },
     }
 }
 
 pub fn writeBinary(out: *Writer, value: []const u8) Writer.Error!void {
     switch (Kind.ofValue(value)) {
-        inline else => |kind| try vector.writeBinary(kind, out, value),
+        .hstore => try hstore.writeBinary(out, value),
+        inline .vector, .halfvec => |kind| {
+            try vector.writeBinary(comptime numbersOf(kind), out, value);
+        },
     }
 }
 
 /// The caller owns it.
 pub fn readBinary(gpa: Allocator, bytes: []const u8, kind: Kind, length: u32) Error![]u8 {
     switch (kind) {
-        inline else => |own| return vector.readBinary(own, gpa, bytes, length),
+        .hstore => return hstore.readBinary(gpa, bytes),
+        inline .vector, .halfvec => |own| {
+            return vector.readBinary(comptime numbersOf(own), gpa, bytes, length);
+        },
     }
 }
 

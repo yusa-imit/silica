@@ -2439,7 +2439,7 @@ pub const Analyzer = struct {
                 self.analyzeExpr(change.whole);
                 for (change.steps) |step| switch (step) {
                     .field => {},
-                    .elements, .keys => |places| self.analyzePlaces(places),
+                    .elements, .keys, .key => |places| self.analyzePlaces(places),
                 };
                 self.analyzeExpr(change.value);
             },
@@ -2641,7 +2641,7 @@ pub const Analyzer = struct {
         const a = self.typeOf(left);
         const b = self.typeOf(right);
         // `document - 'key'` leaves out a part.
-        if (a == .json or a == .jsonb or a == .array) return;
+        if (a == .json or a == .jsonb or a == .array or a == .extended) return;
         // `typing.zig` knows whether the texts can be compared.
         if (op == .modulo and isText(a) and isText(b)) return;
         if (!isNeverComputed(a) and !isNeverComputed(b)) return;

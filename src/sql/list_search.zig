@@ -22,6 +22,7 @@ const gin_index = @import("../storage/gin_index.zig");
 const Search = gin_index.Search;
 const Wanted = gin_index.Wanted;
 const Condition = @import("index_lookup.zig").Condition;
+const hstore_entries = @import("hstore_entries.zig");
 const index_search = @import("index_search.zig");
 const json_path = @import("json_path.zig");
 const json_path_function = @import("json_path_function.zig");
@@ -63,7 +64,11 @@ fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search
                 .@"and" => both(condition, left, right),
                 .@"or" => either(condition, left, right),
                 .json_contains => try contained(condition, .array_ops, left, right) orelse
-                    contained(condition, .jsonb_ops, left, right),
+                    try contained(condition, .jsonb_ops, left, right) orelse
+                    contained(condition, .hstore_ops, left, right),
+                .json_key_exists, .json_any_key_exists, .json_all_keys_exist => {
+                    return withKeys(condition, operation.op, left, right);
+                },
                 .ts_match => try contained(condition, .tsvector_ops, left, right) orelse
                     try contained(condition, .tsvector_ops, right, left) orelse
                     fitting(condition, left, right, json_path_index.matching),
@@ -137,6 +142,44 @@ fn contained(
     const parts = engine.ginOpClassImpl(class).wantedBy(gpa, bytes) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     return searchIn(condition, place, parts);
+}
+
+/// `values ? key`, `values ?| keys` and `values ?& keys`
+fn withKeys(
+    condition: *const Condition,
+    op: ast.BinaryOp,
+    values: *const Expr,
+    wanted: *const Expr,
+) EngineError!?Search {
+    const place, const is_json = if (try findIndex(condition, .jsonb_ops, values)) |found|
+        .{ found, true }
+    else if (try findIndex(condition, .hstore_ops, values)) |found|
+        .{ found, false }
+    else
+        return null;
+    const given = try condition.valueOfConstant(wanted) orelse return null;
+    if (given == .null_value) return null;
+    const arena = condition.arena.allocator();
+    var keys: []const Value = &.{given};
+    if (op != .json_key_exists) {
+        const texts: cast.Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
+        const list = cast.convert(arena, given, texts, .assignment) catch return null;
+        keys = list.array;
+    }
+    var parts: std.ArrayList(Wanted) = .empty;
+    for (keys) |key| {
+        if (key == .null_value) continue; // It does not count.
+        if (key != .text) return null;
+        try parts.append(arena, if (is_json)
+            gin_index.JsonbOpsOpClass.wantedKey(arena, key.text) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else null
+        else
+            try hstore_entries.wantedKey(arena, key.text));
+    }
+    if (parts.items.len == 0) return null;
+    const is_any = op == .json_any_key_exists;
+    const entries: Wanted = if (is_any) .{ .any = parts.items } else .{ .all = parts.items };
+    return searchIn(condition, place, entries);
 }
 
 /// `documents @? path` and `documents @@ path`
