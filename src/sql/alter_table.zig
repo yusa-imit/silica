@@ -34,6 +34,7 @@ const partition_define = @import("partition_define.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
+const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
@@ -327,29 +328,29 @@ fn addColumn(
     try foreign_key.add(db, gpa, table.name, keys);
 }
 
-/// Triggers and policies keep the names of columns that they were made with. An UPDATE OF for a
-/// column that has another name now would never fire.
+/// The conditions of policies and triggers are for the type that the column has.
 fn checkRules(
     db: *Database,
     arena: *ast.AstArena,
-    table_name: []const u8,
+    table: []const u8,
     column: []const u8,
-    parts: trigger.Parts,
 ) EngineError!void {
-    const gpa = arena.allocator();
-    const state = if (parts == .conditions) "0A000" else "2BP01";
-    if (try trigger.namesColumn(db, arena, table_name, column, parts)) {
-        const text = "a trigger of \"{s}\" needs column \"{s}\", drop it first";
-        return db.refuse(state, column, text, .{ table_name, column });
+    const text = "cannot alter type of a column used in a {s} definition";
+    const triggers = try trigger.readersOf(db, arena, table, column, .conditions);
+    if (triggers.len > 0) {
+        const err = db.refuse("0A000", column, text, .{"trigger"});
+        const detail = "trigger {s} on table {f} depends on column \"{s}\"";
+        db.detail.explain(detail, .{ triggers[0].name, schema.shown(table), column });
+        return err;
     }
-    const policies = db.catalog.policiesOf(gpa, table_name) catch |err|
-        return Database.catalogError(err);
-    for (policies) |*policy| {
-        for ([_]?[]const u8{ policy.using_expr, policy.with_check_expr }) |sql| {
-            if (!column_names.isIn(sql orelse continue, column)) continue;
-            const text = "the policy \"{s}\" needs column \"{s}\", drop it first";
-            return db.refuse(state, column, text, .{ policy.policy_name, column });
-        }
+    const policies = try rule_text.readersOf(db, arena, table, column);
+    if (policies.len > 0) {
+        const err = db.refuse("0A000", column, text, .{"policy"});
+        const detail = "policy {s} on table {f} depends on column \"{s}\"";
+        const own = &policies[0];
+        const args = .{ own.policy_name, schema.shown(own.table_name), column };
+        db.detail.explain(detail, args);
+        return err;
     }
 }
 
@@ -380,7 +381,6 @@ pub fn dropColumn(
         defer again.deinit(db.allocator);
         return dropColumn(db, arena, &again, part);
     }
-    try checkRules(db, arena, table.name, name, .all);
     try sequence.dropOf(db, gpa, &.{table.name}, table.columns[dropped].name, part.cascade);
     var columns: std.ArrayList(ColumnInfo) = .empty;
     var sources: std.ArrayList(?u16) = .empty;
@@ -792,7 +792,7 @@ fn setType(
         db.detail.explain(detail, .{ name, other.name });
         return err;
     }
-    try checkRules(db, arena, table.name, name, .conditions);
+    try checkRules(db, arena, table.name, name);
     const readers = try view_text.readersOf(db, arena, table.name, name, .its_values);
     if (readers.len > 0) {
         const text = "cannot alter type of a column used by a view or rule";
@@ -1092,12 +1092,16 @@ fn renameColumn(
         if (other != renamed) return db.columnExists(table.name, new_name);
     }
     try db.checkColumnName(new_name);
-    try checkRules(db, arena, table.name, old_name, .all);
+    if ((try trigger.readersOf(db, arena, table.name, old_name, .statements)).len > 0) {
+        const text = "a trigger of \"{s}\" needs column \"{s}\", drop it first";
+        return db.refuse("2BP01", old_name, text, .{ table.name, old_name });
+    }
 
     const gpa = arena.allocator();
     const own_names = try namesOf(gpa, table.columns);
     const texts: view_text.Renaming =
         try .ofColumn(db, arena, table.name, table.columns[renamed].name, new_name, own_names);
+    const rules: rule_text.Renaming = try .of(db, arena, &texts.change);
     const columns = try gpa.dupe(ColumnInfo, table.columns);
     columns[renamed].name = new_name;
     for (columns) |*column| {
@@ -1135,6 +1139,7 @@ fn renameColumn(
     );
     try foreign_key.renameColumn(db, gpa, table, old_name, new_name);
     try texts.finish();
+    try rules.finish();
 }
 
 fn renameInIndex(
@@ -1217,9 +1222,9 @@ fn renameTable(
     const gpa = arena.allocator();
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
     try enum_type.checkTableName(db, new_name);
-    try relation.checkRules(db, gpa, table.name);
     const functions: routine.Renaming = try .of(db, arena, table.name, new_name);
     const texts: view_text.Renaming = try .ofTable(db, arena, table.name, new_name);
+    const rules: rule_text.Renaming = try .of(db, arena, &texts.change);
     try enum_type.renameInTexts(db, arena, table.name, new_name, .without_views);
     db.catalog.renameTable(table.name, new_name) catch |err| return Database.catalogError(err);
     try sequence.renameOwner(
@@ -1231,4 +1236,5 @@ fn renameTable(
     try foreign_key.renameTable(db, gpa, table, new_name);
     try functions.finish(new_name);
     try texts.finish();
+    try rules.finish();
 }

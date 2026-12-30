@@ -261,16 +261,23 @@ pub fn checkRows(
     stmt: *const ast.Stmt,
     reads: *const typing.Reads,
 ) EngineError!void {
-    if (try Asker.of(db)) |asker| try checkChange(db, arena, &asker, stmt, reads);
+    if (try Asker.of(db)) |asker| {
+        for (reads.tables.keys()) |name| {
+            const is_system = try relation.kindOf(db, name) == null;
+            if (!is_system) try checkSchemaOf(db, arena, &asker, name);
+        }
+        for (reads.functions.keys()) |name| try checkSchemaOf(db, arena, &asker, name);
+        try checkChange(db, arena, &asker, stmt, reads);
+    }
     try checkReads(db, arena, reads);
 }
 
-/// Whether the user of the session may read what `Typing` has noted.
+/// Whether the user of the session may read what `Typing` has noted. What is stored, such as a
+/// policy, has found its tables and functions, so their schemas do not count.
 pub fn checkReads(db: *Database, arena: Allocator, reads: *const typing.Reads) EngineError!void {
     const asker = try Asker.of(db);
     if (asker) |*own| try checkTables(db, arena, own, reads);
     for (reads.functions.keys()) |name| {
-        if (asker) |*own| try checkSchemaOf(db, arena, own, name);
         const function = db.catalog.getFunction(name) catch |err|
             return Database.catalogError(err);
         try checkExecute(db, function);
@@ -380,7 +387,6 @@ fn checkRead(
     columns: []const []const u8,
 ) EngineError!void {
     if (try relation.kindOf(db, table) == null) return checkSystem(db, table);
-    try checkSchemaOf(db, arena, asker, table);
     if (!try asker.hasColumns(db, arena, table, columns, .select)) {
         return denied(db, &.{ .kind = .table, .name = table });
     }

@@ -1874,7 +1874,7 @@ pub const DropTriggerStmt = struct {
 pub const AlterTriggerStmt = struct {
     name: []const u8,
     table_name: ?[]const u8 = null,
-    enable: bool, // true = ENABLE, false = DISABLE
+    change: union(enum) { enable, disable, rename: []const u8 },
 };
 
 /// Role options for CREATE/ALTER ROLE.
@@ -2670,11 +2670,11 @@ test "AlterTriggerStmt ENABLE" {
     const stmt = AlterTriggerStmt{
         .name = "check_constraint",
         .table_name = "orders",
-        .enable = true,
+        .change = .enable,
     };
 
     try std.testing.expectEqualStrings("check_constraint", stmt.name);
-    try std.testing.expect(stmt.enable);
+    try std.testing.expect(stmt.change == .enable);
 }
 
 test "CreatePolicyStmt default permissive all" {

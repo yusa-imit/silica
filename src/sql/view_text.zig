@@ -55,7 +55,7 @@ pub fn queryOf(sql: []const u8, check_option: u8) []const u8 {
 }
 
 /// A table or a column that gets another name.
-const Change = struct {
+pub const Change = struct {
     /// Empty if nothing does.
     table: []const u8 = "",
     /// Null if it is the table itself.
@@ -77,14 +77,14 @@ const Change = struct {
 };
 
 /// What a query names, and the columns that it gives.
-const Reading = struct {
+pub const Reading = struct {
     sql: []const u8,
     parsed: stored_text.Parsed,
     uses: *const typing.Uses,
     columns: []const typing.Column,
 
     /// Null if the query is broken, so that nobody can read the view.
-    fn of(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError!?Reading {
+    pub fn of(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError!?Reading {
         const gpa = arena.allocator();
         const parsed = try stored_text.parse(&db.catalog, arena, &.{
             .sql = sql,
@@ -103,7 +103,7 @@ const Reading = struct {
     }
 
     /// Whether this is the query `old` in other words, which can be those of after a change.
-    fn isLike(self: *const Reading, old: *const Reading, change: *const Change) bool {
+    pub fn isLike(self: *const Reading, old: *const Reading, change: *const Change) bool {
         if (self.columns.len != old.columns.len) return false;
         for (self.columns, old.columns) |*own, *that| {
             if (!std.mem.eql(u8, own.name, that.name)) return false;
@@ -118,9 +118,16 @@ const Reading = struct {
         return count == old.uses.names.items.len;
     }
 
+    /// Whether the query names the table or the view.
+    pub fn names(self: *const Reading, table: []const u8) bool {
+        return for (self.uses.tables.items) |name| {
+            if (std.mem.eql(u8, name, table)) break true;
+        } else false;
+    }
+
     /// Whether the query names the column, or has it from a star. Also if nobody knows what a name
     /// means that is the same.
-    fn reads(self: *const Reading, table: []const u8, column: []const u8) bool {
+    pub fn reads(self: *const Reading, table: []const u8, column: []const u8) bool {
         if (self.hasUnclear(column)) return true;
         for (self.uses.names.items) |use| if (isOrigin(use.origin, table, column)) return true;
         for (self.uses.shared.items) |origin| if (isOrigin(origin, table, column)) return true;
@@ -155,15 +162,17 @@ fn isOrigin(origin: ?typing.Origin, table: []const u8, column: []const u8) bool 
 }
 
 /// The text with what replaces some of its tokens or comes behind them.
-const Edits = struct {
+pub const Edits = struct {
     gpa: Allocator,
     sql: []const u8,
+    /// Nothing before it changes.
+    start: usize = 0,
     /// By the starts of the tokens.
     all: std.AutoArrayHashMapUnmanaged(usize, Edit) = .empty,
 
     const Edit = struct { token: Token, text: []const u8, suffix: []const u8 = "" };
 
-    fn at(self: *Edits, token: Token) Allocator.Error!*Edit {
+    pub fn at(self: *Edits, token: Token) Allocator.Error!*Edit {
         const entry = try self.all.getOrPut(self.gpa, token.start);
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .token = token, .text = token.lexeme(self.sql) };
@@ -171,7 +180,7 @@ const Edits = struct {
         return entry.value_ptr;
     }
 
-    fn done(self: *Edits) Allocator.Error![]const u8 {
+    pub fn done(self: *Edits) Allocator.Error![]const u8 {
         if (self.all.count() == 0) return self.sql;
         const changes = try self.gpa.alloc(stored_text.Change, self.all.count());
         for (changes, self.all.values()) |*change, *edit| change.* = .{
@@ -182,14 +191,14 @@ const Edits = struct {
     }
 };
 
-fn written(gpa: Allocator, name: []const u8) Allocator.Error![]const u8 {
+pub fn written(gpa: Allocator, name: []const u8) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     tokenizer.writeName(&out.writer, name) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
 /// The name of a table for a text that the catalog keeps.
-fn writtenFull(gpa: Allocator, full: []const u8) Allocator.Error![]const u8 {
+pub fn writtenFull(gpa: Allocator, full: []const u8) Allocator.Error![]const u8 {
     const name = schema.split(full);
     if (name.isIn(schema.public)) return written(gpa, name.own);
     return std.fmt.allocPrint(gpa, "{f}", .{name});
@@ -433,7 +442,7 @@ pub const Renaming = struct {
         return self;
     }
 
-    fn renameIn(
+    pub fn renameIn(
         reading: *const Reading,
         edits: *Edits,
         column: typing.Origin,
@@ -456,7 +465,7 @@ pub const Renaming = struct {
     }
 
     /// Whether the name of the column does something that no token of the query shows, as in USING.
-    fn needsNames(reading: *const Reading, table: []const u8, column: []const u8) bool {
+    pub fn needsNames(reading: *const Reading, table: []const u8, column: []const u8) bool {
         for (reading.uses.shared.items) |origin| if (isOrigin(origin, table, column)) return true;
         return reading.hasUnclear(column);
     }
@@ -494,34 +503,46 @@ pub const Renaming = struct {
         new_name: []const u8,
     ) EngineError!Renaming {
         const gpa = arena.allocator();
-        const own_name = schema.ownName(old_name);
         const change: Change = .{ .table = old_name, .new_name = new_name };
         var self: Renaming = .{ .db = db, .arena = arena, .change = change };
-        const has_other_name = !std.mem.eql(u8, own_name, schema.ownName(new_name));
         for (try relation.viewsInOrder(db, arena)) |view| {
             if (!view.reads(old_name) and !view.namesRowsOf(old_name)) continue;
             const reading = try readingOf(db, arena, &view) orelse continue;
             var edits: Edits = .{ .gpa = gpa, .sql = reading.sql };
-            for (reading.parsed.parts.types.items) |*part| {
-                if (!std.mem.eql(u8, part.text, old_name)) continue;
-                const edit = try edits.at(part.token);
-                edit.text = try writtenFull(gpa, new_name);
-            }
-            for (reading.parsed.parts.tables.items) |*part| {
-                const is_it = for (reading.uses.tables.items) |name| {
-                    if (part.name.ptr == name.ptr) break std.mem.eql(u8, name, old_name);
-                } else false;
-                if (!is_it) continue;
-                const edit = try edits.at(part.token);
-                edit.text = try writtenFull(gpa, new_name);
-                if (part.hasAlias() or !has_other_name) continue;
-                const alias = try written(gpa, own_name);
-                edit.suffix = try std.mem.concat(gpa, u8, &.{ " AS ", alias });
-            }
+            try renameTables(&reading, &edits, &change);
             const sqls = try gpa.dupe([]const u8, &.{try edits.done()});
             try self.texts.append(gpa, .{ .view = view, .reading = reading, .sqls = sqls });
         }
         return self;
+    }
+
+    /// Gives the table its new name where the text reads it or has the type of its rows. The old
+    /// name stays as an alias, because other parts of the query can have it.
+    pub fn renameTables(
+        reading: *const Reading,
+        edits: *Edits,
+        change: *const Change,
+    ) Allocator.Error!void {
+        const gpa = edits.gpa;
+        const own_name = schema.ownName(change.table);
+        const has_other_name = !std.mem.eql(u8, own_name, schema.ownName(change.new_name));
+        for (reading.parsed.parts.types.items) |*part| {
+            if (!std.mem.eql(u8, part.text, change.table)) continue;
+            const edit = try edits.at(part.token);
+            edit.text = try writtenFull(gpa, change.new_name);
+        }
+        for (reading.parsed.parts.tables.items) |*part| {
+            if (part.token.start < edits.start) continue;
+            const is_it = for (reading.uses.tables.items) |name| {
+                if (part.name.ptr == name.ptr) break std.mem.eql(u8, name, change.table);
+            } else false;
+            if (!is_it) continue;
+            const edit = try edits.at(part.token);
+            edit.text = try writtenFull(gpa, change.new_name);
+            if (part.hasAlias() or !has_other_name) continue;
+            const alias = try written(gpa, own_name);
+            edit.suffix = try std.mem.concat(gpa, u8, &.{ " AS ", alias });
+        }
     }
 
     /// Once the statement has done it.

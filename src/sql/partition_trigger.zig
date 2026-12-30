@@ -105,6 +105,21 @@ pub fn refuseDrop(
     return err;
 }
 
+/// ALTER TRIGGER ... RENAME of one that the table has from a parent.
+pub fn refuseRename(
+    db: *Database,
+    gpa: Allocator,
+    table: []const u8,
+    name: []const u8,
+) EngineError {
+    const text = "cannot rename trigger \"{s}\" on table \"{s}\"";
+    const parent = schema.ownName(try parentOf(db, gpa, table));
+    const err = db.refuse("0A000", name, text, .{ name, schema.ownName(table) });
+    const hint = "Rename the trigger on the partitioned table \"{s}\" instead.";
+    db.detail.suggest(hint, .{parent});
+    return err;
+}
+
 // ── ENABLE and DISABLE ──
 
 /// Switches the triggers off or on that a partition has from its parents: the one with the name, or
@@ -156,6 +171,30 @@ pub fn enableBelow(
         is_changed = is_changed or rest.len < own.silenced.len;
         own.silenced = rest;
         if (own.is_divided) try enableBelow(db, gpa, own.name, names);
+    }
+    if (!is_changed) return;
+    partition.store(&db.catalog, table, partitions) catch |err| return Database.catalogError(err);
+}
+
+/// Partitions that have switched a trigger off know it by its name.
+pub fn renameBelow(
+    db: *Database,
+    gpa: Allocator,
+    table: []const u8,
+    old_name: []const u8,
+    new_name: []const u8,
+) EngineError!void {
+    const partitions = try gpa.dupe(Partition, try listOf(db, gpa, table));
+    var is_changed = false;
+    for (partitions) |*own| {
+        if (own.is_divided) try renameBelow(db, gpa, own.name, old_name, new_name);
+        const names = try gpa.dupe([]const u8, own.silenced);
+        for (names) |*name| {
+            if (!std.mem.eql(u8, name.*, old_name)) continue;
+            name.* = new_name;
+            is_changed = true;
+        }
+        own.silenced = names;
     }
     if (!is_changed) return;
     partition.store(&db.catalog, table, partitions) catch |err| return Database.catalogError(err);

@@ -107,6 +107,7 @@ pub const upgrade = @import("sql/upgrade.zig");
 pub const comment = @import("sql/comment.zig");
 pub const constraint = @import("sql/constraint.zig");
 pub const table_rules = @import("sql/table_rules.zig");
+pub const rule_text = @import("sql/rule_text.zig");
 pub const value_key = @import("sql/value_key.zig");
 pub const sql_function = @import("sql/sql_function.zig");
 pub const stack_depth = @import("sql/stack_depth.zig");

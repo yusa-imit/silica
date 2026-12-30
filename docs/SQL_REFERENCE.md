@@ -334,8 +334,12 @@ their order in the statement: first what goes, then new types, new columns, NOT 
 other constraints and defaults. So a constraint can be about a column that comes behind it.
 
 `ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
-column that a foreign key names or that a view or a generated column reads can be dropped only with `CASCADE`, and
-these go with it. If a column of a foreign key itself goes, so does the foreign key.
+column that a foreign key names or that a view, a generated column, a policy or a trigger reads can be dropped only
+with `CASCADE`, and these go with it. If a column of a foreign key itself goes, so does the foreign key.
+
+What names the table or a column follows `RENAME`: views, foreign keys, CHECKs, policies and triggers, also the policies
+of other tables. The body of a function does not, as in PostgreSQL. A policy or a view that could mean something else
+with the new name stops the RENAME with an error.
 
 `DROP EXPRESSION` makes a usual column of a generated one, with the values that it has.
 
@@ -532,8 +536,7 @@ What else to know:
 
 - `DROP SCHEMA` is an error as long as something is in the schema. `CASCADE` drops all of it, with what needs it in
   other schemas.
-- `SET SCHEMA` takes the indexes of a table and the sequences of its columns with it. A table cannot move while it
-  has a trigger or a policy.
+- `SET SCHEMA` takes the indexes of a table, the sequences of its columns, its triggers and its policies with it.
 - Only an empty schema can get another name.
 - `FROM users, app.users` needs an alias for one of them, because both are called `users`.
 - The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
@@ -2909,7 +2912,7 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
   their names.
 - A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
 - `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
-- A trigger, a policy and the body of a function do not follow. A view with a trigger keeps its name.
+- The body of a function does not follow.
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
   [Indexes](#create-index-1).
 
@@ -3022,11 +3025,14 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
 - A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are. Without an end, it is
   the error `stack depth limit exceeded` (54001).
 - Without FOR EACH, a trigger is for each statement.
-- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported. ALTER TABLE does not rename or drop a column that a
-  trigger names, nor DROP FUNCTION a function that one calls.
+- A trigger goes with its table to another name or schema, and its `UPDATE OF` and `WHEN` follow a column. A column that
+  they name, and the function of a trigger, can be dropped only with `CASCADE`, which drops the trigger too. The names
+  in a function do not follow, nor those in the statements behind `AS`, whose columns cannot get another name.
+- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported.
 
 `ALTER TABLE table_name {ENABLE | DISABLE} TRIGGER {trigger_name | ALL}` turns triggers on and off, and so does
-`ALTER TRIGGER trigger_name {ENABLE | DISABLE}`.
+`ALTER TRIGGER trigger_name {ENABLE | DISABLE}`. `ALTER TRIGGER trigger_name ON table_name RENAME TO new_name` gives one
+another name.
 
 ### DROP TRIGGER
 
@@ -3491,7 +3497,11 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
   a permissive policy, no row is allowed.
 - UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
 - The policies count wherever a statement names the table, also in a join, a subquery or a view.
-- A condition can ask other tables. A policy that asks its own table is an error when it is used.
+- A condition can ask other tables. A policy that asks its own table is an error when it is used. A role needs the
+  right to read these tables, but not to use their schemas.
+- As a view, a policy keeps the tables and columns that it has found when it was made, and follows them to another name.
+  They can be dropped only with `CASCADE`, which drops the policy too. A table without policies whose row security is on
+  shows no rows.
 - `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
   Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
 - **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a

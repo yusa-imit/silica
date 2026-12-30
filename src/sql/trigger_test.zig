@@ -1,6 +1,8 @@
 //! Triggers: what they read, when they run, and what becomes of an error in them. The answers are
 //! those of PostgreSQL 16, with the body as a function of PL/pgSQL.
 
+const testing = @import("std").testing;
+
 const Session = @import("answer_test.zig").Session;
 
 test "a trigger reads the row that changes" {
@@ -244,7 +246,7 @@ test "a view with an INSTEAD OF trigger from an older version takes no rows" {
     try session.expect("SELECT id FROM t", "3");
 }
 
-test "a column that a trigger or a policy names keeps its name" {
+test "a column that the statements of a trigger name keeps its name" {
     var session = try Session.init(&.{
         "CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)",
         "CREATE TRIGGER of_a AFTER UPDATE OF a ON t FOR EACH ROW WHEN (NEW.b > 1) " ++
@@ -254,12 +256,32 @@ test "a column that a trigger or a policy names keeps its name" {
     defer session.deinit();
     inline for (.{ "a", "b", "c", "d" }) |column| {
         const alter = "ALTER TABLE t ";
-        const refused = error.AnalysisError;
-        try session.expectError(refused, alter ++ "RENAME COLUMN " ++ column ++ " TO z");
-        try session.expectError(refused, alter ++ "DROP COLUMN " ++ column);
+        const rename = alter ++ "RENAME COLUMN " ++ column ++ " TO " ++ column;
+        if (column[0] == 'c') {
+            try session.expectError(error.AnalysisError, rename ++ "2");
+        } else {
+            try session.run(rename ++ "2");
+            try session.run(alter ++ "RENAME COLUMN " ++ column ++ "2 TO " ++ column);
+        }
+        try session.expectError(error.DependentObjects, alter ++ "DROP COLUMN " ++ column);
     }
     try session.run("ALTER TABLE t RENAME COLUMN e TO z");
     try session.run("ALTER TABLE t DROP COLUMN z");
+}
+
+test "a trigger of a partitioned table gets another name only there" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER) PARTITION BY LIST (id)",
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        "CREATE TRIGGER own AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+    });
+    defer session.deinit();
+    const failure = try session.failureOf("ALTER TRIGGER own ON t1 RENAME TO other");
+    try testing.expectEqualStrings("0A000", failure.sqlstate);
+    const text = "cannot rename trigger \"own\" on table \"t1\"";
+    try testing.expectEqualStrings(text, failure.message);
+    try session.run("ALTER TRIGGER own ON t RENAME TO other");
 }
 
 test "a prepared statement fires triggers" {

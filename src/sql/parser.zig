@@ -4914,21 +4914,18 @@ pub const Parser = struct {
             table_name = try self.expectRelation();
         }
 
-        // Parse ENABLE or DISABLE
-        const enable: bool = if (self.match(.kw_enable))
-            true
+        const change: @FieldType(ast.AlterTriggerStmt, "change") = if (self.match(.kw_enable))
+            .enable
         else if (self.match(.kw_disable))
-            false
-        else {
-            try self.addError(self.peek(), "expected ENABLE or DISABLE");
+            .disable
+        else if (table_name != null and self.match(.kw_rename)) renamed: {
+            _ = try self.expect(.kw_to);
+            break :renamed .{ .rename = try self.expectIdentifier() };
+        } else {
+            try self.addError(self.peek(), "expected ENABLE, DISABLE or RENAME");
             return error.ParseFailed;
         };
-
-        return .{
-            .name = name,
-            .table_name = table_name,
-            .enable = enable,
-        };
+        return .{ .name = name, .table_name = table_name, .change = change };
     }
 
     // ── CREATE ROLE / DROP ROLE / ALTER ROLE ────────────────
@@ -10224,7 +10221,7 @@ test "parse ALTER TRIGGER ENABLE" {
     try std.testing.expect(r.stmt == .alter_trigger);
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("check_constraint", trig.name);
-    try std.testing.expect(trig.enable);
+    try std.testing.expect(trig.change == .enable);
     try std.testing.expect(trig.table_name == null);
 }
 
@@ -10234,7 +10231,7 @@ test "parse ALTER TRIGGER DISABLE" {
     try std.testing.expect(r.stmt == .alter_trigger);
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("audit_log", trig.name);
-    try std.testing.expect(!trig.enable);
+    try std.testing.expect(trig.change == .disable);
     try std.testing.expect(trig.table_name == null);
 }
 
@@ -10245,7 +10242,7 @@ test "parse ALTER TRIGGER ENABLE with table name" {
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("check_constraint", trig.name);
     try std.testing.expectEqualStrings("orders", trig.table_name.?);
-    try std.testing.expect(trig.enable);
+    try std.testing.expect(trig.change == .enable);
 }
 
 test "parse ALTER TRIGGER DISABLE with table name" {
@@ -10255,7 +10252,7 @@ test "parse ALTER TRIGGER DISABLE with table name" {
     const trig = r.stmt.alter_trigger;
     try std.testing.expectEqualStrings("audit_log", trig.name);
     try std.testing.expectEqualStrings("users", trig.table_name.?);
-    try std.testing.expect(!trig.enable);
+    try std.testing.expect(trig.change == .disable);
 }
 
 // ── Row-Level Security Tests ─────────────────────

@@ -15,6 +15,7 @@ const enum_type = @import("enum_type.zig");
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const relation = @import("relation.zig");
+const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const stored_time = @import("stored_time.zig");
@@ -165,10 +166,11 @@ fn rename(
 ) EngineError!void {
     if (try constraint_mod.isRelation(db, new_name)) return db.tableExists(new_name);
     try enum_type.checkTableName(db, new_name);
-    try relation.checkRules(db, arena.allocator(), old_name);
     const texts: view_text.Renaming = try .ofTable(db, arena, old_name, new_name);
+    const rules: rule_text.Renaming = try .of(db, arena, &texts.change);
     db.catalog.renameView(old_name, new_name) catch |err| return Database.catalogError(err);
     try texts.finish();
+    try rules.finish();
 }
 
 fn renameColumn(
@@ -191,10 +193,10 @@ fn renameColumn(
         const is_taken = i != place and std.ascii.eqlIgnoreCase(name, names.new_name);
         if (is_taken) return db.columnExists(view, names.new_name);
     }
-    try relation.checkRules(db, gpa, view);
     const old_name = own_names[place];
     const texts: view_text.Renaming =
         try .ofColumn(db, arena, view, old_name, names.new_name, own_names);
+    const rules: rule_text.Renaming = try .of(db, arena, &texts.change);
     const renamed_names = try gpa.dupe([]const u8, own_names);
     renamed_names[place] = names.new_name;
     db.catalog.renameViewColumns(view, renamed_names) catch |err|
@@ -202,4 +204,5 @@ fn renameColumn(
     db.catalog.moveColumnEntries(view, old_name, view, names.new_name) catch |err|
         return Database.catalogError(err);
     try texts.finish();
+    try rules.finish();
 }

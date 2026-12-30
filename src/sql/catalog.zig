@@ -952,13 +952,6 @@ pub const Catalog = struct {
         if (table) |*info| try self.freeUnused(info, null);
     }
 
-    /// Whether there are triggers or row security policies for a table.
-    pub fn hasRules(self: *Catalog, arena: Allocator, table_name: []const u8) !bool {
-        if (try self.isRLSEnabled(table_name)) return true;
-        if ((try self.policiesOf(arena, table_name)).len > 0) return true;
-        return (try self.triggersOf(arena, table_name)).len > 0;
-    }
-
     fn dropPoliciesOf(self: *Catalog, table_name: []const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();

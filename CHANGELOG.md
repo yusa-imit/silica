@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
   [Architecture Guide](docs/ARCHITECTURE_GUIDE.md) say what is there, and no longer what was planned. The SQL reference
   has a page for those who come [from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database).
+- **Tables with triggers or policies can get another name or schema**, and so can the columns that these name. The
+  triggers and policies follow, also the policies of other tables. It was an error.
+- `ALTER TRIGGER ... ON ... RENAME TO`.
 - **`--full-fsync`** and `OpenOptions.full_fsync`: on macOS, a commit waits until the drive has written what is in its
   cache, so that a power cut takes no commit. It takes many times as long, so it is not the default, as in SQLite and
   PostgreSQL. `SHOW wal_sync_method` says which one it is.
@@ -25,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all partitions. `ATTACH PARTITION`, `DETACH PARTITION`, `FROM ONLY`, `pg_partition_tree()`, and `\d+` of psql and
   `pg_dump` know them. See [Partitions](docs/SQL_REFERENCE.md#partitions).
 - `CREATE INDEX ... ON ONLY` and `ALTER INDEX ... ATTACH PARTITION`.
-- **`--cache-size`** sets how much memory the server and the shell use for pages of the database, 128 MB without it as in
-  PostgreSQL. They had 8 MB, and nobody could change it. `SHOW shared_buffers` says how much it is.
+- **`--cache-size`** sets how much memory the server and the shell use for pages of the database, 128 MB without it as
+  in PostgreSQL. They had 8 MB, and nobody could change it. `SHOW shared_buffers` says how much it is.
 - `pg_settings` shows amounts as numbers with a `unit`, and what a setting can be, as PostgreSQL does.
 - **`pg_stats`** shows what ANALYZE has found out about a column: the share of NULL, how many different values there
   are, the common ones and the bounds between the others, with the numbers of PostgreSQL. `pg_stat_user_tables`,
@@ -115,8 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `INSERT INTO people (id, home.city)`, `ALTER TYPE ... ADD ATTRIBUTE` and the others, and `unnest` with a column for
   each field. `INSERT INTO t (tags[1], tags[2])` works too.
 - **The rows of a table as a type**: `NULL::users`, `'(1,ann)'::users`, `users[]`, and functions that take a row, such
-  as `full_name(u users)`. **`json_populate_record`, `json_populate_recordset`** and those for JSONB make rows of a table
-  or of a composite type from JSON.
+  as `full_name(u users)`. **`json_populate_record`, `json_populate_recordset`** and those for JSONB make rows of a
+  table or of a composite type from JSON.
 - **`data['tags'][0]`** for a JSONB, and `UPDATE t SET data['tags'][0] = '"new"'`, also for variables in PL/pgSQL.
 - **`PREPARE`, `EXECUTE` and `DEALLOCATE`**, also in `CREATE TABLE ... AS EXECUTE` and `EXPLAIN EXECUTE`. They know the
   statements that a driver has prepared by their names, and the other way round. `pg_prepared_statements`.
@@ -160,8 +163,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LIKE ... ESCAPE '!'`, also for ILIKE and SIMILAR TO, `BETWEEN SYMMETRIC`, `LIMIT ALL` and `COLLATE "C"`.
 - `2 ^ 3`, and `&&` for arrays with an element in common.
 - FILTER behind WITHIN GROUP: `mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE b)`.
-- **Subqueries can read the WITH queries of the statement**: `WITH w AS (...) SELECT ... WHERE id IN (SELECT id FROM w)`.
-  That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
+- **Subqueries can read the WITH queries of the statement**:
+  `WITH w AS (...) SELECT ... WHERE id IN (SELECT id FROM w)`. That was an error. Each query in parentheses can have a
+  WITH of its own too, and so can a query of WITH.
 - **`CREATE MATERIALIZED VIEW`** and `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, with indexes, `WITH NO DATA`,
   `pg_matviews`, and the ones in the files of `pg_dump`. A trigger can call REFRESH.
 - **All of GRANT and REVOKE**: for sequences, functions, types, schemas, columns, the database and `ALL TABLES IN
@@ -214,8 +218,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ALTER CONSTRAINT` change that.
 - `ADD CONSTRAINT ... NOT VALID` for CHECK and foreign keys, and `VALIDATE CONSTRAINT`.
 - **Identity columns**, `id INTEGER GENERATED ALWAYS AS IDENTITY` or `BY DEFAULT`, with the options of a sequence,
-  `OVERRIDING SYSTEM VALUE` and `OVERRIDING USER VALUE`, `DEFAULT` for their value, and `ADD GENERATED`, `SET GENERATED`,
-  `RESTART` and `DROP IDENTITY` in ALTER TABLE. EF Core, Django and Hibernate make their tables with them.
+  `OVERRIDING SYSTEM VALUE` and `OVERRIDING USER VALUE`, `DEFAULT` for their value, and `ADD GENERATED`,
+  `SET GENERATED`, `RESTART` and `DROP IDENTITY` in ALTER TABLE. EF Core, Django and Hibernate make their tables with
+  them.
 - **`CREATE SEQUENCE`**, `ALTER SEQUENCE` and `DROP SEQUENCE`, `nextval`, `currval`, `lastval`, `setval` and
   `pg_get_serial_sequence`. A SERIAL column has a sequence with the name that PostgreSQL gives it, also in a table of
   an older version.
@@ -281,8 +286,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ts_filter`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector` and `tsvector_to_array`. Two documents
   can be joined with `||`, and queries with `&&`, `||`, `!!` and `<->`. `to_tsvector` takes JSON too. The functions
   take the configurations `english` and `simple`. GIN indexes answer queries with `|` and `:*`.
-- **Settings of an application**, with a dot in their names: `SET app.user_id = 5`, `set_config('app.user_id', '5', true)`
-  and `current_setting('app.user_id', true)`. Row security often reads them. They were errors.
+- **Settings of an application**, with a dot in their names: `SET app.user_id = 5`,
+  `set_config('app.user_id', '5', true)` and `current_setting('app.user_id', true)`. Row security often reads them.
+  They were errors.
 - **`pg_advisory_lock`** and the ten functions around it. Prisma, golang-migrate, Flyway and Rails take such a lock
   before they change the tables. `hashtext` and `hashtextextended` make numbers for them.
 - `pg_backend_pid()`.
@@ -292,9 +298,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `date_subtract`, `date_bin`, `isfinite`, `sha224` to `sha512`, `bit_length`, `bit_count`, `get_bit`, `set_bit`,
   `get_byte`, `set_byte` and `trim_array`, and the aggregates `bit_xor` and `any_value`.
 - The operators `#` (exclusive or), `@` (absolute value), `|/` and `||/` (square and cube root).
-- **An index finds the rows for more than `=`**: for `IN (1, 2, 3)`, `= ANY ($1)`, `<`, `>`, BETWEEN, `LIKE 'abc%'`, IS NULL
-  and `(created_at, id) < ($1, $2)`. With 100,000 rows, `WHERE id IN (500, 600, 700)` took 0.11 seconds, and takes
-  0.001 now. A condition that fits more than a quarter of the table still reads all of it.
+- **An index finds the rows for more than `=`**: for `IN (1, 2, 3)`, `= ANY ($1)`, `<`, `>`, BETWEEN, `LIKE 'abc%'`,
+  IS NULL and `(created_at, id) < ($1, $2)`. With 100,000 rows, `WHERE id IN (500, 600, 700)` took 0.11 seconds, and
+  takes 0.001 now. A condition that fits more than a quarter of the table still reads all of it.
 - **A subquery finds its rows with the values of the row around it**: `WHERE p.user_id = u.id` uses the index of
   `user_id`. The number of posts of 49 users out of 100,000 posts took 3.3 seconds, and takes 0.003 now. LATERAL does
   the same.
@@ -348,8 +354,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SET search_path = ''`, which Supabase asks for in each function. Only `OWNER TO` worked. Views, defaults, checks,
   indexes and triggers go on calling a function with a new name.
 - **A name for a join in parentheses**: `FROM (a JOIN b ON a.id = b.a_id) AS q (id, name)`.
-- **`u.full_name` calls the function `full_name(u)`** if the table `u` has no such column, and `(home).label` the one for
-  a composite type.
+- **`u.full_name` calls the function `full_name(u)`** if the table `u` has no such column, and `(home).label` the one
+  for a composite type.
 - **Ranges**: `INT4RANGE`, `INT8RANGE`, `NUMRANGE`, `TSRANGE`, `TSTZRANGE` and `DATERANGE`, and a multirange for each,
   with their constructors, the operators `@>`, `&&`, `-|-` and the others, `lower`, `upper`, `range_merge`, `range_agg`
   and `range_intersect_agg`. Drivers get them in the binary form too.
@@ -359,6 +365,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **DROP TABLE, DROP VIEW and DROP COLUMN took what the policy of another table reads**, and every query of that table
+  was an error from then on. Now they need `CASCADE`, which drops the policy, and tell what needs the object.
+- **A new column could change what a policy means.** In `EXISTS (SELECT 1 FROM members WHERE team = owner_team)`, the
+  name `owner_team` meant the column of `members` as soon as there was one. A policy keeps the columns that it has found
+  when it was made, as a view does. A policy that an older version has made does so once it is
+  made again.
+- `DROP COLUMN ... CASCADE` drops the triggers and policies that name the column. It was an error.
+- A role needed USAGE of the schema of a table that a policy reads.
+- INSERT, UPDATE and DELETE said "the statement failed" for a policy that reads its own table.
 - `pg_typeof(n)` in a function in SQL gave `bigint` for each INTEGER and SMALLINT parameter, and so did
   `EXECUTE ... USING n` in PL/pgSQL.
 - A function with an INET parameter did not take a CIDR.
@@ -524,10 +539,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLSTATE: `invalid input syntax for type integer: "abc"`, `date/time field value out of range: "2024-13-01"`,
   `operator does not exist: text = integer`. It was "invalid text for the type" or "the value has the wrong type".
   psql shows the place in the statement, and an error in a parameter says which one it is.
-- **A call that no function takes says so with the types of its arguments**: `function lower(integer) does not exist`, as
-  in PostgreSQL. It was "the value has the wrong type" or "function lower does not take 2 arguments". The errors about
-  aggregates, window functions, sets of rows and subqueries in places where they cannot be, about GROUP BY, DISTINCT,
-  LIMIT and the number of columns or values have the texts and the SQLSTATEs of PostgreSQL too.
+- **A call that no function takes says so with the types of its arguments**: `function lower(integer) does not exist`,
+  as in PostgreSQL. It was "the value has the wrong type" or "function lower does not take 2 arguments". The errors
+  about aggregates, window functions, sets of rows and subqueries in places where they cannot be, about GROUP BY,
+  DISTINCT, LIMIT and the number of columns or values have the texts and the SQLSTATEs of PostgreSQL too.
 - `lower(name) FILTER (WHERE ...)`, `lower(DISTINCT name)` and `lower(name ORDER BY id)` are errors, because only an
   aggregate function reads several rows. What stood there had no effect. A CHECK with a function that gives a set of
   rows and a window function in RETURNING are errors too, and one in LIMIT or UPDATE says why it is one.
@@ -1384,7 +1399,8 @@ What is new, in short:
 
 ### 🎉 Production Ready — All 12 Phases Complete
 
-Silica v1.0.0 marks the completion of all planned phases, delivering a production-grade embedded and client-server RDBMS with full SQL:2016 support, ACID transactions, MVCC, and PostgreSQL wire protocol compatibility.
+Silica v1.0.0 marks the completion of all planned phases, delivering a production-grade embedded and client-server
+RDBMS with full SQL:2016 support, ACID transactions, MVCC, and PostgreSQL wire protocol compatibility.
 
 ### Added — Core Database Engine
 
@@ -1426,7 +1442,8 @@ Silica v1.0.0 marks the completion of all planned phases, delivering a productio
 - Views: `CREATE VIEW`, view dependency tracking
 - Triggers: `BEFORE`/`AFTER` `INSERT`/`UPDATE`/`DELETE`, row-level and statement-level
 - Common Table Expressions (CTEs): recursive and non-recursive `WITH` clauses
-- Window functions: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()`, `FIRST_VALUE()`, `LAST_VALUE()`, aggregate functions over windows
+- Window functions: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG()`, `LEAD()`, `FIRST_VALUE()`, `LAST_VALUE()`,
+  aggregate functions over windows
 
 **Phase 7-8: Extended Data Types**
 - Temporal types: `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` with ISO 8601 support
@@ -1582,7 +1599,8 @@ Silica v1.0.0 marks the completion of all planned phases, delivering a productio
 See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for details:
 
 1. **Multi-Row INSERT DuplicateKey Bug**: Affects ≥2 row inserts in some scenarios (workaround: single-row inserts)
-2. **MVCC Concurrent UPDATE**: Single-version storage causes visibility issues with concurrent UPDATEs in SERIALIZABLE isolation (post-v1.0 enhancement planned)
+2. **MVCC Concurrent UPDATE**: Single-version storage causes visibility issues with concurrent UPDATEs in SERIALIZABLE
+   isolation (post-v1.0 enhancement planned)
 
 ### Platform Support
 
@@ -1641,7 +1659,8 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for details:
 - Session 101: `.indexes [TABLE]` — List indexes
 - Session 99: `.schema [TABLE]` — Show CREATE TABLE statements
 - Session 97: `.tables` — List all tables
-- Additional commands: `.bail`, `.cd`, `.clear`, `.dbinfo`, `.backup`, `.save`, `.open`, `.log`, `.stats`, `.eqp`, `.separator`, `.prompt`, `.system`/`.shell`
+- Additional commands: `.bail`, `.cd`, `.clear`, `.dbinfo`, `.backup`, `.save`, `.open`, `.log`, `.stats`, `.eqp`,
+  `.separator`, `.prompt`, `.system`/`.shell`
 
 **Autocomplete Enhancements:**
 - Session 81: Added 50 SQL keywords (DDL, functions, triggers, data types, window functions)
@@ -1661,7 +1680,8 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for details:
 
 ### Documentation
 - Session 152 (2026-04-05): Advanced features showcase (`examples/advanced_features.sql`, 438 lines)
-  - MVCC transactions, window functions, recursive CTEs, JSON/JSONB, full-text search, advanced indexes, materialized views
+  - MVCC transactions, window functions, recursive CTEs, JSON/JSONB, full-text search, advanced indexes, materialized
+    views
 - Session 126 (2026-04-04): SQL tutorial examples (`examples/quickstart.sql`, `examples/tutorial.sql`)
 - Session 94 (2026-04-01): CHANGELOG updated with sessions 66-93
 - Session 92: GIN architectural issues documented (page layout conflict)
@@ -1676,7 +1696,8 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for details:
 - Session 80 (2026-03-30): Added 6 auto-commit MVCC visibility regression tests
 
 ### Known Issues
-- **Issue #25**: GIN index tests hang/timeout due to architectural page layout issues (tests disabled, enhancement planned)
+- **Issue #25**: GIN index tests hang/timeout due to architectural page layout issues (tests disabled, enhancement
+  planned)
 - **Issue #15**: SSI (Serializable Snapshot Isolation) implementation deferred to post-v1.0
 
 ---
