@@ -25,7 +25,7 @@ pub const functions = [_]Entry{
     .{ "array_append", withNull(&.{ .array, .element }, 2, append) },
     .{ "array_cat", withNull(&.{ .array, .array }, 2, cat) },
     .{ "array_dims", strict(&.{.array}, 1, dims) },
-    .{ "array_fill", withNull(&.{ .any, .array }, 2, fill) },
+    .{ "array_fill", withNull(&.{ .any, .array, .array }, 2, fill) },
     .{ "array_larger", strict(&.{ .array, .array }, 2, larger) },
     .{ "array_length", strict(&.{ .array, .integer }, 1, length) },
     .{ "array_lower", strict(&.{ .array, .integer }, 2, lower) },
@@ -183,7 +183,10 @@ fn joined(gpa: Allocator, left: Value, right: Value) Error!Value {
 }
 
 fn fill(gpa: Allocator, values: []const Value) Error!Value {
-    if (values[1] == .null_value) return error.InvalidArgument;
+    for (values[1..]) |value| if (value == .null_value) {
+        const text = "dimension array or low bound array cannot be null";
+        return reason.give(@as(Error, error.InvalidArgument), "22004", text, .{});
+    };
     const dimensions = values[1].array;
     if (dimensions.len > array_part.dimensions_max) {
         return array_part.tooManyDimensions(dimensions.len);
@@ -191,15 +194,39 @@ fn fill(gpa: Allocator, values: []const Value) Error!Value {
     var lengths: [array_part.dimensions_max]usize = undefined;
     var size: i64 = @intFromBool(dimensions.len > 0);
     for (lengths[0..dimensions.len], dimensions) |*to, dimension| {
-        if (dimension == .null_value) return error.InvalidArgument;
+        if (dimension == .null_value) return nullDimension();
         if (dimension != .integer) return error.TypeError;
         if (dimension.integer < 0 or dimension.integer > length_max) return error.ValueOutOfRange;
         to.* = @intCast(dimension.integer);
         size *|= dimension.integer;
     }
+    if (values.len > 2) try checkBounds(values[2].array, dimensions.len);
     if (size > length_max) return error.ValueOutOfRange;
     if (size == 0) return .{ .array = try gpa.alloc(Value, 0) };
     return .{ .array = try array_part.filled(gpa, lengths[0..dimensions.len], values[0]) };
+}
+
+fn nullDimension() Error {
+    const err: Error = error.InvalidArgument;
+    return reason.give(err, "22004", "dimension values cannot be null", .{});
+}
+
+/// Each dimension of an array begins with 1 here.
+fn checkBounds(bounds: []const Value, count: usize) Error!void {
+    const err: Error = error.InvalidArgument;
+    if (bounds.len != count) {
+        const why = reason.give(err, "2202E", "wrong number of array subscripts", .{});
+        const text = "Low bound array has different size than dimensions array.";
+        reason.explain(text, .{});
+        return why;
+    }
+    for (bounds) |bound| {
+        if (bound == .null_value) return nullDimension();
+        if (bound != .integer) return error.TypeError;
+        if (bound.integer == 1) continue;
+        const text = "an array that does not begin with 1 is not supported";
+        return reason.give(err, "0A000", text, .{});
+    }
 }
 
 /// The elements of a new array.
@@ -271,8 +298,11 @@ fn haveCommon(left: []const Value, right: []const Value) bool {
 }
 
 fn position(_: Allocator, values: []const Value) Error!Value {
-    if (values.len > 2 and values[2] == .null_value) return error.InvalidArgument;
     if (values[0] == .null_value) return .null_value;
+    if (values.len > 2 and values[2] == .null_value) {
+        const text = "initial position must not be null";
+        return reason.give(@as(Error, error.InvalidArgument), "22004", text, .{});
+    }
     const array = values[0].array;
     try checkDimensions(array, "searching for elements in");
     try checkElement(array, values[1]);

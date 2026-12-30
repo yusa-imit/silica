@@ -18,6 +18,7 @@ const EngineError = engine.EngineError;
 const enum_type = @import("enum_type.zig");
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
+const function_list = @import("function_list.zig");
 const Value = executor.Value;
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
@@ -34,6 +35,7 @@ const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const stored_text = @import("stored_text.zig");
+const system_types = @import("system_types.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const stored_time = @import("stored_time.zig");
 const trigger = @import("trigger.zig");
@@ -126,7 +128,37 @@ fn createFunction(
     } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
         return Database.catalogError(err);
     db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
+    try warnOfBuiltin(db, arena, &own);
     if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
+}
+
+/// A call means the function that every database has, whatever the arguments are. In PostgreSQL it
+/// means the one that takes them better, which is never this one if both take the same.
+pub fn warnOfBuiltin(
+    db: *Database,
+    arena: Allocator,
+    function: *const StoredFunction,
+) Allocator.Error!void {
+    const place = schema.split(overload.nameOf(function.name));
+    const is_called = !function.is_procedure and function.result.kind != .trigger;
+    if (!is_called or !own_function.isBuiltin(place.own)) return;
+    const types = try arena.alloc(?u32, function.parameters.len);
+    for (types, function.parameters) |*to, *parameter| {
+        to.* = system_types.numberOf(parameter.type);
+    }
+    var listed = function_list.named(place.own);
+    while (listed.next()) |found| if (found.takesTypes(types)) return;
+    const text = "a call of \"{s}\" means the function of every database that has the name";
+    const is_public = place.isIn(schema.public);
+    try db.addNotice(&.{
+        .level = .warning,
+        .sqlstate = "01000".*,
+        .message = try std.fmt.allocPrint(arena, text, .{place.own}),
+        .hint = if (is_public)
+            "Give the function another name."
+        else
+            "Give the function another name, or write its schema before the name in each call.",
+    });
 }
 
 fn checkBody(

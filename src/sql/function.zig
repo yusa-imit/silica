@@ -234,15 +234,6 @@ const functions = std.StaticStringMap(Function).initComptime(
         spread_function.functions ++ text_function.functions ++ time_function.functions,
 );
 
-/// Each function has a place in a list, for the tables of the system.
-pub fn placeOf(name: []const u8) ?usize {
-    return functions.getIndex(name);
-}
-
-pub fn nameAt(place: usize) ?[]const u8 {
-    return if (place < functions.kvs.len) functions.kvs.keys[place] else null;
-}
-
 pub fn find(name: []const u8) ?Function {
     var buffer: [32]u8 = undefined;
     if (name.len > buffer.len) return null;

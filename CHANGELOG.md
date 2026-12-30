@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The built-in functions in `pg_proc`**, with the numbers, the arguments and the results of PostgreSQL. It had only
+  the functions of the user, so `'lower(text)'::regprocedure` was an error and database tools showed no built-in
+  functions.
+- **`rank(value) WITHIN GROUP (ORDER BY ...)`**, `dense_rank`, `percent_rank` and `cume_dist`: the place that a row with
+  this value would have. `percentile_cont` takes an INTERVAL.
+- More forms of functions: `width_bucket(value, limits)`, `generate_subscripts(array, 1, true)`, `overlay` and
+  `like_escape` of BYTEA, `length(bytes, encoding)`, and `ts_headline` of JSON and JSONB.
+- A warning at `CREATE FUNCTION` if a built-in function has the name, because a call means that one.
 - **`CREATE AGGREGATE`**: an aggregate from functions of your own or from those of PostgreSQL behind its operators, such
   as `int4pl` and `jsonb_concat`. It works with GROUP BY, DISTINCT, ORDER BY, FILTER and OVER, and `pg_dump` and
   `.dump` keep it. See [CREATE AGGREGATE](docs/SQL_REFERENCE.md#create-aggregate).
@@ -464,6 +472,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **A new connection takes 40 ms less.** The server sent its greeting in two parts, and the second one waited until the
+  client had confirmed the first. That was so for each client that asks for TLS first, as psql and most drivers do.
 - A computed column of a view, read through another view, was a text for the statement around it: `WHERE total > 20` was
   the error `operator does not exist: text > integer`.
 - `INSERT ... ON CONFLICT DO UPDATE` through a view is an error if the row that is there is none that the view shows, as

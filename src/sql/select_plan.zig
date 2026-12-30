@@ -720,6 +720,10 @@ const SelectPlan = struct {
             else => unreachable, // The caller has only these two.
         };
         for (call.args) |arg| try refuseCalls(self.planner, arg, .aggregate);
+        if (source.* == .ordered_set_agg) for (call.args) |arg| {
+            // It has one value for all rows of the group.
+            _ = try self.read(arg);
+        };
         for (call.order_by) |item| try refuseCalls(self.planner, item.expr, .aggregate);
         if (call.filter) |condition| try refuseCalls(self.planner, condition, .filter);
         if (!self.readsInput(source)) {
@@ -803,9 +807,9 @@ const SelectPlan = struct {
         call: @FieldType(Expr, "ordered_set_agg"),
         name: []const u8,
     ) PlanError!PlanNode.AggregateExpr {
-        const func = planner_mod.aggFuncFromName(call.name).?;
-        assert(call.args.len == func.directArgsLen().?); // The analyzer refuses others.
-        assert(call.order_by.len == 1);
+        const func = planner_mod.orderedSetFromName(call.name).?;
+        // The analyzer refuses others.
+        assert(func.takesDirect(call.args.len, call.order_by.len).?);
         return .{
             .func = func,
             .args = call.args,

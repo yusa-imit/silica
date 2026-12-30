@@ -6,7 +6,8 @@ const Dump = @import("dump.zig").Dump;
 const Session = @import("answer_test.zig").Session;
 const Storage = @import("../storage/storage.zig").Storage;
 const info_page_id = @import("../storage/pages.zig").info_page_id;
-const allocator = std.testing.allocator;
+const testing = std.testing;
+const allocator = testing.allocator;
 
 /// A database that Silica 2.0 has made. It kept names without quotes as they were written.
 fn initOld(statements: []const []const u8) !Session {
@@ -295,4 +296,46 @@ test "a WITH query and a table with the same name" {
             "p WHERE p.id = t.id) SELECT id FROM t ORDER BY 1",
         "1;2;3;4",
     );
+}
+
+/// Runs the statement and compares the only notice that it gives, or none.
+fn expectNotice(session: *Session, sql: []const u8, message: ?[]const u8) !void {
+    session.db.notices.clear();
+    try session.run(sql);
+    const notices = session.db.notices.items.items;
+    if (message) |wanted| {
+        try testing.expectEqual(1, notices.len);
+        try testing.expectEqualStrings(wanted, notices[0].message);
+    } else try testing.expectEqual(0, notices.len);
+}
+
+test "a function with the name of a built-in one" {
+    var session = try Session.init(&.{"CREATE SCHEMA app"});
+    defer session.deinit();
+    const body = " LANGUAGE sql AS 'SELECT 7'";
+    const text = "a call of \"round\" means the function of every database that has the name";
+    try expectNotice(
+        &session,
+        "CREATE FUNCTION round(a integer, b text) RETURNS integer" ++ body,
+        text,
+    );
+    try expectNotice(
+        &session,
+        "CREATE FUNCTION app.round(a text) RETURNS integer" ++ body,
+        text,
+    );
+    try session.expect("SELECT app.round('x')", "7");
+    try expectNotice(&session, "CREATE FUNCTION sevens() RETURNS integer" ++ body, null);
+    try expectNotice(
+        &session,
+        "ALTER FUNCTION sevens() RENAME TO lower",
+        "a call of \"lower\" means the function of every database that has the name",
+    );
+    // CALL never means a built-in function.
+    try expectNotice(
+        &session,
+        "CREATE PROCEDURE left(INOUT a integer) LANGUAGE plpgsql AS 'BEGIN a := a + 1; END'",
+        null,
+    );
+    try session.expect("CALL left(4)", "5");
 }

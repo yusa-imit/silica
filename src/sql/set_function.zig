@@ -83,7 +83,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "generate_series", Function{ .args_min = 2, .args_max = 4 } },
     .{ "generate_subscripts", Function{
         .args_min = 2,
-        .args_max = 2,
+        .args_max = 3,
         .stands_for = .subscripts,
     } },
     .{ "json_array_elements", Function.elements },
@@ -236,12 +236,41 @@ pub fn standardCall(arena: Allocator, call: Call) Allocator.Error!Call {
             return .{ .name = "generate_series", .args = args };
         },
         .subscripts => {
-            const args = try arena.alloc(*const Expr, 2);
-            args[0] = try exprOf(arena, .{ .name = "array_lower", .args = call.args });
-            args[1] = try exprOf(arena, .{ .name = "array_upper", .args = call.args });
+            const args = try arena.alloc(*const Expr, call.args.len);
+            args[0] = try exprOf(arena, .{ .name = "array_lower", .args = call.args[0..2] });
+            args[1] = try exprOf(arena, .{ .name = "array_upper", .args = call.args[0..2] });
+            if (args.len == 3) {
+                const is_reverse = call.args[2];
+                const ends = [_]*const Expr{ args[0], args[1] };
+                args[0] = try choice(arena, is_reverse, ends[1], ends[0]);
+                args[1] = try choice(arena, is_reverse, ends[0], ends[1]);
+                const steps = try arena.dupe(Expr, &.{
+                    .{ .integer_literal = 1 },
+                    .{ .integer_literal = -1 },
+                });
+                args[2] = try choice(arena, is_reverse, &steps[1], &steps[0]);
+            }
             return .{ .name = "generate_series", .args = args };
         },
     }
+}
+
+/// `a` if the condition is true and `b` if it is false. NULL if nobody knows.
+fn choice(
+    arena: Allocator,
+    condition: *const Expr,
+    a: *const Expr,
+    b: *const Expr,
+) Allocator.Error!*const Expr {
+    const not = try arena.create(Expr);
+    not.* = .{ .unary_op = .{ .op = .not, .operand = condition } };
+    const branches = try arena.dupe(ast.WhenClause, &.{
+        .{ .condition = condition, .result = a },
+        .{ .condition = not, .result = b },
+    });
+    const expr = try arena.create(Expr);
+    expr.* = .{ .case_expr = .{ .operand = null, .when_clauses = branches, .else_expr = null } };
+    return expr;
 }
 
 fn exprOf(arena: Allocator, call: Call) Allocator.Error!*const Expr {

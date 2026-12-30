@@ -26,6 +26,7 @@ const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
 const extended = @import("extended.zig");
+const function_list = @import("function_list.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const schema_mod = @import("schema.zig");
 const Span = @import("stability.zig").Span;
@@ -1092,17 +1093,26 @@ pub const Call = struct {
     /// Two functions with the name are as bad as none.
     fn functionNamed(self: *Call, schema: ?u32, name: []const u8, is_needed: bool) EvalError!?u32 {
         var number: ?u32 = null;
+        var count: usize = 0;
         for (self.snapshot.functions.values()) |*found| {
             if (!std.mem.eql(u8, found.own, name)) continue;
             if (!self.isMeant(.function, schema, found)) continue;
-            if (number != null) {
-                if (!is_needed) return null;
-                const text = "more than one function named \"{s}\"";
-                return evalError(self.db, self.db.refuse("42725", name, text, .{name}));
-            }
             number = found.number;
+            count += 1;
         }
-        return number orelse system_text.findOwnFunction(name);
+        if (isOfSystem(schema)) {
+            var listed = function_list.named(name);
+            while (listed.next()) |found| : (count += 1) number = found.number;
+        }
+        if (count < 2) return number orelse system_text.findOwnFunction(name);
+        if (!is_needed) return null;
+        const text = "more than one function named \"{s}\"";
+        return evalError(self.db, self.db.refuse("42725", name, text, .{name}));
+    }
+
+    /// Whether a name with the schema can mean what every database has.
+    fn isOfSystem(schema: ?u32) bool {
+        return schema == null or schema == @backingInt(Schema.pg_catalog);
     }
 
     /// The function with parameters of the types in `list`, which has the parentheses too.
@@ -1115,6 +1125,10 @@ pub const Call = struct {
             while (rest.next()) |text| {
                 try types.append(self.arena, try self.typeNamed(std.mem.trim(u8, text, " ")));
             }
+        }
+        if (isOfSystem(schema)) {
+            var listed = function_list.named(name);
+            while (listed.next()) |found| if (found.takesTypes(types.items)) return found.number;
         }
         for (self.snapshot.functions.values()) |*found| {
             if (!std.mem.eql(u8, found.own, name)) continue;
@@ -1266,7 +1280,10 @@ pub const Call = struct {
             },
             else => {},
         }
-        const placed = snapshot.functions.getPtr(wanted) orelse return .null_value;
+        const placed = snapshot.functions.getPtr(wanted) orelse {
+            const listed = function_list.numbered(wanted) orelse return .null_value;
+            return self.definitionOfListed(kind, &listed);
+        };
         const function = placed.info;
         switch (kind) {
             .function => {
@@ -1286,6 +1303,31 @@ pub const Call = struct {
             .function_result => {
                 if (function.is_procedure) return .null_value;
                 try system_text.writeResult(out, snapshot, function);
+            },
+            else => unreachable, // `answer` calls it for these.
+        }
+        return self.written();
+    }
+
+    fn definitionOfListed(
+        self: *Call,
+        kind: Kind,
+        listed: *const function_list.Listed,
+    ) (EvalError || Writer.Error)!Value {
+        const out = &self.out.writer;
+        switch (kind) {
+            .function => {
+                if (listed.kind == .aggregate) {
+                    const text = "\"{s}\" is an aggregate function";
+                    return refuse(self.db, "42809", text, .{listed.name});
+                }
+                return .null_value;
+            },
+            .function_arguments => try system_text.writeListedParameters(out, listed, .written),
+            .function_identity => try system_text.writeListedParameters(out, listed, .left_out),
+            .function_result => {
+                if (listed.kind == .procedure) return .null_value;
+                try system_text.writeListedResult(out, listed);
             },
             else => unreachable, // `answer` calls it for these.
         }
@@ -1328,6 +1370,7 @@ pub const Call = struct {
             return .{ .boolean = snapshot.isVisible(.function, found.schema, found.own) };
         }
         if (system_types.find(wanted) != null) return .{ .boolean = true };
+        if (function_list.numbered(wanted) != null) return .{ .boolean = true };
         for (snapshot.types.values()) |*found| {
             if (found.number != wanted and found.array != wanted) continue;
             return .{ .boolean = snapshot.isVisible(.type, found.schema, found.own) };

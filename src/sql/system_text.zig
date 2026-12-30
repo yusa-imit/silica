@@ -13,8 +13,7 @@ const column_names = @import("column_names.zig");
 const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
 const extended = @import("extended.zig");
-const function_mod = @import("function.zig");
-const operator_function = @import("operator_function.zig");
+const function_list = @import("function_list.zig");
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
 const path_text = @import("path_text.zig");
@@ -105,7 +104,9 @@ pub fn writeObject(
                 return out.writeAll(")");
             }
             if (ownFunctionName(number)) |own| return own.write(out);
-            if (operatorFunctionName(number)) |own| return out.writeAll(own);
+            if (function_list.numbered(number)) |*listed| {
+                return writeListed(out, snapshot, listed, object_type == .regprocedure);
+            }
         },
         .regrole => if (roleName(snapshot, number)) |name| return writeName(out, name),
         .regtype => if (try writeType(out, snapshot, number, null)) return,
@@ -128,6 +129,42 @@ fn writeFunctionName(
         try writeSchema(out, snapshot, function.schema);
     }
     return writePlaced(out, snapshot, .function, function);
+}
+
+/// A function that every database has. Without its parameters, it has its schema before its name if
+/// there are others with the name.
+fn writeListed(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    listed: *const function_list.Listed,
+    has_parameters: bool,
+) Writer.Error!void {
+    if (!has_parameters) {
+        if (!isOnly(snapshot, listed)) try out.writeAll("pg_catalog.");
+        return writeName(out, listed.name);
+    }
+    try writeName(out, listed.name);
+    try out.writeAll("(");
+    var arguments = listed.arguments();
+    var count: usize = 0;
+    while (arguments.next()) |argument| {
+        if (!argument.mode.isInput()) continue;
+        if (count > 0) try out.writeAll(",");
+        count += 1;
+        _ = try system_types.write(out, argument.type, null);
+    }
+    try out.writeAll(")");
+}
+
+/// Whether nothing else that a statement finds has the name.
+fn isOnly(snapshot: *const Snapshot, listed: *const function_list.Listed) bool {
+    var same = function_list.named(listed.name);
+    while (same.next()) |other| if (other.number != listed.number) return false;
+    for (snapshot.functions.values()) |*other| {
+        if (!std.mem.eql(u8, other.own, listed.name)) continue;
+        if (snapshot.isVisible(.function, other.schema, other.own)) return false;
+    }
+    return true;
 }
 
 /// The name of a relation, a type or a function, with its schema if a statement would not find it
@@ -232,25 +269,6 @@ pub fn ownFunctionAt(gpa: Allocator, place: usize) Allocator.Error!?struct { u32
     const function = ownFunction(place);
     const parts = [_][]const u8{ function.prefix, function.separator, function.last };
     return .{ @intCast(own_function_min + place), try std.mem.concat(gpa, u8, &parts) };
-}
-
-/// The functions of `operator_function.zig`, and behind them those of `function.zig`.
-const operator_function_min = 15_000;
-
-fn operatorFunctionName(number: u32) ?[]const u8 {
-    if (number < operator_function_min) return null;
-    const place = number - operator_function_min;
-    if (place < operator_function.count) return operator_function.nameAt(place);
-    return function_mod.nameAt(place - operator_function.count);
-}
-
-/// The number of a function of Silica, for a table of the system that names it.
-pub fn numberOfBuiltin(name: []const u8) ?u32 {
-    const place = operator_function.placeOf(name) orelse place: {
-        const place = function_mod.placeOf(name) orelse return findOwnFunction(name);
-        break :place operator_function.count + place;
-    };
-    return @intCast(operator_function_min + place);
 }
 
 pub fn findOwnFunction(name: []const u8) ?u32 {
@@ -705,6 +723,56 @@ pub fn writeParameters(
         const shown: path_text.Shown = .{ .snapshot = snapshot, .sql = parameter.default_sql };
         try out.print(" DEFAULT {f}", .{shown});
     }
+}
+
+/// The parameters of a function that every database has.
+pub fn writeListedParameters(
+    out: *Writer,
+    listed: *const function_list.Listed,
+    defaults: Defaults,
+) Writer.Error!void {
+    var arguments = listed.arguments();
+    var before: ?function_list.Argument = null;
+    while (arguments.next()) |argument| : (before = argument) {
+        if (argument.mode == .table) continue;
+        const is_first_of_order = argument.is_ordered and (before == null or !before.?.is_ordered);
+        if (is_first_of_order) {
+            try out.writeAll(if (before == null) "ORDER BY " else " ORDER BY ");
+        } else if (before != null) try out.writeAll(", ");
+        try writeArgument(out, &argument, defaults);
+    }
+    const last = before orelse return;
+    // Those of such an aggregate are of the same types as what it orders.
+    if (listed.isHypothetical()) {
+        try out.writeAll(" ORDER BY ");
+        try writeArgument(out, &last, defaults);
+    }
+}
+
+fn writeArgument(
+    out: *Writer,
+    argument: *const function_list.Argument,
+    defaults: Defaults,
+) Writer.Error!void {
+    try out.writeAll(switch (argument.mode) {
+        .in, .table => "",
+        .out => "OUT ",
+        .inout => "INOUT ",
+        .variadic => "VARIADIC ",
+    });
+    if (argument.name.len > 0) {
+        try writeName(out, argument.name);
+        try out.writeAll(" ");
+    }
+    _ = try system_types.write(out, argument.type, null);
+    if (defaults == .written and argument.default.len > 0) {
+        try out.print(" DEFAULT {s}", .{argument.default});
+    }
+}
+
+pub fn writeListedResult(out: *Writer, listed: *const function_list.Listed) Writer.Error!void {
+    if (listed.is_set) try out.writeAll("SETOF ");
+    _ = try system_types.write(out, listed.result, null);
 }
 
 pub fn writeResult(

@@ -2787,7 +2787,7 @@ fn evalNamed(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Value {
-    if (args.len < named.required) return EvalError.TypeError;
+    if (args.len < named.required and named.others.len == 0) return EvalError.TypeError;
     // SAFETY: `ArgumentRoom` says how many of them there are.
     var room: ArgumentRoom = undefined;
     if (args.len <= ArgumentRoom.count) {

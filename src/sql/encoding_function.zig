@@ -8,21 +8,50 @@ const EvalError = @import("executor.zig").EvalError;
 const refuse = @import("system_function.zig").refuse;
 const Value = @import("executor.zig").Value;
 
-const Encoding = enum {
+pub const Encoding = enum {
     utf8,
     latin1,
 
     fn named(db: *Database, name: []const u8, comptime role: []const u8) EvalError!Encoding {
+        const why = "invalid " ++ role ++ " encoding name \"{s}\"";
+        return find(name) orelse refuse(db, "22023", why, .{name});
+    }
+
+    pub fn find(name: []const u8) ?Encoding {
         const names = std.StaticStringMapWithEql(Encoding, eqlName).initComptime(.{
             .{ "utf8", .utf8 },
             .{ "unicode", .utf8 },
             .{ "latin1", .latin1 },
             .{ "iso88591", .latin1 },
         });
-        var buffer: [16]u8 = undefined;
-        const why = "invalid " ++ role ++ " encoding name \"{s}\"";
-        return names.get(lettersOf(&buffer, name)) orelse refuse(db, "22023", why, .{name});
+        var buffer: [16]u8 = undefined; // SAFETY: `lettersOf` gives what it has written.
+        return names.get(lettersOf(&buffer, name));
     }
+
+    /// The first bytes that are no character. Null if there are none.
+    pub fn wrongPart(encoding: Encoding, bytes: []const u8) ?[]const u8 {
+        if (encoding != .utf8) return null;
+        var place: usize = 0;
+        while (place < bytes.len) {
+            const length = std.unicode.utf8ByteSequenceLength(bytes[place]) catch 1;
+            const part = bytes[place..@min(bytes.len, place + length)];
+            if (!std.unicode.utf8ValidateSlice(part)) return part;
+            place += length;
+        }
+        return null;
+    }
+
+    pub const Wrong = struct {
+        encoding: Encoding,
+        part: []const u8,
+
+        pub fn format(self: Wrong, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            var buffer: [32]u8 = undefined; // SAFETY: `shown` gives what it has written.
+            const name = if (self.encoding == .utf8) "UTF8" else "LATIN1";
+            const why = "invalid byte sequence for encoding \"{s}\": {s}";
+            try writer.print(why, .{ name, shown(&buffer, self.part) });
+        }
+    };
 
     /// The letters and digits. Nothing else counts in the name of an encoding.
     fn lettersOf(buffer: *[16]u8, name: []const u8) []const u8 {
@@ -69,13 +98,7 @@ fn decoded(
     if (std.mem.findScalar(u8, bytes, 0) != null) return isInvalid(db, encoding, "\x00");
     switch (encoding) {
         .utf8 => {
-            var place: usize = 0;
-            while (place < bytes.len) {
-                const length = std.unicode.utf8ByteSequenceLength(bytes[place]) catch 1;
-                const part = bytes[place..@min(bytes.len, place + length)];
-                if (!std.unicode.utf8ValidateSlice(part)) return isInvalid(db, .utf8, part);
-                place += length;
-            }
+            if (encoding.wrongPart(bytes)) |part| return isInvalid(db, .utf8, part);
             return bytes;
         },
         .latin1 => {
@@ -115,10 +138,8 @@ fn encoded(
 }
 
 fn isInvalid(db: *Database, encoding: Encoding, part: []const u8) EvalError {
-    var buffer: [32]u8 = undefined;
-    const name = if (encoding == .utf8) "UTF8" else "LATIN1";
-    const why = "invalid byte sequence for encoding \"{s}\": {s}";
-    return refuse(db, "22021", why, .{ name, shown(&buffer, part) });
+    const wrong: Encoding.Wrong = .{ .encoding = encoding, .part = part };
+    return refuse(db, "22021", "{f}", .{wrong});
 }
 
 /// `0xea 0xb0`

@@ -362,7 +362,7 @@ pub fn checkNext(first: ?Value, next: Value) Error!void {
     if (next == .null_value or (first != null and first.? == .null_value)) {
         return reason.give(Error.TypeError, "22004", "cannot accumulate null arrays", .{});
     }
-    if (next.array.len == 0) {
+    if (first == null and next.array.len == 0) {
         return reason.give(Error.TypeError, "2202E", "cannot accumulate empty arrays", .{});
     }
     if (first != null and !haveSameDimensions(first.?.array, next.array)) {

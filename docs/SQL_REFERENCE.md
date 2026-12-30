@@ -933,7 +933,7 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 | Function | Rows |
 |----------|------|
 | `generate_series(first, last [, step [, zone]])` | Numbers or times. For two times, the step is an INTERVAL, whose days are those of the time zone |
-| `generate_subscripts(array, 1)` | The places in an array: 1, 2 and so on |
+| `generate_subscripts(array, 1 [, is_reverse])` | The places in an array: 1, 2 and so on |
 | `unnest(array [, array ...])` | The elements, with a column for each array |
 | `string_to_table(text, sep [, null])` | The parts of a text |
 | `regexp_split_to_table(text, pattern [, flags])` | The parts between the matches |
@@ -2549,6 +2549,7 @@ a result, such as in `ln(0)` or `sqrt(-1)`, is an error.
 | `floor(x)` | Floor | `floor(4.8)` → 4 |
 | `round(x, digits)` | Round | `round(3.14159, 2)` → 3.14, `round(2.5)` → 3 |
 | `trunc(x)` | Truncate | `trunc(4.8)` → 4 |
+| `width_bucket(x, low, high, n)`, `width_bucket(x, limits)` | Which of n equal parts x is in, 0 if it is below them and n + 1 above. Or how many of the sorted limits x is not below | `width_bucket(5, ARRAY[1,3,9])` → 2 |
 | `mod(x, y)` | Remainder, as `%` | `mod(10, 3)` → 1 |
 | `div(x, y)` | How often y fits in x, a NUMERIC | `div(9, 4)` → 2 |
 | `gcd(x, y)`, `lcm(x, y)` | Greatest common divisor, least common multiple | `gcd(12, 18)` → 6 |
@@ -2794,7 +2795,7 @@ ORDER BY ts_rank(document, query) DESC;
 | `plainto_tsquery(text)` | One that asks for all words | `plainto_tsquery('fat cats')` → `'fat' & 'cat'` |
 | `phraseto_tsquery(text)` | One that asks for the words in this order | `phraseto_tsquery('fat cats')` → `'fat' <-> 'cat'` |
 | `websearch_to_tsquery(text)` | What people type into a search field: `"fat cats" or -dogs`. No text is an error | |
-| `ts_headline(text, query [, options])` | The part of a text that fits best, with marks around the words | `ts_headline('Fat cats', to_tsquery('cat'))` → `Fat <b>cats</b>` |
+| `ts_headline(text, query [, options])` | The part of a text that fits best, with marks around the words. In JSON, that of each text | `ts_headline('Fat cats', to_tsquery('cat'))` → `Fat <b>cats</b>` |
 | `ts_rank(document, query [, norm])` | How often the words are there. `ts_rank_cd` looks at how close they are. Both take four numbers for the weights D, C, B and A in front | |
 | `setweight(document, weight [, words])` | With a weight at the places, A to D | `setweight('cat:1', 'A')` → `'cat':1A` |
 | `strip(document)`, `length(document)` | Without places, and the number of words | `length('a b'::TSVECTOR)` → 2 |
@@ -2812,8 +2813,8 @@ An index on an expression needs the same configuration in the query: `WHERE to_t
 It has the words and not their places, so a query with `<->` also looks at the rows. One such as `!cat`, which most
 rows fit, reads the whole table.
 
-Texts, places, ranks and headlines are those of PostgreSQL. Dictionaries, `ts_rewrite`, `ts_stat`, `ts_debug`,
-`tsvector_update_trigger` and `ts_headline` for JSON are not there.
+Texts, places, ranks and headlines are those of PostgreSQL. Dictionaries, `ts_rewrite`, `ts_stat`, `ts_debug` and
+`tsvector_update_trigger` are not there.
 
 ### Number Templates
 
@@ -2849,6 +2850,21 @@ too many digits for the template is shown as `#`.
 | `corr(y, x)`, `covar_pop`, `covar_samp`, `regr_slope`, `regr_intercept`, `regr_r2` ... | What two columns have to do with each other, a REAL | `SELECT corr(price, sales) FROM products` |
 | `any_value(expr)` | One of the values that are not NULL | `SELECT any_value(name) FROM users` |
 | `range_agg(expr)`, `range_intersect_agg(expr)` | All [ranges](#range-types), or what they have in common | `SELECT range_agg(during) FROM bookings` |
+
+These need the values in an order, which stands behind the call: `percentile_cont(0.5) WITHIN GROUP (ORDER BY price)`.
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `percentile_cont(part)` | The value that this part of them is below, between two of them if it has to be: 0.5 is the median. Of numbers, or of INTERVAL. A list of parts gives a list | `percentile_cont(0.5) WITHIN GROUP (ORDER BY price)` |
+| `percentile_disc(part)` | The same, always one of the values, of any type | `percentile_disc(ARRAY[0.5, 0.95]) WITHIN GROUP (ORDER BY took)` |
+| `mode()` | The value that comes most often | `mode() WITHIN GROUP (ORDER BY city)` |
+| `rank(value, ...)`, `dense_rank` | The place that a row with these values would have among the others | `rank(1200) WITHIN GROUP (ORDER BY score DESC)` |
+| `percent_rank(value, ...)`, `cume_dist` | The same as a part of all rows, from 0 to 1 | `cume_dist(1200) WITHIN GROUP (ORDER BY score)` |
+
+```sql
+SELECT city, percentile_cont(0.5) WITHIN GROUP (ORDER BY age) AS median, rank(30) WITHIN GROUP (ORDER BY age)
+FROM users GROUP BY city;
+```
 
 ### Sequence Functions
 
@@ -3353,7 +3369,8 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
 - `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
   it. `SET search_path` gives it a path of its own.
-- A function with the name of a [built-in one](#built-in-functions) can be made, and nothing calls it.
+- A function with the name of a [built-in one](#built-in-functions) can be made, and a warning says that a call still
+  means the built-in one. In another schema than `public`, `app.round(x)` calls it.
 
 #### Several functions with one name
 
@@ -4116,6 +4133,7 @@ sees its own changes there.
 |---|---|
 | `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_description` | Tables, views, indexes, sequences, their columns, and what COMMENT says about them |
 | `pg_index`, `pg_indexes`, `pg_am`, `pg_opclass`, `pg_opfamily` | Indexes |
+| `pg_partitioned_table`, `pg_inherits` | Partitions and the tables that they belong to |
 | `pg_constraint`, `pg_trigger`, `pg_policy`, `pg_policies` | Constraints, triggers and policies |
 | `pg_depend`, `pg_rewrite` | What needs what: a view its tables, a default its sequence, a CHECK its functions |
 | `pg_sequence`, `pg_sequences` | Sequences |
@@ -4131,8 +4149,9 @@ sees its own changes there.
 | `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-and-cluster) has found out. The columns that count reads and writes are NULL |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
-Others, such as `pg_inherits` and `pg_publication`, are there and have no rows. The number of a table comes from its
-name, so it is another one after a RENAME.
+Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its
+name, so it is another one after a RENAME. The built-in functions have the numbers of PostgreSQL in `pg_proc`, a line
+for each list of arguments.
 
 The views of `information_schema` say much of the same in the words of the SQL standard, which other databases
 have too:
@@ -4329,8 +4348,8 @@ These work as they are: `==`, `typeof(x)`, `?` for a parameter, `BLOB`, `X'41'`,
 
 ## Performance Tips
 
-1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
-   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@`, `@?`, `?`, `?&` and `?|`.
+1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and foreign
+   keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@`, `@?`, `?`, `?&` and `?|`.
    ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
 2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,
