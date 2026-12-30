@@ -33,6 +33,7 @@ const policy = @import("policy.zig");
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
+const stored_setting = @import("stored_setting.zig");
 const Definition = @import("../config/manager.zig").Definition;
 const SettingShown = @import("../config/shown.zig").Shown;
 const settings = @import("../config/parameters.zig");
@@ -81,6 +82,7 @@ const Rows = struct {
             .pg_database => try self.addDatabase(),
             .pg_default_acl => try self.addDefaultPrivileges(),
             .pg_depend => try self.addDependencies(),
+            .pg_db_role_setting => try self.addStoredSettings(),
             .pg_description => try self.addDescriptions(),
             .pg_enum => try self.addLabels(),
             .pg_extension => try self.addExtensions(),
@@ -123,7 +125,6 @@ const Rows = struct {
             .pg_amproc,
             .pg_cast,
             .pg_conversion,
-            .pg_db_role_setting,
             .pg_event_trigger,
             .pg_foreign_data_wrapper,
             .pg_foreign_server,
@@ -152,13 +153,15 @@ const Rows = struct {
         }
     }
 
-    /// Adds a row. `fields` has the columns that are not NULL, 0, false or empty.
+    /// Adds a row. `fields` has the columns that are not NULL, 0, false or empty. A field without a
+    /// value is for another table that is made in the same place.
     fn add(self: *Rows, comptime id: Id, fields: anytype) Allocator.Error!void {
         const table = &system_tables.tables[@backingInt(id)];
         const Fields = @TypeOf(fields);
         comptime {
             @setEvalBranchQuota(20_000);
             for (@typeInfo(Fields).@"struct".field_names) |name| {
+                if (@FieldType(Fields, name) == void) continue;
                 if (catalog.placeOf(table.columns, name) == null) @compileError(name);
             }
         }
@@ -1614,6 +1617,7 @@ const Rows = struct {
             .rolconnlimit = -1,
             .rolpassword = own_password,
             .rolbypassrls = true,
+            .rolconfig = if (table == .pg_roles) try self.settingsOfRole(system_catalog.own_name),
             .oid = system_catalog.owner,
         });
         const roles = &self.snapshot.roles;
@@ -1629,8 +1633,32 @@ const Rows = struct {
             .rolpassword = if (shows_passwords) role.password else "********",
             .rolvaliduntil = try self.endOf(role),
             .rolbypassrls = role.bypassrls,
+            .rolconfig = if (table == .pg_roles) try self.settingsOfRole(role.name),
             .oid = number,
         });
+    }
+
+    fn settingsOfRole(self: *Rows, name: []const u8) !?[]const []const u8 {
+        const own_catalog = &self.snapshot.catalog;
+        const own = try stored_setting.settingsOf(own_catalog, self.arena, &.{ .role = name });
+        return if (own.len == 0) null else own;
+    }
+
+    fn addStoredSettings(self: *Rows) !void {
+        for (try stored_setting.all(&self.snapshot.catalog, self.arena)) |*own| {
+            const place = &own.place;
+            const database: u32 =
+                if (place.is_of_database) system_catalog.database_number else 0;
+            const role = if (place.role.len > 0)
+                system_text.roleNamed(self.snapshot, place.role) orelse continue
+            else
+                0;
+            try self.add(.pg_db_role_setting, .{
+                .setdatabase = database,
+                .setrole = role,
+                .setconfig = own.settings,
+            });
+        }
     }
 
     fn ownPassword(self: *Rows) !?[]const u8 {

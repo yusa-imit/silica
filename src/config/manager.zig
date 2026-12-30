@@ -209,10 +209,26 @@ pub const ConfigManager = struct {
 
     /// Sets what RESET goes back to, and the value itself. Not for use in a transaction.
     pub fn setInitial(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
-        const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const index = try self.indexFor(name);
         const definition = self.settings.items[index].definition;
         if (definition.is_fixed or definition.is_user) return error.FixedParameter;
         try self.start(index, text);
+    }
+
+    /// The name of the setting if SET would take the value.
+    pub fn check(
+        self: *const ConfigManager,
+        name: []const u8,
+        text: []const u8,
+    ) ConfigError![]const u8 {
+        const index = self.indexOf(name) orelse {
+            if (std.mem.findScalar(u8, name, '.') == null) return error.UnknownParameter;
+            return if (isCustomName(name)) name else error.InvalidParameterName;
+        };
+        const definition = self.settings.items[index].definition;
+        if (definition.is_fixed) return error.FixedParameter;
+        self.allocator.free(try canonical(self.allocator, definition, text));
+        return definition.name;
     }
 
     /// `setInitial` for the user of the session, after somebody has looked whether it may be this
@@ -221,6 +237,11 @@ pub const ConfigManager = struct {
         const index = self.indexOf("session_authorization").?;
         assert(self.settings.items[index].definition.is_user);
         try self.start(index, name);
+    }
+
+    /// As `setUser`, for the role that the session begins with.
+    pub fn setRole(self: *ConfigManager, name: []const u8) ConfigError!void {
+        try self.start(self.indexOf("role").?, name);
     }
 
     fn start(self: *ConfigManager, index: usize, text: []const u8) ConfigError!void {
@@ -594,7 +615,11 @@ test "a value that a setting does not have changes nothing" {
         errdefer std.log.err("{s} = {s}", .{ case[0], case[1] });
         try testing.expectError(case[2], config.set(case[0], case[1]));
         try testing.expectError(case[2], config.setLocal(case[0], case[1]));
+        try testing.expectError(case[2], config.check(case[0], case[1]));
     }
+    try testing.expectEqualStrings("TimeZone", try config.check("timezone", "Asia/Seoul"));
+    try testing.expectEqualStrings("app.user", try config.check("app.user", "x"));
+    try testing.expect(config.find("app.user") == null);
     try testing.expectError(error.UnknownParameter, config.reset("nothing"));
     for (config.settings.items) |setting| {
         try testing.expectEqualStrings(setting.initial, setting.value());
@@ -605,7 +630,9 @@ test "RESET goes back to the initial value" {
     var config = try sampleSettings();
     defer config.deinit();
     try config.setInitial("wait", "2s");
+    try config.setInitial("app.user", "ann");
     try config.set("wait", "3s");
+    try config.set("app.user", "bob");
     try config.set("title", "x");
     try config.reset("wait");
     try testing.expectEqualStrings("2s", config.get("wait").?);
@@ -613,6 +640,7 @@ test "RESET goes back to the initial value" {
     try config.set("wait", "3s");
     try config.resetAll();
     try testing.expectEqualStrings("2s", config.get("wait").?);
+    try testing.expectEqualStrings("ann", config.get("app.user").?);
     try testing.expectEqualStrings("", config.get("title").?);
 }
 

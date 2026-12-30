@@ -292,6 +292,10 @@ test "roles" {
     try expectAnswers("role");
 }
 
+test "ALTER ROLE ... SET" {
+    try expectAnswers("stored_setting");
+}
+
 test "the cases of letters beyond ASCII" {
     try expectAnswers("letters");
 }

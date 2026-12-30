@@ -548,6 +548,7 @@ pub const Server = struct {
         defer startup.deinit(self.allocator);
         var session = self.database.openSession(self.allocator, .{
             .environ_map = self.environ_map,
+            .has_stored_settings = false,
         }) catch |err| {
             log.warn("cannot open a session: {t}", .{err});
             return;
@@ -608,6 +609,8 @@ pub const Server = struct {
     /// some of them to read and write values. Without `standard_conforming_strings`, libpq doubles
     /// each backslash in a text that it puts into a statement.
     ///
+    /// What ALTER ROLE and ALTER DATABASE have stored comes before that.
+    ///
     /// PostgreSQL ends the connection if there is no such setting or value. Here only an unknown
     /// time zone does that, because all times would be wrong in another one. Other settings stay as
     /// they are.
@@ -620,6 +623,7 @@ pub const Server = struct {
     ) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
+        try session.useStoredSettings();
         const text = startup.params.get("options") orelse "";
         var options: options_mod.Iterator = .{ .arena = arena.allocator(), .rest = text };
         while (try options.next()) |setting| {

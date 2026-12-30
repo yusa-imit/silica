@@ -1314,6 +1314,12 @@ def check_passwords(silica_exe, directory):
                 "CREATE ROLE blank LOGIN",
                 "ALTER ROLE silica PASSWORD 'own'",
                 "GRANT CREATE ON SCHEMA public TO app",
+                "CREATE ROLE owner",
+                "GRANT owner TO one",
+                "ALTER ROLE one SET role = 'owner'",
+                "ALTER ROLE one SET timezone = 'Asia/Seoul'",
+                "ALTER ROLE silica SET app.name = 'own'",
+                "ALTER DATABASE shop SET app.name = 'shop'",
             ]:
                 client.query(sql)
     finally:
@@ -1341,7 +1347,12 @@ def check_passwords(silica_exe, directory):
         expect_no_login(server, "closed", "secret", 'role "closed" is not permitted to log in')
         server.connect("app", "new").close()
         server.connect("silica", "own").close()
-        with server.connect("one", "비밀번호"):
+        with server.connect("one", "비밀번호") as client:
+            settings = "current_setting('app.name'), current_setting('timezone')"
+            expect(
+                client.query(f"SELECT session_user, current_user, {settings}"),
+                [("one", "owner", "shop", "Asia/Seoul")],
+            )
             expect_no_login(server, "one", "비밀번호", 'too many connections for role "one"')
         deadline = time.monotonic() + 5  # The server notices a little later that the client is gone.
         while True:

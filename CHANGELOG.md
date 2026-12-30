@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
   [Architecture Guide](docs/ARCHITECTURE_GUIDE.md) say what is there, and no longer what was planned. The SQL reference
   has a page for those who come [from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database).
+- **`ALTER ROLE ... SET`** and `ALTER DATABASE ... SET` keep a setting such as `search_path` or `statement_timeout`
+  for the sessions that begin later. `pg_db_role_setting`, `\drds` of psql, `pg_dumpall` and `.dump` have them. See
+  [Configuration](docs/CONFIGURATION.md#the-statements).
 - **Tables with triggers or policies can get another name or schema**, and so can the columns that these name. The
   triggers and policies follow, also the policies of other tables. It was an error.
 - `ALTER TRIGGER ... ON ... RENAME TO`.

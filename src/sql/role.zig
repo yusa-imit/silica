@@ -23,6 +23,7 @@ const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
 const privilege = @import("privilege.zig");
 const scram = @import("scram.zig");
+const stored_setting = @import("stored_setting.zig");
 const Secret = scram.Secret;
 
 // ── Names ──
@@ -111,7 +112,9 @@ pub fn parseDrop(parser: *Parser) Error!ast.DropRoleStmt {
 }
 
 pub fn parseAlter(parser: *Parser) Error!ast.Stmt {
-    const name = try parseName(parser);
+    const is_all = parser.match(.kw_all);
+    const name = if (is_all) "" else try parseName(parser);
+    if (try stored_setting.parse(parser, if (is_all) null else name)) |stmt| return stmt;
     if (parser.match(.kw_rename)) {
         _ = try parser.expect(.kw_to);
         return .{ .alter_role = .{ .name = name, .new_name = try parseNewName(parser) } };
@@ -123,13 +126,6 @@ pub fn parseAlter(parser: *Parser) Error!ast.Stmt {
         .members = try parseNames(parser, parseName),
         .is_alter = true,
     } };
-    const token = parser.peek();
-    const has_database = parser.matchWord("in");
-    if (has_database) try parser.expectWord("database");
-    if (has_database or token.type == .kw_set or token.type == .kw_reset) {
-        const text = "a role cannot have settings of its own";
-        return parser.refuse(token, "0A000", text, .{});
-    }
     _ = parser.match(.kw_with);
     return .{ .alter_role = .{ .name = name, .options = try parseOptions(parser, false) } };
 }
@@ -470,6 +466,7 @@ fn rename(
     try grant.renameRole(db, arena, old_name, new_name);
     try default_privilege.renameRole(db, arena, old_name, new_name);
     try policy.renameRole(db, arena, old_name, new_name);
+    try stored_setting.moveRole(db, arena, old_name, new_name);
     db.catalog.dropRole(old_name, false) catch |err| return Database.catalogError(err);
 }
 
@@ -500,6 +497,7 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
             db.catalog.revokeRole(membership.role, membership.member) catch |err|
                 return Database.catalogError(err);
         };
+        try stored_setting.moveRole(db, arena, name, null);
         db.catalog.dropRole(name, false) catch |err| return Database.catalogError(err);
     }
 }

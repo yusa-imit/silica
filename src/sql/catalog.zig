@@ -1551,6 +1551,8 @@ pub const Catalog = struct {
         composite,
         role,
         role_member,
+        /// What ALTER ROLE ... SET and ALTER DATABASE ... SET have stored.
+        setting,
         sequence,
         function,
         table,
@@ -1584,6 +1586,7 @@ pub const Catalog = struct {
                 .composite => "composite:",
                 .role => "role:",
                 .role_member => "rolemember:",
+                .setting => "setting:",
                 .sequence => "sequence:",
                 .function => "func:",
                 .table => "",

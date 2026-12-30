@@ -818,7 +818,7 @@ pub const Analyzer = struct {
             .alter_trigger => |s| self.analyzeAlterTrigger(&s),
             // See `role.zig`, `grant.zig` and `default_privilege.zig`.
             .create_role, .drop_role, .alter_role, .grant, .grant_role => {},
-            .default_privileges, .owned => {},
+            .default_privileges, .owned, .stored_setting => {},
             .create_policy => |s| self.analyzeCreatePolicy(&s),
             // `policy.alter` looks at it as at one that makes the policy.
             .alter_policy => {},

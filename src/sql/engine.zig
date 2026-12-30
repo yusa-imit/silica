@@ -158,6 +158,7 @@ const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
+const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
 const IsolationLevel = mvcc_mod.IsolationLevel;
@@ -374,6 +375,10 @@ pub const OpenOptions = struct {
     /// change it with SET. With 0, the statement does not wait at all.
     lock_timeout_ms: ?u32 = null,
     standby_mode: StandbyMode = .disabled,
+    /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
+    /// ... SET` have stored. A server that has to ask for the user first calls
+    /// `useStoredSettings` later.
+    has_stored_settings: bool = true,
     /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
     /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
     environ_map: ?*const std.process.Environ.Map = null,
@@ -1507,8 +1512,29 @@ pub const Database = struct {
             .is_exclusive = opts.exclusive,
             .write_back_pages = opts.write_back_pages,
         });
-        errdefer storage.close(io);
-        return ofStorage(io, allocator, storage, opts);
+        return begin(io, allocator, storage, opts);
+    }
+
+    /// A session with its settings. The storage closes if this fails.
+    fn begin(io: Io, allocator: Allocator, storage: *Storage, opts: OpenOptions) !Database {
+        var db = ofStorage(io, allocator, storage, opts) catch |err| {
+            storage.close(io);
+            return err;
+        };
+        errdefer db.close();
+        // What cannot be read is an error of the first statement.
+        if (opts.has_stored_settings) db.useStoredSettings() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        };
+        const wait_ms = opts.lock_timeout_ms orelse return db;
+        // For SET and SHOW, 0 is no limit.
+        var buffer: [16]u8 = undefined;
+        // SAFETY: a u32 has 10 digits at most.
+        const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
+        try db.config.setInitial("lock_timeout", text);
+        db.applySettings();
+        db.lock_timeout_ms = wait_ms;
+        return db;
     }
 
     /// Open one more session on the database of this one: it sees what others have committed, and
@@ -1517,13 +1543,11 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode` and `environ_map`.
+    /// an effect: `lock_timeout_ms`, `standby_mode`, `has_stored_settings` and `environ_map`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        const storage = self.storage.share(self.io);
-        errdefer storage.close(self.io);
-        return ofStorage(self.io, allocator, storage, opts);
+        return begin(self.io, allocator, self.storage.share(self.io), opts);
     }
 
     /// The caller closes the storage if this fails.
@@ -1540,13 +1564,6 @@ pub const Database = struct {
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
         try showStorage(&config, storage);
-        if (opts.lock_timeout_ms) |wait_ms| {
-            // For SET and SHOW, 0 is no limit.
-            var buffer: [16]u8 = undefined;
-            // SAFETY: a u32 has 10 digits at most.
-            const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
-            try config.setInitial("lock_timeout", text);
-        }
         const advisory_locks = try storage.advisory_locks.join(io, allocator);
         errdefer advisory_locks.leave(io);
         const temporary_name = try temporary.nameFor(allocator, advisory_locks.place);
@@ -1575,7 +1592,6 @@ pub const Database = struct {
         };
         db.catalog.temporary.name = temporary_name;
         db.applySettings();
-        if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
         return db;
     }
 
@@ -2653,7 +2669,30 @@ pub const Database = struct {
         const outcome =
             if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
         defer self.useTimeZone();
-        outcome catch |err| switch (err) {
+        outcome catch |err| return self.failedSetting(name, text, err);
+        if (!self.config.find(name).?.definition.is_user) return;
+        // Another user of the session begins without another role.
+        if (!std.ascii.eqlIgnoreCase(name, "role")) try self.setSetting("role", "none", is_local);
+        try self.useUser();
+        try self.noteSuperuser();
+    }
+
+    /// Refuses a value that SET would not take. The result is the name as SHOW ALL has it.
+    pub fn checkSettingValue(
+        self: *Database,
+        name: []const u8,
+        text: []const u8,
+    ) EngineError![]const u8 {
+        return self.config.check(name, text) catch |err| self.failedSetting(name, text, err);
+    }
+
+    fn failedSetting(
+        self: *Database,
+        name: []const u8,
+        text: []const u8,
+        err: config_mod.ConfigError,
+    ) EngineError {
+        switch (err) {
             error.UnknownParameter => return self.unknownSetting(name),
             error.InvalidParameterName => {
                 const code = EngineError.InvalidParameterName;
@@ -2666,10 +2705,31 @@ pub const Database = struct {
             error.InvalidParameterValue => return self.wrongSetting(name, text),
             error.FixedParameter => return self.fixedSetting(name),
             else => return settingError(err),
-        };
-        if (!self.config.find(name).?.definition.is_user) return;
-        // Another user of the session begins without another role.
-        if (!std.ascii.eqlIgnoreCase(name, "role")) try self.setSetting("role", "none", is_local);
+        }
+    }
+
+    /// Gives a new session the settings that the database has stored for its user, see
+    /// `OpenOptions.has_stored_settings`. The startup message of a client can change them again.
+    pub fn useStoredSettings(self: *Database) EngineError!void {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        // Nobody has sent a statement, so `pg_stat_activity` has none to show.
+        assert(self.statement == null);
+        self.statement = "";
+        defer self.statement = null;
+        var scope = self.enter("");
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const user = self.config.get("session_authorization").?;
+        try stored_setting.apply(self, arena.allocator(), user);
+        self.applySettings();
+    }
+
+    /// The role that the session begins with, and that RESET ROLE goes back to.
+    pub fn beginWithRole(self: *Database, name: []const u8) EngineError!void {
+        self.config.setRole(name) catch |err| return settingError(err);
         try self.useUser();
         try self.noteSuperuser();
     }
@@ -2705,7 +2765,7 @@ pub const Database = struct {
         return self.failAs("22023", err, given, text, .{ own_name, given });
     }
 
-    fn unknownSetting(self: *Database, name: []const u8) EngineError {
+    pub fn unknownSetting(self: *Database, name: []const u8) EngineError {
         const text = "unrecognized configuration parameter \"{s}\"";
         return self.fail(EngineError.UnknownParameter, "", text, .{name});
     }
@@ -8775,6 +8835,12 @@ pub const Database = struct {
             .alter_role => |*alter| {
                 try role.alter(self, arena.?.allocator(), alter);
                 return .{ .message = "ALTER ROLE" };
+            },
+            .stored_setting => |*setting| {
+                try stored_setting.execute(self, arena.?.allocator(), setting);
+                const message =
+                    if (setting.alters_database) "ALTER DATABASE" else "ALTER ROLE";
+                return .{ .message = message };
             },
             .drop_role => |*drop| {
                 try role.drop(self, arena.?.allocator(), drop);

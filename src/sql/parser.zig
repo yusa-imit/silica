@@ -43,6 +43,7 @@ const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const partition_syntax = @import("partition_syntax.zig");
 const storage_option = @import("storage_option.zig");
+const stored_setting = @import("stored_setting.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -4471,7 +4472,7 @@ pub const Parser = struct {
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseAlterSchema();
-        if (self.matchWord("database")) return self.parseNewOwner(.database);
+        if (self.matchWord("database")) return self.parseAlterDatabase();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
         if (self.match(.kw_policy)) return .{ .alter_policy = try policy_mod.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
@@ -4514,6 +4515,19 @@ pub const Parser = struct {
         _ = try self.expect(.kw_to);
         const new_name = try self.expectIdentifier();
         return .{ .schema = .{ .rename = .{ .old_name = name, .new_name = new_name } } };
+    }
+
+    fn parseAlterDatabase(self: *Parser) Error!ast.Stmt {
+        const start = self.pos;
+        const name = try self.expectIdentifier();
+        if (try stored_setting.parseChange(self)) |change| return .{ .stored_setting = .{
+            .role = null,
+            .database = name,
+            .alters_database = true,
+            .change = change,
+        } };
+        self.pos = start;
+        return self.parseNewOwner(.database);
     }
 
     fn parseAlterFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
@@ -6260,7 +6274,7 @@ pub const Parser = struct {
     // ── Configuration statements ────────────────────
 
     /// SET [SESSION | LOCAL] name {= | TO} value, and the forms of it that have words of their own.
-    fn parseSet(self: *Parser) Error!ast.Stmt {
+    pub fn parseSet(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_set);
         if (self.match(.kw_transaction)) {
             return .{ .transaction = .{ .set = try self.parseCharacteristics() } };
@@ -6404,7 +6418,7 @@ pub const Parser = struct {
     }
 
     /// The name of a setting after SHOW or RESET. Some have two or three words.
-    fn parseSettingName(self: *Parser, comptime message: []const u8) Error![]const u8 {
+    pub fn parseSettingName(self: *Parser, comptime message: []const u8) Error![]const u8 {
         const t = self.peek();
         if (self.match(.kw_transaction)) {
             _ = try self.expect(.kw_isolation);
@@ -6446,7 +6460,7 @@ pub const Parser = struct {
         ) };
     }
 
-    fn parseReset(self: *Parser) Error!ast.ResetStmt {
+    pub fn parseReset(self: *Parser) Error!ast.ResetStmt {
         _ = self.advance(); // consume RESET keyword
 
         // Check for RESET ALL

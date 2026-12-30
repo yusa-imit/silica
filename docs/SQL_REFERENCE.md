@@ -3537,6 +3537,9 @@ there.**
 ```text
 CREATE {ROLE | USER | GROUP} name [WITH] [option ...];
 ALTER {ROLE | USER | GROUP} name {[WITH] option ... | RENAME TO new_name};
+ALTER {ROLE | USER} {name | ALL} [IN DATABASE name]
+    {SET setting {TO | =} {value | DEFAULT} | SET setting FROM CURRENT | RESET {setting | ALL}};
+ALTER DATABASE name {SET ... | RESET ...};
 DROP {ROLE | USER | GROUP} [IF EXISTS] name [, ...];
 
 GRANT {privilege [(column, ...)] [, ...] | ALL} ON object [, ...]
@@ -3581,7 +3584,10 @@ table orders`, with the SQLSTATE 42501.
   tell whether somebody knows it, the same as `pg_authid` of PostgreSQL has. `PASSWORD` takes such a text too. A
   password cannot have characters such as `²` or an accent apart from its letter, which clients replace.
 - `ALTER ROLE silica PASSWORD '...'` gives one to the user that every database has. Nothing else about that user can
-  change. The options that it has can be named, as `pg_dumpall` does.
+  change but its settings. The options that it has can be named, as `pg_dumpall` does.
+- `ALTER ROLE ... SET` and `ALTER DATABASE ... SET` keep a setting for the sessions that begin later, see
+  [Configuration](CONFIGURATION.md#the-statements). A role may change its own, the owner those of the database, and
+  only a superuser those of `ALL` and those with a dot in their names.
 - The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
 - A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
   belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
