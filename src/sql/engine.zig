@@ -2262,7 +2262,7 @@ pub const Database = struct {
             .is_deferrable = self.is_deferrable,
             .deferred = .init(self.allocator),
         };
-        if (isolation != .read_committed) txn.lease = try self.newestLease();
+        if (isolation != .read_committed) txn.lease = try self.leaseToBuildOn();
         self.current_txn = txn;
         self.config.begin();
         self.setTransactionTime();
@@ -2345,7 +2345,7 @@ pub const Database = struct {
                 if (txn.lease) |lease| self.pages.releaseLease(lease);
                 txn.lease = null;
             } else if (txn.lease == null and !self.pages.is_writing) {
-                txn.lease = try self.newestLease();
+                txn.lease = try self.leaseToBuildOn();
             }
         }
         if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
@@ -2398,6 +2398,12 @@ pub const Database = struct {
 
     fn newestLease(self: *Database) EngineError!*Lease {
         return self.pages.newestLease() catch |err| storageError(err);
+    }
+
+    /// For a transaction that reads one commit from beginning to end: it can only write if nobody
+    /// else has written since.
+    fn leaseToBuildOn(self: *Database) EngineError!*Lease {
+        return self.pages.leaseToBuildOn() catch |err| storageError(err);
     }
 
     /// Lets the current transaction change pages. Only one session can at a time, so this waits
@@ -3301,6 +3307,13 @@ pub const Database = struct {
             return cause;
         };
         errdefer result.close(self.allocator);
+        // The client hears of it before the transaction is committed.
+        if (is_statement and !scope.is_transaction and self.pages.is_writing) {
+            self.pages.awaitBase() catch |err| {
+                self.takeBack(scope);
+                return storageError(err);
+            };
+        }
         if (is_statement and scope.access != .none) self.noteCounting();
         if (scope.access != .write) {
             if (result.rows != null) {
@@ -3384,11 +3397,14 @@ pub const Database = struct {
         statistics.count(self.io, key, time, rows);
     }
 
-    /// What to say of an error of the open transaction. If another server leads now, it all comes
-    /// from that.
-    fn causeOf(self: *const Database, err: EngineError) EngineError {
-        const has_lost_lead = self.pages.is_writing and self.pages.has_lost_lead;
-        return if (has_lost_lead) EngineError.NotLeader else err;
+    /// What to say of an error of the open transaction, which is taken back next. If another server
+    /// leads now, it all comes from that. The error can tell of what the transaction has read, so
+    /// that has to be durable.
+    fn causeOf(self: *Database, err: EngineError) EngineError {
+        if (!self.pages.is_writing) return err;
+        if (self.pages.has_lost_lead) return EngineError.NotLeader;
+        self.pages.awaitBase() catch |cause| return storageError(cause);
+        return err;
     }
 
     fn takeBack(self: *Database, scope: *const Scope) void {

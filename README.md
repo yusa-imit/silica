@@ -182,12 +182,21 @@ not. Rows per second, with one INSERT for each row:
 
 | Rows in one commit | Default | `wal_mode = false` |
 |---|---|---|
-| 1 | 4,500 | 59,000 |
-| 100 | 88,000 | 165,000 |
-| 10,000 | 163,000 | 161,000 |
+| 1 | 8,100 | 47,000 |
+| 100 | 84,000 | 115,000 |
+| 10,000 | 102,000 | 124,000 |
 
-Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` takes
-0.2 ms. The first line depends on that time most of all: with an `fsync` of 5 ms, it is about 200.
+Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` of the log
+takes 0.08 ms. The first line depends on that time most of all: with an `fsync` of 5 ms, it is about 200.
+
+Connections of a server that commit at the same time wait together, because one `fsync` is for all of
+them. INSERT statements per second on that machine, each a commit of its own, with `pgbench`:
+
+| Connections | Statements per second |
+|---|---|
+| 1 | 5,000 |
+| 8 | 9,200 |
+| 32 | 9,600 |
 
 `OpenOptions.wal_mode = false` is for data that can be made again. A commit then survives the end of the
 process, also if it is killed, but it does not wait for the disk: a power cut can take the last commits or

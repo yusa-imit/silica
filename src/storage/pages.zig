@@ -101,6 +101,8 @@ pub const Pages = struct {
     /// Valid while `is_writing`.
     transaction: Transaction = undefined,
     is_writing: bool = false,
+    /// Whether the commit that the transaction builds on is known to be on the disk.
+    has_durable_base: bool = false,
     /// How many transactions there have been, to tell one from the next.
     transaction_count: u64 = 0,
     /// Grows whenever the catalog changes within a transaction, also when a change is taken back.
@@ -184,7 +186,8 @@ pub const Pages = struct {
         if (self.readsTransaction()) return self.transaction.meta.page_count;
         if (self.source == .lease) return self.source.lease.page_count;
         // Too many are as good as the right number: it is there to notice a ring.
-        const lease = newLease(self, store) catch return std.math.maxInt(u32);
+        const snapshot = store.begin_read(self.io) catch return std.math.maxInt(u32);
+        const lease = self.newLease(snapshot) catch return std.math.maxInt(u32);
         defer self.releaseLease(lease);
         return lease.page_count;
     }
@@ -255,11 +258,24 @@ pub const Pages = struct {
         };
     }
 
-    /// The last commit, to be released by the caller.
+    /// The last commit that is durable, to be released by the caller.
     pub fn newestLease(self: *Pages) !*Lease {
         assert(!self.is_writing);
         try self.awaitNewest();
-        const lease = try newLease(self, self.backing.store);
+        return self.keep(try self.backing.store.begin_read(self.io));
+    }
+
+    /// The commit that a transaction would build on now, once it is durable. For a session that may
+    /// write later, and only if all that it has read by then still holds.
+    pub fn leaseToBuildOn(self: *Pages) !*Lease {
+        assert(!self.is_writing);
+        try self.awaitNewest();
+        return self.keep(try self.backing.store.begin_read_last(self.io));
+    }
+
+    /// Owns the snapshot, also after an error.
+    fn keep(self: *Pages, snapshot: strata.store.Snapshot) !*Lease {
+        const lease = try self.newLease(snapshot);
         lease.is_newest = self.quorum == null or self.expects_newest;
         return lease;
     }
@@ -281,12 +297,14 @@ pub const Pages = struct {
         if (self.expects_newest) try quorum.awaitNewest();
     }
 
-    fn newLease(self: *Pages, store: *Store) !*Lease {
+    /// Owns the snapshot, also after an error.
+    fn newLease(self: *Pages, snapshot: strata.store.Snapshot) !*Lease {
+        var held = snapshot;
+        errdefer held.end(self.io);
         const lease = try self.allocator.create(Lease);
         errdefer self.allocator.destroy(lease);
-        lease.* = .{ .snapshot = try store.begin_read(self.io), .page_count = 0, .users = 1 };
-        errdefer lease.snapshot.end(self.io);
-        lease.page_count = (try lease.snapshot.counts(self.io)).pages;
+        const page_count = (try held.counts(self.io)).pages;
+        lease.* = .{ .snapshot = held, .page_count = page_count, .users = 1 };
         return lease;
     }
 
@@ -379,7 +397,18 @@ pub const Pages = struct {
             self.expects_newest = true;
         }
         self.is_writing = true;
+        self.has_durable_base = false;
         self.transaction_count += 1;
+    }
+
+    /// Whoever writes begins on top of the last commit, though that may be on its way to the disk
+    /// still. A client must not be told of anything that a power cut can take back, so this waits
+    /// for it. `commit` does it too.
+    pub fn awaitBase(self: *Pages) !void {
+        assert(self.is_writing);
+        if (self.has_durable_base or self.quorum != null) return;
+        try self.transaction.await_base(self.io);
+        self.has_durable_base = true;
     }
 
     /// Whether the transaction begins where `lease` is, so that all that was read there still

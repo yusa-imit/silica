@@ -208,6 +208,7 @@ pub const analyze_test = @import("sql/analyze_test.zig");
 pub const answer_test = @import("sql/answer_test.zig");
 pub const policy_test = @import("sql/policy_test.zig");
 pub const quorum_test = @import("sql/quorum_test.zig");
+pub const group_commit_test = @import("sql/group_commit_test.zig");
 pub const session_test = @import("sql/session_test.zig");
 pub const new_rows_test = @import("sql/new_rows_test.zig");
 pub const lent_row = @import("sql/lent_row.zig");

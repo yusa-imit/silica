@@ -120,8 +120,10 @@ where its free space begins.
 - `Pages.view` holds a page for reading. Its bytes stay the same until `release`.
 - `Pages.edit` holds a page for changing it, `create` adds one, and `free` gives one back.
 - `begin`, `commit` and `rollback` are a transaction, and `savepoint` and `rollbackTo` a part of one.
-- `newestLease` is a snapshot of the last commit. The statements of a session outside its transaction read
-  from one each, and so do the rows of a result while they are read.
+- `newestLease` is a snapshot of the last commit that is on the disk. The statements of a session outside its
+  transaction read from one each, and so do the rows of a result while they are read.
+- `leaseToBuildOn` is the last commit of all, and waits until that is on the disk. `awaitBase` waits for the commit
+  that the transaction has begun on.
 
 A transaction never writes over what others read: a changed page is a new version of it, in memory or, if
 there are more than `cache_size` of them, in the log. So no reader waits for a writer, and a rollback only
@@ -173,11 +175,16 @@ change with the settings of a session, so it is written with full names before i
 1. **BEGIN** changes nothing. Under READ COMMITTED each statement reads the last commit. Under REPEATABLE
    READ and SERIALIZABLE, the first statement takes a snapshot for all of them.
 2. **The first change** waits until no other session has a transaction, and gets a transaction ID. If the
-   snapshot is not the last commit any more, it fails with `SerializationFailure`.
+   snapshot is not the last commit any more, it fails with `SerializationFailure`. The transaction builds on
+   the last commit, even if that is still on its way to the disk. So before a client hears anything of the
+   transaction, also an error, it waits for that commit (`Pages.awaitBase`).
 3. **Each statement** that changes something has a savepoint of its own, so one that fails is taken back
    alone. A row has the ID of its transaction and the number of its statement, so that a statement does not
    see the rows that it adds.
-4. **COMMIT** writes the changed pages to the log as one record and waits for the disk.
+4. **COMMIT** writes the changed pages to the log as one record, lets the next session begin its transaction,
+   and only then waits for the disk. While it waits, others write their commits to the log, and the next sync
+   is for all of them. Readers see a commit once it is on the disk. If the sync fails, all that wait for it
+   fail with `StorageError`, and the next transaction goes on from the last commit that is on the disk.
 5. **A commit that finds `write_back_pages` pages in the log** copies them to the file, as they are at the
    last commit or, if somebody still reads an older one, at that one.
 

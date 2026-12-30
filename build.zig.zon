@@ -9,14 +9,16 @@
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .strata = .{
-            // v0.7.0, reading the pages as they were at a savepoint, and transactions with a long log
-            .url = "https://github.com/yusa-imit/strata/archive/cbf3960f1bcac6912a5cf3d01dfab42436de9c3e.tar.gz",
-            .hash = "strata-0.7.0-eginAX7JIADctauAUEJavSGAPwtthD8xfRkmXNyeBHYs",
+            // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, and
+            // one sync for all commits that wait for it, into blocks that were written before
+            .url = "https://github.com/yusa-imit/strata/archive/d8912a0d587dc1e47d5066f726411244c7c417f8.tar.gz",
+            .hash = "strata-0.7.0-eginAcXAIQDzb6OwnYdNhJYxxMoNqd2vUI_4NpdabEG-",
         },
         .synod = .{
-            // v0.6.0, and a new server that is a voter only when the group can go on with it
-            .url = "https://github.com/yusa-imit/synod/archive/9cee352e8d6401bac42a4a4439a9c0b8842ca30e.tar.gz",
-            .hash = "synod-0.6.0-yMxxPyDBIgCZ92ykj2vnWAo-eDKYLqrg8ShUzFPJe7By",
+            // v0.6.0, a new server that is a voter only when the group can go on with it, and one sync
+            // for all messages that have come together
+            .url = "https://github.com/yusa-imit/synod/archive/06078a2af3db5964941a59ae3802bb6c8ade8ad8.tar.gz",
+            .hash = "synod-0.6.0-yMxxPy_BIwBb3tXSYjZwOp1xzW39i09unhqx_-uJjRVE",
         },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
