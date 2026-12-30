@@ -304,6 +304,8 @@ pub const Server = struct {
         port: u16 = 5433,
         max_connections: usize = 100,
         database_path: []const u8,
+        /// Pages of the database that stay in memory, for all clients together.
+        cache_pages: u32 = 2000,
         login: login_mod.Method = .trust,
         /// To find the per-user config file. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
@@ -320,6 +322,7 @@ pub const Server = struct {
         const database = try allocator.create(Database);
         errdefer allocator.destroy(database);
         database.* = try Database.open(io, allocator, config.database_path, .{
+            .cache_size = config.cache_pages,
             .environ_map = config.environ_map,
             .is_of_group = config.group != null,
         });

@@ -44,6 +44,25 @@ pub const Evaluator = struct {
         return values;
     }
 
+    /// Puts the values of a row into `glance`, in the place of those of the row before it.
+    pub fn look(
+        self: Evaluator,
+        glance: *Glance,
+        exprs: []const *const ast.Expr,
+        row: *const Row,
+    ) Error![]const Value {
+        glance.forget(self.gpa);
+        const values = glance.values[0..exprs.len];
+        const are_lent = glance.are_lent[0..exprs.len];
+        for (values, are_lent, exprs) |*value, *is_lent, expr| {
+            const lent = executor.lentValue(row, expr);
+            value.* = lent orelse try self.eval(expr, row);
+            is_lent.* = lent != null;
+            glance.count += 1;
+        }
+        return values;
+    }
+
     /// The values of the items of ORDER BY. The caller frees the result with `freeValues`.
     pub fn evalKeys(
         self: Evaluator,
@@ -66,9 +85,22 @@ pub const Evaluator = struct {
     /// Whether FILTER (WHERE condition) keeps a row.
     pub fn keeps(self: Evaluator, condition: ?*const ast.Expr, row: *const Row) Error!bool {
         const expr = condition orelse return true;
-        const value = try self.eval(expr, row);
-        defer value.free(self.gpa);
-        return try executor.truthOf(self.gpa, .{ .value = value, .expr = expr }) == true;
+        return try executor.evalCondition(self.io, self.gpa, expr, row, self.catalog) == true;
+    }
+};
+
+/// Values that somebody looks at as long as a row is there. Those of columns belong to the row.
+pub const Glance = struct {
+    values: []Value,
+    are_lent: []bool,
+    count: usize = 0,
+
+    /// Frees what does not belong to the row.
+    pub fn forget(self: *Glance, gpa: Allocator) void {
+        for (self.values[0..self.count], self.are_lent[0..self.count]) |value, is_lent| {
+            if (!is_lent) value.free(gpa);
+        }
+        self.count = 0;
     }
 };
 

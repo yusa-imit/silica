@@ -4,6 +4,7 @@ const std = @import("std");
 const sailor = @import("sailor");
 const synod = @import("synod");
 const group_mod = @import("group.zig");
+const memory_size = @import("../memory_size.zig");
 
 const Allocator = std.mem.Allocator;
 const Nodes = synod.group.Nodes;
@@ -120,7 +121,7 @@ fn number(
 
 /// Bytes, or with kb, mb or gb.
 fn size(flags: anytype, comptime name: []const u8, default: []const u8, problem: *Writer) !u32 {
-    if (parseSize(flags.getString(name, default))) |bytes| {
+    if (memory_size.parse(flags.getString(name, default))) |bytes| {
         const is_possible = bytes >= Options.log_bytes_min and bytes <= std.math.maxInt(u32);
         if (is_possible) return @intCast(bytes);
     }
@@ -128,16 +129,6 @@ fn size(flags: anytype, comptime name: []const u8, default: []const u8, problem:
         name, Options.log_bytes_min >> 20,
     });
     return error.InvalidOptions;
-}
-
-fn parseSize(text: []const u8) ?u64 {
-    const units = [_]struct { []const u8, u6 }{ .{ "kb", 10 }, .{ "mb", 20 }, .{ "gb", 30 } };
-    for (units) |unit| {
-        if (!std.ascii.endsWithIgnoreCase(text, unit[0])) continue;
-        const count = std.fmt.parseInt(u32, text[0 .. text.len - 2], 10) catch return null;
-        return @as(u64, count) << unit[1];
-    }
-    return std.fmt.parseInt(u64, text, 10) catch null;
 }
 
 /// Why a server of a group could not start, or null if it is something else.
@@ -156,14 +147,4 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.InvalidNodes => "The file \"server\" in raft-dir is damaged.",
         else => null,
     };
-}
-
-test "a size has a unit or none" {
-    const testing = std.testing;
-    try testing.expectEqual(128 << 20, parseSize("128mb"));
-    try testing.expectEqual(4 << 30, parseSize("4GB"));
-    try testing.expectEqual(1000, parseSize("1000"));
-    for ([_][]const u8{ "", "mb", "1.5gb", "-1", "12tb" }) |wrong| {
-        try testing.expectEqual(null, parseSize(wrong));
-    }
 }

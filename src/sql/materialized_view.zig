@@ -12,6 +12,7 @@ const TableInfo = @import("catalog.zig").TableInfo;
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const index_build = @import("index_build.zig");
+const NewRows = @import("new_rows.zig").NewRows;
 const PlanNode = @import("planner.zig").PlanNode;
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -99,17 +100,16 @@ fn fill(
     defer db.leaveCall(outer);
     // Its tables can have changed since then.
     try db.checkStatement(.{ .select = query.* });
-    const rows = if (has_data)
-        try db.rowsFor(arena, table.columns, .{ .select = query.* })
-    else
-        &.{};
+    const select: ast.Stmt = .{ .select = query.* };
+    var rows: ?NewRows = if (has_data) try .open(db, arena, table.columns, select) else null;
+    defer if (rows) |*new| new.deinit();
 
     var target = try db.writeTarget(arena, table.name, .{ .kind = .insert, .reads_rows = false });
     const old = target.table;
     defer old.deinit(db.allocator);
     target.table.data_root_page_id = try db.emptyRows();
     target.table.indexes = &.{};
-    _ = try db.addRows(arena, &target, rows);
+    if (rows) |*new| _ = try new.write(arena, &target);
 
     const indexes = try gpa.dupe(IndexInfo, table.indexes);
     var new = target.table;

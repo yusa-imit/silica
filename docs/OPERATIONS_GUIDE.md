@@ -512,28 +512,25 @@ Import pre-built Silica dashboard from [grafana.com/dashboards](https://grafana.
 
 ### Memory Configuration
 
-**Buffer pool** (`silica.conf`):
+**Pages of the database**, for all clients together:
 
-```ini
-# Amount of memory for caching database pages
-# Recommendation: 25% of total RAM for dedicated server
-shared_buffers = 2GB
-
-# Work memory per query operation (sort, hash)
-# Recommendation: total_ram / max_connections / 4
-work_mem = 16MB
-
-# Memory for maintenance operations (VACUUM, CREATE INDEX)
-# Recommendation: 5-10% of total RAM
-maintenance_work_mem = 512MB
+```bash
+silica server --cache-size 2gb mydb.db
 ```
 
-**Guidelines:**
+The default is 128 MB. The memory is taken as pages are read, and a transaction that changes much takes as much again.
+The operating system keeps pages of the file too, so what a smaller cache costs is a copy and not always a read from the
+disk. A program that opens the database itself sets `OpenOptions.cache_size`, in pages.
 
-- **Embedded mode**: Use smaller buffers (64-256 MB) to avoid memory pressure
-- **Server mode**: Dedicate 50-75% of system RAM to Silica
-- **High concurrency**: Reduce `work_mem` to avoid OOM (Out of Memory)
-- **Analytical workloads**: Increase `work_mem` for large sorts/aggregates
+**A new index** sorts its entries in `maintenance_work_mem`, 64 MB, before it writes them. Take more for a large table:
+
+```sql
+SET maintenance_work_mem = '512MB';
+```
+
+**Statements** have no limit of their own: `work_mem` can be set, as programs do that, and has no effect. ORDER BY
+without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the statement
+runs.
 
 ### Query Optimization
 
@@ -863,12 +860,9 @@ ps aux | grep silica
 
 **Solutions:**
 
-```ini
-# Reduce memory settings in silica.conf
-shared_buffers = 512MB  # Down from 2GB
-work_mem = 4MB          # Down from 16MB
-max_connections = 50    # Down from 100
-```
+- Give the server a smaller `--cache-size`, and fewer clients with `--max-connections`.
+- Look in `pg_stat_activity` for a statement that keeps many rows, as [Memory Configuration](#memory-configuration)
+  says. An index for its ORDER BY, or a cursor for a large result, helps most.
 
 #### 4. Deadlocks
 

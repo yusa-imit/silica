@@ -30,6 +30,8 @@ const policy = @import("policy.zig");
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
+const Definition = @import("../config/manager.zig").Definition;
+const SettingShown = @import("../config/shown.zig").Shown;
 const settings = @import("../config/parameters.zig");
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
@@ -1811,22 +1813,35 @@ const Rows = struct {
     }
 
     fn addSettings(self: *Rows) !void {
-        const db = self.snapshot.db;
-        for (&settings.all) |*definition| {
-            const value = db.settingValue(definition.name) orelse continue;
-            try self.add(.pg_settings, .{
-                .name = definition.name,
-                .setting = try self.arena.dupe(u8, value),
-                .category = "Silica",
-                .short_desc = definition.description,
-                .context = "user",
-                .vartype = "string",
-                .source = "default",
-                .boot_val = definition.default,
-                .reset_val = definition.default,
-                .pending_restart = false,
-            });
+        for ([_][]const Definition{ &settings.all, &settings.of_transaction }) |definitions| {
+            for (definitions) |*definition| self.addSetting(definition) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable, // SAFETY: SHOW prints only what the settings take.
+            };
         }
+    }
+
+    fn addSetting(self: *Rows, definition: *const Definition) !void {
+        const db = self.snapshot.db;
+        const value = db.settingValue(definition.name) orelse return;
+        const initial = if (db.config.find(definition.name)) |setting| setting.initial else value;
+        const shown: SettingShown = try .of(self.arena, definition, value, initial);
+        try self.add(.pg_settings, .{
+            .name = definition.name,
+            .setting = shown.setting,
+            .unit = shown.unit,
+            .category = "Silica",
+            .short_desc = definition.description,
+            .context = shown.context,
+            .vartype = shown.vartype,
+            .source = shown.source,
+            .min_val = shown.min_val,
+            .max_val = shown.max_val,
+            .enumvals = shown.enumvals,
+            .boot_val = shown.boot_val,
+            .reset_val = shown.reset_val,
+            .pending_restart = false,
+        });
     }
 
     /// What clocks show now, wherever they are.

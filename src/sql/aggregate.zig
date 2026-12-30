@@ -381,10 +381,13 @@ pub fn addRow(
 ) Error!void {
     if (!try evaluator.keeps(filter, row)) return;
     assert(args.len <= args_max);
-    var values: [args_max]Value = @splat(.null_value);
-    defer for (values) |value| value.free(evaluator.gpa);
-    for (values[0..args.len], args) |*value, arg| value.* = try evaluator.eval(arg, row);
-    try accumulator.add(values[0..args.len]);
+    // SAFETY: `look` writes those that it counts.
+    var values: [args_max]Value = undefined;
+    // SAFETY: the same.
+    var are_lent: [args_max]bool = undefined;
+    var glance: sort_key.Glance = .{ .values = &values, .are_lent = &are_lent };
+    defer glance.forget(evaluator.gpa);
+    try accumulator.add(try evaluator.look(&glance, args, row));
 }
 
 /// The values of a row for a function that gets them in an order.
@@ -688,11 +691,15 @@ pub const AggregateOp = struct {
         };
 
         const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
-        while (try self.input.next()) |next_row| {
+        var glance: sort_key.Glance = .{
+            .values = try arena.alloc(Value, self.group_by.len),
+            .are_lent = try arena.alloc(bool, self.group_by.len),
+        };
+        while (try self.input.lend()) |next_row| {
             var row = next_row;
             defer row.deinit();
-            const keys = try evaluator.evalAll(self.group_by, &row);
-            defer sort_key.freeValues(gpa, keys);
+            defer glance.forget(gpa);
+            const keys = try evaluator.look(&glance, self.group_by, &row);
             for (groupings) |*grouping| {
                 const group = try self.groupOf(arena, grouping, keys);
                 for (group.calls, self.aggregates) |*call, *expr| {

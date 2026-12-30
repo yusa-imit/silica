@@ -12,6 +12,7 @@ const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
 const stop_signal = @import("server/stop_signal.zig");
 const raft_flags = @import("server/raft_flags.zig");
+const memory_size = @import("memory_size.zig");
 
 const version = silica.version;
 
@@ -53,6 +54,11 @@ const CliFlags = [_]sailor.arg.FlagDef{
         .short = 'm',
         .type = .string,
         .help = "Output mode: table, csv, json, jsonl, plain",
+    },
+    .{
+        .name = memory_size.cache_flag,
+        .type = .string,
+        .help = "Memory for pages of the database (default: " ++ memory_size.cache_default ++ ")",
     },
     .{ .name = "tui", .short = 't', .type = .bool, .help = "Launch TUI database browser" },
     .{ .name = "host", .type = .string, .help = "Server host (default: 127.0.0.1)" },
@@ -97,12 +103,15 @@ fn runServer(
         &problem.writer,
     ) catch exitWith(stderr, problem.written());
 
+    const cache_pages = cachePagesOf(arg_parser, stderr);
+
     // Create server
     var server = server_mod.Server.init(init.io, allocatorOf(init), .{
         .host = host,
         .port = port,
         .max_connections = max_connections,
         .database_path = db_path,
+        .cache_pages = cache_pages,
         .environ_map = init.environ_map,
         .group = if (group) |*options| options else null,
         .login = login,
@@ -122,6 +131,12 @@ fn runServer(
         error.ClientsStay => "A statement does not stop. The next start reads the log",
         else => "Server error",
     });
+}
+
+fn cachePagesOf(arg_parser: anytype, stderr: anytype) u32 {
+    const text = arg_parser.getString(memory_size.cache_flag, memory_size.cache_default);
+    return memory_size.cachePages(text) orelse
+        exitWith(stderr, "cache-size has to be a size from 128kb on, like 512mb");
 }
 
 /// Says what is wrong with the arguments or the server.
@@ -155,6 +170,13 @@ fn leaveGroupOf(init: std.process.Init, path: []const u8) !void {
     const note = try db.storage.readNote(io);
     if (std.mem.allEqual(u8, &note, 0)) return error.NotInGroup;
     try db.storage.leaveGroup(io);
+}
+
+fn openForShell(init: std.process.Init, path: []const u8, cache_pages: u32) !Database {
+    return .open(init.io, allocatorOf(init), path, .{
+        .cache_size = cache_pages,
+        .environ_map = init.environ_map,
+    });
 }
 
 fn describeServerError(err: anyerror) []const u8 {
@@ -243,7 +265,7 @@ pub fn main(init: std.process.Init) !void {
 
     var mode = initialMode(&arg_parser, stderr);
 
-    var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch |e| {
+    var db = openForShell(init, db_path, cachePagesOf(&arg_parser, stderr)) catch |e| {
         printError(stderr, describeOpenError(e));
         stderr.flush() catch {};
         std.process.exit(1);
@@ -481,16 +503,16 @@ fn reopenDatabase(
 ) void {
     std.debug.assert(new_path.len > 0);
     std.debug.assert(db_path.len > 0);
-    const options: silica.engine.OpenOptions = .{ .environ_map = init.environ_map };
+    const cache_pages = db.storage.cachePages();
     // Close current database
     db.close();
     // Try to open new database
-    db.* = Database.open(init.io, allocatorOf(init), new_path, options) catch |err| {
+    db.* = openForShell(init, new_path, cache_pages) catch |err| {
         printError(stderr, describeOpenError(err));
         stderr.writeAll("Reopening original database.\n") catch {};
         stderr.flush() catch {};
         // Reopen original database on failure
-        db.* = Database.open(init.io, allocatorOf(init), db_path.*, options) catch {
+        db.* = openForShell(init, db_path.*, cache_pages) catch {
             printError(stderr, "Failed to reopen original database. Exiting.");
             stderr.flush() catch {};
             std.process.exit(1);

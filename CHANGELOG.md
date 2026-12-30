@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`--cache-size`** sets how much memory the server and the shell use for pages of the database, 128 MB without it as in
+  PostgreSQL. They had 8 MB, and nobody could change it. `SHOW shared_buffers` says how much it is.
+- `pg_settings` shows amounts as numbers with a `unit`, and what a setting can be, as PostgreSQL does.
 - **`pg_stats`** shows what ANALYZE has found out about a column: the share of NULL, how many different values there
   are, the common ones and the bounds between the others, with the numbers of PostgreSQL. `pg_stat_user_tables`,
   `pg_stat_user_indexes` and those for all tables, in which the columns that count reads and writes are NULL, and
@@ -524,8 +527,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `count(DISTINCT x)` and the other aggregates with DISTINCT keep each value once in memory. They kept that of every
   row, so 100 values in 2,000,000 rows took 320 MB.
 - `INSERT ... SELECT` writes its rows in batches of 1000 and forgets them, unless a trigger, a foreign key, a
-  DEFERRABLE key, `RETURNING` or `ON CONFLICT` needs them. It kept all of them until the end of the statement.
-- Reading a whole table takes a third less time.
+  DEFERRABLE key, `RETURNING` or `ON CONFLICT` needs them. It kept all of them until the end of the statement. `CREATE
+  TABLE AS` and `REFRESH MATERIALIZED VIEW` do the same.
+- **Reading a whole table takes a third to a quarter of the time**: `SELECT count(*) FROM t WHERE last_column = 5` of a
+  table with 13 columns and 1,000,000 rows takes 170 to 250 ms and not 600 to 730.
 - A client that is not logged in after a minute loses its connection. Until now some that said nothing could keep all
   others out.
 - **A new index gets its entries in their order**, which is faster for large tables and makes a smaller index.

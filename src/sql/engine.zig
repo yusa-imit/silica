@@ -110,6 +110,7 @@ const index_join = @import("index_join.zig");
 const join_key = @import("join_key.zig");
 const named_statement = @import("named_statement.zig");
 const NeededColumns = @import("needed_columns.zig").NeededColumns;
+const NewRows = @import("new_rows.zig").NewRows;
 const query_once = @import("query_once.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
@@ -333,6 +334,7 @@ fn collectOrLeaves(
 
 pub const OpenOptions = struct {
     page_size: u32 = 4096,
+    /// How many pages stay in memory for reading. A transaction keeps as many changed ones there.
     cache_size: u32 = 2000,
     /// Wait until a commit is on the disk before the statement returns. Without this, a power cut
     /// can take the last commits and damage the file; the end of the process alone does neither.
@@ -1502,6 +1504,7 @@ pub const Database = struct {
         pages.quorum = storage.quorum;
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
+        try showCacheSize(&config, storage);
         if (opts.lock_timeout_ms) |wait_ms| {
             // For SET and SHOW, 0 is no limit.
             var buffer: [16]u8 = undefined;
@@ -1538,6 +1541,14 @@ pub const Database = struct {
         db.applySettings();
         if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
         return db;
+    }
+
+    fn showCacheSize(config: *ConfigManager, storage: *const Storage) !void {
+        const bytes = @as(u64, storage.cachePages()) * storage.store.page_size;
+        var buffer: [24]u8 = undefined;
+        // SAFETY: a u64 has 20 digits at most.
+        const text = std.fmt.bufPrint(&buffer, "{d}kB", .{bytes >> 10}) catch unreachable;
+        try config.setFixed("shared_buffers", text);
     }
 
     /// The parameters that SET changes, with the values of the config file if there is one.
@@ -2610,6 +2621,7 @@ pub const Database = struct {
                 return failed;
             },
             error.InvalidParameterValue => return self.wrongSetting(name, text),
+            error.FixedParameter => return self.fixedSetting(name),
             else => return settingError(err),
         };
         if (!self.config.find(name).?.definition.is_user) return;
@@ -2653,6 +2665,14 @@ pub const Database = struct {
     fn unknownSetting(self: *Database, name: []const u8) EngineError {
         const text = "unrecognized configuration parameter \"{s}\"";
         return self.fail(EngineError.UnknownParameter, "", text, .{name});
+    }
+
+    fn fixedSetting(self: *Database, name: []const u8) EngineError {
+        const own_name = self.config.find(name).?.definition.name;
+        const is_of_start = std.mem.eql(u8, own_name, "shared_buffers");
+        const text = "parameter \"{s}\" cannot be changed{s}";
+        const rest = if (is_of_start) " without restarting the server" else "";
+        return self.fail(EngineError.FixedParameter, "", text, .{ own_name, rest });
     }
 
     /// The value of a setting as SHOW prints it, valid until the next change.
@@ -3283,8 +3303,7 @@ pub const Database = struct {
         return columns;
     }
 
-    /// Makes a table with the rows of `query`, and returns how many it has. The table is made after
-    /// the query has run, so a query that fails leaves none.
+    /// Makes a table with the rows of `query`, and returns how many it has.
     fn writeNewTable(
         self: *Database,
         arena: *AstArena,
@@ -3292,65 +3311,20 @@ pub const Database = struct {
         columns: []const ColumnInfo,
         query: ?ast_mod.Stmt,
     ) EngineError!u64 {
-        const rows = if (query) |own| try self.rowsFor(arena, columns, own) else &.{};
+        var rows: ?NewRows = if (query) |own| try .open(self, arena, columns, own) else null;
+        defer if (rows) |*own| own.deinit();
         const root = try self.emptyRows();
         self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
         try default_privilege.apply(self, &.{ .kind = .table, .name = name });
-        if (rows.len == 0) return 0;
+        const new = if (rows) |*own| own else return 0;
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
-        return self.addRows(arena, &target, rows);
+        return new.write(arena, &target);
     }
 
     /// The root page of a table without rows.
     pub fn emptyRows(self: *Database) EngineError!u32 {
         return BTree.create(self.pages) catch return EngineError.StorageError;
-    }
-
-    /// Writes the rows of `rowsFor`, and returns how many there are.
-    pub fn addRows(
-        self: *Database,
-        arena: *AstArena,
-        target: *const WriteTarget,
-        rows: []const ChangedRow,
-    ) EngineError!u64 {
-        const triggers: Triggers = try .load(self, arena, target, .{ .insert = true });
-        const written = try self.insertRows(arena, target, rows, null, &triggers);
-        return written.len;
-    }
-
-    /// The rows of `query` with the types of `columns`.
-    pub fn rowsFor(
-        self: *Database,
-        arena: *AstArena,
-        columns: []const ColumnInfo,
-        query: ast_mod.Stmt,
-    ) EngineError![]const ChangedRow {
-        // The query sees what the statements before it in the transaction have done.
-        try self.advanceStatement();
-        const gpa = arena.allocator();
-        const typed = try self.typedQuery(arena, query);
-        const ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
-        defer ops.deinit(self.allocator);
-        var rows: std.ArrayList(ChangedRow) = .empty;
-        const found = try self.openSelect(arena, &typed.select, &.{}, ops);
-        defer found.close();
-        while (found.next() catch |err| return rowError(err)) |from| {
-            var row = from;
-            defer row.deinit();
-            const values = try gpa.alloc(Value, columns.len);
-            if (row.values.len != columns.len) {
-                // `SELECT *` of a materialized view, and its table has another column since then.
-                const text = "the query gives {d} columns now, and the view has {d}";
-                return self.refuse("0A000", "", text, .{ row.values.len, columns.len });
-            }
-            for (values, row.values, columns) |*value, own, *column| {
-                value.* = try self.valueFor(gpa, column, own);
-            }
-            try rows.append(gpa, .{ .old = null, .new = values });
-        }
-        return rows.items;
     }
 
     /// Runs a plan. `arena` belongs to the result then, or is gone.
@@ -8763,7 +8737,11 @@ pub const Database = struct {
     }
 
     /// The query of a view or of a new table.
-    fn typedQuery(self: *Database, arena: *AstArena, query: ast_mod.Stmt) EngineError!ast_mod.Stmt {
+    pub fn typedQuery(
+        self: *Database,
+        arena: *AstArena,
+        query: ast_mod.Stmt,
+    ) EngineError!ast_mod.Stmt {
         return self.allowedTypes(
             arena,
             query,

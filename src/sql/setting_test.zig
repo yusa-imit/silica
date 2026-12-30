@@ -2,6 +2,8 @@
 
 const std = @import("std");
 
+const Database = @import("engine.zig").Database;
+const OpenOptions = @import("engine.zig").OpenOptions;
 const Session = @import("answer_test.zig").Session;
 
 test "a setting with a dot in its name" {
@@ -32,6 +34,8 @@ test "what is wrong with the name of a setting" {
     try session.expect("SELECT current_setting('app.y', true)", "NULL");
     const unknown = "unrecognized configuration parameter ";
     const invalid = "invalid configuration parameter name ";
+    const fixed = "parameter \"";
+    const of_start = "shared_buffers\" cannot be changed without restarting the server";
     for ([_][3][]const u8{
         .{ "SELECT current_setting('app.y')", "42704", unknown ++ "\"app.y\"" },
         .{ "SHOW app.y", "42704", unknown ++ "\"app.y\"" },
@@ -41,6 +45,10 @@ test "what is wrong with the name of a setting" {
         .{ "SELECT set_config('nothing', '1', false)", "42704", unknown ++ "\"nothing\"" },
         .{ "SET \"app.x y\" = 1", "42602", invalid ++ "\"app.x y\"" },
         .{ "SELECT set_config('app.', '1', false)", "42602", invalid ++ "\"app.\"" },
+        .{ "SET Server_Version = 1", "55P02", fixed ++ "server_version\" cannot be changed" },
+        .{ "SET shared_buffers = 1", "55P02", fixed ++ of_start },
+        .{ "SET shared_buffers TO DEFAULT", "55P02", fixed ++ of_start },
+        .{ "SELECT set_config('shared_buffers', '1', true)", "55P02", fixed ++ of_start },
         .{ "SET app.x = 1, 2", "22023", "SET app.x takes only one argument" },
     }) |case| {
         const sql, const sqlstate, const message = case;
@@ -99,4 +107,42 @@ test "a policy reads the setting of the session" {
     try session.expect(list, "2");
     try session.run("INSERT INTO notes VALUES (4, 2, 'd')");
     try session.expect(list, "2;4");
+}
+
+test "shared_buffers says how large the cache is" {
+    const gpa = std.testing.allocator;
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    try session.expect("SHOW shared_buffers", "8000kB");
+    const show = "SELECT setting, unit FROM pg_settings WHERE name = 'shared_buffers'";
+    try session.expect(show, "1000|8kB");
+
+    const options: OpenOptions = .{ .cache_size = 32_768 };
+    var other: Session = .{ .db = try Database.open(std.testing.io, gpa, ":memory:", options) };
+    defer other.deinit();
+    try other.expect("SHOW shared_buffers", "128MB");
+    try other.expect(show, "16384|8kB");
+    var third: Session = .{ .db = try other.db.openSession(gpa, .{}) };
+    defer third.deinit();
+    try third.expect("SHOW shared_buffers", "128MB");
+}
+
+test "pg_settings has numbers and what they count" {
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    const show = "SELECT setting, unit, vartype, source, boot_val, reset_val FROM pg_settings ";
+    try session.run("SET statement_timeout = '2min'");
+    const timeout = show ++ "WHERE name = 'statement_timeout'";
+    try session.expect(timeout, "120000|ms|integer|session|0|0");
+    try session.expect(show ++ "WHERE name = 'work_mem'", "4096|kB|integer|default|4096|4096");
+    const level = "default|read committed|read committed";
+    for ([_][]const u8{ "default_transaction_isolation", "transaction_isolation" }) |name| {
+        var buffer: [200]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&buffer, "{s}WHERE name = '{s}'", .{ show, name });
+        try session.expect(sql, "read committed|NULL|enum|" ++ level);
+    }
+    try session.expect("SELECT enumvals[1] FROM pg_settings WHERE name = 'bytea_output'", "hex");
+    const wrong = "SELECT count(*) FROM pg_settings WHERE vartype = 'integer' AND ";
+    const outside = "NOT setting::BIGINT BETWEEN min_val::BIGINT AND max_val::BIGINT";
+    try session.expect(wrong ++ outside, "0");
 }

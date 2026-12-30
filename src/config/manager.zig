@@ -45,6 +45,8 @@ pub const Definition = struct {
     is_user: bool = false,
     /// The server tells its clients about each change.
     is_reported: bool = false,
+    /// `pg_settings` shows it in blocks of 8 kB, as in PostgreSQL. Programs multiply it by 8192.
+    is_in_blocks: bool = false,
 };
 
 pub const ConfigError = error{
@@ -423,6 +425,29 @@ pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8
         } else error.InvalidParameterValue,
         .time_zone => try time_zone.canonicalName(gpa, text) orelse error.InvalidParameterValue,
     };
+}
+
+/// What `withoutUnit` counts, or null if the setting is no amount.
+pub fn unitOf(definition: *const Definition) ?[]const u8 {
+    if (definition.is_in_blocks) return "8kB";
+    const units = unitsOf(definition) orelse return null;
+    return units[units.len - 1].name;
+}
+
+fn unitsOf(definition: *const Definition) ?[]const Unit {
+    return switch (definition.kind) {
+        .kilobytes => &memory_units,
+        .milliseconds => &time_units,
+        else => null,
+    };
+}
+
+/// An amount that `canonical` has made, as a number of `unitOf`. Anything else is as it was.
+pub fn withoutUnit(arena: Allocator, definition: *const Definition, text: []const u8) ![]const u8 {
+    const units = unitsOf(definition) orelse return arena.dupe(u8, text);
+    const amount = try parseAmount(text, units);
+    const number = if (definition.is_in_blocks) @divFloor(amount, 8) else amount;
+    return std.fmt.allocPrint(arena, "{d}", .{number});
 }
 
 fn parseBoolean(text: []const u8) ConfigError!bool {
