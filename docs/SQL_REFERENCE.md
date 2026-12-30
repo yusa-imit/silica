@@ -3274,6 +3274,27 @@ SELECT describe(5), describe(DATE '2026-01-01');
 - What a view or a DEFAULT calls is chosen each time that it is read. So a function that somebody makes later and that
   fits better takes the place of the other.
 
+#### Parameters of Any Type
+
+`anyelement` is the type of the argument, whatever that is, and `anyarray` an array of the same type. The result can
+have them too:
+
+```sql
+CREATE FUNCTION last_of(list anyarray) RETURNS anyelement LANGUAGE sql IMMUTABLE
+AS 'SELECT list[array_upper(list, 1)]';
+
+SELECT last_of(ARRAY[1, 2, 3]), last_of(ARRAY['a', 'b']);
+```
+
+- All arguments for `anyelement` have to have one type, and it is the one of the elements of `anyarray` and of the ends
+  of `anyrange`. `first(1, 2.5)` is the error `function first(integer, numeric) does not exist`.
+- Arguments for `anycompatible`, `anycompatiblearray` and `anycompatiblerange` can have several types, of which one
+  takes the others: `first(1, 2.5)` works with a NUMERIC.
+- `anynonarray` takes no array, and `anyenum` only the values of an ENUM.
+- A text or a NULL alone has no type here: `last_of('{1,2}')` is an error, and `last_of('{1,2}'::int[])` works.
+- In PL/pgSQL, `result list%TYPE` is a variable with the type of a parameter.
+- A function with exactly the types of the arguments comes before one with `anyelement`.
+
 #### In SQL
 
 The body is a list of statements, and the first row of the last one gives the result. No row gives NULL. A

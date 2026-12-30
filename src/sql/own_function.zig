@@ -14,6 +14,7 @@ const function_rows = @import("function_rows.zig");
 const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
+const polymorphic = @import("polymorphic.zig");
 const set_function = @import("set_function.zig");
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const Token = @import("tokenizer.zig").Token;
@@ -75,9 +76,8 @@ fn search(
     const arena = parser.arena.allocator();
     const functions = try findAll(parser, name);
     if (functions.len == 0) return .{};
-    if (functions.len == 1 and !overload.isChosen(functions[0].name)) {
-        return .{ .function = functions[0] };
-    }
+    const is_only = functions.len == 1 and !overload.isChosen(functions[0].name);
+    if (is_only and !polymorphic.has(functions[0])) return .{ .function = functions[0] };
     var fits: std.ArrayList(*const StoredFunction) = .empty;
     for (functions) |function| {
         if (!function.takesCount(args.len)) continue;
@@ -114,6 +114,8 @@ fn search(
 }
 
 fn chosen(function: *const StoredFunction) Called {
+    // The types of the arguments give it its own.
+    if (polymorphic.has(function)) return .{ .function = function, .overload = .open };
     return .{ .function = function, .overload = .{ .one = function.name } };
 }
 
@@ -186,7 +188,9 @@ fn withType(
 ) Parser.Error!*const Expr {
     for (array.array_constructor) |element| if (element.* != .string_literal) return array;
     const parameters = function.arguments();
-    const own = parameters[parameters.len - 1].type.toAst() orelse return array;
+    const declared = parameters[parameters.len - 1].type;
+    if (polymorphic.Kind.of(declared) != null) return array;
+    const own = declared.toAst() orelse return array;
     return parser.arena.create(Expr, .{ .cast = .{
         .expr = array,
         .target_type = own.data_type,

@@ -17,6 +17,7 @@ const enumeration_mod = @import("enumeration.zig");
 const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
 const partition_mod = @import("partition.zig");
+const polymorphic = @import("polymorphic.zig");
 const Partitioning = partition_mod.Partitioning;
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
@@ -217,6 +218,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_tsquery => .tsquery,
         .type_range => .range,
         .type_multirange => .multirange,
+        .type_polymorphic => .untyped,
         .type_enum => .@"enum",
         .type_composite => .record,
     };
@@ -2350,9 +2352,11 @@ pub const Catalog = struct {
         return names.items;
     }
 
-    /// The result is valid until `close`.
+    /// The name can have the types of a call behind it, see `polymorphic.zig`. The result is valid
+    /// until `close`.
     pub fn getFunction(self: *Catalog, name: []const u8) anyerror!*const StoredFunction {
-        const record = try self.getEntry(self.allocator, .function, name) orelse
+        const kept_name = polymorphic.keptName(name);
+        const record = try self.getEntry(self.allocator, .function, kept_name) orelse
             return CatalogError.TypeNotFound;
         defer self.allocator.free(record);
         const known = self.functions.getPtr(name);

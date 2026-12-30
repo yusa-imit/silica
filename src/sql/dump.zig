@@ -20,6 +20,7 @@ const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const overload = @import("overload.zig");
 const partition_dump = @import("partition_dump.zig");
+const polymorphic = @import("polymorphic.zig");
 const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
@@ -1644,7 +1645,8 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         },
         .range => try writeUpper(out, target.rangeKind().?.name()),
         .multirange => try writeUpper(out, target.rangeKind().?.multirangeName()),
-        .untyped => unreachable,
+        // Of a function.
+        .untyped => try out.writeAll(polymorphic.Kind.of(target).?.name()),
         else => |found| try writeUpper(out, @tagName(found)),
     }
 }

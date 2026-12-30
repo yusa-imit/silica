@@ -24,6 +24,7 @@ const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
+const polymorphic = @import("polymorphic.zig");
 const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -93,12 +94,38 @@ fn createFunction(
         return Database.catalogError(err);
     const old = overload.withTypes(others, function.parameters);
     if (old) |same| if (stmt.or_replace) try checkReplaced(db, arena, same, function);
+    if (polymorphic.unknownResult(function)) |kind| {
+        const err = db.refuse("42P13", "", "cannot determine result data type", .{});
+        db.detail.explain("{f}", .{polymorphic.Unknown{ .kind = kind }});
+        return err;
+    }
     // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
     const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
+    try checkBody(db, arena, try stored_function.withExample(arena, function), is_checked);
+    const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
+        return Database.catalogError(err);
+    if (of_extension != null) return nameIsTaken(db, stmt.name);
+    var own = function.*;
+    if (old) |same| {
+        if (!stmt.or_replace) return nameIsTaken(db, stmt.name);
+        own.name = same.name;
+    } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
+        return Database.catalogError(err);
+    db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
+    if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
+}
+
+fn checkBody(
+    db: *Database,
+    arena: Allocator,
+    function: *const StoredFunction,
+    is_checked: bool,
+) EngineError!void {
     switch (function.language) {
         .unknown => {
             const text = "language \"{s}\" does not exist";
-            return db.refuse("42704", stmt.language, text, .{stmt.language});
+            const language = function.language_name;
+            return db.refuse("42704", language, text, .{language});
         },
         .plpgsql => if (is_checked) try plpgsql.check(db, function),
         .sql => {
@@ -122,17 +149,6 @@ fn createFunction(
             }
         },
     }
-    const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
-        return Database.catalogError(err);
-    if (of_extension != null) return nameIsTaken(db, stmt.name);
-    var own = function.*;
-    if (old) |same| {
-        if (!stmt.or_replace) return nameIsTaken(db, stmt.name);
-        own.name = same.name;
-    } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
-        return Database.catalogError(err);
-    db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
-    if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
 }
 
 /// The functions that take or give values of a type, which the rows of a table are too, while the

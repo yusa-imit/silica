@@ -280,8 +280,8 @@ pub fn signOf(
     var sign: std.ArrayList(u8) = .empty;
     try sign.print(arena, "{s}(", .{overload.nameOf(name)});
     for (parameters, 0..) |*parameter, i| {
-        const separator = if (i > 0) "," else "";
-        try sign.print(arena, "{s}{s}", .{ separator, try typeNameAlone(arena, parameter.type) });
+        if (i > 0) try sign.append(arena, ',');
+        try sign.appendSlice(arena, try typeNameAlone(arena, parameter.declaredType()));
     }
     try sign.append(arena, ')');
     return sign.items;

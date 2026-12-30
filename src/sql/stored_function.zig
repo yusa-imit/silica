@@ -19,6 +19,7 @@ const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const own_user = @import("system_catalog.zig").own_name;
 const Path = @import("schema.zig").Path;
+const polymorphic = @import("polymorphic.zig");
 const count16 = @import("table_record.zig").count16;
 const sql_function = @import("sql_function.zig");
 const TypeModifier = catalog.TypeModifier;
@@ -50,6 +51,11 @@ pub const StoredFunction = struct {
     path_text: []const u8 = "",
     /// SECURITY DEFINER: it works with the privileges of its owner.
     is_definer: bool = false,
+
+    /// Its name in the catalog.
+    pub fn keptName(self: *const StoredFunction) []const u8 {
+        return polymorphic.keptName(self.name);
+    }
 
     /// Whether it gives rows with columns of their own, and not values of one type.
     pub fn givesRows(self: *const StoredFunction) bool {
@@ -117,9 +123,16 @@ pub const Parameter = struct {
     /// Empty if it has none.
     name: []const u8,
     type: cast.Target,
+    /// If the statement has `anyelement` or its like, and `type` is the one of an argument.
+    polymorphic: ?polymorphic.Kind = null,
     mode: ast.ParameterMode = .in,
     /// Empty if a call has to give a value.
     default_sql: []const u8 = "",
+
+    /// The type in the statement.
+    pub fn declaredType(self: *const Parameter) cast.Target {
+        return if (self.polymorphic) |kind| kind.asTarget() else self.type;
+    }
 };
 
 /// What a function gives.
@@ -218,7 +231,7 @@ fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
     try out.writeAll(text);
 }
 
-fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
+pub fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
     try out.writeByte(@backingInt(target.column_type));
     try out.writeAll(&target.modifier.toBytes());
     try writeText(out, target.modifier.typeName());
@@ -241,6 +254,16 @@ pub fn read(
         function.* = try in.readOld();
     } else {
         function.* = try in.readNew(types);
+        // SAFETY: `readNew` has made the list in the arena.
+        const declared: []Parameter = @constCast(function.declared);
+        const given: ?polymorphic.Types = if (polymorphic.split(name)[1]) |text| given: {
+            var names: Reader = .{ .arena = arena, .rest = text };
+            break :given .{
+                .element = try names.settled(types),
+                .compatible = try names.settled(types),
+            };
+        } else null;
+        if (given) |*own| polymorphic.apply(function, declared, own);
     }
     function.name = name;
     try finish(arena, function);
@@ -282,6 +305,21 @@ pub fn ofStatement(
     if (stmt.search_path) |text| try function.setPath(arena, text);
     try finish(arena, function);
     return function;
+}
+
+/// The function with types for `anyelement` and its like, to look at its body before a call.
+pub fn withExample(
+    arena: Allocator,
+    function: *const StoredFunction,
+) Allocator.Error!*const StoredFunction {
+    if (!polymorphic.has(function)) return function;
+    const own = try arena.create(StoredFunction);
+    own.* = function.*;
+    const declared = try arena.dupe(Parameter, function.declared);
+    own.declared = declared;
+    polymorphic.apply(own, declared, &.example);
+    try finish(arena, own);
+    return own;
 }
 
 /// Sets what follows from the rest.
@@ -371,6 +409,12 @@ const Reader = struct {
         self.rest = self.rest[TypeModifier.size..];
         try types.addOwnType(&modifier, try self.text(u32));
         return .{ .column_type = column_type, .modifier = modifier };
+    }
+
+    /// One of `polymorphic.Types`.
+    fn settled(self: *Reader, types: anytype) !?cast.Target {
+        const own = try self.target(types);
+        return if (own.column_type == .untyped) null else own;
     }
 
     /// The record of Silica 2.0.

@@ -36,6 +36,7 @@ const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
+const polymorphic = @import("polymorphic.zig");
 const plpgsql = @import("plpgsql.zig");
 const policy_mod = @import("policy.zig");
 const role = @import("role.zig");
@@ -5773,7 +5774,10 @@ pub const Parser = struct {
         parameter: *const ast.FunctionParam,
         before: ?ast.FunctionParam,
     ) Error!void {
-        if (parameter.mode == .variadic and parameter.type.data_type != .type_array) {
+        const target: cast.Target = .fromAst(parameter.type.data_type, parameter.type.modifier);
+        const kind = polymorphic.Kind.of(target);
+        const is_array = target.column_type == .array or kind != null and kind.?.isArray();
+        if (parameter.mode == .variadic and !is_array) {
             return self.refuse(start, "42P13", "VARIADIC parameter must be an array", .{});
         }
         const last = before orelse return;
@@ -5820,6 +5824,7 @@ pub const Parser = struct {
     /// The type of a parameter or of a result. It has no limits, as in PostgreSQL: `VARCHAR(3)` is
     /// any VARCHAR.
     fn parseParameterType(self: *Parser) Error!?ast.TypeName {
+        if (try self.matchPolymorphic()) |own| return own;
         var own = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse return null;
         switch (own.modifier.element orelse own.data_type) {
             .type_varchar, .type_char, .type_numeric, .type_decimal => {},
@@ -5830,6 +5835,22 @@ pub const Parser = struct {
         own.modifier.precision = 0;
         own.modifier.scale = 0;
         return own;
+    }
+
+    /// `anyelement` and its like.
+    fn matchPolymorphic(self: *Parser) Error!?ast.TypeName {
+        const before = self.pos;
+        const schema = try self.takeSchema();
+        const is_of_system = if (schema) |own| std.mem.eql(u8, own, own_schema) else true;
+        if (is_of_system and isName(self.peek())) {
+            if (polymorphic.Kind.named(self.nameOf(self.peek()))) |kind| {
+                _ = self.advance();
+                const precision = @backingInt(kind);
+                return .{ .data_type = .type_polymorphic, .modifier = .{ .precision = precision } };
+            }
+        }
+        self.pos = before;
+        return null;
     }
 
     /// `table.column%TYPE`, or null if something else comes.

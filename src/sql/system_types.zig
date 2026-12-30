@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ObjectType = catalog.ObjectType;
+const polymorphic = @import("polymorphic.zig");
 const range = @import("range.zig");
 const Target = cast.Target;
 const TypeModifier = catalog.TypeModifier;
@@ -84,7 +85,7 @@ pub const Type = struct {
         return switch (self.number) {
             json, date, time, timestamp, timestamptz, interval, numeric, record, 2278 => true,
             2279, uuid, jsonb => true,
-            else => false,
+            else => self.category == 'P',
         };
     }
 
@@ -211,12 +212,18 @@ pub const types = [_]Type{
     .of(2205, "regclass", "regclass", 4, 'N', 2210, 'i'),
     .of(2206, "regtype", "regtype", 4, 'N', 2211, 'i'),
     .of(record, "record", "record", -1, 'P', 2287, 'd'),
+    .of(2276, "any", "\"any\"", 4, 'P', 0, 'i'),
+    .of(2277, "anyarray", "anyarray", -1, 'P', 0, 'd'),
     .of(void_type, "void", "void", 4, 'P', 0, 'i'),
     .of(trigger, "trigger", "trigger", 4, 'P', 0, 'i'),
+    .of(2283, "anyelement", "anyelement", 4, 'P', 0, 'i'),
+    .of(2776, "anynonarray", "anynonarray", 4, 'P', 0, 'i'),
     .of(uuid, "uuid", "uuid", 16, 'U', 2951, 'c'),
+    .of(3500, "anyenum", "anyenum", 4, 'P', 0, 'i'),
     .of(3614, "tsvector", "tsvector", -1, 'U', 3643, 'i'),
     .of(3615, "tsquery", "tsquery", -1, 'U', 3645, 'i'),
     .of(jsonb, "jsonb", "jsonb", -1, 'U', 3807, 'i'),
+    .of(3831, "anyrange", "anyrange", -1, 'P', 0, 'd'),
     .ofRange(.int4),
     .ofRange(.num),
     .ofRange(.ts),
@@ -232,6 +239,12 @@ pub const types = [_]Type{
     .ofMultirange(.tstz),
     .ofMultirange(.date),
     .ofMultirange(.int8),
+    .of(4537, "anymultirange", "anymultirange", -1, 'P', 0, 'd'),
+    .of(4538, "anycompatiblemultirange", "anycompatiblemultirange", -1, 'P', 0, 'd'),
+    .of(5077, "anycompatible", "anycompatible", 4, 'P', 0, 'i'),
+    .of(5078, "anycompatiblearray", "anycompatiblearray", -1, 'P', 0, 'd'),
+    .of(5079, "anycompatiblenonarray", "anycompatiblenonarray", 4, 'P', 0, 'i'),
+    .of(5080, "anycompatiblerange", "anycompatiblerange", -1, 'P', 0, 'd'),
 };
 
 /// What a number stands for: a type of the list, or an array of values of one.
@@ -262,7 +275,8 @@ fn arrayOf(element: u32) u32 {
 pub fn numberOf(target: Target) ?u32 {
     const modifier = target.modifier;
     return switch (target.column_type) {
-        .untyped, .@"enum", .citext => null,
+        .@"enum", .citext => null,
+        .untyped => if (polymorphic.Kind.of(target)) |kind| kind.number() else null,
         .integer => if (target.objectType()) |object| switch (object) {
             .oid => oid,
             .regclass => 2205,

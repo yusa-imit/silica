@@ -70,6 +70,8 @@ pub const DataType = enum {
     /// The precision is a `range.Kind`.
     type_range,
     type_multirange,
+    /// `anyelement` and its like, which only functions have. See `polymorphic.zig`.
+    type_polymorphic,
     /// `name` and `"char"`, the types of the names and the codes in the catalog.
     type_name,
     type_code,

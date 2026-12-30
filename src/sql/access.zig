@@ -331,13 +331,13 @@ pub fn mayShow(
 /// one who reads it.
 pub fn checkExecute(db: *Database, function: *const StoredFunction) EngineError!void {
     const asker = try Asker.ofRole(db, db.catalog.user.current) orelse return;
-    if (Access.has(&db.access.functions, asker.name, function.name)) return;
+    if (Access.has(&db.access.functions, asker.name, function.keptName())) return;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
-    const place: Place = .{ .kind = .function, .name = function.name };
+    const place: Place = .{ .kind = .function, .name = function.keptName() };
     if (!try asker.has(db, arena.allocator(), &place, .execute)) return denied(db, &place);
     const statement = db.access.statement.allocator();
-    const key = try Access.keyFor(statement, asker.name, function.name);
+    const key = try Access.keyFor(statement, asker.name, function.keptName());
     try db.access.functions.put(statement, key, {});
 }
 

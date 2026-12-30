@@ -75,6 +75,11 @@ pub const Target = struct {
 
     /// The type for a CAST that only changes the type of a value. Null if there is none.
     pub fn toAst(target: Target) ?ast.TypeName {
+        if (target.column_type == .untyped and target.modifier.precision > 0) {
+            // `anyelement` or its like.
+            const precision = target.modifier.precision;
+            return .{ .data_type = .type_polymorphic, .modifier = .{ .precision = precision } };
+        }
         return .{
             .data_type = dataType(target.column_type, target.modifier) orelse return null,
             .modifier = .{

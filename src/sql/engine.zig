@@ -8420,7 +8420,7 @@ pub const Database = struct {
     /// needs the result for `leaveCall`.
     pub fn enterFunction(self: *Database, function: *const StoredFunction) EngineError!OuterCall {
         if (!function.is_definer) return self.enterCall(function.path, null);
-        const owner = try self.ownerOf(&.{ .kind = .function, .name = function.name });
+        const owner = try self.ownerOf(&.{ .kind = .function, .name = function.keptName() });
         return self.enterCall(function.path, .{
             .name = owner,
             .is_function = true,

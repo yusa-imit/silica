@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Functions with parameters of any type:** `anyelement`, `anyarray`, `anyrange`, `anyenum`, `anynonarray`, and those
+  that begin with `anycompatible`. See [Parameters of any type](docs/SQL_REFERENCE.md#parameters-of-any-type).
 - **`LIKE ANY (ARRAY['a%', 'b%'])`**, and the same with ALL, SOME, ILIKE, NOT LIKE and the regular expressions of `~`.
   An index of trigrams helps with it.
 - The names that a dump of PostgreSQL has in the place of what somebody has written: the operators `~~`, `~~*`, `!~~`

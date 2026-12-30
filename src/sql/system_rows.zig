@@ -30,6 +30,7 @@ const partition_system = @import("partition_system.zig");
 const path_text = @import("path_text.zig");
 const Shown = path_text.Shown;
 const policy = @import("policy.zig");
+const polymorphic = @import("polymorphic.zig");
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
@@ -1415,6 +1416,14 @@ const Rows = struct {
         for (self.snapshot.functions.values()) |*function| try self.addFunction(function);
     }
 
+    /// The number of the type that the elements of a VARIADIC parameter have.
+    fn elementNumber(self: *const Rows, array: cast.Target) u32 {
+        const kind = polymorphic.Kind.of(array) orelse
+            return self.snapshot.typeNumber(array.element());
+        const element: polymorphic.Kind = if (kind == .array) .element else .compatible;
+        return element.number();
+    }
+
     fn addFunction(self: *Rows, function: *const system_catalog.Function) !void {
         const info = function.info;
         const types = try self.arena.alloc(u32, info.parameters.len);
@@ -1475,7 +1484,7 @@ const Rows = struct {
                 .trigger => system_types.trigger,
             },
             .provariadic = if (info.isVariadic())
-                self.snapshot.typeNumber(info.parameters[info.parameters.len - 1].type.element())
+                self.elementNumber(info.parameters[info.parameters.len - 1].type)
             else
                 0,
             .proargtypes = types,

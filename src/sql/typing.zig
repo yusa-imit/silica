@@ -45,6 +45,7 @@ const json_function = @import("json_function.zig");
 const json_path = @import("json_path.zig");
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
+const polymorphic = @import("polymorphic.zig");
 const reason = @import("reason.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
@@ -2555,10 +2556,12 @@ const Typing = struct {
         const given = try self.typesOf(args, scope);
         const function = try self.functionFor(from, call, given) orelse return untyped;
         if (self.source.uses) |uses| {
-            const own_call: Uses.Call = .{ .name = name, .function = function.name };
+            const own_call: Uses.Call = .{ .name = name, .function = function.keptName() };
             try uses.calls.append(self.arena.allocator(), own_call);
         }
-        if (self.source.reads) |reads| try reads.functions.put(reads.arena, function.name, {});
+        if (self.source.reads) |reads| {
+            try reads.functions.put(reads.arena, function.keptName(), {});
+        }
         const count = @min(args.len, function.parameters.len);
         for (args[0..count], given[0..count], function.parameters[0..count]) |arg, own, *wanted| {
             if (own.isOtherOwn(wanted.type)) {
@@ -2642,8 +2645,44 @@ const Typing = struct {
             },
         };
         if (function.is_procedure != call.is_procedure) return refuseKind(call, types);
-        if (self.shared) |shared| try shared.chosen.put(shared.arena, from, function.name);
-        return function;
+        const settled = if (polymorphic.has(function))
+            try self.withTypesOf(function, types) orelse return null
+        else
+            function;
+        if (self.shared) |shared| try shared.chosen.put(shared.arena, from, settled.name);
+        return settled;
+    }
+
+    /// A function with `anyelement` or its like, for arguments of these types.
+    fn withTypesOf(
+        self: *Typing,
+        function: *const StoredFunction,
+        given: []const Target,
+    ) Error!?*const StoredFunction {
+        const arena = self.arena.allocator();
+        const own = try overload.withTexts(arena, given);
+        // SAFETY: `overload.choose` takes no function that they do not fit.
+        const types = (try polymorphic.settle(arena, function.arguments(), own)).?;
+        for (function.declared) |*parameter| {
+            try checkArrayOf(&types, parameter.type);
+            if (types.of(parameter.type) != null) continue;
+            const text = "could not determine polymorphic type because input has type unknown";
+            return reason.give(@as(Error, error.InvalidValue), "42804", text, .{});
+        }
+        if (function.result.kind == .value) try checkArrayOf(&types, function.result.kind.value);
+        const name = try polymorphic.nameFor(arena, function.name, &types);
+        return self.source.catalog.getFunction(name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    }
+
+    /// Refuses `anyarray` beside an `anyelement` that is an array.
+    fn checkArrayOf(types: *const polymorphic.Types, declared: Target) Error!void {
+        const kind = polymorphic.Kind.of(declared) orelse return;
+        const element = types.elementFor(kind) orelse return;
+        if (!kind.isArray() or element.column_type != .array) return;
+        const text = "could not find array type for data type {f}";
+        const name: TypeName = .{ .target = element };
+        return reason.give(@as(Error, error.InvalidValue), "42704", text, .{name});
     }
 
     /// The types of the arguments with those that the client has declared for its parameters.
