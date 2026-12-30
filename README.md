@@ -189,6 +189,15 @@ not. Rows per second, with one INSERT for each row:
 Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` takes
 0.2 ms. The first line depends on that time most of all: with an `fsync` of 5 ms, it is about 200.
 
+Connections of a server that commit at the same time wait together, because one `fsync` is for all of
+them. INSERT statements per second on that machine, each a commit of its own, with `pgbench`:
+
+| Connections | Statements per second |
+|---|---|
+| 1 | 3,600 |
+| 8 | 11,000 |
+| 32 | 13,000 |
+
 `OpenOptions.wal_mode = false` is for data that can be made again. A commit then survives the end of the
 process, also if it is killed, but it does not wait for the disk: a power cut can take the last commits or
 leave a damaged file.
