@@ -1276,16 +1276,29 @@ pub const Dump = struct {
             try self.out.writeAll(" ");
             try self.writeNames(info.column_names);
         }
+        try self.writeViewOptions(info.options);
         try self.out.writeAll(" AS ");
-        const query = try self.withQuotes(view_text.queryOf(info.sql, info.check_option));
+        const query = try self.withQuotes(view_text.queryOf(info.sql, info.options));
         try self.out.writeAll(query);
         // The query can end with a comment.
         if (std.mem.find(u8, query, "--") != null) try self.out.writeAll("\n");
-        try self.out.writeAll(switch (info.check_option) {
-            0 => ";\n",
-            1 => " WITH LOCAL CHECK OPTION;\n",
-            else => " WITH CASCADED CHECK OPTION;\n",
+        try self.out.writeAll(switch (info.options.check) {
+            .none => ";\n",
+            .local => " WITH LOCAL CHECK OPTION;\n",
+            .cascaded => " WITH CASCADED CHECK OPTION;\n",
         });
+    }
+
+    fn writeViewOptions(self: *Dump, options: ast.ViewOptions) !void {
+        var start: []const u8 = " WITH (";
+        inline for (.{ "security_barrier", "security_invoker" }) |name| {
+            const choice = @field(options, name);
+            if (choice != .usual) {
+                try self.out.print("{s}{s} = {}", .{ start, name, choice == .on });
+                start = ", ";
+            }
+        }
+        if (start.len == 2) try self.out.writeAll(")");
     }
 
     /// Without its rows: `writeRefresh` is for these.
@@ -1814,6 +1827,26 @@ test "a dump says what the index of a key has besides its columns" {
         \\CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, NULL);
         \\INSERT INTO p VALUES (NULL, 'x'), (1, 'y');
     );
+}
+
+test "a dump has the options of a view" {
+    const statements =
+        \\CREATE TABLE t (a INTEGER);
+        \\CREATE VIEW v WITH (security_invoker) AS SELECT a FROM t WHERE a > 0;
+        \\CREATE VIEW w WITH (security_barrier = off, check_option = local) AS SELECT a FROM v;
+        \\ALTER VIEW w SET (security_invoker = 0);
+    ;
+    try expectRoundTrip(statements);
+    var db = try openTest();
+    defer db.close();
+    try load(&db, statements);
+    const text = try dumpText(&db);
+    defer testing.allocator.free(text);
+    errdefer std.debug.print("{s}\n", .{text});
+    for ([_][]const u8{
+        "v WITH (security_invoker = true) AS SELECT a FROM t WHERE a > 0;",
+        "w WITH (security_barrier = false, security_invoker = false) AS SELECT a FROM v WITH LOCAL",
+    }) |part| try testing.expect(std.mem.find(u8, text, part) != null);
 }
 
 test "a dump makes indexes with expressions and conditions again" {

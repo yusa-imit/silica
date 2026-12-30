@@ -5,13 +5,15 @@ const std = @import("std");
 const testing = std.testing;
 
 const Dump = @import("dump.zig").Dump;
+const ViewOptions = @import("ast.zig").ViewOptions;
 const queryOf = @import("view_text.zig").queryOf;
 const Session = @import("answer_test.zig").Session;
 
 /// Stores a view as Silica 2.0 did it.
 fn addOldView(session: *Session, name: []const u8, sql: []const u8, check_option: u8) !void {
     try session.db.beginWriting();
-    try session.db.catalog.createView(name, sql, false, false, &.{}, check_option);
+    const options = ViewOptions.ofByte(check_option).?;
+    try session.db.catalog.createView(name, sql, false, false, &.{}, options);
     try session.db.commitTransaction();
 }
 
@@ -37,7 +39,8 @@ test queryOf {
     };
     for (cases) |case| {
         const check_option = try std.fmt.parseInt(u8, case[1], 10);
-        try testing.expectEqualStrings(case[2], queryOf(case[0], check_option));
+        const options = ViewOptions.ofByte(check_option).?;
+        try testing.expectEqualStrings(case[2], queryOf(case[0], options));
     }
 }
 

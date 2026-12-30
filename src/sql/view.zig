@@ -51,8 +51,7 @@ pub fn create(
     };
 
     const is_new = try relation.kindOf(db, name) == null;
-    const check_option = @backingInt(stmt.check_option);
-    const own_query = view_text.queryOf(text, check_option);
+    const own_query = view_text.queryOf(text, stmt.options);
     const settled = try stored_time.settledView(db, arena, own_query);
     db.catalog.createView(
         name,
@@ -60,7 +59,7 @@ pub fn create(
         stmt.or_replace,
         stmt.if_not_exists,
         stmt.column_names,
-        check_option,
+        stmt.options,
     ) catch |err| return switch (err) {
         error.ViewAlreadyExists, error.TableAlreadyExists => db.tableExists(name),
         else => Database.catalogError(err),
@@ -144,17 +143,18 @@ pub fn alter(
                 try rename(db, arena, stmt.table_name, name);
             },
             .rename_column => |*names| try renameColumn(db, arena, stmt.table_name, names),
-            .set_check_option => |option| try setCheckOption(db, stmt.table_name, option),
+            .set_view_options => |*change| try setOptions(db, stmt.table_name, change),
             else => {},
         }
     }
 }
 
-fn setCheckOption(db: *Database, name: []const u8, option: ast.CheckOption) EngineError!void {
+fn setOptions(db: *Database, name: []const u8, change: *const ast.ViewChange) EngineError!void {
     const view = db.catalog.getView(name) catch |err| return Database.catalogError(err);
     defer view.deinit();
-    const number = @backingInt(option);
-    db.catalog.createView(name, view.sql, true, false, view.column_names, number) catch |err|
+    var options = view.options;
+    change.applyTo(&options);
+    db.catalog.createView(name, view.sql, true, false, view.column_names, options) catch |err|
         return Database.catalogError(err);
 }
 

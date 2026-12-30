@@ -1773,7 +1773,7 @@ pub const Catalog = struct {
         or_replace: bool,
         if_not_exists: bool,
         column_names: []const []const u8,
-        check_option: u8,
+        options: ast.ViewOptions,
     ) !void {
         const key = try self.makeViewKey(name);
         defer self.allocator.free(key);
@@ -1797,12 +1797,12 @@ pub const Catalog = struct {
             return CatalogError.TableAlreadyExists;
         }
 
-        // Serialize: [col_count: u16][col_names...][check_option: u8][sql_text]
+        // Serialize: [col_count: u16][col_names...][options: u8][sql_text]
         var buf_size: usize = 2; // col_count
         for (column_names) |cn| {
             buf_size += 2 + cn.len; // len_prefix + name
         }
-        buf_size += 1; // check_option
+        buf_size += 1; // options
         buf_size += sql.len;
 
         const value = try self.allocator.alloc(u8, buf_size);
@@ -1817,7 +1817,7 @@ pub const Catalog = struct {
             @memcpy(value[offset..][0..cn.len], cn);
             offset += cn.len;
         }
-        value[offset] = check_option;
+        value[offset] = @bitCast(options);
         offset += 1;
         @memcpy(value[offset..], sql);
 
@@ -1829,7 +1829,7 @@ pub const Catalog = struct {
         const view = try self.getView(old_name);
         defer view.deinit();
         const names = view.column_names;
-        try self.createView(new_name, view.sql, false, false, names, view.check_option);
+        try self.createView(new_name, view.sql, false, false, names, view.options);
         try self.removeEntry(.view, old_name);
         try self.moveColumnComments(old_name, new_name);
         try self.movePrivilegesOf(old_name, new_name);
@@ -1850,7 +1850,7 @@ pub const Catalog = struct {
     pub fn renameViewColumns(self: *Catalog, name: []const u8, columns: []const []const u8) !void {
         const view = try self.getView(name);
         defer view.deinit();
-        try self.createView(name, view.sql, true, false, columns, view.check_option);
+        try self.createView(name, view.sql, true, false, columns, view.options);
     }
 
     pub fn dropView(self: *Catalog, name: []const u8) !void {
@@ -1867,8 +1867,7 @@ pub const Catalog = struct {
         name: []const u8,
         sql: []const u8,
         column_names: []const []const u8,
-        /// 0 = none, 1 = local, 2 = cascaded
-        check_option: u8 = 0,
+        options: ast.ViewOptions = .{},
         allocator: Allocator,
 
         pub fn deinit(self: ViewInfo) void {
@@ -1888,7 +1887,7 @@ pub const Catalog = struct {
             return self.getSystemView(name);
         defer self.allocator.free(value);
 
-        // Deserialize: [col_count: u16][col_names...][check_option: u8][sql_text]
+        // Deserialize: [col_count: u16][col_names...][options: u8][sql_text]
         if (value.len < 2) return CatalogError.InvalidSchemaData;
 
         var offset: usize = 0;
@@ -1910,9 +1909,9 @@ pub const Catalog = struct {
             offset += cn_len;
         }
 
-        // Read check_option byte (0=none, 1=local, 2=cascaded)
         if (offset >= value.len) return CatalogError.InvalidSchemaData;
-        const check_opt = value[offset];
+        const options = ast.ViewOptions.ofByte(value[offset]) orelse
+            return CatalogError.InvalidSchemaData;
         offset += 1;
 
         const sql_text = try self.allocator.dupe(u8, value[offset..]);
@@ -1923,7 +1922,7 @@ pub const Catalog = struct {
             .name = try self.allocator.dupe(u8, name),
             .sql = sql_text,
             .column_names = col_names,
-            .check_option = check_opt,
+            .options = options,
             .allocator = self.allocator,
         };
     }
@@ -1954,7 +1953,6 @@ pub const Catalog = struct {
             .name = own_name,
             .sql = sql,
             .column_names = names,
-            .check_option = 0,
             .allocator = gpa,
         };
     }
@@ -3912,7 +3910,7 @@ test "Catalog listTables returns nothing but tables" {
     try tc.catalog.createTable("t", &.{
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
-    try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, 0);
+    try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, .{});
     try tc.catalog.storeColumnEntries("t", &.{
         .name = "id",
         .column_type = .integer,
@@ -4157,7 +4155,7 @@ test "Catalog createView and getView" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT * FROM t1", false, false, &.{ "a", "b" }, 0);
+    try tc.catalog.createView("v1", "SELECT * FROM t1", false, false, &.{ "a", "b" }, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4174,7 +4172,7 @@ test "Catalog createView with no column names" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4188,10 +4186,10 @@ test "Catalog createView duplicate error" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expectError(
         CatalogError.ViewAlreadyExists,
-        tc.catalog.createView("v1", "SELECT 2", false, false, &.{}, 0),
+        tc.catalog.createView("v1", "SELECT 2", false, false, &.{}, .{}),
     );
 }
 
@@ -4200,8 +4198,8 @@ test "Catalog createView OR REPLACE overwrites" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 2", true, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("v1", "SELECT 2", true, false, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4213,8 +4211,8 @@ test "Catalog createView IF NOT EXISTS skips existing" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 2", false, true, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("v1", "SELECT 2", false, true, &.{}, .{});
 
     const info = try tc.catalog.getView("v1");
     defer info.deinit();
@@ -4232,7 +4230,7 @@ test "Catalog createView name collision with table" {
 
     try std.testing.expectError(
         CatalogError.TableAlreadyExists,
-        tc.catalog.createView("t1", "SELECT 1", false, false, &.{}, 0),
+        tc.catalog.createView("t1", "SELECT 1", false, false, &.{}, .{}),
     );
 }
 
@@ -4241,7 +4239,7 @@ test "Catalog dropView" {
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expect(try tc.catalog.viewExists("v1"));
 
     try tc.catalog.dropView("v1");
@@ -4262,7 +4260,7 @@ test "Catalog viewExists" {
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.viewExists("v1"));
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
     try std.testing.expect(try tc.catalog.viewExists("v1"));
 }
 
@@ -4285,8 +4283,8 @@ test "Catalog listViews" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 
     // Create views
-    try tc.catalog.createView("alpha_view", "SELECT 1", false, false, &.{}, 0);
-    try tc.catalog.createView("beta_view", "SELECT 2", false, false, &.{}, 0);
+    try tc.catalog.createView("alpha_view", "SELECT 1", false, false, &.{}, .{});
+    try tc.catalog.createView("beta_view", "SELECT 2", false, false, &.{}, .{});
 
     const views = try tc.catalog.listViews(allocator);
     defer {
@@ -4305,7 +4303,7 @@ test "Catalog listViews does not include tables" {
     try tc.catalog.createTable("t1", &.{
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
-    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
+    try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
 
     const views = try tc.catalog.listViews(allocator);
     defer {
@@ -4334,7 +4332,7 @@ test "Catalog view serialization roundtrip with many columns" {
 
     const col_names = [_][]const u8{ "col_a", "col_b", "col_c", "col_d", "col_e" };
     const sql = "SELECT col_a, col_b, col_c, col_d, col_e FROM wide_table";
-    try tc.catalog.createView("wide_view", sql, false, false, &col_names, 0);
+    try tc.catalog.createView("wide_view", sql, false, false, &col_names, .{});
 
     const info = try tc.catalog.getView("wide_view");
     defer info.deinit();
@@ -4633,7 +4631,7 @@ test "Catalog listEnumTypes excludes tables and views" {
     }, &.{}, 0);
 
     const empty_cols: []const []const u8 = &.{};
-    try tc.catalog.createView("my_view", "SELECT 1", false, false, empty_cols, 0);
+    try tc.catalog.createView("my_view", "SELECT 1", false, false, empty_cols, .{});
 
     // Create enum types
     const values1 = [_][]const u8{ "a", "b" };

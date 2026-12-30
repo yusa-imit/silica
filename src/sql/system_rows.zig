@@ -238,6 +238,23 @@ const Rows = struct {
         return shown;
     }
 
+    fn viewOptions(self: *Rows, options: ast.ViewOptions) Allocator.Error!?[]const []const u8 {
+        var texts: std.ArrayList([]const u8) = .empty;
+        inline for (.{ "security_barrier", "security_invoker" }) |name| {
+            switch (@field(options, name)) {
+                .usual => {},
+                .off => try texts.append(self.arena, name ++ "=false"),
+                .on => try texts.append(self.arena, name ++ "=true"),
+            }
+        }
+        switch (options.check) {
+            .none => {},
+            .local => try texts.append(self.arena, "check_option=local"),
+            .cascaded => try texts.append(self.arena, "check_option=cascaded"),
+        }
+        return if (texts.items.len > 0) texts.items else null;
+    }
+
     /// The number of the owner of an object.
     fn ownerOf(self: *Rows, kind: privilege.Kind, name: []const u8) !u32 {
         const place: privilege.Place = .{ .kind = kind, .name = name };
@@ -282,11 +299,7 @@ const Rows = struct {
                 .relhastriggers = try self.hasTriggers(relation.name),
                 .relispopulated = true,
                 .relacl = try self.privilegesOf(.table, "", relation.name),
-                .reloptions = @as(?[]const []const u8, switch (view.info.check_option) {
-                    0 => null,
-                    1 => &.{"check_option=local"},
-                    else => &.{"check_option=cascaded"},
-                }),
+                .reloptions = try self.viewOptions(view.info.options),
             }),
             .sequence => try self.add(.pg_class, .{
                 .oid = relation.number,

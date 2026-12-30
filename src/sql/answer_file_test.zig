@@ -731,3 +731,7 @@ test "NULLS NOT DISTINCT, and INCLUDE behind a key" {
 test "foreign keys that cannot be" {
     try expectAnswers("foreign_key_error");
 }
+
+test "a view that reads its tables for whoever reads the view" {
+    try expectAnswers("view_invoker");
+}

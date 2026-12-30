@@ -1494,10 +1494,43 @@ pub const ReindexStmt = union(enum) {
 };
 
 /// WITH CHECK OPTION type for updatable views.
-pub const CheckOption = enum {
-    none,
-    local,
-    cascaded,
+pub const CheckOption = enum(u2) {
+    none = 0,
+    local = 1,
+    cascaded = 2,
+};
+
+/// What `WITH (...)` and WITH CHECK OPTION say about a view. The bits are in the database file.
+pub const ViewOptions = packed struct(u8) {
+    check: CheckOption = .none,
+    /// The conditions of a query cannot look at rows that the view leaves out. That is so for
+    /// every view here, see `push_down.isSafe`.
+    security_barrier: Choice = .usual,
+    /// The view reads its tables for whoever reads the view, and not for its owner.
+    security_invoker: Choice = .usual,
+    _: u2 = 0,
+
+    pub const Choice = enum(u2) { usual = 0, off = 1, on = 2 };
+
+    /// Null if no version wrote such a byte.
+    pub fn ofByte(byte: u8) ?ViewOptions {
+        const parts: [4]u2 = @bitCast(byte);
+        for (parts[0..3]) |part| if (part == 3) return null;
+        return if (parts[3] == 0) @bitCast(byte) else null;
+    }
+};
+
+/// The options that a list names, each with what it gets.
+pub const ViewChange = struct {
+    check: ?CheckOption = null,
+    security_barrier: ?ViewOptions.Choice = null,
+    security_invoker: ?ViewOptions.Choice = null,
+
+    pub fn applyTo(self: *const ViewChange, options: *ViewOptions) void {
+        inline for (@typeInfo(ViewChange).@"struct".field_names) |name| {
+            if (@field(self, name)) |wanted| @field(options, name) = wanted;
+        }
+    }
 };
 
 /// CREATE VIEW statement.
@@ -1512,7 +1545,7 @@ pub const CreateViewStmt = struct {
     /// Optional column aliases for the view.
     column_names: []const []const u8 = &.{},
     /// WITH [LOCAL | CASCADED] CHECK OPTION
-    check_option: CheckOption = .none,
+    options: ViewOptions = .{},
     /// Whether it is a temporary one only because it reads something temporary.
     becomes_temporary: bool = false,
 };
@@ -2180,7 +2213,7 @@ pub const AlterTableAction = union(enum) {
     /// The index that PostgreSQL shall use for its storage has to be there.
     check_index: struct { name: []const u8, is_unique: bool = false },
     /// Of a view: `SET (check_option = local)`.
-    set_check_option: CheckOption,
+    set_view_options: ViewChange,
     add_key: KeyOfIndex,
     rename_column: NewName,
     rename_constraint: NewName,

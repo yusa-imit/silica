@@ -5319,10 +5319,11 @@ pub const Parser = struct {
             _ = try self.expect(.right_paren);
         }
 
-        const option = if (self.match(.kw_with))
-            (try storage_option.parseList(self, .view)).check_option
-        else
-            null;
+        var options: ast.ViewOptions = .{};
+        if (self.match(.kw_with)) {
+            const listed = try storage_option.parseList(self, .view);
+            listed.applyTo(&options);
+        }
         _ = try self.expect(.kw_as);
 
         self.names_temporary = false;
@@ -5339,7 +5340,6 @@ pub const Parser = struct {
         }
 
         // Optional: WITH [LOCAL | CASCADED] CHECK OPTION
-        var check_option: ast.CheckOption = option orelse .none;
         if (self.check(.kw_with)) {
             // Peek ahead to distinguish WITH CHECK OPTION from other WITH clauses
             if (self.checkAhead(.kw_check, 1) or
@@ -5348,12 +5348,12 @@ pub const Parser = struct {
             {
                 _ = self.advance(); // consume WITH
                 if (self.match(.kw_local)) {
-                    check_option = .local;
+                    options.check = .local;
                 } else if (self.match(.kw_cascaded)) {
-                    check_option = .cascaded;
+                    options.check = .cascaded;
                 } else {
                     // WITH CHECK OPTION (default is CASCADED per SQL standard)
-                    check_option = .cascaded;
+                    options.check = .cascaded;
                 }
                 _ = try self.expect(.kw_check);
                 _ = try self.expect(.kw_option);
@@ -5366,7 +5366,7 @@ pub const Parser = struct {
             .or_replace = or_replace,
             .if_not_exists = if_not_exists,
             .column_names = column_names.toOwnedSlice(a) catch return error.OutOfMemory,
-            .check_option = check_option,
+            .options = options,
             .becomes_temporary = becomes_temporary,
         };
     }
@@ -9539,7 +9539,7 @@ test "parse CREATE VIEW WITH CHECK OPTION (default cascaded)" {
     defer r.deinit();
     const cv = r.stmt.create_view;
     try std.testing.expectEqualStrings("v", cv.name);
-    try std.testing.expectEqual(ast.CheckOption.cascaded, cv.check_option);
+    try std.testing.expectEqual(ast.CheckOption.cascaded, cv.options.check);
     try std.testing.expect(cv.select.where != null);
 }
 
@@ -9547,21 +9547,21 @@ test "parse CREATE VIEW WITH LOCAL CHECK OPTION" {
     var r = try testParseWithArena("CREATE VIEW v AS SELECT id FROM t WITH LOCAL CHECK OPTION");
     defer r.deinit();
     const cv = r.stmt.create_view;
-    try std.testing.expectEqual(ast.CheckOption.local, cv.check_option);
+    try std.testing.expectEqual(ast.CheckOption.local, cv.options.check);
 }
 
 test "parse CREATE VIEW WITH CASCADED CHECK OPTION" {
     var r = try testParseWithArena("CREATE VIEW v AS SELECT id FROM t WITH CASCADED CHECK OPTION");
     defer r.deinit();
     const cv = r.stmt.create_view;
-    try std.testing.expectEqual(ast.CheckOption.cascaded, cv.check_option);
+    try std.testing.expectEqual(ast.CheckOption.cascaded, cv.options.check);
 }
 
 test "parse CREATE VIEW without CHECK OPTION" {
     var r = try testParseWithArena("CREATE VIEW v AS SELECT * FROM t");
     defer r.deinit();
     const cv = r.stmt.create_view;
-    try std.testing.expectEqual(ast.CheckOption.none, cv.check_option);
+    try std.testing.expectEqual(ast.CheckOption.none, cv.options.check);
 }
 
 // ── Window Function tests ──────────────────────

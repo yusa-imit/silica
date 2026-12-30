@@ -164,7 +164,7 @@ pub fn checkAction(
 ) EngineError!void {
     const what = switch (action.*) {
         .rename_to, .rename_column, .set_schema, .owner => return,
-        .no_change, .set_check_option, .check_index => return,
+        .no_change, .set_view_options, .check_index => return,
         .add_column => "ADD COLUMN",
         .drop_column => "DROP COLUMN",
         .add_constraint, .add_key => "ADD CONSTRAINT",

@@ -4213,12 +4213,26 @@ pub const Database = struct {
         return self.keepUser(try grant_mod.ownerOf(self, arena.allocator(), place));
     }
 
-    /// Lets the tables that a view reads be read for its owner. Gives the one for whom they were
-    /// read before, for `leaveView`.
+    /// For whom a view reads and changes its tables: for its owner, or with `security_invoker` for
+    /// the user of the statement, also if another view is what names it.
+    pub fn actorOf(self: *Database, view: []const u8) EngineError![]const u8 {
+        const info = self.catalog.getView(view) catch |err| switch (err) {
+            error.ViewNotFound => return self.ownerOf(&.{ .kind = .table, .name = view }),
+            else => return catalogError(err),
+        };
+        defer info.deinit();
+        if (info.options.security_invoker != .on) {
+            return self.ownerOf(&.{ .kind = .table, .name = view });
+        }
+        return self.keepUser(self.catalog.user.current);
+    }
+
+    /// Lets the tables that a view reads be read for the one of `actorOf`. Gives the one for whom
+    /// they were read before, for `leaveView`.
     pub fn enterView(self: *Database, name: []const u8) EngineError!?[]const u8 {
         if (self.view_depth == view_depth_max) return self.tooManyViews();
         const reader = self.acting;
-        self.acting = try self.ownerOf(&.{ .kind = .table, .name = name });
+        self.acting = try self.actorOf(name);
         self.view_depth += 1;
         return reader;
     }
@@ -5880,7 +5894,7 @@ pub const Database = struct {
         };
     }
 
-    /// Those of the owner of the view, if `named` is one on top of the table.
+    /// Those of the one of `actorOf`, if `named` is a view on top of the table.
     fn writePolicies(
         self: *Database,
         arena: *AstArena,
@@ -5891,7 +5905,7 @@ pub const Database = struct {
         const reader = self.acting;
         defer self.acting = reader;
         if (!std.mem.eql(u8, table.name, named)) {
-            self.acting = try self.ownerOf(&.{ .kind = .table, .name = named });
+            self.acting = try self.actorOf(named);
         }
         return policy_mod.forWrite(self, arena, table.name, command);
     }
@@ -6345,7 +6359,7 @@ pub const Database = struct {
                 return self.withRow(table, values, err);
             }
         }
-        if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
+        if (target.view) |view| if (view.check_option != .none) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) {
                 const text = "new row violates check option for view \"{s}\"";
                 const code = EngineError.CheckOptionViolation;
@@ -9769,8 +9783,7 @@ pub const Database = struct {
         /// For simple views (SELECT * or SELECT col1, col2), these are
         /// the column expressions from the SELECT.
         view_columns: []const ast_mod.ResultColumn,
-        /// WITH CHECK OPTION type (0=none, 1=local, 2=cascaded).
-        check_option: u8,
+        check_option: ast_mod.CheckOption,
         /// The names that `CREATE VIEW v (a, b)` gives to the columns, or none.
         column_names: []const []const u8,
     };
@@ -9800,7 +9813,7 @@ pub const Database = struct {
         for (own_names, view_info.column_names) |*copy, name| {
             copy.* = infra_arena.allocator().dupe(u8, name) catch return null;
         }
-        const check_opt = view_info.check_option;
+        const check_opt = view_info.options.check;
 
         var p = Parser.init(infra_arena.allocator(), duped_sql, view_arena) catch return null;
         defer p.deinit();

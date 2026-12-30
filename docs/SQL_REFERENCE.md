@@ -2914,7 +2914,9 @@ transaction, as in PostgreSQL.
 ### CREATE VIEW
 
 ```text
-CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] AS query [WITH [LOCAL | CASCADED] CHECK OPTION];
+CREATE [OR REPLACE] VIEW view_name [(column_name, ...)] [WITH (option [= value] [, ...])]
+    AS query [WITH [LOCAL | CASCADED] CHECK OPTION];
+ALTER VIEW [IF EXISTS] view_name { SET (option [= value] [, ...]) | RESET (option [, ...]) };
 ALTER VIEW [IF EXISTS] view_name RENAME TO new_name;
 ALTER VIEW [IF EXISTS] view_name RENAME [COLUMN] old_name TO new_name;
 ALTER VIEW [IF EXISTS] view_name SET SCHEMA schema_name;
@@ -2934,6 +2936,10 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 - If a table, a column or another view in the query gets another name, the view follows, and its own columns keep
   their names.
 - A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
+- The options are `security_invoker`, `security_barrier` and `check_option`, which is `local` or `cascaded`. With
+  `security_invoker = true` the view reads and changes its tables with the privileges and the
+  [policies](#row-level-security) of the user of the statement, and not with those of its owner. Each view is a
+  `security_barrier`: what a query adds sees no rows that the view leaves out. The option is only kept.
 - `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
 - The body of a function does not follow.
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
@@ -3526,7 +3532,8 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
   They can be dropped only with `CASCADE`, which drops the policy too. A table without policies whose row security is on
   shows no rows.
 - `TO` names the [roles](#roles-and-privileges) for which a policy counts, and with each the roles that belong to it.
-  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it.
+  Without it, a policy is for everybody. In a view, the owner of the view counts, and not the one who reads it, unless
+  the view has `security_invoker`.
 - **The policies hold for a superuser and for the owner of the table too**, whom PostgreSQL lets see all rows. For a
   superuser, those of all roles count. So `FORCE ROW LEVEL SECURITY` and `NO FORCE` change nothing.
 - After `SET row_security = off`, a superuser sees and writes all rows. Another role gets an error instead of a part of
@@ -3633,7 +3640,8 @@ table orders`, with the SQLSTATE 42501.
 | Stop another session, or see its query | To belong to its role |
 | Connect | `CONNECT` on the database, which everybody has at first |
 
-- A view reads its tables with the privileges of its owner, and a function works with those of whoever calls it. So a
+- A view reads its tables with the privileges of its owner, or with [`security_invoker`](#create-view) with those of
+  the user of the statement, and a function works with those of whoever calls it. So a
   view can show some columns and rows of a table that the user cannot read. A function can do more than whoever calls it
   if it has `SECURITY DEFINER`: then it works with the privileges of its owner, who is the `current_user` in it.
   Take `EXECUTE` from `PUBLIC` if not everybody may call it, and give it a `SET search_path` of its own.

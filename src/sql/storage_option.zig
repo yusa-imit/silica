@@ -105,22 +105,20 @@ fn optionsOf(kind: Kind) *const Options {
 
 const invalid_value = "22023";
 
-/// The one option that changes something here.
-pub const Found = struct { check_option: ?ast.CheckOption = null };
-
 /// `(fillfactor = 70, ...)`, behind WITH or SET.
-pub fn parseList(parser: *Parser, kind: Kind) Error!Found {
+pub fn parseList(parser: *Parser, kind: Kind) Error!ast.ViewChange {
     return parseNames(parser, kind, true);
 }
 
 /// `(fillfactor, ...)`, behind RESET. PostgreSQL takes any name.
-pub fn parseReset(parser: *Parser, kind: Kind) Error!Found {
+pub fn parseReset(parser: *Parser, kind: Kind) Error!ast.ViewChange {
     return parseNames(parser, kind, false);
 }
 
-fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!Found {
+/// Only the options of a view change something here.
+fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!ast.ViewChange {
     _ = try parser.expect(.left_paren);
-    var found: Found = .{};
+    var found: ast.ViewChange = .{};
     var names: std.ArrayList([]const u8) = .empty;
     while (true) {
         const start = parser.pos;
@@ -134,15 +132,29 @@ fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!Found {
         };
         // One of the other table is none of this one.
         if (option.name_place == 0) try names.append(parser.arena.allocator(), text);
-        if (kind == .view and std.mem.eql(u8, text, "check_option")) {
-            const is_local = std.ascii.eqlIgnoreCase(option.value, "local");
-            found.check_option =
-                if (!has_values) .none else if (is_local) .local else .cascaded;
-        }
+        if (kind == .view) noteOption(&found, text, if (has_values) option.value else null);
         if (!parser.match(.comma)) break;
     }
     _ = try parser.expect(.right_paren);
     return found;
+}
+
+/// `value` is null for RESET.
+fn noteOption(found: *ast.ViewChange, name: []const u8, value: ?[]const u8) void {
+    if (std.mem.eql(u8, name, "check_option")) {
+        const text = value orelse {
+            found.check = .none;
+            return;
+        };
+        found.check = if (std.ascii.eqlIgnoreCase(text, "local")) .local else .cascaded;
+        return;
+    }
+    const choice: ast.ViewOptions.Choice = if (value) |text|
+        if (isTrue(text) orelse false) .on else .off
+    else
+        .usual;
+    if (std.mem.eql(u8, name, "security_barrier")) found.security_barrier = choice;
+    if (std.mem.eql(u8, name, "security_invoker")) found.security_invoker = choice;
 }
 
 const Option = struct {
@@ -351,8 +363,8 @@ pub fn parseAction(parser: *Parser, kind: Kind) Error!?ast.AlterTableAction {
     return null;
 }
 
-fn actionOf(found: Found) ast.AlterTableAction {
-    return if (found.check_option) |option| .{ .set_check_option = option } else .no_change;
+fn actionOf(found: ast.ViewChange) ast.AlterTableAction {
+    return if (std.meta.eql(found, .{})) .no_change else .{ .set_view_options = found };
 }
 
 fn parseReplicaIdentity(parser: *Parser) Error!ast.AlterTableAction {

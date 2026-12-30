@@ -581,7 +581,7 @@ pub fn writeView(
     snapshot: *const Snapshot,
     info: *const catalog.Catalog.ViewInfo,
 ) Writer.Error!void {
-    const query = view_text.queryOf(info.sql, info.check_option);
+    const query = view_text.queryOf(info.sql, info.options);
     try writeQuery(out, snapshot, query, info.column_names);
 }
 

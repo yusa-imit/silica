@@ -322,7 +322,7 @@ const Change = struct {
                 try self.append(action.*);
             },
             .row_security, .trigger, .owner, .no_change, .check_index => {},
-            .set_check_option, .add_key, .rename_to, .set_schema => {},
+            .set_view_options, .add_key, .rename_to, .set_schema => {},
             .attach_partition, .detach_partition => {},
         }
     }
