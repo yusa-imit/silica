@@ -556,7 +556,8 @@ const Partition = struct {
             return if (edge == .start) self.peers[i].start else self.peers[i].end;
         }
         const is_down = is_preceding == (items[0].direction == .asc);
-        const limit = try movedKey(key, offset, is_down);
+        const limit = try movedKey(self.evaluator.gpa, key, offset, is_down);
+        defer limit.free(self.evaluator.gpa);
 
         var low: usize = 0;
         var high = self.members.len;
@@ -575,13 +576,14 @@ const Partition = struct {
         return switch (offset) {
             .integer => |integer| integer < 0,
             .real => |real| real < 0 or std.math.isNan(real),
-            .numeric => |numeric| numeric.value < 0,
+            .numeric => |number| number.kind == .nan or number.isNegative(),
             .interval => |interval| executor.intervalMicros(interval) < 0,
             else => false,
         };
     }
 
-    fn movedKey(key: Value, offset: Value, is_down: bool) Error!Value {
+    /// The caller owns it.
+    fn movedKey(gpa: Allocator, key: Value, offset: Value, is_down: bool) Error!Value {
         if (key == .integer and offset == .integer) {
             // Beyond the ends of the type there is no row.
             const a = key.integer;
@@ -602,6 +604,6 @@ const Partition = struct {
             .date, .timestamp, .timestamptz, .interval => {},
             else => return error.TypeError,
         }
-        return arithmetic.apply(if (is_down) .subtract else .add, key, offset);
+        return arithmetic.apply(gpa, if (is_down) .subtract else .add, key, offset);
     }
 };

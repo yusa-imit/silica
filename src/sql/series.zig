@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const arithmetic = @import("arithmetic.zig");
 const cast = @import("cast.zig");
 const executor = @import("executor.zig");
+const reason = @import("reason.zig");
 const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
@@ -18,6 +19,7 @@ const Zone = @import("time_zone.zig").Zone;
 pub const Error = @import("function.zig").Error;
 
 pub const Series = struct {
+    gpa: Allocator,
     stop: Value,
     step: Value,
     is_down: bool,
@@ -38,7 +40,13 @@ pub const Series = struct {
         const by = step orelse Value{ .integer = 1 };
         const has_null = start == .null_value or stop == .null_value or by == .null_value;
         if (has_null or (zone_name != null and zone_name.? == .null_value)) {
-            return .{ .stop = .null_value, .step = .null_value, .is_down = false, .value = null };
+            return .{
+                .gpa = gpa,
+                .stop = .null_value,
+                .step = .null_value,
+                .is_down = false,
+                .value = null,
+            };
         }
         const is_time = isMoment(start) or isMoment(stop);
         if (zone_name != null and !is_time) return error.TypeError;
@@ -52,14 +60,22 @@ pub const Series = struct {
         const steps: cast.Target = if (is_time) .{ .column_type = .interval } else values;
         const zero: Value = if (is_time) .{ .text = "0 days" } else .{ .integer = 0 };
         const first = try cast.cast(gpa, start, values, .assignment);
+        errdefer first.free(gpa);
         const last = try cast.cast(gpa, stop, values, .assignment);
+        errdefer last.free(gpa);
         const distance = try cast.cast(gpa, by, steps, .assignment);
+        errdefer distance.free(gpa);
         const order = distance.compare(try cast.cast(gpa, zero, steps, .assignment));
         if (order == .eq) return error.InvalidArgument;
-        for ([_]Value{ first, last, distance }) |value| {
+        const names = [_][]const u8{ "start value", "stop value", "step size" };
+        for ([_]Value{ first, last, distance }, names) |value, name| {
             if (value == .real and !std.math.isFinite(value.real)) return error.InvalidArgument;
+            if (value != .numeric or value.numeric.isFinite()) continue;
+            const own = if (value.numeric.kind == .nan) "NaN" else "infinity";
+            return reason.give(error.InvalidArgument, "22023", "{s} cannot be {s}", .{ name, own });
         }
         return .{
+            .gpa = gpa,
             .value = first,
             .stop = last,
             .step = distance,
@@ -68,12 +84,20 @@ pub const Series = struct {
         };
     }
 
-    /// None of the values has memory of its own.
+    pub fn deinit(self: *Series) void {
+        if (self.value) |value| value.free(self.gpa);
+        self.stop.free(self.gpa);
+        self.step.free(self.gpa);
+    }
+
+    /// The caller owns the value.
     pub fn next(self: *Series) Error!?Value {
         const value = self.value orelse return null;
+        self.value = null;
+        errdefer value.free(self.gpa);
         const beyond: std.math.Order = if (self.is_down) .lt else .gt;
         if (value.compare(self.stop) == beyond) {
-            self.value = null;
+            value.free(self.gpa);
             return null;
         }
         // The series ends where the type does.
@@ -91,7 +115,7 @@ pub const Series = struct {
             const moved = try arithmetic.movedIn(zone, value.timestamptz, self.step.interval);
             return .{ .timestamptz = moved };
         }
-        return arithmetic.apply(.add, value, self.step);
+        return arithmetic.apply(self.gpa, .add, value, self.step);
     }
 };
 
@@ -131,6 +155,7 @@ pub const SeriesOp = struct {
     pub fn next(self: *SeriesOp) ExecError!?Row {
         const value = try self.series.next() orelse return null;
         self.count += 1;
+        errdefer value.free(self.gpa);
         const names = try self.gpa.dupe([]const u8, self.names);
         errdefer self.gpa.free(names);
         const values = try self.gpa.alloc(Value, names.len);
@@ -140,6 +165,7 @@ pub const SeriesOp = struct {
     }
 
     pub fn close(self: *SeriesOp) void {
+        self.series.deinit();
         for (self.names) |name| self.gpa.free(name);
         self.gpa.free(self.names);
     }

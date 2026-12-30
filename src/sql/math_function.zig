@@ -1,8 +1,8 @@
 //! The functions for numbers, as PostgreSQL has them.
 //!
-//! abs, ceil, floor, mod, round, sign and trunc give an exact NUMERIC for one. The others count
-//! with REAL, where PostgreSQL also has forms of sqrt, exp, ln, log and power for NUMERIC. An
-//! INTEGER counts as a REAL where PostgreSQL has no form for it: `floor(7) / 2` is 3.5.
+//! abs, ceil, floor, mod, round, sign and trunc give an exact NUMERIC for one, and sqrt, exp, ln,
+//! log and power one with at least 16 digits, see `numeric_function.zig`. The others count with
+//! REAL. An INTEGER counts as a REAL where PostgreSQL has no form for it: `floor(7) / 2` is 3.5.
 //!
 //! `round(r, 2)` and `trunc(r, 2)` for a REAL are not in PostgreSQL. They round the decimal that
 //! the number is shown as.
@@ -16,6 +16,9 @@ const cast = @import("cast.zig");
 const error_function = @import("error_function.zig");
 const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
+const Numeric = numeric.Numeric;
+const numeric_function = @import("numeric_function.zig");
+const reason = @import("reason.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
 const Error = function_mod.Error;
@@ -23,7 +26,7 @@ const Function = function_mod.Function;
 const Value = @import("executor.zig").Value;
 
 pub const functions = [_]Entry{
-    .{ "abs", numeral(&.{.number}, 1, abs) },
+    .{ "abs", decimal(&.{.number}, 1, abs) },
     .{ "acos", ofReal(acos) },
     .{ "acosd", ofReal(angle_in_degrees.acos) },
     .{ "acosh", ofReal(acosh) },
@@ -36,8 +39,8 @@ pub const functions = [_]Entry{
     .{ "atand", ofReal(angle_in_degrees.atan) },
     .{ "atanh", ofReal(atanh) },
     .{ "cbrt", ofReal(cbrt) },
-    .{ "ceil", numeral(&.{.number}, 1, ceil) },
-    .{ "ceiling", numeral(&.{.number}, 1, ceil) },
+    .{ "ceil", decimal(&.{.number}, 1, ceil) },
+    .{ "ceiling", decimal(&.{.number}, 1, ceil) },
     .{ "cos", ofReal(cos) },
     .{ "erf", ofReal(erf) },
     .{ "erfc", ofReal(erfc) },
@@ -46,38 +49,38 @@ pub const functions = [_]Entry{
     .{ "cot", ofReal(cot) },
     .{ "cotd", ofReal(angle_in_degrees.cot) },
     .{ "degrees", ofReal(degrees) },
-    .{ "div", numeral(&.{ .decimal, .decimal }, 2, div) },
-    .{ "exp", ofReal(exp) },
-    .{ "factorial", numeral(&.{.integer}, 1, factorial) },
-    .{ "floor", numeral(&.{.number}, 1, floor) },
-    .{ "gcd", numeral(&.{ .decimal, .decimal }, 2, gcd) },
+    .{ "div", decimal(&.{ .decimal, .decimal }, 2, div) },
+    .{ "exp", ofEither(exp, numeric_function.exponential) },
+    .{ "factorial", decimal(&.{.integer}, 1, factorial) },
+    .{ "floor", decimal(&.{.number}, 1, floor) },
+    .{ "gcd", decimal(&.{ .decimal, .decimal }, 2, gcd) },
     .{ "int2shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i16)) },
     .{ "int2shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
     .{ "int4shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i32)) },
     .{ "int4shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
-    .{ "lcm", numeral(&.{ .decimal, .decimal }, 2, lcm) },
-    .{ "ln", ofReal(ln) },
-    .{ "log", numeral(&.{ .number, .number }, 1, log) },
-    .{ "log10", ofReal(log10) },
+    .{ "lcm", decimal(&.{ .decimal, .decimal }, 2, lcm) },
+    .{ "ln", ofEither(ln, numeric_function.naturalLogarithm) },
+    .{ "log", decimal(&.{ .number, .number }, 1, log) },
+    .{ "log10", ofEither(log10, tenthLogarithm) },
     .{ "min_scale", numeral(&.{.decimal}, 1, minScale) },
-    .{ "mod", numeral(&.{ .decimal, .decimal }, 2, mod) },
+    .{ "mod", decimal(&.{ .decimal, .decimal }, 2, mod) },
     .{ "pi", numeral(&.{}, 0, pi) },
-    .{ "pow", ofReals(power) },
-    .{ "power", ofReals(power) },
+    .{ "pow", decimal(&.{ .number, .number }, 2, pow) },
+    .{ "power", decimal(&.{ .number, .number }, 2, pow) },
     .{ "radians", ofReal(radians) },
-    .{ "round", numeral(&.{ .number, .integer }, 1, round) },
+    .{ "round", decimal(&.{ .number, .integer }, 1, round) },
     .{ "scale", numeral(&.{.decimal}, 1, scaleOf) },
     .{ "sign", numeral(&.{.number}, 1, sign) },
     .{ "sin", ofReal(sin) },
     .{ "sind", ofReal(angle_in_degrees.sin) },
     .{ "sinh", ofReal(sinh) },
-    .{ "sqrt", ofReal(sqrt) },
+    .{ "sqrt", ofEither(sqrt, numeric_function.squareRoot) },
     .{ "tan", ofReal(tan) },
     .{ "tand", ofReal(angle_in_degrees.tan) },
     .{ "tanh", ofReal(tanh) },
-    .{ "trim_scale", numeral(&.{.decimal}, 1, trimScale) },
-    .{ "trunc", numeral(&.{ .number, .integer }, 1, trunc) },
-    .{ "width_bucket", numeral(&.{ .number, .number, .number, .integer }, 4, widthBucket) },
+    .{ "trim_scale", decimal(&.{.decimal}, 1, trimScale) },
+    .{ "trunc", decimal(&.{ .number, .integer }, 1, trunc) },
+    .{ "width_bucket", decimal(&.{ .number, .number, .number, .integer }, 4, widthBucket) },
 };
 
 /// A function that needs no memory. The arguments after `required` can be left out.
@@ -94,6 +97,15 @@ fn numeral(
     return .{ .arguments = arguments, .required = required, .call = Wrapper.call };
 }
 
+/// A function whose NUMERIC can need memory.
+fn decimal(
+    comptime arguments: []const Argument,
+    comptime required: usize,
+    comptime function: fn (Allocator, []const Value) Error!Value,
+) Function {
+    return .{ .arguments = arguments, .required = required, .call = function };
+}
+
 /// A function from a REAL to a REAL.
 fn ofReal(comptime function: fn (f64) Error!f64) Function {
     const Wrapper = struct {
@@ -102,6 +114,22 @@ fn ofReal(comptime function: fn (f64) Error!f64) Function {
         }
     };
     return numeral(&.{.number}, 1, Wrapper.call);
+}
+
+/// A function with a form for a NUMERIC, and one for all other numbers.
+fn ofEither(
+    comptime real: fn (f64) Error!f64,
+    comptime exact: fn (Allocator, Numeric) numeric_function.Error!Numeric,
+) Function {
+    const Wrapper = struct {
+        fn call(gpa: Allocator, arguments: []const Value) Error!Value {
+            return switch (arguments[0]) {
+                .numeric => |number| .{ .numeric = try exact(gpa, number) },
+                else => .{ .real = try real(try cast.toReal(arguments[0])) },
+            };
+        }
+    };
+    return decimal(&.{.number}, 1, Wrapper.call);
 }
 
 fn ofReals(comptime function: fn (f64, f64) Error!f64) Function {
@@ -134,98 +162,104 @@ fn shiftedRight(arguments: []const Value) Error!Value {
 
 // ── Rounding ──
 
-fn abs(arguments: []const Value) Error!Value {
+fn abs(gpa: Allocator, arguments: []const Value) Error!Value {
     return switch (arguments[0]) {
         .integer => |v| if (v < 0) .{
             .integer = std.math.negate(v) catch return error.ValueOutOfRange,
         } else arguments[0],
         .real => |v| .{ .real = @abs(v) },
-        .numeric => |v| if (v.value < 0) .{ .numeric = try numeric.negated(v) } else arguments[0],
+        .numeric => |v| .{ .numeric = try numeric.absolute(gpa, v) },
         else => error.TypeError,
     };
 }
 
 fn sign(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
-        return .{ .numeric = numeric.ofInteger(std.math.sign(arguments[0].numeric.value)) };
+        const own = arguments[0].numeric;
+        return if (own.kind == .nan) arguments[0] else .{ .numeric = .ofInteger(own.sign()) };
     }
     const number = try cast.toReal(arguments[0]);
     return .{ .real = if (std.math.isNan(number)) number else std.math.sign(number) };
 }
 
-fn ceil(arguments: []const Value) Error!Value {
+fn ceil(gpa: Allocator, arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
-        return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .up) };
+        return .{ .numeric = try numeric.rounded(gpa, arguments[0].numeric, 0, .up) };
     }
     return .{ .real = @ceil(try cast.toReal(arguments[0])) };
 }
 
-fn floor(arguments: []const Value) Error!Value {
+fn floor(gpa: Allocator, arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
-        return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .down) };
+        return .{ .numeric = try numeric.rounded(gpa, arguments[0].numeric, 0, .down) };
     }
     return .{ .real = @floor(try cast.toReal(arguments[0])) };
 }
 
-fn round(arguments: []const Value) Error!Value {
-    if (arguments.len == 2) return withPlaces(arguments[0], arguments[1], .nearest);
+fn round(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments.len == 2) return withPlaces(gpa, arguments[0], arguments[1], .nearest);
     if (arguments[0] == .numeric) {
-        return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .nearest) };
+        return .{ .numeric = try numeric.rounded(gpa, arguments[0].numeric, 0, .nearest) };
     }
     return .{ .real = arithmetic.halfToEven(try cast.toReal(arguments[0])) };
 }
 
-fn trunc(arguments: []const Value) Error!Value {
-    if (arguments.len == 2) return withPlaces(arguments[0], arguments[1], .toward_zero);
+fn trunc(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments.len == 2) return withPlaces(gpa, arguments[0], arguments[1], .toward_zero);
     if (arguments[0] == .numeric) {
-        return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .toward_zero) };
+        return .{ .numeric = try numeric.rounded(gpa, arguments[0].numeric, 0, .toward_zero) };
     }
     return .{ .real = @trunc(try cast.toReal(arguments[0])) };
 }
 
-fn withPlaces(number: Value, places: Value, rounding: numeric.Rounding) Error!Value {
+fn withPlaces(
+    gpa: Allocator,
+    number: Value,
+    places: Value,
+    rounding: numeric.Rounding,
+) Error!Value {
     const count = places.integer;
     switch (number) {
         .integer => |v| {
-            return .{ .numeric = try numeric.rounded(numeric.ofInteger(v), count, rounding) };
+            return .{ .numeric = try numeric.rounded(gpa, .ofInteger(v), count, rounding) };
         },
-        .numeric => |v| return .{ .numeric = try numeric.rounded(v, count, rounding) },
+        .numeric => |v| return .{ .numeric = try numeric.rounded(gpa, v, count, rounding) },
         .real => |v| {
             if (!std.math.isFinite(v)) return number;
-            // Such a number has no digits that rounding could take away, or none that it keeps.
-            const decimal = cast.numericOfReal(v) catch {
-                return if (@abs(v) < 1) .{ .real = 0 } else number;
-            };
-            if (count >= decimal.scale) return number;
-            return .{ .real = cast.realOfNumeric(try numeric.rounded(decimal, count, rounding)) };
+            const shown = try cast.numericOfReal(gpa, v);
+            defer shown.free(gpa);
+            if (count >= shown.scale) return number;
+            const kept = try numeric.rounded(gpa, shown, count, rounding);
+            defer kept.free(gpa);
+            return .{ .real = numeric.toReal(kept) };
         },
         else => return error.TypeError,
     }
 }
 
-fn mod(arguments: []const Value) Error!Value {
-    return arithmetic.apply(.remainder, arguments[0], arguments[1]);
+fn mod(gpa: Allocator, arguments: []const Value) Error!Value {
+    return arithmetic.apply(gpa, .remainder, arguments[0], arguments[1]);
 }
 
 // ── Whole numbers ──
 
 /// The whole part of a quotient.
-fn div(arguments: []const Value) Error!Value {
+fn div(gpa: Allocator, arguments: []const Value) Error!Value {
     const dividend = try asNumeric(arguments[0]);
-    return .{ .numeric = try numeric.wholeQuotient(dividend, try asNumeric(arguments[1])) };
+    return .{ .numeric = try numeric.wholeQuotient(gpa, dividend, try asNumeric(arguments[1])) };
 }
 
-fn gcd(arguments: []const Value) Error!Value {
+fn gcd(gpa: Allocator, arguments: []const Value) Error!Value {
     if (arguments[0] == .integer and arguments[1] == .integer) {
         const a, const b = .{ @abs(arguments[0].integer), @abs(arguments[1].integer) };
         const divisor = if (a == 0 or b == 0) a | b else std.math.gcd(a, b);
         return .{ .integer = std.math.cast(i64, divisor) orelse return error.ValueOutOfRange };
     }
     const other = try asNumeric(arguments[1]);
-    return .{ .numeric = try numeric.commonDivisor(try asNumeric(arguments[0]), other) };
+    return .{ .numeric = try numeric.commonDivisor(gpa, try asNumeric(arguments[0]), other) };
 }
 
-fn lcm(arguments: []const Value) Error!Value {
+fn lcm(gpa: Allocator, arguments: []const Value) Error!Value {
     if (arguments[0] == .integer and arguments[1] == .integer) {
         const a: u128 = @abs(arguments[0].integer);
         const b: u128 = @abs(arguments[1].integer);
@@ -234,29 +268,45 @@ fn lcm(arguments: []const Value) Error!Value {
         return .{ .integer = std.math.cast(i64, multiple) orelse return error.ValueOutOfRange };
     }
     const other = try asNumeric(arguments[1]);
-    return .{ .numeric = try numeric.commonMultiple(try asNumeric(arguments[0]), other) };
+    return .{ .numeric = try numeric.commonMultiple(gpa, try asNumeric(arguments[0]), other) };
 }
 
-/// A NUMERIC has room for the one of 33.
-fn factorial(arguments: []const Value) Error!Value {
+/// A NUMERIC has room for the one of 32177.
+fn factorial(gpa: Allocator, arguments: []const Value) Error!Value {
     const number = arguments[0].integer;
-    if (number < 0 or number > 33) return error.ValueOutOfRange;
-    var product: i128 = 1;
-    for (1..@intCast(number + 1)) |factor| product *= @intCast(factor);
-    return .{ .numeric = .{ .value = product, .scale = 0 } };
+    if (number < 0) {
+        const text = "factorial of a negative number is undefined";
+        return reason.give(error.ValueOutOfRange, "22003", text, .{});
+    }
+    if (number > 32177) {
+        return reason.give(error.ValueOutOfRange, "22003", "value overflows numeric format", .{});
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var product: std.math.big.int.Managed = try .initSet(arena, 1);
+    var factor: std.math.big.int.Managed = try .init(arena);
+    for (1..@intCast(number + 1)) |next| {
+        try factor.set(next);
+        try product.mul(&product, &factor);
+    }
+    return .{ .numeric = try numeric.ofBig(gpa, &product, 0) };
 }
 
+/// NaN and an infinite number have none.
 fn scaleOf(arguments: []const Value) Error!Value {
-    return .{ .integer = (try asNumeric(arguments[0])).scale };
+    const number = try asNumeric(arguments[0]);
+    return if (number.isFinite()) .{ .integer = number.scale } else .null_value;
 }
 
 /// How many decimals it needs.
 fn minScale(arguments: []const Value) Error!Value {
-    return .{ .integer = numeric.trimmed(try asNumeric(arguments[0])).scale };
+    const number = try asNumeric(arguments[0]);
+    return if (number.isFinite()) .{ .integer = numeric.decimalsOf(number) } else .null_value;
 }
 
-fn trimScale(arguments: []const Value) Error!Value {
-    return .{ .numeric = numeric.trimmed(try asNumeric(arguments[0])) };
+fn trimScale(gpa: Allocator, arguments: []const Value) Error!Value {
+    return .{ .numeric = try numeric.trimmed(gpa, try asNumeric(arguments[0])) };
 }
 
 // ── Powers and logarithms ──
@@ -267,7 +317,7 @@ fn pi(arguments: []const Value) Error!Value {
 }
 
 fn sqrt(number: f64) Error!f64 {
-    return if (number < 0) error.InvalidArgument else @sqrt(number);
+    return if (number < 0) numeric_function.refuse(.root_of_negative) else @sqrt(number);
 }
 
 fn erf(x: f64) Error!f64 {
@@ -283,7 +333,8 @@ fn cbrt(number: f64) Error!f64 {
 }
 
 fn log10(number: f64) Error!f64 {
-    return if (number <= 0) error.InvalidArgument else @log10(number);
+    try refuseLogarithm(number);
+    return @log10(number);
 }
 
 fn exp(number: f64) Error!f64 {
@@ -295,26 +346,53 @@ fn exp(number: f64) Error!f64 {
 }
 
 fn ln(number: f64) Error!f64 {
-    return if (number <= 0) error.InvalidArgument else @log(number);
+    try refuseLogarithm(number);
+    return @log(number);
 }
 
-/// `log(x)` has the base 10. `log(b, x)` has the base first.
-fn log(arguments: []const Value) Error!Value {
-    const number = try cast.toReal(arguments[arguments.len - 1]);
-    if (number <= 0) return error.InvalidArgument;
-    if (arguments.len == 1) return .{ .real = @log10(number) };
-    const base = try cast.toReal(arguments[0]);
-    if (base <= 0) return error.InvalidArgument;
-    if (base == 1) return error.DivisionByZero;
-    if (base == 2) return .{ .real = @log2(number) };
-    if (base == 10) return .{ .real = @log10(number) };
-    return .{ .real = @log(number) / @log(base) };
+fn refuseLogarithm(number: f64) Error!void {
+    if (number == 0) return numeric_function.refuse(.logarithm_of_zero);
+    if (number < 0) return numeric_function.refuse(.logarithm_of_negative);
+}
+
+/// `log(x)` has the base 10. `log(b, x)` has the base first, and is a NUMERIC without a REAL.
+fn log(gpa: Allocator, arguments: []const Value) Error!Value {
+    const number = arguments[arguments.len - 1];
+    if (arguments.len == 1) return switch (number) {
+        .numeric => |own| .{ .numeric = try tenthLogarithm(gpa, own) },
+        else => .{ .real = try log10(try cast.toReal(number)) },
+    };
+    if (arguments[0] != .real and number != .real) {
+        const base = try asNumeric(arguments[0]);
+        return .{ .numeric = try numeric_function.logarithm(gpa, base, try asNumeric(number)) };
+    }
+    const real = try ln(try cast.toReal(number));
+    const base = try ln(try cast.toReal(arguments[0]));
+    if (base == 0) return error.DivisionByZero;
+    return .{ .real = real / base };
+}
+
+fn tenthLogarithm(gpa: Allocator, number: Numeric) numeric_function.Error!Numeric {
+    return numeric_function.logarithm(gpa, .of(10, 0), number);
+}
+
+/// A NUMERIC if one of the two is, and none is a REAL.
+fn pow(gpa: Allocator, arguments: []const Value) Error!Value {
+    const base, const exponent = arguments[0..2].*;
+    const has_real = base == .real or exponent == .real;
+    if (!has_real and (base == .numeric or exponent == .numeric)) {
+        const result = numeric_function.power(gpa, try asNumeric(base), try asNumeric(exponent));
+        return .{ .numeric = try result };
+    }
+    return .{ .real = try power(try cast.toReal(base), try cast.toReal(exponent)) };
 }
 
 fn power(base: f64, exponent: f64) Error!f64 {
-    if (base == 0 and exponent < 0) return error.InvalidArgument;
+    if (base == 0 and exponent < 0) return numeric_function.refuse(.negative_power_of_zero);
     const is_whole = @floor(exponent) == exponent;
-    if (base < 0 and std.math.isFinite(exponent) and !is_whole) return error.InvalidArgument;
+    if (base < 0 and std.math.isFinite(exponent) and !is_whole) {
+        return numeric_function.refuse(.root_as_power_of_negative);
+    }
     const result = std.math.pow(f64, base, exponent);
     const is_finite = std.math.isFinite(base) and std.math.isFinite(exponent);
     if (is_finite and (std.math.isInf(result) or (result == 0 and base != 0))) {
@@ -507,7 +585,7 @@ const angle_in_degrees = struct {
 
 /// `width_bucket(number, low, high, count)`: which one of `count` parts of the same width between
 /// `low` and `high` a number is in. It is 0 before the first part, and `count + 1` after the last.
-fn widthBucket(arguments: []const Value) Error!Value {
+fn widthBucket(gpa: Allocator, arguments: []const Value) Error!Value {
     const count = arguments[3].integer;
     if (count <= 0 or count >= std.math.maxInt(i32)) return error.InvalidArgument;
 
@@ -520,18 +598,20 @@ fn widthBucket(arguments: []const Value) Error!Value {
     if (direction == .eq) return error.InvalidArgument;
     if (number.compare(low) == direction) return .{ .integer = 0 };
     if (number.compare(high) != direction) return .{ .integer = count + 1 };
-    return .{ .integer = 1 + @min(try partOf(number, low, high, count), count - 1) };
+    return .{ .integer = 1 + @min(try partOf(gpa, number, low, high, count), count - 1) };
 }
 
 /// How many whole parts there are between `low` and `number`, which is not beyond `high`.
-fn partOf(number: Value, low: Value, high: Value, count: i64) Error!i64 {
-    const distance = try arithmetic.apply(.subtract, number, low);
-    const width = try arithmetic.apply(.subtract, high, low);
+fn partOf(gpa: Allocator, number: Value, low: Value, high: Value, count: i64) Error!i64 {
+    const distance = try arithmetic.apply(gpa, .subtract, number, low);
+    defer distance.free(gpa);
+    const width = try arithmetic.apply(gpa, .subtract, high, low);
+    defer width.free(gpa);
     if (distance == .real or width == .real) {
         const part = try cast.toReal(distance) / try cast.toReal(width);
         return @intFromFloat(@floor(part * @as(f64, @floatFromInt(count))));
     }
-    return numeric.wholeParts(try asNumeric(distance), try asNumeric(width), count);
+    return numeric.wholeParts(gpa, try asNumeric(distance), try asNumeric(width), count);
 }
 
 fn asNumeric(value: Value) Error!Value.Numeric {

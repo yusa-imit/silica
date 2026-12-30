@@ -3959,10 +3959,6 @@ pub const Parser = struct {
             const text = "NUMERIC scale {d} must be between -1000 and 1000";
             return self.refuse(start, "22023", text, .{scale});
         }
-        if (@max(precision, digits) > cast.numeric_digits_max) {
-            const text = "a NUMERIC has at most 38 digits, and not {d}";
-            return self.refuse(start, "0A000", text, .{@max(precision, digits)});
-        }
         return .{ .precision = @intCast(precision), .scale = @intCast(scale) };
     }
 
@@ -5778,9 +5774,24 @@ pub const Parser = struct {
         };
         const name = if (has_name) try self.expectIdentifier() else "";
         const mode = first_mode orelse self.matchParameterMode() orelse .in;
-        const type_name = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse
+        const type_name = try self.parseParameterType() orelse
             return self.noType("expected data type for parameter");
         return .{ .name = name, .type = type_name, .mode = mode };
+    }
+
+    /// The type of a parameter or of a result. It has no limits, as in PostgreSQL: `VARCHAR(3)` is
+    /// any VARCHAR.
+    fn parseParameterType(self: *Parser) Error!?ast.TypeName {
+        var own = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse return null;
+        switch (own.modifier.element orelse own.data_type) {
+            .type_varchar, .type_char, .type_numeric, .type_decimal => {},
+            .type_time, .type_timestamp, .type_timestamptz, .type_interval => {},
+            else => return own, // The precision says which type it is.
+        }
+        own.modifier.length = 0;
+        own.modifier.precision = 0;
+        own.modifier.scale = 0;
+        return own;
     }
 
     /// `table.column%TYPE`, or null if something else comes.
@@ -5811,11 +5822,7 @@ pub const Parser = struct {
             const text = "column \"{s}\" of relation \"{s}\" does not exist";
             return self.refuse(token, "42703", text, .{ column, schema_mod.ownName(table_name) });
         };
-        // A parameter has no limits, as in PostgreSQL.
-        var target: cast.Target = .ofColumn(&table.columns[place]);
-        target.modifier.length = 0;
-        target.modifier.precision = 0;
-        target.modifier.scale = 0;
+        const target: cast.Target = .ofColumn(&table.columns[place]);
         return target.toAst();
     }
 
@@ -5850,7 +5857,7 @@ pub const Parser = struct {
             .nothing
         else if (self.matchWord("record"))
             .record
-        else if (try self.parseTypeOfColumn() orelse try self.parseTypeName()) |own|
+        else if (try self.parseParameterType()) |own|
             // The rows of a composite type are like those of a table.
             if (own.data_type == .type_composite)
                 .{ .row = own.modifier.composite.?.name }
@@ -5897,7 +5904,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
         while (true) {
             const name = try self.expectIdentifier();
-            const type_name = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse
+            const type_name = try self.parseParameterType() orelse
                 return self.noType("expected data type for column");
             try all.append(self.alloc(), .{ .name = name, .type = type_name, .mode = .table });
             if (!try self.matchComma()) break;
@@ -7157,8 +7164,8 @@ pub const Parser = struct {
         return std.mem.replaceOwned(u8, self.alloc(), number, "_", "");
     }
 
-    /// A number is an INTEGER or a NUMERIC. One that is too large or too small for these, such as
-    /// `1e300`, is a REAL if that keeps all of its digits.
+    /// A number is an INTEGER or a NUMERIC. If it is too large for these, the statement fails when
+    /// it reads the literal.
     fn numberLiteral(self: *Parser, written: []const u8) Error!ast.Expr {
         if (cast.parseWhole(i64, written)) |integer| {
             return .{ .integer_literal = integer };
@@ -7167,16 +7174,7 @@ pub const Parser = struct {
             try std.fmt.allocPrint(self.alloc(), "{d}", .{integer})
         else |_|
             try self.withoutGaps(written);
-        // If it is no NUMERIC either, the statement fails when it reads the literal.
-        const decimal: ast.Expr = .{ .numeric_literal = text };
-        if (cast.parseNumeric(text)) |_| return decimal else |_| {}
-
-        const digits = std.mem.sliceTo(std.mem.sliceTo(text, 'e'), 'E');
-        const significant = std.mem.trimStart(u8, digits, "0.");
-        // Each f64 has a text of 17 digits. One character can be the point.
-        if (significant.len > 18) return decimal;
-        const real = std.fmt.parseFloat(f64, text) catch return decimal;
-        return if (std.math.isFinite(real)) .{ .float_literal = real } else decimal;
+        return .{ .numeric_literal = text };
     }
 
     /// A text that is the whole argument of `nextval` and the like is a name, which means the same

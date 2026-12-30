@@ -65,8 +65,8 @@ fn freeEntries(entries: [][]const u8) void {
 
 test "an entry for each element, and the same one for equal elements" {
     const entries = try testEntries(&.{
-        .{ .numeric = .{ .value = 15, .scale = 1 } },
-        .{ .numeric = .{ .value = 150, .scale = 2 } },
+        .{ .numeric = .of(15, 1) },
+        .{ .numeric = .of(150, 2) },
         .{ .real = 0.0 },
         .{ .real = -0.0 },
         .{ .@"enum" = .{ .text = "ok", .place = 7 } },

@@ -7,7 +7,9 @@ const cast = @import("cast.zig");
 const Target = cast.Target;
 const catalog = @import("catalog.zig");
 const TypeModifier = catalog.TypeModifier;
+const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
+const numeric = @import("numeric.zig");
 const range = @import("range.zig");
 const reason = @import("reason.zig");
 const system_types = @import("system_types.zig");
@@ -105,17 +107,47 @@ fn refuseLargeText(err: cast.Error, text: []const u8, target: Target) cast.Error
     };
 }
 
+/// What a number that is not finite is called in an error. Null for the others. Of a REAL, no
+/// error speaks that way.
+fn infiniteName(value: Value) ?[]const u8 {
+    const number = switch (value) {
+        .numeric => |number| number,
+        .text => |text| cast.infiniteOf(std.mem.trim(u8, text, " \t\r\n")) orelse return null,
+        else => return null,
+    };
+    if (number.isFinite()) return null;
+    return if (number.kind == .nan) "NaN" else "infinity";
+}
+
 fn refuseLarge(err: cast.Error, value: Value, target: Target) cast.Error {
     const name: TypeName = .{ .target = target };
     const modifier = target.modifier;
     switch (target.column_type) {
-        .integer => return reason.give(err, "22003", "{f} out of range", .{name}),
-        .real => return reason.give(err, "22003", "value out of range: overflow", .{}),
+        .integer => {
+            if (infiniteName(value)) |word| {
+                return reason.give(err, "0A000", "cannot convert {s} to {f}", .{ word, name });
+            }
+            return reason.give(err, "22003", "{f} out of range", .{name});
+        },
+        .real => {
+            if (value != .numeric) {
+                return reason.give(err, "22003", "value out of range: overflow", .{});
+            }
+            const db = interrupt.current() orelse return err;
+            const text = numeric.format(db.allocator, value.numeric) catch return err;
+            defer db.allocator.free(text);
+            return refuseLargeText(err, text, target);
+        },
         .numeric => {
             if (modifier.precision == 0) {
                 return reason.give(err, "22003", "value overflows numeric format", .{});
             }
             const refused = reason.give(err, "22003", "numeric field overflow", .{});
+            if (infiniteName(value) != null) {
+                const why = "A field with precision {d}, scale {d} cannot hold an infinite value.";
+                reason.explain(why, .{ modifier.precision, modifier.scale });
+                return refused;
+            }
             const format = "A field with precision {d}, scale {d} must round to an absolute " ++
                 "value less than {s}{d}.";
             const digits = @as(i32, modifier.precision) - modifier.scale;

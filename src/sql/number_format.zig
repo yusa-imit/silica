@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const cast = @import("cast.zig");
 const numeric = @import("numeric.zig");
 const time_format = @import("time_format.zig");
+const reason = @import("reason.zig");
 const Error = @import("function.zig").Error;
 const Value = @import("executor.zig").Value;
 const Numeric = Value.Numeric;
@@ -208,26 +209,30 @@ const Picture = struct {
 /// `value` is an INTEGER, a NUMERIC or a REAL.
 pub fn format(gpa: Allocator, value: Value, template: []const u8) Error!Value {
     const picture: Picture = try .of(template);
-    if (picture.has_exponent) return formatExponent(gpa, value, picture.behind);
-    const is_number = value != .real or std.math.isFinite(value.real);
-    const number: Numeric = if (is_number) try rounded(value, picture) else numeric.ofInteger(0);
-    if (picture.is_roman) return formatRoman(gpa, if (is_number) number.value else 0, template);
-
+    if (picture.has_exponent) return formatExponent(gpa, value, picture);
+    const number = try rounded(gpa, value, picture);
+    defer number.free(gpa);
+    if (picture.is_roman) {
+        return formatRoman(gpa, try romanNumber(value, number), template);
+    }
     var digits: std.ArrayList(u8) = .empty;
     defer digits.deinit(gpa);
     const length_before = try appendDigits(gpa, &digits, number);
-    if (is_number and length_before <= picture.before) {
-        if (picture.behind > 0 and number.scale == 0) try digits.append(gpa, '.');
-        try digits.appendNTimes(gpa, '0', picture.behind - number.scale);
-    } else {
+    if (length_before > picture.before) {
         digits.clearRetainingCapacity();
         try digits.appendNTimes(gpa, '#', picture.before);
         try digits.append(gpa, '.');
         try digits.appendNTimes(gpa, '#', picture.behind);
+    } else if (number.isFinite()) {
+        if (picture.behind > 0 and number.scale == 0) try digits.append(gpa, '.');
+        try digits.appendNTimes(gpa, '0', picture.behind - number.scale);
     }
-    const empty = if (is_number) picture.before -| length_before else 0;
+    const empty = picture.before -| length_before;
     // A REAL that is rounded to 0 keeps its minus.
-    const is_negative = if (value == .real) std.math.signbit(value.real) else number.value < 0;
+    const is_negative = if (value == .real and number.kind != .nan)
+        std.math.signbit(value.real)
+    else
+        number.isNegative();
     var writer: Writer = .init(gpa, picture, digits.items, empty, is_negative);
     errdefer writer.text.deinit(gpa);
     var tokens: Tokens = .{ .text = template };
@@ -238,39 +243,41 @@ pub fn format(gpa: Allocator, value: Value, template: []const u8) Error!Value {
     return .{ .text = try writer.text.toOwnedSlice(gpa) };
 }
 
-/// The digits without the sign. Returns how many there are before the point.
+/// The digits without the sign, or a word for a number that is not finite. Returns how many
+/// characters there are before the point.
 fn appendDigits(gpa: Allocator, digits: *std.ArrayList(u8), number: Numeric) Error!usize {
-    try digits.print(gpa, "{d:0>[1]}", .{ @abs(number.value), number.scale + 1 });
-    const length_before = digits.items.len - number.scale;
-    if (number.scale > 0) try digits.insert(gpa, length_before, '.');
-    return length_before;
+    const text = try numeric.format(gpa, number);
+    defer gpa.free(text);
+    try digits.appendSlice(gpa, std.mem.trimStart(u8, text, "-"));
+    return std.mem.findScalar(u8, digits.items, '.') orelse digits.items.len;
 }
 
-/// The number with no more decimals than the template has.
-fn rounded(value: Value, picture: Picture) Error!Numeric {
-    if (picture.shift > cast.numeric_digits_max) return error.ValueOutOfRange;
+/// The number with no more decimals than the template has. The caller owns it.
+fn rounded(gpa: Allocator, value: Value, picture: Picture) Error!Numeric {
+    if (picture.shift > numeric.short_digits_max) return error.ValueOutOfRange;
     const factor = std.math.pow(i128, 10, @intCast(picture.shift));
     if (value == .real) {
         const real = value.real * @as(f64, @floatFromInt(factor));
+        if (!std.math.isFinite(real)) return cast.numericOfReal(gpa, real);
         // A REAL has 15 digits that are sure. The others are shown as 0.
         const digits_before = std.fmt.count("{d}", .{@trunc(@abs(real))});
-        return numericOfReal(real, @intCast(@min(picture.behind, 15 -| digits_before)));
+        return numericOfReal(gpa, real, @intCast(@min(picture.behind, 15 -| digits_before)));
     }
     const exact: Numeric = switch (value) {
-        .integer => |integer| numeric.ofInteger(integer),
+        .integer => |integer| .ofInteger(integer),
         .numeric => |number| number,
         else => unreachable,
     };
-    const moved = try numeric.multiply(exact, .{ .value = factor, .scale = 0 });
+    const moved = try numeric.multiply(gpa, exact, .of(factor, 0));
     if (moved.scale <= picture.behind) return moved;
-    return numeric.rounded(moved, @intCast(picture.behind), .nearest);
+    defer moved.free(gpa);
+    return numeric.rounded(gpa, moved, @intCast(picture.behind), .nearest);
 }
 
 /// The value of the bits, rounded to so many decimals. Of two that are as near, it is the even one,
 /// as in the `printf` of C.
-fn numericOfReal(real: f64, scale: u8) Error!Numeric {
+fn numericOfReal(gpa: Allocator, real: f64, scale: u8) Error!Numeric {
     assert(scale <= 15);
-    if (@abs(real) >= 1e38) return error.ValueOutOfRange;
     const parts = std.math.frexp(real); // The number is a part of 1 times a power of 2.
     const mantissa: i128 = @intFromFloat(parts.significand * (1 << 53));
     const exponent = parts.exponent - 53;
@@ -278,52 +285,72 @@ fn numericOfReal(real: f64, scale: u8) Error!Numeric {
     const scaled = mantissa * std.math.pow(i128, 10, scale);
     if (exponent >= 0) {
         assert(scale == 0); // The number has more than 15 digits before the point.
-        return .{ .value = scaled << @intCast(exponent), .scale = scale };
+        if (exponent < 74) return .of(scaled << @intCast(exponent), 0);
+        var big: std.math.big.int.Managed = try .initSet(gpa, scaled);
+        defer big.deinit();
+        try big.shiftLeft(&big, @intCast(exponent));
+        return numeric.ofBig(gpa, &big, 0);
     }
-    if (exponent < -110) return .{ .value = 0, .scale = scale };
+    if (exponent < -110) return .of(0, scale);
     const divisor = @as(i128, 1) << @intCast(-exponent);
     const quotient = @divFloor(scaled, divisor);
     const twice = (scaled - quotient * divisor) * 2;
     const is_up = twice > divisor or (twice == divisor and @mod(quotient, 2) == 1);
-    return .{ .value = quotient + @intFromBool(is_up), .scale = scale };
+    return .of(quotient + @intFromBool(is_up), scale);
 }
 
 /// `1.23e+04`
-fn formatExponent(gpa: Allocator, value: Value, decimals: usize) Error!Value {
-    const real = switch (value) {
-        .real => |real| real,
-        else => null,
-    };
-    if (real != null and !std.math.isFinite(real.?)) return error.InvalidArgument;
+fn formatExponent(gpa: Allocator, value: Value, picture: Picture) Error!Value {
     const number: Numeric = switch (value) {
-        .integer => |integer| numeric.ofInteger(integer),
-        .numeric => |number| number,
-        .real => |number| try cast.numericOfReal(number),
+        .integer => |integer| .ofInteger(integer),
+        .numeric => |own| try own.dupe(gpa),
+        .real => |real| try cast.numericOfReal(gpa, real),
         else => unreachable,
     };
-    var digits: std.ArrayList(u8) = .empty;
-    defer digits.deinit(gpa);
-    try digits.print(gpa, "{d}", .{@abs(number.value)});
-    var exponent = @as(i64, @intCast(digits.items.len)) - 1 - number.scale;
-    if (digits.items.len > decimals + 1) {
-        const surplus: u8 = @intCast(digits.items.len - decimals - 1);
-        const divisor = std.math.pow(u128, 10, surplus);
-        const nearest = (@abs(number.value) + divisor / 2) / divisor;
-        digits.clearRetainingCapacity();
-        try digits.print(gpa, "{d}", .{nearest});
-        // 9.99 can have become 10.
-        if (digits.items.len > decimals + 1) {
-            _ = digits.pop();
+    defer number.free(gpa);
+    const decimals = picture.behind;
+    if (!number.isFinite()) {
+        const text = try gpa.alloc(u8, picture.before + decimals + 6);
+        @memset(text, '#');
+        text[0] = ' ';
+        text[picture.before + 1] = '.';
+        return .{ .text = text };
+    }
+    const all = try numeric.digitsOf(gpa, number);
+    defer gpa.free(all);
+    var exponent = @as(i64, @intCast(all.len)) - 1 - number.scale;
+    const digits = try gpa.alloc(u8, decimals + 1);
+    defer gpa.free(digits);
+    @memset(digits, '0');
+    const count = @min(all.len, digits.len);
+    @memcpy(digits[0..count], all[0..count]);
+    if (all.len > digits.len and all[digits.len] >= '5') {
+        const last = std.mem.findLastNone(u8, digits, "9");
+        @memset(digits[if (last) |place| place + 1 else 0..], '0');
+        // 9.99 becomes 10.
+        if (last) |place| digits[place] += 1 else {
+            digits[0] = '1';
             exponent += 1;
         }
-    } else try digits.appendNTimes(gpa, '0', decimals + 1 - digits.items.len);
-    if (number.value == 0) exponent = 0;
-    const point = if (decimals == 0) "" else ".";
+    }
+    if (number.isZero()) exponent = 0;
     return .{ .text = try std.fmt.allocPrint(gpa, "{c}{c}{s}{s}e{c}{d:0>2}", .{
-        @as(u8, if (number.value < 0) '-' else ' '), digits.items[0],
-        point,                                       digits.items[1..],
-        @as(u8, if (exponent < 0) '-' else '+'),     @abs(exponent),
+        @as(u8, if (number.isNegative()) '-' else ' '), digits[0],
+        if (decimals == 0) "" else ".",                 digits[1..],
+        @as(u8, if (exponent < 0) '-' else '+'),        @abs(exponent),
     }) };
+}
+
+/// A NUMERIC has to be an INTEGER.
+fn romanNumber(value: Value, number: Numeric) Error!i128 {
+    if (value != .numeric) return numeric.toWhole(i128, number, .nearest) orelse 0;
+    if (!number.isFinite()) {
+        const word = if (number.kind == .nan) "NaN" else "infinity";
+        const text = "cannot convert {s} to integer";
+        return reason.give(error.ValueOutOfRange, "0A000", text, .{word});
+    }
+    return numeric.toWhole(i32, number, .nearest) orelse
+        reason.give(error.ValueOutOfRange, "22003", "integer out of range", .{});
 }
 
 /// The numbers from 1 to 3999 have a Roman form.
@@ -538,11 +565,12 @@ const Writer = struct {
 // ── to_number ────────────────────────
 
 /// Reads a number that is written as the template says. Null if the template is empty.
-pub fn parse(text: []const u8, template: []const u8) Error!?Numeric {
+pub fn parse(gpa: Allocator, text: []const u8, template: []const u8) Error!?Numeric {
     if (template.len == 0) return null;
     const picture: Picture = try .of(template);
     if (picture.is_roman or picture.has_exponent) return error.InvalidArgument;
-    var reader: Reader = .{ .text = text, .picture = picture };
+    var reader: Reader = .{ .gpa = gpa, .text = text, .picture = picture };
+    defer reader.digits.deinit(gpa);
     var tokens: Tokens = .{ .text = template };
     while (tokens.next()) |token| {
         if (reader.isAtEnd()) break;
@@ -552,19 +580,18 @@ pub fn parse(text: []const u8, template: []const u8) Error!?Numeric {
         }
     }
     if (reader.digits_before + reader.digits_behind == 0) return error.InvalidValue;
-    const value = if (reader.is_negative) -reader.value else reader.value;
-    const places = @min(picture.before + reader.digits_behind, cast.numeric_digits_max);
-    if (@abs(value) >= std.math.pow(u128, 10, places)) return error.ValueOutOfRange;
-    const scale = reader.digits_behind + picture.shift;
-    if (scale > cast.numeric_digits_max) return error.ValueOutOfRange;
-    return .{ .value = value, .scale = @intCast(scale) };
+    const digits = std.mem.trimStart(u8, reader.digits.items, "0");
+    if (digits.len > picture.before + reader.digits_behind) return error.ValueOutOfRange;
+    const scale: i64 = @intCast(reader.digits_behind + picture.shift);
+    return try numeric.ofDigits(gpa, reader.is_negative, digits, scale);
 }
 
 const Reader = struct {
+    gpa: Allocator,
     text: []const u8,
     at: usize = 0,
     picture: Picture,
-    value: i128 = 0,
+    digits: std.ArrayList(u8) = .empty,
     digits_before: usize = 0,
     digits_behind: usize = 0,
     has_point: bool = false,
@@ -628,7 +655,8 @@ const Reader = struct {
         const is_digit = std.ascii.isDigit(character);
         if (is_digit) {
             if (self.has_point and self.digits_behind == self.picture.behind) return;
-            try self.addDigit(character - '0');
+            try self.digits.append(self.gpa, character);
+            if (self.has_point) self.digits_behind += 1 else self.digits_before += 1;
         } else if (self.picture.has_point and !self.has_point and character == '.') {
             self.has_point = true;
         } else if (!self.has_sign and count > 0) {
@@ -640,11 +668,5 @@ const Reader = struct {
         if (!is_digit and character != '.') return;
         // `S` is directly behind the last digit.
         if (!self.has_sign and self.picture.sign != .default) _ = self.takeSign('-', '+');
-    }
-
-    fn addDigit(self: *Reader, digit: u8) Error!void {
-        const ten_times = std.math.mul(i128, self.value, 10) catch return error.ValueOutOfRange;
-        self.value = std.math.add(i128, ten_times, digit) catch return error.ValueOutOfRange;
-        if (self.has_point) self.digits_behind += 1 else self.digits_before += 1;
     }
 };

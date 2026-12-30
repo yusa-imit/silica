@@ -4341,6 +4341,13 @@ const Typing = struct {
                 .real, .interval, .untyped => plain(first.column_type),
                 else => plain(.numeric),
             },
+            .exact_or_real => exactOrReal(types),
+            // PostgreSQL has a base only for NUMERIC.
+            .logarithm => if (types.len > 1 and !hasReal(types))
+                plain(.numeric)
+            else
+                exactOrReal(types),
+            .variance => plain(if (first.column_type == .real) .real else .numeric),
             .second => if (types.len > 1) types[1] else untyped,
             .element_of_first => elementOf(first),
             .sum => switch (first.column_type) {
@@ -4655,8 +4662,24 @@ fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) T
     return set_function.columnType(name, column) orelse untyped;
 }
 
+fn hasReal(types: []const Target) bool {
+    return for (types) |own| {
+        if (own.column_type == .real) break true;
+    } else false;
+}
+
+fn exactOrReal(types: []const Target) Target {
+    const has_numeric = for (types) |own| {
+        if (own.column_type == .numeric) break true;
+    } else false;
+    return plain(if (has_numeric and !hasReal(types)) .numeric else .real);
+}
+
 const Result = union(enum) {
     plain: Target,
+    /// NUMERIC if there is one among the arguments and no REAL, otherwise REAL.
+    exact_or_real,
+    logarithm,
     /// The type of the first argument, or of the second one.
     first,
     second,
@@ -4665,6 +4688,8 @@ const Result = union(enum) {
     rounded,
     /// REAL and INTERVAL have an average of their own type. The one of other numbers is NUMERIC.
     average,
+    /// REAL for a REAL, and an exact number for the others.
+    variance,
     /// The sum of a BIGINT is a NUMERIC, and that of the smaller ones a BIGINT.
     sum,
     /// The type that all arguments get.
@@ -4742,14 +4767,14 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "regr_sxy", gives(.real) },
     .{ "regr_syy", gives(.real) },
     .{ "row_number", gives_bigint },
-    .{ "stddev", gives(.real) },
-    .{ "stddev_pop", gives(.real) },
-    .{ "stddev_samp", gives(.real) },
+    .{ "stddev", .variance },
+    .{ "stddev_pop", .variance },
+    .{ "stddev_samp", .variance },
     .{ "string_agg", gives(.text) },
     .{ "sum", .sum },
-    .{ "var_pop", gives(.real) },
-    .{ "var_samp", gives(.real) },
-    .{ "variance", gives(.real) },
+    .{ "var_pop", .variance },
+    .{ "var_samp", .variance },
+    .{ "variance", .variance },
     // One of the arguments
     .{ "coalesce", .common },
     .{ "greatest", .common },
@@ -4784,19 +4809,19 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "cotd", gives(.real) },
     .{ "degrees", gives(.real) },
     .{ "div", gives(.numeric) },
-    .{ "exp", gives(.real) },
+    .{ "exp", .exact_or_real },
     .{ "factorial", gives(.numeric) },
     .{ "floor", .rounded },
     .{ "gcd", .common },
     .{ "lcm", .common },
-    .{ "ln", gives(.real) },
-    .{ "log", gives(.real) },
-    .{ "log10", gives(.real) },
+    .{ "ln", .exact_or_real },
+    .{ "log", .logarithm },
+    .{ "log10", .exact_or_real },
     .{ "min_scale", gives_integer },
     .{ "mod", .common },
     .{ "pi", gives(.real) },
-    .{ "pow", gives(.real) },
-    .{ "power", gives(.real) },
+    .{ "pow", .exact_or_real },
+    .{ "power", .exact_or_real },
     .{ "radians", gives(.real) },
     .{ "round", .rounded },
     .{ "sign", .rounded },
@@ -4804,7 +4829,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "sin", gives(.real) },
     .{ "sind", gives(.real) },
     .{ "sinh", gives(.real) },
-    .{ "sqrt", gives(.real) },
+    .{ "sqrt", .exact_or_real },
     .{ "tan", gives(.real) },
     .{ "tand", gives(.real) },
     .{ "tanh", gives(.real) },

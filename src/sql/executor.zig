@@ -123,7 +123,7 @@ const daysToDate = cast.daysToDate;
 pub const formatDate = cast.formatDate;
 pub const formatTime = cast.formatTime;
 pub const formatInterval = cast.formatInterval;
-pub const formatNumeric = cast.formatNumeric;
+pub const formatNumeric = numeric_math.format;
 pub const formatUuid = cast.formatUuid;
 pub const formatArray = cast.formatArray;
 
@@ -203,10 +203,7 @@ pub const Value = union(enum) {
         micros: i64,
     };
 
-    pub const Numeric = struct {
-        value: i128, // unscaled value (e.g., 12345 for 123.45 with scale=2)
-        scale: u8, // number of decimal digits (0-38)
-    };
+    pub const Numeric = numeric_math.Numeric;
 
     /// Compare two values. Returns .lt, .eq, or .gt.
     /// NULLs sort last (greater than any non-null value).
@@ -227,7 +224,7 @@ pub const Value = union(enum) {
             .real => |av| switch (b) {
                 .integer => |bv| compareReal(av, @floatFromInt(bv)),
                 .real => |bv| compareReal(av, bv),
-                .numeric => |bv| compareReal(av, cast.realOfNumeric(bv)),
+                .numeric => |bv| compareReal(av, numeric_math.toReal(bv)),
                 else => .lt,
             },
             .text => |av| switch (b) {
@@ -280,7 +277,7 @@ pub const Value = union(enum) {
             .numeric => |av| switch (b) {
                 .numeric => |bv| numeric_math.compare(av, bv),
                 .integer => |bv| numeric_math.compare(av, numeric_math.ofInteger(bv)),
-                .real => |bv| compareReal(cast.realOfNumeric(av), bv), // As in PostgreSQL.
+                .real => |bv| compareReal(numeric_math.toReal(av), bv), // As in PostgreSQL.
                 else => .lt,
             },
             .uuid => |av| switch (b) {
@@ -383,10 +380,7 @@ pub const Value = union(enum) {
             .date => |v| @as(i64, v), // days as integer
             .time, .timestamp, .timestamptz => |v| v, // microseconds as integer
             .interval => |v| v.micros, // total microseconds component
-            .numeric => |v| {
-                const whole = numeric_math.rounded(v, 0, .toward_zero) catch return null;
-                return std.math.cast(i64, whole.value);
-            },
+            .numeric => |v| numeric_math.toWhole(i64, v, .toward_zero),
             else => null,
         };
     }
@@ -401,7 +395,7 @@ pub const Value = union(enum) {
             .date => |v| @floatFromInt(v),
             .time, .timestamp, .timestamptz => |v| @floatFromInt(v),
             .interval => |v| @floatFromInt(v.micros),
-            .numeric => |v| cast.realOfNumeric(v),
+            .numeric => |v| numeric_math.toReal(v),
             else => null,
         };
     }
@@ -425,8 +419,9 @@ pub const Value = union(enum) {
                 return .{ .array = elems };
             },
             .record => |v| .{ .record = try v.dupe(allocator) },
+            .numeric => |v| .{ .numeric = try v.dupe(allocator) },
             .range => |v| .{ .range = try v.dupe(allocator) },
-            .multirange => |v| .{ .multirange = try allocator.dupe(Range, v) },
+            .multirange => |v| .{ .multirange = try range_mod.dupeAll(allocator, v) },
             .tsvector => |v| .{ .tsvector = try allocator.dupe(u8, v) },
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
             .json => |v| .{ .json = try allocator.dupe(u8, v) },
@@ -450,8 +445,9 @@ pub const Value = union(enum) {
                 allocator.free(v);
             },
             .record => |v| v.free(allocator),
-            .range => |v| allocator.destroy(v),
-            .multirange => |v| allocator.free(v),
+            .numeric => |v| v.free(allocator),
+            .range => |v| v.free(allocator),
+            .multirange => |v| range_mod.freeAll(allocator, v),
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
             .json, .jsonb, .jsonpath => |v| allocator.free(v),
@@ -676,7 +672,7 @@ pub fn serializedValueSize(v: Value) usize {
         .time => s += 8,
         .timestamp, .timestamptz => s += 8,
         .interval => s += 16,
-        .numeric => s += 17,
+        .numeric => |n| s += if (n.short() == null) 4 + numeric_math.storedLength(n) else 17,
         .uuid => s += 16,
         .inet, .cidr => s += Network.stored_length,
         .range => |range| s += serializedRangeSize(range),
@@ -740,6 +736,20 @@ fn serializeValues(buffer: []u8, start: usize, values: []const Value) usize {
     return pos;
 }
 
+fn serializeNumeric(buf: []u8, pos: usize, number: Value.Numeric) usize {
+    if (number.short()) |digits| {
+        buf[pos] = 0x0A;
+        buf[pos + 1] = @intCast(number.scale);
+        std.mem.writeInt(i128, buf[pos + 2 ..][0..16], digits, .little);
+        return pos + 18;
+    }
+    const length = numeric_math.storedLength(number);
+    buf[pos] = 0x1C;
+    std.mem.writeInt(u32, buf[pos + 1 ..][0..4], @intCast(length), .little);
+    numeric_math.store(number, buf[pos + 5 ..][0..length]);
+    return pos + 5 + length;
+}
+
 fn serializeValue(buf: []u8, start: usize, v: Value) usize {
     var pos = start;
     switch (v) {
@@ -780,14 +790,7 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             std.mem.writeInt(i64, buf[pos + 9 ..][0..8], iv.micros, .little);
             pos += 17;
         },
-        .numeric => |n| {
-            buf[pos] = 0x0A;
-            pos += 1;
-            buf[pos] = n.scale;
-            pos += 1;
-            std.mem.writeInt(i128, buf[pos..][0..16], n.value, .little);
-            pos += 16;
-        },
+        .numeric => |number| pos = serializeNumeric(buf, pos, number),
         .uuid => |u| {
             buf[pos] = 0x0B;
             pos += 1;
@@ -968,12 +971,14 @@ fn deserializeRange(
         .has_lower = flags.has_lower,
         .has_upper = flags.has_upper,
     };
+    errdefer range.freeEnds(gpa);
     for ([_]*Value{ &range.lower, &range.upper }) |end| {
         const found = try deserializeValue(gpa, data, pos.*);
-        end.* = found.value;
         pos.* += found.bytes_read;
         switch (found.value) {
-            .integer, .numeric, .date, .timestamp, .timestamptz, .null_value => {},
+            .integer, .numeric, .date, .timestamp, .timestamptz, .null_value => {
+                end.* = found.value;
+            },
             else => {
                 found.value.free(gpa);
                 return error.InvalidRowData;
@@ -989,7 +994,8 @@ fn deserializeOther(gpa: Allocator, tag: u8, data: []const u8) !DeserializeResul
     switch (tag) {
         0x1A => {
             const range = try deserializeRange(gpa, data, &pos);
-            return .{ .value = .{ .range = try range.dupe(gpa) }, .bytes_read = 1 + pos };
+            errdefer range.freeEnds(gpa);
+            return .{ .value = .{ .range = try range.placed(gpa) }, .bytes_read = 1 + pos };
         },
         0x1B => {
             if (data.len < 4) return error.InvalidRowData;
@@ -998,8 +1004,19 @@ fn deserializeOther(gpa: Allocator, tag: u8, data: []const u8) !DeserializeResul
             if (count > data.len) return error.InvalidRowData;
             const ranges = try gpa.alloc(Range, count);
             errdefer gpa.free(ranges);
-            for (ranges) |*range| range.* = try deserializeRange(gpa, data, &pos);
+            for (ranges, 0..) |*range, i| {
+                errdefer for (ranges[0..i]) |*done| done.freeEnds(gpa);
+                range.* = try deserializeRange(gpa, data, &pos);
+            }
             return .{ .value = .{ .multirange = ranges }, .bytes_read = 1 + pos };
+        },
+        0x1C => {
+            if (data.len < 4) return error.InvalidRowData;
+            const length = std.mem.readInt(u32, data[0..4], .little);
+            if (length > data.len - 4) return error.InvalidRowData;
+            const lent = numeric_math.load(data[4..][0..length]) orelse return error.InvalidRowData;
+            const number = try lent.dupe(gpa);
+            return .{ .value = .{ .numeric = number }, .bytes_read = 5 + length };
         },
         else => return deserializeNetwork(tag, data),
     }
@@ -1071,12 +1088,11 @@ pub fn deserializeValue(
         0x0A => { // numeric
             if (pos + 17 > data.len) return error.InvalidRowData;
             const scale = data[pos];
-            pos += 1;
-            const value = std.mem.readInt(i128, data[pos..][0..16], .little);
-            pos += 16;
+            if (scale > numeric_math.short_digits_max) return error.InvalidRowData;
+            const digits = std.mem.readInt(i128, data[pos + 1 ..][0..16], .little);
             return .{
-                .value = .{ .numeric = .{ .value = value, .scale = scale } },
-                .bytes_read = pos - start,
+                .value = .{ .numeric = .of(digits, scale) },
+                .bytes_read = pos + 17 - start,
             };
         },
         0x0B => { // uuid
@@ -1185,7 +1201,10 @@ pub inline fn sizeAt(data: []const u8, start: usize) error{InvalidRowData}!usize
 fn sizeOfValue(data: []const u8, start: usize) error{InvalidRowData}!usize {
     if (start >= data.len) return error.InvalidRowData;
     const size: usize = switch (data[start]) {
-        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19 => 5 + try readLength(data, start + 1),
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1C => {
+            const size = 5 + @as(usize, try readLength(data, start + 1));
+            return if (size > data.len - start) error.InvalidRowData else size;
+        },
         0x14 => 13 + try readLength(data, start + 9),
         0x0C => size: {
             var size: usize = 5;
@@ -1763,8 +1782,8 @@ fn evalWithText(
     };
     defer value.free(gpa);
     return switch (side) {
-        .left => arithmetic.apply(operator, value, other),
-        .right => arithmetic.apply(operator, other, value),
+        .left => arithmetic.apply(gpa, operator, value, other),
+        .right => arithmetic.apply(gpa, operator, other, value),
     };
 }
 
@@ -1935,7 +1954,7 @@ pub fn evalExpr(
     switch (expr.*) {
         .integer_literal => |v| return .{ .integer = v },
         .float_literal => |v| return .{ .real = v },
-        .numeric_literal => |v| return .{ .numeric = try cast.parseNumeric(v) },
+        .numeric_literal => |v| return .{ .numeric = try cast.parseNumeric(allocator, v) },
         .string_literal => |v| return .{ .text = try allocator.dupe(u8, v) },
         .blob_literal => |v| return .{ .blob = try allocator.dupe(u8, v) },
         .boolean_literal => |v| return .{ .boolean = v },
@@ -2432,7 +2451,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     return switch (operand) {
         .integer => |v| .{ .integer = std.math.negate(v) catch return EvalError.ValueOutOfRange },
         .real => |v| .{ .real = -v },
-        .numeric => |v| .{ .numeric = try numeric_math.negated(v) },
+        .numeric => |v| .{ .numeric = try numeric_math.negated(gpa, v) },
         .interval => |v| .{ .interval = try arithmetic.negated(v) },
         else => cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "-", operand),
     };
@@ -2495,11 +2514,11 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
     std.debug.assert(right != .null_value);
     if (isComparisonOp(op) and !isComparable(left, right)) return missingOperator(op, left, right);
     return switch (op) {
-        .add => arithmetic.apply(.add, left, right),
-        .subtract => arithmetic.apply(.subtract, left, right),
-        .multiply => arithmetic.apply(.multiply, left, right),
-        .divide => arithmetic.apply(.divide, left, right),
-        .modulo => arithmetic.apply(.remainder, left, right),
+        .add => arithmetic.apply(allocator, .add, left, right),
+        .subtract => arithmetic.apply(allocator, .subtract, left, right),
+        .multiply => arithmetic.apply(allocator, .multiply, left, right),
+        .divide => arithmetic.apply(allocator, .divide, left, right),
+        .modulo => arithmetic.apply(allocator, .remainder, left, right),
 
         // Comparison
         .equal => .{ .boolean = left.eql(right) },
@@ -9138,32 +9157,32 @@ test "Value comparison with temporal types" {
 // ── NUMERIC Unit Tests ───────────────────────
 
 test "Numeric comparison" {
-    const a = Value{ .numeric = .{ .value = 100, .scale = 2 } }; // 1.00
-    const b = Value{ .numeric = .{ .value = 200, .scale = 2 } }; // 2.00
+    const a = Value{ .numeric = .of(100, 2) }; // 1.00
+    const b = Value{ .numeric = .of(200, 2) }; // 2.00
     try std.testing.expectEqual(std.math.Order.lt, a.compare(b));
     try std.testing.expectEqual(std.math.Order.gt, b.compare(a));
     try std.testing.expectEqual(std.math.Order.eq, a.compare(a));
 
     // Cross-scale comparison: 1.0 vs 1.00
-    const c = Value{ .numeric = .{ .value = 10, .scale = 1 } }; // 1.0
-    const d = Value{ .numeric = .{ .value = 100, .scale = 2 } }; // 1.00
+    const c = Value{ .numeric = .of(10, 1) }; // 1.0
+    const d = Value{ .numeric = .of(100, 2) }; // 1.00
     try std.testing.expectEqual(std.math.Order.eq, c.compare(d));
 
     // Numeric vs integer: 1.50 vs 2
-    const e = Value{ .numeric = .{ .value = 150, .scale = 2 } }; // 1.50
+    const e = Value{ .numeric = .of(150, 2) }; // 1.50
     const f = Value{ .integer = 2 };
     try std.testing.expectEqual(std.math.Order.lt, e.compare(f));
 }
 
 test "Numeric toInteger and toReal" {
-    const n = Value{ .numeric = .{ .value = 12345, .scale = 2 } }; // 123.45
+    const n = Value{ .numeric = .of(12345, 2) }; // 123.45
     try std.testing.expectEqual(@as(i64, 123), n.toInteger().?);
 
     const r = n.toReal().?;
     try std.testing.expect(@abs(r - 123.45) < 0.001);
 
     // Zero
-    const z = Value{ .numeric = .{ .value = 0, .scale = 2 } };
+    const z = Value{ .numeric = .of(0, 2) };
     try std.testing.expectEqual(@as(i64, 0), z.toInteger().?);
     try std.testing.expect(z.toReal().? == 0.0);
 }
@@ -9637,9 +9656,9 @@ test "Numeric serialization roundtrip" {
     const allocator = std.testing.allocator;
 
     const values = [_]Value{
-        .{ .numeric = .{ .value = 12345, .scale = 2 } },
-        .{ .numeric = .{ .value = -99900, .scale = 3 } },
-        .{ .numeric = .{ .value = 0, .scale = 0 } },
+        .{ .numeric = .of(12345, 2) },
+        .{ .numeric = .of(-99900, 3) },
+        .{ .numeric = .of(0, 0) },
     };
 
     const data = try serializeRow(allocator, &values);
@@ -9652,11 +9671,11 @@ test "Numeric serialization roundtrip" {
     }
 
     try std.testing.expectEqual(@as(usize, 3), deserialized.len);
-    try std.testing.expectEqual(@as(i128, 12345), deserialized[0].numeric.value);
+    try std.testing.expectEqual(@as(i128, 12345), deserialized[0].numeric.short().?);
     try std.testing.expectEqual(@as(u8, 2), deserialized[0].numeric.scale);
-    try std.testing.expectEqual(@as(i128, -99900), deserialized[1].numeric.value);
+    try std.testing.expectEqual(@as(i128, -99900), deserialized[1].numeric.short().?);
     try std.testing.expectEqual(@as(u8, 3), deserialized[1].numeric.scale);
-    try std.testing.expectEqual(@as(i128, 0), deserialized[2].numeric.value);
+    try std.testing.expectEqual(@as(i128, 0), deserialized[2].numeric.short().?);
     try std.testing.expectEqual(@as(u8, 0), deserialized[2].numeric.scale);
 }
 
@@ -9668,7 +9687,7 @@ test "Numeric CAST from text" {
         .{ .column_type = .numeric },
         .explicit,
     );
-    try std.testing.expectEqual(@as(i128, 12345), result.numeric.value);
+    try std.testing.expectEqual(@as(i128, 12345), result.numeric.short().?);
     try std.testing.expectEqual(@as(u8, 2), result.numeric.scale);
 }
 
@@ -9680,7 +9699,7 @@ test "Numeric CAST from integer" {
         .{ .column_type = .numeric },
         .explicit,
     );
-    try std.testing.expectEqual(@as(i128, 42), result.numeric.value);
+    try std.testing.expectEqual(@as(i128, 42), result.numeric.short().?);
     try std.testing.expectEqual(@as(u8, 0), result.numeric.scale);
 }
 
@@ -9689,7 +9708,7 @@ test "Numeric CAST to text" {
     const result =
         try cast.cast(
             allocator,
-            Value{ .numeric = .{ .value = 12345, .scale = 2 } },
+            Value{ .numeric = .of(12345, 2) },
             .{ .column_type = .text },
             .explicit,
         );
@@ -12623,8 +12642,8 @@ test "log(base, x) computes logarithm with arbitrary base" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .real);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.0), result.real, 1e-9);
+    // PostgreSQL has a base only for NUMERIC.
+    try std.testing.expectEqual(Value.Numeric.of(3 * 10_000_000_000_000_000, 16), result.numeric);
 }
 
 test "trunc truncates toward zero" {

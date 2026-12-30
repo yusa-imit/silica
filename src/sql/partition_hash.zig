@@ -11,6 +11,7 @@ const executor = @import("executor.zig");
 const Value = executor.Value;
 const letters = @import("../util/letters.zig");
 const Network = @import("network.zig").Network;
+const Groups = @import("numeric.zig").Groups;
 const value_key = @import("value_key.zig");
 
 const seed: u64 = 0x7A5B_2236_7996_DCFD;
@@ -37,7 +38,7 @@ fn ofValue(scratch: Allocator, value: Value) Allocator.Error!u64 {
         },
         .interval => |interval| ofInteger(@truncate(executor.intervalMicros(interval))),
         .real => |real| if (real == 0) seed else ofBytes(std.mem.asBytes(&ofReal(real))),
-        .numeric => |numeric| ofNumeric(numeric),
+        .numeric => |numeric| try ofNumeric(scratch, numeric),
         .text => |text| ofBytes(text),
         .blob => |bytes| ofBytes(bytes),
         .citext => |text| ofBytes(try smallLetters(scratch, text)),
@@ -81,29 +82,15 @@ fn ofNetwork(network: *const Network) u64 {
 
 /// PostgreSQL has four digits in each i16, the point between two of them, and leaves out zeros at
 /// both ends.
-fn ofNumeric(numeric: Value.Numeric) u64 {
-    const base = 10_000;
-    var rest: u128 = @abs(numeric.value);
-    if (rest == 0) return seed -% 1;
-    var groups: [12]i16 = undefined; // SAFETY: only what is written is read.
-    var start = groups.len;
-    // The digits behind the point fill whole groups. This can need more room than an u128 has.
-    const lacking = (4 - numeric.scale % 4) % 4;
-    const divisor = std.math.pow(u128, 10, 4 - lacking);
-    const first: u128 = (rest % divisor) * std.math.pow(u128, 10, lacking);
-    start -= 1;
-    groups[start] = @intCast(first);
-    rest /= divisor;
-    while (rest > 0) : (rest /= base) {
-        start -= 1;
-        groups[start] = @intCast(rest % base);
-    }
-    var end = groups.len;
-    while (groups[end - 1] == 0) end -= 1;
-    while (groups[start] == 0) start += 1;
-    const behind: i32 = (numeric.scale + lacking) / 4;
-    const weight = @as(i32, @intCast(groups.len - start)) - behind - 1;
-    return ofBytes(std.mem.sliceAsBytes(groups[start..end])) ^ @as(u64, @bitCast(@as(i64, weight)));
+fn ofNumeric(scratch: Allocator, numeric: Value.Numeric) Allocator.Error!u64 {
+    if (!numeric.isFinite()) return seed;
+    if (numeric.isZero()) return seed -% 1;
+    var buffer: [21]u8 = undefined;
+    const groups: Groups = .of(numeric, &buffer);
+    const own = try scratch.alloc(i16, groups.count());
+    for (own, 0..) |*group, i| group.* = @intCast(groups.at(i));
+    const weight: u64 = @bitCast(@as(i64, groups.weight));
+    return ofBytes(std.mem.sliceAsBytes(own)) ^ weight;
 }
 
 /// An integer has the same number whatever its size is.
@@ -225,7 +212,7 @@ test "the numbers of PostgreSQL for NUMERIC" {
         .{ 1234567891, 3, 1403375146356330424 },
     };
     for (cases) |case| {
-        const numeric: Value.Numeric = .{ .value = case[0], .scale = case[1] };
+        const numeric: Value.Numeric = .of(case[0], case[1]);
         try expectHash(@bitCast(case[2]), .{ .numeric = numeric });
     }
 }

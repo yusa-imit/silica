@@ -10,6 +10,7 @@ const index_row = @import("index_row.zig");
 const Label = @import("enumeration.zig").Label;
 const LentEntry = @import("../storage/btree.zig").Cursor.LentEntry;
 const Network = @import("network.zig").Network;
+const numeric = @import("numeric.zig");
 const Range = @import("range.zig").Range;
 const Row = executor.Row;
 const Value = executor.Value;
@@ -123,6 +124,7 @@ fn lendValue(
             .place = std.mem.readInt(u64, bytes[1..9], .little),
             .text = bytes[13..],
         } },
+        0x1C => .{ .numeric = numeric.load(bytes[5..]) orelse return error.InvalidRowData },
         else => (try executor.deserializeValue(arena, data, start)).value,
     };
 }
@@ -147,7 +149,8 @@ test "a lent row has the values that one of its own has" {
         .{ .timestamp = 2 },
         .{ .timestamptz = 3 },
         .{ .interval = .{ .months = 1, .days = 2, .micros = 3 } },
-        .{ .numeric = .{ .value = 1234, .scale = 2 } },
+        .{ .numeric = .of(1234, 2) },
+        .{ .numeric = .nan },
         .{ .uuid = @splat(9) },
         .{ .array = &.{ .{ .text = "x" }, .null_value } },
         .{ .record = .{ .values = &.{ .{ .integer = 1 }, .{ .text = "y" } } } },

@@ -3922,19 +3922,20 @@ pub const Database = struct {
         const zone = if (tfs.args.len > 3) values[3] else null;
         const reasons = reason.total();
         const gpa = self.allocator;
-        const series = series_mod.Series.init(gpa, values[0], values[1], step, zone) catch |err| {
+        var series = series_mod.Series.init(gpa, values[0], values[1], step, zone) catch |err| {
             if (err != error.TypeError or reason.total() != reasons) return evalError(err);
             const given = values[0..tfs.args.len];
             const name = tfs.function_name;
             return evalError(call_failure.tellOf(err, self.allocator, name, tfs.args, given));
         };
-        const op = try self.allocator.create(SeriesOp);
-        errdefer self.allocator.destroy(op);
-        op.* = .{
-            .gpa = self.allocator,
-            .series = series,
-            .names = try tfsColumns(self.allocator, tfs),
+        errdefer series.deinit();
+        const names = try tfsColumns(gpa, tfs);
+        const op = gpa.create(SeriesOp) catch |err| {
+            for (names) |name| gpa.free(name);
+            gpa.free(names);
+            return err;
         };
+        op.* = .{ .gpa = gpa, .series = series, .names = names };
         assert(op.names.len == @as(usize, if (tfs.with_ordinality) 2 else 1));
         ops.series = op;
         return op.iterator();
@@ -21406,7 +21407,7 @@ test "NUMERIC type: arithmetic in SELECT" {
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
     try testing.expect(row1.values[0] == .numeric);
-    try testing.expectEqual(@as(i128, 1375), row1.values[0].numeric.value); // 13.75
+    try testing.expectEqual(@as(i128, 1375), row1.values[0].numeric.short().?); // 13.75
     try testing.expectEqual(@as(u8, 2), row1.values[0].numeric.scale);
 
     // NUMERIC * NUMERIC
@@ -21415,7 +21416,7 @@ test "NUMERIC type: arithmetic in SELECT" {
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
     try testing.expect(row2.values[0] == .numeric);
-    try testing.expectEqual(@as(i128, 100000), row2.values[0].numeric.value); // 10.0000
+    try testing.expectEqual(@as(i128, 100000), row2.values[0].numeric.short().?); // 10.0000
     try testing.expectEqual(@as(u8, 4), row2.values[0].numeric.scale);
 
     // NUMERIC - NUMERIC
@@ -21424,7 +21425,7 @@ test "NUMERIC type: arithmetic in SELECT" {
     var row3 = (try r3.rows.?.next()).?;
     defer row3.deinit();
     try testing.expect(row3.values[0] == .numeric);
-    try testing.expectEqual(@as(i128, 6667), row3.values[0].numeric.value); // 66.67
+    try testing.expectEqual(@as(i128, 6667), row3.values[0].numeric.short().?); // 66.67
 }
 
 test "NUMERIC type: comparison in WHERE clause" {
@@ -21507,7 +21508,7 @@ test "NUMERIC type: CAST integer to numeric" {
     var row = (try r.rows.?.next()).?;
     defer row.deinit();
     try testing.expect(row.values[0] == .numeric);
-    try testing.expectEqual(@as(i128, 42), row.values[0].numeric.value);
+    try testing.expectEqual(@as(i128, 42), row.values[0].numeric.short().?);
     try testing.expectEqual(@as(u8, 0), row.values[0].numeric.scale);
 }
 
@@ -26853,7 +26854,7 @@ test "prepared stmt: bind numeric parameter" {
 
     // Bind parameters: id=7, amount=Value.Numeric{ .value = 9999, .scale = 2 } (represents 99.99)
     try stmt.bind(0, Value{ .integer = 7 });
-    try stmt.bind(1, Value{ .numeric = .{ .value = 9999, .scale = 2 } });
+    try stmt.bind(1, Value{ .numeric = .of(9999, 2) });
 
     // Execute
     var result = try stmt.execute();

@@ -138,6 +138,7 @@ pub const time_function = @import("sql/time_function.zig");
 pub const time_scan = @import("sql/time_scan.zig");
 pub const time_template = @import("sql/time_template.zig");
 pub const numeric = @import("sql/numeric.zig");
+pub const numeric_function = @import("sql/numeric_function.zig");
 pub const series = @import("sql/series.zig");
 pub const aggregate = @import("sql/aggregate.zig");
 pub const window = @import("sql/window.zig");
@@ -262,6 +263,7 @@ pub const system_catalog_test = @import("sql/system_catalog_test.zig");
 pub const using_test = @import("sql/using_test.zig");
 pub const query_form_test = @import("sql/query_form_test.zig");
 pub const arithmetic_test = @import("sql/arithmetic_test.zig");
+pub const numeric_test = @import("sql/numeric_test.zig");
 
 // Transaction modules
 pub const wal = @import("tx/wal.zig");

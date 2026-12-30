@@ -76,6 +76,27 @@ const cases = [_]Case{
     },
     .{ .numeric, .untyped, "-0.00000000000000000000000000000000000001", "0001fff6400000260064" },
     .{ .numeric, .untyped, "1.00000", "00010000000000050001" },
+    .{ .numeric, .untyped, "NaN", "00000000c0000000" },
+    .{ .numeric, .untyped, "Infinity", "00000000d0000020" },
+    .{ .numeric, .untyped, "-Infinity", "00000000f0000020" },
+    .{
+        .numeric,
+        .untyped,
+        "100000000000000000000000000000000000000000000000000",
+        "0001000c000000000064",
+    },
+    .{
+        .numeric,
+        .untyped,
+        "-0.00000000000000000000000000000000000000000000000001",
+        "0001fff3400000320064",
+    },
+    .{
+        .numeric,
+        .untyped,
+        "12345678901234567890123456789012345678901234567890.98765",
+        "000f000c00000005000c0d801ed204d2162e23340d801ed204d2162e23340d801ed226941388",
+    },
     .{ .numeric, .untyped, "123456789.000000000100", "000600020000000c000109291a85000000000064" },
     .{
         .uuid,
@@ -228,6 +249,17 @@ test "a client can send times of all time zones" {
     try expectText("2024-01-01 00:00:00+00", "2024-01-01", zone, .text);
 }
 
+test "a NUMERIC has no more digits than its scale says" {
+    // 0.1234, and 10000 ^ 32767, which has the most digits.
+    try expectText("0.12", "\x00\x01\xff\xff\x00\x00\x00\x02\x04\xd2", oid.numeric, .binary);
+    try expectText("0.123400", "\x00\x01\xff\xff\x00\x00\x00\x06\x04\xd2", oid.numeric, .binary);
+    try expectText("0", "\x00\x01\xff\xff\x00\x00\x00\x00\x04\xd2", oid.numeric, .binary);
+    var large: [1 + 4 * 32767]u8 = @splat('0');
+    large[0] = '1';
+    const bytes = "\x00\x01\x7f\xff\x00\x00\x00\x00\x00\x01";
+    try expectText(&large, bytes, oid.numeric, .binary);
+}
+
 test "bytes that are no value of their type are an error" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
@@ -238,7 +270,11 @@ test "bytes that are no value of their type are an error" {
         .{ error.InvalidBinaryValue, "", oid.boolean, .binary },
         .{ error.InvalidBinaryValue, "\x02{}", oid.jsonb, .binary },
         .{ error.InvalidBinaryValue, "\x00\x01\x00\x00\x00\x00\x00\x00", oid.numeric, .binary },
-        .{ error.ValueOutOfRange, "\x00\x00\x00\x00\xc0\x00\x00\x00", oid.numeric, .binary }, // NaN
+        .{ error.InvalidBinaryValue, "\x00\x00\x00\x00\xe0\x00\x00\x00", oid.numeric, .binary },
+        .{ error.InvalidBinaryValue, "\x00\x00\x00\x00\x00\x00\x40\x00", oid.numeric, .binary },
+        // A group of 10000.
+        .{ error.InvalidBinaryValue, "\x00\x01\x00\x00\x00\x00\x00\x00" ++
+            "\x27\x10", oid.numeric, .binary },
         .{ error.ValueOutOfRange, "\x7f\xff\xff\xfe", oid.date, .binary }, // A year after 5874897.
         .{ error.InvalidEncoding, "a\x00b", oid.text, .binary },
         .{ error.InvalidEncoding, "\xff", oid.text, .text },

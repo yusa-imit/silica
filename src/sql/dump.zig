@@ -1602,7 +1602,7 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
 }
 
 /// The name of the type for whole numbers with so many bytes, where 0 stands for the most.
-pub fn integerName(bytes: u8) []const u8 {
+pub fn integerName(bytes: u16) []const u8 {
     return switch (bytes) {
         0 => "BIGINT",
         2 => "SMALLINT",

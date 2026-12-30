@@ -25,7 +25,7 @@ pub const Kind = enum(u8) {
     tstz = 5,
     date = 6,
 
-    pub fn of(precision: u8) ?Kind {
+    pub fn of(precision: u16) ?Kind {
         return std.enums.fromInt(Kind, precision);
     }
 
@@ -145,9 +145,35 @@ pub const Range = struct {
     }
 
     pub fn dupe(range: *const Range, gpa: Allocator) Allocator.Error!*const Range {
+        const own = try range.withOwnEnds(gpa);
+        errdefer own.freeEnds(gpa);
+        return own.placed(gpa);
+    }
+
+    /// The range in memory for it. Its ends belong to that from now on.
+    pub fn placed(range: Range, gpa: Allocator) Allocator.Error!*const Range {
         const copy = try gpa.create(Range);
-        copy.* = range.*; // The ends have no memory of their own.
+        copy.* = range;
         return copy;
+    }
+
+    pub fn free(range: *const Range, gpa: Allocator) void {
+        range.freeEnds(gpa);
+        gpa.destroy(range);
+    }
+
+    /// Only a NUMERIC with many digits has memory of its own.
+    fn withOwnEnds(range: *const Range, gpa: Allocator) Allocator.Error!Range {
+        var own = range.*;
+        own.lower = try range.lower.dupe(gpa);
+        errdefer own.lower.free(gpa);
+        own.upper = try range.upper.dupe(gpa);
+        return own;
+    }
+
+    pub fn freeEnds(range: *const Range, gpa: Allocator) void {
+        range.lower.free(gpa);
+        range.upper.free(gpa);
     }
 
     fn lowerEnd(range: *const Range) End {
@@ -327,6 +353,22 @@ pub fn isValue(value: Value) bool {
     return value == .range or value == .multirange;
 }
 
+/// The ranges of a multirange with ends of their own.
+pub fn dupeAll(gpa: Allocator, ranges: []const Range) Allocator.Error![]const Range {
+    const copy = try gpa.dupe(Range, ranges);
+    errdefer gpa.free(copy);
+    for (copy, ranges, 0..) |*own, *range, i| {
+        errdefer for (copy[0..i]) |*done| done.freeEnds(gpa);
+        own.* = try range.withOwnEnds(gpa);
+    }
+    return copy;
+}
+
+pub fn freeAll(gpa: Allocator, ranges: []const Range) void {
+    for (ranges) |*range| range.freeEnds(gpa);
+    gpa.free(ranges);
+}
+
 /// How two lists of parts can lie. Each is in order.
 pub const Relation = enum {
     overlaps,
@@ -378,7 +420,7 @@ pub const Relation = enum {
 /// them as one. The caller owns the result.
 pub fn joined(gpa: Allocator, ranges: []const Range) Allocator.Error![]const Range {
     const sorted = try gpa.dupe(Range, ranges);
-    errdefer gpa.free(sorted);
+    defer gpa.free(sorted);
     std.mem.sort(Range, sorted, {}, Range.isBefore);
     var count: usize = 0;
     for (sorted) |*range| {
@@ -391,7 +433,7 @@ pub fn joined(gpa: Allocator, ranges: []const Range) Allocator.Error![]const Ran
         sorted[count] = range.*;
         count += 1;
     }
-    return gpa.realloc(sorted, count);
+    return dupeAll(gpa, sorted[0..count]);
 }
 
 pub const Combination = enum { both, shared, without };
@@ -517,7 +559,8 @@ fn appendEnd(gpa: Allocator, text: *std.ArrayList(u8), value: Value) Allocator.E
     if (needs_quotes) try text.append(gpa, '"');
 }
 
-pub fn parse(gpa: Allocator, kind: Kind, text: []const u8) Error!Range {
+/// The ends are in the memory of the arena.
+pub fn parse(arena: Allocator, kind: Kind, text: []const u8) Error!Range {
     var rest = std.mem.trimStart(u8, text, blank);
     if (std.ascii.startsWithIgnoreCase(rest, word_empty)) {
         rest = std.mem.trimStart(u8, rest[word_empty.len..], blank);
@@ -529,10 +572,10 @@ pub fn parse(gpa: Allocator, kind: Kind, text: []const u8) Error!Range {
     }
     range.has_lower = rest[0] == '[';
     rest = rest[1..];
-    range.lower = try takeEnd(gpa, kind, text, &rest);
+    range.lower = try takeEnd(arena, kind, text, &rest);
     rest = std.mem.cutPrefix(u8, rest, ",") orelse
         return malformed(text, "Missing comma after lower bound.");
-    range.upper = try takeEnd(gpa, kind, text, &rest);
+    range.upper = try takeEnd(arena, kind, text, &rest);
     if (rest[0] == ',') return malformed(text, "Too many commas.");
     range.has_upper = rest[0] == ']';
     if (std.mem.trimStart(u8, rest[1..], blank).len > 0) {
@@ -542,29 +585,29 @@ pub fn parse(gpa: Allocator, kind: Kind, text: []const u8) Error!Range {
 }
 
 /// Goes to the `,`, `)` or `]` behind an end.
-fn takeEnd(gpa: Allocator, kind: Kind, whole_text: []const u8, rest: *[]const u8) Error!Value {
+fn takeEnd(arena: Allocator, kind: Kind, whole_text: []const u8, rest: *[]const u8) Error!Value {
     if (rest.len > 0 and isStop(rest.*[0])) return .null_value;
     var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(gpa);
+    defer text.deinit(arena);
     var is_quoted = false;
     while (rest.len > 0) {
         const byte = rest.*[0];
         if (!is_quoted and isStop(byte)) {
             // An error of the end speaks of its own text.
-            return cast.cast(gpa, .{ .text = text.items }, kind.element(), .explicit);
+            return cast.cast(arena, .{ .text = text.items }, kind.element(), .explicit);
         }
         rest.* = rest.*[1..];
         if (byte == '\\') {
             if (rest.len == 0) break;
-            try text.append(gpa, rest.*[0]);
+            try text.append(arena, rest.*[0]);
             rest.* = rest.*[1..];
         } else if (byte == '"') {
             const is_double = is_quoted and rest.len > 0 and rest.*[0] == '"';
             if (is_double) {
-                try text.append(gpa, '"');
+                try text.append(arena, '"');
                 rest.* = rest.*[1..];
             } else is_quoted = !is_quoted;
-        } else try text.append(gpa, byte);
+        } else try text.append(arena, byte);
     }
     return malformed(whole_text, "Unexpected end of input.");
 }
@@ -580,13 +623,13 @@ fn malformed(text: []const u8, comptime detail: []const u8) Error {
     return err;
 }
 
-/// The caller owns the ranges.
-pub fn parseAll(gpa: Allocator, kind: Kind, text: []const u8) Error![]const Range {
+/// The ranges are in the memory of the arena.
+pub fn parseAll(arena: Allocator, kind: Kind, text: []const u8) Error![]const Range {
     var rest = std.mem.trimStart(u8, text, blank);
     rest = std.mem.cutPrefix(u8, rest, "{") orelse
         return malformedAll(text, "Missing left brace.");
     var ranges: std.ArrayList(Range) = .empty;
-    defer ranges.deinit(gpa);
+    defer ranges.deinit(arena);
     var count: usize = 0;
     while (true) : (count += 1) {
         rest = std.mem.trimStart(u8, rest, blank);
@@ -595,7 +638,7 @@ pub fn parseAll(gpa: Allocator, kind: Kind, text: []const u8) Error![]const Rang
         if (rest[0] == '[' or rest[0] == '(') {
             const len = lengthOfFirst(rest) orelse
                 return malformedAll(text, "Unexpected end of input.");
-            try ranges.append(gpa, try parse(gpa, kind, rest[0..len]));
+            try ranges.append(arena, try parse(arena, kind, rest[0..len]));
             rest = rest[len..];
         } else if (std.ascii.startsWithIgnoreCase(rest, word_empty)) {
             rest = rest[word_empty.len..];
@@ -609,7 +652,7 @@ pub fn parseAll(gpa: Allocator, kind: Kind, text: []const u8) Error![]const Rang
     if (std.mem.trimStart(u8, rest[1..], blank).len > 0) {
         return malformedAll(text, "Junk after closing right brace.");
     }
-    return joined(gpa, ranges.items);
+    return joined(arena, ranges.items);
 }
 
 /// Up to the first `)` or `]` outside of quotes.
@@ -636,20 +679,29 @@ fn malformedAll(text: []const u8, comptime detail: []const u8) Error {
 
 /// The value as one of a range type.
 pub fn convert(gpa: Allocator, value: Value, kind: Kind) Error!*const Range {
-    const range = switch (value) {
-        .range => |range| range.*,
-        .text => |text| try parse(gpa, kind, text),
+    switch (value) {
+        .range => |range| return range.dupe(gpa),
+        .text => |text| {
+            var scratch: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch.deinit();
+            const range = try parse(scratch.allocator(), kind, text);
+            return range.dupe(gpa);
+        },
         else => return Error.TypeError,
-    };
-    return range.dupe(gpa);
+    }
 }
 
 /// The value as one of a multirange type. The caller owns the result.
 pub fn convertAll(gpa: Allocator, value: Value, kind: Kind) Error![]const Range {
     return switch (value) {
         .range => |range| joined(gpa, range[0..1]),
-        .multirange => |ranges| gpa.dupe(Range, ranges),
-        .text => |text| parseAll(gpa, kind, text),
+        .multirange => |ranges| dupeAll(gpa, ranges),
+        .text => |text| {
+            var scratch: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch.deinit();
+            const ranges = try parseAll(scratch.allocator(), kind, text);
+            return dupeAll(gpa, ranges);
+        },
         else => Error.TypeError,
     };
 }
@@ -690,7 +742,7 @@ const Model = struct {
     }
 
     fn pointOf(place: usize) Value {
-        return .{ .numeric = .{ .value = 5 * (@as(i128, place) - 1), .scale = 1 } };
+        return .{ .numeric = .of(5 * (@as(i128, place) - 1), 1) };
     }
 
     fn pointsOf(value: Value) Points {

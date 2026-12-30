@@ -16,6 +16,7 @@ const Place = silica.hidden_column.Place;
 const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Network = silica.network.Network;
+const numeric_mod = silica.numeric;
 const range_mod = silica.range;
 const Range = range_mod.Range;
 const Value = silica.executor.Value;
@@ -450,37 +451,34 @@ const micros_per_day: i64 = 24 * 60 * 60 * 1_000_000;
 
 /// The digits go in groups of four, from the decimal point to both sides.
 fn writeNumeric(writer: *std.Io.Writer, numeric: Value.Numeric) std.Io.Writer.Error!void {
-    var groups: [group_count_max]i16 = undefined;
-    var group_count: usize = 0;
-    // Fill the last group behind the point with zeros. The product has at most 42 digits.
-    const padding = (group_digits - numeric.scale % group_digits) % group_digits;
-    var rest: u256 = @abs(numeric.value);
-    rest *= std.math.pow(u256, 10, padding);
-    while (rest > 0) : (group_count += 1) {
-        groups[group_count] = @intCast(rest % group_base);
-        rest /= group_base;
+    if (!numeric.isFinite()) {
+        const sign: NumericSign = switch (numeric.kind) {
+            .infinity => .infinity,
+            .minus_infinity => .minus_infinity,
+            else => .nan,
+        };
+        try writer.writeInt(i32, 0, .big); // No groups, and no weight.
+        try writer.writeInt(u16, @backingInt(sign), .big);
+        // PostgreSQL sends a scale of 32 with an infinite number. It means nothing.
+        return writer.writeInt(u16, if (sign == .nan) 0 else 0x20, .big);
     }
-    const groups_behind_point = (numeric.scale + padding) / group_digits;
-    const zeros = for (groups[0..group_count], 0..) |group, i| {
-        if (group != 0) break i;
-    } else group_count;
-
-    const weight = @as(i32, @intCast(group_count)) - @as(i32, groups_behind_point) - 1;
-    try writer.writeInt(i16, @intCast(group_count - zeros), .big);
-    try writer.writeInt(i16, if (group_count == 0) 0 else @intCast(weight), .big);
-    try writer.writeInt(u16, if (numeric.value < 0) numeric_negative else 0, .big);
+    var buffer: [21]u8 = undefined;
+    const groups: numeric_mod.Groups = .of(numeric, &buffer);
+    const sign: NumericSign = if (numeric.isNegative()) .negative else .positive;
+    try writer.writeInt(u16, @intCast(groups.count()), .big);
+    try writer.writeInt(i16, @intCast(groups.weight), .big);
+    try writer.writeInt(u16, @backingInt(sign), .big);
     try writer.writeInt(u16, numeric.scale, .big);
-    while (group_count > zeros) {
-        group_count -= 1;
-        try writer.writeInt(i16, groups[group_count], .big);
-    }
+    for (0..groups.count()) |i| try writer.writeInt(u16, groups.at(i), .big);
 }
 
-const group_digits = 4;
-const group_base = 10_000;
-/// An i128 has at most 39 digits, and up to 3 zeros can come behind them.
-const group_count_max = 11;
-const numeric_negative = 0x4000;
+const NumericSign = enum(u16) {
+    positive = 0,
+    negative = 0x4000,
+    nan = 0xc000,
+    infinity = 0xd000,
+    minus_infinity = 0xf000,
+};
 
 fn writeArray(
     arena: Allocator,
@@ -637,7 +635,7 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
                 .months = try readInt(i32, bytes[12..16]),
             } };
         },
-        oid.numeric => .{ .numeric = try readNumeric(bytes) },
+        oid.numeric => .{ .numeric = try readNumeric(arena, bytes) },
         else => error.UnsupportedBinaryType,
     };
 }
@@ -692,7 +690,7 @@ fn readInt(comptime Int: type, bytes: []const u8) error{InvalidBinaryValue}!Int 
     return std.mem.readInt(Int, bytes[0..size], .big);
 }
 
-fn readNumeric(bytes: []const u8) Error!Value.Numeric {
+fn readNumeric(arena: Allocator, bytes: []const u8) Error!Value.Numeric {
     const header_size = 8;
     if (bytes.len < header_size) return invalid;
     const group_count: usize = try readInt(u16, bytes[0..2]);
@@ -700,39 +698,28 @@ fn readNumeric(bytes: []const u8) Error!Value.Numeric {
     const sign = try readInt(u16, bytes[4..6]);
     const scale = try readInt(u16, bytes[6..8]);
     if (bytes.len != header_size + group_count * 2) return invalid;
-    if (sign != 0 and sign != numeric_negative) return error.ValueOutOfRange; // NaN, infinity
-    if (scale > numeric_scale_max) return error.ValueOutOfRange;
+    switch (std.enums.fromInt(NumericSign, sign) orelse return invalid) {
+        .positive, .negative => {},
+        .nan => return .nan,
+        .infinity => return .infinity,
+        .minus_infinity => return .minus_infinity,
+    }
+    if (scale > numeric_mod.scale_max) return invalid;
 
-    // The sum of the groups, each with its power of ten for a number without a point.
-    var sum: u128 = 0;
+    // The digits of all groups, then zeros up to the last decimal, or without what is behind it.
+    var digits: std.ArrayList(u8) = .empty;
     for (0..group_count) |i| {
         const group = try readInt(u16, bytes[header_size + i * 2 ..][0..2]);
-        if (group >= group_base) return invalid;
-        const exponent = (@as(i32, weight) - @as(i32, @intCast(i))) * group_digits + scale;
-        const digits = std.math.mul(u128, group, powerOfTen(exponent) orelse {
-            if (group == 0) continue;
-            return error.ValueOutOfRange;
-        }) catch return error.ValueOutOfRange;
-        sum = std.math.add(u128, sum, if (exponent < 0) blk: {
-            // Digits behind the scale are zeros that fill the last group.
-            const divisor = powerOfTen(-exponent) orelse return invalid;
-            if (group % divisor != 0) return invalid;
-            break :blk group / divisor;
-        } else digits) catch return error.ValueOutOfRange;
+        if (group > 9999) return invalid;
+        try digits.print(arena, "{d:0>4}", .{group});
     }
-    const magnitude = std.math.cast(i128, sum) orelse return error.ValueOutOfRange;
-    return .{
-        .value = if (sign == numeric_negative) -magnitude else magnitude,
-        .scale = @intCast(scale),
-    };
-}
-
-const numeric_scale_max = 38;
-
-/// 1 for a negative exponent, and null for a power that no u128 can have.
-fn powerOfTen(exponent: i32) ?u128 {
-    if (exponent < 0) return 1;
-    return std.math.powi(u128, 10, @intCast(exponent)) catch null;
+    const last_place = (@as(i64, weight) - @as(i64, @intCast(group_count)) + 1) * 4;
+    const missing = last_place + scale;
+    if (missing >= 0) {
+        if (missing > numeric_mod.stored_digits_max) return error.ValueOutOfRange;
+        try digits.appendNTimes(arena, '0', @intCast(missing));
+    } else digits.items.len -|= @intCast(-missing);
+    return numeric_mod.ofDigits(arena, sign != 0, digits.items, scale);
 }
 
 fn readArray(arena: Allocator, bytes: []const u8, element_oid: i32) Error!Value {

@@ -119,15 +119,27 @@ fn appendNumber(
     key: *std.ArrayList(u8),
     numeric_value: Value.Numeric,
 ) Allocator.Error!void {
-    if (numeric_value.value == 0) return key.append(gpa, 1);
-    const is_negative = numeric_value.value < 0;
+    if (numeric_value.isZero()) return key.append(gpa, 1);
+    if (!numeric_value.isFinite()) return key.appendSlice(gpa, switch (numeric_value.kind) {
+        .infinity => &.{3},
+        .minus_infinity => &.{ 0, 0, 0, 0, 0, 0, 0xff }, // As a number with too many digits.
+        else => &.{4},
+    });
+    const is_negative = numeric_value.isNegative();
     try key.append(gpa, if (is_negative) 0 else 2);
     const start = key.items.len;
     var buffer: [40]u8 = undefined;
-    const all = std.fmt.bufPrint(&buffer, "{d}", .{@abs(numeric_value.value)}) catch
-        unreachable; // SAFETY: an i128 has 39 digits at most.
-    const place = @as(i16, @intCast(all.len)) - numeric_value.scale;
-    try key.append(gpa, @intCast(place + 128));
+    var long: ?[]u8 = null;
+    defer if (long) |own| gpa.free(own);
+    const all: []const u8 = if (numeric_value.short()) |value|
+        // SAFETY: an i128 has 39 digits at most.
+        std.fmt.bufPrint(&buffer, "{d}", .{@abs(value)}) catch unreachable
+    else digits: {
+        long = try numeric.digitsOf(gpa, numeric_value);
+        break :digits long.?;
+    };
+    const place = @as(i32, @intCast(all.len)) - numeric_value.scale;
+    try appendPlace(gpa, key, place);
     const digits = std.mem.trimEnd(u8, all, "0");
     var i: usize = 0;
     while (i < digits.len) : (i += 2) {
@@ -140,6 +152,17 @@ fn appendNumber(
         byte.* = ~byte.*;
     };
 }
+
+/// How many digits stand before the point is a byte. The bytes 0 and 255 say that the number is in
+/// the four behind them, because it is very small or very large.
+fn appendPlace(gpa: Allocator, key: *std.ArrayList(u8), place: i32) Allocator.Error!void {
+    if (@abs(place) <= places_in_byte) return key.append(gpa, @intCast(place + 128));
+    try key.append(gpa, if (place < 0) 0 else 0xff);
+    const moved: u32 = @intCast(place + (1 << 30));
+    std.mem.writeInt(u32, try key.addManyAsArray(gpa, 4), moved, .big);
+}
+
+const places_in_byte = 126;
 
 /// Two zeros end the bytes. A zero in them has 255 behind it.
 fn appendBytes(gpa: Allocator, key: *std.ArrayList(u8), bytes: []const u8) Allocator.Error!void {
@@ -157,7 +180,7 @@ fn appendBytes(gpa: Allocator, key: *std.ArrayList(u8), bytes: []const u8) Alloc
 pub const Kind = union(enum) {
     integer,
     /// All values have as many digits behind the point as this.
-    numeric: u8,
+    numeric: u16,
     boolean,
     date,
     time,
@@ -194,15 +217,16 @@ pub fn read(arena: Allocator, kind: Kind, bytes: []const u8) Allocator.Error!?Pa
 
 fn readValue(arena: Allocator, kind: Kind, bytes: []const u8) Allocator.Error!?Part {
     switch (kind) {
-        .integer, .numeric => {
-            const scale = if (kind == .numeric) kind.numeric else 0;
+        .integer => {
             const length = numberLength(bytes) orelse return null;
-            const digits = digitsOf(bytes[0..length], scale) orelse return null;
-            const value: Value = if (kind == .numeric)
-                .{ .numeric = .{ .value = digits, .scale = scale } }
-            else
-                .{ .integer = std.math.cast(i64, digits) orelse return null };
-            return .{ .value = value, .length = length };
+            const digits = digitsOf(bytes[0..length], 0) orelse return null;
+            const integer = std.math.cast(i64, digits) orelse return null;
+            return .{ .value = .{ .integer = integer }, .length = length };
+        },
+        .numeric => |scale| {
+            const length = numberLength(bytes) orelse return null;
+            const own = try numericOf(arena, bytes[0..length], scale) orelse return null;
+            return .{ .value = .{ .numeric = own }, .length = length };
         },
         .boolean => {
             if (bytes.len == 0) return null;
@@ -255,32 +279,79 @@ fn readInteger(Number: type, bytes: []const u8) ?Number {
 /// The length of what `appendNumber` has written.
 fn numberLength(bytes: []const u8) ?usize {
     if (bytes.len == 0) return null;
-    if (bytes[0] == 1) return 1;
+    if (bytes[0] == 1 or bytes[0] > 2) return 1;
+    if (bytes.len == 1) return null;
     const end: u8 = if (bytes[0] == 0) 0xff else 0;
-    const place = std.mem.findScalarPos(u8, bytes, 2, end) orelse return null;
+    const place = std.mem.findScalarPos(u8, bytes, startOfDigits(bytes), end) orelse return null;
     return place + 1;
 }
 
-/// The number times ten to the power of `scale`. Null if this is no whole number, or too large.
-fn digitsOf(bytes: []const u8, scale: u8) ?i128 {
-    if (bytes[0] == 1) return 0;
+/// Behind the sign and the place.
+fn startOfDigits(bytes: []const u8) usize {
+    return if (bytes[1] == 0 or bytes[1] == 0xff) 6 else 2;
+}
+
+/// The number with so many digits behind the point. Null if it has more.
+fn numericOf(arena: Allocator, bytes: []const u8, scale: u16) Allocator.Error!?numeric.Numeric {
+    if (scale <= numeric.short_digits_max) {
+        if (digitsOf(bytes, scale)) |digits| return .of(digits, scale);
+    }
+    switch (bytes[0]) {
+        1 => return numeric.ofDigits(arena, false, "", scale) catch null,
+        3 => return .infinity,
+        4 => return .nan,
+        else => {},
+    }
+    if (std.mem.eql(u8, bytes, &.{ 0, 0, 0, 0, 0, 0, 0xff })) return .minus_infinity;
     const is_negative = bytes[0] == 0;
     const mask: u8 = if (is_negative) 0xff else 0;
-    var digits: i128 = 0;
+    const start = startOfDigits(bytes);
+    const place = if (start == 2) @as(i64, bytes[1] ^ mask) - 128 else far: {
+        const moved = std.mem.readInt(u32, bytes[2..6], .big);
+        break :far @as(i64, if (is_negative) ~moved else moved) - (1 << 30);
+    };
+    const length = place + scale;
+    if (length < 1 or length > numeric.stored_digits_max) return null;
+    const digits = try arena.alloc(u8, @intCast(length));
+    defer arena.free(digits);
+    @memset(digits, '0');
+    for (bytes[start .. bytes.len - 1], 0..) |byte, i| {
+        const pair = (byte ^ mask) -% 1;
+        if (pair > 99) return null;
+        for ([_]u8{ pair / 10, pair % 10 }, 2 * i..) |digit, at| {
+            if (at < digits.len) digits[at] = '0' + digit else if (digit != 0) return null;
+        }
+    }
+    return numeric.ofDigits(arena, is_negative, digits, scale) catch |err| switch (err) {
+        error.OutOfMemory => |other| other,
+        error.ValueOutOfRange => null,
+    };
+}
+
+/// The number times ten to the power of `scale`. Null if this is no whole number, or too large.
+fn digitsOf(bytes: []const u8, scale: u16) ?i128 {
+    if (bytes[0] == 1) return 0;
+    if (bytes[0] > 2 or startOfDigits(bytes) != 2) return null;
+    const is_negative = bytes[0] == 0;
+    const mask: u8 = if (is_negative) 0xff else 0;
+    var magnitude: u128 = 0;
     const pairs = bytes[2 .. bytes.len - 1];
     for (pairs) |byte| {
         const pair = (byte ^ mask) -% 1;
         if (pair > 99) return null;
-        digits = std.math.mul(i128, digits, 100) catch return null;
-        digits = std.math.add(i128, digits, pair) catch return null;
+        magnitude = std.math.mul(u128, magnitude, 100) catch return null;
+        magnitude = std.math.add(u128, magnitude, pair) catch return null;
     }
     // How many zeros are missing behind the digits.
     var zeros = @as(i32, bytes[1] ^ mask) - 128 + scale - 2 * @as(i32, @intCast(pairs.len));
-    while (zeros > 0) : (zeros -= 1) digits = std.math.mul(i128, digits, 10) catch return null;
-    while (zeros < 0) : (zeros += 1) {
-        if (@rem(digits, 10) != 0) return null;
-        digits = @divExact(digits, 10);
+    while (zeros > 0) : (zeros -= 1) {
+        magnitude = std.math.mul(u128, magnitude, 10) catch return null;
     }
+    while (zeros < 0) : (zeros += 1) {
+        if (magnitude % 10 != 0) return null;
+        magnitude /= 10;
+    }
+    const digits = std.math.cast(i128, magnitude) orelse return null;
     return if (is_negative) -digits else digits;
 }
 
@@ -306,8 +377,8 @@ fn unescaped(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     return result.items;
 }
 
-fn number(value: i128, scale: u8) Value {
-    return .{ .numeric = .{ .value = value, .scale = scale } };
+fn number(value: i128, scale: u16) Value {
+    return .{ .numeric = .of(value, scale) };
 }
 
 fn interval(months: i32, days: i32, micros: i64) Value {
@@ -502,7 +573,6 @@ test "a number that a column cannot have is no value" {
         .{ number(15, 1), .integer },
         .{ number(std.math.maxInt(i64) + 1, 0), .integer },
         .{ number(1_234, 3), .{ .numeric = 2 } },
-        .{ number(std.math.pow(i128, 10, 38) - 1, 0), .{ .numeric = 5 } },
     };
     for (cases) |case| {
         const key = try ofRow(gpa, &.{case[0]});
