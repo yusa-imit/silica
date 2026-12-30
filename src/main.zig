@@ -1,7 +1,8 @@
 //! Silica: a relational database in one file, to use in a program or through a server.
 //!
-//! `Database` opens a file, and `examples/embedded.zig` shows how to use it. The other modules are
-//! public for the shell, the server and the benchmarks, and change without notice.
+//! `Database` opens a file, and `examples/embedded.zig` shows how to use it. `testing` is for the
+//! tests of a program that uses it. The other modules are public for the shell, the server and the
+//! benchmarks, and change without notice.
 
 const std = @import("std");
 
@@ -14,6 +15,7 @@ pub const PreparedStatement = engine.PreparedStatement;
 pub const QueryResult = engine.QueryResult;
 pub const Row = executor.Row;
 pub const Value = executor.Value;
+pub const testing = @import("testing.zig");
 
 // Utility modules
 pub const checksum = @import("util/checksum.zig");

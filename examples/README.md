@@ -85,7 +85,9 @@ rm -f quickstart.db tutorial_simple.db tutorial.db advanced_demo.db *.db-wal
 
 - [`embedded.zig`](embedded.zig): a whole program with a database, as the README shows it
 - [`guide.zig`](guide.zig): the functions of [Getting Started](../docs/GETTING_STARTED.md)
-- [`api.zig`](api.zig): those of the [API reference](../docs/API_REFERENCE.md)
+- [`api.zig`](api.zig): those of the [API reference](../docs/API_REFERENCE.md), and a test that cuts the power
+- [`shop`](shop): a small shop that takes orders, and a simulation that cuts its power again and again. `zig build
+  simulate` runs it, and [Test Your Program Against Power Cuts](../docs/CRASH_TESTS.md) tells more
 
 `zig build test-examples` runs everything here, and the statements of the documents. CI does too.
 

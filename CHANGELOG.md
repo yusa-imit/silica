@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`silica.testing.Machine`**, a computer that loses its power, for the tests of your program. The program and its
+  database run on it unchanged, and one seed brings back a failure. `examples/shop` is a shop that is tested that way,
+  and `zig build simulate` runs it. See [Test Your Program Against Power Cuts](docs/CRASH_TESTS.md).
 - **The built-in functions in `pg_proc`**, with the numbers, the arguments and the results of PostgreSQL. It had only
   the functions of the user, so `'lower(text)'::regprocedure` was an error and database tools showed no built-in
   functions.

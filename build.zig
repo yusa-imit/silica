@@ -420,6 +420,7 @@ fn addExamples(
     for ([_][]const u8{
         "README.md",
         "docs/API_REFERENCE.md",
+        "docs/CRASH_TESTS.md",
         "docs/GETTING_STARTED.md",
         "docs/SQL_REFERENCE.md",
     }) |path| {
@@ -428,6 +429,7 @@ fn addExamples(
         });
     }
     step.dependOn(&b.addRunArtifact(docs_test).step);
+    addSimulation(b, silica, step);
 
     for ([_][]const u8{ "quickstart", "tutorial_simple", "tutorial", "advanced_features" }) |name| {
         const run = b.addRunArtifact(cli_exe);
@@ -437,4 +439,22 @@ fn addExamples(
         run.expectStdErrEqual("");
         step.dependOn(&run.step);
     }
+}
+
+/// The shop of `examples/shop` on a computer that loses its power.
+fn addSimulation(b: *std.Build, silica: *std.Build.Module, examples_step: *std.Build.Step) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("examples/shop/simulation.zig"),
+        .target = silica.resolved_target,
+        .optimize = silica.optimize,
+        .imports = &.{.{ .name = "silica", .module = silica }},
+    });
+    const simulation_test = b.addTest(.{ .name = "simulation", .root_module = module });
+    examples_step.dependOn(&b.addRunArtifact(simulation_test).step);
+
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "simulation", .root_module = module }));
+    run.addPassthruArgs();
+    run.stdio = .inherit;
+    const step = b.step("simulate", "Cut the power of the shop in examples/shop, again and again");
+    step.dependOn(&run.step);
 }
