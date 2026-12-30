@@ -7,7 +7,9 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const Dependents = @import("dependents.zig").Dependents;
 const extension = @import("extension.zig");
+const overload = @import("overload.zig");
 const sequence_text = @import("sequence_text.zig");
 const stored_text = @import("stored_text.zig");
 const StoredText = stored_text.StoredText;
@@ -186,7 +188,7 @@ const List = struct {
             .function => |call| call,
             .statements => return,
         };
-        const function = try self.snapshot.numberFor("function", call.name, "");
+        const function = self.snapshot.triggerFunction(call.name);
         try self.add(.{ .object = object, .needs = .{ .class = .pg_proc, .number = function } });
     }
 
@@ -211,12 +213,9 @@ const List = struct {
             const needs: Object = .{ .class = .pg_type, .number = number };
             try self.add(.{ .object = object, .needs = needs });
         }
-        for (parsed.parts.calls.items) |*part| {
-            for (snapshot.functions.values()) |*function| {
-                if (!std.mem.eql(u8, function.info.name, part.text)) continue;
-                const needs: Object = .{ .class = .pg_proc, .number = function.number };
-                try self.add(.{ .object = object, .needs = needs });
-            }
+        for (try self.functionsIn(&tree, text, &parsed)) |number| {
+            const needs: Object = .{ .class = .pg_proc, .number = number };
+            try self.add(.{ .object = object, .needs = needs });
         }
         for (parsed.parts.tables.items) |*part| {
             const relation = snapshot.findRelation(part.name) orelse continue;
@@ -232,6 +231,35 @@ const List = struct {
             const needs: Object = .{ .class = .pg_class, .number = relation.number };
             try self.add(.{ .object = object, .needs = needs });
         }
+    }
+
+    /// The functions that a text calls.
+    fn functionsIn(
+        self: *List,
+        tree: *ast.AstArena,
+        text: *const StoredText,
+        parsed: *const stored_text.Parsed,
+    ) ![]const u32 {
+        var numbers: std.ArrayList(u32) = .empty;
+        var has_choice = false;
+        for (parsed.parts.calls.items) |*part| {
+            const count = numbers.items.len;
+            for (self.snapshot.functions.values()) |*function| {
+                if (!std.mem.eql(u8, overload.nameOf(function.info.name), part.text)) continue;
+                try numbers.append(self.arena, function.number);
+            }
+            has_choice = has_choice or numbers.items.len > count + 1;
+        }
+        if (!has_choice) return numbers.items;
+        // The types say which one of several functions a call means.
+        numbers.clearRetainingCapacity();
+        for (try Dependents.callsIn(self.snapshot.db, tree, text, parsed)) |*call| {
+            for (self.snapshot.functions.values()) |*function| {
+                if (!std.mem.eql(u8, function.info.name, call.function)) continue;
+                try numbers.append(self.arena, function.number);
+            }
+        }
+        return numbers.items;
     }
 
     fn objectOf(self: *List, owner: *const stored_text.Owner) !?Object {

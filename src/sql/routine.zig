@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const alter_function = @import("alter_function.zig");
 const WrongCall = @import("analyzer.zig").WrongCall;
 const ast = @import("ast.zig");
+const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const TypeModifier = @import("catalog.zig").TypeModifier;
 const default_privilege = @import("default_privilege.zig");
@@ -20,6 +21,8 @@ const Value = executor.Value;
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
+const overload = @import("overload.zig");
+const own_function = @import("own_function.zig");
 const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -30,6 +33,7 @@ const stored_text = @import("stored_text.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const stored_time = @import("stored_time.zig");
 const trigger = @import("trigger.zig");
+const typing = @import("typing.zig");
 
 pub fn execute(
     db: *Database,
@@ -84,7 +88,10 @@ fn createFunction(
 ) EngineError!void {
     const function: *const StoredFunction = try stored_function.ofStatement(arena, stmt);
     try checkNames(db, function.declared);
-    if (stmt.or_replace) try checkReplaced(db, function);
+    const others = overload.all(&db.catalog, arena, stmt.name) catch |err|
+        return Database.catalogError(err);
+    const old = overload.withTypes(others, function.parameters);
+    if (old) |same| if (stmt.or_replace) try checkReplaced(db, arena, same, function);
     // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
     const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
     switch (function.language) {
@@ -117,20 +124,14 @@ fn createFunction(
     const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
         return Database.catalogError(err);
     if (of_extension != null) return nameIsTaken(db, stmt.name);
-    const is_new = !(db.catalog.hasEntry(.function, stmt.name) catch |err|
-        return Database.catalogError(err));
-    db.catalog.createFunction(stmt) catch |err| return switch (err) {
-        error.TableAlreadyExists => exists: {
-            const old = db.catalog.getFunction(stmt.name) catch |failed| {
-                return Database.catalogError(failed);
-            };
-            const has_same_types = hasTypes(old.arguments(), function.arguments());
-            if (!has_same_types) break :exists refuseSecond(db, function);
-            break :exists nameIsTaken(db, stmt.name);
-        },
-        else => Database.catalogError(err),
-    };
-    if (is_new) try default_privilege.apply(db, &.{ .kind = .function, .name = stmt.name });
+    var own = function.*;
+    if (old) |same| {
+        if (!stmt.or_replace) return nameIsTaken(db, stmt.name);
+        own.name = same.name;
+    } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
+        return Database.catalogError(err);
+    db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
+    if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
 }
 
 /// The functions that take or give values of a type, which the rows of a table are too, while the
@@ -235,21 +236,20 @@ fn checkNames(db: *Database, parameters: []const stored_function.Parameter) Engi
     }
 }
 
-/// A function that is replaced has to take and give the same as before.
-fn checkReplaced(db: *Database, new: *const StoredFunction) EngineError!void {
-    const old = db.catalog.getFunction(new.name) catch |err| return switch (err) {
-        error.TypeNotFound => {},
-        else => Database.catalogError(err),
-    };
+/// A function that is replaced has to give the same as before.
+fn checkReplaced(
+    db: *Database,
+    arena: Allocator,
+    old: *const StoredFunction,
+    new: *const StoredFunction,
+) EngineError!void {
     if (old.is_procedure != new.is_procedure) {
         const failed = db.refuse("42809", "", "cannot change routine kind", .{});
-        db.detail.explain("\"{s}\" is a {t}.", .{ new.name, kindOf(old) });
+        db.detail.explain("\"{s}\" is a {t}.", .{ schema.ownName(new.name), kindOf(old) });
         return failed;
     }
-    const failed = if (!hasTypes(old.arguments(), new.arguments()))
-        refuseSecond(db, new)
-    else if (new.is_procedure and old.result.kind != .nothing and new.result.kind == .nothing or
-        new.is_procedure and old.result.kind == .nothing and new.result.kind != .nothing)
+    const gives_other = (old.result.kind == .nothing) != (new.result.kind == .nothing);
+    const failed = if (new.is_procedure and gives_other)
         db.refuse("42P13", "", "cannot change whether a procedure has output parameters", .{})
     else if (!hasSameResult(old, new))
         db.refuse("42P13", "", "cannot change return type of existing function", .{})
@@ -259,7 +259,8 @@ fn checkReplaced(db: *Database, new: *const StoredFunction) EngineError!void {
         break db.refuse("42P13", "", text, .{from.name});
     } else return;
     const word = if (new.is_procedure) "PROCEDURE" else "FUNCTION";
-    db.detail.suggest("Use DROP {s} {s} first.", .{ word, new.name });
+    const sign = try plpgsql.signOf(arena, new.name, new.parameters);
+    db.detail.suggest("Use DROP {s} {s} first.", .{ word, sign });
     return failed;
 }
 
@@ -282,50 +283,66 @@ fn hasSameResult(old: *const StoredFunction, new: *const StoredFunction) bool {
     };
 }
 
-fn refuseSecond(db: *Database, new: *const StoredFunction) EngineError {
-    const text = "{t} \"{s}\" already exists with other parameters, and a name can have one " ++
-        "function only";
-    return db.refuse("0A000", new.name, text, .{ kindOf(new), new.name });
-}
-
-/// Whether the parameters of a function have the types of others.
-fn hasTypes(
-    parameters: []const stored_function.Parameter,
-    wanted: []const stored_function.Parameter,
-) bool {
-    if (parameters.len != wanted.len) return false;
-    return for (parameters, wanted) |*own, *parameter| {
-        if (!std.meta.eql(own.type, parameter.type)) break false;
-    } else true;
-}
-
 pub fn dropFunction(
     db: *Database,
     arena: *ast.AstArena,
     stmt: *const ast.DropFunctionStmt,
 ) EngineError!void {
     const gpa = arena.allocator();
-    const wanted: Wanted = .{ .kind = stmt.kind, .name = stmt.name, .parameters = stmt.parameters };
-    if (!try wanted.isThere(db, gpa)) {
-        const sign, const kind = .{ try wanted.sign(gpa), wanted.shownKind() };
-        if (!stmt.if_exists) return wanted.refuse(db, gpa);
-        return notice.skip(db, "00000", "{t} {s} does not exist", .{ kind, sign });
+    var functions: std.ArrayList(*const StoredFunction) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stmt.functions) |*own| {
+        const wanted: Wanted = .{
+            .kind = stmt.kind,
+            .name = own.name,
+            .parameters = own.parameters,
+            .is_exact = own.is_exact,
+        };
+        const function = try wanted.find(db, gpa) orelse {
+            if (!stmt.if_exists) return wanted.refuse(db, gpa);
+            const args = .{ wanted.shownKind(), try wanted.sign(gpa) };
+            try notice.skip(db, "00000", "{t} {s} does not exist", args);
+            continue;
+        };
+        if (std.mem.findScalar(*const StoredFunction, functions.items, function) != null) continue;
+        try functions.append(gpa, function);
+        try names.append(gpa, function.name);
     }
-    const function = db.catalog.getFunction(stmt.name) catch |err|
-        return Database.catalogError(err);
-    const sign = try plpgsql.signOf(gpa, function.name, function.arguments());
-    var others: Dependents = .{ .db = db, .arena = arena };
-    const triggers = db.catalog.listTriggers(gpa) catch |err| return Database.catalogError(err);
-    for (triggers) |own| {
-        if (own.action != .function) continue;
-        if (!std.mem.eql(u8, own.action.function.name, stmt.name)) continue;
-        try others.addText(.{ .trigger = own }, sign);
+    if (functions.items.len == 0) return;
+    var others: Dependents = .{ .db = db, .arena = arena, .functions = names.items };
+    var signs: std.ArrayList([]const u8) = .empty;
+    for (functions.items) |function| {
+        const sign = try plpgsql.signOf(gpa, function.name, function.arguments());
+        try signs.append(gpa, sign);
+        try addUses(db, gpa, &others, function, sign);
+    }
+    // As in PostgreSQL, also for a procedure.
+    try others.dropOrRefuse("function", signs.items, stmt.is_cascade);
+    for (names.items) |name| {
+        db.catalog.dropFunction(name, false) catch |err| return Database.catalogError(err);
+    }
+}
+
+fn addUses(
+    db: *Database,
+    arena: Allocator,
+    others: *Dependents,
+    function: *const StoredFunction,
+    sign: []const u8,
+) EngineError!void {
+    const name = overload.nameOf(function.name);
+    // A trigger calls the one that takes nothing.
+    if (function.parameters.len == 0) {
+        const triggers = db.catalog.listTriggers(arena) catch |err|
+            return Database.catalogError(err);
+        for (triggers) |own| {
+            if (own.action != .function) continue;
+            if (!std.mem.eql(u8, own.action.function.name, name)) continue;
+            try others.addText(.{ .trigger = own }, sign);
+        }
     }
     // Nothing calls it if there is a function of Silica with its name.
-    if (!executor.isBuiltin(stmt.name)) try others.addCallsOf(stmt.name, sign);
-    const kind = if (function.is_procedure) "procedure" else "function";
-    try others.dropOrRefuse(kind, &.{sign}, stmt.is_cascade);
-    db.catalog.dropFunction(stmt.name, false) catch |err| return Database.catalogError(err);
+    if (!executor.isBuiltin(name)) try others.addCallsOf(function.name, sign);
 }
 
 fn isOfKind(function: *const StoredFunction, kind: ast.RoutineKind) bool {
@@ -338,19 +355,53 @@ const Wanted = struct {
     name: []const u8,
     /// Null if the statement has none.
     parameters: ?[]const ast.FunctionParam,
+    /// `name` is the one in the catalog.
+    is_exact: bool = false,
 
-    /// Whether there is a function of this kind with these parameters. The statement can leave out
-    /// those of a procedure that are only OUT.
-    fn isThere(self: *const Wanted, db: *Database, arena: Allocator) EngineError!bool {
-        const function = db.catalog.getFunction(self.name) catch |err| switch (err) {
-            error.TypeNotFound => return false,
-            else => return Database.catalogError(err),
+    /// The function of this kind with these parameters. Null if there is none. The statement can
+    /// leave out those of a procedure that are only OUT.
+    fn find(
+        self: *const Wanted,
+        db: *Database,
+        arena: Allocator,
+    ) EngineError!?*const StoredFunction {
+        if (self.is_exact) return db.catalog.getFunction(self.name) catch |err| switch (err) {
+            error.TypeNotFound => null,
+            else => Database.catalogError(err),
         };
-        if (!isOfKind(function, self.kind)) return false;
-        if (self.parameters == null) return true;
-        const has_outputs = function.is_procedure;
-        if (hasTypes(function.arguments(), try self.typesOf(arena, has_outputs))) return true;
-        return hasTypes(function.parameters, try self.typesOf(arena, false));
+        const functions = overload.all(&db.catalog, arena, self.name) catch |err|
+            return Database.catalogError(err);
+        var found: ?*const StoredFunction = null;
+        for (functions) |function| {
+            if (!isOfKind(function, self.kind)) continue;
+            if (self.parameters != null) {
+                if (try self.hasTypesOf(arena, function)) return function;
+                continue;
+            }
+            if (found != null) return self.refuseMany(db);
+            found = function;
+        }
+        return found;
+    }
+
+    fn hasTypesOf(
+        self: *const Wanted,
+        arena: Allocator,
+        function: *const StoredFunction,
+    ) Allocator.Error!bool {
+        const all = try self.typesOf(arena, function.is_procedure);
+        if (overload.haveSameTypes(function.arguments(), all)) return true;
+        return overload.haveSameTypes(function.parameters, try self.typesOf(arena, false));
+    }
+
+    fn refuseMany(self: *const Wanted, db: *Database) EngineError {
+        const text = "{t} name \"{s}\" is not unique";
+        const args = .{ self.kind, schema.asked(self.name) };
+        const err = db.refuse("42725", self.name, text, args);
+        db.detail.suggest("Specify the argument list to select the {t} unambiguously.", .{
+            self.kind,
+        });
+        return err;
     }
 
     fn typesOf(
@@ -382,62 +433,78 @@ const Wanted = struct {
             const text = "could not find a {t} named \"{s}\"";
             return db.refuse("42883", self.name, text, .{ kind, schema.asked(self.name) });
         }
-        const sign_text = try self.sign(arena);
+        const types = try self.typesOf(arena, self.kind == .procedure);
+        const targets = try arena.alloc(cast.Target, types.len);
+        for (targets, types) |*to, *own| to.* = own.type;
+        const own_name = schema.asked(self.name);
+        const wrong: call_failure.Call = .{ .name = own_name, .types = targets };
         const other: Wanted = .{
             .kind = if (kind == .function) .procedure else .function,
             .name = self.name,
             .parameters = self.parameters,
         };
-        if (try other.isThere(db, arena)) {
-            return db.refuse("42809", self.name, "{s} is not a {t}", .{ sign_text, kind });
+        if (try other.find(db, arena) != null) {
+            return db.refuse("42809", self.name, "{f} is not a {t}", .{ wrong, kind });
         }
-        return db.refuse("42883", self.name, "{t} {s} does not exist", .{ kind, sign_text });
+        return db.refuse("42883", self.name, "{t} {f} does not exist", .{ kind, wrong });
     }
 };
 
-/// For COMMENT ON.
-pub fn checkThere(
+/// For COMMENT ON. Returns the name in the catalog.
+pub fn commented(
     db: *Database,
     arena: Allocator,
     stmt: *const ast.CommentStmt,
-) EngineError!void {
+) EngineError![]const u8 {
     const kind: ast.RoutineKind = switch (stmt.kind) {
         .function => .function,
         .procedure => .procedure,
         else => .routine,
     };
-    return checkNamed(db, arena, kind, stmt.name, stmt.parameters);
+    return (try named(db, arena, kind, stmt.name, stmt.parameters)).name;
 }
 
-/// `parameters` is null if the statement has none.
-pub fn checkNamed(
+/// The function that a statement names. `parameters` is null if the statement has none.
+pub fn named(
     db: *Database,
     arena: Allocator,
     kind: ast.RoutineKind,
     name: []const u8,
     parameters: ?[]const ast.FunctionParam,
-) EngineError!void {
+) EngineError!*const StoredFunction {
     const wanted: Wanted = .{ .kind = kind, .name = name, .parameters = parameters };
-    if (!try wanted.isThere(db, arena)) return wanted.refuse(db, arena);
+    return try wanted.find(db, arena) orelse wanted.refuse(db, arena);
 }
 
-/// Whether ALTER ... OWNER TO names something that is there.
-pub fn isThere(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!bool {
-    const kind: ast.RoutineKind = switch (stmt.kind) {
-        .function => .function,
-        .procedure => .procedure,
-        else => .routine,
+/// As `named`, for somebody who leaves it to others to say what is wrong. Null if there is none.
+pub fn findNamed(
+    db: *Database,
+    arena: Allocator,
+    kind: ast.RoutineKind,
+    name: []const u8,
+    parameters: ?[]const ast.FunctionParam,
+) EngineError!?*const StoredFunction {
+    const wanted: Wanted = .{ .kind = kind, .name = name, .parameters = parameters };
+    return wanted.find(db, arena);
+}
+
+/// The name in the catalog of what ALTER ... OWNER TO names, or null for nothing with IF EXISTS.
+pub fn owned(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.AlterOwnerStmt,
+) EngineError!?[]const u8 {
+    const wanted: Wanted = .{
+        .kind = switch (stmt.kind) {
+            .function => .function,
+            .procedure => .procedure,
+            else => .routine,
+        },
+        .name = stmt.name,
+        .parameters = stmt.parameters,
     };
-    const is_there = if (db.catalog.getFunction(stmt.name)) |function|
-        isOfKind(function, kind)
-    else |err| switch (err) {
-        error.TypeNotFound => false,
-        else => return Database.catalogError(err),
-    };
-    if (is_there or stmt.if_exists) return is_there;
-    const err = EngineError.TableNotFound;
-    const text = "{t} \"{s}\" does not exist";
-    return db.failAs("42883", err, stmt.name, text, .{ kind, schema.asked(stmt.name) });
+    if (try wanted.find(db, arena)) |function| return function.name;
+    return if (stmt.if_exists) null else wanted.refuse(db, arena);
 }
 
 /// CALL. The result has a row if the procedure has parameters with OUT.
@@ -446,7 +513,7 @@ pub fn call(
     arena: Allocator,
     stmt: *const ast.CallStmt,
 ) EngineError!engine.QueryResult {
-    const procedure = try procedureCalled(db, stmt);
+    const procedure = try procedureCalled(db, stmt, &.{});
     const values = try readArguments(db, arena, procedure, stmt.args);
     const outputs = try plpgsql.callProcedure(db, arena, procedure, values, .of(db));
     if (outputs.len == 0) return .{ .message = "CALL" };
@@ -463,23 +530,35 @@ pub fn call(
     return table.toResult("CALL");
 }
 
+/// `parameters` has the types of `$1` and so on that the arguments can have.
 pub fn procedureCalled(
     db: *Database,
     stmt: *const ast.CallStmt,
+    parameters: []cast.Target,
 ) EngineError!*const StoredFunction {
     const name = stmt.name;
-    const function = db.catalog.getFunction(name) catch |err| switch (err) {
-        error.TypeNotFound => return refuseCall(db, stmt),
+    if (stmt.overload == .open) {
+        var arena: ast.AstArena = .init(db.allocator);
+        defer arena.deinit();
+        const found = typing.procedureOf(&arena, db.typeSource(), stmt, parameters) catch |err|
+            return db.typingError(err);
+        return found orelse refuseCall(db, stmt, false);
+    }
+    const function = db.catalog.getFunction(stmt.overload.nameFor(name)) catch |err| switch (err) {
+        error.TypeNotFound => return refuseCall(db, stmt, false),
         else => return Database.catalogError(err),
     };
-    if (!function.is_procedure) {
-        return db.refuse("42809", name, "{s} is not a procedure: use SELECT", .{name});
-    }
-    return if (function.takesCount(stmt.args.len)) function else refuseCall(db, stmt);
+    if (!function.takesCount(stmt.args.len)) return refuseCall(db, stmt, false);
+    return if (function.is_procedure) function else refuseCall(db, stmt, true);
 }
 
-fn refuseCall(db: *Database, stmt: *const ast.CallStmt) EngineError {
-    const wrong: WrongCall = .{ .is_procedure = true, .name = stmt.name, .args = stmt.args };
+fn refuseCall(db: *Database, stmt: *const ast.CallStmt, is_function: bool) EngineError {
+    const wrong: WrongCall = .{
+        .is_procedure = true,
+        .is_other_kind = is_function or own_function.isBuiltin(stmt.name),
+        .name = stmt.name,
+        .args = stmt.args,
+    };
     return db.refuseCall(&wrong, stmt.name, .{ .stmt = .{ .call = stmt.* } });
 }
 

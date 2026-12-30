@@ -2579,7 +2579,10 @@ fn evalFunctionCall(
     // A function that calls itself takes stack for each call. `evalBuiltin` needs a lot of it, so
     // it has to be over by now.
     const db_catalog = catalog orelse return error.UnsupportedExpression;
-    const function = db_catalog.getFunction(fc.name) catch |err| switch (err) {
+    const chosen: ast.Overload = if (@hasField(@TypeOf(fc), "overload")) fc.overload else .only;
+    // `typing.zig` has chosen one of several functions before a statement runs.
+    if (chosen == .open) return error.UnsupportedExpression;
+    const function = db_catalog.getFunction(chosen.nameFor(fc.name)) catch |err| switch (err) {
         error.TypeNotFound => {
             const evaluator: *const SubqueryEvaluator = try .of(catalog);
             return evaluator.unknown_function_fn(evaluator.ptr, fc.name);

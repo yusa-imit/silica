@@ -1451,10 +1451,7 @@ const Rows = struct {
                 // As in PostgreSQL 14, the version that the server names.
                 .tgisinternal = own.parent != 0,
                 .tgname = trigger.name,
-                .tgfoid = if (call.name.len > 0)
-                    try self.snapshot.numberFor("function", call.name, "")
-                else
-                    0,
+                .tgfoid = self.snapshot.triggerFunction(call.name),
                 .tgtype = triggerBits(trigger),
                 .tgenabled = if (trigger.is_enabled) "O" else "D",
                 .tgnargs = call.arguments.len,

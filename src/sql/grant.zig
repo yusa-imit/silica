@@ -280,9 +280,15 @@ fn placeOf(
         .table, .sequence => return relationPlace(db, name, kind == .sequence),
         .type => try enum_type.checkThere(db, name, .type),
         .domain => try enum_type.checkThere(db, name, .domain),
-        .function => try routine.checkNamed(db, arena, .function, name, object.parameters),
-        .procedure => try routine.checkNamed(db, arena, .procedure, name, object.parameters),
-        .routine => try routine.checkNamed(db, arena, .routine, name, object.parameters),
+        .function, .procedure, .routine => {
+            const wanted: ast.RoutineKind = switch (kind) {
+                .function => .function,
+                .procedure => .procedure,
+                else => .routine,
+            };
+            const own = try routine.named(db, arena, wanted, name, object.parameters);
+            return .{ .kind = .function, .name = own.name };
+        },
         .schema => try schema.checkThere(db, name),
         // A client can give any name when it connects, and there is only one database.
         .database => return .{ .kind = .database, .name = privilege.own_name },
@@ -582,8 +588,8 @@ pub fn describe(db: *Database, arena: Allocator, place: *const Place) EngineErro
             const function = db.catalog.getFunction(place.name) catch |err|
                 return Database.catalogError(err);
             const sign = try plpgsql.signOf(arena, name, function.arguments());
-            const kind = if (function.is_procedure) "procedure " else "function ";
-            break :described try std.mem.concat(arena, u8, &.{ kind, sign });
+            // As in PostgreSQL, also for a procedure.
+            break :described try std.mem.concat(arena, u8, &.{ "function ", sign });
         },
         .type, .schema, .database, .language, .tablespace => try std.mem.concat(arena, u8, &.{
             @tagName(place.kind), " ", name,

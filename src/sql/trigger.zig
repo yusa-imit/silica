@@ -20,6 +20,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Expr = ast.Expr;
 const inside = @import("inside.zig");
+const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
 const record_mod = @import("record.zig");
@@ -484,10 +485,12 @@ fn storageError(err: anyerror) EngineError {
 
 /// The function that a trigger calls.
 fn functionOf(db: *Database, name: []const u8) EngineError!*const StoredFunction {
-    return db.catalog.getFunction(name) catch |err| switch (err) {
-        error.TypeNotFound => db.refuse("42883", name, "function {s}() does not exist", .{name}),
-        else => storageError(err),
-    };
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const functions = overload.all(&db.catalog, arena.allocator(), name) catch |err|
+        return storageError(err);
+    return overload.withTypes(functions, &.{}) orelse
+        db.refuse("42883", name, "function {s}() does not exist", .{name});
 }
 
 /// The statements of a body.

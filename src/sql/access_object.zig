@@ -30,6 +30,7 @@ const role = @import("role.zig");
 const routine = @import("routine.zig");
 const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const temporary = @import("temporary.zig");
 
 const own_database: Place = .{ .kind = .database, .name = privilege.own_name };
@@ -187,14 +188,21 @@ const Check = struct {
     fn ownsFunction(
         self: *const Check,
         kind: ast.RoutineKind,
+        /// Those of the statement.
         name: []const u8,
+        parameters: ?[]const ast.FunctionParam,
     ) EngineError!void {
-        if (try self.isFunction(name)) try self.owns(.function, @tagName(kind), name);
+        const function = try self.findFunction(kind, name, parameters) orelse return;
+        try self.owns(.function, @tagName(kind), function.name);
     }
 
-    fn isFunction(self: *const Check, name: []const u8) EngineError!bool {
-        return self.db.catalog.hasEntry(.function, name) catch |err|
-            return Database.catalogError(err);
+    fn findFunction(
+        self: *const Check,
+        kind: ast.RoutineKind,
+        name: []const u8,
+        parameters: ?[]const ast.FunctionParam,
+    ) EngineError!?*const StoredFunction {
+        return routine.findNamed(self.db, self.arena, kind, name, parameters);
     }
 
     // ── Tables ──
@@ -374,15 +382,20 @@ const Check = struct {
                 try self.mayWriteIn(create.language);
                 for (create.parameters) |*parameter| try self.mayUse(&parameter.type.modifier);
                 const kind: ast.RoutineKind = if (create.is_procedure) .procedure else .function;
-                if (create.or_replace) try self.ownsFunction(kind, create.name);
+                if (!create.or_replace) return;
+                try self.ownsFunction(kind, create.name, create.parameters);
             },
             .alter_function => |*alter| {
                 // As in PostgreSQL, also for a procedure.
-                try self.ownsFunction(.function, alter.name);
+                const own = try self.findFunction(alter.kind, alter.name, alter.parameters);
+                if (own) |function| try self.owns(.function, "function", function.name);
                 if (alter.action == .rename) try self.mayCreate(alter.action.rename);
             },
             .drop_function => |*drop| {
-                if (!try self.ownsSchemaOf(drop.name)) try self.ownsFunction(drop.kind, drop.name);
+                for (drop.functions) |*own| {
+                    if (try self.ownsSchemaOf(own.name)) continue;
+                    try self.ownsFunction(drop.kind, own.name, own.parameters);
+                }
             },
             else => unreachable, // SAFETY: `check` calls this for these three.
         }
@@ -397,8 +410,8 @@ const Check = struct {
                 try self.needs(&.{ .kind = .table, .name = table }, .trigger);
                 if (create.action != .function) return;
                 const name = create.action.function.name;
-                if (!try self.isFunction(name)) return;
-                try self.needs(&.{ .kind = .function, .name = name }, .execute);
+                const own = try self.findFunction(.function, name, &.{}) orelse return;
+                try self.needs(&.{ .kind = .function, .name = own.name }, .execute);
             },
             .alter_trigger => |*alter| {
                 const table = alter.table_name orelse try self.tableOfTrigger(alter.name);
@@ -478,13 +491,15 @@ const Check = struct {
                     .table, .view, .@"materialized view" => .table,
                 };
             },
-            .function, .procedure, .routine => routine: {
-                try self.ownsFunction(switch (alter.kind) {
+            .function, .procedure, .routine => {
+                const wanted: ast.RoutineKind = switch (alter.kind) {
                     .function => .function,
                     .procedure => .procedure,
                     else => .routine,
-                }, name);
-                break :routine .function;
+                };
+                const own = try self.findFunction(wanted, name, alter.parameters) orelse return;
+                try self.owns(.function, @tagName(wanted), own.name);
+                return self.mayGiveTo(&.{ .kind = .function, .name = own.name }, alter.owner);
             },
             .type, .domain => named: {
                 try self.ownsType(name);
@@ -525,9 +540,9 @@ const Check = struct {
             .column => try self.ownsTableOf(name),
             .constraint, .trigger, .policy => try self.ownsTableOf(comment.owner),
             .schema => try self.ownsSchema(name),
-            .function => try self.ownsFunction(.function, name),
-            .procedure => try self.ownsFunction(.procedure, name),
-            .routine => try self.ownsFunction(.routine, name),
+            .function => try self.ownsFunction(.function, name, comment.parameters),
+            .procedure => try self.ownsFunction(.procedure, name, comment.parameters),
+            .routine => try self.ownsFunction(.routine, name, comment.parameters),
             .type, .domain => try self.ownsType(name),
             .domain_constraint => try self.ownsType(comment.owner),
             .extension => return access.notOwner(self.db, "extension", name),

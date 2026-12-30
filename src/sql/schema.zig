@@ -15,12 +15,14 @@ const Database = @import("engine.zig").Database;
 const default_privilege = @import("default_privilege.zig");
 const ownership = @import("ownership.zig");
 const privilege = @import("privilege.zig");
+const plpgsql = @import("plpgsql.zig");
 const role = @import("role.zig");
 const domain_type = @import("domain_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
 const extension = @import("extension.zig");
 const notice = @import("notice.zig");
+const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
 const Parser = @import("parser.zig").Parser;
 const relation = @import("relation.zig");
@@ -56,8 +58,9 @@ pub const Name = struct {
 
 /// The two parts of a name in the catalog.
 pub fn split(full: []const u8) Name {
-    const schema, const name = std.mem.cutScalar(u8, full, '.') orelse
-        return .{ .schema = public, .own = full };
+    const all = overload.nameOf(full);
+    const schema, const name = std.mem.cutScalar(u8, all, '.') orelse
+        return .{ .schema = public, .own = all };
     return .{ .schema = schema, .own = name };
 }
 
@@ -162,22 +165,28 @@ pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const 
 }
 
 /// The function that `u.full_name` calls if the row `u` has no such column: one that takes nothing
-/// but a row. Null if there is none.
-pub fn findOfRow(catalog: *Catalog, arena: Allocator, name: []const u8) !?*const StoredFunction {
-    if (own_function.isBuiltin(name)) return null;
+/// but a row. There can be several with the name, for the rows of other tables.
+pub fn findOfRow(
+    catalog: *Catalog,
+    arena: Allocator,
+    name: []const u8,
+) ![]const *const StoredFunction {
+    if (own_function.isBuiltin(name)) return &.{};
+    var found: std.ArrayList(*const StoredFunction) = .empty;
     var schemas = catalog.path.reader(catalog, .function);
     while (schemas.next()) |schema| {
         const full = try join(arena, schema, name);
-        const function = catalog.getFunction(full) catch |err| switch (err) {
-            error.TypeNotFound => continue,
-            else => return err,
-        };
-        if (function.is_procedure or function.result.is_set or !function.takesCount(1)) return null;
-        const wanted = &function.parameters[0].type;
-        const takes_row = wanted.column_type == .record and wanted.modifier.composite != null;
-        return if (takes_row) function else null;
+        const functions = try overload.all(catalog, arena, full);
+        for (functions) |function| {
+            if (function.is_procedure or function.result.is_set) continue;
+            if (!function.takesCount(1)) continue;
+            const wanted = &function.parameters[0].type;
+            const takes_row = wanted.column_type == .record and wanted.modifier.composite != null;
+            if (takes_row) try found.append(arena, function);
+        }
+        if (functions.len > 0) break;
     }
-    return null;
+    return found.items;
 }
 
 /// The schema in the names of what a statement has asked for in vain without a schema. There can be
@@ -718,7 +727,6 @@ fn refuseToDrop(
         .{ "view", members.views },
         .{ "materialized view", members.materialized_views },
         .{ "sequence", members.sequences },
-        .{ "function", members.functions },
     };
     for (kinds) |all| {
         const kind, const names = all;
@@ -728,10 +736,21 @@ fn refuseToDrop(
             try reasons.append(arena, try std.fmt.allocPrint(arena, text, args));
         }
     }
+    for (members.functions) |member| {
+        const text = "function {s} depends on schema {s}";
+        const args = .{ try signOf(db, arena, member), name };
+        try reasons.append(arena, try std.fmt.allocPrint(arena, text, args));
+    }
     const why = "cannot drop schema {s} because other objects depend on it";
     const err = db.refuse("2BP01", name, why, .{name});
     try relation.explain(db, arena, reasons.items);
     return err;
+}
+
+/// `app.f(integer)`
+fn signOf(db: *Database, arena: Allocator, function: []const u8) EngineError![]const u8 {
+    const found = db.catalog.getFunction(function) catch |err| return Database.catalogError(err);
+    return plpgsql.signOf(arena, function, found.arguments());
 }
 
 /// Each of these can take others with it, so they are looked up again.
@@ -764,13 +783,17 @@ pub fn dropMembers(db: *Database, arena: *ast.AstArena, name: []const u8) Engine
     try tellCascades(db, gpa, "sequence", sequences);
     try sequence.drop(db, gpa, &.{ .names = sequences, .cascade = true });
     for ((try Members.of(db, gpa, name)).functions) |function| {
-        const is_there = db.catalog.functionExists(function) catch |err|
+        const is_there = db.catalog.hasEntry(.function, function) catch |err|
             return Database.catalogError(err);
         if (!is_there) continue;
-        try tellCascades(db, gpa, "function", &.{function});
+        // As in PostgreSQL, also for a procedure.
+        const what = try std.mem.concat(gpa, u8, &.{
+            "function ", try signOf(db, gpa, function),
+        });
+        try notice.tellCascade(db, what);
         const stmt: ast.DropFunctionStmt = .{
             .kind = .routine,
-            .name = function,
+            .functions = &.{.{ .name = function, .is_exact = true }},
             .is_cascade = true,
         };
         try routine.dropFunction(db, arena, &stmt);
@@ -795,9 +818,8 @@ fn tellCascades(
     kind: []const u8,
     names: []const []const u8,
 ) EngineError!void {
-    const ending = if (std.mem.eql(u8, kind, "function")) "()" else "";
     for (names) |name| {
-        const what = try std.fmt.allocPrint(gpa, "{s} {f}{s}", .{ kind, shown(name), ending });
+        const what = try std.fmt.allocPrint(gpa, "{s} {f}", .{ kind, shown(name) });
         try notice.tellCascade(db, what);
     }
 }

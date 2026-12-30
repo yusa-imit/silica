@@ -182,10 +182,7 @@ pub const Finder = struct {
     /// The types that go together in an expression, as `typing.shareTypes` has them for a
     /// statement when it runs.
     fn withTypes(self: *Finder, found: Found) EngineError!Found {
-        const columns = try self.arena.allocator().alloc(typing.Column, found.uses.len);
-        for (columns, found.uses, found.names) |*column, *use, name| {
-            column.* = .{ .name = name, .type = use.type };
-        }
+        const columns = try variableColumns(self.arena.allocator(), &found);
         const source = self.db.typeSource();
         const typed = typing.shareTypesIn(self.arena, source, found.code.expr, columns) catch |err|
             return self.db.typingError(err);
@@ -503,6 +500,32 @@ fn withName(from: ast.ResultColumn, copy: ast.ResultColumn) ast.ResultColumn {
     const name = ast.outputName(from.expr.value);
     if (std.mem.eql(u8, name, ast.outputName(copy.expr.value))) return copy;
     return .{ .expr = .{ .value = copy.expr.value, .alias = name } };
+}
+
+/// The variables that something names, as columns that it can read.
+fn variableColumns(arena: Allocator, found: *const Found) Allocator.Error![]const typing.Column {
+    const columns = try arena.alloc(typing.Column, found.uses.len);
+    for (columns, found.uses, found.names) |*column, *use, name| {
+        column.* = .{ .name = name, .type = use.type };
+    }
+    return columns;
+}
+
+/// The type of the value that an expression has given. The value alone does not tell whether it is
+/// an INTEGER or a BIGINT.
+pub fn typeOf(
+    db: *Database,
+    arena: *ast.AstArena,
+    found: *const Found,
+    value: Value,
+) Allocator.Error!Target {
+    if (value == .@"enum") return .{ .column_type = .text };
+    const own: Target = .ofValue(value);
+    if (found.code != .expr) return own;
+    const columns = try variableColumns(arena.allocator(), found);
+    const known = typing.typeWith(arena, db.typeSource(), found.code.expr, columns) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else own;
+    return if (known.column_type == own.column_type) known else own;
 }
 
 /// Writes values in the places of variables.

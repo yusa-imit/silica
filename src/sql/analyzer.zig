@@ -21,6 +21,7 @@ const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
 const hidden_column = @import("hidden_column.zig");
 const json_fields = @import("json_fields.zig");
+const own_function = @import("own_function.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
@@ -52,6 +53,8 @@ pub const AnalysisError = struct {
 
 pub const WrongCall = struct {
     is_procedure: bool = false,
+    /// There is a function for a CALL, or a procedure for another call.
+    is_other_kind: bool = false,
     name: []const u8,
     args: []const *const ast.Expr,
 };
@@ -172,7 +175,7 @@ pub const SchemaProvider = struct {
     }
 
     /// What there is for a call of a function that CREATE FUNCTION or an extension has made.
-    pub const Found = enum { nothing, other_arguments, function };
+    pub const Found = enum { nothing, other_arguments, procedure, function };
 
     pub fn findFunction(self: SchemaProvider, name: []const u8, args_count: usize) Found {
         return self.vtable.findFunction(self.ptr, name, args_count);
@@ -457,9 +460,12 @@ pub const Analyzer = struct {
             }
         }
         if (call.columns.len > 0) {
-            if (self.schema.findFunction(call.name, call.args.len) == .other_arguments) {
-                self.noteWrongCall(.{ .name = call.name, .args = call.args });
-            }
+            const found = self.schema.findFunction(call.name, call.args.len);
+            if (found == .other_arguments or found == .procedure) self.noteWrongCall(.{
+                .is_other_kind = found == .procedure,
+                .name = call.name,
+                .args = call.args,
+            });
             return self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
         }
         const function = set_function.find(call.name).?; // The parser makes no others.
@@ -790,16 +796,23 @@ pub const Analyzer = struct {
             .alter_domain, .drop_domain, .do_block => {},
             .call => |call| {
                 for (call.args) |arg| self.analyzeExpr(arg);
-                if (self.schema.findFunction(call.name, call.args.len) == .function) return;
+                const count = call.args.len;
+                const is_function = if (executor.takesArguments(call.name, count)) |is_fit|
+                    is_fit
+                else switch (self.schema.findFunction(call.name, count)) {
+                    .procedure => return,
+                    .function => true,
+                    .nothing, .other_arguments => own_function.isBuiltin(call.name),
+                };
                 self.noteWrongCall(.{
                     .is_procedure = true,
+                    .is_other_kind = is_function,
                     .name = call.name,
                     .args = call.args,
                 });
             },
             .create_function => |s| self.analyzeCreateFunction(&s),
-            .drop_function => |s| self.analyzeDropFunction(&s),
-            .alter_function => {}, // See `alter_function.zig`.
+            .alter_function, .drop_function => {}, // See `alter_function.zig` and `routine.zig`.
             .create_trigger => |s| self.analyzeCreateTrigger(&s),
             .drop_trigger => |s| self.analyzeDropTrigger(&s),
             .alter_trigger => |s| self.analyzeAlterTrigger(&s),
@@ -1776,16 +1789,6 @@ pub const Analyzer = struct {
         // The catalog layer will handle existence checks during execution
     }
 
-    fn analyzeDropFunction(self: *Analyzer, stmt: *const ast.DropFunctionStmt) void {
-        // Validate function name is not empty
-        if (stmt.name.len == 0) {
-            self.addError(.invalid_expression, "function name cannot be empty", .{});
-        }
-
-        // Note: We don't validate if function exists here (unless if_exists=false)
-        // The catalog layer will handle existence checks during execution
-    }
-
     // ── Trigger Analysis ───────────────────────
 
     fn analyzeCreateTrigger(self: *Analyzer, stmt: *const ast.CreateTriggerStmt) void {
@@ -2499,6 +2502,11 @@ pub const Analyzer = struct {
         } else switch (self.schema.findFunction(name, count)) {
             .function => {},
             .other_arguments => return self.noteWrongCall(wrong),
+            .procedure => {
+                var other = wrong;
+                other.is_other_kind = true;
+                return self.noteWrongCall(other);
+            },
             .nothing => {
                 if (planner.WindowFunc.fromName(name) == null) return self.noteWrongCall(wrong);
                 const text = "window function {s} requires an OVER clause";

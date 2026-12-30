@@ -1333,7 +1333,7 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
                 .procedure => "PROCEDURE",
                 .routine => "ROUTINE",
             };
-            writer.print("Parsed: DROP {s} {s}\n", .{ kind, f.name }) catch {};
+            writer.print("Parsed: DROP {s} {s}\n", .{ kind, f.functions[0].name }) catch {};
         },
         .alter_function => |f| {
             writer.print("Parsed: ALTER {t} {s}\n", .{ f.kind, f.name }) catch {};

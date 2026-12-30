@@ -1796,7 +1796,7 @@ pub const Parser = struct {
     fn functionTable(
         self: *Parser,
         start: Token,
-        own: ?*const StoredFunction,
+        own: *const own_function.Called,
         written: set_function.Call,
         given_alias: TableAlias,
         with_ordinality: bool,
@@ -1817,7 +1817,14 @@ pub const Parser = struct {
         const columns = if (of_statement)
             alias.columns
         else
-            try own_function.columnsOf(self, start, written.name, own, alias.name, alias.columns);
+            try own_function.columnsOf(
+                self,
+                start,
+                written.name,
+                own.function,
+                alias.name,
+                alias.columns,
+            );
         if (columns.len > 0) return self.arena.create(ast.TableRef, .{ .table_function = .{
             .name = written.name,
             .args = written.args,
@@ -1825,6 +1832,7 @@ pub const Parser = struct {
             .with_ordinality = with_ordinality,
             .column_names = alias.column_names,
             .columns = columns,
+            .overload = own.overload,
         } });
         const call = try set_function.standardCall(self.alloc(), written);
         const is_standard = call.name.ptr == written.name.ptr;
@@ -1855,8 +1863,13 @@ pub const Parser = struct {
         const names = try self.alloc().dupe([]const u8, &.{ table, "ordinality" });
         const given_count = @min(alias.column_names.len, names.len);
         @memcpy(names[0..given_count], alias.column_names[0..given_count]);
+        const value: ast.Expr = .{ .function_call = .{
+            .name = call.name,
+            .args = call.args,
+            .overload = own.overload,
+        } };
         const values = try self.alloc().dupe(*const ast.Expr, &.{
-            try self.callOf(call.name, call.args),
+            try self.arena.create(ast.Expr, value),
             try self.arena.create(ast.Expr, .{ .integer_literal = 1 }),
         });
         const width: usize = if (with_ordinality) 2 else 1;
@@ -1933,10 +1946,7 @@ pub const Parser = struct {
             var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
             const is_spread = try self.parseArguments(start, table.name, &args);
             _ = try self.expect(.right_paren);
-            const own = try own_function.findCalled(self, start, table.name);
-            if (own) |function| {
-                try own_function.fitArguments(self, start, function, &args, is_spread);
-            }
+            const own = try own_function.findCalled(self, start, table.name, &args, is_spread);
 
             // Check for WITH ORDINALITY before the alias
             var with_ordinality = false;
@@ -1962,7 +1972,7 @@ pub const Parser = struct {
             };
             const func_ref = try self.functionTable(
                 start,
-                own,
+                &own,
                 .{ .name = table.name, .args = args.items },
                 alias,
                 with_ordinality,
@@ -4534,8 +4544,10 @@ pub const Parser = struct {
             .type, .domain => try self.expectName(.type),
             .table, .view, .materialized_view, .index, .sequence => try self.expectRelation(),
         };
-        const is_routine = kind == .function or kind == .procedure or kind == .routine;
-        if (is_routine and self.check(.left_paren)) try self.skipParentheses();
+        const parameters = switch (kind) {
+            .function, .procedure, .routine => try self.parseNamedParameters(),
+            else => null,
+        };
         if (!self.matchOwner()) {
             try self.addError(self.peek(), "expected OWNER TO");
             return error.ParseFailed;
@@ -4543,6 +4555,7 @@ pub const Parser = struct {
         return .{ .alter_owner = .{
             .kind = kind,
             .name = name,
+            .parameters = parameters,
             .if_exists = if_exists,
             .owner = try role.parseName(self),
         } };
@@ -5955,14 +5968,19 @@ pub const Parser = struct {
     fn parseDropFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
         const if_exists = self.match(.kw_if);
         if (if_exists) _ = try self.expect(.kw_exists);
-        const name = try self.expectName(.routine);
-        const parameters = try self.parseNamedParameters();
+        var functions: std.ArrayList(ast.DropFunctionStmt.Named) = .empty;
+        while (true) {
+            const name = try self.expectName(.routine);
+            const parameters = try self.parseNamedParameters();
+            const own: ast.DropFunctionStmt.Named = .{ .name = name, .parameters = parameters };
+            try functions.append(self.alloc(), own);
+            if (!try self.matchComma()) break;
+        }
         const is_cascade = self.match(.kw_cascade);
         if (!is_cascade) _ = self.match(.kw_restrict);
         return .{ .drop_function = .{
             .kind = kind,
-            .name = name,
-            .parameters = parameters,
+            .functions = functions.items,
             .if_exists = if_exists,
             .is_cascade = is_cascade,
         } };
@@ -7531,10 +7549,8 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.right_paren);
-        const own = try own_function.findCalled(self, start, name);
-        if (own) |function| {
-            try own_function.fitArguments(self, start, function, &args, is_spread);
-        } else if (is_spread and self.catalog != null) {
+        const own = try own_function.findCalled(self, start, name, &args, is_spread);
+        if (own.function == null and is_spread and self.catalog != null) {
             const text = "function {s} does not take VARIADIC";
             return self.refuse(start, "42883", text, .{name});
         }
@@ -7599,7 +7615,8 @@ pub const Parser = struct {
         const call = try set_function.standardCall(a, .{ .name = name, .args = call_args });
         return self.arena.create(ast.Expr, .{ .function_call = .{
             .name = call.name,
-            .is_set = if (own) |function| function.result.is_set else false,
+            .is_set = own.isSet(),
+            .overload = own.overload,
             .written = if (call.name.ptr == name.ptr) null else name,
             .args = call.args,
             .distinct = distinct,
@@ -7657,16 +7674,13 @@ pub const Parser = struct {
                 if (std.ascii.eqlIgnoreCase(parameter.name, name)) break i;
             } else null;
         }
-        const own = try self.ownFunction(function) orelse return null;
-        return for (own.arguments(), 0..) |*parameter, i| {
-            if (std.ascii.eqlIgnoreCase(parameter.name, name)) break i;
-        } else null;
-    }
-
-    fn ownFunction(self: *Parser, name: []const u8) Error!?*const StoredFunction {
-        const catalog = self.catalog orelse return null;
-        return catalog.getFunction(name) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        // Those of other functions with the name have to stand in the same place.
+        for (try own_function.findAll(self, function)) |own| {
+            for (own.arguments(), 0..) |*parameter, i| {
+                if (std.ascii.eqlIgnoreCase(parameter.name, name)) return i;
+            }
+        }
+        return null;
     }
 
     /// The arguments of a call that takes nothing but values, up to the parenthesis behind them.
@@ -7705,8 +7719,10 @@ pub const Parser = struct {
                     return self.refuse(token, "42883", text, .{ function, parameters[i].name });
                 continue;
             }
-            const own = (try self.ownFunction(function)).?; // Only one with names gets here.
-            const parameter = &own.arguments()[i];
+            // Only one with names gets here.
+            const parameter = for (try own_function.findAll(self, function)) |own| {
+                if (i < own.arguments().len) break &own.arguments()[i];
+            } else return self.refuse(token, "42883", text, .{ function, "" });
             if (parameter.default_sql.len == 0) {
                 return self.refuse(token, "42883", text, .{ function, parameter.name });
             }
@@ -10120,14 +10136,15 @@ test "parse DROP FUNCTION" {
         errdefer std.log.err("{s}", .{case[0]});
         var p: Parser = try .init(std.testing.allocator, case[0], &arena);
         defer p.deinit();
-        const function = (try p.parseStatement()).?.drop_function;
+        const stmt = (try p.parseStatement()).?.drop_function;
+        const function = stmt.functions[0];
         try std.testing.expectEqualStrings("add", function.name);
         try std.testing.expectEqual(case[1] == null, function.parameters == null);
         if (case[1]) |types| for (types, function.parameters.?) |data_type, parameter| {
             try std.testing.expectEqual(data_type, parameter.type.data_type);
         };
-        try std.testing.expectEqual(case[2], function.if_exists);
-        try std.testing.expectEqual(case[3], function.is_cascade);
+        try std.testing.expectEqual(case[2], stmt.if_exists);
+        try std.testing.expectEqual(case[3], stmt.is_cascade);
     }
 }
 

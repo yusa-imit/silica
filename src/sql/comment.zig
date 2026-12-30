@@ -29,8 +29,8 @@ pub fn execute(
             return relation.comment(db, stmt);
         },
         .function, .procedure, .routine => described: {
-            try routine.checkThere(db, arena.allocator(), stmt);
-            break :described .{ .kind = .function, .name = name };
+            const own = try routine.commented(db, arena.allocator(), stmt);
+            break :described .{ .kind = .function, .name = own };
         },
         .type, .domain => described: {
             try enum_type.checkThere(db, name, if (stmt.kind == .domain) .domain else .type);

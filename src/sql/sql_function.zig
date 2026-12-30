@@ -14,12 +14,15 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
+const cast_failure = @import("cast_failure.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor_mod = @import("executor.zig");
 const EvalError = executor_mod.EvalError;
 const Row = executor_mod.Row;
 const Value = executor_mod.Value;
+const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
+const reason = @import("reason.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const stored_function = @import("stored_function.zig");
@@ -219,7 +222,7 @@ fn noFunction(
         value.* = try executor_mod.evalExpr(io, arena, argument, row, catalog);
     }
     const err: EvalError = error.TypeError;
-    return call_failure.tellOf(err, arena, function.name, arguments, values);
+    return call_failure.tellOf(err, arena, schema.ownName(function.name), arguments, values);
 }
 
 /// The arguments as a row. Each has the name of its parameter, `f.x`, and its number, `$1`.
@@ -250,6 +253,7 @@ fn isAccepted(value: Value, parameter: cast.ColumnType) bool {
         .numeric => value == .integer or value == .real,
         .timestamp => value == .date or value == .timestamptz,
         .timestamptz => value == .date or value == .timestamp,
+        .inet => value == .cidr,
         else => false,
     };
 }

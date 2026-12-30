@@ -898,7 +898,7 @@ const SelectPlan = struct {
                 const call = set.source.function_call;
                 try calls.append(self.arena, .{
                     .function_name = if (call.is_set)
-                        call.name
+                        call.overload.nameFor(call.name)
                     else
                         try std.ascii.allocLowerString(self.arena, call.name),
                     .args = call.args,

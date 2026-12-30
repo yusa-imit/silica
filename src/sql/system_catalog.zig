@@ -24,6 +24,7 @@ const extension = @import("extension.zig");
 const Composite = @import("composite.zig").Composite;
 const Enumeration = enumeration.Enumeration;
 const grant = @import("grant.zig");
+const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
 const Pages = @import("../storage/pages.zig").Pages;
 const privilege = @import("privilege.zig");
@@ -580,6 +581,14 @@ pub const Snapshot = struct {
     pub fn findRelation(self: *const Snapshot, name: []const u8) ?*const Relation {
         const number = self.relation_numbers.get(name) orelse return null;
         return self.relations.getPtr(number).?;
+    }
+
+    /// The number of the function that a trigger calls, which is the one without parameters.
+    pub fn triggerFunction(self: *const Snapshot, name: []const u8) u32 {
+        return for (self.functions.values()) |*function| {
+            if (function.info.parameters.len > 0) continue;
+            if (std.mem.eql(u8, overload.nameOf(function.info.name), name)) break function.number;
+        } else 0;
     }
 
     /// The number of a type by its name in `pg_type`, as in `_text` for an array of texts. Without

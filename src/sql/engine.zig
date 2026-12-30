@@ -84,6 +84,7 @@ const Triggers = trigger_mod.Triggers;
 const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
 const OuterValues = @import("outer_values.zig").OuterValues;
+const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -1984,7 +1985,7 @@ pub const Database = struct {
             .execute => |*execute| return named_statement.describe(self, arena, execute),
             .fetch => |*own| return cursor_mod.describe(self, gpa, own),
             .select, .insert, .update, .delete, .merge, .explain, .call => {
-                try self.checkStatement(stmt);
+                _ = try self.checkedStatement(stmt, given);
             },
             else => if (stmt.ownQuery()) |query| {
                 try self.checkStatement(.{ .select = query.* });
@@ -7857,7 +7858,8 @@ pub const Database = struct {
             const outer = access_mod.enterFunction(db, count.of_function) catch |err|
                 return subqueryError(err);
             defer db.acting = outer;
-            const body = db.bodyWithSharedTypes(&arena, stmt, outer_row) catch |err|
+            const names = outer_row.columns;
+            const body = db.bodyWithSharedTypes(&arena, stmt, count.of_function, names) catch |err|
                 return subqueryError(err);
             return valueOfQuery(gpa, db, &body, outer_row, count);
         }
@@ -8269,17 +8271,22 @@ pub const Database = struct {
 
     /// Refuse a statement that names something which is not there.
     pub fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
-        _ = try self.checkedStatement(stmt);
+        _ = try self.checkedStatement(stmt, &.{});
     }
 
     /// Returns whether one of the tables of the statement has values of an enum or of a CHAR.
-    fn checkedStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    fn checkedStatement(
+        self: *Database,
+        stmt: ast_mod.Stmt,
+        parameters: []const cast.Target,
+    ) EngineError!bool {
+        var arena: AstArena = .init(self.allocator);
         defer arena.deinit(); // It has the tables that the analyzer looks up.
+        const settled = try typing.withTables(&arena, self.typeSource(), stmt, parameters);
         var analyzer = Analyzer.init(arena.allocator(), self.schemaProvider());
         defer analyzer.deinit();
-        analyzer.analyze(stmt);
-        try self.checkAnalysis(&analyzer, .{ .stmt = stmt });
+        analyzer.analyze(settled);
+        try self.checkAnalysis(&analyzer, .{ .stmt = settled });
         return analyzer.needs_types;
     }
 
@@ -8289,7 +8296,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!ast_mod.Stmt {
-        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt), &.{});
+        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt, &.{}), &.{});
     }
 
     /// What an analyzer has read.
@@ -8334,6 +8341,16 @@ pub const Database = struct {
         };
         // Another mistake is behind this one, or it is this one.
         looked catch |err| if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+        if (call.is_other_kind) {
+            const other: call_failure.OtherKind = .{
+                .wants_procedure = call.is_procedure,
+                .name = schema_mod.asked(call.name),
+                .types = types,
+            };
+            const failed = self.refuse("42809", part, "{f}", .{other});
+            self.detail.suggest("{s}", .{other.hint()});
+            return failed;
+        }
         const wrong: call_failure.NoFunction = .{
             .is_procedure = call.is_procedure,
             .name = schema_mod.asked(call.name),
@@ -9051,7 +9068,7 @@ pub const Database = struct {
         parameters: []const cast.Target,
     ) EngineError!LogicalPlan {
         self.catalog.effects = .{};
-        const needs_types = try self.checkedStatement(stmt);
+        const needs_types = try self.checkedStatement(stmt, parameters);
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
         var plan = try self.plainPlan(arena, typed);
         try view_plan.expand(self, arena, &plan);
@@ -9089,7 +9106,8 @@ pub const Database = struct {
             // What the client sends as a text becomes what it stands beside, such as a label.
             else => parameter.* = .{ .column_type = .untyped },
         };
-        return self.allowedTypes(arena, stmt, .{ .parameters = own }, needs_types);
+        const known: typing.Known = .{ .parameters = own, .declared = parameters };
+        return self.allowedTypes(arena, stmt, known, needs_types);
     }
 
     /// The query of a view or of a new table.
@@ -9157,18 +9175,17 @@ pub const Database = struct {
         self: *Database,
         arena: *AstArena,
         body: *const ast_mod.SelectStmt,
-        parameters: *const Row,
+        function: *const stored_function.StoredFunction,
+        /// Each parameter with its name, and then each with its number.
+        names: []const []const u8,
     ) EngineError!ast_mod.SelectStmt {
-        const columns = try arena.allocator().alloc(typing.Column, parameters.values.len);
-        for (columns, parameters.columns, parameters.values) |*column, name, value| {
+        const columns = try arena.allocator().alloc(typing.Column, names.len);
+        for (columns, names, 0..) |*column, name, i| {
             const dot = std.mem.findScalar(u8, name, '.');
             column.* = .{
                 .table = if (dot) |at| name[0..at] else "",
                 .name = if (dot) |at| name[at + 1 ..] else name,
-                .type = if (value == .null_value)
-                    .{ .column_type = .untyped }
-                else
-                    .ofValue(value),
+                .type = function.parameters[i % function.parameters.len].type,
             };
         }
         const stmt: ast_mod.Stmt = .{ .select = body.* };
@@ -9549,8 +9566,16 @@ pub const Database = struct {
         }
         const is_there = self.catalog.callsFunction(name) catch return .function;
         if (!is_there) return .nothing;
-        const own = self.catalog.getFunction(name) catch return .function;
-        return if (own.takesCount(count)) .function else .other_arguments;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const functions = overload.all(&self.catalog, arena.allocator(), name) catch
+            return .function;
+        var found: SchemaProvider.Found = .other_arguments;
+        for (functions) |own| if (own.takesCount(count)) {
+            if (!own.is_procedure) return .function;
+            found = .procedure;
+        };
+        return found;
     }
 
     fn catalogHasFunctionOfRow(self: *Database, name: []const u8) bool {
@@ -9558,8 +9583,8 @@ pub const Database = struct {
         defer arena.deinit();
         const found = schema_mod.findOfRow(&self.catalog, arena.allocator(), name) catch
             return true; // `typing.zig` says why.
-        const function = found orelse return false;
-        return self.catalog.callsFunction(function.name) catch true;
+        if (found.len == 0) return false;
+        return self.catalog.callsFunction(overload.nameOf(found[0].name)) catch true;
     }
 
     fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {

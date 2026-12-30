@@ -949,7 +949,7 @@ pub const Call = struct {
             if (std.fmt.parseInt(u32, trimmed, 10)) |own| return own else |_| {}
             if (std.mem.eql(u8, trimmed, "-")) return 0;
         }
-        if (try self.lookUp(object, trimmed)) |found| return found;
+        if (try self.lookUp(object, trimmed, is_needed)) |found| return found;
         if (!is_needed) return null;
         if (object == .regtype) try self.checkSchema(trimmed);
         const code, const kind = switch (object) {
@@ -964,7 +964,12 @@ pub const Call = struct {
         return evalError(self.db, self.db.refuse(code, trimmed, message, .{ kind, trimmed }));
     }
 
-    fn lookUp(self: *Call, object: ObjectType, text: []const u8) EvalError!?u32 {
+    fn lookUp(
+        self: *Call,
+        object: ObjectType,
+        text: []const u8,
+        is_needed: bool,
+    ) EvalError!?u32 {
         if (object == .regtype) return self.typeNamed(text);
         const without_arguments = if (object == .regprocedure)
             (std.mem.cutScalar(u8, text, '(') orelse return null)[0]
@@ -985,15 +990,50 @@ pub const Call = struct {
                 return null;
             },
             .regnamespace => return if (schema == null) snapshot.findSchema(name) else null,
-            .regproc, .regprocedure => {
-                for (snapshot.functions.values()) |*found| {
-                    if (!std.mem.eql(u8, found.own, name)) continue;
-                    if (self.isMeant(.function, number, found)) return found.number;
-                }
-                return system_text.findOwnFunction(name);
-            },
+            .regproc => return self.functionNamed(number, name, is_needed),
+            .regprocedure => return self.functionWith(number, name, text[without_arguments.len..]),
             .regrole => return system_text.roleNamed(self.snapshot, name),
         }
+    }
+
+    /// Two functions with the name are as bad as none.
+    fn functionNamed(self: *Call, schema: ?u32, name: []const u8, is_needed: bool) EvalError!?u32 {
+        var number: ?u32 = null;
+        for (self.snapshot.functions.values()) |*found| {
+            if (!std.mem.eql(u8, found.own, name)) continue;
+            if (!self.isMeant(.function, schema, found)) continue;
+            if (number != null) {
+                if (!is_needed) return null;
+                const text = "more than one function named \"{s}\"";
+                return evalError(self.db, self.db.refuse("42725", name, text, .{name}));
+            }
+            number = found.number;
+        }
+        return number orelse system_text.findOwnFunction(name);
+    }
+
+    /// The function with parameters of the types in `list`, which has the parentheses too.
+    fn functionWith(self: *Call, schema: ?u32, name: []const u8, list: []const u8) EvalError!?u32 {
+        if (list[list.len - 1] != ')') return null;
+        const inner = std.mem.trim(u8, list[1 .. list.len - 1], " ");
+        var types: std.ArrayList(?u32) = .empty;
+        if (inner.len > 0) {
+            var rest = std.mem.splitScalar(u8, inner, ',');
+            while (rest.next()) |text| {
+                try types.append(self.arena, try self.typeNamed(std.mem.trim(u8, text, " ")));
+            }
+        }
+        for (self.snapshot.functions.values()) |*found| {
+            if (!std.mem.eql(u8, found.own, name)) continue;
+            if (!self.isMeant(.function, schema, found)) continue;
+            const parameters = found.info.parameters;
+            if (parameters.len != types.items.len) continue;
+            const is_same = for (parameters, types.items) |*parameter, wanted| {
+                if (self.snapshot.typeNumber(parameter.type) != wanted) break false;
+            } else true;
+            if (is_same) return found.number;
+        }
+        return system_text.findOwnFunction(name);
     }
 
     /// Whether a name means what `found` is. `schema` is the one that the name has.

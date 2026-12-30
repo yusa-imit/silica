@@ -9,7 +9,9 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
+const overload = @import("overload.zig");
 const rewrite = @import("rewrite.zig");
+const StoredFunction = @import("stored_function.zig").StoredFunction;
 const system_function = @import("system_function.zig");
 
 pub const Span = enum { always, in_statement };
@@ -77,7 +79,7 @@ const Search = struct {
     pub fn holds(self: Search, expr: *const Expr) ?bool {
         if (expr.* != .function_call) return null;
         const call = &expr.function_call;
-        const is_changing = self.isChanging(call.name, call.args.len) catch |err| {
+        const is_changing = self.isChanging(call) catch |err| {
             self.found.failure = err;
             return true;
         };
@@ -86,12 +88,13 @@ const Search = struct {
         return true;
     }
 
-    fn isChanging(self: Search, name: []const u8, argument_count: usize) EngineError!bool {
-        if (isBuiltinChanging(name, argument_count, self.span)) |is_changing| return is_changing;
+    fn isChanging(self: Search, call: anytype) EngineError!bool {
+        const name = call.name;
+        if (isBuiltinChanging(name, call.args.len, self.span)) |is_changing| return is_changing;
         const of_extension = extension.findFunction(&self.db.catalog, name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
         if (of_extension) |function| return !isFixed(function, self.span);
-        const function = self.db.catalog.getFunction(name) catch |err| return switch (err) {
+        const function = self.functionOf(call) catch |err| return switch (err) {
             // An operator, or a form of SQL that is called like a function.
             error.TypeNotFound => false,
             error.OutOfMemory => EngineError.OutOfMemory,
@@ -102,5 +105,24 @@ const Search = struct {
             .stable => self.span == .always,
             .vol => true,
         };
+    }
+
+    /// If nobody has chosen one of several functions yet, the one that changes the most.
+    fn functionOf(self: Search, call: anytype) !*const StoredFunction {
+        const own = &self.db.catalog;
+        if (call.overload != .open) return own.getFunction(call.overload.nameFor(call.name));
+        var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
+        defer arena.deinit();
+        var found: ?*const StoredFunction = null;
+        for (try overload.all(own, arena.allocator(), call.name)) |function| {
+            if (!function.takesCount(call.args.len)) continue;
+            const is_less = if (found) |known| switch (known.volatility) {
+                .immutable => false,
+                .stable => function.volatility == .immutable,
+                .vol => true,
+            } else false;
+            if (!is_less) found = function;
+        }
+        return found orelse error.TypeNotFound;
     }
 };

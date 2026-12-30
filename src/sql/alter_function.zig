@@ -12,6 +12,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
+const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
 const routine = @import("routine.zig");
@@ -20,6 +21,7 @@ const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const stored_text = @import("stored_text.zig");
 const Token = @import("tokenizer.zig").Token;
+const typing = @import("typing.zig");
 
 // ── The statement ──
 
@@ -79,9 +81,7 @@ pub fn execute(
     stmt: *const AlterFunctionStmt,
 ) EngineError!void {
     const gpa = arena.allocator();
-    try routine.checkNamed(db, gpa, stmt.kind, stmt.name, stmt.parameters);
-    const function = db.catalog.getFunction(stmt.name) catch |err|
-        return Database.catalogError(err);
+    const function = try routine.named(db, gpa, stmt.kind, stmt.name, stmt.parameters);
     switch (stmt.action) {
         .rename => |name| try rename(db, arena, function, name),
         .change => |*change| {
@@ -119,13 +119,17 @@ fn rename(
     const own = &db.catalog;
     const triggers = own.listTriggers(gpa) catch |err| return Database.catalogError(err);
     for (triggers) |trigger| {
-        if (trigger.action != .function) continue;
-        if (!std.mem.eql(u8, trigger.action.function.name, function.name)) continue;
+        // A trigger calls the one that takes nothing.
+        if (trigger.action != .function or function.parameters.len > 0) continue;
+        const called = trigger.action.function.name;
+        if (!std.mem.eql(u8, called, overload.nameOf(function.name))) continue;
         var changed = trigger.*;
         changed.action.function.name = name;
         own.changeTrigger(trigger, &changed) catch |err| return Database.catalogError(err);
     }
-    own.renameFunction(function, name) catch |err| return Database.catalogError(err);
+    const new_name = overload.freeName(own, gpa, name) catch |err|
+        return Database.catalogError(err);
+    own.renameFunction(function, new_name) catch |err| return Database.catalogError(err);
 }
 
 fn checkNewName(
@@ -134,7 +138,9 @@ fn checkNewName(
     function: *const StoredFunction,
     name: []const u8,
 ) EngineError!void {
-    const is_taken = db.catalog.functionExists(name) catch |err| return Database.catalogError(err);
+    const others = overload.all(&db.catalog, arena, name) catch |err|
+        return Database.catalogError(err);
+    const is_taken = overload.withTypes(others, function.parameters) != null;
     const of_extension = extension.findFunction(&db.catalog, name) catch |err|
         return Database.catalogError(err);
     if (!is_taken and of_extension == null) return;
@@ -148,9 +154,11 @@ fn checkNewName(
 fn renameInTexts(
     db: *Database,
     arena: *ast.AstArena,
-    old_name: []const u8,
+    /// The name in the catalog.
+    function: []const u8,
     new_name: []const u8,
 ) EngineError!void {
+    const old_name = overload.nameOf(function);
     // Nothing calls it if there is a function of Silica with its name.
     if (executor.isBuiltin(old_name)) return;
     const gpa = arena.allocator();
@@ -160,8 +168,13 @@ fn renameInTexts(
         if (text.owner == .function) continue;
         const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
         var changes: std.ArrayList(stored_text.Change) = .empty;
+        const is_named = for (parsed.parts.calls.items) |call| {
+            if (std.mem.eql(u8, call.text, old_name)) break true;
+        } else false;
+        if (!is_named) continue;
+        const calls = try dependents.Dependents.callsIn(db, arena, text, &parsed);
         for (parsed.parts.calls.items) |call| {
-            if (!std.mem.eql(u8, call.text, old_name)) continue;
+            if (!isCallOf(calls, call.text, function)) continue;
             try changes.append(gpa, .{ .token = call.token, .text = shown });
             if (is_moved) continue;
             const last = lastOf(&parsed.parts, call.text) orelse continue;
@@ -172,6 +185,14 @@ fn renameInTexts(
         }
         try dependents.replaceParts(db, gpa, text, changes.items);
     }
+}
+
+/// Whether the call with this name, which is the one in the expression, means the function.
+fn isCallOf(calls: []const typing.Uses.Call, name: []const u8, function: []const u8) bool {
+    return for (calls) |*call| {
+        if (call.name.ptr != name.ptr) continue;
+        if (std.mem.eql(u8, call.function, function)) break true;
+    } else false;
 }
 
 /// The last token of the column of a query, or of the table, that has its name from the call.

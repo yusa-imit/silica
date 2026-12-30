@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const overload = @import("overload.zig");
 const partition_dump = @import("partition_dump.zig");
 const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
@@ -631,8 +632,11 @@ pub const Dump = struct {
             .extension => "EXTENSION",
             .schema => "SCHEMA",
         }});
-        const is_in_schema = described.kind == .function or described.kind == .type;
-        if (is_in_schema) try self.writeFullName(name) else try self.writeName(name);
+        switch (described.kind) {
+            .function => try self.writeFunctionName(name),
+            .type => try self.writeFullName(name),
+            else => try self.writeName(name),
+        }
         if (described.owner.len > 0) {
             const is_of_domain = described.kind == .domain_check;
             try self.out.writeAll(if (is_of_domain) " ON DOMAIN " else " ON ");
@@ -1475,6 +1479,21 @@ pub const Dump = struct {
     pub fn writeFullName(self: *Dump, full: []const u8) !void {
         const place = try schema_mod.placeOf(&self.db.catalog, full);
         return self.out.print("{f}", .{schema_mod.Shown{ .name = place }});
+    }
+
+    /// With the types of the parameters if others have the same name.
+    pub fn writeFunctionName(self: *Dump, full: []const u8) !void {
+        try self.writeFullName(full);
+        const own = &self.db.catalog;
+        const others = try own.overloadsOf(self.arena.allocator(), overload.nameOf(full));
+        if (others.len == 0) return;
+        try self.out.writeAll("(");
+        const function = try own.getFunction(full);
+        for (function.arguments(), 0..) |*parameter, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            try writeType(self.out, parameter.type);
+        }
+        try self.out.writeAll(")");
     }
 
     pub fn writeText(self: *Dump, text: []const u8) !void {

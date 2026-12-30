@@ -36,6 +36,7 @@ const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
 const FileInfo = @import("../storage/file_info.zig").FileInfo;
 const Pages = pages_mod.Pages;
+const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const privilege = @import("privilege.zig");
 const assert = std.debug.assert;
@@ -2264,6 +2265,21 @@ pub const Catalog = struct {
         try self.removeEntry(.function, function.name);
     }
 
+    /// The names of the functions that have the name of another one, see `overload.zig`.
+    pub fn overloadsOf(self: *Catalog, arena: Allocator, name: []const u8) ![]const []const u8 {
+        const prefix = EntryKind.function.prefix();
+        const start = try std.fmt.allocPrint(arena, "{s}{s}{c}", .{ prefix, name, overload.mark });
+        var cursor = Cursor.init(arena, &self.tree);
+        defer cursor.deinit();
+        try cursor.seek(start);
+        var names: std.ArrayList([]const u8) = .empty;
+        while (try cursor.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key, start)) break;
+            try names.append(arena, entry.key[prefix.len..]);
+        }
+        return names.items;
+    }
+
     /// The result is valid until `close`.
     pub fn getFunction(self: *Catalog, name: []const u8) anyerror!*const StoredFunction {
         const record = try self.getEntry(self.allocator, .function, name) orelse
@@ -2338,25 +2354,23 @@ pub const Catalog = struct {
         defer arena.deinit();
         var functions: std.StringArrayHashMapUnmanaged(void) = .empty;
         const schemas = try self.listEntries(arena.allocator(), .schema);
+        if (sequence_text.mayChangeSequences(sql)) effects.changes_sequences = true;
+        try sequence_text.addCalls(arena.allocator(), sql, schemas, &functions);
         var next: usize = 0;
-        var text = sql;
-        while (true) : (next += 1) {
-            if (sequence_text.mayChangeSequences(text)) effects.changes_sequences = true;
-            try sequence_text.addCalls(arena.allocator(), text, schemas, &functions);
-            while (next < functions.count()) : (next += 1) {
-                const function = self.getFunction(functions.keys()[next]) catch |err| switch (err) {
-                    CatalogError.TypeNotFound => continue,
-                    else => return err,
-                };
-                text = function.body;
+        while (next < functions.count()) : (next += 1) {
+            // Which one of several a call means depends on more than its text.
+            const name = functions.keys()[next];
+            for (try overload.all(self, arena.allocator(), name)) |function| {
+                const text = function.body;
                 if (function.canWrite() and sequence_text.mayChangeRows(text)) {
                     effects.calls_writer = true;
                     return;
                 }
                 const is_reader = function.canWrite() and sequence_text.mayReadRows(text);
                 if (is_reader) effects.calls_reader = true;
-                break;
-            } else return;
+                if (sequence_text.mayChangeSequences(text)) effects.changes_sequences = true;
+                try sequence_text.addCalls(arena.allocator(), text, schemas, &functions);
+            }
         }
     }
 
@@ -2369,16 +2383,12 @@ pub const Catalog = struct {
         return true;
     }
 
-    /// Check if a function exists.
+    /// Whether there is a function with the name, whatever its parameters are.
     pub fn functionExists(self: *Catalog, name: []const u8) !bool {
-        const key = try self.makeFunctionKey(name);
-        defer self.allocator.free(key);
-        const value = try self.readKey(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
+        if (try self.hasEntry(.function, name)) return true;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        return (try self.overloadsOf(arena.allocator(), name)).len > 0;
     }
 
     /// List all stored function names. Caller must free each name and the returned slice.
