@@ -60,6 +60,8 @@ pub const ReadError = error{ OutOfMemory, InvalidSchemaData };
 
 /// In the number of an ON DELETE action: the columns that it changes come behind the actions.
 const cleared_mark: u8 = 0x80;
+/// Another one there: `MATCH FULL`.
+const full_mark: u8 = 0x40;
 
 // ── Writing ──
 
@@ -108,7 +110,9 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
             try writeText(out, key.parent);
             try writeNames(out, key.parent_columns);
             const has_columns = key.cleared_columns.len > 0;
-            try out.writeByte(@backingInt(key.on_delete) | if (has_columns) cleared_mark else 0);
+            const marks = (if (has_columns) cleared_mark else 0) |
+                (if (key.is_full) full_mark else 0);
+            try out.writeByte(@backingInt(key.on_delete) | marks);
             try out.writeByte(@backingInt(key.on_update));
             if (has_columns) try writeNames(out, key.cleared_columns);
         },
@@ -422,13 +426,15 @@ const Record = struct {
         const parent_columns = try self.names();
         errdefer self.freeNames(parent_columns);
         const action = try self.in.takeByte();
-        const on_delete = std.enums.fromInt(ast.ForeignKeyAction, action & ~cleared_mark) orelse
+        const number = action & ~(cleared_mark | full_mark);
+        const on_delete = std.enums.fromInt(ast.ForeignKeyAction, number) orelse
             return error.InvalidSchemaData;
         const on_update = try self.takeEnum(ast.ForeignKeyAction);
         return .{
             .columns = columns,
             .parent = parent,
             .parent_columns = parent_columns,
+            .is_full = action & full_mark != 0,
             .on_delete = on_delete,
             .on_update = on_update,
             .cleared_columns = if (action & cleared_mark != 0) try self.names() else &.{},

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
+const calendar = @import("calendar.zig");
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
@@ -15,6 +16,7 @@ const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
+const interval_text = @import("interval_text.zig");
 const json = @import("json.zig");
 const cast_failure = @import("cast_failure.zig");
 const json_path = @import("json_path.zig");
@@ -28,6 +30,8 @@ const reason = @import("reason.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
+const text_style = @import("text_style.zig");
+const time_text = @import("time_text.zig");
 const time_zone = @import("time_zone.zig");
 const Value = @import("executor.zig").Value;
 
@@ -923,7 +927,7 @@ pub fn toDate(value: Value) Error!i32 {
         .date => |days| days,
         .timestamp => |micros| daysOf(micros),
         .timestamptz => |instant| daysOf(try time_zone.localOf(instant)),
-        .text => |text| (try parseDateTime(text)).days,
+        .text => |text| (try time_text.readMoment(text)).days,
         else => Error.TypeError,
     };
 }
@@ -934,7 +938,7 @@ fn toTime(value: Value) Error!i64 {
         .timestamp => |micros| @mod(micros, micros_per_day),
         .timestamptz => |instant| @mod(try time_zone.localOf(instant), micros_per_day),
         .interval => |interval| @mod(interval.micros, micros_per_day),
-        .text => |text| try parseTime(text),
+        .text => |text| try time_text.readTime(text),
         else => Error.TypeError,
     };
 }
@@ -946,7 +950,7 @@ pub fn toTimestamp(value: Value) Error!i64 {
         .timestamp => |micros| micros,
         .timestamptz => |instant| try time_zone.localOf(instant),
         .date => |days| try midnight(days),
-        .text => |text| (try parseDateTime(text)).timestamp(),
+        .text => |text| (try time_text.readMoment(text)).timestamp(),
         else => Error.TypeError,
     };
 }
@@ -956,7 +960,7 @@ pub fn toInstant(value: Value) Error!i64 {
     switch (value) {
         .timestamptz => |instant| return instant,
         .text => |text| {
-            const parsed = try parseDateTime(text);
+            const parsed = try time_text.readMoment(text);
             const offset_s = parsed.offset_s orelse
                 return time_zone.instantOf(try parsed.timestamp());
             const offset = @as(i64, offset_s) * micros_per_second;
@@ -969,19 +973,20 @@ pub fn toInstant(value: Value) Error!i64 {
 
 /// The moment that a text names, in UTC.
 pub fn momentText(gpa: Allocator, text: []const u8) Error![]u8 {
-    return formatTimestamp(gpa, try toInstant(.{ .text = text }), "+00");
+    const instant = try toInstant(.{ .text = text });
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
+    return formatTimestamp(gpa, instant, "+00");
 }
 
 /// Whether a text of a time says `now`, or a day such as `tomorrow`. It is another one every day.
 pub fn namesToday(text: []const u8) bool {
-    var scanner: Scanner = .{ .text = trimmed(text) };
-    const word = scanner.word();
-    return std.ascii.eqlIgnoreCase(word, "now") or distanceOf(word) != null;
+    return time_text.namesToday(text);
 }
 
 /// Whether a text says in which time zone it is. No if it is no time.
 pub fn namesZone(text: []const u8) bool {
-    const parsed = parseDateTime(text) catch return false;
+    const parsed = time_text.readMoment(text) catch return false;
     return parsed.offset_s != null;
 }
 
@@ -995,9 +1000,10 @@ fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
     var interval: Value.Interval = switch (value) {
         .interval => |given| given,
         .time => |micros| .{ .months = 0, .days = 0, .micros = micros },
-        .text => |text| try parseInterval(text),
+        .text => |text| try interval_text.read(text, modifier.range()),
         else => return Error.TypeError,
     };
+    if (modifier.range()) |range| interval = range.cut(interval);
     interval.micros = std.math.cast(i64, roundedMicros(interval.micros, modifier)) orelse
         return Error.ValueOutOfRange;
     return interval;
@@ -1005,7 +1011,7 @@ fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
 
 /// The microseconds with as many digits of the second as the type has. A half goes away from 0.
 fn roundedMicros(micros: i128, modifier: TypeModifier) i128 {
-    if (modifier.precision == 0) return micros;
+    if (!modifier.hasDigits()) return micros;
     const unit = std.math.pow(i128, 10, @intCast(second_digits_max - modifier.scale));
     const half = @divTrunc(unit, 2);
     const moved = if (micros < 0) micros - half else micros + half;
@@ -1016,7 +1022,7 @@ fn roundedMicros(micros: i128, modifier: TypeModifier) i128 {
 pub const second_digits_max = 6;
 
 /// As in PostgreSQL, where the time is counted from the year 2000, a half goes away from that.
-fn roundedMoment(micros: i64, modifier: TypeModifier) Error!i64 {
+pub fn roundedMoment(micros: i64, modifier: TypeModifier) Error!i64 {
     if (infinity.is(micros)) return micros;
     const start = @as(i128, dateToDays(2000, 1, 1)) * micros_per_day;
     return std.math.cast(i64, roundedMicros(micros - start, modifier) + start) orelse
@@ -1040,223 +1046,6 @@ pub fn daysOf(micros: i64) i32 {
     // An i64 of microseconds has about 107 million days on each side.
     return @intCast(@divFloor(micros, micros_per_day));
 }
-
-const DateTime = struct {
-    days: i32,
-    micros: i64,
-    /// How far the zone is ahead of UTC, in seconds, if the text has one.
-    offset_s: ?i32,
-
-    fn timestamp(self: DateTime) Error!i64 {
-        const start = try midnight(self.days);
-        if (infinity.is(start)) return start;
-        return inRange(std.math.add(i64, start, self.micros) catch return Error.ValueOutOfRange);
-    }
-
-    /// The words that say all of a moment.
-    fn named(name: []const u8) Error!?DateTime {
-        if (infinity.read(name)) |days| return .{ .days = days, .micros = 0, .offset_s = null };
-        if (std.ascii.eqlIgnoreCase(name, "epoch")) {
-            return .{ .days = 0, .micros = 0, .offset_s = 0 };
-        }
-        return if (std.ascii.eqlIgnoreCase(name, "now")) try now() else null;
-    }
-
-    /// When the transaction has begun, as now() has it.
-    fn now() Error!DateTime {
-        const instant = interrupt.transactionTime() orelse return Error.InvalidValue;
-        const clock = time_zone.session.clockAt(@divFloor(instant, micros_per_second));
-        const local = instant + clock.offset();
-        return .{
-            .days = daysOf(local),
-            .micros = @mod(local, micros_per_day),
-            .offset_s = clock.offset_s,
-        };
-    }
-};
-
-/// How many days the day that a word names is away from today.
-fn distanceOf(name: []const u8) ?i32 {
-    for ([_][]const u8{ "yesterday", "today", "tomorrow" }, 0..) |day, i| {
-        if (std.ascii.eqlIgnoreCase(name, day)) return @as(i32, @intCast(i)) - 1;
-    }
-    return null;
-}
-
-/// `YYYY-MM-DD`, with or without a time and a time zone. AD or BC can be behind each of the three.
-/// There are also words for some days, and for moments.
-fn parseDateTime(text: []const u8) Error!DateTime {
-    var scanner: Scanner = .{ .text = trimmed(text) };
-    if (try DateTime.named(scanner.text)) |moment| return moment;
-    var date = try scanner.date();
-    if (date.year == 0) return Error.ValueOutOfRange;
-    var era = scanner.era();
-    var micros: i64 = 0;
-    var zone: ZoneText = .none;
-    if (!scanner.isAtEnd()) {
-        const has_t = scanner.take('T');
-        const is_apart = has_t or scanner.skipBlanks();
-        const next = scanner.peek() orelse return Error.InvalidValue;
-        if (is_apart and std.ascii.isDigit(next)) {
-            micros = try scanner.timeOfDay();
-            era = era orelse scanner.era();
-        } else if (has_t or (next == '-' and !is_apart)) return Error.InvalidValue;
-        zone = try scanner.timeZone();
-        era = era orelse scanner.era();
-        if (!scanner.isAtEnd()) return Error.InvalidValue;
-    }
-    if (era == .bc) date.year = 1 - date.year;
-    const days = try dayOf(date.year, date.month, date.day);
-    const local_s = @as(i64, days) * (24 * 60 * 60) + @divFloor(micros, micros_per_second);
-    return .{ .days = days, .micros = micros, .offset_s = switch (zone) {
-        .none => null,
-        .offset_s => |offset_s| offset_s,
-        .name => |name| time_zone.offsetOf(name, local_s) orelse return unknownZone(name),
-    } };
-}
-
-/// Whether a text names a day of the calendar that is too far away for a DATE or a TIMESTAMP.
-pub fn isTooFar(text: []const u8) bool {
-    var scanner: Scanner = .{ .text = trimmed(text) };
-    const date = scanner.date() catch return false;
-    if (date.year == 0 or date.month < 1 or date.month > 12) return false;
-    const year = if (scanner.era() == .bc) 1 - date.year else date.year;
-    if (date.day < 1 or date.day > daysInMonth(@intCast(date.month), @intCast(year))) return false;
-    const days = dayOf(year, date.month, date.day) catch return true;
-    return if (midnight(days)) |_| false else |_| true;
-}
-
-fn unknownZone(name: []const u8) Error {
-    const shown = name[0..@min(name.len, 64)];
-    var buffer: [64]u8 = undefined;
-    const lower = std.ascii.lowerString(&buffer, shown);
-    return reason.give(Error.InvalidValue, "22023", "time zone \"{s}\" not recognized", .{lower});
-}
-
-/// The time zone in a text: hours to the east, or the name of a place or of a clock.
-const ZoneText = union(enum) { none, offset_s: i32, name: []const u8 };
-
-fn parseTime(text: []const u8) Error!i64 {
-    var scanner: Scanner = .{ .text = trimmed(text) };
-    if (std.ascii.eqlIgnoreCase(scanner.text, "now")) return (try DateTime.now()).micros;
-    if (std.ascii.eqlIgnoreCase(scanner.text, "allballs")) return 0; // 00:00:00, all zeros.
-    const micros = try scanner.timeOfDay();
-    const zone = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
-    if (zone == .name and time_zone.offsetOf(zone.name, 0) == null) return unknownZone(zone.name);
-    if (!scanner.isAtEnd()) return Error.InvalidValue;
-    return micros;
-}
-
-/// Numbers with units, such as `1 day 2 hours`, and `hours:minutes:seconds`, in any order. A number
-/// can stand without a unit in three places: `5 04:05` has days, `1-2` years and months, and the
-/// last number is seconds. As in PostgreSQL, each unit can come only once.
-fn parseInterval(text: []const u8) Error!Value.Interval {
-    var scanner: Scanner = .{ .text = trimmed(text) };
-    if (scanner.isAtEnd()) return Error.InvalidValue;
-    var sum: IntervalSum = .{};
-    while (!scanner.isAtEnd()) {
-        try sum.takePart(&scanner);
-        if (!scanner.skipBlanks() and !scanner.isAtEnd()) return Error.InvalidValue;
-        if (std.ascii.eqlIgnoreCase(scanner.text[scanner.at..], "ago")) {
-            sum = .{ .months = -sum.months, .days = -sum.days, .micros = -sum.micros };
-            break;
-        }
-    }
-    return .{
-        .months = std.math.cast(i32, sum.months) orelse return Error.ValueOutOfRange,
-        .days = std.math.cast(i32, sum.days) orelse return Error.ValueOutOfRange,
-        .micros = std.math.cast(i64, sum.micros) orelse return Error.ValueOutOfRange,
-    };
-}
-
-const IntervalSum = struct {
-    months: i128 = 0,
-    days: i128 = 0,
-    micros: i128 = 0,
-    /// The units there have been, by their index in `units`.
-    used: std.StaticBitSet(units.len) = .empty,
-
-    const Unit = struct {
-        names: []const []const u8,
-        months: i64 = 0,
-        days: i64 = 0,
-        micros: i64 = 0,
-    };
-
-    const units = [_]Unit{
-        .{ .names = &.{ "s", "sec", "secs", "second", "seconds" }, .micros = micros_per_second },
-        .{ .names = &.{ "m", "min", "mins", "minute", "minutes" }, .micros = micros_per_minute },
-        .{ .names = &.{ "h", "hr", "hrs", "hour", "hours" }, .micros = micros_per_hour },
-        .{ .names = &.{ "ms", "msec", "msecs", "millisecond", "milliseconds" }, .micros = 1000 },
-        .{ .names = &.{ "us", "usec", "usecs", "microsecond", "microseconds" }, .micros = 1 },
-        .{ .names = &.{ "d", "day", "days" }, .days = 1 },
-        .{ .names = &.{ "w", "week", "weeks" }, .days = 7 },
-        .{ .names = &.{ "mon", "mons", "month", "months" }, .months = 1 },
-        .{ .names = &.{ "y", "yr", "yrs", "year", "years" }, .months = 12 },
-        .{ .names = &.{ "decade", "decades" }, .months = 120 },
-        .{ .names = &.{ "century", "centuries" }, .months = 1200 },
-        .{ .names = &.{ "millennium", "millennia" }, .months = 12_000 },
-    };
-
-    /// Read one number with its unit and add it.
-    fn takePart(sum: *IntervalSum, scanner: *Scanner) Error!void {
-        const is_negative = scanner.takeSign();
-        const sign: i64 = if (is_negative) -1 else 1;
-        const number = scanner.digits(1, 9) orelse return Error.InvalidValue;
-        if (scanner.peek() == ':') {
-            for ([_][]const u8{ "hour", "minute", "second" }) |name| _ = try sum.use(name);
-            const micros = number * micros_per_hour + try scanner.minutesAndSeconds();
-            sum.micros += sign * micros;
-            return;
-        }
-        if (scanner.take('-')) {
-            const months = scanner.digits(1, 2) orelse return Error.InvalidValue;
-            if (months > 11) return Error.ValueOutOfRange;
-            for ([_][]const u8{ "year", "month" }) |name| _ = try sum.use(name);
-            sum.months += sign * (number * 12 + months);
-            return;
-        }
-        const millionths = scanner.fraction() orelse return Error.InvalidValue;
-        const has_blank = scanner.skipBlanks();
-        const unit = if (scanner.isAtEnd())
-            try sum.use("second")
-        else if (has_blank and scanner.isBeforeTime())
-            try sum.use("day")
-        else
-            try sum.use(scanner.word());
-        sum.add(unit, sign * number, sign * millionths);
-        // The rest looks for the blank after a number without a unit.
-        if (scanner.text[scanner.at - 1] == ' ') scanner.at -= 1;
-    }
-
-    fn use(sum: *IntervalSum, name: []const u8) Error!Unit {
-        for (units, 0..) |unit, i| {
-            for (unit.names) |unit_name| {
-                if (!std.ascii.eqlIgnoreCase(unit_name, name)) continue;
-                if (sum.used.isSet(i)) return Error.InvalidValue;
-                sum.used.set(i);
-                return unit;
-            }
-        }
-        return Error.InvalidValue;
-    }
-
-    /// Add `number + millionths / 1_000_000` units.
-    fn add(sum: *IntervalSum, unit: Unit, number: i64, millionths: i64) void {
-        sum.months += number * unit.months;
-        sum.days += number * unit.days;
-        sum.micros += number * unit.micros + @divTrunc(millionths * unit.micros, 1_000_000);
-        if (unit.months > 1) {
-            sum.months += @divTrunc(millionths * unit.months, 1_000_000);
-        } else {
-            // A part of a month is so many of 30 days. A part of a day is a time.
-            const days_millionths = millionths * (unit.days + unit.months * 30);
-            sum.days += @divTrunc(days_millionths, 1_000_000);
-            const rest = @rem(days_millionths, 1_000_000);
-            sum.micros += @divTrunc(rest * micros_per_day, 1_000_000);
-        }
-    }
-};
 
 fn isLeapYear(year: i32) bool {
     return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0;
@@ -1341,34 +1130,6 @@ const Scanner = struct {
         return scanner.at > start;
     }
 
-    /// Whether `hours:minutes` is next.
-    fn isBeforeTime(scanner: Scanner) bool {
-        var ahead = scanner;
-        _ = ahead.takeSign();
-        return ahead.digits(1, 9) != null and ahead.peek() == ':';
-    }
-
-    fn word(scanner: *Scanner) []const u8 {
-        const start = scanner.at;
-        while (scanner.peek()) |character| : (scanner.at += 1) {
-            if (!std.ascii.isAlphabetic(character)) break;
-        }
-        return scanner.text[start..scanner.at];
-    }
-
-    /// A number with so many digits, or null.
-    fn digits(scanner: *Scanner, count_min: usize, count_max: usize) ?i64 {
-        assert(count_max <= 18);
-        const start = scanner.at;
-        var number: i64 = 0;
-        while (scanner.peek()) |character| : (scanner.at += 1) {
-            if (!std.ascii.isDigit(character)) break;
-            if (scanner.at - start == count_max) return null;
-            number = number * 10 + (character - '0');
-        }
-        return if (scanner.at - start < count_min) null else number;
-    }
-
     /// Whether a `_` between two digits is next, as in `1_000`.
     fn isGap(scanner: *const Scanner, base: u8) bool {
         const at = scanner.at;
@@ -1390,99 +1151,6 @@ const Scanner = struct {
             if (number > 999_999) return Error.ValueOutOfRange;
         }
         return if (scanner.at == start) Error.InvalidValue else number;
-    }
-
-    /// The millionths of a decimal fraction, rounded, and 0 without a fraction. Null if there is a
-    /// point and no digit.
-    fn fraction(scanner: *Scanner) ?i64 {
-        if (!scanner.take('.')) return 0;
-        const start = scanner.at;
-        var number: i64 = 0;
-        while (scanner.peek()) |character| : (scanner.at += 1) {
-            if (!std.ascii.isDigit(character)) break;
-            const index = scanner.at - start;
-            if (index < 6) number = number * 10 + (character - '0');
-            if (index == 6 and character >= '5') number += 1;
-        }
-        const digits_count = scanner.at - start;
-        if (digits_count == 0) return null;
-        for (@min(digits_count, 6)..6) |_| number *= 10;
-        return number;
-    }
-
-    fn date(scanner: *Scanner) Error!struct { year: i64, month: i64, day: i64 } {
-        const name = scanner.word();
-        if (name.len > 0) {
-            const distance = distanceOf(name) orelse return Error.InvalidValue;
-            const day = daysToDate((try DateTime.now()).days + distance);
-            return .{ .year = day.year, .month = day.month, .day = day.day };
-        }
-        const year = scanner.digits(4, 7) orelse return Error.InvalidValue;
-        if (!scanner.take('-')) return Error.InvalidValue;
-        const month = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        if (!scanner.take('-')) return Error.InvalidValue;
-        const day = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        return .{ .year = year, .month = month, .day = day };
-    }
-
-    /// AD or BC, if it is next.
-    fn era(scanner: *Scanner) ?enum { ad, bc } {
-        var ahead = scanner.*;
-        _ = ahead.skipBlanks();
-        const name = ahead.word();
-        const is_ad = std.ascii.eqlIgnoreCase(name, "ad");
-        if (!is_ad and !std.ascii.eqlIgnoreCase(name, "bc")) return null;
-        scanner.* = ahead;
-        return if (is_ad) .ad else .bc;
-    }
-
-    /// Microseconds since midnight. 24:00 is the end of the day.
-    fn timeOfDay(scanner: *Scanner) Error!i64 {
-        const hours = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        if (scanner.peek() != ':') return Error.InvalidValue;
-        const micros = hours * micros_per_hour + try scanner.minutesAndSeconds();
-        return if (micros > micros_per_day) Error.ValueOutOfRange else micros;
-    }
-
-    /// `:minutes` or `:minutes:seconds`, in microseconds.
-    fn minutesAndSeconds(scanner: *Scanner) Error!i64 {
-        assert(scanner.peek() == ':');
-        scanner.at += 1;
-        const minutes = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        if (minutes > 59) return Error.ValueOutOfRange;
-        if (!scanner.take(':')) return minutes * micros_per_minute;
-        const seconds = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        if (seconds > 59) return Error.ValueOutOfRange;
-        const millionths = scanner.fraction() orelse return Error.InvalidValue;
-        return minutes * micros_per_minute + seconds * micros_per_second + millionths;
-    }
-
-    /// A sign with `HH`, `HHMM`, `HH:MM` or `HH:MM:SS`, or a name, such as `EST`, `Asia/Seoul` or
-    /// `UTC+9`.
-    fn timeZone(scanner: *Scanner) Error!ZoneText {
-        _ = scanner.skipBlanks();
-        const first = scanner.peek() orelse return .none;
-        if (first != '+' and first != '-') {
-            const start = scanner.at;
-            if (!std.ascii.isAlphabetic(first)) return .none;
-            while (scanner.peek()) |character| : (scanner.at += 1) if (character == ' ') break;
-            return .{ .name = scanner.text[start..scanner.at] };
-        }
-        const is_behind = scanner.takeSign();
-        const start = scanner.at;
-        var hours = scanner.digits(1, 4) orelse return Error.InvalidValue;
-        var minutes: i64 = 0;
-        var seconds: i64 = 0;
-        if (scanner.at - start > 2) {
-            minutes = @rem(hours, 100);
-            hours = @divTrunc(hours, 100);
-        } else if (scanner.take(':')) {
-            minutes = scanner.digits(2, 2) orelse return Error.InvalidValue;
-            if (scanner.take(':')) seconds = scanner.digits(2, 2) orelse return Error.InvalidValue;
-        }
-        if (hours > 15 or minutes > 59 or seconds > 59) return Error.ValueOutOfRange;
-        const offset_s: i32 = @intCast((hours * 60 + minutes) * 60 + seconds);
-        return .{ .offset_s = if (is_behind) -offset_s else offset_s };
     }
 };
 
@@ -1658,7 +1326,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
             return gpa.dupe(u8, text);
         },
         .@"enum" => |label| gpa.dupe(u8, label.text),
-        .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
+        .blob => |bytes| formatBytes(gpa, bytes),
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
         .timestamp => |v| formatTimestamp(gpa, v, ""),
@@ -1704,21 +1372,25 @@ pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {
     return formatDay(gpa, days, "", "");
 }
 
-/// A date with a time behind it. The year before the year 1 is `0001 BC`, and the BC is the last.
+/// A date with a time behind it, and the zone with the blank before it if it has one.
 fn formatDay(
     gpa: Allocator,
     days: i32,
-    separator: []const u8,
     time: []const u8,
+    zone: []const u8,
 ) error{OutOfMemory}![]u8 {
     const date = daysToDate(days);
-    const is_ad = date.year > 0;
-    const year: u32 = @intCast(if (is_ad) date.year else 1 - date.year);
-    return std.fmt.allocPrint(
-        gpa,
-        "{d:0>4}-{d:0>2}-{d:0>2}{s}{s}{s}",
-        .{ year, date.month, date.day, separator, time, if (is_ad) "" else " BC" },
-    );
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    text_style.writeMoment(&out.writer, &.{
+        .year = date.year,
+        .month = date.month,
+        .day = date.day,
+        .weekday = @intCast(calendar.weekday(days)),
+        .time = time,
+        .zone = zone,
+    }) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// `HH:MM:SS`, and the fraction of the second if there is one.
@@ -1742,17 +1414,15 @@ pub fn formatTime(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
     );
 }
 
-/// The zone comes before the BC of a year before the year 1.
 fn formatTimestamp(gpa: Allocator, micros: i64, zone: []const u8) error{OutOfMemory}![]u8 {
     if (infinity.is(micros)) return gpa.dupe(u8, infinity.textOf(micros));
     const time = try formatTime(gpa, @mod(micros, micros_per_day));
     defer gpa.free(time);
-    const with_zone = try std.mem.concat(gpa, u8, &.{ time, zone });
-    defer gpa.free(with_zone);
-    return formatDay(gpa, daysOf(micros), " ", with_zone);
+    return formatDay(gpa, daysOf(micros), time, zone);
 }
 
-/// What clocks in the zone of the session show, and how far they are ahead of UTC.
+/// What clocks in the zone of the session show, and how far they are ahead of UTC. Styles other
+/// than ISO have the short name of the zone there, such as `KST`.
 pub fn formatInstant(
     gpa: Allocator,
     instant: i64,
@@ -1760,40 +1430,32 @@ pub fn formatInstant(
 ) error{OutOfMemory}![]u8 {
     if (infinity.is(instant)) return formatTimestamp(gpa, instant, "");
     const clock = time_zone.session.clockAt(@divFloor(instant, micros_per_second));
-    var buffer: [time_zone.offset_text_max]u8 = undefined;
-    const local = std.math.add(i64, instant, clock.offset()) catch
-        return formatTimestamp(gpa, instant, "+00"); // At the end of all times.
-    return formatTimestamp(gpa, local, time_zone.writeOffset(&buffer, clock.offset_s, form));
+    const is_iso = text_style.session.date == .iso;
+    const local = std.math.add(i64, instant, clock.offset()) catch // At the end of all times.
+        return formatTimestamp(gpa, instant, if (is_iso) "+00" else " UTC");
+    if (is_iso) {
+        var buffer: [time_zone.offset_text_max]u8 = undefined;
+        const offset = time_zone.writeOffset(&buffer, clock.offset_s, form);
+        return formatTimestamp(gpa, local, offset);
+    }
+    const zone = try std.mem.concat(gpa, u8, &.{ " ", clock.abbreviation.text() });
+    defer gpa.free(zone);
+    return formatTimestamp(gpa, local, zone);
 }
 
 /// Such as `1 year 2 mons 3 days 04:05:06`.
 pub fn formatInterval(gpa: Allocator, interval: Value.Interval) error{OutOfMemory}![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(gpa);
-    const parts = [_]struct { number: i32, unit: []const u8 }{
-        .{ .number = @divTrunc(interval.months, 12), .unit = "year" },
-        .{ .number = @rem(interval.months, 12), .unit = "mon" },
-        .{ .number = interval.days, .unit = "day" },
-    };
-    var is_negative_before = false;
-    for (parts) |part| {
-        if (part.number == 0) continue;
-        // After a negative part, a positive one has its sign, so that it is not read as negative.
-        const sign = if (is_negative_before and part.number > 0) "+" else "";
-        const plural = if (part.number == 1) "" else "s";
-        try text.print(gpa, "{s}{d} {s}{s} ", .{ sign, part.number, part.unit, plural });
-        is_negative_before = part.number < 0;
-    }
-    if (interval.micros == 0 and text.items.len > 0) {
-        _ = text.pop(); // The blank at the end.
-        return text.toOwnedSlice(gpa);
-    }
-    if (interval.micros < 0) try text.append(gpa, '-');
-    if (interval.micros > 0 and is_negative_before) try text.append(gpa, '+');
-    const time = try formatTime(gpa, @intCast(@abs(interval.micros)));
-    defer gpa.free(time);
-    try text.appendSlice(gpa, time);
-    return text.toOwnedSlice(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    text_style.writeInterval(&out.writer, interval) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn formatBytes(gpa: Allocator, bytes: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    text_style.writeBytes(&out.writer, bytes) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {
@@ -1811,6 +1473,8 @@ pub fn columnToExpr(
     const modifier = &column.modifier;
     const has_own_type = modifier.enumeration != null or modifier.composite != null;
     if (value == .null_value or !has_own_type) return toExpr(arena, value);
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
     const text = try arena.create(ast.Expr);
     text.* = .{ .string_literal = try format(arena, value) };
     const target = column.toAst().?;
@@ -1828,6 +1492,8 @@ pub fn variableToExpr(
     target: Target,
 ) error{OutOfMemory}!ast.Expr {
     const type_name = target.withoutDomain().toAst() orelse return toExpr(arena, value);
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
     const own = try arena.create(ast.Expr);
     own.* = switch (value) {
         .integer, .real, .boolean, .blob, .null_value => try toExpr(arena, value),
@@ -1846,6 +1512,8 @@ pub fn variableToExpr(
 /// An expression that has the value, and the type of it. The label of an enum is a text that takes
 /// its type from its place, as an array and a range do.
 pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
     const target: ast.DataType = switch (value) {
         .integer => |integer| return .{ .integer_literal = integer },
         .real => |real| return .{ .float_literal = real },

@@ -820,3 +820,47 @@ test "the names of objects in JSON, texts, arrays and window functions" {
 test "the names of objects in columns with a DEFAULT, a CHECK or another type" {
     try expectAnswers("object_name_column");
 }
+
+test "dates, times and intervals in all the ways to write them" {
+    try expectAnswers("time_text");
+}
+
+test "DateStyle, IntervalStyle and bytea_output" {
+    try expectAnswers("date_style");
+}
+
+test "intervals of a range of units" {
+    try expectAnswers("interval_range");
+}
+
+test "functions and procedures with one output of a composite type" {
+    try expectAnswers("composite_output");
+}
+
+test "templates of to_date, to_timestamp and to_char" {
+    try expectAnswers("time_template");
+}
+
+test "foreign keys with MATCH FULL" {
+    try expectAnswers("match_full");
+}
+
+test "the variance of numbers without an end" {
+    try expectAnswers("variance_infinite");
+}
+
+test "variables of PL/pgSQL with the name of an outer one" {
+    try expectAnswers("plpgsql_declare");
+}
+
+test "the modes of a transaction, and AND CHAIN" {
+    try expectAnswers("transaction");
+}
+
+test "rows that go to another partition change once, and stay below the table of the statement" {
+    try expectAnswers("partition_move");
+}
+
+test "HAVING and arrays with composite types and NULL, and rounding far from the point" {
+    try expectAnswers("unusual_values");
+}

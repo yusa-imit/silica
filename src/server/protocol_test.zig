@@ -996,6 +996,81 @@ test "an error in the extended protocol ends a transaction too" {
     );
 }
 
+test "AND CHAIN begins the next transaction at once" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INT)
+        \\=> C CREATE TABLE ; Z I
+        \\Q COMMIT AND CHAIN
+        \\=> E 25P01 ; Z I
+        \\Q BEGIN ISOLATION LEVEL SERIALIZABLE; INSERT INTO t VALUES (1); COMMIT AND CHAIN
+        \\=> C BEGIN ; C INSERT 0 1 ; C COMMIT ; Z T
+        \\Q INSERT INTO t VALUES (2); SELECT 1 / 0
+        \\=> C INSERT 0 1 ; E 22012 ; Z E
+        \\Q COMMIT AND CHAIN
+        \\=> C ROLLBACK ; Z T
+        \\Q SHOW transaction_isolation
+        \\=> T transaction_isolation:25 ; D serializable ; C SHOW ; Z T
+        \\Q SELECT 1 / 0
+        \\=> E 22012 ; Z E
+        \\Q ROLLBACK AND CHAIN
+        \\=> C ROLLBACK ; Z T
+        \\Q INSERT INTO t VALUES (3); SELECT 1 / 0
+        \\=> C INSERT 0 1 ; E 22012 ; Z E
+        \\P ~COMMIT AND CHAIN~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C ROLLBACK ; Z T
+        \\Q COMMIT
+        \\=> C COMMIT ; Z I
+        \\P ~INSERT INTO t VALUES (4)~
+        \\B ~~~~
+        \\E
+        \\P ~COMMIT AND CHAIN~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 1 ; 2 ; E 25P01 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:23 ; D 1 ; C SELECT 1 ; Z I
+    );
+}
+
+test "BEGIN, COMMIT and savepoints among the statements of one message" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INT)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2); SELECT 1 / 0
+        \\=> C INSERT 0 1 ; N 25P01 ; C COMMIT ; C INSERT 0 1 ; E 22012 ; Z I
+        \\Q INSERT INTO t VALUES (3); ROLLBACK; INSERT INTO t VALUES (4)
+        \\=> C INSERT 0 1 ; N 25P01 ; C ROLLBACK ; C INSERT 0 1 ; Z I
+        \\Q INSERT INTO t VALUES (5); BEGIN READ ONLY; SHOW transaction_read_only
+        \\=> C INSERT 0 1 ; C BEGIN ; T transaction_read_only:25 ; D on ; C SHOW ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q INSERT INTO t VALUES (6); BEGIN; SAVEPOINT a; INSERT INTO t VALUES (7)
+        \\=> C INSERT 0 1 ; C BEGIN ; C SAVEPOINT ; C INSERT 0 1 ; Z T
+        \\Q ROLLBACK TO a; COMMIT
+        \\=> C ROLLBACK ; C COMMIT ; Z I
+        \\Q INSERT INTO t VALUES (8); BEGIN ISOLATION LEVEL SERIALIZABLE
+        \\=> C INSERT 0 1 ; E 25001 ; Z I
+        \\Q INSERT INTO t VALUES (9); SAVEPOINT a
+        \\=> C INSERT 0 1 ; E 25P01 ; Z I
+        \\Q INSERT INTO t VALUES (10); COMMIT AND CHAIN
+        \\=> C INSERT 0 1 ; E 25P01 ; Z I
+        \\Q ROLLBACK TO a
+        \\=> E 25P01 ; Z I
+        \\Q RELEASE a
+        \\=> E 25P01 ; Z I
+        \\Q SELECT id FROM t ORDER BY id
+        \\=> T id:23 ; D 1 ; D 4 ; D 6 ; C SELECT 3 ; Z I
+        \\Q BEGIN; ROLLBACK TO b
+        \\=> C BEGIN ; E 3B001 ; Z E
+        \\Q COMMIT
+        \\=> C ROLLBACK ; Z I
+    );
+}
+
 test "the statements that begin and end a transaction have several names" {
     try expectTranscript(
         \\Q START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY
@@ -1898,5 +1973,19 @@ test "a driver describes a cursor that it has declared with parameters" {
         \\S
         \\Q CLOSE x
         \\=> 1 ; 2 ; C DECLARE CURSOR ; Z I ; E 42P03 ; Z I ; C CLOSE CURSOR ; Z I
+    );
+}
+
+test "an array of nothing but NULL has a type" {
+    try expectTranscript(
+        \\Q SELECT ARRAY[NULL], ARRAY[NULL, 1]
+        \\=> T array:1009 array:1007 ; D {NULL}|{NULL,1} ; C SELECT 1 ; Z I
+        \\P ~SELECT ARRAY[NULL]~
+        \\B ~~~~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T array:1009:b
+        \\.. ; D x0000000100000001000000190000000100000001ffffffff ; C SELECT 1 ; Z I
     );
 }

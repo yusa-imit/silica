@@ -4,10 +4,12 @@
 //! session that writes it says which moment it is, so the catalog gets the moment in UTC. Otherwise
 //! a CHECK, the condition of an index or a view would mean something else in each session. In the
 //! same way, `DEFAULT 'today'` is the day when it is written. DEFAULT current_date is a new one
-//! every day.
+//! every day. And `DEFAULT '1/8/1999'` is a day in January or in August by the DateStyle of the
+//! session that writes it.
 //!
-//! No text helps where the value of an expression itself depends on the time zone. An index has to
-//! find the same rows for all sessions, so it cannot have such an expression.
+//! No text helps where the value of an expression itself depends on the time zone, or on how the
+//! session writes a day. An index has to find the same rows for all sessions, so it cannot have
+//! such an expression.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,6 +22,8 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const rule_text = @import("rule_text.zig");
 const stored_text = @import("stored_text.zig");
+const text_style = @import("text_style.zig");
+const time_text = @import("time_text.zig");
 const typing = @import("typing.zig");
 
 /// Writes the texts of a table with their moments in UTC. Policies and triggers have done it
@@ -115,12 +119,14 @@ pub fn settledView(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineE
     return settled(arena.allocator(), sql, &parsed, &use);
 }
 
-/// For the error about an expression that `changesWithZone`.
-pub const why_changing = "Its value depends on the time zone of the session.";
-pub const how_to_fix = "Name the time zone, as in (at AT TIME ZONE 'UTC')::date.";
+/// For the error about an expression that `changesWithSession`.
+pub const why_changing = "Its value depends on the time zone, DateStyle, IntervalStyle or " ++
+    "bytea_output of the session.";
+pub const how_to_fix = "Name the time zone, as in (at AT TIME ZONE 'UTC')::date, or the form, " ++
+    "as in to_char(day, 'YYYY-MM-DD').";
 
-/// Whether an expression has another value in another time zone, for the same row.
-pub fn changesWithZone(
+/// Whether an expression has another value with other settings, for the same row.
+pub fn changesWithSession(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
@@ -158,7 +164,10 @@ fn parse(
 fn momentText(gpa: Allocator, noted: *const typing.ZoneUse.Moment) cast.Error![]const u8 {
     if (noted.column_type == .timestamptz) return cast.momentText(gpa, noted.text);
     const target: cast.Target = .{ .column_type = noted.column_type };
-    return cast.format(gpa, try cast.convert(gpa, .{ .text = noted.text }, target, .explicit));
+    const value = try cast.convert(gpa, .{ .text = noted.text }, target, .explicit);
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
+    return cast.format(gpa, value);
 }
 
 fn settled(
@@ -170,7 +179,12 @@ fn settled(
     var changes: std.ArrayList(stored_text.Change) = .empty;
     for (use.moments.items) |noted| {
         const text = noted.text;
-        if (cast.namesZone(text) and !cast.namesToday(text)) continue;
+        const is_fixed = switch (noted.column_type) {
+            .interval => false,
+            .timestamptz => cast.namesZone(text),
+            else => true,
+        };
+        if (is_fixed and !cast.namesToday(text) and !time_text.dependsOnOrder(text)) continue;
         const moment = momentText(gpa, &noted) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue, // It is an error as soon as somebody needs it.

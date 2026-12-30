@@ -331,6 +331,41 @@ test "EXPLAIN of queries inside queries" {
     });
 }
 
+test "EXPLAIN of queries that take their rows from the row beside them" {
+    try expectPlans("(COSTS off)", &.{
+        .{
+            "SELECT * FROM users u CROSS JOIN LATERAL (WITH RECURSIVE x(a) AS (SELECT u.age " ++
+                "UNION SELECT a + 1 FROM x WHERE a < 5) SELECT * FROM x) q WHERE u.id < 9",
+            \\Nested Loop
+            \\  ->  Index Scan using users_pkey on users u
+            \\        Index Cond: (id < 9)
+            \\  ->  Subquery Scan on q
+            \\        ->  CTE Scan on x
+            \\              CTE x
+            \\                ->  Recursive Union
+            \\                      ->  Result
+            \\                      ->  WorkTable Scan on x
+            \\                            Filter: (a < 5)
+            ,
+        },
+        .{
+            "DELETE FROM users WHERE EXISTS (SELECT 1 FROM posts p, LATERAL (SELECT p.n " ++
+                "FROM users LIMIT 2) q WHERE users.name IS NULL)",
+            \\Delete on users
+            \\  InitPlan 1 (returns $0)
+            \\    ->  Nested Loop
+            \\          Filter: (users.name IS NULL)
+            \\          ->  Index Only Scan using posts_user on posts p
+            \\          ->  Subquery Scan on q
+            \\                ->  Limit
+            \\                      ->  Seq Scan on users
+            \\  ->  Seq Scan on users
+            \\        Filter: $0
+            ,
+        },
+    });
+}
+
 test "EXPLAIN of changes" {
     try expectPlans("(COSTS off)", &.{
         .{

@@ -28,7 +28,7 @@ pub const Shown = struct {
         value: []const u8,
         initial: []const u8,
     ) !Shown {
-        const default = try manager.canonical(arena, definition, definition.default);
+        const default = try manager.canonical(arena, definition, definition.default, "");
         // Something else than SET has changed a fixed one.
         const reset = if (definition.is_fixed) value else initial;
         const unit = manager.unitOf(definition);
@@ -56,7 +56,7 @@ pub const Shown = struct {
                 for (words, groups) |*word, group| word.* = group[0];
                 shown.enumvals = words;
             },
-            .text, .boolean, .time_zone, .names => {},
+            .text, .boolean, .time_zone, .names, .date_style => {},
         }
         return shown;
     }
@@ -76,7 +76,7 @@ pub const Shown = struct {
             .integer, .kilobytes, .milliseconds => "integer",
             .real => "real",
             .choice => "enum",
-            .text, .time_zone, .names => "string",
+            .text, .time_zone, .names, .date_style => "string",
         };
     }
 

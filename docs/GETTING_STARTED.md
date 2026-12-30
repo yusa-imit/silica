@@ -331,12 +331,12 @@ LINE 1: SELECT nme FROM accounts;
                ^
 ```
 
-**Transactions.** Each connection is a session with transactions and settings of its own. It reads what
-is committed and never waits for that. Only one transaction at a time can change something: while it is
-open, the changes of the other clients wait up to five seconds and then fail with SQLSTATE 55P03. The
-statements between two Sync messages are one transaction, as are those of one simple query, so an error
-undoes all of them. After an error between BEGIN and COMMIT, the other statements fail with 25P02 until the
-client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
+**Transactions.** Each connection is a session with transactions and settings of its own. It reads what is committed
+and never waits for that. Only one transaction at a time can change something: while it is open, the changes of the
+other clients wait up to five seconds and then fail with SQLSTATE 55P03. The statements between two Sync messages are
+one transaction, as are those of one simple query, so an error undoes all of them that no COMMIT in between has kept.
+After an error between BEGIN and COMMIT, the other statements fail with 25P02 until the client sends ROLLBACK or goes
+back to a savepoint, and COMMIT answers ROLLBACK.
 
 **COPY** from and to the client has all three formats, so `\copy` in psql, `copy` in the drivers and
 `pg_restore` work. See [COPY](SQL_REFERENCE.md#copy).

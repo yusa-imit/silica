@@ -35,6 +35,12 @@ pub const of_transaction = [_]Definition{
         .default = "off",
         .description = "Whether the transaction can only read",
     },
+    .{
+        .name = "transaction_deferrable",
+        .kind = .boolean,
+        .default = "off",
+        .description = "Whether the transaction may wait before it reads, which none does",
+    },
 };
 
 /// The columns of SHOW ALL.
@@ -58,6 +64,28 @@ fn findIn(definitions: []const Definition, name: []const u8) ?*const Definition 
 pub const all = [_]Definition{
     // With an effect.
     .{
+        .name = "bytea_output",
+        .kind = .{ .choice = &.{ &.{"escape"}, &.{"hex"} } },
+        .default = "hex",
+        .description = "How a BLOB is written as text",
+    },
+    .{
+        .name = "DateStyle",
+        .kind = .date_style,
+        .default = "ISO, MDY",
+        .description = "How dates are written, and what comes first in one such as 1/8/1999",
+        .is_reported = true,
+    },
+    .{
+        .name = "IntervalStyle",
+        .kind = .{ .choice = &.{
+            &.{"postgres"}, &.{"postgres_verbose"}, &.{"sql_standard"}, &.{"iso_8601"},
+        } },
+        .default = "postgres",
+        .description = "How an INTERVAL is written",
+        .is_reported = true,
+    },
+    .{
         .name = "default_transaction_isolation",
         .kind = isolation_levels,
         .default = "read committed",
@@ -69,6 +97,12 @@ pub const all = [_]Definition{
         .default = "off",
         .description = "Whether a transaction that does not say so can only read",
         .is_reported = true,
+    },
+    .{
+        .name = "default_transaction_deferrable",
+        .kind = .boolean,
+        .default = "off",
+        .description = "What SHOW transaction_deferrable says when the transaction does not",
     },
     .{
         .name = "idle_in_transaction_session_timeout",
@@ -138,27 +172,10 @@ pub const all = [_]Definition{
 
     // What silica does anyway.
     .{
-        .name = "bytea_output",
-        .kind = .{ .choice = &.{&.{"hex"}} },
-        .default = "hex",
-        .description = "How a BLOB is written as text",
-    },
-    .{
         .name = "client_encoding",
         .kind = .{ .choice = &.{&.{ "UTF8", "UTF-8", "UNICODE" }} },
         .default = "UTF8",
         .description = "The encoding of text",
-        .is_reported = true,
-    },
-    .{
-        .name = "DateStyle",
-        .kind = .{ .choice = &.{
-            &.{ "ISO, MDY", "ISO", "MDY", "ISO,MDY", "MDY, ISO", "US", "ISO, US" },
-            &.{ "ISO, DMY", "DMY", "ISO,DMY", "DMY, ISO", "European", "ISO, European" },
-            &.{ "ISO, YMD", "YMD", "ISO,YMD", "YMD, ISO" },
-        } },
-        .default = "ISO, MDY",
-        .description = "How dates are written: always year, month and day",
         .is_reported = true,
     },
     .{
@@ -190,13 +207,6 @@ pub const all = [_]Definition{
         .kind = .{ .choice = &.{&.{"scram-sha-256"}} },
         .default = "scram-sha-256",
         .description = "What is stored in the place of a password",
-    },
-    .{
-        .name = "IntervalStyle",
-        .kind = .{ .choice = &.{&.{"postgres"}} },
-        .default = "postgres",
-        .description = "How an INTERVAL is written",
-        .is_reported = true,
     },
     .{
         .name = "server_encoding",

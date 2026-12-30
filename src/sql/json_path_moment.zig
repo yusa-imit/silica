@@ -11,6 +11,7 @@ const Error = @import("function.zig").Error;
 const Parts = calendar.Parts;
 const interrupt = @import("interrupt.zig");
 const reason = @import("reason.zig");
+const text_style = @import("text_style.zig");
 const time_scan = @import("time_scan.zig");
 const time_zone = @import("time_zone.zig");
 
@@ -79,6 +80,8 @@ pub const Moment = struct {
 
     /// The text without quotes. It is the one that JSON has for such a value.
     pub fn text(self: Moment, arena: Allocator) Error![]const u8 {
+        const fixed: text_style.Fixed = .begin();
+        defer fixed.end();
         const local: []u8 = switch (self.kind) {
             .date => return cast.formatDate(arena, @intCast(self.local)),
             .time, .time_tz => try cast.formatTime(arena, self.local),

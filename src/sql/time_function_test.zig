@@ -362,7 +362,7 @@ test "to_date reads dates" {
         .{ "to_date('15th 02 2024', 'DDth MM YYYY')", "2024-02-15" },
         .{ "to_date('2024 02 29', 'FXYYYY-MM-DD')", "2024-02-29" },
         .{ "to_date('2024-2-29', 'FXYYYY-MM-DD')", "2024-02-29" },
-        .{ "to_date('2024-02-29', '')", error.ValueOutOfRange },
+        .{ "to_date('2024-02-29', '')", "0001-01-01 BC" },
         .{ "to_date(NULL, 'YYYY')", "NULL" },
     });
 }
@@ -393,7 +393,7 @@ test "to_timestamp reads times" {
             "to_timestamp('2024-05-15 12:20 a.m.', 'YYYY-MM-DD HH:MI P.M.')",
             "2024-05-15 00:20:00+00",
         },
-        .{ "to_timestamp('2024-05-15 13:20 PM', 'YYYY-MM-DD HH12:MI AM')", error.ValueOutOfRange },
+        .{ "to_timestamp('2024-05-15 13:20 PM', 'YYYY-MM-DD HH12:MI AM')", error.InvalidValue },
         .{ "to_timestamp('2024-05-15 24:20', 'YYYY-MM-DD HH24:MI')", error.ValueOutOfRange },
         .{ "to_timestamp('2024-05-15 10:60', 'YYYY-MM-DD HH24:MI')", error.ValueOutOfRange },
         .{ "to_timestamp('2024-05-15 40000', 'YYYY-MM-DD SSSS')", "2024-05-15 11:06:40+00" },

@@ -287,7 +287,7 @@ test "dates, times and intervals" {
         .{ "CAST('1 day' AS INTERVAL) / 0", error.DivisionByZero },
         .{ "-CAST('1 day -2 hours' AS INTERVAL)", "-1 days +02:00:00" },
         .{ "3 * CAST('08:00' AS TIME)", "24:00:00" },
-        .{ "CAST('2147483647 days' AS INTERVAL) + CAST('1 day' AS INTERVAL)", error.InvalidValue },
+        .{ "INTERVAL '2147483647 days' + INTERVAL '1 day'", error.ValueOutOfRange },
         .{ "CAST('294276-12-31' AS TIMESTAMP) + CAST('1 day' AS INTERVAL)", error.ValueOutOfRange },
     });
 }

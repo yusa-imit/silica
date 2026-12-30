@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const Range = @import("interval_text.zig").Range;
 const ObjectType = catalog.ObjectType;
 const polymorphic = @import("polymorphic.zig");
 const range = @import("range.zig");
@@ -342,8 +343,12 @@ pub fn limitsOf(target: Target) i32 {
         else
             -1,
         .time, .timestamp, .timestamptz => if (has_precision) modifier.scale else -1,
-        // The upper half says that it can have all units.
-        .interval => if (has_precision) 0x7fff << 16 | @as(i32, modifier.scale) else -1,
+        // The upper half says which units it can have.
+        .interval => if (has_precision) limits: {
+            const units: i32 = if (modifier.length > 0) @intCast(modifier.length) else 0x7fff;
+            const digits: i32 = if (modifier.hasDigits()) modifier.scale else 0xffff;
+            break :limits units << 16 | digits;
+        } else -1,
         else => -1,
     };
 }
@@ -364,7 +369,12 @@ pub fn write(out: *std.Io.Writer, number: u32, limits: ?i32) std.Io.Writer.Error
             const scale: i11 = @bitCast(@as(u11, @truncate(@as(u32, @bitCast(both)))));
             try out.print("({d},{d})", .{ both >> 16 & 0xffff, scale });
         },
-        interval => if (limit & 0xffff != 0xffff) try out.print("({d})", .{limit & 0xffff}),
+        interval => {
+            if (limit >> 16 != Range.all) {
+                try Range.write(@bitCast(@as(u16, @intCast(limit >> 16))), out);
+            }
+            if (limit & 0xffff != 0xffff) try out.print("({d})", .{limit & 0xffff});
+        },
         time, timestamp, timestamptz => {}, // `writeName` has it before the zone.
         else => {},
     };

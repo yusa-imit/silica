@@ -272,6 +272,7 @@ pub fn encode(arena: Allocator, value: Value, target: Target, format: Format) Er
 }
 
 fn fit(arena: Allocator, value: Value, target: Target) Error!Value {
+    if (value == .null_value) return value; // An element of an array.
     if (target.column_type == .untyped) {
         return if (value == .text) value else .{ .text = try textOf(arena, value) };
     }

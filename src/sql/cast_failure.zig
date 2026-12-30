@@ -13,6 +13,7 @@ const numeric = @import("numeric.zig");
 const range = @import("range.zig");
 const reason = @import("reason.zig");
 const system_types = @import("system_types.zig");
+const time_text = @import("time_text.zig");
 const Value = @import("executor.zig").Value;
 
 /// Tells the session why the conversion of `value` has failed with `err`. Returns that.
@@ -96,12 +97,16 @@ fn refuseLargeText(err: cast.Error, text: []const u8, target: Target) cast.Error
             text,
         }),
         .date, .time, .timestamp, .timestamptz => {
-            if (target.column_type != .time and cast.isTooFar(text)) {
+            if (target.column_type != .time and time_text.isTooFar(text)) {
                 const kind = if (target.column_type == .date) "date" else "timestamp";
                 return reason.give(err, "22008", "{s} out of range: \"{s}\"", .{ kind, text });
             }
             const format = "date/time field value out of range: \"{s}\"";
-            return reason.give(err, "22008", format, .{text});
+            const refused = reason.give(err, "22008", format, .{text});
+            if (time_text.hasWrongOrder(text)) {
+                reason.suggest("Perhaps you need a different \"datestyle\" setting.", .{});
+            }
+            return refused;
         },
         else => refuseLarge(err, .{ .text = text }, target),
     };

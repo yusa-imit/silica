@@ -435,7 +435,8 @@ fn describeTransaction(err: anyerror) ?Failure {
         },
         error.TransactionAborted => .{
             .sqlstate = "25P02",
-            .message = "an error has ended the transaction, only ROLLBACK is left",
+            .message = "current transaction is aborted, commands ignored until end of " ++
+                "transaction block",
         },
         error.TransactionError => .{ .sqlstate = "25000", .message = "the transaction failed" },
         error.StorageError => .{

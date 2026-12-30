@@ -817,6 +817,23 @@ pub fn readersOf(
     return readers.items;
 }
 
+/// Whether a partition of a table, or one of its partitions, has a BEFORE trigger of its own.
+pub fn partitionsHaveBefore(db: *Database, gpa: Allocator, root: []const u8) EngineError!bool {
+    const all = db.catalog.listTriggers(gpa) catch |err| return storageError(err);
+    for (all) |trigger| {
+        if (trigger.timing != .before or !trigger.is_enabled) continue;
+        var name = trigger.table;
+        while (db.catalog.tableExists(name) catch |err| return storageError(err)) {
+            const table = try db.openTable(name);
+            defer table.deinit(db.allocator);
+            if (table.parent.len == 0) break;
+            if (std.mem.eql(u8, table.parent, root)) return true;
+            name = try gpa.dupe(u8, table.parent);
+        }
+    }
+    return false;
+}
+
 fn namesColumn(
     db: *Database,
     arena: *ast.AstArena,

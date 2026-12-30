@@ -49,6 +49,8 @@ const storage_option = @import("storage_option.zig");
 const stored_setting = @import("stored_setting.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
+const interval_text = @import("interval_text.zig");
+const range_only = @import("catalog.zig").TypeModifier.range_only;
 const system_catalog = @import("system_catalog.zig");
 const temporary = @import("temporary.zig");
 const time_zone = @import("time_zone.zig");
@@ -848,7 +850,7 @@ pub const Parser = struct {
             .kw_drop => try self.parseDrop(),
             .kw_alter => try self.parseAlter(),
             .kw_begin => .{ .transaction = try self.parseBegin() },
-            .kw_commit => .{ .transaction = self.parseCommit() },
+            .kw_commit => .{ .transaction = try self.parseCommit() },
             .kw_rollback => .{ .transaction = try self.parseRollback() },
             .kw_savepoint => .{ .transaction = try self.parseSavepoint() },
             .kw_release => .{ .transaction = try self.parseRelease() },
@@ -953,7 +955,7 @@ pub const Parser = struct {
             const characteristics = try self.parseCharacteristics();
             return .{ .transaction = .{ .begin = .{ .characteristics = characteristics } } };
         }
-        if (self.checkWord("END")) return .{ .transaction = self.parseCommit() };
+        if (self.checkWord("END")) return .{ .transaction = try self.parseCommit() };
         if (self.checkWord("ABORT")) return .{ .transaction = try self.parseRollback() };
         if (self.matchWord("DISCARD")) {
             if (self.match(.kw_all)) return .{ .discard = .all };
@@ -3512,6 +3514,8 @@ pub const Parser = struct {
             } else {
                 modifier = try self.parseTypeModifier(data_type);
             }
+        } else if (data_type == .type_interval and !is_domain) {
+            if (try self.parseIntervalRange()) |range| modifier = range;
         } else if (data_type == .type_char and !is_domain) {
             const has_no_length = std.mem.eql(u8, self.nameOf(start), "bpchar");
             modifier.length = if (has_no_length) 0 else 1;
@@ -3882,30 +3886,43 @@ pub const Parser = struct {
         const has_length = self.tokens[self.pos - 1].type == .right_paren;
         if (target.data_type == .type_char and !has_length) target.modifier.length = 0;
         const token = try self.expect(.string_literal);
-        var text = try self.stringText(token);
-        if (target.data_type == .type_interval) text = try self.parseIntervalUnit(token, text);
+        const text = try self.stringText(token);
+        if (target.data_type == .type_interval and target.modifier.precision == 0) {
+            if (try self.parseIntervalRange()) |range| target.modifier = range;
+        }
         const literal = try self.arena.create(ast.Expr, .{ .string_literal = text });
         return self.castTo(literal, target);
     }
 
-    /// The text of an INTERVAL with the unit that can stand after it, as in `INTERVAL '1' DAY`.
-    fn parseIntervalUnit(self: *Parser, token: Token, text: []const u8) Error![]const u8 {
-        const units = [_][]const u8{ "year", "month", "day", "hour", "minute", "second" };
-        const unit = for (units) |unit| {
-            if (self.matchWords(&.{unit})) break unit;
-        } else return text;
-
-        const number = std.mem.trim(u8, text, " ");
-        const digits = std.mem.trimStart(u8, number, "+-");
-        const is_second = std.mem.eql(u8, unit, "second");
-        const allowed = if (is_second) "0123456789." else "0123456789";
-        const is_number = digits.len > 0 and std.mem.findNone(u8, digits, allowed) == null;
-        const has_more = self.check(.left_paren) or self.check(.kw_to);
-        if (!is_number or has_more) {
-            const reason = "INTERVAL with a unit after the text needs a whole number and one unit";
-            return self.refuse(token, not_supported, reason, .{});
+    /// Which units an INTERVAL can have: `YEAR TO MONTH`, `DAY`, or `SECOND(3)`. Null if it does
+    /// not say so.
+    fn parseIntervalRange(self: *Parser) Error!?ast.TypeModifier {
+        const first = self.matchIntervalUnit() orelse return null;
+        var next = self.peek();
+        var last: ?interval_text.Unit = first;
+        if (first != .month and first != .second and self.match(.kw_to)) {
+            next = self.peek();
+            last = self.matchIntervalUnit();
+            if (last == first) last = null;
         }
-        return std.fmt.allocPrint(self.alloc(), "{s} {s}", .{ number, unit });
+        const range = interval_text.Range.of(first, last orelse .millisecond) orelse {
+            try self.addError(next, "expected a smaller unit of the same kind");
+            return error.ParseFailed;
+        };
+        const has_digits = last == .second and self.check(.left_paren);
+        var modifier: ast.TypeModifier = if (has_digits)
+            try self.parseTypeModifier(.type_interval)
+        else
+            .{ .precision = range_only };
+        modifier.length = @as(u16, @bitCast(range));
+        return modifier;
+    }
+
+    fn matchIntervalUnit(self: *Parser) ?interval_text.Unit {
+        const units = [_]interval_text.Unit{ .year, .month, .day, .hour, .minute, .second };
+        return for (units) |unit| {
+            if (self.matchWords(&.{@tagName(unit)})) break unit;
+        } else null;
     }
 
     pub fn castTo(
@@ -4106,7 +4123,14 @@ pub const Parser = struct {
     fn parseReferences(self: *Parser) Error!ast.References {
         var references: ast.References = .{ .table = try self.expectRelation() };
         references.columns = try self.parseColumnNames() orelse &.{};
-        if (self.matchWord("match")) try self.expectWord("simple");
+        if (self.matchWord("match")) {
+            const token = self.peek();
+            if (self.matchWord("partial")) {
+                return self.refuse(token, not_supported, "MATCH PARTIAL not yet implemented", .{});
+            }
+            references.is_full = self.match(.kw_full);
+            if (!references.is_full) try self.expectWord("simple");
+        }
         var has_on_delete = false;
         var has_on_update = false;
         while (self.match(.kw_on)) {
@@ -5934,6 +5958,7 @@ pub const Parser = struct {
         const wanted = kindOfOutputs(parameters) orelse return .{ returns, parameters };
         const is_same = switch (wanted) {
             .value => |own| kind == .value and std.meta.eql(kind.value, own),
+            .row => |own| kind == .row and std.mem.eql(u8, kind.row, own),
             else => kind == .record,
         };
         if (is_same) return .{ .{ .is_set = is_set, .kind = wanted }, parameters };
@@ -5942,6 +5967,7 @@ pub const Parser = struct {
                 self.alloc(),
                 .fromAst(own.data_type, own.modifier),
             ),
+            .row => |own| own,
             else => "record",
         };
         const text = "function result type must be {s} because of OUT parameters";
@@ -5982,7 +6008,10 @@ pub const Parser = struct {
             if (only != null) return .record;
             only = parameter.type;
         }
-        return if (only) |own| .{ .value = own } else null;
+        const own = only orelse return null;
+        // As RETURNS with this type. The function can give the fields in a row, or the row as one.
+        if (own.data_type == .type_composite) return .{ .row = own.modifier.composite.?.name };
+        return .{ .value = own };
     }
 
     fn returnOfOutputs(
@@ -6372,8 +6401,12 @@ pub const Parser = struct {
                 if (!result.is_read_only.?) try self.expectWord("WRITE");
             } else if (self.match(.kw_not)) {
                 try self.expectWord("DEFERRABLE");
-            } else if (!self.matchWord("DEFERRABLE")) return result;
-            // Nothing waits when a transaction begins, so DEFERRABLE changes nothing.
+                result.is_deferrable = false;
+            } else {
+                if (!self.matchWord("DEFERRABLE")) return result;
+                // Nothing waits when a transaction begins. Only SHOW tells of it.
+                result.is_deferrable = true;
+            }
             if (self.match(.comma) and (self.check(.semicolon) or self.check(.eof))) {
                 try self.addError(self.peek(), "expected ISOLATION LEVEL, READ or DEFERRABLE");
                 return error.ParseFailed;
@@ -6398,10 +6431,18 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
-    fn parseCommit(self: *Parser) ast.TransactionStmt {
+    fn parseCommit(self: *Parser) Error!ast.TransactionStmt {
         _ = self.advance();
         self.skipTransactionWord();
-        return .commit;
+        return .{ .commit = .{ .is_chained = try self.parseChain() } };
+    }
+
+    /// AND [NO] CHAIN
+    pub fn parseChain(self: *Parser) Error!bool {
+        if (!self.match(.kw_and)) return false;
+        const is_chained = !self.matchWord("NO");
+        try self.expectWord("CHAIN");
+        return is_chained;
     }
 
     fn parseRollback(self: *Parser) Error!ast.TransactionStmt {
@@ -6411,7 +6452,7 @@ pub const Parser = struct {
             _ = self.match(.kw_savepoint);
             return .{ .rollback = .{ .savepoint = try self.expectIdentifier() } };
         }
-        return .{ .rollback = .{} };
+        return .{ .rollback = .{ .is_chained = try self.parseChain() } };
     }
 
     fn parseSavepoint(self: *Parser) Error!ast.TransactionStmt {

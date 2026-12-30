@@ -1986,7 +1986,7 @@ pub fn evalExpr(
         .null_literal => return .null_value,
         .column_default => return EvalError.UnsupportedExpression, // The engine puts it in.
         .column_ref => |ref| {
-            const found = row.get(ref) orelse return EvalError.ColumnNotFound;
+            const found = row.get(ref) orelse return unknownColumn(&ref);
             return found.dupe(allocator) catch return EvalError.OutOfMemory;
         },
 
@@ -2517,6 +2517,15 @@ fn isComparisonOp(op: ast.BinaryOp) bool {
         => true,
         else => false,
     };
+}
+
+/// The analyzer has looked at the names of a query. Those of an expression in PL/pgSQL come here.
+fn unknownColumn(ref: *const ast.Name) EvalError {
+    const err = EvalError.ColumnNotFound;
+    if (ref.prefix) |table| {
+        return reason.give(err, "42P01", "missing FROM-clause entry for table \"{s}\"", .{table});
+    }
+    return reason.give(err, "42703", "column \"{s}\" does not exist", .{ref.name});
 }
 
 fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {

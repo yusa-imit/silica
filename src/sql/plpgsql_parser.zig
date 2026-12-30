@@ -297,7 +297,7 @@ pub const Reader = struct {
         const own_type = try self.readVariableType();
         const is_not_null = sql.matchWords(&.{ "not", "null" });
         const has_value = sql.matchWord("default") or self.takeAssignment();
-        const initial = if (has_value) try self.readExpression() else null;
+        const initial = if (has_value) try self.readFirstValue() else null;
         if (is_not_null and initial == null) {
             const text = "variable \"{s}\" must have a default value, since it's declared NOT NULL";
             return sql.refuse(token, "22004", text, .{name});
@@ -310,9 +310,26 @@ pub const Reader = struct {
             .is_not_null = is_not_null,
             .initial = initial,
         });
-        // Its first value cannot read it.
         try self.scope.add(self.arena, name, place);
         return place;
+    }
+
+    /// It can read the variables before it, but not itself: `DECLARE total int := total + 1` has
+    /// the `total` of the block around it.
+    fn readFirstValue(self: *Reader) Error!*Sql {
+        const own = self.scope;
+        defer self.scope = own;
+        self.scope = try self.scopeUntilNow();
+        return self.readExpression();
+    }
+
+    /// The names that there are, without those that come later in the block.
+    fn scopeUntilNow(self: *Reader) Error!*Scope {
+        const scope = try self.arena.create(Scope);
+        scope.* = self.scope.*;
+        scope.names = .empty;
+        try scope.names.appendSlice(self.arena, self.scope.names.items);
+        return scope;
     }
 
     fn readVariableType(self: *Reader) Error!tree.VariableType {
@@ -955,11 +972,7 @@ pub const Reader = struct {
     }
 
     fn readFinish(self: *Reader, is_commit: bool) Error!tree.Action {
-        var is_chained = false;
-        if (self.sql.match(.kw_and)) {
-            is_chained = !self.sql.matchWord("no");
-            try self.sql.expectWord("chain");
-        }
+        const is_chained = try self.sql.parseChain();
         try self.endStatement();
         return .{ .finish = .{ .is_commit = is_commit, .is_chained = is_chained } };
     }
@@ -1054,7 +1067,9 @@ pub const Reader = struct {
     /// `[(name type, ...)] FOR query;`
     fn declareCursor(self: *Reader, name: []const u8, kind: CursorKind) Error!u32 {
         const sql = &self.sql;
+        const around = try self.scopeUntilNow();
         const outer = try self.openScope(.block, name);
+        self.scope.outer = around;
         var parameters: std.ArrayList(u32) = .empty;
         if (sql.match(.left_paren)) while (true) {
             const own_name = try sql.expectIdentifier();

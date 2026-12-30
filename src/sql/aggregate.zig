@@ -401,6 +401,7 @@ const Points = struct {
 
     /// A number that stands for itself, for a variance. The last bit is that of PostgreSQL.
     fn addOne(self: *Points, x: f64) void {
+        if (!std.math.isFinite(x)) self.squares_x = std.math.nan(f64);
         self.count += 1;
         self.sum_x += x;
         if (self.count == 1) return;
@@ -409,6 +410,11 @@ const Points = struct {
     }
 
     fn add(self: *Points, y: f64, x: f64) void {
+        // An infinite number has no distance to the others, and one that is none has no place.
+        const nan = std.math.nan(f64);
+        if (!std.math.isFinite(x)) self.squares_x = nan;
+        if (!std.math.isFinite(y)) self.squares_y = nan;
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) self.products = nan;
         self.count += 1;
         self.sum_x += x;
         self.sum_y += y;

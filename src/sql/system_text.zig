@@ -368,7 +368,7 @@ pub fn writeConstraint(
             try writeTable(out, snapshot, key.parent);
             try out.writeAll("(");
             try writeNames(out, key.parent_columns);
-            try out.writeAll(")");
+            try out.writeAll(if (key.is_full) ") MATCH FULL" else ")");
             try writeAction(out, " ON UPDATE ", key.on_update);
             try writeAction(out, " ON DELETE ", key.on_delete);
             if (key.cleared_columns.len > 0) {

@@ -288,11 +288,13 @@ fn kindOf(function: *const StoredFunction) ast.RoutineKind {
 
 fn hasSameResult(old: *const StoredFunction, new: *const StoredFunction) bool {
     if (old.result.is_set != new.result.is_set) return false;
-    if (old.outputs.len != new.outputs.len) return false;
-    for (old.outputs, new.outputs) |*from, *to| {
+    // The only output of a function is its result, and its name does not matter, as in PostgreSQL.
+    const are_rows = new.is_procedure or old.outputs.len > 1 or new.outputs.len > 1;
+    if (are_rows and old.outputs.len != new.outputs.len) return false;
+    if (are_rows) for (old.outputs, new.outputs) |*from, *to| {
         const is_same = std.mem.eql(u8, from.name, to.name) and std.meta.eql(from.type, to.type);
         if (!is_same) return false;
-    }
+    };
     return switch (new.result.kind) {
         .value => |target| old.result.kind == .value and
             std.meta.eql(old.result.kind.value, target),

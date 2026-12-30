@@ -129,8 +129,8 @@ const Portal = struct {
 const SimpleQuery = struct {
     text: []const u8,
     statements: StatementIterator,
-    /// Whether they are one transaction.
-    is_block: bool,
+    /// Whether there are several. Those up to a COMMIT are one transaction then.
+    has_several: bool,
     /// How many have begun.
     count: usize = 0,
 };
@@ -177,6 +177,53 @@ const Command = enum {
         return switch (self) {
             .begin, .start, .commit, .rollback => true,
             else => false,
+        };
+    }
+
+    fn begins(self: Command) bool {
+        return self == .begin or self == .start;
+    }
+
+    /// What BEGIN says about the transaction, such as `READ ONLY`.
+    fn modesOf(sql: []const u8) []const u8 {
+        var tokenizer: Tokenizer = .init(sql);
+        _ = tokenizer.next();
+        while (true) {
+            const token = tokenizer.next();
+            switch (token.type) {
+                .kw_transaction, .kw_deferred, .kw_immediate, .kw_exclusive => continue,
+                .eof, .semicolon => return "",
+                else => if (!isWord(sql, token, "WORK")) return sql[token.start..],
+            }
+        }
+    }
+
+    /// The words of a statement that needs a transaction of the client, or null for another one.
+    fn ofBlock(self: Command, sql: []const u8) ?[]const u8 {
+        if (self.isChained(sql)) {
+            return if (self == .commit) "COMMIT AND CHAIN" else "ROLLBACK AND CHAIN";
+        }
+        var tokenizer: Tokenizer = .init(sql);
+        const first = tokenizer.next();
+        if (self == .savepoint) {
+            return if (first.type == .kw_release) "RELEASE SAVEPOINT" else "SAVEPOINT";
+        }
+        if (self != .rollback) return null;
+        while (true) switch (tokenizer.next().type) {
+            .kw_to => return "ROLLBACK TO SAVEPOINT",
+            .eof => return null,
+            else => {},
+        };
+    }
+
+    /// Whether it is a COMMIT or ROLLBACK with AND CHAIN, which begins the next transaction.
+    fn isChained(self: Command, sql: []const u8) bool {
+        if (self != .commit and self != .rollback) return false;
+        var tokenizer: Tokenizer = .init(sql);
+        while (true) switch (tokenizer.next().type) {
+            .kw_and => return isWord(sql, tokenizer.next(), "CHAIN"),
+            .eof => return false,
+            else => {},
         };
     }
 
@@ -456,7 +503,7 @@ pub const Connection = struct {
     /// Runs the statements of a Query message.
     ///
     /// Several statements in one message are one transaction, as in PostgreSQL: the first one that
-    /// fails undoes the others. A message that begins or ends a transaction itself is left alone.
+    /// fails undoes the others. COMMIT and ROLLBACK end it, and BEGIN makes it one of the client.
     /// The unnamed statement of the extended protocol is gone after it.
     pub fn handleSimpleQuery(self: *Connection, message: wire.Query, writer: *Writer) !void {
         self.db.noteQuery(message.query);
@@ -466,7 +513,7 @@ pub const Connection = struct {
         var query: SimpleQuery = .{
             .text = message.query,
             .statements = .init(message.query),
-            .is_block = self.db.current_txn == null and isTransactionBlock(message.query),
+            .has_several = hasSeveral(message.query),
         };
         try self.runQuery(&query, writer);
     }
@@ -488,7 +535,7 @@ pub const Connection = struct {
         try self.checkEnded(err);
         try self.writeNotices(writer);
         const why = self.takeDetail(); // The next statement forgets it.
-        if (query.is_block) self.rollBackOpenTransaction() else self.abortTransaction();
+        self.abortTransaction();
         try writeFailure(writer, why.failure(err), query.text, self.statement_start);
         try self.writeReady(writer);
     }
@@ -658,6 +705,15 @@ pub const Connection = struct {
         try self.runWithoutAnswer("COMMIT");
     }
 
+    /// COMMIT of an aborted transaction takes it back.
+    fn commitAborted(self: *Connection, sql: []const u8) !void {
+        assert(self.is_aborted);
+        const command: Command = .commit;
+        if (!command.isChained(sql)) return self.rollBackOpenTransaction();
+        try self.runWithoutAnswer("ROLLBACK AND CHAIN");
+        self.is_aborted = false;
+    }
+
     fn runWithoutAnswer(self: *Connection, sql: []const u8) !void {
         var result = try self.db.execSQL(sql);
         result.close(self.allocator);
@@ -702,31 +758,28 @@ pub const Connection = struct {
 
     // ── The simple protocol ──
 
-    /// Whether the text has more than one statement and none that begins or ends a transaction.
-    fn isTransactionBlock(query: []const u8) bool {
+    fn hasSeveral(query: []const u8) bool {
         var statements: StatementIterator = .init(query);
-        var count: usize = 0;
-        while (statements.next() orelse statements.last()) |sql| {
-            const command: Command = .of(sql);
-            if (command.beginsOrEnds() or command == .savepoint) return false;
-            count += 1;
-        }
-        return count > 1;
+        for (0..2) |_| _ = statements.next() orelse statements.last() orelse return false;
+        return true;
     }
 
     /// Run the statements of a simple query up to the first one that fails, or that needs data.
     fn runSimpleQuery(self: *Connection, query: *SimpleQuery, writer: *Writer) !void {
-        if (query.is_block and query.count == 0) try self.runWithoutAnswer("BEGIN");
         while (query.statements.next() orelse query.statements.last()) |sql| {
             query.count += 1;
             self.statement_start = silica.failure.positionOf(query.text, sql).?;
             if (silica.copy.clientDirection(self.allocator, sql) == .from) {
                 try self.checkAborted(.copy);
+                if (query.has_several) try self.beginImplicit();
                 return self.startCopy(sql, query, writer);
+            }
+            if (query.has_several and !self.commandOf(sql).beginsOrEnds()) {
+                try self.beginImplicit();
             }
             try self.runSimpleStatement(sql, writer);
         }
-        if (query.is_block) try self.runWithoutAnswer("COMMIT");
+        try self.endImplicit();
         if (query.count == 0) try (wire.EmptyQueryResponse{}).write(writer);
     }
 
@@ -734,8 +787,13 @@ pub const Connection = struct {
         const command = self.commandOf(sql);
         try self.checkAborted(command);
         if (command == .commit and self.is_aborted) {
-            self.rollBackOpenTransaction();
+            try self.commitAborted(sql);
             return Command.rollback.writeTag(writer, 0, "");
+        }
+        try self.checkInBlock(command, sql);
+        if (command.begins() and self.is_implicit) {
+            try self.adoptImplicit(sql);
+            return command.writeTag(writer, 0, "");
         }
         if (command == .raft) return self.runRaft(sql, writer);
         if (silica.copy.clientDirection(self.allocator, sql) == .to) {
@@ -749,6 +807,7 @@ pub const Connection = struct {
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
         self.endAborted(command);
+        try self.noteImplicitEnd();
         if (command == .deallocate or command == .discard) try self.dropForgotten();
 
         var row_count: u64 = 0;
@@ -1186,11 +1245,42 @@ pub const Connection = struct {
         try Command.copy.writeTag(writer, count, "");
     }
 
-    /// The statements up to the next Sync are one transaction.
+    /// The statements up to the next Sync, or of one Query message, are one transaction.
     fn beginImplicit(self: *Connection) !void {
         if (self.db.current_txn != null) return;
         try self.runWithoutAnswer("BEGIN");
         self.is_implicit = true;
+    }
+
+    /// BEGIN behind other statements. Their transaction is the one of the client from now on.
+    fn adoptImplicit(self: *Connection, sql: []const u8) !void {
+        const modes = Command.modesOf(sql);
+        if (modes.len > 0) {
+            const text = try std.mem.concat(self.allocator, u8, &.{ "SET TRANSACTION ", modes });
+            defer self.allocator.free(text);
+            try self.runWithoutAnswer(text);
+        }
+        self.db.current_txn.?.is_open_ended = false;
+        self.is_implicit = false;
+    }
+
+    /// COMMIT and ROLLBACK end the transaction of the statements before them too.
+    fn noteImplicitEnd(self: *Connection) !void {
+        if (!self.is_implicit or self.db.current_txn != null) return;
+        self.is_implicit = false;
+        try silica.notice.warn(self.db, "25P01", "there is no transaction in progress", .{});
+    }
+
+    /// Whether the client has begun the transaction that is open.
+    fn isInBlock(self: *const Connection) bool {
+        return self.db.current_txn != null and !self.is_implicit;
+    }
+
+    fn checkInBlock(self: *Connection, command: Command, sql: []const u8) !void {
+        if (self.isInBlock()) return;
+        const words = command.ofBlock(sql) orelse return;
+        const text = "{s} can only be used in transaction blocks";
+        return self.db.refuse("25P01", "", text, .{words});
     }
 
     fn runPortal(self: *Connection, portal: *Portal) !Portal.Outcome {
@@ -1201,16 +1291,15 @@ pub const Connection = struct {
         const command: Command = if (is_commit_of_nothing) .rollback else given;
         const nothing: Portal.Outcome = .nothing(command);
         if (is_commit_of_nothing) {
-            self.rollBackOpenTransaction();
+            try self.commitAborted(portal.query);
             return nothing;
         }
-        if ((command == .begin or command == .start) and self.is_implicit) {
-            // The transaction that is open becomes the one of the client.
-            self.is_implicit = false;
+        try self.checkInBlock(command, portal.query);
+        if (command.begins() and self.is_implicit) {
+            try self.adoptImplicit(portal.query);
             return nothing;
         }
-        const is_in_block = self.db.current_txn != null and !self.is_implicit;
-        if (command == .savepoint and !is_in_block) return error.NoActiveTransaction;
+        const is_in_block = self.isInBlock();
         if (command == .discard) {
             if (is_in_block) return error.TransactionInProgress;
             try self.endImplicit();
@@ -1230,7 +1319,7 @@ pub const Connection = struct {
         var prepared: ?silica.engine.PreparedStatement = null;
         defer if (prepared) |*statement| statement.close();
         const outcome = self.runBound(portal, &prepared);
-        if (self.db.current_txn == null) self.is_implicit = false; // COMMIT ends either kind.
+        try self.noteImplicitEnd();
         var result = try outcome;
         defer result.close(self.allocator);
         if (command == .deallocate or command == .discard) try self.dropForgotten();

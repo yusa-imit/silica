@@ -15,6 +15,7 @@ const EngineError = @import("engine.zig").EngineError;
 const Expr = ast.Expr;
 const rewrite = @import("rewrite.zig");
 const stored_text = @import("stored_text.zig");
+const text_style = @import("text_style.zig");
 const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
 const TypeChange = @import("type_change.zig").TypeChange;
@@ -157,6 +158,8 @@ const Finder = struct {
             return if (err == error.OutOfMemory) error.OutOfMemory; // It was no value before.
         };
         const new = try self.how.value(self.arena, target, old);
+        const fixed: text_style.Fixed = .begin();
+        defer fixed.end();
         const new_text = try cast.format(self.arena, new);
         try self.found.append(self.arena, .{ .old = text, .new = new_text });
     }

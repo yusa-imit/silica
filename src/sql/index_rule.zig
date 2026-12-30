@@ -396,7 +396,7 @@ fn checkedExpr(
         db.detail.explain("{s}() is not.", .{name});
         return err;
     }
-    if (try stored_time.changesWithZone(db, arena, table, sql, typed.type)) {
+    if (try stored_time.changesWithSession(db, arena, table, sql, typed.type)) {
         const err = db.refuse("42P17", "", changing_text, .{use.name()});
         db.detail.explain(stored_time.why_changing, .{});
         db.detail.suggest(stored_time.how_to_fix, .{});

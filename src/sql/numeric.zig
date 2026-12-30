@@ -26,9 +26,6 @@ pub const stored_digits_max = digits_before_point_max + scale_max;
 /// The digits that a type can name, and the decimals of a quotient.
 pub const precision_max = 1000;
 
-/// How far `round` goes in both directions.
-const places_max = 2000;
-
 pub const Numeric = struct {
     /// The digits of a short number, which has the value `digits / 10 ^ scale`, or where a long one
     /// has its own.
@@ -959,8 +956,10 @@ pub fn rounded(
     rounding: Rounding,
 ) RangeError!Numeric {
     if (!numeric.isFinite()) return numeric;
-    const kept: i32 = @intCast(std.math.clamp(places, -places_max, places_max));
+    // Further to the left, there is no digit left.
+    const kept: i32 = @intCast(std.math.clamp(places, -digits_before_point_max - 1, scale_max));
     if (kept == numeric.scale) return numeric.dupe(gpa);
+    if (kept < 0 and -kept > digitsBeforePoint(numeric)) return .of(0, 0);
     const zeros: u32 = @intCast(@max(-kept, 0));
     const scale: u32 = @intCast(@max(kept, 0));
     const surplus = @as(i32, numeric.scale) - kept;

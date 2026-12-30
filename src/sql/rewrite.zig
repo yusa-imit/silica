@@ -4,13 +4,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const Composite = @import("composite.zig").Composite;
 const Domain = @import("domain.zig").Domain;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const Expr = ast.Expr;
 
 /// Types that somebody has made have no expressions of the statement.
 fn isOwnType(comptime T: type) bool {
-    return T == *const Enumeration or T == *const Domain;
+    return T == *const Enumeration or T == *const Domain or T == *const Composite;
 }
 
 /// A copy of `value` in `arena` with the answer of `mapper` in the place of every expression.
