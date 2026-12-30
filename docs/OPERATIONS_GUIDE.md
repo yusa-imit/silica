@@ -35,6 +35,9 @@ silica --version
 `ReleaseSafe` ends the program where it has a mistake, and `ReleaseFast` would go on with wrong data. The releases are
 built that way too.
 
+Such a build takes about 5 GB of memory for each program, and builds as many of them at a time as there is memory for.
+With less than 6 GB, it says so and stops. `--maxrss 6GiB` lets it go on, into the swap space.
+
 It is tested on Linux. On macOS and Windows, CI only checks that it builds.
 
 ## A Server That Starts by Itself
