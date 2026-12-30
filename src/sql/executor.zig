@@ -1395,6 +1395,21 @@ pub const SubqueryEvaluator = struct {
         return self.eval_contains_fn(self.ptr, allocator, stmt, row, needle);
     }
 
+    /// The value for a parameter or a result of this type. A text is the name of a table for a
+    /// `regclass`.
+    pub fn convert(
+        self: *const SubqueryEvaluator,
+        allocator: Allocator,
+        value: Value,
+        target: cast.Target,
+    ) EvalError!Value {
+        const db: *@import("engine.zig").Database = @ptrCast(@alignCast(self.ptr));
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const own = try system_function.withNumbers(db, arena.allocator(), value, target);
+        return cast.cast(allocator, own, target, .assignment);
+    }
+
     /// The values of the only column of a query, for ARRAY(query).
     pub fn evalArray(
         self: *const SubqueryEvaluator,

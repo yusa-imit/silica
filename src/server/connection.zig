@@ -1122,7 +1122,8 @@ pub const Connection = struct {
                 const cursor = self.db.cursors.find(name) orelse return error.PortalNotFound;
                 const formats = try arena.allocator().alloc(Format, cursor.columns.len);
                 @memset(formats, if (cursor.is_binary) .binary else .text);
-                break :blk .{ @as(?[]const Column, cursor.columns), @as([]const Format, formats) };
+                const shown = try cursor.columnsFor(arena.allocator());
+                break :blk .{ @as(?[]const Column, shown), @as([]const Format, formats) };
             },
             else => return error.InvalidMessage,
         };

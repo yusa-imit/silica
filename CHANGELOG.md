@@ -415,6 +415,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- A value of type REGCLASS, REGTYPE and the like was its number, such as `1259`, and not its name in a whole row
+  (`to_jsonb(t)`, `SELECT t FROM t`), in a text column that a query fills, and in all that a function does with it, such
+  as `RAISE NOTICE '%', rel`. A name as text for a parameter, a variable or a DEFAULT of such a type was an error.
+- `WITH x AS (INSERT INTO t ... RETURNING rel) SELECT rel FROM x`, with `rel` of type REGCLASS, ended the whole server.
+- `TG_RELID` in a trigger function was an unknown column.
 - `1 + ANY (ARRAY[1])`, `'x' || ANY (...)` and `document @> ANY (...)` ended the whole server. The first two are errors,
   as in PostgreSQL, and the last one works.
 - The error for a wrong regular expression says what is wrong with it, in the words of PostgreSQL:

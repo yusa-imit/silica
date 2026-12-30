@@ -796,3 +796,27 @@ test "what is wrong with a pattern" {
 test "the regular expression of a pattern of SIMILAR TO" {
     try expectAnswers("similar_escape");
 }
+
+test "the names of objects for a parameter, a variable and a trigger" {
+    try expectAnswers("object_name_call");
+}
+
+test "the names of objects in RETURNING, in rows and in what WITH changes" {
+    try expectAnswers("object_name_row");
+}
+
+test "the names of objects in the results of functions" {
+    try expectAnswers("object_name_result");
+}
+
+test "the names of objects in PL/pgSQL and in cursors" {
+    try expectAnswers("object_name_body");
+}
+
+test "the names of objects in JSON, texts, arrays and window functions" {
+    try expectAnswers("object_name_place");
+}
+
+test "the names of objects in columns with a DEFAULT, a CHECK or another type" {
+    try expectAnswers("object_name_column");
+}

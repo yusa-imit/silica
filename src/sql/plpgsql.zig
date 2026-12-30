@@ -46,9 +46,11 @@ const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
 const sql_function = @import("sql_function.zig");
+const object_names = @import("object_names.zig");
 const stored_function = @import("stored_function.zig");
 const Language = stored_function.Language;
 const StoredFunction = stored_function.StoredFunction;
+const system_function = @import("system_function.zig");
 const system_types = @import("system_types.zig");
 const tree = @import("plpgsql_tree.zig");
 const trigger_mod = @import("trigger.zig");
@@ -74,6 +76,7 @@ const TriggerVariable = enum {
     tg_table_name,
     tg_relname,
     tg_table_schema,
+    tg_relid,
     tg_nargs,
     tg_argv,
 
@@ -81,6 +84,7 @@ const TriggerVariable = enum {
         return switch (self) {
             .new, .old => .record,
             .tg_nargs => .{ .plain = .fromAst(.type_integer, .{}) },
+            .tg_relid => .{ .plain = system_function.objectTarget(.oid) },
             .tg_argv => .{ .plain = .{
                 .column_type = .array,
                 .modifier = .{ .element = .text },
@@ -636,13 +640,15 @@ pub fn fire(
 /// A value of an expression as one of a variable, a parameter or a result. As in PostgreSQL, a
 /// type without a CAST to the other one goes through its text.
 pub fn convert(db: *Database, gpa: Allocator, value: Value, target: Target) EngineError!Value {
+    const given = system_function.withNumbers(db, gpa, value, target) catch |err|
+        return engine.evalError(err);
     const own = value: {
-        if (cast.cast(gpa, value, target, .assignment)) |own| break :value own else |err| {
-            if (err != error.TypeError) return convertError(db, gpa, value, target, err);
+        if (cast.cast(gpa, given, target, .assignment)) |own| break :value own else |err| {
+            if (err != error.TypeError) return convertError(db, gpa, given, target, err);
         }
-        const text: Value = .{ .text = try cast.format(gpa, value) };
+        const text: Value = .{ .text = try cast.format(gpa, given) };
         break :value cast.cast(gpa, text, target, .assignment) catch |err|
-            return convertError(db, gpa, value, target, err);
+            return convertError(db, gpa, given, target, err);
     };
     if (target.modifier.domain) |domain| {
         const domain_type = @import("domain_type.zig");
@@ -900,6 +906,11 @@ const Run = struct {
                 .tg_nargs => {
                     const count: i64 = @intCast(own.arguments.len);
                     self.slots[place] = .{ .plain = .{ .integer = count } };
+                    continue;
+                },
+                .tg_relid => {
+                    const number = try self.db.numberOfTable(event.table);
+                    self.slots[place] = .{ .plain = .{ .integer = number } };
                     continue;
                 },
                 .tg_argv => {
@@ -1176,8 +1187,9 @@ const Run = struct {
                 return self.block(own, statement.label);
             },
             .assign => |*assignment| {
-                const value = try self.eval(assignment.value);
-                try self.assign(&assignment.place, value);
+                const place = &assignment.place;
+                const value = try self.evalFor(assignment.value, self.typeOfPlace(place));
+                try self.assign(place, value);
             },
             .choose => |*choice| {
                 for (choice.branches) |*branch| {
@@ -1241,7 +1253,7 @@ const Run = struct {
         const own = sql orelse {
             return rows.add(scratch, .next, try self.outputValues(scratch), .any);
         };
-        const value = try self.eval(own);
+        const value = try self.evalFor(own, self.resultType());
         if (!self.function.?.givesRows()) {
             return rows.add(scratch, .next, &.{try self.plainOf(value)}, .any);
         }
@@ -1264,7 +1276,7 @@ const Run = struct {
         // SAFETY: the parser takes it only in a function that gives a set.
         const rows = self.rows.?;
         const scratch = self.scratch.allocator();
-        const found = try self.query(own, true, scratch);
+        const found = try self.query(own, .{ .has_columns = true }, scratch);
         self.setFound(found.count);
         if (rows.columns != null and found.rows.len == 0) {
             const nothing = try scratch.alloc(Value, found.columns.len);
@@ -1278,7 +1290,7 @@ const Run = struct {
 
     fn give(self: *Run, sql: ?*tree.Sql) EngineError!Next {
         self.has_result = true;
-        const value = try self.eval(sql orelse return .done);
+        const value = try self.evalFor(sql orelse return .done, self.resultType());
         if (self.compiled.given.trigger != null) {
             const record = try self.recordOf(value);
             const values = try self.gpa.alloc(Value, record.values.len);
@@ -1315,7 +1327,7 @@ const Run = struct {
             });
             const initial = variable.initial orelse continue;
             _ = self.scratch.reset(.retain_capacity);
-            try self.store(place, try self.eval(initial));
+            try self.store(place, try self.evalFor(initial, self.typeOf(place)));
         }
         return self.statements(own.statements);
     }
@@ -1475,12 +1487,9 @@ const Run = struct {
     }
 
     fn textOf(self: *Run, sql: *tree.Sql, gpa: Allocator) EngineError![]const u8 {
-        return switch (try self.eval(sql)) {
+        return switch (try self.evalFor(sql, .{ .column_type = .text })) {
             .plain => |value| if (value == .null_value) "<NULL>" else sentText(gpa, value),
-            .record => |record| if (record.isNull())
-                "<NULL>"
-            else
-                record_mod.format(gpa, .{ .values = record.values }),
+            .record => unreachable, // SAFETY: a text of it is a plain value.
         };
     }
 
@@ -1568,10 +1577,13 @@ const Run = struct {
                 // loop can change the tables.
                 var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
                 defer arena.deinit();
-                const has_columns = self.needsColumns(of.places);
+                const wanted: inside.Wanted = .{
+                    .has_columns = self.needsColumns(of.places),
+                    .shown = try self.shownFor(of.places),
+                };
                 // PostgreSQL has a cursor without a name for it.
                 self.db.cursors.last_unnamed +%= 1;
-                const rows = try self.query(&of.query, has_columns, arena.allocator());
+                const rows = try self.query(&of.query, wanted, arena.allocator());
                 for (rows.rows) |row| {
                     try self.giveRow(of.places, rows.columns, row);
                     if (after(try self.statements(own.statements), label)) |next| {
@@ -1941,7 +1953,14 @@ const Run = struct {
         }
         for (places, 0..) |*place, i| {
             const values = row orelse &.{};
-            const value: Value = if (i < values.len) values[i] else .null_value;
+            var value: Value = if (i < values.len) values[i] else .null_value;
+            const target = self.typeOfPlace(place);
+            // A row of a cursor has the numbers of objects.
+            if (i < columns.len and target != null and target.?.isText()) {
+                const scratch = self.scratch.allocator();
+                value = object_names.shown(self.db, scratch, value, &columns[i]) catch |err|
+                    return engine.evalError(err);
+            }
             try self.assign(place, .{ .plain = value });
         }
     }
@@ -2021,7 +2040,7 @@ const Run = struct {
         };
         const expr = try rewrite.map(gpa, &values, *const ast.Expr, found.code.expr);
         const columns = [_]ast.ResultColumn{.{ .expr = .{ .value = expr } }};
-        _ = try self.db.planOf(&arena, .{ .select = .{ .columns = &columns } }, &.{});
+        _ = try self.db.planOf(&arena, .{ .select = .{ .columns = &columns } }, &.{}, .none);
     }
 
     fn valuesOf(self: *Run, found: *const Found) Allocator.Error![]Value {
@@ -2056,6 +2075,77 @@ const Run = struct {
         }
     }
 
+    /// The type of a variable. Null for a record.
+    fn typeOf(self: *const Run, variable: u32) ?Target {
+        const known = self.compiled.known[variable];
+        return if (known == .plain) known.plain else null;
+    }
+
+    /// The type of a variable, of a field of a record or of an element. Null if it is not known.
+    fn typeOfPlace(self: *const Run, place: *const tree.Place) ?Target {
+        if (place.steps.len == 0) return self.typeOf(place.variable);
+        if (place.steps.len > 1) return null;
+        switch (place.steps[0]) {
+            .subscripts => {
+                const list = self.typeOf(place.variable) orelse return null;
+                return if (list.column_type == .array) list.element() else null;
+            },
+            .field => |name| {
+                const slot = &self.slots[place.variable];
+                const known = self.compiled.known[place.variable];
+                const has_shape = slot.* == .record and slot.record.shape > 0;
+                const columns = if (has_shape)
+                    self.compiled.shapes.items[slot.record.shape]
+                else if (known == .record)
+                    known.record orelse return null
+                else
+                    return null;
+                return for (columns) |*column| {
+                    if (std.ascii.eqlIgnoreCase(column.name, name)) break column.type;
+                } else null;
+            },
+        }
+    }
+
+    /// The type of the values that the function gives. Null if it gives rows or nothing.
+    fn resultType(self: *const Run) ?Target {
+        const function = self.function orelse return null;
+        return if (function.result.kind == .value) function.result.kind.value else null;
+    }
+
+    /// As `eval`, for a place of a type. It gets the name of an object if it is for no numbers.
+    fn evalFor(self: *Run, sql: *const tree.Sql, target: ?Target) EngineError!Slot {
+        const value = try self.eval(sql);
+        const wanted = target orelse return value;
+        const inner = if (wanted.column_type == .array) wanted.element() else wanted;
+        if (inner.column_type == .integer) return value;
+        const plain = switch (value) {
+            .plain => |plain| plain,
+            .record => |record| return if (wanted.isText()) self.shownRow(record) else value,
+        };
+        const name = (try self.ready(sql)).text_function orelse return value;
+        const function = system_function.find(name).?; // SAFETY: `textFunction` has its name.
+        const scratch = self.scratch.allocator();
+        const text = system_function.run(self.db, scratch, function, &.{plain}) catch |err|
+            return engine.evalError(err);
+        return .{ .plain = text };
+    }
+
+    /// A record as a value, with the names of the objects in it.
+    fn shownRow(self: *Run, record: Record) EngineError!Slot {
+        const plain = try self.plainOf(.{ .record = record });
+        if (plain == .null_value) return .{ .plain = plain };
+        const scratch = self.scratch.allocator();
+        const column: typing.Column = .{
+            .name = "",
+            .type = .{ .column_type = .record },
+            .fields = self.compiled.shapes.items[record.shape],
+        };
+        const own = object_names.shown(self.db, scratch, plain, &column) catch |err|
+            return engine.evalError(err);
+        return .{ .plain = own };
+    }
+
     fn plainValue(self: *Run, sql: *const tree.Sql) EngineError!Value {
         return self.plainOf(try self.eval(sql));
     }
@@ -2085,7 +2175,7 @@ const Run = struct {
     fn query(
         self: *Run,
         own: *const tree.Query,
-        has_columns: bool,
+        wanted: inside.Wanted,
         gpa: Allocator,
     ) EngineError!inside.Rows {
         const stmt = switch (own.*) {
@@ -2102,7 +2192,7 @@ const Run = struct {
                 };
             },
         };
-        const rows = try self.readInto(gpa, stmt, .{ .has_columns = has_columns });
+        const rows = try self.readInto(gpa, stmt, wanted);
         self.sql = "";
         return rows;
     }
@@ -2159,7 +2249,7 @@ const Run = struct {
             self.sql = "";
             return failed;
         }
-        const rows = try self.read(stmt, self.wantedFor(stmt, into));
+        const rows = try self.read(stmt, try self.wantedFor(stmt, into));
         self.sql = "";
         self.setFound(rows.count);
         if (into) |own| try self.takeRow(own, &rows, stmt != .select);
@@ -2244,12 +2334,36 @@ const Run = struct {
     }
 
     /// INTO needs only the first row of a query, and the second one to know that it is there.
-    fn wantedFor(self: *const Run, stmt: ast.Stmt, into: ?*const tree.Into) inside.Wanted {
+    fn wantedFor(
+        self: *Run,
+        stmt: ast.Stmt,
+        into: ?*const tree.Into,
+    ) Allocator.Error!inside.Wanted {
         const own = into orelse return .{};
         return .{
             .rows_max = if (stmt != .select) null else if (own.is_strict) 2 else 1,
             .has_columns = self.needsColumns(own.places),
+            .shown = try self.shownFor(own.places),
         };
+    }
+
+    /// Which columns of a row get the name of an object. A variable for a number wants the number.
+    fn shownFor(self: *Run, places: []const tree.Place) Allocator.Error!typing.Shown {
+        const scratch = self.scratch.allocator();
+        const first = self.compiled.known[places[0].variable];
+        if (places.len == 1 and places[0].steps.len == 0 and first == .record) {
+            const columns = first.record orelse return .none;
+            const some = try scratch.alloc(bool, columns.len);
+            for (some, columns) |*to, *column| to.* = column.type.isText();
+            return .{ .some = some };
+        }
+        const some = try scratch.alloc(bool, places.len);
+        for (some, places) |*to, *place| {
+            const target = self.typeOfPlace(place);
+            // A text of the statement that made a record has no type.
+            to.* = target != null and (target.?.isText() or target.?.column_type == .untyped);
+        }
+        return .{ .some = some };
     }
 
     fn takeRow(
@@ -2457,7 +2571,7 @@ const Run = struct {
         };
         self.sql = text.sql;
         if (stmt == .call) return self.callDynamic(&stmt.call, into);
-        const rows = try self.read(stmt, self.wantedFor(stmt, into));
+        const rows = try self.read(stmt, try self.wantedFor(stmt, into));
         self.sql = "";
         // Unlike other statements, EXECUTE leaves FOUND as it is.
         const own = into orelse return;

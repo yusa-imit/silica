@@ -474,6 +474,7 @@ pub const Analyzer = struct {
             }
         }
         if (call.columns.len > 0) {
+            self.needs_types = true; // As for one in an expression.
             const found = self.schema.findFunction(call.name, call.args.len);
             if (found == .other_arguments or found == .procedure) self.noteWrongCall(.{
                 .is_other_kind = found == .procedure,
@@ -2506,7 +2507,8 @@ pub const Analyzer = struct {
         if (executor.takesArguments(name, count)) |is_fit| {
             if (!is_fit) return self.noteWrongCall(wrong);
         } else switch (self.schema.findFunction(name, count)) {
-            .function => {},
+            // Its result can be a `regclass`, and a client gets the name of the table.
+            .function => self.needs_types = true,
             .other_arguments => return self.noteWrongCall(wrong),
             .procedure => {
                 var other = wrong;

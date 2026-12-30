@@ -178,6 +178,19 @@ pub const Target = struct {
             target.modifier.scale == TypeModifier.vector;
     }
 
+    /// Whether it is an array whose first element has the number 0.
+    pub fn beginsAtZero(target: Target) bool {
+        return target.isVector() or target.column_type == .array and
+            target.modifier.element == .integer and
+            target.modifier.scale == TypeModifier.from_zero;
+    }
+
+    /// Whether it is a text of some kind, or an array of them.
+    pub fn isText(target: Target) bool {
+        const inner = if (target.column_type == .array) target.element() else target;
+        return inner.column_type == .text or inner.column_type == .citext;
+    }
+
     pub fn isName(target: Target) bool {
         return target.column_type == .text and target.modifier.precision == TypeModifier.name;
     }
@@ -1815,7 +1828,6 @@ pub fn variableToExpr(
     target: Target,
 ) error{OutOfMemory}!ast.Expr {
     const type_name = target.withoutDomain().toAst() orelse return toExpr(arena, value);
-    if (type_name.data_type == .type_object) return toExpr(arena, value);
     const own = try arena.create(ast.Expr);
     own.* = switch (value) {
         .integer, .real, .boolean, .blob, .null_value => try toExpr(arena, value),

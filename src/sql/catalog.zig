@@ -299,6 +299,8 @@ pub const TypeModifier = struct {
     /// `int2vector` and `oidvector`, whose first element has the number 0, and whose text has only
     /// spaces between the elements.
     pub const vector = 1;
+    /// An array that a CAST has made of one of these.
+    pub const from_zero = 2;
 
     /// The name of the enumeration, the domain or the composite type stands behind them.
     pub const size = 7;

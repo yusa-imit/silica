@@ -3092,7 +3092,7 @@ EXECUTE FUNCTION set_updated_at();
 - What a BEFORE trigger for each row returns is the row that is written. With NULL, nothing happens to this
   row. What other triggers return does not matter.
 - The function also has `TG_OP` (`'INSERT'` and so on), `TG_TABLE_NAME`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL` and the
-  arguments in `TG_ARGV[0]` to `TG_ARGV[TG_NARGS - 1]`.
+  arguments in `TG_ARGV[0]` to `TG_ARGV[TG_NARGS - 1]`. `TG_RELID::regclass` is the table with its schema.
 - `to_jsonb(NEW)` and `ROW(NEW.*)` take the whole row, for a table that keeps what has changed.
 
 With AS, the body stands in the trigger itself. It has one or more `INSERT`, `UPDATE`, `DELETE`, `MERGE` or
@@ -3928,6 +3928,18 @@ ORDER BY ordinal_position;
 `'users'::regclass` is the number of a table, and shows its name. `regtype`, `regproc`, `regprocedure`,
 `regnamespace` and `regrole` do the same for other things. `to_regclass('users')` and its like give NULL
 and no error if there is no such thing.
+
+These are types for columns, parameters and variables too. JSON and a text column get the name:
+
+```sql
+CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
+CREATE TABLE audited (relation REGCLASS PRIMARY KEY, since DATE DEFAULT CURRENT_DATE);
+INSERT INTO audited (relation) VALUES ('users');
+SELECT relation, relation::oid, to_jsonb(audited) FROM audited;
+```
+
+The number comes from the name here. So it is another one after `ALTER TABLE ... RENAME`, and a REGCLASS that was kept
+before shows its number then.
 
 | Function | What it gives |
 |---|---|

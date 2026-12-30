@@ -23,6 +23,7 @@ const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const overload = @import("overload.zig");
+const object_names = @import("object_names.zig");
 const own_function = @import("own_function.zig");
 const polymorphic = @import("polymorphic.zig");
 const partition_trigger = @import("partition_trigger.zig");
@@ -537,13 +538,17 @@ pub fn call(
 
     const gpa = db.allocator;
     const names = try arena.alloc([]const u8, outputs.len);
-    for (names, procedure.outputs, 1..) |*name, *output, number| {
+    const shown = try arena.dupe(Value, outputs);
+    for (names, shown, procedure.outputs, 1..) |*name, *value, *output, number| {
         name.* = output.name;
         if (name.len == 0) name.* = try std.fmt.allocPrint(arena, "column{d}", .{number});
+        const column: typing.Column = .{ .name = "", .type = output.type };
+        value.* = object_names.shown(db, arena, value.*, &column) catch |err|
+            return engine.evalError(err);
     }
     var table: Database.OwnedTable = try .init(gpa, names);
     errdefer table.deinit();
-    try table.appendValues(outputs);
+    try table.appendValues(shown);
     return table.toResult("CALL");
 }
 

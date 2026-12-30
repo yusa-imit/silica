@@ -90,7 +90,7 @@ pub fn callWith(
         return .null_value;
     }
     defer value.free(gpa);
-    return cast.cast(gpa, value, function.result.kind.value, .assignment);
+    return evaluator.convert(gpa, value, function.result.kind.value);
 }
 
 /// Whether a body is more than a query that can run like a subquery.
@@ -200,7 +200,7 @@ pub fn readArguments(
         if (!operand.isUntyped() and !isAccepted(value, parameter.type.column_type)) {
             return noFunction(io, arena, function, arguments, row, catalog);
         }
-        to.* = try cast.cast(arena, value, parameter.type, .assignment);
+        to.* = try evaluator.convert(arena, value, parameter.type);
         if (parameter.type.modifier.domain) |domain| {
             try evaluator.check_domain_fn(evaluator.ptr, arena, domain, to.*);
         }

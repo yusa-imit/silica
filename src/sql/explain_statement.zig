@@ -44,7 +44,7 @@ pub fn execute(
         .select, .insert, .update, .delete, .merge => {},
         else => return db.refuse("42601", "", "the statement has no plan", .{}),
     }
-    const plan = try db.planOf(arena, inner, &.{});
+    const plan = try db.planOf(arena, inner, &.{}, .all);
     const own: *Explanation = try .create(db, gpa, stmt.options);
     own.shows_tables = countTables(&inner) > 1;
     var times: Times = .{ .planning_ns = nanosecondsSince(db, start) };

@@ -205,7 +205,8 @@ pub fn typedDefault(
     try checkReadsNothing(db, default);
     const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
     try analyze(db, &no_table, default, .default);
-    const expr = typing.shareTypesIn(arena, db.typeSource(), default, &.{}) catch |err|
+    const target: cast.Target = .ofColumn(column);
+    const expr = typing.shareTypesFor(arena, db.typeSource(), default, &.{}, target) catch |err|
         return db.typingError(err);
     // A user's function can do anything, such as add rows. It must not run before there is a row.
     if (rewrite.any(OwnCall{ .db = db }, *const ast.Expr, expr)) {

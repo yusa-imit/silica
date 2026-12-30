@@ -273,7 +273,7 @@ pub fn prepare(
     try db.checkStatement(stmt.stmt.*);
     const given = try gpa.alloc(Target, stmt.types.len);
     for (given, stmt.types) |*to, from| to.* = targetOf(from);
-    const description = try db.describeStatement(arena, stmt.stmt.*, given);
+    const description = try db.describeStatement(arena, stmt.stmt.*, given, .all);
     const parameters = try gpa.dupe(Target, description.parameters);
     for (parameters, 0..) |*parameter, i| {
         if (parameter.modifier.domain == null) parameter.* = typing.withoutLength(parameter.*);
@@ -286,7 +286,7 @@ pub fn prepare(
     }
     if (db.named.get(stmt.name) != null) return exists(db, stmt.name);
     // Now all parameters have a type, and so do the columns that are one of them.
-    const settled = try db.describeStatement(arena, stmt.stmt.*, parameters);
+    const settled = try db.describeStatement(arena, stmt.stmt.*, parameters, .all);
     // The text can go on behind the statement.
     const end = failure.positionOf(text, stmt.query).? + stmt.query.len;
     try db.named.add(db.allocator, &.{
@@ -409,7 +409,7 @@ pub const Execution = struct {
         const known = self.named.columns;
         try db.checkStatement(self.stmt);
         const parameters = self.named.parameters;
-        const description = try db.describeStatement(self.arena, self.stmt, parameters);
+        const description = try db.describeStatement(self.arena, self.stmt, parameters, .all);
         const is_same = if (description.columns) |columns|
             known != null and hasSameColumns(columns, known.?)
         else

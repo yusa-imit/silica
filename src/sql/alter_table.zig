@@ -39,6 +39,7 @@ const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
 const stored_time = @import("stored_time.zig");
+const system_function = @import("system_function.zig");
 const table_rules = @import("table_rules.zig");
 const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
@@ -301,7 +302,7 @@ fn addColumn(
         .index = index,
         .default = try table_rules.checkedDefault(db, arena, definition),
         .generated = if (flags.is_generated)
-            try db.storedExpr(arena, table, &.{}, column.generated_expr)
+            try db.storedValue(arena, table, column, column.generated_expr)
         else
             null,
         .foreign_keys = foreign_keys,
@@ -779,6 +780,12 @@ fn setType(
         const err = db.failAs("42804", EngineError.TypeMismatch, name, text, .{ name, new_type });
         db.detail.suggest("You might need to specify \"USING {s}::{f}\".", .{ name, new_type });
         return err;
+    } else if (system_function.textFunction(old) != null and to.isText()) {
+        // The value of a `regclass` is a number, and its text is the name.
+        const list = if (to.column_type == .array) "[]" else "";
+        const own_name = try column_names.quoted(gpa, name);
+        const sql = try std.fmt.allocPrint(gpa, "{s}::text{s}", .{ own_name, list });
+        using = try usingFor(db, arena, table, column, to, sql);
     }
     if (column.flags.has_default and !cast.isAssignable(old, to)) {
         const text = "default for column \"{s}\" cannot be cast automatically to type {f}";

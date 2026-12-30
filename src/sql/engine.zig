@@ -1897,7 +1897,7 @@ pub const Database = struct {
         try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
-        const plan = try self.planOf(arena, stmt, types);
+        const plan = try self.planOf(arena, stmt, types, .all);
 
         const has_plan = switch (plan.plan_type) {
             .select_query, .insert, .update, .delete, .merge, .call => true,
@@ -2102,7 +2102,7 @@ pub const Database = struct {
                 try self.checkStatement(.{ .select = query.* });
             },
         }
-        return self.describeStatement(arena, stmt, given);
+        return self.describeStatement(arena, stmt, given, .all);
     }
 
     pub fn describeStatement(
@@ -2110,12 +2110,13 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
         given: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!typing.Description {
         const gpa = arena.allocator();
         const parameters = try gpa.alloc(cast.Target, @max(countParameters(&stmt), given.len));
         @memset(parameters, .{ .column_type = .untyped });
         @memcpy(parameters[0..given.len], given);
-        return typing.describe(arena, self.typeSource(), stmt, parameters) catch |err|
+        return typing.describe(arena, self.typeSource(), stmt, parameters, shown) catch |err|
             return self.typingError(err);
     }
 
@@ -5984,10 +5985,10 @@ pub const Database = struct {
         if (writes_rows) for (table.columns, 0..) |column, i| {
             const default_sql = domain_type.defaultOf(&column);
             if (default_sql.len > 0) {
-                defaults[i] = try self.storedExpr(arena, table, &.{}, default_sql);
+                defaults[i] = try self.storedValue(arena, table, &column, default_sql);
             }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
-                const expr = try self.storedExpr(arena, table, &.{}, column.generated_expr);
+                const expr = try self.storedValue(arena, table, &column, column.generated_expr);
                 try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
             }
         };
@@ -6603,6 +6604,21 @@ pub const Database = struct {
         sql: []const u8,
     ) EngineError!*const ast_mod.Expr {
         return self.typedRowExpr(arena, table, row_names, try self.parseStoredExpr(arena, sql));
+    }
+
+    /// As `storedExpr`, for the value that a column gets.
+    pub fn storedValue(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        column: *const ColumnInfo,
+        sql: []const u8,
+    ) EngineError!*const ast_mod.Expr {
+        const expr = try self.parseStoredExpr(arena, sql);
+        const columns = try self.rowColumns(arena.allocator(), table, &.{});
+        const target: cast.Target = .ofColumn(column);
+        return typing.shareTypesFor(arena, self.typeSource(), expr, columns, target) catch |err|
+            return self.typingError(err);
     }
 
     /// See `storedExpr`.
@@ -7711,7 +7727,7 @@ pub const Database = struct {
         const stmt = try self.parseText(&parser);
         defer self.statement = statement;
         try self.checkStatement(stmt);
-        const description = try self.describeStatement(arena, stmt, &.{});
+        const description = try self.describeStatement(arena, stmt, &.{}, .all);
         return description.columns orelse
             self.refuse("0A000", "", "the query of COPY has to give rows", .{});
     }
@@ -8042,7 +8058,8 @@ pub const Database = struct {
             return subqueryError(db.typingError(err));
         const value = db.valueOf(arena.allocator(), typed, &no_columns) catch |err|
             return subqueryError(err);
-        return cast.cast(gpa, value, parameter.type, .assignment);
+        const own = try system_function.withNumbers(db, arena.allocator(), value, parameter.type);
+        return cast.cast(gpa, own, parameter.type, .assignment);
     }
 
     fn sqEvalScalar(
@@ -8519,7 +8536,8 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!ast_mod.Stmt {
-        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt, &.{}), &.{});
+        const needs_types = try self.checkedStatement(stmt, &.{});
+        return self.withSharedTypes(arena, stmt, needs_types, &.{}, .all);
     }
 
     /// What an analyzer has read.
@@ -9142,7 +9160,7 @@ pub const Database = struct {
             else => {},
         }
 
-        const plan = try self.planOf(arena.?, stmt, &.{});
+        const plan = try self.planOf(arena.?, stmt, &.{}, .all);
         if (plan.needsWriting() and scope.access != .write) {
             scope.has_to_write = true;
             return EngineError.ReadOnlyTransaction;
@@ -9294,10 +9312,11 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
         parameters: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!LogicalPlan {
         self.catalog.effects = .{};
         const needs_types = try self.checkedStatement(stmt, parameters);
-        const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
+        const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters, shown);
         var plan = try self.plainPlan(arena, typed);
         try view_plan.expand(self, arena, &plan);
         var optimizer = Optimizer.init(arena);
@@ -9327,6 +9346,7 @@ pub const Database = struct {
         /// Whether a table of the statement can have values of an enum or of a CHAR.
         needs_types: bool,
         parameters: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!ast_mod.Stmt {
         const own = try arena.allocator().dupe(cast.Target, parameters);
         for (own) |*parameter| switch (parameter.column_type) {
@@ -9334,7 +9354,8 @@ pub const Database = struct {
             // What the client sends as a text becomes what it stands beside, such as a label.
             else => parameter.* = .{ .column_type = .untyped },
         };
-        const known: typing.Known = .{ .parameters = own, .declared = parameters };
+        const known: typing.Known =
+            .{ .parameters = own, .declared = parameters, .shown = shown };
         return self.allowedTypes(arena, stmt, known, needs_types);
     }
 
@@ -9347,7 +9368,7 @@ pub const Database = struct {
         return self.allowedTypes(
             arena,
             query,
-            .{ .shows_names = false },
+            .{ .shown = .none },
             try self.needsTypes(query),
         );
     }
@@ -9417,8 +9438,9 @@ pub const Database = struct {
             };
         }
         const stmt: ast_mod.Stmt = .{ .select = body.* };
-        const known: typing.Known = .{ .outer = columns };
-        const typed = try self.allowedTypes(arena, stmt, known, try self.needsTypes(stmt));
+        const known: typing.Known = .{ .outer = columns, .shown = .none };
+        const needs_types = typing.needTypes(columns) or try self.needsTypes(stmt);
+        const typed = try self.allowedTypes(arena, stmt, known, needs_types);
         return typed.select;
     }
 
