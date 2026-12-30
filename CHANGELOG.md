@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`CREATE EXTENSION hstore`**: the type `HSTORE` for keys with values in one column, with its operators and functions,
+  `h['key']` to read and to write a value, casts to JSON, the binary format, and GIN indexes for `@>`, `?`, `?&` and
+  `?|`. See [hstore](docs/SQL_REFERENCE.md#hstore).
 - **`CREATE EXTENSION vector`**: the types `VECTOR` and `HALFVEC` of pgvector 0.8 for embeddings, with `<->`, `<=>`,
   `<#>`, `<+>`, their functions, `+`, `-`, `*`, `||`, `sum`, `avg` and the binary format, so that
   `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` and `ivfflat` are
@@ -184,6 +187,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones read. That was an error.
 - What IF EXISTS and IF NOT EXISTS leave out is a notice for all statements, with the SQLSTATE of PostgreSQL.
 - A condition with OR can use the GIN indexes of both sides.
+- A GIN index on a JSONB column finds the rows for `?`, `?&` and `?|`. They read the whole table.
 - **`UNIQUE (list, position) DEFERRABLE`**, and a `PRIMARY KEY` too: two rows can change their places in a list with two
   statements. `INITIALLY DEFERRED` and `SET CONSTRAINTS` work as for foreign keys.
 - **`EXPLAIN` shows the plan as PostgreSQL does**: which index a scan uses, what it looks for and what is checked for

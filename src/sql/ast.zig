@@ -1175,6 +1175,8 @@ pub const PartStep = union(enum) {
     elements: []const ArrayPlace,
     /// The steps in a JSONB, which `typing.zig` tells from the places in an array.
     keys: []const ArrayPlace,
+    /// The key in an `hstore`, which it tells from them too.
+    key: []const ArrayPlace,
 };
 
 pub const Assignment = struct {

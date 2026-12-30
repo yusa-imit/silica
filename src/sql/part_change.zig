@@ -10,6 +10,7 @@ const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const TypeName = cast_failure.TypeName;
 const Target = cast.Target;
+const hstore = @import("hstore.zig");
 const json_part = @import("json_part.zig");
 const reason = @import("reason.zig");
 const Record = @import("record.zig").Record;
@@ -24,6 +25,8 @@ pub const Step = union(enum) {
     elements: []const array_part.Place,
     /// The keys and places in a JSONB. There is no step behind them.
     keys: []const Value,
+    /// The key in an `hstore`. There is none behind it either.
+    key: []const u8,
 
     pub const Field = struct {
         name: []const u8,
@@ -57,6 +60,16 @@ pub fn set(gpa: Allocator, whole: Value, steps: []const Step, new: Value) Error!
         .keys => |keys| {
             assert(rest.len == 0);
             return json_part.set(gpa, whole, keys, new);
+        },
+        .key => |key| {
+            assert(rest.len == 0);
+            const old: ?[]const u8 = switch (whole) {
+                .null_value => null,
+                .extended => |bytes| bytes,
+                else => return error.TypeError,
+            };
+            const pair: hstore.Pair = .{ .key = key, .value = try hstore.textOf(new) };
+            return .{ .extended = try hstore.with(gpa, old, pair) };
         },
     }
 }

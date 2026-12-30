@@ -12,6 +12,8 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const function = @import("function.zig");
+const extended = @import("extended.zig");
+const hstore = @import("hstore.zig");
 const json = @import("json.zig");
 const Entry = function.Entry;
 pub const Error = function.Error;
@@ -203,6 +205,9 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
             return writer.writeByte(']');
         },
         .record => |record| return writeRecord(gpa, writer, record, false),
+        .extended => |bytes| if (extended.Kind.ofValue(bytes) == .hstore) {
+            return hstore.writeJson(writer, bytes, .texts);
+        },
         else => {},
     }
     const text = switch (value) {

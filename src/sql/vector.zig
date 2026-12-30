@@ -11,12 +11,22 @@ const Writer = std.Io.Writer;
 const assert = std.debug.assert;
 
 const extended = @import("extended.zig");
-const Kind = extended.Kind;
 const reason = @import("reason.zig");
 
 pub const Error = error{ OutOfMemory, InvalidValue, ValueOutOfRange };
 
 pub const dimensions_max = 16_000;
+
+/// The two types, with the numbers that `extended.Kind` gives them.
+pub const Kind = enum(u8) {
+    vector = @backingInt(extended.Kind.vector),
+    halfvec = @backingInt(extended.Kind.halfvec),
+
+    pub fn ofValue(value: []const u8) Kind {
+        // SAFETY: the caller has a vector.
+        return std.enums.fromInt(Kind, value[0]) orelse unreachable;
+    }
+};
 
 /// How two vectors are compared.
 pub const Measure = enum {

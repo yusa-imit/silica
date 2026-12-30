@@ -236,6 +236,7 @@ pub fn define(
         };
         types[i] = target.column_type;
         targets[i] = target;
+        if (target.column_type == .extended) try checkClass(db, method, item, target);
         class.* = try className(db, method, item.class orelse "", target);
     }
     var condition: []const u8 = "";
@@ -349,6 +350,23 @@ fn numberOf(target: cast.Target) u32 {
     return system_types.numberOf(target) orelse 0;
 }
 
+/// Refuse a value whose type has no usual operator class if the statement names none.
+fn checkClass(
+    db: *Database,
+    method: IndexType,
+    item: *const ast.IndexItem,
+    target: cast.Target,
+) EngineError!void {
+    if (item.class != null) return;
+    if (system_operators.numberFor(method, numberOf(target)) != 0) return;
+    const text = "data type {f} has no default operator class for access method \"{t}\"";
+    const name: cast_failure.TypeName = .{ .target = target };
+    const err = db.refuse("42704", "", text, .{ name, method });
+    db.detail.suggest("You must specify an operator class for the index or define a " ++
+        "default operator class for the data type.", .{});
+    return err;
+}
+
 /// An index without entries has the rules of its kind all the same, and the user hears that it
 /// makes nothing faster.
 pub fn checkIdle(
@@ -363,14 +381,7 @@ pub fn checkIdle(
         return db.refuse("0A000", "", text, .{method});
     }
     for (definition.targets, stmt.columns) |*target, *item| {
-        const name: cast_failure.TypeName = .{ .target = target.* };
-        if (item.class == null and system_operators.numberFor(method, numberOf(target.*)) == 0) {
-            const text = "data type {f} has no default operator class for access method \"{t}\"";
-            const err = db.refuse("42704", "", text, .{ name, method });
-            db.detail.suggest("You must specify an operator class for the index or define a " ++
-                "default operator class for the data type.", .{});
-            return err;
-        }
+        try checkClass(db, method, item, target.*);
         if (method == .brin) continue;
         const dimensions = target.modifier.length;
         if (dimensions == 0) return db.refuse("22023", "", "column does not have dimensions", .{});

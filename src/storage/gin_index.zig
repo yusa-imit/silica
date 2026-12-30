@@ -737,6 +737,15 @@ pub const JsonbOpsOpClass = struct {
         return entryOf(arena, 0x03, null, scalar);
     }
 
+    /// Those of `documents ? key`: an object with the key, an array with that string, or it alone.
+    pub fn wantedKey(arena: Allocator, key: []const u8) OpClassError!Wanted {
+        const parts = [_]Wanted{
+            .{ .element = try keyEntry(arena, key) },
+            .{ .element = try elementEntry(arena, try quoted(arena, key)) },
+        };
+        return .{ .any = try arena.dupe(Wanted, &parts) };
+    }
+
     fn quoted(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
         var writer: std.Io.Writer.Allocating = .init(arena);
         json.writeString(&writer.writer, bytes) catch return error.OutOfMemory;

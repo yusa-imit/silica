@@ -1,5 +1,5 @@
-//! `jsonb_populate_record(NULL::users, '{"id": 5}')`: rows of a type from JSON objects. The reader
-//! of the objects is that of `json_record.zig` too.
+//! `jsonb_populate_record(NULL::users, '{"id": 5}')`: rows of a type from JSON objects, or from
+//! values of the type `hstore`. The reader of the objects is that of `json_record.zig` too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -16,18 +16,28 @@ const EvalError = executor.EvalError;
 const Row = executor.Row;
 const SubqueryEvaluator = executor.SubqueryEvaluator;
 const Value = executor.Value;
+const hstore = @import("hstore.zig");
+const hstore_function = @import("hstore_function.zig");
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
 const reason = @import("reason.zig");
 
 pub const Function = struct {
-    is_jsonb: bool,
+    is_jsonb: bool = false,
+    /// Whether the fields come from an `hstore`, and not from a document.
+    is_hstore: bool = false,
     /// Whether the document is a list of objects. The function gives an array then, and the parser
     /// has put `unnest` around it.
     is_set: bool = false,
 
     pub fn find(name: []const u8) ?Function {
         return functions.get(name);
+    }
+
+    /// The type of the second argument.
+    pub fn source(self: Function) Target {
+        if (self.is_hstore) return hstore_function.own;
+        return .{ .column_type = if (self.is_jsonb) .jsonb else .json };
     }
 };
 
@@ -39,6 +49,7 @@ const functions = std.StaticStringMapWithEql(
     .{ "jsonb_populate_record", Function{ .is_jsonb = true } },
     .{ "json_populate_recordset of", Function{ .is_jsonb = false, .is_set = true } },
     .{ "jsonb_populate_recordset of", Function{ .is_jsonb = true, .is_set = true } },
+    .{ "populate_record of hstore", Function{ .is_hstore = true } },
 });
 
 const Call = @FieldType(ast.Expr, "function_call");
@@ -59,12 +70,16 @@ pub fn evaluate(
     const composite = call.row_type orelse return error.TypeError;
     const base = try executor.evalExpr(io, arena, call.args[0], row, catalog);
     const given = try executor.evalExpr(io, arena, call.args[1], row, catalog);
-    const document = try json_function.documentAs(arena, given, function.is_jsonb);
-    if (document == .null_value) return if (function.is_set) .null_value else base.dupe(gpa);
-
-    const text = try json_function.documentOf(document);
     const known: ?[]const Value = if (base == .record) base.record.values else null;
     var reader: Reader = .{ .arena = arena, .catalog = catalog, .is_jsonb = function.is_jsonb };
+    if (function.is_hstore) {
+        const pairs = try cast.cast(arena, given, hstore_function.own, .assignment);
+        if (pairs == .null_value) return base.dupe(gpa);
+        return (try reader.fromPairs(composite, &.of(pairs.extended), known)).dupe(gpa);
+    }
+    const document = try json_function.documentAs(arena, given, function.is_jsonb);
+    if (document == .null_value) return if (function.is_set) .null_value else base.dupe(gpa);
+    const text = try json_function.documentOf(document);
     if (!function.is_set) return (try reader.fromObject(composite, text, known)).dupe(gpa);
 
     const own_name = std.mem.cutSuffix(u8, call.name, " of").?;
@@ -117,6 +132,26 @@ pub const Reader = struct {
         base: ?[]const Value,
     ) EvalError!Value {
         const values = try self.rowOf(composite.fields, document, base);
+        return .{ .record = .{ .names = composite.names, .values = values } };
+    }
+
+    /// The value of a field is what its text means for its type.
+    fn fromPairs(
+        self: *Reader,
+        composite: *const Composite,
+        pairs: *const hstore.Pairs,
+        base: ?[]const Value,
+    ) EvalError!Value {
+        const values = try self.arena.alloc(Value, composite.fields.len);
+        for (values, composite.fields, 0..) |*value, *field, i| {
+            const place = pairs.find(field.name) orelse {
+                value.* = if (base) |known| known[i] else try self.convert(.null_value, field.type);
+                continue;
+            };
+            const text = pairs.at(place).value;
+            const given: Value = if (text) |own| .{ .text = own } else .null_value;
+            value.* = try self.convert(given, field.type);
+        }
         return .{ .record = .{ .names = composite.names, .values = values } };
     }
 

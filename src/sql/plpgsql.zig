@@ -29,6 +29,8 @@ const Row = executor.Row;
 const Value = executor.Value;
 const failure_mod = @import("failure.zig");
 const function_rows = @import("function_rows.zig");
+const hstore = @import("hstore.zig");
+const hstore_function = @import("hstore_function.zig");
 const inside = @import("inside.zig");
 const interrupt = @import("interrupt.zig");
 const Level = @import("notice.zig").Level;
@@ -1712,8 +1714,10 @@ const Run = struct {
             .subscripts => {},
         }
         const known = self.compiled.known[place.variable];
-        const has_parts = known == .plain and
-            (known.plain.column_type == .array or known.plain.column_type == .jsonb);
+        const has_parts = known == .plain and switch (known.plain.column_type) {
+            .array, .jsonb => true,
+            else => hstore_function.isOwn(known.plain),
+        };
         if (!has_parts) {
             const text = "cannot subscript \"{s}\", which is no array";
             return self.db.refuse("42804", "", text, .{variable.name});
@@ -1868,6 +1872,9 @@ const Run = struct {
             },
             .subscripts => |subscripts| if (wanted.column_type == .jsonb) {
                 step.* = .{ .keys = try self.keysOf(subscripts) };
+            } else if (hstore_function.isOwn(wanted)) {
+                step.* = .{ .key = try self.keyOf(subscripts) };
+                wanted = .{ .column_type = .text };
             } else {
                 if (wanted.column_type != .array) {
                     const text = "cannot subscript type {f} because it does not support " ++
@@ -1942,6 +1949,20 @@ const Run = struct {
             step.* = try self.plainValue(subscript.last.?);
         }
         return steps;
+    }
+
+    /// The key of an `hstore`.
+    fn keyOf(self: *Run, subscripts: []const tree.Subscript) EngineError![]const u8 {
+        const scratch = self.scratch.allocator();
+        if (subscripts.len != 1 or subscripts[0].is_slice) {
+            return engine.evalError(hstore.refuseSubscripts());
+        }
+        const value = try self.plainValue(subscripts[0].last.?);
+        if (value == .null_value) {
+            const text = "hstore subscript in assignment must not be null";
+            return self.db.refuse("22004", "", text, .{});
+        }
+        return (try convert(self.db, scratch, value, .{ .column_type = .text })).text;
     }
 
     fn limitOf(self: *Run, sql: *tree.Sql) EngineError!i64 {

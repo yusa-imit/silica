@@ -255,8 +255,8 @@ fn isUsed(catalog: *Catalog, kind: Kind, full: []const u8) Parser.Error!bool {
         .relation => hasOne(catalog, full, &.{ .table, .view, .sequence }),
         .index => hasIndex(catalog, full),
         .type => hasOne(catalog, full, &.{ .type, .domain, .table, .view }),
-        .function => if (extension.findFunction(catalog, full)) |found|
-            if (found != null) true else catalog.functionExists(full)
+        .function => if (extension.hasFunction(catalog, full)) |is_there|
+            if (is_there) true else catalog.functionExists(full)
         else |err|
             err,
         .routine => catalog.functionExists(full),

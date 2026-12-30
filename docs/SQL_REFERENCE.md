@@ -3645,7 +3645,7 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, `pg_stat_statements`, `vector`, and `plpgsql`, which is always there. Any other one is an error
+`btree_gist`, `hstore`, `pg_stat_statements`, `vector`, and `plpgsql`, which is always there. Any other one is an error
 (`0A000`).
 `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a column, a default, an index, a view or a
 constraint uses its type or one of its functions or operators, and with CASCADE it drops those too.
@@ -3745,6 +3745,50 @@ table above, also behind AND and OR and with `ANY (list)`. Both make the same in
 - `ORDER BY name <-> 'x' LIMIT 5` alone sorts all rows. With `name % 'x'` beside it, the index finds them first.
 - With the extension in another schema (`SCHEMA ext`), only the functions need that schema in `search_path`. In
   PostgreSQL the operators and `gin_trgm_ops` do too.
+
+### hstore
+
+An `HSTORE` is a set of keys with values, all of them texts, in one column. A new schema is better off with
+[JSONB](#json-types), which has numbers and lists too. The type is there for the programs that use it already:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS hstore;
+CREATE TABLE products (id INTEGER PRIMARY KEY, attributes HSTORE NOT NULL DEFAULT '');
+INSERT INTO products VALUES (1, 'color=>red, size=>"10 cm"'), (2, hstore(ARRAY['color', 'blue', 'weight', NULL]));
+CREATE INDEX products_attributes ON products USING GIN (attributes);
+
+SELECT id, attributes -> 'color' AS color FROM products WHERE attributes ? 'size';
+SELECT id FROM products WHERE attributes @> 'color=>red';
+UPDATE products SET attributes = attributes || 'color=>green' WHERE id = 1;
+UPDATE products SET attributes['size'] = '12 cm' WHERE id = 1;
+SELECT key, count(*) FROM products, each(attributes) GROUP BY key;
+```
+
+Each key is there once, and its value can be NULL. Quotes around a key or a value are for blanks, commas, `=>`, and for
+the text `"NULL"`; a backslash stands before a quote or a backslash inside of them.
+
+| Operator | Description | Example |
+|----------|-------------|---------|
+| `h -> key`, `h[key]` | The value, or NULL | `'a=>1'::hstore -> 'a'` → 1 |
+| `h -> keys` | The values of an array of keys | `'a=>1,b=>2'::hstore -> ARRAY['b','c']` → {2,NULL} |
+| `h ? key`, `h ?& keys`, `h ?\| keys` | Whether it has the key, all of the keys, or one of them | `'a=>1'::hstore ? 'a'` → true |
+| `a @> b`, `a <@ b` | Whether `a` has all pairs of `b`, and the other way around | `'a=>1,b=>2'::hstore @> 'a=>1'` → true |
+| `a \|\| b` | Both, with the values of `b` for the keys of both | `'a=>1'::hstore \|\| 'b=>2'` → "a"=>"1", "b"=>"2" |
+| `h - key`, `h - keys`, `a - b` | Without a key, some keys, or the pairs of `b` | `'a=>1,b=>2'::hstore - 'a'::text` → "b"=>"2" |
+| `row #= h` | The row with the values of the fields that `h` has | `ROW(1,2) #= 'f1=>3'` → (3,2) |
+
+| Function | Description |
+|----------|-------------|
+| `hstore(key, value)`, `hstore(keys, values)`, `hstore(pairs)`, `hstore(row)` | From a pair, from two arrays, from an array with keys and values by turns, or from a row |
+| `akeys(h)`, `avals(h)`, `skeys(h)`, `svals(h)`, `each(h)` | The keys and the values, as arrays or as rows |
+| `exist(h, key)`, `defined(h, key)` | Whether there is the key, and whether its value is not NULL too |
+| `delete(h, key)`, `slice(h, keys)` | Without a key, a list of them, or the pairs of another one; and only some keys |
+| `hstore_to_array(h)`, `hstore_to_matrix(h)` | An array with keys and values by turns, or with an array for each pair |
+| `hstore_to_json(h)`, `hstore_to_jsonb(h)`, `h::json`, `h::jsonb` | An object with texts. With `_loose` at the end of the name, numbers and booleans are none |
+| `populate_record(row, h)` | As `row #= h` |
+
+A GIN index helps with `@>`, `?`, `?&` and `?|`. `USING gist` takes the statement and makes the same index as GIN. The
+operators `#<#` and the like, `%%` and `%#`, and the options of `gist_hstore_ops` are missing.
 
 ### vector
 
@@ -4247,7 +4291,7 @@ These work as they are: `==`, `typeof(x)`, `?` for a parameter, `BLOB`, `X'41'`,
 ## Performance Tips
 
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
-   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@` and `@?`.
+   foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@`, `@?`, `?`, `?&` and `?|`.
    ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
 2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,

@@ -138,6 +138,7 @@ const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
 const btree_mod = @import("../storage/btree.zig");
 const hidden_column = @import("hidden_column.zig");
+const hstore_entries = @import("hstore_entries.zig");
 const Origin = hidden_column.Origin;
 const gin_index_mod = @import("../storage/gin_index.zig");
 const page_mod = @import("../storage/page.zig");
@@ -262,6 +263,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => search_entries.class,
         .trgm_ops => trigram.class,
+        .hstore_ops => hstore_entries.class,
         .none, .range_ops, .several_ops => unreachable,
     };
 }

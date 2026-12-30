@@ -1814,12 +1814,18 @@ pub const Parser = struct {
         self: *Parser,
         start: Token,
         own: *const own_function.Called,
-        written: set_function.Call,
+        given: set_function.Call,
         given_alias: TableAlias,
         with_ordinality: bool,
     ) Error!*const ast.TableRef {
         var alias = given_alias;
-        if (alias.name == null) alias.name = aliasOf(written.name);
+        if (alias.name == null) alias.name = aliasOf(given.name);
+        var written = given;
+        if (own.function == null) {
+            written.name = try extension.nameInParser(self, given.name);
+            const is_other = written.name.ptr != given.name.ptr;
+            if (is_other and alias.name == null) alias.name = given.name;
+        }
         const of_statement = if (set_function.find(written.name)) |found|
             found.needs_columns
         else
@@ -3999,15 +4005,19 @@ pub const Parser = struct {
         }
         _ = try self.expect(.right_paren);
         const kind = extended.Kind.of(precision) orelse return 0;
+        const max = kind.lengthMax() orelse {
+            const text = "type modifier is not allowed for type \"{t}\"";
+            return self.refuse(start, "42601", text, .{kind});
+        };
         if (count > 0) return self.refuse(start, "22023", "invalid type modifier", .{});
         const found = length orelse std.math.maxInt(u32);
         if (found == 0) {
             const text = "dimensions for type {t} must be at least 1";
             return self.refuse(start, "22023", text, .{kind});
         }
-        if (found > kind.lengthMax()) {
+        if (found > max) {
             const text = "dimensions for type {t} cannot exceed {d}";
-            return self.refuse(start, "22023", text, .{ kind, kind.lengthMax() });
+            return self.refuse(start, "22023", text, .{ kind, max });
         }
         return found;
     }
@@ -7222,6 +7232,7 @@ pub const Parser = struct {
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
                 .range_operator => range_function.functionOf(self.lexeme(self.peek())),
                 .path_exists => json_path_function.exists_operator,
+                .fields_from => try extension.nameInParser(self, "populate_record"),
                 .begins_with => "starts_with",
                 else => null,
             };
@@ -7925,7 +7936,10 @@ pub const Parser = struct {
                 .modifier = .{ .precision = @backingInt(found[0]) },
             } });
         };
-        const call = try set_function.standardCall(a, .{ .name = name, .args = call_args });
+        const call = try set_function.standardCall(a, .{
+            .name = if (own.function == null) try extension.nameInParser(self, name) else name,
+            .args = call_args,
+        });
         return self.arena.create(ast.Expr, .{ .function_call = .{
             .name = call.name,
             .is_set = own.isSet(),
@@ -8691,7 +8705,7 @@ pub const Parser = struct {
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
             .trigram_operator, .network_operator, .vector_operator => precedence.other,
-            .range_operator, .path_exists, .begins_with => precedence.other,
+            .range_operator, .path_exists, .fields_from, .begins_with => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))
                 precedence.zone

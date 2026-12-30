@@ -294,6 +294,14 @@ test "vectors, and indexes that are only names" {
     try expectAnswers("vector");
 }
 
+test "the operators and functions of hstore" {
+    try expectAnswers("hstore");
+}
+
+test "tables, indexes, triggers and functions with hstore" {
+    try expectAnswers("hstore_use");
+}
+
 test "values that do not fit, and what the errors say" {
     try expectAnswers("values_that_do_not_fit");
 }

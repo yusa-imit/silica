@@ -2002,6 +2002,28 @@ test "vectors in the binary format" {
     );
 }
 
+test "hstore in the binary format" {
+    try expectTranscript(
+        \\Q CREATE EXTENSION hstore; CREATE TABLE t (h hstore)
+        \\=> C CREATE EXTENSION ; C CREATE TABLE ; Z I
+        \\P s~INSERT INTO t VALUES ($1) RETURNING *~
+        \\B ~s~1~#0000000200000002626200000000000000016100000000~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T h:16390:b
+        \\.. ; D x0000000200000001610000000000000002626200000000 ; C INSERT 0 1 ; Z I
+        \\Q SELECT h, h -> 'a' FROM t
+        \\=> T h:16390 ?column?:25 ; D "a"=>"", "bb"=>""| ; C SELECT 1 ; Z I
+        \\B ~s~1~#0000000100000001610000000562~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+        \\B ~s~1~#00000001ffffffff0000000162~1
+        \\S
+        \\=> E 22004 in unnamed portal parameter $1 ; Z I
+    );
+}
+
 test "an array of nothing but NULL has a type" {
     try expectTranscript(
         \\Q SELECT ARRAY[NULL], ARRAY[NULL, 1]

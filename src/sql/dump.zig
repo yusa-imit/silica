@@ -1878,6 +1878,26 @@ test "a dump makes texts without case again" {
     );
 }
 
+test "a dump makes hstore columns, their functions and indexes again" {
+    try expectRoundTrip(
+        \\CREATE EXTENSION hstore;
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, h HSTORE DEFAULT '' NOT NULL, list HSTORE[],
+        \\  kind TEXT GENERATED ALWAYS AS (h -> 'kind') STORED, CHECK (h ? 'kind' OR id > 0));
+        \\CREATE INDEX of_pairs ON a USING gin (h);
+        \\CREATE INDEX ON a USING gin (h gin_hstore_ops);
+        \\CREATE INDEX ON a USING gist (h);
+        \\CREATE INDEX ON a ((h -> 'kind')) WHERE h ?& ARRAY['kind', 'name'];
+        \\CREATE UNIQUE INDEX ON a (h);
+        \\CREATE VIEW b AS SELECT id, h['name'] AS name, akeys(h) AS keys, h - 'kind'::text AS rest,
+        \\  h @> '"a b"=>"c\"d", e=>NULL'::hstore AS has FROM a;
+        \\CREATE VIEW c AS SELECT a.id, p.key, p.value FROM a, each(a.h) p;
+        \\CREATE FUNCTION f(a HSTORE, b HSTORE[]) RETURNS HSTORE LANGUAGE sql AS 'SELECT a || b[1]';
+        \\INSERT INTO a VALUES (1, 'kind=>x, "na me"=>"q\"''\\ ", e=>NULL',
+        \\  ARRAY['a=>1'::hstore, NULL]);
+        \\
+    );
+}
+
 test "a dump makes vectors and their indexes again" {
     try expectRoundTrip(
         \\CREATE EXTENSION vector;
