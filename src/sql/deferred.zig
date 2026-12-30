@@ -203,10 +203,15 @@ const Broken = struct {
         const child_row = try self.rowOf(gpa, &child, key.columns);
         const parent_row = try self.rowOf(gpa, &parent, key.parent_columns);
         const found = switch (changed) {
-            .child => try reference.keyOfChild(db, gpa, child_row),
-            .parent => try reference.keyOfParent(db, gpa, parent_row),
+            .child => found: {
+                if (try reference.hasParentOf(db, gpa, child_row)) return;
+                break :found try reference.keyOfChild(db, gpa, child_row);
+            },
+            .parent => found: {
+                if (try reference.hasKeyOf(db, gpa, parent_row)) return;
+                break :found try reference.keyOfParent(db, gpa, parent_row);
+            },
         } orelse return;
-        if (try reference.hasParent(db, found)) return;
         const rows = try reference.rowsWith(db, gpa, found, parent_row, 1);
         if (rows.len == 0) return;
         return switch (changed) {

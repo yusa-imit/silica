@@ -23,6 +23,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const PlanNode = @import("planner.zig").PlanNode;
+const partition_system = @import("partition_system.zig");
 const privilege_function = @import("privilege_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const json_record = @import("json_record.zig");
@@ -103,8 +104,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         .types = &.{ .{ .column_type = .text }, .{ .column_type = .text } },
         .rows = splitOptions,
     } },
-    // No table has partitions here.
-    .{ "pg_partition_ancestors", Function{ .stands_for = .nothing } },
+    .{ "pg_partition_ancestors", partition_system.ancestors_function },
+    .{ "pg_partition_tree", partition_system.tree_function },
     .{ "regexp_matches", regexp_function.matches_function },
     .{ "regexp_split_to_table", Function{
         .args_min = 2,

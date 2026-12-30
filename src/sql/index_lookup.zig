@@ -41,6 +41,14 @@ pub const Condition = struct {
     listed: []const ListedColumn = &.{},
     /// Whether the queries behind IN may run to have their rows looked for.
     runs_lists: bool = false,
+    use: Use = .search,
+
+    pub const Use = enum {
+        /// EXPLAIN takes any value for one that nobody knows yet.
+        search,
+        /// Only values that stay the same each time that the operators are made.
+        certain,
+    };
 
     pub const ListedColumn = struct {
         place: u16,
@@ -57,6 +65,18 @@ pub const Condition = struct {
         condition: ?*const Expr,
         outer: ?*const Row,
     ) EngineError!Condition {
+        return readFor(db, arena, table, name, condition, outer, .search);
+    }
+
+    pub fn readFor(
+        db: *Database,
+        arena: *ast.AstArena,
+        table: *const TableInfo,
+        name: []const u8,
+        condition: ?*const Expr,
+        outer: ?*const Row,
+        use: Use,
+    ) EngineError!Condition {
         const gpa = arena.allocator();
         var parts: std.ArrayList(*const Expr) = .empty;
         if (condition) |expr| try addParts(gpa, &parts, expr);
@@ -71,6 +91,7 @@ pub const Condition = struct {
             .own_count = parts.items.len,
             .known = known,
             .outer = outer,
+            .use = use,
         };
         for (parts.items) |part| try self.learn(part, known);
         return self;
@@ -156,6 +177,11 @@ pub const Condition = struct {
         target: cast.Target,
         expr: *const Expr,
     ) EngineError!?Value {
+        if (self.use == .certain) {
+            const is_known = !rewrite.any(ReadsColumn{}, *const Expr, expr) and
+                rewrite.bare(expr).* != .subquery;
+            return if (is_known) self.valueOfConstant(expr) else null;
+        }
         const explanation = self.db.explanation orelse return self.valueOfConstant(expr);
         if (!explanation.isDry()) return self.valueOfConstant(expr);
         const inner = rewrite.bare(expr);
@@ -195,7 +221,7 @@ pub const Condition = struct {
         target: cast.Target,
         query: *const ast.SelectStmt,
     ) EngineError!?[]const Value {
-        if (!self.runs_lists) return null;
+        if (!self.runs_lists or self.use == .certain) return null;
         const row = try self.unknownRow(query) orelse return null;
         if (self.db.explanation) |explanation| if (explanation.isDry()) {
             const sample = sampleOf(target) orelse return null;

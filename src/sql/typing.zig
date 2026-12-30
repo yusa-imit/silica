@@ -626,6 +626,7 @@ const SharedPlaces = struct {
                 if (range_mod.Kind.find(call.name) != null) return true;
                 if (std.ascii.eqlIgnoreCase(call.name, "multirange")) return true;
                 if (system_function.find(call.name) != null) return true;
+                if (set_function.find(call.name)) |own| if (own.types.len > 0) return true;
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
             },
             .window_function => |call| {

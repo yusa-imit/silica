@@ -112,7 +112,7 @@ const Source = struct {
 };
 
 /// The columns, and the conditions with the names that they have.
-fn definitionOf(
+pub fn definitionOf(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,

@@ -17,6 +17,10 @@ const enum_type = @import("enum_type.zig");
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
 const notice = @import("notice.zig");
+const partition = @import("partition.zig");
+const partition_alter = @import("partition_alter.zig");
+const partition_attach = @import("partition_attach.zig");
+const partition_define = @import("partition_define.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
 const schema = @import("schema.zig");
@@ -143,6 +147,7 @@ pub fn drop(
     for (stmt.names) |name| {
         _ = try dropped(db, name, kind, stmt.if_exists) orelse continue;
         _ = try going.add(if (kind == .view) &going.views else &going.tables, name);
+        if (kind == .table) try going.addPartitions(name);
     }
     try going.addDependents();
     const reasons = going.reasons.items;
@@ -225,6 +230,18 @@ const Going = struct {
         return true;
     }
 
+    /// The partitions go with their table, and nobody has to say so.
+    fn addPartitions(self: *Going, name: []const u8) EngineError!void {
+        const arena = self.arena.allocator();
+        const partitions = partition.list(&self.db.catalog, arena, name) catch |err| switch (err) {
+            error.InvalidSchemaData => return, // See `addForeignKeys`.
+            else => return Database.catalogError(err),
+        };
+        for (partitions) |*own| {
+            if (try self.add(&self.tables, own.name)) try self.addPartitions(own.name);
+        }
+    }
+
     fn addReason(self: *Going, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const gpa = self.arena.allocator();
         try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, format, args));
@@ -300,8 +317,24 @@ const Going = struct {
             else => return Database.catalogError(err),
         };
         defer table.deinit(self.db.allocator);
-        for (try foreign_key.namingOf(self.db, gpa, &table, null)) |other| {
+        try self.addKeysNaming(&table, name);
+        var parent = try gpa.dupe(u8, table.parent);
+        while (parent.len > 0 and !hasName(self.tables.items, parent)) {
+            // A foreign key that names the parent names the rows of its partition.
+            const above = try self.db.openTable(parent);
+            defer above.deinit(self.db.allocator);
+            try self.addKeysNaming(&above, name);
+            parent = try gpa.dupe(u8, above.parent);
+        }
+    }
+
+    /// `name` is the table that goes, which can be a partition of `table`.
+    fn addKeysNaming(self: *Going, table: *const TableInfo, name: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try foreign_key.namingOf(self.db, gpa, table, null)) |other| {
             if (hasName(self.tables.items, other.table)) continue;
+            // It goes with the one of the parent.
+            if (try foreign_key.isFromParent(self.db, &other)) continue;
             try self.foreign_keys.append(gpa, other);
             const text = "constraint {s} on table {f} depends on table {f}";
             const args = .{ other.constraint, schema.shown(other.table), schema.shown(name) };
@@ -529,6 +562,14 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
         db.detail.suggest(hint, .{ constraint.name, table.name });
         return err;
     }
+    if (index.parent.len > 0) {
+        const own = schema.ownName(name);
+        const parent = schema.ownName(index.parent);
+        const text = "cannot drop index {s} because index {s} requires it";
+        const err = db.refuse("2BP01", name, text, .{ own, parent });
+        db.detail.suggest("You can drop index {s} instead.", .{parent});
+        return err;
+    }
     var altered = table.*;
     altered.indexes = try std.mem.concat(arena, catalog.IndexInfo, &.{
         table.indexes[0..found.place],
@@ -538,11 +579,17 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
     if (needing.len > 0) {
         const what = try std.fmt.allocPrint(arena, "index {s}", .{name});
         if (!cascade) return refusePart(db, arena, name, what, what, needing);
+        try constraint_mod.tellAll(db, arena, needing);
         try constraint_mod.dropAll(db, arena, needing);
         // The table can name itself.
         return dropIndex(db, arena, name, cascade);
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+    const parts = try partition_define.partsOf(db, arena, table.name, index.index_name);
+    for (parts) |part| {
+        try partition_define.setIndexParent(db, arena, part.table, part.index, "");
+        try dropIndex(db, arena, part.index, cascade);
+    }
 }
 
 /// The name of an index that has none in its statement.
@@ -582,19 +629,35 @@ pub fn truncated(
 ) EngineError![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (stmt.names) |name| {
-        if (!hasName(names.items, name)) try names.append(arena, name);
+        if (hasName(names.items, name)) continue;
+        try names.append(arena, name);
+        const partitions = partition.leavesOf(&db.catalog, arena, name) catch |err|
+            return Database.catalogError(err);
+        for (partitions) |leaf| if (!hasName(names.items, leaf)) try names.append(arena, leaf);
     }
     if (!stmt.cascade) return names.items;
     var next: usize = 0;
     while (next < names.items.len) : (next += 1) {
-        const table = try db.openTable(names.items[next]);
-        defer table.deinit(db.allocator);
-        for (table.children) |child| {
-            if (hasName(names.items, child)) continue;
-            try names.append(arena, try arena.dupe(u8, child));
-        }
+        const all = try foreign_key.namingRowsOf(db, arena, names.items, names.items[next]);
+        for (all) |child| if (!hasName(names.items, child)) try names.append(arena, child);
     }
     return names.items;
+}
+
+/// Tells the user which other tables a TRUNCATE ... CASCADE empties. `all` is from `truncated`.
+pub fn tellTruncated(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.TruncateStmt,
+    all: []const []const u8,
+) EngineError!void {
+    if (!stmt.cascade) return;
+    var own = stmt.*;
+    own.cascade = false;
+    const named = try truncated(db, arena, &own);
+    for (all[named.len..]) |name| {
+        try notice.tell(db, "truncate cascades to table \"{s}\"", .{schema.ownName(name)});
+    }
 }
 
 // ── ALTER ──
@@ -609,6 +672,7 @@ pub fn renameIndex(
         return schema.tellMissing(db, "relation", stmt.name);
     }
     try checkNamed(db, stmt.name, .index);
+    if (stmt.part) |part| return partition_attach.attachIndex(db, arena, stmt.name, part);
     const new_name = stmt.new_name orelse return;
     const found = (try db.findNamedIndex(stmt.name)).?;
     const table = &found.table;
@@ -626,6 +690,7 @@ pub fn renameIndex(
     if (try kindOf(db, new_name) != null) return db.tableExists(new_name);
     db.catalog.moveComment(old_name, new_name) catch |err|
         return Database.catalogError(err);
+    try partition_define.renameIndex(db, arena, table.name, old_name, new_name);
     const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
     indexes[found.place].index_name = new_name;
     var altered = table.*;

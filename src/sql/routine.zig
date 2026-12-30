@@ -20,6 +20,7 @@ const Value = executor.Value;
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
+const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const sql_function = @import("sql_function.zig");
@@ -521,11 +522,11 @@ fn createTrigger(
     try trigger.check(db, arena, stmt);
     var settled = stmt.*;
     settled.when_condition_sql = try stored_time.settledWhen(db, arena, stmt);
+    const gpa = arena.allocator();
+    try partition_trigger.checkName(db, gpa, stmt.table_name, stmt.name, stmt.level);
     db.catalog.createTrigger(&settled) catch |err| switch (err) {
         error.TableAlreadyExists => {
-            const text = "trigger \"{s}\" for relation \"{s}\" already exists";
-            const table = schema.ownName(stmt.table_name);
-            return db.refuse("42710", stmt.name, text, .{ stmt.name, table });
+            return partition_trigger.isTaken(db, stmt.table_name, stmt.name);
         },
         else => return Database.catalogError(err),
     };
@@ -576,6 +577,12 @@ fn dropTrigger(
         }
     }
     const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
+        if (stmt.table_name) |table| {
+            const of_parent = try partition_trigger.inherited(db, arena, table, stmt.name);
+            if (of_parent != null) {
+                return partition_trigger.refuseDrop(db, arena, table, stmt.name);
+            }
+        }
         if (!stmt.if_exists) return noTrigger(db, stmt.name, stmt.table_name);
         const text = "trigger \"{s}\" for relation \"{s}\" does not exist";
         const table = schema.ownName(stmt.table_name orelse "");
@@ -589,9 +596,11 @@ fn alterTrigger(
     arena: Allocator,
     stmt: *const ast.AlterTriggerStmt,
 ) EngineError!void {
-    const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse
-        return noTrigger(db, stmt.name, stmt.table_name);
-    try setEnabled(db, found, stmt.enable);
+    const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
+        const table = stmt.table_name orelse return noTrigger(db, stmt.name, null);
+        return enableTriggers(db, arena, table, stmt.name, stmt.enable);
+    };
+    try enableTriggers(db, arena, found.table, stmt.name, stmt.enable);
 }
 
 /// ALTER TABLE ... ENABLE or DISABLE TRIGGER. Without a name, for all of them.
@@ -603,11 +612,13 @@ pub fn enableTriggers(
     is_enabled: bool,
 ) EngineError!void {
     const own = db.catalog.triggersOf(arena, table) catch |err| return Database.catalogError(err);
-    var is_found = false;
+    var is_found = try partition_trigger.enable(db, arena, table, name, is_enabled);
     for (own) |each| {
         if (name) |wanted| if (!std.mem.eql(u8, wanted, each.name)) continue;
         is_found = true;
         try setEnabled(db, each, is_enabled);
+        const is_for_rows = is_enabled and each.level == .row;
+        if (is_for_rows) try partition_trigger.enableBelow(db, arena, table, &.{each.name});
     }
     if (name != null and !is_found) return noTrigger(db, name.?, table);
 }

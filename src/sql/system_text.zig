@@ -288,7 +288,7 @@ const SequenceNames = struct {
 pub fn defaultText(snapshot: *Snapshot, stored: []const u8, wanted: cast.Target) ![]const u8 {
     const arena = snapshot.arena.allocator();
     const numbered = try sequence_text.shown(arena, stored, SequenceNames{ .snapshot = snapshot });
-    const sql = try path_text.of(snapshot, arena, numbered, .expression);
+    const sql = withoutParentheses(try path_text.of(snapshot, arena, numbered, .expression));
     var tokens: tokenizer.Tokenizer = .init(sql);
     const first = tokens.next();
     if (tokens.next().type != .eof) return sql;
@@ -308,6 +308,16 @@ pub fn defaultText(snapshot: *Snapshot, stored: []const u8, wanted: cast.Target)
         return try std.ascii.allocUpperString(arena, clock);
     }
     return sql;
+}
+
+/// The call of a function without the parentheses around it, which CREATE TABLE ... (LIKE ...) and
+/// PARTITION OF write. An operator keeps its own.
+fn withoutParentheses(sql: []const u8) []const u8 {
+    const inner = switch (Shape.of(sql)) {
+        .enclosed => |inner| inner,
+        else => return sql,
+    };
+    return if (Shape.of(inner) == .single) inner else sql;
 }
 
 /// The numbers of the columns that a condition reads.
@@ -418,7 +428,8 @@ pub fn writeIndex(
     }
     try out.writeAll(if (info.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
     try writeName(out, schema_mod.ownName(info.index_name));
-    try out.writeAll(" ON ");
+    // The partitions of a table have indexes of their own.
+    try out.writeAll(if (index.table.isPartitioned()) " ON ONLY " else " ON ");
     const table = snapshot.findRelation(index.table.name).?;
     if (is_pretty) {
         try writePlaced(out, snapshot, .relation, table);
@@ -435,7 +446,7 @@ pub fn writeIndex(
 }
 
 /// The columns of an index. `signs` are the operators of an EXCLUDE.
-fn writeParts(
+pub fn writeParts(
     out: *Writer,
     snapshot: *const Snapshot,
     index: Relation.Index,
@@ -527,7 +538,7 @@ const Shape = union(enum) {
     }
 };
 
-fn writePart(
+pub fn writePart(
     out: *Writer,
     snapshot: *const Snapshot,
     index: Relation.Index,
@@ -685,12 +696,19 @@ pub fn writeFunction(
 }
 
 /// The statement that makes a trigger.
+/// `is_pretty` leaves out the schema of a table that a statement would find without.
 pub fn writeTrigger(
     snapshot: *Snapshot,
     out: *Writer,
     trigger: *const StoredTrigger,
+    is_pretty: bool,
 ) !void {
     const arena = snapshot.arena.allocator();
+    var table: Writer.Allocating = .init(arena);
+    if (is_pretty)
+        try writeTable(&table.writer, snapshot, trigger.table)
+    else
+        try table.writer.print("{f}", .{schema_mod.split(trigger.table)});
     var shown = trigger.*;
     shown.when_sql = try path_text.of(snapshot, arena, trigger.when_sql, .expression);
     const function = switch (trigger.action) {
@@ -705,5 +723,6 @@ pub fn writeTrigger(
     };
     var dump: Dump = .init(snapshot.db, out);
     defer dump.deinit();
-    try dump.writeTriggerStatement(&shown, function);
+    const names: Dump.TriggerNames = .{ .table = table.written(), .function = function };
+    try dump.writeTriggerStatement(&shown, names);
 }

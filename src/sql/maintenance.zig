@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const Parser = @import("parser.zig").Parser;
+const partition = @import("partition.zig");
 const Error = Parser.Error;
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -151,6 +152,19 @@ pub fn analyze(
         try checkTable(db, table);
         if (!try access_object.mayMaintain(db, table.name, verb)) continue;
         try analyze_mod.analyze(db, table.name);
+        try analyzePartitions(db, table.name);
+    }
+}
+
+/// Someone who may analyze a table may do so with its partitions.
+fn analyzePartitions(db: *Database, name: []const u8) EngineError!void {
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const partitions = partition.list(&db.catalog, arena.allocator(), name) catch |err|
+        return Database.catalogError(err);
+    for (partitions) |*own| {
+        try analyze_mod.analyze(db, own.name);
+        try analyzePartitions(db, own.name);
     }
 }
 
@@ -185,7 +199,7 @@ fn checkTable(db: *Database, wanted: *const ast.MaintainedTable) EngineError!voi
 }
 
 /// Refuses a statement inside a transaction of the user.
-fn checkAlone(db: *Database, comptime statement: []const u8) EngineError!void {
+pub fn checkAlone(db: *Database, comptime statement: []const u8) EngineError!void {
     const txn = &(db.current_txn orelse return);
     if (txn.is_implicit) return;
     const text = statement ++ " cannot run inside a transaction block";
@@ -304,7 +318,7 @@ pub fn parseLock(parser: *Parser) Error!ast.LockStmt {
     _ = parser.match(.kw_table);
     var tables: std.ArrayList([]const u8) = .empty;
     while (true) {
-        try tables.append(parser.arena.allocator(), try parser.expectOnly());
+        try tables.append(parser.arena.allocator(), (try parser.expectMaybeOnly()).name);
         if (!parser.match(.comma)) break;
     }
     const mode: ast.LockMode = if (parser.match(.kw_in)) try parseMode(parser) else .writers;

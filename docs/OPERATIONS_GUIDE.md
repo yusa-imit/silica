@@ -618,14 +618,17 @@ for (user_ids) |id| {
 - Use materialized views for complex aggregates
 - Trade storage space for query speed
 
-**Partitioning (future):**
+**Divide very large tables into [partitions](SQL_REFERENCE.md#partitions):**
+
+A query with a condition on the date reads only the partitions that it needs, and an old quarter goes at once
+with `DROP TABLE orders_2026_q1`, where DELETE would have to look for each row.
 
 ```sql
--- Partition large table by date range
 CREATE TABLE orders (
-    id SERIAL PRIMARY KEY,
+    id BIGSERIAL,
     order_date DATE NOT NULL,
-    -- ...
+    total NUMERIC(12, 2),
+    PRIMARY KEY (id, order_date)  -- The key needs the column that divides the table
 ) PARTITION BY RANGE (order_date);
 
 CREATE TABLE orders_2026_q1 PARTITION OF orders

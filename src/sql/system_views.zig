@@ -142,7 +142,7 @@ const own = [_]View.Entry{
         \\JOIN pg_class i ON i.oid = x.indexrelid
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
         \\LEFT JOIN pg_tablespace t ON t.oid = i.reltablespace
-        \\WHERE c.relkind IN ('r', 'm') AND i.relkind = 'i'
+        \\WHERE c.relkind IN ('r', 'm', 'p') AND i.relkind IN ('i', 'I')
     ),
     View.of(
         "pg_matviews",

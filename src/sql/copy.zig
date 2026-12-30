@@ -22,6 +22,8 @@ const foreign_key = @import("foreign_key.zig");
 const interrupt = @import("interrupt.zig");
 const materialized_view = @import("materialized_view.zig");
 const Parser = @import("parser.zig").Parser;
+const Leaves = @import("partition_write.zig").Leaves;
+const RowWriter = @import("row_writer.zig").RowWriter;
 const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const system_function = @import("system_function.zig");
@@ -193,7 +195,13 @@ pub fn write(
         db.detail.explain("Generated columns cannot be used in COPY.", .{});
         return err;
     }
-    const triggers: Triggers = try .load(db, arena, &target, .{ .insert = true });
+    const events: trigger.Events = .{ .insert = true };
+    const triggers: Triggers = try .load(db, arena, &target, events);
+    var writer: RowWriter = .init(db, arena, &target, &triggers, false);
+    defer writer.deinit();
+    if (target.table.isPartitioned()) {
+        writer.leaves = try .create(db, arena, &target, &writer, events);
+    }
     var rows: Rows = .{
         .db = db,
         .stmt = stmt,
@@ -202,7 +210,9 @@ pub fn write(
         .columns = columns,
         .targets = targets,
         .triggers = &triggers,
-        .keeps_rows = foreign_key.hasAny(&target.table) or triggers.items.len > 0,
+        .leaves = writer.leaves,
+        .keeps_rows = foreign_key.hasAny(&target.table) or triggers.items.len > 0 or
+            (if (writer.leaves) |leaves| try leaves.anyNeedsRows() else false),
         .where = if (stmt.where_sql) |sql| where: {
             try table_rules.checkRowCondition(db, arena, &target.table, sql, .copy);
             break :where try db.storedExpr(arena, &target.table, &.{}, sql);
@@ -215,7 +225,7 @@ pub fn write(
         .binary => for (piece.rows.?) |values| try rows.add(values, load.count + 1),
     }
     if (piece.is_last and rows.keeps_rows) {
-        try cascade.finish(&target.table, &triggers, load.changes.items);
+        try cascade.finish(&target.table, &triggers, load.changes.items, writer.leaves);
     }
 }
 
@@ -249,6 +259,8 @@ const Rows = struct {
     columns: []const []const u8,
     targets: []const u16,
     triggers: *const Triggers,
+    /// The partitions if the table is divided.
+    leaves: ?*Leaves,
     /// Whether something looks at all rows in the end.
     keeps_rows: bool,
     where: ?*const ast.Expr,
@@ -448,9 +460,20 @@ const Rows = struct {
         const load = self.load;
         const proposed: ChangedRow = .{ .old = null, .new = row };
         const gpa = arena.allocator();
-        const values = try self.triggers.complete(gpa, self.target, proposed, row) orelse return;
-        const rows = [_]ChangedRow{.{ .old = null, .new = values }};
-        const written = try db.insertRows(arena, self.target, &rows, null, self.triggers);
+        const leaf = if (self.leaves) |leaves| try leaves.leafFor(row) else null;
+        const target = if (leaf) |own| &own.target else self.target;
+        const triggers = if (leaf) |own| &own.triggers else self.triggers;
+        const values = try triggers.proposed(gpa, target, proposed, row) orelse return;
+        if (leaf) |own| if (triggers.hasBeforeRow()) try own.checkStays(values);
+        try db.completeRow(gpa, target, values);
+        const rows = [_]ChangedRow{.{
+            .old = null,
+            .new = values,
+            // The next piece of the data opens the partitions again.
+            .partition = if (leaf == null) "" else try gpa.dupe(u8, target.table.name),
+            .turn = load.count,
+        }};
+        const written = try db.insertRows(arena, target, &rows, null, triggers);
         load.count += 1;
         if (self.keeps_rows) try load.changes.appendSlice(load.kept.allocator(), written);
     }
@@ -612,6 +635,12 @@ pub fn queryOf(db: *Database, arena: Allocator, stmt: *const CopyStmt) EngineErr
         }
         list.writer.print(", \"{s}\"", .{name}) catch return error.OutOfMemory;
     }
+    if (info) |opened| if (stmt.direction == .to and opened.isPartitioned()) {
+        const text = "cannot copy from partitioned table \"{s}\"";
+        const err = db.refuse("42809", table.name, text, .{schema.ownName(table.name)});
+        db.detail.suggest("Try the COPY (SELECT ...) TO variant.", .{});
+        return err;
+    };
     if (table.columns.len == 0) if (info) |opened| {
         for (opened.columns) |column| {
             if (column.flags.is_generated) continue;

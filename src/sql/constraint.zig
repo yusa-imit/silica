@@ -20,6 +20,7 @@ const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const index_build = @import("index_build.zig");
 const notice = @import("notice.zig");
+const partition_define = @import("partition_define.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -449,8 +450,24 @@ pub fn ofNewColumn(
     };
 }
 
-/// The rows that are there have to fulfil a new constraint.
+/// The rows that are there have to fulfil a new constraint. The partitions of the table get the
+/// index of a key too.
 pub fn add(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    definition: *const ast.TableConstraint,
+) EngineError!void {
+    try addAlone(db, arena, table, definition);
+    if (!table.isPartitioned()) return;
+    const altered = try db.openTable(table.name);
+    defer altered.deinit(db.allocator);
+    for (altered.indexes[table.indexes.len..]) |*index| {
+        try partition_define.spreadIndex(db, arena, table.name, index.index_name);
+    }
+}
+
+pub fn addAlone(
     db: *Database,
     arena: *ast.AstArena,
     table: *const TableInfo,
@@ -491,8 +508,13 @@ pub fn add(
     const planned = indexOf(gpa, table, &new[0]) catch |err|
         return Database.catalogError(err);
     if (planned) |without_pages| {
-        const index = try db.emptyIndex(without_pages);
-        try index_build.fill(db, &altered, &index, .refuse_duplicates);
+        var index = without_pages;
+        if (table.isPartitioned()) {
+            try partition_define.checkUnique(db, &altered, &index);
+        } else {
+            index = try db.emptyIndex(index);
+            try index_build.fill(db, &altered, &index, .refuse_duplicates);
+        }
         altered.indexes = try std.mem.concat(gpa, IndexInfo, &.{ table.indexes, &.{index} });
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
@@ -669,6 +691,7 @@ pub fn drop(
             const index = try std.fmt.allocPrint(gpa, "index {s}", .{dropped.name});
             return relation.refusePart(db, gpa, name, what, index, others);
         }
+        try tellAll(db, gpa, others);
         try dropAll(db, gpa, others);
         // One of them can be a constraint of this table.
         if (others.len > 0) {
@@ -679,6 +702,16 @@ pub fn drop(
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
     try foreign_key.forget(db, gpa, table, altered.constraints);
+}
+
+/// Tells the user which foreign keys a CASCADE drops. Those of a partition go with its parent.
+pub fn tellAll(db: *Database, gpa: Allocator, keys: []const foreign_key.Needing) EngineError!void {
+    for (keys) |*key| {
+        if (try foreign_key.isFromParent(db, key)) continue;
+        const args = .{ key.constraint, schema.shown(key.table) };
+        const what = try std.fmt.allocPrint(gpa, "constraint {s} on table {f}", args);
+        try notice.tellCascade(db, what);
+    }
 }
 
 /// Drops foreign keys, for a CASCADE.
@@ -771,6 +804,7 @@ pub fn rename(
         index.index_name = try schema.beside(gpa, table.name, new_name);
         db.catalog.moveComment(old_index_name, index.index_name) catch |err|
             return Database.catalogError(err);
+        try partition_define.renameIndex(db, gpa, table.name, old_index_name, index.index_name);
     }
     var altered = table.*;
     altered.constraints = constraints;

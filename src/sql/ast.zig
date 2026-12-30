@@ -293,6 +293,8 @@ pub const TableRef = union(enum) {
         name: []const u8,
         /// Written with its schema, as `public.users`. That is never a WITH query.
         is_in_schema: bool = false,
+        /// Without the rows of its partitions: `FROM ONLY t`.
+        is_only: bool = false,
         alias: ?[]const u8 = null,
         tablesample: ?TableSample = null,
     },
@@ -1057,6 +1059,8 @@ pub const MergeWhenClause = struct {
 pub const MergeStmt = struct {
     with: With = .{},
     target: []const u8,
+    /// As in `UpdateStmt`.
+    is_only: bool = false,
     target_alias: ?[]const u8 = null,
     source: *const TableRef,
     on: *const Expr,
@@ -1092,6 +1096,8 @@ pub const InsertStmt = struct {
 pub const UpdateStmt = struct {
     with: With = .{},
     table: []const u8,
+    /// Without the rows of its partitions: `UPDATE ONLY t`.
+    is_only: bool = false,
     /// What the statement calls the table. Null for its name.
     alias: ?[]const u8 = null,
     assignments: []const Assignment = &.{},
@@ -1133,6 +1139,7 @@ pub const DeleteStmt = struct {
     with: With = .{},
     table: []const u8,
     /// As in `UpdateStmt`.
+    is_only: bool = false,
     alias: ?[]const u8 = null,
     using: ?JoinedTables = null,
     where: ?*const Expr = null,
@@ -1159,6 +1166,46 @@ pub const CreateTableStmt = struct {
     view_text: []const u8 = "",
     /// Null without ON COMMIT.
     on_commit: ?OnCommit = null,
+    /// Null for a table that has its rows itself.
+    partition_by: ?PartitionBy = null,
+    /// Then `columns` are only the options of columns that the parent has.
+    partition_of: ?PartitionOf = null,
+};
+
+/// How a table is divided.
+pub const PartitionStrategy = enum(u8) { range = 'r', list = 'l', hash = 'h' };
+
+/// PARTITION BY RANGE (day, lower(name)).
+pub const PartitionBy = struct {
+    strategy: PartitionStrategy,
+    /// The columns and expressions of the key.
+    items: []const IndexItem,
+};
+
+/// PARTITION OF parent FOR VALUES ...
+pub const PartitionOf = struct { parent: []const u8, bound: PartitionBound };
+
+/// ATTACH PARTITION
+pub const AttachedPartition = struct { name: []const u8, bound: PartitionBound };
+
+/// DETACH PARTITION
+pub const DetachedPartition = struct {
+    name: []const u8,
+    mode: enum { at_once, concurrently, finalize } = .at_once,
+};
+
+/// Which rows a partition takes.
+pub const PartitionBound = union(enum) {
+    /// Those that no other partition takes.
+    default,
+    /// FOR VALUES IN (...).
+    list: []const *const Expr,
+    /// FOR VALUES FROM (...) TO (...).
+    range: struct { from: []const Edge, to: []const Edge },
+    /// FOR VALUES WITH (MODULUS 4, REMAINDER 0).
+    hash: struct { modulus: i64, remainder: i64 },
+
+    pub const Edge = union(enum) { min, max, value: *const Expr };
 };
 
 /// PREPARE name (types) AS statement.
@@ -1255,6 +1302,8 @@ pub const DropStmt = struct {
 /// TRUNCATE TABLE statement.
 pub const TruncateStmt = struct {
     names: []const []const u8,
+    /// Those behind ONLY. That is an error for a partitioned table, which has no rows itself.
+    only_names: []const []const u8 = &.{},
     /// The sequences of the columns begin again.
     restarts_identity: bool = false,
     /// The tables with foreign keys to them are emptied too.
@@ -1305,6 +1354,8 @@ pub const CreateIndexStmt = struct {
     /// Empty if the statement has none.
     name: []const u8,
     table: []const u8,
+    /// The partitions of the table get no index: `ON ONLY t`.
+    is_only: bool = false,
     columns: []const IndexItem = &.{},
     /// Non-indexed columns included in the index for covering (index-only) scans
     included_columns: []const []const u8 = &.{},
@@ -1458,6 +1509,8 @@ pub const AlterIndexStmt = struct {
     if_exists: bool = false,
     /// Null for what changes nothing here (`storage_option.zig`).
     new_name: ?[]const u8 = null,
+    /// ATTACH PARTITION, with the index of the partition.
+    part: ?[]const u8 = null,
 };
 
 /// ALTER ... OWNER TO.
@@ -2079,6 +2132,8 @@ pub const AlterTableAction = union(enum) {
     rename_to: []const u8,
     /// SET SCHEMA, with the whole new name.
     set_schema: []const u8,
+    attach_partition: AttachedPartition,
+    detach_partition: DetachedPartition,
 };
 
 /// `ADD CONSTRAINT name UNIQUE USING INDEX index`
@@ -2099,6 +2154,8 @@ pub const RefreshStmt = struct {
 /// ALTER TABLE, which is for views too, ALTER VIEW and ALTER MATERIALIZED VIEW.
 pub const AlterTableStmt = struct {
     table_name: []const u8,
+    /// Without its partitions: `ALTER TABLE ONLY t`.
+    is_only: bool = false,
     /// What the statement calls it.
     kind: enum { table, view, materialized_view } = .table,
     if_exists: bool = false,

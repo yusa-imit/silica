@@ -76,6 +76,7 @@ pub fn scanTable(
     const arena = self.arena;
     const alias = try arena.dupe(u8, schema.ownName(scan.name()));
     var node = try nodeOf(self, kind, scan.table, alias);
+    if (scan.number > 0) node.shown_alias = try shownAlias(self, scan);
     const all: Estimate = .ofTable(try self.db.guessRowCount(table), guess.widthOfAll(table));
     node.estimate = all;
     if (self.options.verbose) {
@@ -117,6 +118,13 @@ pub fn scanTable(
         },
     }
     return self.add(rows, 0, node);
+}
+
+/// `ev_1` for the first of several partitions of `ev`.
+fn shownAlias(self: *Explanation, scan: PlanNode.Scan) Allocator.Error![]const u8 {
+    const alias = schema.ownName(scan.name());
+    if (scan.number == 0) return self.arena.dupe(u8, alias);
+    return std.fmt.allocPrint(self.arena, "{s}_{d}", .{ alias, scan.number });
 }
 
 /// `system ('10'::real) REPEATABLE ('5'::double precision)`
@@ -289,6 +297,36 @@ fn nodeOf(
     };
 }
 
+/// The rows of the last `count` operators, which read the partitions of a table.
+pub fn describeAppend(
+    self: *Explanation,
+    rows: RowIterator,
+    count: usize,
+) EngineError!RowIterator {
+    if (count == 1) return rows;
+    if (count > 1) return self.add(rows, count, .{ .kind = .append });
+    const never = try self.arena.dupe([]const u8, &.{"false"});
+    return self.add(rows, 0, .{ .kind = .result, .filters = .fromOwnedSlice(never) });
+}
+
+/// The same in the order of `items`.
+pub fn describeMerge(
+    self: *Explanation,
+    rows: RowIterator,
+    count: usize,
+    items: []const ast.OrderByItem,
+) EngineError!RowIterator {
+    if (count < 2 or !self.isNew()) {
+        if (count < 2) return describeAppend(self, rows, count);
+        return self.again(rows, .merge_append);
+    }
+    var node: Node = .{ .kind = .merge_append };
+    const keys = try self.arena.alloc([]const u8, items.len);
+    for (keys, items) |*text, *item| text.* = try sortText(self, item);
+    try addList(self, &node, "Sort Key", keys);
+    return self.add(rows, count, node);
+}
+
 /// The rows of a WITH query, or those of a system table.
 pub fn scanOther(
     self: *Explanation,
@@ -324,6 +362,11 @@ pub fn scanTarget(
     wanted: *const Database.WantedRows,
 ) EngineError!RowIterator {
     if (!self.isNew()) return self.again(rows, null);
+    if (scan.root != null) try self.targets.append(self.arena, .{
+        .relation = try self.arena.dupe(u8, schema.ownName(scan.table)),
+        .schema = try self.arena.dupe(u8, schema.split(scan.table).schema),
+        .alias = try shownAlias(self, scan),
+    });
     var arena: ast.AstArena = .init(self.db.allocator);
     defer arena.deinit();
     const db = self.db;
@@ -364,9 +407,16 @@ pub fn target(
     own: *const WriteTarget,
     plan: *const PlanNode,
     wanted: *const Database.WantedRows,
+    /// See `PlanNode.Scan.number`.
+    number: usize,
 ) EngineError!TargetWatches {
     const predicate = if (plan.* == .filter) plan.filter.predicate else null;
     var scan = if (plan.* == .filter) plan.filter.input.scan else plan.scan;
+    if (own.leaf != null) {
+        scan.alias = scan.name();
+        scan.root = scan.table;
+    }
+    scan.number = @intCast(number);
     scan.table = own.table.name;
     if (predicate) |expr| try self.meet(expr);
     const rows: RowIterator = .from(&NoRows.one);
@@ -383,6 +433,13 @@ pub fn target(
         .scanned = self.watch(if (stages.len > 1) &stages[0].counts else try unseen(self)),
         .kept = self.watch(last),
     };
+}
+
+/// Takes down that a statement reads several partitions, one after another.
+pub fn appendTargets(self: *Explanation, count: usize) EngineError!?explain.Watch {
+    _ = try describeAppend(self, .from(&NoRows.one), count);
+    if (count == 1) return null;
+    return self.watch(&self.top().?.stages.items[0].counts);
 }
 
 fn unseen(self: *Explanation) Allocator.Error!*explain.Counts {
@@ -441,6 +498,7 @@ pub fn change(
         .delete => "Delete",
         else => "Merge",
     };
+    node.targets = try self.targets.toOwnedSlice(arena);
     for (plan.returning orelse &.{}) |*column| if (column.* == .expr) {
         _ = try self.textOf(column.expr.value, null); // Its queries belong to this node.
     };

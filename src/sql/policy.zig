@@ -394,9 +394,9 @@ fn conditionOfScan(
     arena: *ast.AstArena,
     scan: PlanNode.Scan,
 ) EngineError!*const Expr {
-    const readable = (try condition(db, arena, scan.table, .select, .existing)).?;
+    const readable = (try condition(db, arena, scan.named(), .select, .existing)).?;
     const command = scan.command orelse return readable;
-    const own = (try condition(db, arena, scan.table, command, .existing)).?;
+    const own = (try condition(db, arena, scan.named(), command, .existing)).?;
     return if (areSame(own, readable)) readable else join(arena, own, .@"and", readable);
 }
 
@@ -440,7 +440,7 @@ pub const PolicyOp = struct {
         const gpa = explanation.arena;
         const command = if (self.scan.command) |command| @tagName(command) else "";
         const user = db.acting orelse db.catalog.user.current;
-        const key = try std.mem.join(gpa, "\x00", &.{ self.scan.table, command, user });
+        const key = try std.mem.join(gpa, "\x00", &.{ self.scan.named(), command, user });
         if (explanation.policies.get(key)) |known| return known;
         // It lives as long as the explanation.
         var arena: ast.AstArena = .init(gpa);
@@ -497,7 +497,7 @@ pub const PolicyOp = struct {
         const db = self.db;
         if (db.policy_depth == depth_max) {
             const text = "infinite recursion detected in policy for relation \"{s}\"";
-            const name = schema.ownName(self.scan.table);
+            const name = schema.ownName(self.scan.named());
             return reason.give(error.UnsupportedExpression, "42P17", text, .{name});
         }
         db.policy_depth += 1;

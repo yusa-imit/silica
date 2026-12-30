@@ -101,6 +101,12 @@ fn findValues(
             }
             _ = rewrite.any(finder, *const Expr, typed);
         },
+        .partition_key => |of| {
+            const table = try db.openTable(of.table);
+            defer table.deinit(db.allocator);
+            const typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
+            _ = rewrite.any(finder, *const Expr, typed);
+        },
         .policy, .trigger, .function => unreachable,
     }
     if (finder.is_out_of_memory.*) return EngineError.OutOfMemory;

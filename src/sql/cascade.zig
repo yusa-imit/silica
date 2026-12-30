@@ -20,6 +20,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const Reference = foreign_key.Reference;
+const Leaves = @import("partition_write.zig").Leaves;
 const PlanNode = @import("planner.zig").PlanNode;
 const StoredEntry = Database.RowScan.StoredEntry;
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -34,27 +35,40 @@ pub fn checksNew(table: *const TableInfo) bool {
     return foreign_key.hasAny(table) or deferrable_key.hasAny(table);
 }
 
+/// Whether something happens for the rows that a statement has written to `table`, or comes from
+/// the parents of it.
+fn needsRows(table: *const TableInfo) bool {
+    return table.children.len > 0 or table.isPartition() or checksNew(table);
+}
+
 /// `changes` are all rows that a statement has written to `table`. Those of an INSERT can be
 /// missing if `checksNew` is false and the table has no triggers.
 pub fn finish(
     table: *const TableInfo,
     triggers: *const Triggers,
-    changes: []const ChangedRow,
+    changes: []ChangedRow,
+    /// Has the partitions if the table is divided.
+    leaves: ?*Leaves,
 ) EngineError!void {
-    if (table.children.len == 0 and !checksNew(table)) return triggers.after(changes);
+    if (leaves) |own| {
+        if (!own.needsRows()) return triggers.after(&.{});
+        std.mem.sort(ChangedRow, changes, {}, ChangedRow.comesBefore);
+    } else if (!needsRows(table)) return triggers.after(changes);
     var arena: ast.AstArena = .init(triggers.db.allocator);
     defer arena.deinit();
     var scratch: std.heap.ArenaAllocator = .init(triggers.db.allocator);
     defer scratch.deinit();
     var cascade: Cascade = .{ .db = triggers.db, .arena = &arena, .scratch = &scratch };
     defer cascade.deinit();
-    try cascade.start(table.name, triggers, changes);
+    try cascade.start(table.name, triggers, changes, leaves);
     while (cascade.next()) |step| try cascade.take(step);
 }
 
 const Table = struct {
     info: TableInfo,
     has_deferrable_key: bool,
+    /// The tables with a foreign key to this one, or to one that it is a partition of.
+    named_by: []const NamedBy,
     /// The rows that its rows name. Null until something asks for them.
     parents: ?[]Reference = null,
     /// The rows that name its rows.
@@ -65,6 +79,9 @@ const Table = struct {
     end: std.EnumArray(ast.TriggerEvent, usize) = .initFill(0),
 };
 
+/// A table with a foreign key, and the table that the key names.
+const NamedBy = struct { child: []const u8, parent: []const u8 };
+
 const Child = struct {
     reference: Reference,
     table: *Table,
@@ -73,7 +90,22 @@ const Child = struct {
     update: ?*Statement = null,
 };
 
-const Statement = struct { target: Database.WriteTarget, triggers: Triggers };
+const Statement = struct {
+    target: Database.WriteTarget,
+    triggers: Triggers,
+    /// Null for a table without partitions, which gets a writer for each action.
+    divided: ?Divided = null,
+
+    /// For the partitions of the table that the foreign key was given to. A row can go from one to
+    /// another.
+    const Divided = struct {
+        table: *Table,
+        /// The columns that the action sets.
+        places: []const u16,
+        event: ast.TriggerEvent,
+        writer: RowWriter,
+    };
+};
 
 const Step = struct {
     table: *Table,
@@ -101,6 +133,9 @@ const Cascade = struct {
     steps_done: usize = 0,
 
     fn deinit(self: *Cascade) void {
+        for (self.statements.items) |statement| {
+            if (statement.divided) |*divided| divided.writer.deinit();
+        }
         for (self.tables.items) |table| table.info.deinit(self.db.allocator);
         for (self.statements.items) |statement| statement.target.table.deinit(self.db.allocator);
     }
@@ -110,9 +145,12 @@ const Cascade = struct {
         name: []const u8,
         triggers: *const Triggers,
         changes: []const ChangedRow,
+        leaves: ?*Leaves,
     ) EngineError!void {
         const table = try self.openTable(name) orelse return self.db.noTable(name);
-        try self.wait(table, triggers, changes);
+        if (leaves == null) {
+            try self.wait(table, triggers, changes);
+        } else try self.waitForParts(changes, leaves.?);
         for (trigger.events_after) |event| {
             table.has_begun.set(event, triggers.hasBefore(event));
             try self.waitForEnd(table, triggers, event);
@@ -122,6 +160,20 @@ const Cascade = struct {
     }
 
     // ── Queue ──
+
+    /// As `wait`, for rows of partitions.
+    fn waitForParts(
+        self: *Cascade,
+        changes: []const ChangedRow,
+        leaves: *Leaves,
+    ) EngineError!void {
+        for (changes) |*change| {
+            const table = try self.openTable(change.partition) orelse
+                return self.db.noTable(change.partition);
+            const leaf = try leaves.leafNamed(change.partition);
+            try self.wait(table, &leaf.triggers, change[0..1]);
+        }
+    }
 
     fn wait(
         self: *Cascade,
@@ -171,8 +223,13 @@ const Cascade = struct {
                 try deferrable_key.check(self.db, self.scratch.allocator(), table, new);
             }
         }
-        if (change.old != null and try self.changesKey(&step.table.info, change)) {
-            for (try self.childrenOf(step.table)) |*child| try self.follow(child, change);
+        if (change.old != null) {
+            // For a foreign key, a row that goes to another partition is an UPDATE.
+            var keyed = change;
+            if (change.new == null) keyed.new = change.moved;
+            if (try self.changesKey(step.table, keyed)) {
+                for (try self.childrenOf(step.table)) |*child| try self.follow(child, keyed);
+            }
         }
         if (change.new != null) {
             for (try self.parentsOf(step.table)) |*reference| try self.check(reference, change);
@@ -190,9 +247,26 @@ const Cascade = struct {
         try self.tables.ensureUnusedCapacity(gpa, 1);
         const table = try gpa.create(Table);
         const info = try foreign_key.openTable(self.db, name) orelse return null;
-        table.* = .{ .info = info, .has_deferrable_key = deferrable_key.hasAny(&info) };
+        table.* = .{
+            .info = info,
+            .has_deferrable_key = deferrable_key.hasAny(&info),
+            .named_by = &.{},
+        };
         self.tables.appendAssumeCapacity(table);
+        table.named_by = try self.namedBy(&table.info);
         return table;
+    }
+
+    fn namedBy(self: *Cascade, table: *const TableInfo) EngineError![]const NamedBy {
+        const gpa = self.arena.allocator();
+        var all: std.ArrayList(NamedBy) = .empty;
+        for (table.children) |child| {
+            try all.append(gpa, .{ .child = child, .parent = table.name });
+        }
+        if (table.isPartition()) if (try self.openTable(table.parent)) |parent| {
+            try all.appendSlice(gpa, parent.named_by);
+        };
+        return all.items;
     }
 
     fn parentsOf(self: *Cascade, table: *Table) EngineError![]const Reference {
@@ -213,12 +287,13 @@ const Cascade = struct {
         if (table.children) |children| return children;
         const gpa = self.arena.allocator();
         var children: std.ArrayList(Child) = .empty;
-        for (table.info.children) |name| {
-            const child = try self.openTable(name) orelse continue;
+        for (table.named_by) |named_by| {
+            const child = try self.openTable(named_by.child) orelse continue;
+            if (child.info.isPartitioned()) continue; // Its partitions have the rows and the key.
             for (child.info.constraints) |constraint| {
                 if (constraint.rule != .foreign_key) continue;
                 const parent = constraint.rule.foreign_key.parent;
-                if (!std.mem.eql(u8, parent, table.info.name)) continue;
+                if (!std.mem.eql(u8, parent, named_by.parent)) continue;
                 try children.append(gpa, .{
                     .reference = try .init(gpa, constraint, &child.info, &table.info),
                     .table = child,
@@ -233,10 +308,10 @@ const Cascade = struct {
 
     /// Whether a row that is there no more, or not as it was, had another key. Most updates of a
     /// parent do not change one, and need no look at its children.
-    fn changesKey(self: *Cascade, table: *const TableInfo, change: ChangedRow) EngineError!bool {
-        if (table.children.len == 0) return false;
+    fn changesKey(self: *Cascade, table: *const Table, change: ChangedRow) EngineError!bool {
+        if (table.named_by.len == 0) return false;
         const new = change.new orelse return true;
-        for (table.indexes) |index| {
+        for (table.info.indexes) |index| {
             // A foreign key names the columns of a plain one.
             if (!index.allowsOne() or !index.isPlain()) continue;
             for (0..index.columnCount()) |i| {
@@ -304,8 +379,8 @@ const Cascade = struct {
         when: enum { always, if_gone, if_gone_at_the_end },
     ) EngineError!void {
         // Another row can have got the key in the same statement.
-        if (when != .always and try reference.hasParent(self.db, key)) return;
         const scratch = self.scratch.allocator();
+        if (when != .always and try reference.hasKeyOf(self.db, scratch, old)) return;
         const rows = try reference.rowsWith(self.db, scratch, key, old, 1);
         if (rows.len == 0) return;
         if (when == .if_gone_at_the_end and try self.waits(reference, .parent, old)) return;
@@ -345,42 +420,98 @@ const Cascade = struct {
             .update => &child.update,
             .insert, .truncate => unreachable, // No action is one of them.
         };
-        const statement = cached.* orelse try self.newStatement(child, event);
+        const statement = cached.* orelse if (try self.tableOfKey(child)) |table|
+            try self.dividedStatement(child, table, event)
+        else
+            try self.newStatement(child, child.table, event);
         cached.* = statement;
-        if (!child.table.has_begun.get(event)) {
-            child.table.has_begun.set(event, true);
+        const table = if (statement.divided) |*divided| divided.table else child.table;
+        if (!table.has_begun.get(event)) {
+            table.has_begun.set(event, true);
             try statement.triggers.beforeStatement();
         }
         return statement;
     }
 
+    /// The partitioned table that has the foreign key of a partition too. Null if there is none.
+    fn tableOfKey(self: *Cascade, child: *const Child) EngineError!?*Table {
+        if (!child.table.info.isPartition()) return null;
+        const name = try child.reference.tableOfKey(self.db, self.arena.allocator());
+        if (std.mem.eql(u8, name, child.table.info.name)) return null;
+        return self.openTable(name);
+    }
+
+    /// The other partitions share the statement.
+    fn dividedStatement(
+        self: *Cascade,
+        child: *const Child,
+        table: *Table,
+        event: ast.TriggerEvent,
+    ) EngineError!*Statement {
+        const places = child.reference.places;
+        for (self.statements.items) |statement| {
+            const divided = &(statement.divided orelse continue);
+            if (divided.table != table or divided.event != event) continue;
+            if (std.mem.eql(u16, divided.places, places)) return statement;
+        }
+        const statement = try self.newStatement(child, table, event);
+        const target = &statement.target;
+        statement.divided = .{
+            .table = table,
+            .places = places,
+            .event = event,
+            .writer = .init(self.db, self.arena, target, &statement.triggers, false),
+        };
+        const writer = &statement.divided.?.writer;
+        const events = eventsOf(try self.namesOf(&table.info, places), event);
+        writer.leaves = try .create(self.db, self.arena, target, writer, events);
+        return statement;
+    }
+
+    fn namesOf(
+        self: *Cascade,
+        table: *const TableInfo,
+        places: []const u16,
+    ) Allocator.Error![]const []const u8 {
+        const names = try self.arena.allocator().alloc([]const u8, places.len);
+        for (names, places) |*name, place| name.* = table.columns[place].name;
+        return names;
+    }
+
+    fn eventsOf(names: []const []const u8, event: ast.TriggerEvent) trigger.Events {
+        return if (event == .delete) .{ .delete = true } else .{ .update = names };
+    }
+
     fn newStatement(
         self: *Cascade,
         child: *const Child,
+        target: *Table,
         event: ast.TriggerEvent,
     ) EngineError!*Statement {
         const gpa = self.arena.allocator();
-        const table = &child.table.info;
+        const table = &target.info;
         try self.statements.ensureUnusedCapacity(gpa, 1);
         const statement = try gpa.create(Statement);
+        statement.divided = null;
         statement.target = try self.db.writeTarget(self.arena, table.name, .{
             .kind = if (event == .delete) .delete else .update,
             .reads_rows = false,
         });
         self.statements.appendAssumeCapacity(statement);
         statement.target.row_policies = &.{};
-        const names = try gpa.alloc([]const u8, child.reference.places.len);
-        for (names, child.reference.places) |*name, place| name.* = table.columns[place].name;
-        statement.triggers = try .load(self.db, self.arena, &statement.target, switch (event) {
-            .delete => .{ .delete = true },
-            else => .{ .update = names },
-        });
+        const events = eventsOf(try self.namesOf(table, child.reference.places), event);
+        statement.triggers = try .load(self.db, self.arena, &statement.target, events);
         return statement;
     }
 
     fn deleteRows(self: *Cascade, child: *Child, rows: []const StoredEntry) EngineError!void {
         const db = self.db;
         const statement = try self.begin(child, .delete);
+        if (statement.divided) |*divided| {
+            const leaf = try divided.writer.leaves.?.leafNamed(child.table.info.name);
+            for (rows) |row| _ = try leaf.writer.delete(row);
+            return self.finishDivided(statement);
+        }
         const triggers = &statement.triggers;
         var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
         for (rows) |row| {
@@ -390,6 +521,19 @@ const Cascade = struct {
         try self.wait(child.table, triggers, writer.done.items);
         try self.waitForEnd(child.table, triggers, .delete);
         try db.advanceStatement();
+    }
+
+    /// Writes the rows that an action has changed in partitions.
+    fn finishDivided(self: *Cascade, statement: *Statement) EngineError!void {
+        const divided = &statement.divided.?;
+        const writer = &divided.writer;
+        try writer.finish();
+        const done = writer.done.items;
+        writer.done = .empty;
+        std.mem.sort(ChangedRow, done, {}, ChangedRow.comesBefore);
+        try self.waitForParts(done, writer.leaves.?);
+        try self.waitForEnd(divided.table, &statement.triggers, divided.event);
+        try self.db.advanceStatement();
     }
 
     fn updateRows(
@@ -406,6 +550,11 @@ const Cascade = struct {
         const assignments = try self.assignmentsOf(&child.reference, new_key);
         // The assignments read no column.
         const no_columns: executor.Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
+        if (statement.divided) |*divided| {
+            const leaf = try divided.writer.leaves.?.leafNamed(child.table.info.name);
+            for (rows) |row| _ = try leaf.writer.update(row, assignments, places, &no_columns);
+            return self.finishDivided(statement);
+        }
         var writer: RowWriter = .init(db, self.arena, &statement.target, triggers, false);
         for (rows) |row| {
             _ = try writer.update(row, assignments, places, &no_columns);
@@ -447,8 +596,8 @@ const Cascade = struct {
             if (is_same) return;
         }
         const scratch = self.scratch.allocator();
+        if (try reference.hasParentOf(self.db, scratch, new)) return;
         const key = try reference.keyOfChild(self.db, scratch, new) orelse return;
-        if (try reference.hasParent(self.db, key)) return;
 
         // A trigger or an action can have changed the row since. That has a check of its own.
         assert(change.key.len > 0);

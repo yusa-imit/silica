@@ -32,7 +32,7 @@ pub const views = [_]View.Entry{
         \\commit_action: NULL
     ,
         \\FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        \\WHERE c.relkind IN ('r', 'v')
+        \\WHERE c.relkind IN ('r', 'v', 'p')
     ),
     View.standard("columns", columns ++ "\n" ++
         \\is_self_referencing: 'NO'
@@ -66,7 +66,7 @@ pub const views = [_]View.Entry{
         \\    pg_depend p JOIN pg_sequence s ON s.seqrelid = p.objid
         \\) ON a.attidentity <> '' AND p.deptype = 'i' AND p.refobjid = a.attrelid
         \\    AND p.refobjsubid = a.attnum
-        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'p')
     ),
     View.standard("table_constraints",
         \\constraint_catalog: current_database()
@@ -410,7 +410,7 @@ pub const views = [_]View.Entry{
         \\JOIN pg_attribute a ON a.atttypid = o.oid
         \\JOIN pg_class c ON c.oid = a.attrelid
         \\JOIN pg_namespace nc ON nc.oid = c.relnamespace
-        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'p')
     ),
     View.standard("column_udt_usage", type_name ++
         \\table_catalog: current_database()
@@ -424,7 +424,7 @@ pub const views = [_]View.Entry{
         \\JOIN pg_type o ON o.oid = a.atttypid
         \\JOIN pg_type t ON t.oid = CASE o.typtype WHEN 'd' THEN o.typbasetype ELSE o.oid END
         \\JOIN pg_namespace tn ON tn.oid = t.typnamespace
-        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'p')
     ),
     View.standard("element_types",
         \\object_catalog: current_database()
@@ -452,7 +452,7 @@ pub const views = [_]View.Entry{
         \\JOIN pg_type t ON t.oid = a.atttypid AND t.typelem <> 0 AND t.typlen = -1
         \\JOIN pg_type e ON e.oid = t.typelem
         \\JOIN pg_namespace tn ON tn.oid = e.typnamespace
-        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'p')
     ),
 };
 
@@ -548,7 +548,7 @@ const not_null_columns =
     \\FROM pg_attribute a
     \\JOIN pg_class c ON c.oid = a.attrelid
     \\JOIN pg_namespace n ON n.oid = c.relnamespace
-    \\WHERE a.attnotnull AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind = 'r'
+    \\WHERE a.attnotnull AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p')
 ;
 
 const rules = " WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT'" ++
@@ -594,7 +594,7 @@ const granted_tables =
     \\FROM pg_class c
     \\JOIN pg_namespace n ON n.oid = c.relnamespace
     \\CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) AS g
-    \\WHERE c.relkind IN ('r', 'v')
+    \\WHERE c.relkind IN ('r', 'v', 'p')
 ;
 
 const column_grants = grant_roles ++
@@ -614,7 +614,7 @@ const granted_columns =
     \\    SELECT * FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner)))
     \\    UNION SELECT * FROM aclexplode(a.attacl)
     \\) AS g
-    \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+    \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v', 'p')
     \\    AND g.privilege_type IN ('INSERT', 'SELECT', 'UPDATE', 'REFERENCES')
 ;
 

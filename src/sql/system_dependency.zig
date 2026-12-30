@@ -252,6 +252,10 @@ const List = struct {
                 if (!std.mem.eql(u8, index.info.index_name, of.name)) continue;
                 break .{ .class = .pg_class, .number = relation.number };
             } else null,
+            .partition_key => |of| .{
+                .class = .pg_class,
+                .number = (snapshot.findRelation(of.table) orelse return null).number,
+            },
             .policy => |of| .{
                 .class = .pg_policy,
                 .number = try snapshot.numberFor("policy", of.table, of.name),

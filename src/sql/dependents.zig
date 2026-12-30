@@ -447,6 +447,7 @@ pub const Dependents = struct {
         return switch (owner) {
             .default, .generated, .check, .policy => |of| .{ .table = of.table },
             .index => |of| .{ .table = of.table },
+            .partition_key => |of| .{ .table = of.table },
             .trigger => |trigger| .{ .table = trigger.table, .row_names = &.{ "new", "old" } },
             .view, .materialized_view, .function, .domain_default, .domain_check => null,
         };
@@ -588,6 +589,11 @@ pub const Dependents = struct {
             .index => |of| {
                 const names = &[_][]const u8{of.name};
                 try relation.dropIndexes(db, gpa, &.{ .names = names, .if_exists = true });
+            },
+            .partition_key => |of| {
+                const names = &[_][]const u8{of.table};
+                const stmt: ast.DropStmt = .{ .names = names, .if_exists = true, .cascade = true };
+                try relation.drop(db, self.arena, .table, &stmt);
             },
             .default, .domain_check, .domain_default => {
                 stored_text.replace(&db.catalog, gpa, owner, "") catch |err|

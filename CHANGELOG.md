@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Partitions**: `CREATE TABLE ... PARTITION BY RANGE`, `LIST` and `HASH`, and `PARTITION OF`. A row goes to the
+  partition that takes it, also with COPY and MERGE, and moves when an UPDATE changes its key. A query reads only the
+  partitions that can have what it looks for. Keys, indexes, checks, foreign keys and triggers of the table count for
+  all partitions. `ATTACH PARTITION`, `DETACH PARTITION`, `FROM ONLY`, `pg_partition_tree()`, and `\d+` of psql and
+  `pg_dump` know them. See [Partitions](docs/SQL_REFERENCE.md#partitions).
+- `CREATE INDEX ... ON ONLY` and `ALTER INDEX ... ATTACH PARTITION`.
 - **`--cache-size`** sets how much memory the server and the shell use for pages of the database, 128 MB without it as in
   PostgreSQL. They had 8 MB, and nobody could change it. `SHOW shared_buffers` says how much it is.
 - `pg_settings` shows amounts as numbers with a `unit`, and what a setting can be, as PostgreSQL does.

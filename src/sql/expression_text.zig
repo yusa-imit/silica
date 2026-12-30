@@ -30,13 +30,16 @@ pub const Printer = struct {
         shows: enum { none, others, all } = .none,
         /// The table of the columns that are written without one.
         table: ?[]const u8 = null,
+        /// What to write for `table`, if it is something else.
+        shown: ?[]const u8 = null,
 
         fn tableFor(self: Columns, prefix: ?[]const u8) ?[]const u8 {
             const table = schema.ownName(prefix orelse self.table orelse return null);
+            const is_own = std.mem.eql(u8, table, self.table orelse "");
             return switch (self.shows) {
                 .none => null,
-                .others => if (std.mem.eql(u8, table, self.table orelse "")) null else table,
-                .all => table,
+                .others => if (is_own) null else table,
+                .all => if (is_own) self.shown orelse table else table,
             };
         }
     };

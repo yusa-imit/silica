@@ -1165,10 +1165,9 @@ When a cycle is detected, abort the **youngest transaction** (highest txn_id) to
 1. **Parallel query execution**: Intra-query parallelism for large scans/aggregates
 2. **Adaptive indexing**: Automatic index creation based on query patterns
 3. **Compression**: Page-level compression (LZ4, Zstd)
-4. **Partitioning**: Range, hash, list partitioning
-5. **Materialized views**: Incremental maintenance
-6. **Query compilation**: JIT compilation for hot paths (LLVM backend)
-7. **Distributed transactions**: 2PC for multi-database consistency
+4. **Materialized views**: Incremental maintenance
+5. **Query compilation**: JIT compilation for hot paths (LLVM backend)
+6. **Distributed transactions**: 2PC for multi-database consistency
 
 ### Optimization Opportunities
 

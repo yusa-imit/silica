@@ -181,10 +181,43 @@ const Tree = struct {
             try self.writeHead(node, child);
         } else try self.writeNames(node, child, relationship);
         try self.writeNumbers(node);
+        try self.writeTargets(node);
         try self.writeProperties(node);
         try self.writeChildren(node);
         report.indent = indent;
         try report.close("Plan", .object);
+    }
+
+    /// `Update on ev_2024 ev_1` for each partition.
+    fn writeTargets(self: *const Tree, node: *const Node) Writer.Error!void {
+        if (node.targets.len == 0) return;
+        const report = self.report;
+        const shows_schema = self.own.options.verbose;
+        if (!self.isText()) try report.open("Target Tables", "Target Tables", .list);
+        for (node.targets) |*target| {
+            if (!self.isText()) {
+                try report.open("Target Table", null, .object);
+                try report.text("Relation Name", target.relation);
+                if (shows_schema) try report.text("Schema", target.schema);
+                try report.text("Alias", target.alias);
+                try report.close("Target Table", .object);
+                continue;
+            }
+            const out = report.out;
+            try report.writeSpaces(0);
+            try out.print("{s} on ", .{node.operation});
+            if (shows_schema) {
+                try tokenizer.writeName(out, target.schema);
+                try out.writeAll(".");
+            }
+            try tokenizer.writeName(out, target.relation);
+            if (!std.mem.eql(u8, target.relation, target.alias)) {
+                try out.writeAll(" ");
+                try tokenizer.writeName(out, target.alias);
+            }
+            try out.writeAll("\n");
+        }
+        if (!self.isText()) try report.close("Target Tables", .list);
     }
 
     /// `->  Index Scan Backward using t_pkey on t u`
@@ -237,7 +270,7 @@ const Tree = struct {
                 try out.writeAll(".");
             }
             try tokenizer.writeName(out, relation);
-            const alias = node.alias orelse relation;
+            const alias = node.shown_alias orelse node.alias orelse relation;
             if (!std.mem.eql(u8, alias, relation)) {
                 try out.writeAll(" ");
                 try tokenizer.writeName(out, alias);
@@ -290,7 +323,10 @@ const Tree = struct {
             const shows_schema = self.own.options.verbose and hasSchema(node);
             if (shows_schema) try report.text("Schema", node.schema);
         }
-        const alias = if (kind == .values_scan) "*VALUES*" else node.alias;
+        const alias = if (kind == .values_scan)
+            "*VALUES*"
+        else
+            node.shown_alias orelse node.alias;
         if (alias) |name| try report.text("Alias", name);
         if (kind.isJoin()) try report.text("Join Type", switch (self.joinTypeOf(node)) {
             .left => "Left",
@@ -498,6 +534,7 @@ fn nameOf(kind: explain.Kind) []const u8 {
         .unique => "Unique",
         .limit => "Limit",
         .append => "Append",
+        .merge_append => "Merge Append",
         .recursive_union => "Recursive Union",
         .set_op => "SetOp",
         .window_agg => "WindowAgg",

@@ -41,6 +41,7 @@ const role = @import("role.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
+const partition_syntax = @import("partition_syntax.zig");
 const storage_option = @import("storage_option.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
@@ -275,7 +276,7 @@ pub const Parser = struct {
     }
 
     /// Arena allocator for AST nodes.
-    fn alloc(self: *Parser) Allocator {
+    pub fn alloc(self: *Parser) Allocator {
         return self.arena.allocator();
     }
 
@@ -400,7 +401,7 @@ pub const Parser = struct {
         return text;
     }
 
-    fn addError(self: *Parser, t: Token, msg: []const u8) Error!void {
+    pub fn addError(self: *Parser, t: Token, msg: []const u8) Error!void {
         self.errors.append(
             self.infra_alloc,
             .{ .message = msg, .token = t },
@@ -648,7 +649,21 @@ pub const Parser = struct {
         return self.join(schema, name);
     }
 
-    const Readable = struct { name: []const u8, alias: ?[]const u8 = null };
+    const Readable = struct {
+        name: []const u8,
+        /// The name as the statement has it, without `ONLY`.
+        token: Token,
+        alias: ?[]const u8 = null,
+        is_only: bool = false,
+    };
+
+    /// All from a token to the one before the next.
+    fn spanFrom(self: *const Parser, start: Token) Token {
+        const end = self.tokens[self.pos - 1];
+        var token = start;
+        token.len = end.start + end.len - start.start;
+        return token;
+    }
 
     /// A table that a query reads. It can be one of the system.
     fn expectReadable(self: *Parser) Error!Readable {
@@ -659,9 +674,9 @@ pub const Parser = struct {
         const is_own = has_schema and std.mem.eql(u8, self.nameOf(start), own_schema);
         if (!is_standard and !is_own) {
             if (!has_schema and isName(start) and self.namesWithQuery(self.nameOf(start))) {
-                return .{ .name = try self.expectIdentifier() };
+                return .{ .name = try self.expectIdentifier(), .token = start };
             }
-            return self.readable(try self.expectOnly());
+            return self.expectTarget();
         }
         self.pos += 2;
         const name = try self.expectIdentifier();
@@ -673,13 +688,28 @@ pub const Parser = struct {
             const text = "relation \"{s}.{s}\" does not exist";
             return self.refuse(start, "42P01", text, .{ self.nameOf(start), name });
         }
-        return .{ .name = full, .alias = if (is_own) null else name };
+        return .{
+            .name = full,
+            .token = self.spanFrom(start),
+            .alias = if (is_own) null else name,
+        };
     }
 
     /// A query calls the columns of a table in another schema by the name of the table alone.
-    fn readable(_: *Parser, full: []const u8) Readable {
+    fn aliasOf(full: []const u8) ?[]const u8 {
         const name = schema_mod.ownName(full);
-        return .{ .name = full, .alias = if (name.len < full.len) name else null };
+        return if (name.len < full.len) name else null;
+    }
+
+    /// A table that a statement reads or changes, maybe behind `ONLY`.
+    fn expectTarget(self: *Parser) Error!Readable {
+        const named = try self.expectMaybeOnly();
+        return .{
+            .name = named.name,
+            .token = named.token,
+            .alias = aliasOf(named.name),
+            .is_only = named.is_only,
+        };
     }
 
     fn namesWithQuery(self: *const Parser, name: []const u8) bool {
@@ -910,7 +940,7 @@ pub const Parser = struct {
     }
 
     /// Between the elements of a list in parentheses. After a comma, another one has to come.
-    fn matchComma(self: *Parser) Error!bool {
+    pub fn matchComma(self: *Parser) Error!bool {
         if (!self.match(.comma)) return false;
         if (!self.check(.right_paren)) return true;
         try self.addError(self.peek(), "expected something after ','");
@@ -1078,12 +1108,12 @@ pub const Parser = struct {
         }));
         if (self.match(.kw_table)) {
             const word = self.tokens[self.pos - 1];
-            const start = self.peek();
             const is_in_schema = self.checkAhead(.dot, 1);
             const table = try self.expectReadable();
-            try self.noteTable(table.name, start, self.tokens[self.pos - 1], &.{});
+            try self.noteTable(table.name, table.token, &.{});
             const ref = try self.arena.create(ast.TableRef, .{ .table_name = .{
                 .is_in_schema = is_in_schema,
+                .is_only = table.is_only,
                 .name = table.name,
                 .alias = table.alias,
             } });
@@ -1607,18 +1637,15 @@ pub const Parser = struct {
     fn noteTable(
         self: *Parser,
         name: []const u8,
-        start: Token,
-        end: Token,
+        token: Token,
         alias: *const TableAlias,
     ) Error!void {
         const parts = self.parts orelse return;
-        var token = start;
-        token.len = end.start + end.len - start.start;
         const last = self.tokens[self.pos - 1];
         try parts.tables.append(parts.gpa, .{
             .name = name,
             .token = token,
-            .last = if (last.start != end.start) last else token,
+            .last = if (last.start + last.len != token.start + token.len) last else token,
             .named_count = alias.column_names.len,
         });
     }
@@ -1775,7 +1802,7 @@ pub const Parser = struct {
         with_ordinality: bool,
     ) Error!*const ast.TableRef {
         var alias = given_alias;
-        if (alias.name == null) alias.name = self.readable(written.name).alias;
+        if (alias.name == null) alias.name = aliasOf(written.name);
         const of_statement = if (set_function.find(written.name)) |found|
             found.needs_columns
         else
@@ -1897,7 +1924,7 @@ pub const Parser = struct {
         const is_function = !is_only and
             self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
         const table: Readable = if (is_function)
-            .{ .name = try self.expectCalled() }
+            .{ .name = try self.expectCalled(), .token = start }
         else
             try self.expectReadable();
 
@@ -1950,9 +1977,8 @@ pub const Parser = struct {
             return func_ref;
         }
 
-        const end = self.tokens[self.pos - 1];
         const alias = try self.parseTableAlias();
-        try self.noteTable(table.name, start, end, &alias);
+        try self.noteTable(table.name, table.token, &alias);
 
         var tablesample: ?ast.TableSample = null;
         if (self.match(.kw_tablesample)) {
@@ -1963,6 +1989,7 @@ pub const Parser = struct {
             .table_name = .{
                 .name = table.name,
                 .is_in_schema = is_in_schema,
+                .is_only = table.is_only,
                 .alias = alias.name orelse table.alias,
                 .tablesample = tablesample,
             },
@@ -2427,8 +2454,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_insert);
         _ = try self.expect(.kw_into);
 
-        const table = self.readable(try self.expectRelation());
-        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else table.alias;
+        const table = try self.expectRelation();
+        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else aliasOf(table);
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
         const parts = if (has_columns) try self.parseInsertedColumns() else null;
@@ -2488,7 +2515,7 @@ pub const Parser = struct {
                 _ = try self.expect(.kw_set);
 
                 action = .update;
-                assignments = try self.parseAssignments(alias orelse table.name);
+                assignments = try self.parseAssignments(alias orelse table);
                 if (self.match(.kw_where)) condition = try self.parseExpr(0);
             }
 
@@ -2508,7 +2535,7 @@ pub const Parser = struct {
         }
 
         return .{
-            .table = table.name,
+            .table = table,
             .alias = alias,
             .columns = columns,
             .overriding = overriding,
@@ -2642,7 +2669,7 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
-        const table = self.readable(try self.expectOnly());
+        const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         _ = try self.expect(.kw_set);
 
@@ -2661,6 +2688,7 @@ pub const Parser = struct {
 
         return .{
             .table = table.name,
+            .is_only = table.is_only,
             .alias = alias,
             .assignments = assignments,
             .from = from,
@@ -2841,7 +2869,7 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
-        const table = self.readable(try self.expectOnly());
+        const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         const using = if (self.match(.kw_using)) try self.parseTables() else null;
 
@@ -2857,6 +2885,7 @@ pub const Parser = struct {
 
         return .{
             .table = table.name,
+            .is_only = table.is_only,
             .alias = alias,
             .using = using,
             .where = where,
@@ -2869,7 +2898,7 @@ pub const Parser = struct {
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
-        const target = self.readable(try self.expectRelation());
+        const target = try self.expectTarget();
         const target_alias = try self.parseTargetAlias() orelse target.alias;
 
         _ = try self.expect(.kw_using);
@@ -2898,6 +2927,7 @@ pub const Parser = struct {
         }
         return .{
             .target = target.name,
+            .is_only = target.is_only,
             .target_alias = target_alias,
             .source = source,
             .on = on,
@@ -3183,6 +3213,12 @@ pub const Parser = struct {
             create.name = name;
             return create;
         }
+        if (self.match(.kw_partition)) {
+            var create = try partition_syntax.parseOf(self);
+            create.if_not_exists = if_not_exists;
+            create.name = name;
+            return create;
+        }
 
         // Regular CREATE TABLE with column definitions
         _ = try self.expect(.left_paren);
@@ -3205,6 +3241,7 @@ pub const Parser = struct {
         }
 
         _ = try self.expect(.right_paren);
+        const partition_by = try partition_syntax.parseBy(self);
         try storage_option.parseOfTable(self);
 
         var without_rowid = false;
@@ -3231,6 +3268,7 @@ pub const Parser = struct {
             .likes = likes.items,
             .as_select = null,
             .on_commit = on_commit,
+            .partition_by = partition_by,
         };
     }
 
@@ -3269,7 +3307,6 @@ pub const Parser = struct {
     }
 
     fn parseColumnDef(self: *Parser) Error!ast.ColumnDef {
-        const a = self.alloc();
         const name = try self.expectIdentifier();
 
         const start = self.peek();
@@ -3281,7 +3318,16 @@ pub const Parser = struct {
         if (type_name == null and has_name and !self.checkWord("generated")) {
             return self.noType("");
         }
+        return self.parseColumnRest(name, type_name);
+    }
 
+    /// What comes behind the type of a column.
+    pub fn parseColumnRest(
+        self: *Parser,
+        name: []const u8,
+        type_name: ?ast.TypeName,
+    ) Error!ast.ColumnDef {
+        const a = self.alloc();
         var constraints: std.ArrayList(ast.ColumnConstraint) = .empty;
         var generated: Generated = .{};
         while (true) {
@@ -4067,7 +4113,7 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
-    fn peekIsTableConstraint(self: *const Parser) bool {
+    pub fn peekIsTableConstraint(self: *const Parser) bool {
         return switch (self.peek().type) {
             .kw_constraint, .kw_primary, .kw_unique, .kw_check, .kw_foreign => true,
             // Without one of these behind it, it is the name of a column.
@@ -4077,7 +4123,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
+    pub fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
         const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
         const rule = try self.parseTableRule();
         const kind: ConstraintKind = switch (rule) {
@@ -4159,7 +4205,8 @@ pub const Parser = struct {
         const has_name = if_not_exists or !self.check(.kw_on);
         const name = if (has_name) try self.expectIdentifier() else "";
         _ = try self.expect(.kw_on);
-        const table = try self.expectOnly();
+        const named = try self.expectMaybeOnly();
+        const table = named.name;
         self.row_table = table;
         // PostgreSQL has it here. Behind the columns, it is Silica's own.
         const index_type = try self.parseIndexMethod();
@@ -4176,6 +4223,7 @@ pub const Parser = struct {
             .concurrently = concurrently,
             .name = if (has_name) try schema_mod.beside(self.alloc(), table, name) else "",
             .table = table,
+            .is_only = named.is_only,
             .columns = items,
             .included_columns = included,
             .index_type = method,
@@ -4184,7 +4232,7 @@ pub const Parser = struct {
     }
 
     /// The columns of an index, up to the parenthesis that ends them.
-    fn parseIndexItems(self: *Parser) Error![]const ast.IndexItem {
+    pub fn parseIndexItems(self: *Parser) Error![]const ast.IndexItem {
         var items: std.ArrayList(ast.IndexItem) = .empty;
         while (true) {
             try items.append(self.alloc(), try self.parseIndexItem());
@@ -4331,14 +4379,18 @@ pub const Parser = struct {
         _ = try self.expect(.kw_truncate);
         _ = self.match(.kw_table); // optional TABLE keyword
         var names: std.ArrayList([]const u8) = .empty;
+        var only_names: std.ArrayList([]const u8) = .empty;
         while (true) {
-            try names.append(self.alloc(), try self.expectOnly());
+            const table = try self.expectMaybeOnly();
+            try names.append(self.alloc(), table.name);
+            if (table.is_only) try only_names.append(self.alloc(), table.name);
             if (!self.match(.comma)) break;
         }
         const restarts = self.matchWords(&.{ "restart", "identity" });
         if (!restarts) _ = self.matchWords(&.{ "continue", "identity" });
         return .{
             .names = names.items,
+            .only_names = only_names.items,
             .restarts_identity = restarts,
             .cascade = self.matchCascade(),
         };
@@ -4346,14 +4398,19 @@ pub const Parser = struct {
 
     /// The name of a table, maybe behind `ONLY`. That leaves out the tables that inherit from it,
     /// and none does here.
-    pub fn expectOnly(self: *Parser) Error![]const u8 {
-        if (!self.checkWord("only") or self.checkAhead(.dot, 1)) return self.expectRelation();
-        _ = self.advance();
-        const has_parentheses = self.match(.left_paren);
+    pub fn expectMaybeOnly(self: *Parser) Error!Named {
+        const is_only = self.checkWord("only") and !self.checkAhead(.dot, 1);
+        if (is_only) _ = self.advance();
+        const has_parentheses = is_only and self.match(.left_paren);
+        const start = self.peek();
         const name = try self.expectRelation();
+        const token = self.spanFrom(start);
         if (has_parentheses) _ = try self.expect(.right_paren);
-        return name;
+        if (!is_only) _ = self.match(.star);
+        return .{ .name = name, .token = token, .is_only = is_only };
     }
+
+    const Named = struct { name: []const u8, token: Token, is_only: bool };
 
     /// `CASCADE` or `RESTRICT`, which is the same as nothing.
     fn matchCascade(self: *Parser) bool {
@@ -4426,6 +4483,10 @@ pub const Parser = struct {
         }
         if (try storage_option.parseAction(self, .index) != null) {
             return .{ .alter_index = .{ .name = name, .if_exists = if_exists } };
+        }
+        if (self.matchWords(&.{ "attach", "partition" })) {
+            const part = try self.expectRelationOf(.index);
+            return .{ .alter_index = .{ .name = name, .if_exists = if_exists, .part = part } };
         }
         _ = try self.expect(.kw_rename);
         _ = try self.expect(.kw_to);
@@ -4940,11 +5001,14 @@ pub const Parser = struct {
 
     fn parseAlterTable(self: *Parser, kind: AlteredKind) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
-        const table_name = try self.expectOnly();
+        const named = try self.expectMaybeOnly();
+        const table_name = named.name;
         self.row_table = table_name;
         var actions: std.ArrayList(ast.AlterTableAction) = .empty;
         if (self.match(.kw_rename)) {
             try actions.append(self.alloc(), try self.parseRename(table_name));
+        } else if (try partition_syntax.parseAction(self)) |action| {
+            try actions.append(self.alloc(), action);
         } else while (true) {
             try actions.append(self.alloc(), try self.parseAlterTableAction(kind, table_name));
             if (!self.match(.comma)) break;
@@ -4962,6 +5026,7 @@ pub const Parser = struct {
         }
         return .{ .alter_table = .{
             .table_name = table_name,
+            .is_only = named.is_only,
             .kind = kind,
             .if_exists = if_exists,
             .actions = actions.items,

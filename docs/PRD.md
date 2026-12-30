@@ -248,7 +248,7 @@ The storage engine manages how data is physically stored on disk and retrieved i
   - Constant folding and expression simplification.
   - Common subexpression elimination.
   - Materialized view matching (when applicable).
-  - Partition pruning (when partitioning is implemented).
+  - Partition pruning.
 
 **Executor**
 - Volcano-model (iterator-based, pull) execution.
@@ -924,7 +924,6 @@ silica --tui app.db
 These are explicitly **out of scope** for the initial release but inform architectural decisions:
 
 - **Logical replication** — Change data capture (CDC) for selective table replication and heterogeneous targets.
-- **Partitioning** — Range, list, and hash partitioning with partition pruning in the optimizer.
 - **Parallel query execution** — Intra-query parallelism for scans, joins, and aggregates.
 - **Columnar storage** — Hybrid row/columnar storage for analytical queries.
 - **WASM target** — Compile to WebAssembly for browser-based and edge usage.

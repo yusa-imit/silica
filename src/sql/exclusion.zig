@@ -110,6 +110,10 @@ pub fn add(
     definition: *const ast.TableConstraint,
 ) EngineError!void {
     const gpa = arena.allocator();
+    if (table.isPartitioned()) {
+        const text = "exclusion constraints are not supported on partitioned tables";
+        return db.refuse("0A000", "", text, .{});
+    }
     const exclusion = &definition.rule.exclusion;
     if (definition.name) |name| try constraint_mod.checkName(db, table, name, true);
     const stmt = &exclusion.index;
@@ -127,7 +131,7 @@ pub fn add(
         const text = "column \"{s}\" named in key does not exist";
         return db.fail(EngineError.ColumnNotFound, column, text, .{column});
     };
-    const made = try index_rule.define(db, arena, table, stmt, method);
+    const made = try index_rule.define(db, arena, table, stmt, method, .expression);
     for (exclusion.signs, made.targets) |sign, target| try checkSign(db, gpa, method, sign, target);
 
     const constraint: Constraint = .{

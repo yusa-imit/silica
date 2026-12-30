@@ -202,6 +202,11 @@ const alter_table = @import("alter_table.zig");
 const column_names = @import("column_names.zig");
 const comment = @import("comment.zig");
 const constraint_mod = @import("constraint.zig");
+const partition = @import("partition.zig");
+const partition_define = @import("partition_define.zig");
+const partition_route = @import("partition_route.zig");
+const partition_scan = @import("partition_scan.zig");
+const partition_write = @import("partition_write.zig");
 const relation = @import("relation.zig");
 const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
@@ -464,6 +469,8 @@ pub const EngineError = error{
 pub const KeyText = struct {
     names: []const []const u8,
     texts: []const []const u8,
+    /// Between the names and the values.
+    sign: []const u8 = "=",
 
     pub fn init(
         arena: Allocator,
@@ -477,6 +484,7 @@ pub const KeyText = struct {
     }
 
     fn textOf(arena: Allocator, value: Value) Allocator.Error![]const u8 {
+        if (value == .null_value) return "null";
         if (value == .blob) {
             const start = value.blob[0..@min(value.blob.len, 16)];
             return std.fmt.allocPrint(arena, "X'{x}'", .{start});
@@ -489,7 +497,8 @@ pub const KeyText = struct {
 
     pub fn format(self: KeyText, writer: *Io.Writer) Io.Writer.Error!void {
         for ([_][]const []const u8{ self.names, self.texts }, 0..) |list, side| {
-            try writer.writeAll(if (side == 0) "(" else "=(");
+            if (side == 1) try writer.writeAll(self.sign);
+            try writer.writeByte('(');
             for (list, 0..) |text, i| {
                 if (i > 0) try writer.writeAll(", ");
                 try writer.writeAll(text);
@@ -820,6 +829,9 @@ pub const OperatorChain = struct {
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     target_scan: ?*TargetScanOp = null,
+    /// The partitions of a table.
+    append: ?*partition_scan.AppendOp = null,
+    merge: ?*partition_scan.MergeOp = null,
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
@@ -966,6 +978,9 @@ pub const OperatorChain = struct {
         for (self.common_tables.items) |table| table.closeSource();
         for (self.children.items) |chain| chain.deinit(allocator);
         self.children.deinit(allocator);
+        // They have the plans of those chains.
+        if (self.append) |op| op.destroy(allocator);
+        if (self.merge) |op| op.destroy(allocator);
         for (self.common_tables.items) |table| table.destroy();
         self.common_tables.deinit(allocator);
         allocator.destroy(self);
@@ -1418,6 +1433,7 @@ pub const Database = struct {
     /// What the last statement that asked for it has found in the catalog.
     system_snapshot: ?*Snapshot = null,
     index_rules: index_rule.Rules,
+    partition_routes: partition_route.Routes,
     domain_checks: domain_type.Checks,
     /// The rows for the COPY FROM STDIN that is about to run.
     copied: ?*const copy_mod.Piece = null,
@@ -1540,6 +1556,7 @@ pub const Database = struct {
             .pages = pages,
             .catalog = .open(allocator, pages),
             .index_rules = .init(allocator),
+            .partition_routes = .init(allocator),
             .notices = .init(allocator),
             .domain_checks = .init(allocator),
             .path_arena = .init(allocator),
@@ -1610,6 +1627,7 @@ pub const Database = struct {
         self.allocator.free(self.catalog.temporary.name);
         if (self.system_snapshot) |snapshot| snapshot.release();
         self.index_rules.deinit();
+        self.partition_routes.deinit();
         self.functions.deinit(self.allocator);
         self.notices.deinit();
         self.domain_checks.deinit();
@@ -2412,6 +2430,7 @@ pub const Database = struct {
         if (is_commit) try self.commitTransaction() else try self.rollbackTransaction();
         // Others can change the schema before this goes on.
         self.index_rules.forget();
+        self.partition_routes.forget();
         self.applySettings();
         try self.checkNotReadOnly();
         // It reads the newest pages, so nothing that it has read can change before it writes.
@@ -2901,6 +2920,7 @@ pub const Database = struct {
         if (self.statement == null) {
             self.detail = .{};
             self.index_rules.forget();
+            self.partition_routes.forget();
             self.functions.forget(self.allocator);
             self.notices.clear();
             if (self.notesItself()) self.noteQuery(statement);
@@ -3231,6 +3251,11 @@ pub const Database = struct {
             try self.createTable(arena, &whole);
             return table_like.finish(self, arena, stmt);
         }
+        if (stmt.partition_of != null) {
+            const whole = try partition_define.expanded(self, arena, stmt);
+            try self.createTable(arena, &whole);
+            return partition_define.addNew(self, arena, stmt);
+        }
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
         for (stmt.columns) |*column| {
@@ -3239,6 +3264,7 @@ pub const Database = struct {
         }
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        if (stmt.partition_by) |*by| try partition_define.divide(self, arena, stmt.name, by);
         try exclusion.addAll(self, arena, stmt.name, stmt.table_constraints);
         try default_privilege.apply(self, &.{ .kind = .table, .name = stmt.name });
         try sequence.addToTable(self, arena.allocator(), stmt.name, stmt.columns);
@@ -3593,6 +3619,7 @@ pub const Database = struct {
         }
         const rows = switch (node.*) {
             .scan => |s| {
+                if (s.is_partitioned) return partition_scan.open(self, s, null, ops);
                 if (indexableScan(node)) |scan| {
                     if (ops.hint != null or try self.hasPolicies(scan)) {
                         if (try self.buildIndexedRows(scan, null, ops)) |rows| return rows;
@@ -3703,7 +3730,7 @@ pub const Database = struct {
     }
 
     fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
-        return !scan.is_cte and try policy_mod.holdsFor(self, scan.table);
+        return !scan.is_cte and try policy_mod.holdsFor(self, scan.named());
     }
 
     /// The policies that the rows of a scan have to pass, or null if the table has none.
@@ -3822,7 +3849,7 @@ pub const Database = struct {
         const gpa = self.allocator;
         const op = try gpa.create(SystemScanOp);
         errdefer gpa.destroy(op);
-        const names = try self.scannedNames(scan, table.columns);
+        const names = try self.scannedNames(gpa, scan, table.columns);
         errdefer freeNames(gpa, names);
         const snapshot: *Snapshot = try .open(self);
         errdefer snapshot.release();
@@ -4358,7 +4385,7 @@ pub const Database = struct {
         // Build default values for columns (needed when old rows have fewer columns than schema)
         const col_defaults = try self.columnDefaults(table_info);
 
-        const col_names = try self.scannedNames(scan, table_info.columns);
+        const col_names = try self.scannedNames(self.allocator, scan, table_info.columns);
         const hidden_table = try self.hiddenTable(scan);
 
         const scan_op = self.allocator.create(ScanOp) catch return EngineError.OutOfMemory;
@@ -4384,7 +4411,7 @@ pub const Database = struct {
                     // Apply if no specific tables listed, or this table is in the list
                     const applies = lc.tables.len == 0 or blk: {
                         for (lc.tables) |t| {
-                            if (std.mem.eql(u8, t, scan.table)) break :blk true;
+                            if (std.mem.eql(u8, t, scan.named())) break :blk true;
                         }
                         break :blk false;
                     };
@@ -4425,6 +4452,9 @@ pub const Database = struct {
         filter: PlanNode.Filter,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
+        if (filter.input.* == .scan and filter.input.scan.is_partitioned) {
+            return partition_scan.open(self, filter.input.scan, filter.predicate, ops);
+        }
         if (self.explanation) |explanation| try explanation.meet(filter.predicate);
         if (indexableScan(filter.input)) |scan| {
             if (try self.buildIndexedRows(scan, filter.predicate, ops)) |rows| return rows;
@@ -4517,7 +4547,7 @@ pub const Database = struct {
 
     /// Whether a part of a condition has the same value for all rows, and is not true. A view of
     /// several tables can say so of one: `'invoice' = 'order'`.
-    fn isNever(self: *Database, condition: *const ast_mod.Expr) bool {
+    pub fn isNever(self: *Database, condition: *const ast_mod.Expr) bool {
         const expr = rewrite.bare(condition);
         if (expr.* == .binary_op and expr.binary_op.op == .@"and") {
             return self.isNever(expr.binary_op.left) or self.isNever(expr.binary_op.right);
@@ -4618,7 +4648,7 @@ pub const Database = struct {
 
     /// The rows of a table in the order of an index, if this is a faster way to `row_goal` of them
     /// than to sort them. `input` is the table, or a condition on it.
-    fn buildOrderedRows(
+    pub fn buildOrderedRows(
         self: *Database,
         input: *const PlanNode,
         items: []const ast_mod.OrderByItem,
@@ -4630,6 +4660,20 @@ pub const Database = struct {
         const source = if (input.* == .filter) input.filter.input else input;
         const scan = indexableScan(source) orelse
             return self.buildOrderedJoin(source, predicate, items, row_goal, wanted, ops);
+        if (scan.is_partitioned) {
+            const rows = try partition_scan.openOrdered(
+                self,
+                scan,
+                predicate,
+                items,
+                row_goal,
+                wanted,
+                ops,
+            ) orelse return null;
+            const order: SortOp.SortedBy =
+                .{ .item_count = items.len, .whole_max = std.math.maxInt(usize) };
+            return .{ .rows = try self.insideOuterRow(rows, ops), .sorted_by = order };
+        }
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
         if (table.indexes.len == 0 or table.is_filled == false) return null;
@@ -4696,6 +4740,9 @@ pub const Database = struct {
         predicate: ?*const ast_mod.Expr,
         ops: *const OperatorChain,
     ) EngineError!f64 {
+        if (scan.is_partitioned) {
+            return partition_scan.guessScannedCount(self, scan, predicate, ops);
+        }
         const table = self.catalog.getTable(scan.table) catch return std.math.inf(f64);
         defer table.deinit(self.allocator);
         const count = try self.guessRowCount(&table);
@@ -4714,7 +4761,7 @@ pub const Database = struct {
             ops.outer_row,
         );
         if (has_policies) {
-            const own = try policy_mod.condition(self, &arena, scan.table, .select, .existing);
+            const own = try policy_mod.condition(self, &arena, scan.named(), .select, .existing);
             try condition.addRules(&.{own.?}, null);
         }
         condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
@@ -4723,8 +4770,23 @@ pub const Database = struct {
     }
 
     pub fn guessRowCount(self: *Database, table: *const TableInfo) EngineError!f64 {
+        if (table.isPartitioned()) return self.guessRowCountOfAll(table.name);
         var tree = BTree.init(self.pages, table.data_root_page_id);
         return tree.guessEntryCount() catch return EngineError.StorageError;
+    }
+
+    fn guessRowCountOfAll(self: *Database, table: []const u8) EngineError!f64 {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const names = partition.leavesOf(&self.catalog, arena.allocator(), table) catch |err|
+            return catalogError(err);
+        var count: f64 = 0;
+        for (names) |name| {
+            const own = try self.openTable(name);
+            defer own.deinit(self.allocator);
+            count += try self.guessRowCount(&own);
+        }
+        return count;
     }
 
     /// The rows that an index finds.
@@ -4736,7 +4798,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const gpa = self.allocator;
-        const names = try self.scannedNames(scan, table.columns);
+        const names = try self.scannedNames(gpa, scan, table.columns);
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
@@ -4765,21 +4827,22 @@ pub const Database = struct {
     }
 
     /// The names of the columns of a table in the rows of a scan.
-    fn scannedNames(
-        self: *Database,
+    pub fn scannedNames(
+        _: *Database,
+        gpa: Allocator,
         scan: PlanNode.Scan,
         columns: []const catalog_mod.ColumnInfo,
     ) EngineError![]const []const u8 {
         const own_count = columns.len;
         const hidden: []const []const u8 = if (scan.shows_hidden) &hidden_column.names else &.{};
-        const names = try self.allocator.alloc([]const u8, own_count + hidden.len);
+        const names = try gpa.alloc([]const u8, own_count + hidden.len);
         @memset(names, "");
-        errdefer freeNames(self.allocator, names);
+        errdefer freeNames(gpa, names);
         for (names[0..own_count], columns) |*name, *column| {
-            name.* = try scanColumn(self.allocator, scan, column.name);
+            name.* = try scanColumn(gpa, scan, column.name);
         }
         for (names[own_count..], hidden) |*name, column| {
-            name.* = try scanColumn(self.allocator, scan, column);
+            name.* = try scanColumn(gpa, scan, column);
         }
         return names;
     }
@@ -4875,7 +4938,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const gpa = self.allocator;
-        const names = try self.scannedNames(scan, table.columns);
+        const names = try self.scannedNames(self.allocator, scan, table.columns);
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
@@ -5002,7 +5065,8 @@ pub const Database = struct {
         ops.bitmap_or_ops.append(self.allocator, or_op) catch return null;
 
         // Build column names for the scan
-        const col_names = self.scannedNames(scan, table_info.columns) catch return null;
+        const col_names = self.scannedNames(self.allocator, scan, table_info.columns) catch
+            return null;
 
         // Create BitmapHeapScanOp as the root operator
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
@@ -5069,7 +5133,8 @@ pub const Database = struct {
         ops.bitmap_and_ops.append(self.allocator, and_op) catch return null;
 
         // Build column names for the scan
-        const col_names = self.scannedNames(scan, table_info.columns) catch return null;
+        const col_names = self.scannedNames(self.allocator, scan, table_info.columns) catch
+            return null;
 
         // Create BitmapHeapScanOp as the root operator
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
@@ -5622,6 +5687,10 @@ pub const Database = struct {
         overriding: ast_mod.Overriding = .nothing,
         /// Sees the rows that were there before the statement.
         reader: stored_row.Reader,
+        /// Which rows the table takes, if it is a partition that the statement names.
+        own_bound: ?partition_write.OwnBound = null,
+        /// The partition, if the statement names a table that has it.
+        leaf: ?*partition_write.Leaf = null,
 
         /// Lets the statement read the hidden columns. A view does not have them.
         pub fn showHidden(self: *WriteTarget, db: *Database, arena: Allocator) EngineError!void {
@@ -5710,32 +5779,7 @@ pub const Database = struct {
         const table = self.catalog.getTable(if (view) |info| info.base_table else name) catch
             return self.noTable(name);
         errdefer table.deinit(self.allocator);
-        const names = try arena.allocator().alloc([]const u8, table.columns.len);
-        for (names, table.columns) |*column_name, column| column_name.* = column.name;
-
-        const defaults = try arena.allocator().alloc(?*const ast_mod.Expr, table.columns.len);
-        @memset(defaults, null);
-        var checks: std.ArrayList(Check) = .empty;
-        var generated: std.ArrayList(GeneratedColumn) = .empty;
-        if (command.kind != .delete) for (table.columns, 0..) |column, i| {
-            const default_sql = domain_type.defaultOf(&column);
-            if (default_sql.len > 0) {
-                defaults[i] = try self.storedExpr(arena, &table, &.{}, default_sql);
-            }
-            if (column.flags.is_generated and column.generated_expr.len > 0) {
-                const expr = try self.storedExpr(arena, &table, &.{}, column.generated_expr);
-                try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
-            }
-        };
-
-        if (command.kind != .delete) for (table.constraints) |constraint| {
-            if (constraint.rule != .check) continue;
-            const expr = try self.storedExpr(arena, &table, &.{}, constraint.rule.check);
-            try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
-        };
-        // A row that breaks more than one is an error with the first name, as in PostgreSQL.
-        std.mem.sort(Check, checks.items, {}, Check.isBefore);
-
+        var target = try self.targetOf(arena, &table, command.kind != .delete);
         const policies = try self.writePolicies(arena, &table, name, command);
         var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
         if (command.kind != .insert) {
@@ -5744,18 +5788,84 @@ pub const Database = struct {
             };
             try conditions.appendSlice(arena.allocator(), policies.existing);
         }
+        target.named = name;
+        target.view = view;
+        target.columns = try targetColumns(arena.allocator(), &table, view);
+        target.conditions = conditions.items;
+        target.row_policies = policies.new;
+        if (command.kind != .delete and table.isPartition()) {
+            target.own_bound = try .open(self, arena.allocator(), &table);
+        }
+        return target;
+    }
+
+    /// The target for a partition of the one that a statement names. The statement sees the rows
+    /// as those of `whole`, and only the table asks for something of its own.
+    pub fn partitionTarget(
+        self: *Database,
+        arena: *AstArena,
+        /// Belongs to the caller.
+        table: *const catalog_mod.TableInfo,
+        whole: *const WriteTarget,
+        writes_rows: bool,
+    ) EngineError!WriteTarget {
+        var target = try self.targetOf(arena, table, writes_rows);
+        target.named = whole.named;
+        target.view = whole.view;
+        target.columns = whole.columns;
+        target.conditions = whole.conditions;
+        target.row_policies = whole.row_policies;
+        target.defaults = whole.defaults;
+        target.scope = whole.scope;
+        target.overriding = whole.overriding;
+        if (whole.hidden_table != null) try target.showHidden(self, arena.allocator());
+        return target;
+    }
+
+    /// A table as a target without what is asked of the user.
+    fn targetOf(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        writes_rows: bool,
+    ) EngineError!WriteTarget {
+        const names = try arena.allocator().alloc([]const u8, table.columns.len);
+        for (names, table.columns) |*column_name, column| column_name.* = column.name;
+
+        const defaults = try arena.allocator().alloc(?*const ast_mod.Expr, table.columns.len);
+        @memset(defaults, null);
+        var checks: std.ArrayList(Check) = .empty;
+        var generated: std.ArrayList(GeneratedColumn) = .empty;
+        if (writes_rows) for (table.columns, 0..) |column, i| {
+            const default_sql = domain_type.defaultOf(&column);
+            if (default_sql.len > 0) {
+                defaults[i] = try self.storedExpr(arena, table, &.{}, default_sql);
+            }
+            if (column.flags.is_generated and column.generated_expr.len > 0) {
+                const expr = try self.storedExpr(arena, table, &.{}, column.generated_expr);
+                try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
+            }
+        };
+
+        if (writes_rows) for (table.constraints) |constraint| {
+            if (constraint.rule != .check) continue;
+            const expr = try self.storedExpr(arena, table, &.{}, constraint.rule.check);
+            try checks.append(arena.allocator(), .{ .expr = expr, .name = constraint.name });
+        };
+        // A row that breaks more than one is an error with the first name, as in PostgreSQL.
+        std.mem.sort(Check, checks.items, {}, Check.isBefore);
         return .{
-            .table = table,
+            .table = table.*,
             .names = names,
             .shown_names = names,
-            .named = name,
-            .view = view,
-            .columns = try targetColumns(arena.allocator(), &table, view),
-            .conditions = conditions.items,
+            .named = table.name,
+            .view = null,
+            .columns = &.{},
+            .conditions = &.{},
             .defaults = defaults,
             .checks = checks.items,
             .generated = generated.items,
-            .row_policies = policies.new,
+            .row_policies = &.{},
             .reader = self.rowReader(),
         };
     }
@@ -6197,6 +6307,7 @@ pub const Database = struct {
     ) EngineError!void {
         try self.generateColumns(gpa, target, values);
         try self.checkNewRow(gpa, target, values);
+        if (target.own_bound) |*own| try own.check(self, gpa, &target.table, values);
     }
 
     /// Refuse a new row that breaks a rule of the table, or of the view that it goes through.
@@ -6270,7 +6381,9 @@ pub const Database = struct {
         for (policies) |condition| {
             if (!try self.isTrue(gpa, condition, &row)) {
                 const text = "new row violates row-level security policy for table \"{s}\"";
-                const table = schema_mod.ownName(target.table.name);
+                // For a partition, the policies are those of the table that the statement names.
+                const whole = if (target.leaf) |leaf| leaf.leaves.root else target;
+                const table = schema_mod.ownName(whole.table.name);
                 return self.fail(EngineError.RlsPolicyViolation, "", text, .{table});
             }
         }
@@ -6404,7 +6517,9 @@ pub const Database = struct {
                 if (savepoint) |number| self.endSavepoint(number);
                 next_key += 1;
                 const own_key = try gpa.dupe(u8, &row_key);
-                try changes.append(gpa, .{ .old = row.old, .new = row.new, .key = own_key });
+                var written = row;
+                written.key = own_key;
+                try changes.append(gpa, written);
                 continue;
             } else |err| if (err != error.UniqueConstraintViolation or on_conflict == null) {
                 return rowWriteError(err);
@@ -6429,7 +6544,10 @@ pub const Database = struct {
                 triggers,
                 outer,
             );
-            try changes.append(gpa, changed orelse continue);
+            var written = changed orelse continue;
+            written.partition = row.partition;
+            written.turn = row.turn;
+            try changes.append(gpa, written);
             // A trigger of the row can have written rows to the table.
             next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
         }
@@ -6599,11 +6717,32 @@ pub const Database = struct {
     ) EngineError!bool {
         const is_exclusion = exclusion.signsOf(table, index) != null;
         if (!index.allowsOne() and !is_exclusion) return false;
+        // Not each partition has the index then.
+        if (table.isPartitioned() and index.state != .valid) return false;
         return switch (conflict_target orelse return true) {
             .index => |*wanted| !is_exclusion and
                 try index_lookup.isMeant(self, arena, table, index, wanted),
-            .constraint => |name| table.isNamedLike(index, name),
+            .constraint => |name| table.isNamedLike(index, name) or
+                try self.isPartOf(table, index, name),
         };
+    }
+
+    /// Whether an index is the part of a constraint of the table that `table` is a partition of.
+    fn isPartOf(
+        self: *Database,
+        table: *const TableInfo,
+        index: *const catalog_mod.IndexInfo,
+        constraint: []const u8,
+    ) EngineError!bool {
+        if (index.parent.len == 0) return false;
+        const parent = try self.openTable(table.parent);
+        defer parent.deinit(self.allocator);
+        for (parent.indexes) |*own| {
+            if (!std.mem.eql(u8, own.index_name, index.parent)) continue;
+            return parent.isNamedLike(own, constraint) or
+                try self.isPartOf(&parent, own, constraint);
+        }
+        return false;
     }
 
     /// The columns after ON CONFLICT have to be those of a unique index, and the constraint one
@@ -6778,6 +6917,8 @@ pub const Database = struct {
         new_data: []const u8,
         new_values: []const Value,
         new_header: RowHeader,
+        /// See `ChangedRow.turn`.
+        turn: u64 = 0,
     };
 
     /// Write a new row and its index entries. After `UniqueConstraintViolation` the row is still
@@ -6814,10 +6955,18 @@ pub const Database = struct {
         stmt: *const ast_mod.TruncateStmt,
     ) EngineError!void {
         const names = try relation.truncated(self, arena.allocator(), stmt);
+        try relation.tellTruncated(self, arena.allocator(), stmt, names);
         for (names) |name| {
             const table = try self.openTable(name);
             defer table.deinit(self.allocator);
             try materialized_view.checkUse(self, &table, .truncate);
+            if (table.isPartitioned() and foreign_key.hasTable(stmt.only_names, name)) {
+                const text = "cannot truncate only a partitioned table";
+                const err = self.refuse("42809", "", text, .{});
+                self.detail.suggest("Do not specify the ONLY keyword, or use TRUNCATE ONLY on " ++
+                    "the partitions directly.", .{});
+                return err;
+            }
             try self.current_txn.?.deferred.checkTable(self, name, "TRUNCATE");
         }
         const triggers = try arena.allocator().alloc(Triggers, names.len);
@@ -6842,6 +6991,7 @@ pub const Database = struct {
     pub fn truncateTable(self: *Database, table_name: []const u8) !void {
         const table_info = try self.catalog.getTable(table_name);
         defer table_info.deinit(self.allocator);
+        if (table_info.isPartitioned()) return; // Its partitions have the rows.
 
         const indexes = try self.allocator.dupe(catalog_mod.IndexInfo, table_info.indexes);
         defer self.allocator.free(indexes);
@@ -6949,7 +7099,8 @@ pub const Database = struct {
         }
 
         // The row is there, so the policies cannot hide it from the statement: refuse it.
-        const policies = try self.writePolicies(arena, table, target.named, .{
+        const whole = if (target.leaf) |leaf| &leaf.leaves.root.table else table;
+        const policies = try self.writePolicies(arena, whole, target.named, .{
             .kind = .update,
             .reads_rows = true,
         });
@@ -6959,7 +7110,14 @@ pub const Database = struct {
         const given = try self.assignOnConflict(gpa, target, assignments, old_row.values, &both);
         const own_key = try gpa.dupe(u8, row_key);
         const proposed: ChangedRow = .{ .old = old_row.values, .new = given, .key = own_key };
-        const new_values = try triggers.complete(gpa, target, proposed, given) orelse return null;
+        const new_values = try triggers.proposed(gpa, target, proposed, given) orelse return null;
+        if (target.leaf) |leaf| if (!try leaf.has(new_values)) {
+            const err = self.refuse("0A000", "", "invalid ON UPDATE specification", .{});
+            self.detail.explain("The result tuple would appear in a different partition than " ++
+                "the original tuple.", .{});
+            return err;
+        };
+        try self.completeRow(gpa, target, new_values);
         try self.checkPolicies(gpa, target, policies.new, new_values);
         self.pages.source = now;
         if (triggers.hasBeforeRow()) try self.checkUnchanged(table, row_key, old_data);
@@ -7101,6 +7259,10 @@ pub const Database = struct {
             data: []const u8,
             /// One for each column.
             values: []const Value,
+            /// See `ChangedRow.turn`.
+            turn: u64 = 0,
+            /// See `ChangedRow.moved`.
+            moved: ?[]const Value = null,
 
             pub fn origin(self: *const StoredEntry) Origin {
                 return .{ .key = self.key, .header = stored_row.split(self.data).header };
@@ -7135,6 +7297,8 @@ pub const Database = struct {
                 .is_started = false,
             };
             self.cursor = Cursor.init(db.allocator, &self.tree);
+            // A partitioned table has no pages, and no rows of its own.
+            if (table.isPartitioned()) self.row_keys = try db.allocator.alloc([]u8, 0);
         }
 
         /// Like `init`, but rows that are not wanted can be left out.
@@ -7144,6 +7308,7 @@ pub const Database = struct {
             table: *const catalog_mod.TableInfo,
             wanted: *const WantedRows,
         ) EngineError!void {
+            assert(!table.isPartitioned());
             try self.init(db, table);
             errdefer self.deinit();
             self.row_keys = try db.indexedRowKeys(table, wanted);
@@ -9101,7 +9266,8 @@ pub const Database = struct {
         try self.checkIndexWidth(stmt.columns.len);
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const definition = try index_rule.define(self, &arena, &table_info, stmt, index_type);
+        const definition =
+            try index_rule.define(self, &arena, &table_info, stmt, index_type, .expression);
         for (stmt.included_columns) |name| {
             if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
         }
@@ -9111,11 +9277,24 @@ pub const Database = struct {
 
         var index = definition.index;
         index.index_name = stmt.name;
-        index.root_page_id = try self.createIndexRootPage(gin_opclass);
         index.included_columns = stmt.included_columns;
         index.index_type = index_type;
         index.is_unique = stmt.unique;
         index.gin_opclass = gin_opclass;
+        if (table_info.isPartitioned()) {
+            if (stmt.concurrently) {
+                const text = "cannot create index on partitioned table \"{s}\" concurrently";
+                return self.refuse("0A000", "", text, .{schema_mod.ownName(stmt.table)});
+            }
+            try partition_define.checkUnique(self, &table_info, &index);
+            try self.addIndexToTable(&table_info, index);
+            if (stmt.is_only)
+                try partition_define.settleIndex(self, arena.allocator(), stmt.table, stmt.name)
+            else
+                try partition_define.spreadIndex(self, &arena, stmt.table, stmt.name);
+            return .{ .message = message };
+        }
+        index.root_page_id = try self.createIndexRootPage(gin_opclass);
         // The table gets the index only once the entries of all rows are in it. Until then,
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
         try index_build.fill(self, &table_info, &index, .refuse_duplicates);
@@ -9136,7 +9315,7 @@ pub const Database = struct {
 
     /// The index with this name, and its table, which the caller frees.
     pub fn findNamedIndex(self: *Database, name: []const u8) EngineError!?NamedIndex {
-        const table_names = self.catalog.listTables(self.allocator) catch |err|
+        const table_names = self.catalog.tablesNaming(self.allocator, name) catch |err|
             return catalogError(err);
         defer {
             for (table_names) |table_name| self.allocator.free(table_name);
@@ -9205,9 +9384,14 @@ pub const Database = struct {
             defer table_info.deinit(self.allocator);
 
             for (table_info.indexes) |idx| {
-                if (std.mem.eql(u8, idx.index_name, index_name)) {
-                    return self.rebuildIndex(&table_info, idx);
-                }
+                if (!std.mem.eql(u8, idx.index_name, index_name)) continue;
+                if (!table_info.isPartitioned()) return self.rebuildIndex(&table_info, idx);
+                var arena: std.heap.ArenaAllocator = .init(self.allocator);
+                defer arena.deinit();
+                const gpa = arena.allocator();
+                const parts = try partition_define.partsOf(self, gpa, table_name, index_name);
+                for (parts) |part| try self.reindexIndex(part.index);
+                return;
             }
         }
         return first_error orelse self.noIndex(index_name);
@@ -9220,7 +9404,14 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
     ) EngineError!void {
         var first_error: ?EngineError = null;
-        for (table_info.indexes) |idx| {
+        if (table_info.isPartitioned()) {
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            const names = try partition_define.leavesOf(self, arena.allocator(), table_info.name);
+            for (names) |name| self.reindexNamed(name) catch |err| {
+                if (first_error == null) first_error = err;
+            };
+        } else for (table_info.indexes) |idx| {
             self.rebuildIndex(table_info, idx) catch |err| {
                 if (first_error == null) first_error = err;
             };
@@ -9244,7 +9435,13 @@ pub const Database = struct {
 
         var first_error: ?EngineError = null;
         for (tables) |table_name| {
-            self.reindexNamed(table_name) catch |err| {
+            const table_info = self.openTable(table_name) catch |err| {
+                if (first_error == null) first_error = err;
+                continue;
+            };
+            defer table_info.deinit(self.allocator);
+            if (table_info.isPartitioned()) continue; // Its partitions are in the list too.
+            self.reindexTable(&table_info) catch |err| {
                 if (first_error == null) first_error = err;
             };
         }

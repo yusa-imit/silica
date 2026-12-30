@@ -12,9 +12,15 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
+const Explanation = explain.Explanation;
 const explain_plan = @import("explain_plan.zig");
 const Origin = @import("hidden_column.zig").Origin;
+const partition_scan = @import("partition_scan.zig");
+const Leaf = @import("partition_write.zig").Leaf;
+const Leaves = @import("partition_write.zig").Leaves;
 const planner = @import("planner.zig");
+const RowWriter = @import("row_writer.zig").RowWriter;
 const select_plan = @import("select_plan.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
 
@@ -41,6 +47,121 @@ pub const RowPlace = struct {
     }
 };
 
+const row_key_length = 8;
+
+/// The rows of a target as they are stored. If it is a partitioned table, they are in its
+/// partitions, and come one partition after another.
+pub const TargetRows = struct {
+    db: *Database,
+    target: *const WriteTarget,
+    wanted: Database.WantedRows,
+    /// Null if the table has the rows itself.
+    leaves: ?*Leaves,
+    /// The names of the partitions that can have wanted rows, and the place of the next one.
+    names: []const []const u8 = &.{},
+    place: usize = 0,
+    /// The partition that `scan` reads.
+    leaf: ?*Leaf = null,
+    scan: ?RowScan = null,
+    /// Those that `find` uses.
+    finders: std.AutoHashMapUnmanaged(*Leaf, *RowScan) = .empty,
+
+    pub const Entry = struct {
+        stored: RowScan.StoredEntry,
+        /// The partition that has the row.
+        leaf: ?*Leaf,
+        /// Owns the row, until the next one.
+        scratch: Allocator,
+
+        /// What the row is stored in, for a statement that changes rows of `target`.
+        pub fn targetOf(self: *const Entry, target: *const WriteTarget) *const WriteTarget {
+            return if (self.leaf) |leaf| &leaf.target else target;
+        }
+
+        pub fn writerOf(self: *const Entry, writer: *RowWriter) *RowWriter {
+            return if (self.leaf) |leaf| &leaf.writer else writer;
+        }
+    };
+
+    /// In place, because the scan points to itself. What `wanted` has must live as long.
+    pub fn init(
+        self: *TargetRows,
+        db: *Database,
+        target: *const WriteTarget,
+        leaves: ?*Leaves,
+        wanted: *const Database.WantedRows,
+    ) EngineError!void {
+        self.* = .{ .db = db, .target = target, .wanted = wanted.*, .leaves = leaves };
+        const own = leaves orelse {
+            self.scan = @as(RowScan, undefined);
+            errdefer self.scan = null;
+            return self.scan.?.initFor(db, &target.table, wanted);
+        };
+        const parts = try self.wanted.read(db, own.arena, &target.table);
+        self.names = try partition_scan.choose(&parts);
+        _ = try self.nextPart();
+    }
+
+    pub fn deinit(self: *TargetRows) void {
+        if (self.scan) |*scan| scan.deinit();
+        var finders = self.finders.valueIterator();
+        while (finders.next()) |scan| scan.*.deinit();
+    }
+
+    /// Goes on to the next partition. False if there is none.
+    pub fn nextPart(self: *TargetRows) EngineError!bool {
+        const leaves = self.leaves orelse return false;
+        if (self.scan) |*scan| scan.deinit();
+        self.scan = null;
+        if (self.place == self.names.len) return false;
+        const leaf = try leaves.leafNamed(self.names[self.place]);
+        self.leaf = leaf;
+        self.place += 1;
+        self.scan = @as(RowScan, undefined);
+        errdefer self.scan = null;
+        try self.scan.?.initFor(self.db, &leaf.target.table, &self.wanted);
+        return true;
+    }
+
+    /// The next row of the table or partition, valid until the next call.
+    pub fn next(self: *TargetRows) EngineError!?Entry {
+        const scan = if (self.scan) |*own| own else return null;
+        const stored = try scan.next() orelse return null;
+        return .{ .stored = stored, .leaf = self.leaf, .scratch = scan.scratch.allocator() };
+    }
+
+    /// The row with a key that a join has, valid until the next call.
+    pub fn find(self: *TargetRows, key: []const u8) EngineError!?Entry {
+        const leaf = try self.leafOf(key);
+        const scan = try self.finder(leaf);
+        const stored = try scan.find(key[0..row_key_length]) orelse return null;
+        return .{ .stored = stored, .leaf = leaf, .scratch = scan.scratch.allocator() };
+    }
+
+    /// `key` is one that a join has.
+    pub fn placeOf(self: *TargetRows, key: []const u8) EngineError!RowPlace {
+        const target = if (try self.leafOf(key)) |leaf| &leaf.target else self.target;
+        return .of(&target.table, key);
+    }
+
+    fn leafOf(self: *TargetRows, key: []const u8) EngineError!?*Leaf {
+        const leaves = self.leaves orelse return null;
+        return try leaves.leafNamed(key[row_key_length..]);
+    }
+
+    fn finder(self: *TargetRows, maybe_leaf: ?*Leaf) EngineError!*RowScan {
+        const leaf = maybe_leaf orelse return &self.scan.?;
+        const gpa = self.leaves.?.arena.allocator();
+        const found = try self.finders.getOrPut(gpa, leaf);
+        if (found.found_existing) return found.value_ptr.*;
+        errdefer _ = self.finders.remove(leaf);
+        const scan = try gpa.create(RowScan);
+        try scan.init(self.db, &leaf.target.table);
+        found.value_ptr.* = scan;
+        return scan;
+    }
+};
+
 /// The rows of the target, one after the other. Nothing may be written before the last one, unless
 /// the statement is frozen (`inside.zig`): every expression reads the tables as they were before.
 pub const ChangedRows = struct {
@@ -48,14 +169,17 @@ pub const ChangedRows = struct {
     target: *const WriteTarget,
     /// The WHERE. Null in a join, which has it inside.
     predicate: ?*const Expr,
-    scan: RowScan,
+    rows: TargetRows,
     join: ?Join,
     /// Gets each row that `next` gives. Null if no row can come twice.
     taken: ?*Taken,
     /// Is `taken` if the caller has none.
     own_taken: Taken = .empty,
-    /// Count for EXPLAIN the rows that are read, and those that are changed. A join counts itself.
-    watches: ?explain_plan.TargetWatches = null,
+    /// Count for EXPLAIN the rows that are read, and those that are changed, of the table or of
+    /// each partition. A join counts itself.
+    watches: []explain_plan.TargetWatches = &.{},
+    /// Counts the rows of several partitions.
+    append_watch: ?explain.Watch = null,
 
     /// Where the rows come from.
     pub const Source = struct {
@@ -67,7 +191,7 @@ pub const ChangedRows = struct {
     };
 
     pub const Found = struct {
-        stored: RowScan.StoredEntry,
+        entry: TargetRows.Entry,
         /// What the expressions of the statement can read.
         row: Row,
     };
@@ -77,6 +201,7 @@ pub const ChangedRows = struct {
         self: *ChangedRows,
         db: *Database,
         target: *const WriteTarget,
+        leaves: ?*Leaves,
         source: Source,
         taken: ?*Taken,
     ) EngineError!void {
@@ -86,7 +211,7 @@ pub const ChangedRows = struct {
             .db = db,
             .target = target,
             .predicate = if (!is_joined and is_filter) source.plan.filter.predicate else null,
-            .scan = undefined,
+            .rows = undefined, // SAFETY: set below.
             .join = null,
             .taken = taken,
         };
@@ -94,67 +219,109 @@ pub const ChangedRows = struct {
         if (is_joined and taken == null) self.taken = &self.own_taken;
         if (is_joined) self.join = try .open(db, source);
         errdefer if (self.join) |*join| join.close();
-        var arena: std.heap.ArenaAllocator = .init(db.allocator);
-        defer arena.deinit();
+        var own_arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer own_arena.deinit();
+        const arena = if (leaves) |own| own.arena.allocator() else own_arena.allocator();
         const wanted: Database.WantedRows = .{
             .name = if (self.predicate == null) "" else source.plan.filter.input.scan.name(),
             .condition = if (self.predicate) |own|
-                try target.onTable(arena.allocator(), own)
+                try target.onTable(arena, own)
             else
                 null,
             .outer = target.scope,
             .rules = target.conditions,
         };
-        try self.scan.initFor(db, &target.table, &wanted);
+        try self.rows.init(db, target, leaves, &wanted);
         if (is_joined) return;
+        errdefer self.rows.deinit();
         if (db.explanation) |explanation| {
-            self.watches = try explain_plan.target(explanation, target, source.plan, &wanted);
+            self.watches = try self.describe(explanation, source.plan);
         }
     }
 
+    fn describe(
+        self: *ChangedRows,
+        explanation: *Explanation,
+        plan: *const PlanNode,
+    ) EngineError![]explain_plan.TargetWatches {
+        const wanted = &self.rows.wanted;
+        const leaves = self.rows.leaves orelse {
+            const watches = try explain_plan.target(explanation, self.target, plan, wanted, 0);
+            return explanation.arena.dupe(explain_plan.TargetWatches, &.{watches});
+        };
+        const names = self.rows.names;
+        const all = try explanation.arena.alloc(explain_plan.TargetWatches, names.len);
+        for (all, names, 1..) |*watches, name, i| {
+            const target = &(try leaves.leafNamed(name)).target;
+            watches.* = try explain_plan.target(explanation, target, plan, wanted, i);
+        }
+        self.append_watch = try explain_plan.appendTargets(explanation, names.len);
+        return all;
+    }
+
     pub fn deinit(self: *ChangedRows) void {
-        self.scan.deinit();
+        self.rows.deinit();
         if (self.join) |*join| join.close();
         self.own_taken.deinit(self.db.allocator);
     }
 
     /// The result is valid until the next call.
     pub fn next(self: *ChangedRows) EngineError!?Found {
-        if (self.watches) |*watches| watches.kept.begin();
-        const found = try self.findNext();
-        if (self.watches) |*watches| watches.kept.end(found != null);
+        if (self.join != null) return self.nextJoined();
+        if (self.append_watch) |*watch| watch.begin();
+        const found = try self.nextOfAll();
+        if (self.append_watch) |*watch| watch.end(found != null);
         return found;
     }
 
-    fn findNext(self: *ChangedRows) EngineError!?Found {
-        const db = self.db;
-        if (self.join) |*join| {
-            while (try join.next()) |key| {
-                if (!try self.take(key)) continue;
-                const stored = try self.scan.find(key) orelse continue;
-                return .{ .stored = stored, .row = join.row.? };
-            }
-            return null;
-        }
+    fn nextOfAll(self: *ChangedRows) EngineError!?Found {
         while (true) {
-            if (self.watches) |*watches| watches.scanned.begin();
-            const found = try self.scan.next();
-            if (self.watches) |*watches| watches.scanned.end(found != null);
-            const stored = found orelse return null;
-            const scratch = self.scan.scratch.allocator();
-            const origin = stored.origin();
-            const values = stored.values;
-            if (!try db.takesRow(scratch, self.target, self.predicate, values, &origin)) continue;
-            if (!try self.take(stored.key)) continue;
-            const row = try db.namedRow(scratch, self.target, values, &origin);
-            return .{ .stored = stored, .row = row };
+            const watches = self.watchesNow();
+            if (watches) |own| own.kept.begin();
+            const found = try self.nextOfPart(watches);
+            if (watches) |own| own.kept.end(found != null);
+            if (found != null) return found;
+            if (!try self.rows.nextPart()) return null;
+        }
+    }
+
+    fn watchesNow(self: *ChangedRows) ?*explain_plan.TargetWatches {
+        if (self.watches.len == 0) return null;
+        return &self.watches[self.rows.place -| 1];
+    }
+
+    fn nextJoined(self: *ChangedRows) EngineError!?Found {
+        const join = &self.join.?;
+        while (try join.next()) |key| {
+            if (!try self.take(try self.rows.placeOf(key))) continue;
+            const entry = try self.rows.find(key) orelse continue;
+            return .{ .entry = entry, .row = join.row.? };
+        }
+        return null;
+    }
+
+    /// The next row of the table or partition that is read now.
+    fn nextOfPart(self: *ChangedRows, watches: ?*explain_plan.TargetWatches) EngineError!?Found {
+        const db = self.db;
+        while (true) {
+            if (watches) |own| own.scanned.begin();
+            const found = try self.rows.next();
+            if (watches) |own| own.scanned.end(found != null);
+            const entry = found orelse return null;
+            const target = entry.targetOf(self.target);
+            const scratch = entry.scratch;
+            const origin = entry.stored.origin();
+            const values = entry.stored.values;
+            if (!try db.takesRow(scratch, target, self.predicate, values, &origin)) continue;
+            if (!try self.take(.of(&target.table, entry.stored.key))) continue;
+            const row = try db.namedRow(scratch, target, values, &origin);
+            return .{ .entry = entry, .row = row };
         }
     }
 
     /// False if the statement changes the row already.
-    fn take(self: *ChangedRows, key: []const u8) Allocator.Error!bool {
+    fn take(self: *ChangedRows, place: RowPlace) Allocator.Error!bool {
         const taken = self.taken orelse return true;
-        const place: RowPlace = .of(&self.target.table, key);
         return !(try taken.getOrPut(self.db.allocator, place)).found_existing;
     }
 
@@ -163,13 +330,15 @@ pub const ChangedRows = struct {
     pub fn after(
         self: *ChangedRows,
         gpa: Allocator,
+        /// What has the row now: the target, or a partition.
+        target: *const WriteTarget,
         values: []const Value,
         origin: *const Origin,
     ) EngineError!Row {
         const join = if (self.join) |*join| join else {
-            return self.db.namedRow(gpa, self.target, values, origin);
+            return self.db.namedRow(gpa, target, values, origin);
         };
-        const table = self.target.hidden_table orelse return join.after(gpa, values);
+        const table = target.hidden_table orelse return join.after(gpa, values);
         const all = try std.mem.concat(gpa, Value, &.{ values, &origin.values(table) });
         return join.after(gpa, all);
     }
@@ -253,6 +422,8 @@ pub const TargetScanOp = struct {
     names: []const []const u8,
     /// The number of the table if the statement can name its hidden columns.
     hidden_table: ?u32,
+    /// The name of the table if it is a partition of the target. It stands behind each key.
+    part: ?[]const u8,
     arena: std.heap.ArenaAllocator,
     scan: RowScan,
 
@@ -272,6 +443,7 @@ pub const TargetScanOp = struct {
             .table = table,
             .names = &.{},
             .hidden_table = if (plan.shows_hidden) try db.numberOfTable(plan.table) else null,
+            .part = if (plan.root == null) null else plan.table,
             .arena = .init(gpa),
             .scan = undefined,
         };
@@ -302,7 +474,7 @@ pub const TargetScanOp = struct {
             else => error.StorageError,
         };
         const stored = found orelse return null;
-        assert(stored.key.len == 8);
+        assert(stored.key.len == row_key_length);
         const values = try gpa.alloc(Value, self.names.len);
         var count: usize = 0;
         errdefer {
@@ -318,7 +490,8 @@ pub const TargetScanOp = struct {
             @memcpy(values[count..][0..hidden.len], &hidden);
             count += hidden.len;
         }
-        values[count] = .{ .blob = try gpa.dupe(u8, stored.key) };
+        const part = self.part orelse "";
+        values[count] = .{ .blob = try std.mem.concat(gpa, u8, &.{ stored.key, part }) };
         count += 1;
         assert(count == values.len);
         const names = try gpa.dupe([]const u8, self.names);

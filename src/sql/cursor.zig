@@ -70,11 +70,19 @@ pub const Cursor = struct {
     /// It is behind the last row, which `place` has the number of.
     is_after: bool = false,
 
-    /// The tables whose rows WHERE CURRENT OF can change. Their places stand behind the values of
-    /// each row.
-    tables: []const []const u8 = &.{},
-    /// The places in the last row that it has read, for a cursor that does not keep its rows.
+    /// The tables whose rows WHERE CURRENT OF can change.
+    tables: []const Changeable = &.{},
+    /// What stands behind the values of the last row that it has read: the places of the rows of
+    /// `tables`. For a cursor that does not keep its rows.
     current: []Value = &.{},
+
+    const Changeable = struct {
+        name: []const u8,
+        /// The number of its place in `current`.
+        place: usize,
+        /// Where the number of the partition is that has the row, for a partitioned table.
+        partition: ?usize,
+    };
 
     fn destroy(self: *Cursor) void {
         self.closeSource();
@@ -184,37 +192,68 @@ pub const Cursor = struct {
         var tables: Tables = .{ .db = db, .query = query, .arena = arena.allocator() };
         if (query.from) |from| try tables.add(from);
         for (query.joins) |*join| try tables.add(join.table);
-        const count = tables.names.items.len;
-        if (count == 0) return;
+        if (tables.list.items.len == 0) return;
 
         const own = self.arena.allocator();
-        const names = try own.alloc([]const u8, count);
-        for (names, tables.names.items) |*to, from| to.* = try own.dupe(u8, from);
-        self.current = try own.alloc(Value, count);
+        const list = try own.dupe(Changeable, tables.list.items);
+        for (list) |*table| table.name = try own.dupe(u8, table.name);
+        self.current = try own.alloc(Value, tables.columns.items.len);
         @memset(self.current, .null_value);
-        self.tables = names;
+        self.tables = list;
         const parts = [_][]const ast.ResultColumn{ query.columns, tables.columns.items };
         query.columns = try std.mem.concat(arena.allocator(), ast.ResultColumn, &parts);
     }
 
-    /// The place of the row of `table` that it is on.
-    fn placeOf(self: *const Cursor, db: *Database, table: []const u8) EngineError!Value {
-        var found: ?usize = null;
-        for (self.tables, 0..) |name, i| if (std.mem.eql(u8, name, table)) {
-            if (found == null) {
-                found = i;
-                continue;
-            }
-            const text = "cursor \"{s}\" has multiple FOR UPDATE/SHARE references to table \"{s}\"";
-            return db.failAs("24000", EngineError.AnalysisError, "", text, .{ self.name, table });
-        };
-        const number = found orelse return self.hasNoPlace(db, table);
+    /// The place of the row of `table` that it is on. NULL if the row is not in `partition`, one
+    /// of the partitions of the table.
+    fn placeOf(
+        self: *const Cursor,
+        db: *Database,
+        table: []const u8,
+        partition: i64,
+    ) EngineError!Value {
+        const found = try self.changeable(db, table) orelse return self.hasNoPlace(db, table);
         if (self.place == 0 or self.is_after) {
             const text = "cursor \"{s}\" is not positioned on a row";
             return db.failAs("24000", EngineError.AnalysisError, "", text, .{self.name});
         }
-        if (self.place > self.seen.items.len) return self.current[number];
-        return self.seen.items[@intCast(self.place - 1)][self.columns.len + number];
+        const places = if (self.place > self.seen.items.len)
+            self.current
+        else
+            self.seen.items[@intCast(self.place - 1)][self.columns.len..];
+        if (found.partition) |i| {
+            if (places[i] == .null_value or places[i].integer != partition) return .null_value;
+        }
+        return places[found.place];
+    }
+
+    /// A cursor over a partitioned table can change the rows of its partitions too.
+    fn changeable(
+        self: *const Cursor,
+        db: *Database,
+        table: []const u8,
+    ) EngineError!?*const Changeable {
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer arena.deinit();
+        var name = table;
+        while (true) {
+            var found: ?*const Changeable = null;
+            for (self.tables) |*own| if (std.mem.eql(u8, own.name, name)) {
+                if (found == null) {
+                    found = own;
+                    continue;
+                }
+                const text = "cursor \"{s}\" has multiple FOR UPDATE/SHARE references to table " ++
+                    "\"{s}\"";
+                const args = .{ self.name, table };
+                return db.failAs("24000", EngineError.AnalysisError, "", text, args);
+            };
+            if (found != null) return found;
+            const info = try db.openTable(name);
+            defer info.deinit(db.allocator);
+            if (!info.isPartition()) return null;
+            name = try arena.allocator().dupe(u8, info.parent);
+        }
     }
 
     fn hasNoPlace(self: *const Cursor, db: *Database, table: []const u8) EngineError {
@@ -352,8 +391,8 @@ const Tables = struct {
     db: *Database,
     query: *const ast.SelectStmt,
     arena: Allocator,
-    names: std.ArrayList([]const u8) = .empty,
-    /// The column with the place, for each of them.
+    list: std.ArrayList(Cursor.Changeable) = .empty,
+    /// What they add to the query.
     columns: std.ArrayList(ast.ResultColumn) = .empty,
 
     fn add(self: *Tables, ref: *const ast.TableRef) EngineError!void {
@@ -367,20 +406,30 @@ const Tables = struct {
                 const alias = table.alias orelse table.name;
                 if (!self.isWanted(alias)) return;
                 if (!table.is_in_schema and self.isWithQuery(table.name)) return;
-                if (!(self.db.catalog.tableExists(table.name) catch false)) return;
-                const place = try self.arena.create(ast.Expr);
-                place.* = .{ .column_ref = .{ .name = "ctid", .prefix = alias } };
-                // As a `tid` it would be a text here, as for a client.
-                const number = try self.arena.create(ast.Expr);
-                number.* = .{ .cast = .{ .expr = place, .target_type = .type_bigint } };
-                try self.names.append(self.arena, table.name);
-                const column: ast.ResultColumn = .{
-                    .expr = .{ .value = number, .alias = place_name },
-                };
-                try self.columns.append(self.arena, column);
+                const info = self.db.openTable(table.name) catch return;
+                defer info.deinit(self.db.allocator);
+                try self.list.append(self.arena, .{
+                    .name = table.name,
+                    .place = try self.addColumn("ctid", alias),
+                    .partition = if (info.isPartitioned())
+                        try self.addColumn("tableoid", alias)
+                    else
+                        null,
+                });
             },
             else => {},
         }
+    }
+
+    fn addColumn(self: *Tables, name: []const u8, table: []const u8) Allocator.Error!usize {
+        const column = try self.arena.create(ast.Expr);
+        column.* = .{ .column_ref = .{ .name = name, .prefix = table } };
+        // As a `tid` it would be a text here, as for a client.
+        const number = try self.arena.create(ast.Expr);
+        number.* = .{ .cast = .{ .expr = column, .target_type = .type_bigint } };
+        const place = self.columns.items.len;
+        try self.columns.append(self.arena, .{ .expr = .{ .value = number, .alias = place_name } });
+        return place;
     }
 
     /// Whether FOR UPDATE names the table, if there is one that names some.
@@ -399,8 +448,8 @@ const Tables = struct {
     }
 };
 
-/// What stands for `WHERE CURRENT OF name`: `ctid = place_function('name', 'table')`. A statement
-/// cannot call the function itself.
+/// What stands for `WHERE CURRENT OF name`: `ctid = place_function('name', 'table', tableoid)`. A
+/// statement cannot call the function itself.
 pub const place_function = "\x00current_of";
 
 /// Behind CURRENT OF, in a change of `table`, which the statement calls `alias`.
@@ -414,9 +463,12 @@ pub fn conditionOf(
     const place = try parser.arena.create(ast.Expr, .{
         .column_ref = .{ .name = "ctid", .prefix = alias orelse table },
     });
-    const arguments = try gpa.alloc(*const ast.Expr, 2);
+    const arguments = try gpa.alloc(*const ast.Expr, 3);
     arguments[0] = try parser.arena.create(ast.Expr, .{ .string_literal = name });
     arguments[1] = try parser.arena.create(ast.Expr, .{ .string_literal = table });
+    arguments[2] = try parser.arena.create(ast.Expr, .{
+        .column_ref = .{ .name = "tableoid", .prefix = alias orelse table },
+    });
     const call = try parser.arena.create(ast.Expr, .{
         .function_call = .{ .name = place_function, .args = arguments },
     });
@@ -443,22 +495,27 @@ pub fn currentPlace(
     values: []const Value,
 ) executor.EvalError!Value {
     const name = if (values[0] == .text) values[0].text else "";
-    return placeNamed(db, name, values[1].text) catch |err|
-        system_function.evalError(db, err);
-}
-
-fn placeNamed(db: *Database, name: []const u8, table: []const u8) EngineError!Value {
-    const cursor = try existing(db, name);
-    return cursor.placeOf(db, table);
+    const place = place: {
+        const cursor = existing(db, name) catch |err| break :place err;
+        break :place cursor.placeOf(db, values[1].text, values[2].integer);
+    };
+    return place catch |err| system_function.evalError(db, err);
 }
 
 /// The place that a condition of `conditionOf` names, or null for another condition. A row that
-/// an outer join has no table for has the place 0, which no row has.
-pub fn placeIn(db: *Database, condition: *const ast.Expr) EngineError!?i64 {
+/// an outer join has no table for has the place 0, which no row has, and so does one of another
+/// partition than `table`.
+pub fn placeIn(
+    db: *Database,
+    condition: *const ast.Expr,
+    table: []const u8,
+) EngineError!?i64 {
     if (condition.* != .binary_op or condition.binary_op.op != .equal) return null;
     const call = condition.binary_op.right;
     const name = nameIn(call) orelse return null;
-    const place = try placeNamed(db, name, call.function_call.args[1].string_literal);
+    const cursor = try existing(db, name);
+    const number = try db.numberOfTable(table);
+    const place = try cursor.placeOf(db, call.function_call.args[1].string_literal, number);
     return if (place == .null_value) 0 else place.integer;
 }
 
@@ -784,7 +841,7 @@ fn openStatement(db: *Database, cursor: *Cursor, given: ast.Stmt) EngineError!vo
         if (stmt == .select) try cursor.addPlaces(db, arena, &stmt.select);
         const plan = try db.planOf(arena, stmt, &.{});
         const columns = (try db.describeStatement(arena, stmt, &.{})).columns.?;
-        const own = columns[0 .. columns.len - cursor.tables.len];
+        const own = columns[0 .. columns.len - cursor.current.len];
         cursor.columns = try copyColumns(cursor.arena.allocator(), own);
         break :plan plan;
     };

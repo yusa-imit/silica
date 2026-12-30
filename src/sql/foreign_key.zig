@@ -22,6 +22,8 @@ const EngineError = engine.EngineError;
 const ForeignKey = catalog.ForeignKey;
 const IndexInfo = catalog.IndexInfo;
 const StoredEntry = Database.RowScan.StoredEntry;
+const partition_alter = @import("partition_alter.zig");
+const partition_define = @import("partition_define.zig");
 const schema = @import("schema.zig");
 const table_index = @import("table_index.zig");
 const materialized_view = @import("materialized_view.zig");
@@ -204,6 +206,7 @@ fn uniqueIndex(table: *const TableInfo, places: []const u16) ?IndexInfo {
     var deferrable: ?IndexInfo = null;
     for (table.indexes) |*index| {
         if (!index.hasColumns(places) or !index.allowsOne()) continue;
+        if (index.state != .valid) continue; // Partitions are without it.
         if (!deferrable_key.isIndex(table, index)) return index.*;
         deferrable = index.*;
     }
@@ -314,6 +317,17 @@ pub const Reference = struct {
         gpa: Allocator,
         row: []const Value,
     ) EngineError!?[]const u8 {
+        const values = try self.valuesOfChild(gpa, row) orelse return null;
+        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
+            return Database.rowWriteError(err);
+    }
+
+    /// The values of the row that a row of the child names, in the order of `index`.
+    fn valuesOfChild(
+        self: *const Reference,
+        gpa: Allocator,
+        row: []const Value,
+    ) EngineError!?[]const Value {
         const values = try gpa.alloc(Value, self.places.len);
         for (values, self.places, 0..) |*value, place, i| {
             value.* = row[place];
@@ -325,8 +339,60 @@ pub const Reference = struct {
             value.* = cast.cast(gpa, value.*, target, .assignment) catch |err|
                 return engine.evalError(err);
         }
-        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
+        return values;
+    }
+
+    /// Whether the row that a row of the child names is there. Yes if it names none.
+    pub fn hasParentOf(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        row: []const Value,
+    ) EngineError!bool {
+        const values = try self.valuesOfChild(gpa, row) orelse return true;
+        return self.isThere(db, gpa, values);
+    }
+
+    /// Whether a row of the parent has a key. `values` have the order of `index`.
+    fn isThere(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        values: []const Value,
+    ) EngineError!bool {
+        const index = try self.indexFor(db, gpa, values) orelse return false;
+        const key = table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
             return Database.rowWriteError(err);
+        const root = index.root_page_id;
+        const found = table_index.findRow(db.allocator, db.pages, root, key) catch |err|
+            return Database.rowWriteError(err);
+        db.allocator.free(found orelse return false);
+        return true;
+    }
+
+    /// The index that would have a key: that of the parent, or of a partition of it. Null if no
+    /// partition takes the key, which has all that they are divided by.
+    fn indexFor(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        values: []const Value,
+    ) EngineError!?*const IndexInfo {
+        if (!self.parent.isPartitioned()) return &self.index;
+        const row = try gpa.alloc(Value, self.parent.columns.len);
+        @memset(row, .null_value);
+        for (values, 0..) |value, i| row[self.index.columnAt(i)] = value;
+        const name = self.parent.name;
+        const leaf = try db.partition_routes.leafFor(db, gpa, name, row) orelse return null;
+        for (leaf.indexes) |*index| {
+            if (!index.allowsOne() or !index.isPlain()) continue;
+            if (index.columnCount() != values.len) continue;
+            const has_order = for (0..values.len) |i| {
+                if (index.columnAt(i) != self.index.columnAt(i)) break false;
+            } else true;
+            if (has_order) return index;
+        }
+        return EngineError.StorageError;
     }
 
     /// The key by which rows of the child name a row of the parent. Null if none can.
@@ -336,21 +402,33 @@ pub const Reference = struct {
         gpa: Allocator,
         row: []const Value,
     ) EngineError!?[]const u8 {
+        const values = try self.valuesOfParent(gpa, row) orelse return null;
+        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
+            return Database.rowWriteError(err);
+    }
+
+    fn valuesOfParent(
+        self: *const Reference,
+        gpa: Allocator,
+        row: []const Value,
+    ) Allocator.Error!?[]const Value {
         const values = try gpa.alloc(Value, self.places.len);
         for (values, 0..) |*value, i| {
             value.* = row[self.index.columnAt(i)];
             if (value.* == .null_value) return null;
         }
-        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
-            return Database.rowWriteError(err);
+        return values;
     }
 
-    pub fn hasParent(self: *const Reference, db: *Database, key: []const u8) EngineError!bool {
-        const root = self.index.root_page_id;
-        const found = table_index.findRow(db.allocator, db.pages, root, key) catch |err|
-            return Database.rowWriteError(err);
-        db.allocator.free(found orelse return false);
-        return true;
+    /// Whether a row of the parent has the key that `row` had there. No if a value is NULL.
+    pub fn hasKeyOf(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        row: []const Value,
+    ) EngineError!bool {
+        const values = try self.valuesOfParent(gpa, row) orelse return false;
+        return self.isThere(db, gpa, values);
     }
 
     /// Refuse a row of the child that names a row which is not there.
@@ -360,8 +438,35 @@ pub const Reference = struct {
         gpa: Allocator,
         row: []const Value,
     ) EngineError!void {
-        const key = try self.keyOfChild(db, gpa, row) orelse return;
-        if (!try self.hasParent(db, key)) return self.noParent(db, gpa, row);
+        if (!try self.hasParentOf(db, gpa, row)) return self.noParent(db, gpa, row);
+    }
+
+    /// See the function with the same name.
+    fn checkGoing(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        partition_name: []const u8,
+    ) EngineError!void {
+        var scan: Database.RowScan = undefined;
+        try scan.init(db, self.child);
+        defer scan.deinit();
+        while (try scan.next()) |row| {
+            const values = try self.valuesOfChild(scan.scratch.allocator(), row.values) orelse
+                continue;
+            if (!try self.isThere(db, scan.scratch.allocator(), values)) continue;
+            const text = "removing partition \"{s}\" violates foreign key constraint \"{s}\"";
+            const args = .{ schema.ownName(partition_name), self.name };
+            const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
+            const child = schema.ownName(try self.tableOfKey(db, gpa));
+            const parent_row = try gpa.alloc(Value, self.parent.columns.len);
+            @memset(parent_row, .null_value);
+            for (values, 0..) |value, i| parent_row[self.index.columnAt(i)] = value;
+            const key = try keyText(gpa, self.parent, self.key.parent_columns, parent_row);
+            db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child });
+            db.detail.about(.{ .table = self.child.name, .constraint = self.name });
+            return err;
+        }
     }
 
     /// The rows of the child that name the row with `key`, but not more than `count_max`. `old` is
@@ -432,16 +537,45 @@ pub const Reference = struct {
     ) EngineError {
         const text = "update or delete on table \"{s}\" violates foreign key constraint \"{s}\" " ++
             "on table \"{s}\"";
-        const child = schema.ownName(self.child.name);
+        const child_name = try self.tableOfKey(db, gpa);
+        const child = schema.ownName(child_name);
         const args = .{ schema.ownName(self.parent.name), self.name, child };
         const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
         const key = try keyText(gpa, self.parent, self.key.parent_columns, row);
-        db.detail.about(.{ .table = self.child.name, .constraint = self.name });
+        db.detail.about(.{ .table = child_name, .constraint = self.name });
         if (try access.mayShow(db, self.parent, .{ .columns = self.key.parent_columns }))
             db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child })
         else
             db.detail.explain("Key is still referenced from table \"{s}\".", .{child});
         return err;
+    }
+
+    /// The table that has the key. For a partition, it is the one that it has the key from.
+    pub fn tableOfKey(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+    ) EngineError![]const u8 {
+        const key = &self.key;
+        var result = self.child.name;
+        var next = self.child.parent;
+        while (next.len > 0) {
+            const table = try db.openTable(next);
+            defer table.deinit(db.allocator);
+            const has_key = for (table.constraints) |*constraint| {
+                if (constraint.rule != .foreign_key) continue;
+                const own = &constraint.rule.foreign_key;
+                if (!std.mem.eql(u8, own.parent, key.parent)) continue;
+                if (own.columns.len != key.columns.len) continue;
+                for (own.columns, key.columns) |a, b| {
+                    if (!std.mem.eql(u8, a, b)) break;
+                } else break true;
+            } else false;
+            if (!has_key) break;
+            result = try gpa.dupe(u8, table.name);
+            next = try gpa.dupe(u8, table.parent);
+        }
+        return result;
     }
 
     fn keyText(
@@ -503,7 +637,8 @@ pub const Added = struct {
     ) EngineError!void {
         for (self.references) |*reference| {
             // A new column that is UNIQUE and names itself. Its index has no pages yet.
-            if (reference.index.root_page_id == 0) continue;
+            const has_pages = reference.index.root_page_id != 0 or reference.parent.isPartitioned();
+            if (!has_pages) continue;
             try reference.check(db, gpa, row);
         }
     }
@@ -813,6 +948,17 @@ pub fn openTable(db: *Database, name: []const u8) EngineError!?TableInfo {
 /// A foreign key, with the table that has it.
 pub const Needing = struct { table: []const u8, constraint: []const u8 };
 
+/// Whether a partition has the key from its parent.
+pub fn isFromParent(db: *Database, key: *const Needing) EngineError!bool {
+    const table = try db.openTable(key.table);
+    defer table.deinit(db.allocator);
+    if (!table.isPartition()) return false;
+    const parent = try db.openTable(table.parent);
+    defer parent.deinit(db.allocator);
+    const constraint = table.findConstraint(key.constraint) orelse return false;
+    return partition_alter.originOf(&parent, &table, constraint) != null;
+}
+
 /// The foreign keys of other tables that name `parent`, or all of them that name one of its
 /// columns. `gpa` is an arena.
 pub fn namingOf(
@@ -836,6 +982,49 @@ pub fn namingOf(
         });
     }
     return found.items;
+}
+
+/// Whether two foreign keys say the same.
+pub fn areSame(a: *const Constraint, b: *const Constraint) bool {
+    const one = &a.rule.foreign_key;
+    const other = &b.rule.foreign_key;
+    return std.mem.eql(u8, one.parent, other.parent) and
+        one.on_delete == other.on_delete and one.on_update == other.on_update and
+        haveSameNames(one.columns, other.columns) and
+        haveSameNames(one.parent_columns, other.parent_columns);
+}
+
+fn haveSameNames(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    return for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) break false;
+    } else true;
+}
+
+/// Refuses to take a partition away from its table if rows name one of its rows. The rows would
+/// have no parent then.
+pub fn checkGoing(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    partition_name: []const u8,
+) EngineError!void {
+    var naming: Naming = .{ .db = db, .parent = table };
+    defer naming.close();
+    while (try naming.next()) |constraint| {
+        const child = &naming.child.?;
+        if (child.isPartitioned()) continue; // Its partitions have the rows and the key.
+        for (try partition_define.leavesOf(db, gpa, partition_name)) |leaf| {
+            const parent = try db.openTable(leaf);
+            defer parent.deinit(db.allocator);
+            const reference: Reference = try .init(gpa, constraint.*, child, &parent);
+            try reference.checkGoing(db, gpa, partition_name);
+        }
+    }
+    if (!table.isPartition()) return;
+    const above = try db.openTable(table.parent);
+    defer above.deinit(db.allocator);
+    try checkGoing(db, gpa, &above, partition_name);
 }
 
 /// The foreign keys that find no unique index in `parent` for the columns that they name. `gpa` is
@@ -883,13 +1072,33 @@ pub fn forget(
     }
 }
 
+/// The tables that name rows of a table. For a partition, they name its parent, which can be among
+/// `names`. `gpa` is an arena.
+pub fn namingRowsOf(
+    db: *Database,
+    gpa: Allocator,
+    names: []const []const u8,
+    name: []const u8,
+) EngineError![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    var next = name;
+    while (next.len > 0) {
+        const table = try db.openTable(next);
+        defer table.deinit(db.allocator);
+        for (table.children) |child| try all.append(gpa, try gpa.dupe(u8, child));
+        next = try gpa.dupe(u8, table.parent);
+        if (hasTable(names, next)) break;
+    }
+    return all.items;
+}
+
 /// Refuse to remove all rows of tables that others name. As in PostgreSQL, those have to be among
 /// the tables, whatever their rows are.
 pub fn checkTruncate(db: *Database, names: []const []const u8) EngineError!void {
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
     for (names) |name| {
-        const table = try db.openTable(name);
-        defer table.deinit(db.allocator);
-        for (table.children) |child| {
+        for (try namingRowsOf(db, arena.allocator(), names, name)) |child| {
             if (hasTable(names, child)) continue;
             const text = "cannot truncate a table referenced in a foreign key constraint";
             const err = db.failAs("0A000", EngineError.DependentObjects, name, text, .{});

@@ -16,6 +16,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enum_type = @import("enum_type.zig");
 const extension = @import("extension.zig");
+const foreign_key = @import("foreign_key.zig");
 const grant = @import("grant.zig");
 const notice = @import("notice.zig");
 const privilege = @import("privilege.zig");
@@ -273,6 +274,8 @@ const Check = struct {
             .drop_column, .drop_constraint, .validate_constraint, .alter_constraint => {},
             .row_security, .trigger, .no_change, .check_index, .set_check_option => {},
             .add_key, .rename_column, .rename_constraint => {},
+            .attach_partition => |*own| try self.ownsRelation(own.name),
+            .detach_partition => |*own| try self.ownsRelation(own.name),
         };
     }
 
@@ -283,11 +286,29 @@ const Check = struct {
             if (kind == .table) try self.needs(&.{ .kind = .table, .name = name }, .truncate);
         }
         for (try relation.truncated(db, self.arena, truncate)) |name| {
-            try self.needs(&.{ .kind = .table, .name = name }, .truncate);
+            const is_named = foreign_key.hasTable(truncate.names, name);
+            const is_allowed = !is_named and try self.isInsideOneOf(truncate.names, name);
+            if (!is_allowed) try self.needs(&.{ .kind = .table, .name = name }, .truncate);
             if (!truncate.restarts_identity) continue;
             for (try sequence.namesOf(db, self.arena, name)) |linked| {
                 try self.ownsRelation(linked);
             }
+        }
+    }
+
+    /// Whether a table is a partition of one of the others, or of a partition of them.
+    fn isInsideOneOf(
+        self: *const Check,
+        names: []const []const u8,
+        table: []const u8,
+    ) EngineError!bool {
+        var next = table;
+        while (true) {
+            const info = try self.db.openTable(next);
+            defer info.deinit(self.db.allocator);
+            if (!info.isPartition()) return false;
+            if (foreign_key.hasTable(names, info.parent)) return true;
+            next = try self.arena.dupe(u8, info.parent);
         }
     }
 
