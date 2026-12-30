@@ -29,14 +29,19 @@ const ChangedRow = trigger.ChangedRow;
 const Triggers = trigger.Triggers;
 const Value = executor.Value;
 
-/// `changes` are all rows that a statement has written to `table`.
+/// Whether the end of a statement looks at the rows that are new in `table`.
+pub fn checksNew(table: *const TableInfo) bool {
+    return foreign_key.hasAny(table) or deferrable_key.hasAny(table);
+}
+
+/// `changes` are all rows that a statement has written to `table`. Those of an INSERT can be
+/// missing if `checksNew` is false and the table has no triggers.
 pub fn finish(
     table: *const TableInfo,
     triggers: *const Triggers,
     changes: []const ChangedRow,
 ) EngineError!void {
-    const has_checks = foreign_key.hasAny(table) or deferrable_key.hasAny(table);
-    if (table.children.len == 0 and !has_checks) return triggers.after(changes);
+    if (table.children.len == 0 and !checksNew(table)) return triggers.after(changes);
     var arena: ast.AstArena = .init(triggers.db.allocator);
     defer arena.deinit();
     var scratch: std.heap.ArenaAllocator = .init(triggers.db.allocator);

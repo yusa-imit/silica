@@ -117,7 +117,10 @@ const Statement = struct {
 
     fn deinit(self: *Statement) void {
         const gpa = self.db.allocator;
-        for (self.begun.items) |change| change.discardReturned();
+        for (self.begun.items) |change| {
+            change.discardReturned();
+            change.writer.deinit();
+        }
         for (self.tables.items) |table| table.deinit(gpa);
         if (self.taken) |*taken| taken.deinit(gpa);
     }
@@ -150,7 +153,7 @@ const Statement = struct {
         };
         try self.runChange(change, self.ops);
         try self.finish();
-        const count = change.writer.done.items.len;
+        const count = change.writer.count;
         const message = switch (plan.plan_type) {
             .insert => "INSERT",
             .update => "UPDATE",
@@ -166,7 +169,7 @@ const Statement = struct {
     fn hasCompany(self: *const Statement) bool {
         if (self.callsCompany() or self.taken != null) return true;
         for (self.begun.items) |change| {
-            if (change.triggers.hasAnyBefore()) return true;
+            if (change.triggers.hasAnyBefore() or change.writer.batch != null) return true;
             // A query in ON CONFLICT or RETURNING runs when some rows are written.
             if (change.conflictClause() != null and self.has_queries) return true;
         }
@@ -370,6 +373,17 @@ const Change = struct {
         self.triggers = try .load(db, statement.arena, &self.target, events);
         const calls_company = statement.callsCompany();
         self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
+        if (self.canForget()) self.writer.batch = .init(db.allocator);
+    }
+
+    /// Whether nothing looks at a row of the query of an INSERT when it is written.
+    fn canForget(self: *const Change) bool {
+        if (self.work != .insert or self.plan.returning != null) return false;
+        if (self.writer.is_prompt) return false;
+        const insert = &self.plan.root.values;
+        if (insert.query == null or insert.on_conflict != null) return false;
+        if (self.statement.taken != null or self.statement.db.explanation != null) return false;
+        return self.triggers.items.len == 0 and !cascade.checksNew(&self.target.table);
     }
 
     fn run(self: *Change) EngineError!void {
@@ -464,15 +478,16 @@ const Change = struct {
         found: executor.RowIterator,
     ) EngineError!void {
         const db = self.statement.db;
-        const gpa = self.statement.arena.allocator();
         const target = &self.target;
         const width = width: {
             const columns = try found.columns(db.allocator);
             defer db.allocator.free(columns);
             break :width columns.len;
         };
-        const targets = try db.insertTargets(gpa, target, insert.columns, width);
+        const arena = self.statement.arena.allocator();
+        const targets = try db.insertTargets(arena, target, insert.columns, width);
         try sequence.checkInserted(db, target, targets, insert.rows, true);
+        const gpa = self.writer.insertArena().allocator();
         while (found.next() catch |err| return engine.rowError(err)) |next| {
             var row = next;
             defer row.deinit();

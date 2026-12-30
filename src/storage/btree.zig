@@ -1041,10 +1041,21 @@ pub const Cursor = struct {
     /// How many leaves the cursor has moved to the right since it was positioned, less those to
     /// the left. More than the file has pages means that the leaves of a damaged tree form a ring.
     leaf_offset: i64 = 0,
+    /// For `read`: room for a page, which is that of `page_id` if `has_leaf`.
+    leaf: []u8 = &.{},
+    has_leaf: bool = false,
+    /// The last value that `read` has put together from several pages.
+    long_value: []u8 = &.{},
 
     pub const Entry = struct {
         key: []u8,
         value: []u8,
+    };
+
+    /// One that belongs to the cursor.
+    pub const LentEntry = struct {
+        key: []const u8,
+        value: []const u8,
     };
 
     pub fn init(allocator: std.mem.Allocator, tree: *BTree) Cursor {
@@ -1055,7 +1066,11 @@ pub const Cursor = struct {
     }
 
     pub fn deinit(self: *Cursor) void {
-        _ = self;
+        self.allocator.free(self.leaf);
+        self.allocator.free(self.long_value);
+        self.leaf = &.{};
+        self.long_value = &.{};
+        self.valid = false;
     }
 
     /// Position the cursor at the first (smallest) key in the tree.
@@ -1176,6 +1191,47 @@ pub const Cursor = struct {
         return entry;
     }
 
+    /// The current entry, which stays until the next call. The cursor moves forward. For reading
+    /// many entries: this copies a leaf once and gives parts of the copy, so that a change of the
+    /// tree does not show before the next leaf. `next` holds a page and copies it for each entry.
+    pub fn read(self: *Cursor) !?LentEntry {
+        const pages = self.tree.pages;
+        while (self.valid and !self.has_leaf) try self.copyLeaf();
+        if (!self.valid) return null;
+        const cell = readLeafCell(self.leaf, pages.page_size, self.cell_index);
+        const value = if (cell.value.len > 0 and cell.value[0] == OVERFLOW_FLAG_INLINE)
+            cell.value[1..]
+        else value: {
+            const whole = try decodeValue(self.allocator, pages, pages.page_size, cell.value);
+            self.allocator.free(self.long_value);
+            self.long_value = whole;
+            break :value whole;
+        };
+        self.cell_index += 1;
+        if (self.cell_index >= self.cell_count) {
+            try self.countLeaf(1);
+            try self.moveForward(getNextLeaf(self.leaf), 0);
+        }
+        return .{ .key = cell.key, .value = value };
+    }
+
+    /// Copies the leaf under the cursor. It can have got entries since the cursor came to it, or
+    /// lost them all. Then the cursor goes to the next one.
+    fn copyLeaf(self: *Cursor) !void {
+        const pages = self.tree.pages;
+        if (self.leaf.len == 0) self.leaf = try self.allocator.alloc(u8, pages.page_size);
+        const page = try pages.view(self.page_id);
+        defer pages.release(page);
+        const header = try page.header();
+        if (header.page_type != .leaf) return BTreeError.InvalidNodeType;
+        if (self.cell_index >= header.cell_count) {
+            return self.moveForward(getNextLeaf(page.data), 0);
+        }
+        @memcpy(self.leaf, page.data);
+        self.cell_count = header.cell_count;
+        self.has_leaf = true;
+    }
+
     /// Return the current entry and move the cursor backward.
     /// Returns null when the cursor is exhausted.
     /// Caller owns the returned key and value slices and must free them.
@@ -1230,6 +1286,7 @@ pub const Cursor = struct {
     /// Stand on the cell at `first_index` of leaf `first_page`, or on the next one in key order.
     /// Leaves can be empty: a delete leaves one behind when it has no sibling to merge with.
     fn moveForward(self: *Cursor, first_page: u32, first_index: u16) !void {
+        self.has_leaf = false;
         var page_id = first_page;
         var cell_index = first_index;
         while (page_id != 0) {
@@ -1254,6 +1311,7 @@ pub const Cursor = struct {
 
     /// Stand on the last cell of leaf `last_page`, or on the one before it in key order.
     fn moveBackward(self: *Cursor, last_page: u32) !void {
+        self.has_leaf = false;
         var page_id = last_page;
         while (page_id != 0) {
             const page = try self.tree.pages.view(page_id);
@@ -4195,6 +4253,19 @@ const TreeModel = struct {
             try self.checkEntry(i, &backward, Cursor.prev);
         }
         try std.testing.expect(try backward.prev() == null);
+
+        var reader = Cursor.init(allocator, &self.tree);
+        defer reader.deinit();
+        try reader.seekFirst();
+        for (0..key_count) |place| try self.checkEntry(place, &reader, copyOfRead);
+        try std.testing.expect(try reader.read() == null);
+    }
+
+    fn copyOfRead(cursor: *Cursor) !?Cursor.Entry {
+        const lent = try cursor.read() orelse return null;
+        const key = try allocator.dupe(u8, lent.key);
+        errdefer allocator.free(key);
+        return .{ .key = key, .value = try allocator.dupe(u8, lent.value) };
     }
 
     fn checkEntry(
@@ -4453,6 +4524,42 @@ test "the leaves of a tree, each read by itself" {
         }
         try std.testing.expectEqual(count, seen);
     }
+}
+
+test "Cursor.read gives each entry once while others are added" {
+    var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
+    for (0..20) |_| try readWhileAdding(prng.random());
+}
+
+fn readWhileAdding(random: std.Random) !void {
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+    var key: [8]u8 = undefined;
+    for (0..1000) |i| {
+        std.mem.writeInt(u64, &key, i * 100, .big);
+        try tree.insert(&key, "one of the first");
+    }
+
+    var cursor: Cursor = .init(std.testing.allocator, &tree);
+    defer cursor.deinit();
+    try cursor.seekFirst();
+    var last: ?u64 = null;
+    var first_count: usize = 0;
+    while (try cursor.read()) |entry| {
+        const number = std.mem.readInt(u64, entry.key[0..8], .big);
+        try std.testing.expect(last == null or last.? < number);
+        last = number;
+        if (number % 100 == 0) {
+            first_count += 1;
+            try std.testing.expectEqualStrings("one of the first", entry.value);
+        }
+        if (random.boolean()) continue;
+        std.mem.writeInt(u64, &key, random.uintLessThan(u64, 100_000) | 1, .big);
+        tree.insert(&key, "added") catch |err| if (err != error.DuplicateKey) return err;
+    }
+    try std.testing.expectEqual(1000, first_count);
 }
 
 test "BTree cursor passes over leaves without rows" {
