@@ -1,6 +1,6 @@
 //! The templates of to_char, to_date and to_timestamp: `YYYY-MM-DD HH24:MI`.
 //!
-//! They are read as PostgreSQL reads them. `TM`, which translates names, is an error.
+//! They are read as PostgreSQL reads them. The names are always in English, also with `TM`.
 
 const std = @import("std");
 
@@ -67,10 +67,18 @@ pub const Pattern = enum {
         };
     }
 
+    /// Whether it is the name of a day or of a month.
+    pub fn isName(self: Pattern) bool {
+        return switch (self) {
+            .day_name, .day_name_short, .month_name, .month_name_short => true,
+            else => false,
+        };
+    }
+
     /// Whether only a day of the calendar has it, and an interval does not.
     pub fn needsDay(self: Pattern) bool {
         return switch (self) {
-            .era, .era_points, .month_name, .month_name_short, .roman_month => true,
+            .era, .era_points, .month_name, .month_name_short => true,
             .day_name, .day_name_short, .d, .id, .iddd, .iw, .j => true,
             .iyyy, .iyy, .iy, .i => true,
             .zone_offset, .zone_hours, .zone_minutes, .zone_name => true,
@@ -112,8 +120,8 @@ const names = [_]struct { []const u8, Pattern }{
 
 pub const Field = struct {
     pattern: Pattern,
-    /// How many characters its name has.
-    length: usize,
+    /// As the template has it.
+    name: []const u8,
     style: Style,
     /// `FM` before the name leaves out zeros and blanks that only fill up.
     has_fill: bool,
@@ -135,7 +143,7 @@ pub const Template = struct {
     at: usize = 0,
     is_quoted: bool = false,
 
-    pub fn next(self: *Template) error{InvalidArgument}!?Token {
+    pub fn next(self: *Template) ?Token {
         while (self.at < self.text.len) {
             if (self.is_quoted) {
                 self.is_quoted = !self.take("\"");
@@ -143,9 +151,13 @@ pub const Template = struct {
                 if (self.at + 1 < self.text.len) _ = self.take("\\");
                 return .{ .character = self.character() };
             }
-            const has_fill = !(self.take("FM") or self.take("fm"));
-            if (self.startsWith("TM") or self.startsWith("tm")) return error.InvalidArgument;
-            if (self.field(has_fill)) |found| return .{ .field = found };
+            const prefix: Prefix = if (self.take("FM") or self.take("fm"))
+                .without_fill
+            else if (self.take("TM") or self.take("tm"))
+                .translated
+            else
+                .none;
+            if (self.field(prefix)) |found| return .{ .field = found };
             if (self.at == self.text.len) break;
             if (self.take("\"")) {
                 self.is_quoted = true;
@@ -177,7 +189,9 @@ pub const Template = struct {
         return self.text[self.at..end];
     }
 
-    fn field(self: *Template, has_fill: bool) ?Field {
+    const Prefix = enum { none, without_fill, translated };
+
+    fn field(self: *Template, prefix: Prefix) ?Field {
         const rest = self.text[self.at..];
         for (names) |entry| {
             const name, const pattern = entry;
@@ -193,9 +207,14 @@ pub const Template = struct {
             if (ordinal == null) _ = self.take("SP"); // It has no meaning in PostgreSQL either.
             return .{
                 .pattern = pattern,
-                .length = name.len,
+                .name = rest[0..name.len],
                 .style = style,
-                .has_fill = has_fill,
+                .has_fill = switch (prefix) {
+                    .none => true,
+                    .without_fill => false,
+                    // A translation of a name has no blanks that fill up.
+                    .translated => !pattern.isName(),
+                },
                 .ordinal = ordinal,
             };
         }
@@ -208,9 +227,6 @@ pub const Template = struct {
         if (!std.ascii.eqlIgnoreCase(text, name)) return null;
         for (text[1..]) |character_| if (std.ascii.isUpper(character_)) return null;
         if (!std.ascii.isUpper(text[0])) return .lower;
-        return switch (pattern) {
-            .day_name, .day_name_short, .month_name, .month_name_short => .capitalized,
-            else => null,
-        };
+        return if (pattern.isName()) .capitalized else null;
     }
 };

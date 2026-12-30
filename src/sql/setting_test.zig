@@ -202,7 +202,7 @@ test "pg_settings has numbers and what they count" {
         const sql = try std.fmt.bufPrint(&buffer, "{s}WHERE name = '{s}'", .{ show, name });
         try session.expect(sql, "read committed|NULL|enum|" ++ level);
     }
-    try session.expect("SELECT enumvals[1] FROM pg_settings WHERE name = 'bytea_output'", "hex");
+    try session.expect("SELECT enumvals[1] FROM pg_settings WHERE name = 'bytea_output'", "escape");
     const wrong = "SELECT count(*) FROM pg_settings WHERE vartype = 'integer' AND ";
     const outside = "NOT setting::BIGINT BETWEEN min_val::BIGINT AND max_val::BIGINT";
     try session.expect(wrong ++ outside, "0");

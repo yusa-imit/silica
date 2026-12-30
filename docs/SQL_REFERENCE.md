@@ -50,8 +50,8 @@ CREATE TABLE table_name (
   without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
 - `GENERATED ALWAYS AS (expression) STORED` — Computed from the columns that are not generated
 - `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]` — Numbered, see "Columns That Number the Rows"
-- `REFERENCES table [(column)] [ON DELETE action] [ON UPDATE action]` — The value has to be in this
-  column of a row of the other table, see "Foreign keys"
+- `REFERENCES table [(column)] [MATCH FULL | MATCH SIMPLE] [ON DELETE action] [ON UPDATE action]` — The value has to
+  be in this column of a row of the other table, see "Foreign keys"
 
 **Table constraints**, which stand behind the columns or between them:
 - `PRIMARY KEY (col1, col2, ...) [INCLUDE (column, ...)]` — No two rows have the same values in all of these
@@ -61,8 +61,8 @@ CREATE TABLE table_name (
   value like any other: `UNIQUE NULLS NOT DISTINCT (user_id, deleted_at)` lets one row of a user in that is not deleted.
   The columns of INCLUDE do not belong to the key, and are in its [index](#create-index) too.
 - `CHECK (expression)` — Table-level check
-- `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
-  same for several columns together
+- `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [MATCH FULL | MATCH SIMPLE] [ON DELETE action]
+  [ON UPDATE action]` — The same for several columns together
 - `EXCLUDE [USING method] (column WITH operator, ...) [WHERE (condition)]` — No two rows for which all of the
   operators are true, see "Rows that exclude each other"
 
@@ -96,7 +96,10 @@ So `FOREIGN KEY (tenant_id, author_id) REFERENCES users ON DELETE SET NULL (auth
 
 All is checked at the end of a statement, so a row can name one that the same statement writes. A
 COPY is one too, however long its data is. An action fires the triggers of the other table, and row
-security does not hold it back. `MATCH FULL` is not supported.
+security does not hold it back.
+
+A row with NULL in one of the columns names no row, whatever the others have. With `MATCH FULL` that is so only if all
+of them are NULL, and a row with NULL in some of them is an error.
 
 A foreign key that is `DEFERRABLE INITIALLY DEFERRED` is checked when the transaction commits. Until
 then, a row can name one that is not there yet, and a row that others name can go and come back. If a
@@ -1495,7 +1498,8 @@ mode:
 
 A transaction that is READ ONLY refuses everything that changes something, with 25006. SET TRANSACTION is
 for the open transaction and has to come before its first query. SET SESSION CHARACTERISTICS is for the
-transactions after it. DEFERRABLE changes nothing: no transaction waits when it begins.
+transactions after it. DEFERRABLE is kept and shown by `transaction_deferrable`, and changes nothing else: no
+transaction waits when it begins.
 
 **Examples:**
 ```sql
@@ -1638,14 +1642,20 @@ changed stays. The session goes on.
 ### COMMIT
 
 ```text
-{COMMIT | END} [WORK | TRANSACTION];
+{COMMIT | END} [WORK | TRANSACTION] [AND [NO] CHAIN];
 ```
 
 ### ROLLBACK
 
 ```text
-{ROLLBACK | ABORT} [WORK | TRANSACTION];
+{ROLLBACK | ABORT} [WORK | TRANSACTION] [AND [NO] CHAIN];
 ```
+
+With `AND CHAIN` the next transaction begins at once, with the modes of the one that ends.
+
+Several statements that a client sends in one message, as `psql -c` does, are one transaction: if one of them fails,
+those before it are taken back. A COMMIT among them keeps what is before it, and a BEGIN makes them a transaction that
+goes on after the message.
 
 ### SAVEPOINT
 
@@ -1690,8 +1700,8 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 
 `::` binds closer than any operator: `-'3'::INTEGER` is `-('3'::INTEGER)`. As a function, only `date`,
 `timestamptz`, `text`, `int2`, `int4`, `int8`, `float4`, `float8`, `bool`, `bytea`, `uuid`, `inet`, `cidr`,
-`json`, `jsonb`, `tsvector` and `tsquery` can stand there. An `INTERVAL` can have its unit after a whole
-number: `INTERVAL '3' DAY`.
+`json`, `jsonb`, `tsvector` and `tsquery` can stand there. An `INTERVAL` can have its units
+[behind the text](#ways-to-write-them): `INTERVAL '3' DAY`.
 
 | Literal | |
 |---------|---|
@@ -1851,6 +1861,54 @@ error.
 Some words are times too: `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`, also with a time behind such as
 `'tomorrow 09:00'`, and `'epoch'`, the begin of 1970. A DEFAULT, a CHECK or a view keeps the day when it was
 written, as in PostgreSQL: `DEFAULT 'today'` is the same day for ever, and `DEFAULT current_date` a new one each day.
+
+#### Ways to Write Them
+
+A text can have a date, a time and an interval in all the ways that PostgreSQL knows. These are the most common ones:
+
+| Text | |
+|------|---|
+| `1999-01-08`, `19990108`, `1999-Jan-08`, `January 8, 1999`, `8 Jan 1999`, `1999.008`, `J2451187` | January 8, 1999 |
+| `1/8/1999`, `1-8-1999` | January 8, and August 1 after `SET DateStyle = 'DMY'` |
+| `04:05`, `04:05:06.789`, `040506`, `4:05 PM`, `24:00`, `allballs` | A time. `allballs` is 00:00 |
+| `1999-01-08 04:05:06`, `1999-01-08T04:05:06`, `Fri Jan 8 04:05:06 1999` | Both |
+| `1 day 2 hours`, `1d 2h`, `1 02:00`, `26 hours`, `3 days ago`, `-3 days`, `1.5 weeks` | An interval |
+| `1-2` | An interval of a year and two months |
+| `P1Y2M3DT4H5M6S`, `P1W`, `P0001-02-03T04:05:06` | An interval of ISO 8601 |
+
+The units behind an INTERVAL say what a number without one means, and which parts stay:
+
+```sql
+SELECT INTERVAL '3' DAY, INTERVAL '10:30' MINUTE TO SECOND, INTERVAL '1-2' YEAR TO MONTH;
+SELECT '3 days 04:05:06'::INTERVAL DAY TO HOUR;          -- 3 days 04:00:00
+CREATE TABLE shifts (length INTERVAL HOUR TO MINUTE);
+```
+
+#### Date and Interval Styles
+
+`SET DateStyle` says how a session shows its dates and times, and how it reads one such as `1/8/1999`. Both parts can
+be left out:
+
+| `DateStyle` | A DATE | A TIMESTAMPTZ |
+|-------------|--------|---------------|
+| `ISO, MDY`, the default | `1999-01-08` | `1999-01-08 04:05:06+09` |
+| `SQL, MDY`, or with `DMY` | `01/08/1999`, `08/01/1999` | `01/08/1999 04:05:06 KST`, `08/01/1999 04:05:06 KST` |
+| `Postgres, MDY`, or with `DMY` | `01-08-1999`, `08-01-1999` | `Fri Jan 08 04:05:06 1999 KST`, `Fri 08 Jan 04:05:06 1999 KST` |
+| `German` | `08.01.1999` | `08.01.1999 04:05:06 KST` |
+
+| `IntervalStyle` | An INTERVAL |
+|-----------------|-------------|
+| `postgres`, the default | `1 year 2 mons 3 days 04:05:06` |
+| `postgres_verbose` | `@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs` |
+| `sql_standard` | `+1-2 +3 +4:05:06` |
+| `iso_8601` | `P1Y2M3DT4H5M6S` |
+
+`SET bytea_output = 'escape'` shows a BYTEA with its letters and digits, as in `ab\000`, and not as `\x616200`.
+
+These change what a client gets and what becomes a text in a statement: `day::text`, `'on ' || day`, `format`. A date
+in JSON is always as in ISO 8601. What a table, a view or a dump keeps does not change with them, and neither does
+`to_char`. An index and a generated column cannot have an expression that does, such as `(day::text)`:
+`(to_char(at, 'YYYY-MM-DD'))` is one that they can have.
 
 #### Time Zones
 
@@ -2537,7 +2595,8 @@ TIMESTAMPTZ and a DATE.
 | `to_timestamp(text, template)` | A TIMESTAMPTZ | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
 | `to_timestamp(seconds)` | Seconds since 1970 | `to_timestamp(1711377000)` |
 
-Templates have the patterns of PostgreSQL. The most common ones:
+Templates have the patterns of PostgreSQL. What a template of `to_date` or `to_timestamp` does not name is the first of
+its kind, and the year is then 1 BC, as there. The most common ones:
 
 | Pattern | Meaning |
 |---------|---------|
@@ -2547,7 +2606,9 @@ Templates have the patterns of PostgreSQL. The most common ones:
 | `Month`, `Mon`, `Day`, `Dy` | Names, also as `MONTH` or `month` |
 | `IYYY`, `IW`, `ID` | Year, week and day of ISO 8601 |
 | `TZ`, `OF`, `TZH`, `TZM` | The time zone, as `KST` and `+09`, and the hours and minutes of its offset |
+| `BC` or `AD` | Whether the year is before the year 1 |
 | `FM` before a pattern | Without zeros and blanks that fill up |
+| `TM` before a name | In the language of the server, which is English |
 | `"text"` | The text itself |
 
 ### Array Functions

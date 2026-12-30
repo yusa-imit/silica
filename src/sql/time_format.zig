@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const infinity = @import("infinity.zig");
+const reason = @import("reason.zig");
 const time_function = @import("time_function.zig");
 const time_template = @import("time_template.zig");
 const time_zone = @import("time_zone.zig");
@@ -48,7 +49,7 @@ pub fn format(gpa: Allocator, value: Value, template_text: []const u8) Error!Val
     };
     errdefer writer.text.deinit(gpa);
     var template: Template = .{ .text = template_text };
-    while (try template.next()) |token| switch (token) {
+    while (template.next()) |token| switch (token) {
         .field => |field| try writer.append(field),
         .space, .separator, .character => |text| try writer.text.appendSlice(gpa, text),
     };
@@ -64,7 +65,12 @@ const Writer = struct {
     text: std.ArrayList(u8) = .empty,
 
     fn append(self: *Writer, field: Field) Error!void {
-        if (self.days == null and field.pattern.needsDay()) return error.InvalidArgument;
+        if (self.days == null and field.pattern.needsDay()) {
+            const format_ = "invalid format specification for an interval value";
+            const refused = reason.give(error.InvalidArgument, "22007", format_, .{});
+            reason.suggest("Intervals are not tied to specific calendar dates.", .{});
+            return refused;
+        }
         const parts = self.parts;
         const style = field.style;
         switch (field.pattern) {
@@ -79,9 +85,7 @@ const Writer = struct {
             .month_name_short => try self.appendName(self.monthName()[0..3], 3, field),
             .day_name => try self.appendName(self.dayName(), 9, field),
             .day_name_short => try self.appendName(self.dayName()[0..3], 3, field),
-            .roman_month => {
-                try self.appendName(roman_months[@intCast(parts.month - 1)], 4, field);
-            },
+            .roman_month => if (self.romanMonth()) |month| try self.appendName(month, 4, field),
             .zone_name => if (self.clock) |*clock| {
                 try self.appendStyled(clock.abbreviation.text(), style);
             },
@@ -95,6 +99,16 @@ const Writer = struct {
             .zone_minutes => try self.text.print(self.gpa, "{d:0>2}", .{self.zoneMinutes()}),
             else => try self.appendNumber(field),
         }
+    }
+
+    /// Null for an interval without months and years. One with whole years is at the end of the
+    /// last one, and minus one month is a month before the end.
+    fn romanMonth(self: *const Writer) ?[]const u8 {
+        const month = self.parts.month;
+        if (month > 0) return roman_months[@intCast(month - 1)];
+        if (month < 0) return roman_months[@intCast(@as(i64, roman_months.len) + month)];
+        if (self.parts.year == 0) return null;
+        return roman_months[if (self.parts.year > 0) roman_months.len - 1 else 0];
     }
 
     fn appendZoneHours(self: *Writer, has_fill: bool) Error!void {

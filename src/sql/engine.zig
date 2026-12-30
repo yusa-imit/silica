@@ -221,6 +221,7 @@ const partition_write = @import("partition_write.zig");
 const relation = @import("relation.zig");
 const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
+const text_style = @import("text_style.zig");
 const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
 const view_mod = @import("view.zig");
@@ -581,6 +582,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.PermissionDenied => EngineError.PermissionDenied,
         error.Stopped => EngineError.Stopped,
         error.StackTooDeep => EngineError.StackTooDeep,
+        error.ColumnNotFound => EngineError.ColumnNotFound,
         else => EngineError.ExecutionError,
     };
 }
@@ -642,6 +644,8 @@ pub const Savepoint = struct {
     number: ?u32,
     /// Its place among the changes of the settings.
     settings: usize,
+    /// What the transaction was before, and is again when the savepoint is gone.
+    is_read_only: bool,
     /// Its place among the advisory locks of the transaction.
     advisory_locks: usize,
     /// Its place among what the transaction does with the channels.
@@ -670,6 +674,7 @@ pub const TransactionContext = struct {
     deferred: Deferred,
     /// READ ONLY
     is_read_only: bool = false,
+    is_deferrable: bool = false,
     /// Whether a statement has looked at data, so that it is too late for SET TRANSACTION.
     has_read: bool = false,
     /// A statement failed and could not be taken back alone. No other statement can follow, and
@@ -1290,13 +1295,11 @@ const LateralJoinOp = struct {
     ops: *const OperatorChain,
     left_row: ?Row = null,
     is_left_matched: bool = false,
-    right: ?Right = null,
+    right: ?Database.Part = null,
     /// The names of the right side, which outlive the operators that give its rows.
     right_names: ?[]const []const u8 = null,
     /// What EXPLAIN knows of the right side.
     right_part: ?*explain.Part = null,
-
-    const Right = struct { rows: RowIterator, ops: *OperatorChain };
 
     pub fn next(self: *LateralJoinOp) ExecError!?Row {
         const gpa = self.db.allocator;
@@ -1334,6 +1337,7 @@ const LateralJoinOp = struct {
         errdefer ops.deinit(gpa); // Destroys itself too.
         const scope = self.db.explainPart(self.right_part);
         defer self.db.leavePart(&scope);
+        const since = self.db.pendingParts();
         const rows = self.db.buildIterator(self.join.right, ops) catch |err|
             return Database.subqueryError(err);
         errdefer rows.close();
@@ -1342,7 +1346,7 @@ const LateralJoinOp = struct {
             defer gpa.free(names);
             self.right_names = try copyNames(gpa, names);
         }
-        self.right = .{ .rows = rows, .ops = ops };
+        self.right = .{ .db = self.db, .rows = rows, .ops = ops, .since = since };
         return true;
     }
 
@@ -1362,10 +1366,7 @@ const LateralJoinOp = struct {
     }
 
     fn closeLeftRow(self: *LateralJoinOp) void {
-        if (self.right) |right| {
-            right.rows.close();
-            right.ops.deinit(self.db.allocator);
-        }
+        if (self.right) |right| right.close();
         self.right = null;
         if (self.left_row) |*row| row.deinit();
         self.left_row = null;
@@ -1470,10 +1471,12 @@ pub const Database = struct {
     /// What a transaction is that does not say it.
     isolation: IsolationLevel = .read_committed,
     is_read_only: bool = false,
-    /// The settings that the three above come from.
+    is_deferrable: bool = false,
+    /// The settings that the four above come from.
     settings_revision: ?u64 = null,
     time_zone: time_zone.Zone = .utc,
-    /// The settings that `time_zone` is from.
+    text_style: text_style.Style = .{},
+    /// The settings that the two above are from.
     time_zone_revision: ?u64 = null,
     /// The settings that the path of `catalog` is from, and its names.
     path_revision: ?u64 = null,
@@ -2255,6 +2258,7 @@ pub const Database = struct {
             .isolation = isolation,
             .began_at = Io.Clock.awake.now(self.io),
             .is_read_only = self.is_read_only,
+            .is_deferrable = self.is_deferrable,
             .deferred = .init(self.allocator),
         };
         if (isolation != .read_committed) txn.lease = try self.newestLease();
@@ -2272,9 +2276,33 @@ pub const Database = struct {
         self.applySettings();
         const level = characteristics.isolation_level;
         try self.beginTransaction(if (level) |given| isolationOf(given) else self.isolation);
-        if (characteristics.is_read_only) |is_read_only| {
-            self.current_txn.?.is_read_only = is_read_only;
-        }
+        const txn = &self.current_txn.?;
+        if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
+        if (characteristics.is_deferrable) |is_deferrable| txn.is_deferrable = is_deferrable;
+    }
+
+    /// COMMIT or ROLLBACK, as a statement.
+    fn endBlock(self: *Database, is_commit: bool, is_chained: bool) EngineError!QueryResult {
+        const tag = if (is_commit) "COMMIT" else "ROLLBACK";
+        const txn = self.current_txn orelse {
+            if (!is_chained) return .{ .message = "WARNING: there is no transaction in progress" };
+            const text = "{s} AND CHAIN can only be used in transaction blocks";
+            return self.refuse("25P01", "", text, .{tag});
+        };
+        const isolation = txn.isolation;
+        const is_deferrable = txn.is_deferrable;
+        // SET TRANSACTION READ ONLY behind a savepoint is only for what follows it.
+        const savepoints = txn.savepoints.items;
+        const is_read_only =
+            if (savepoints.len > 0) savepoints[0].is_read_only else txn.is_read_only;
+        if (is_commit) try self.commitTransaction() else try self.rollbackTransaction();
+        if (!is_chained) return .{ .message = tag };
+        self.applySettings();
+        try self.beginTransaction(isolation);
+        const next = &self.current_txn.?;
+        next.is_read_only = is_read_only;
+        next.is_deferrable = is_deferrable;
+        return .{ .message = tag };
     }
 
     /// SET TRANSACTION
@@ -2284,12 +2312,34 @@ pub const Database = struct {
     ) EngineError!void {
         const txn = &self.current_txn.?;
         const allows_writing = characteristics.is_read_only == false and txn.is_read_only;
-        const is_late = txn.has_read or txn.savepoints.items.len > 0;
-        if (is_late and (allows_writing or characteristics.isolation_level != null)) {
-            return EngineError.TransactionInProgress;
+        const level =
+            if (characteristics.isolation_level) |own| isolationOf(own) else txn.isolation;
+        const is_nested = txn.savepoints.items.len > 0;
+        const late: ?[]const u8 = if (!txn.has_read and !is_nested)
+            null
+        else if (level != txn.isolation)
+            if (txn.has_read)
+                "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+            else
+                "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction"
+        else if (allows_writing)
+            if (is_nested)
+                "cannot set transaction read-write mode inside a read-only transaction"
+            else
+                "transaction read-write mode must be set before any query"
+        else if (characteristics.is_deferrable != null)
+            if (is_nested)
+                "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction"
+            else
+                "SET TRANSACTION [NOT] DEFERRABLE must be called before any query"
+        else
+            null;
+        if (late) |text| {
+            return self.failAs("25001", EngineError.TransactionInProgress, "", "{s}", .{text});
         }
-        if (characteristics.isolation_level) |level| {
-            txn.isolation = isolationOf(level);
+        if (characteristics.is_deferrable) |is_deferrable| txn.is_deferrable = is_deferrable;
+        if (level != txn.isolation) {
+            txn.isolation = level;
             if (txn.isolation == .read_committed) {
                 if (txn.lease) |lease| self.pages.releaseLease(lease);
                 txn.lease = null;
@@ -2627,6 +2677,7 @@ pub const Database = struct {
             .name = owned_name,
             .number = number,
             .settings = self.config.mark(),
+            .is_read_only = txn.is_read_only,
             .advisory_locks = self.advisory_locks.mark(),
             .notifications = self.listener.mark(),
             .cursors = self.cursors.mark(),
@@ -2640,6 +2691,7 @@ pub const Database = struct {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
         if (txn.savepoints.items[place].number) |number| self.endSavepoint(number);
+        txn.is_read_only = txn.savepoints.items[place].is_read_only;
         txn.forgetSavepoints(place);
     }
 
@@ -2653,6 +2705,7 @@ pub const Database = struct {
             try self.takeBackTo(number);
         }
         self.config.rollbackTo(txn.savepoints.items[place].settings);
+        txn.is_read_only = txn.savepoints.items[place].is_read_only;
         self.advisory_locks.giveBackTo(self.io, txn.savepoints.items[place].advisory_locks);
         self.listener.rollbackTo(txn.savepoints.items[place].notifications);
         txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
@@ -2698,20 +2751,23 @@ pub const Database = struct {
         const wait_ms = self.config.milliseconds("lock_timeout");
         self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
         self.is_read_only = self.config.isOn("default_transaction_read_only");
+        self.is_deferrable = self.config.isOn("default_transaction_deferrable");
         const level = levelNamed(self.config.get("default_transaction_isolation").?);
         self.isolation = isolationOf(level.?);
     }
 
-    /// Makes the time zone of the session the one of this thread, for the times that a statement or
-    /// a client reads and writes.
+    /// Makes the time zone of the session the one of this thread, and what it says about dates, for
+    /// what a statement or a client reads and writes.
     pub fn useTimeZone(self: *Database) void {
         if (self.time_zone_revision != self.config.revision) {
             const name = self.config.get("TimeZone").?;
             // SAFETY: the setting takes nothing but the names of zones.
             self.time_zone = time_zone.Zone.find(name) orelse unreachable;
+            self.text_style = self.config.textStyle();
             self.time_zone_revision = self.config.revision;
         }
         time_zone.session = self.time_zone;
+        text_style.session = self.text_style;
     }
 
     /// How long to wait for an advisory lock. Whoever has one may well keep it for longer than a
@@ -2743,12 +2799,15 @@ pub const Database = struct {
         if (settings_mod.findOfTransaction(name)) |definition| {
             // They are another way to write SET TRANSACTION.
             const given = value orelse definition.default;
-            const text = config_mod.canonical(self.allocator, definition, given) catch |err|
+            const text = config_mod.canonical(self.allocator, definition, given, "") catch |err|
                 return settingError(err);
             defer self.allocator.free(text);
             if (self.current_txn == null) return;
             if (levelNamed(text)) |level| return self.characterize(&.{ .isolation_level = level });
-            return self.characterize(&.{ .is_read_only = std.mem.eql(u8, text, "on") });
+            const is_on = std.mem.eql(u8, text, "on");
+            const is_deferrable = std.mem.eql(u8, definition.name, "transaction_deferrable");
+            if (is_deferrable) return self.characterize(&.{ .is_deferrable = is_on });
+            return self.characterize(&.{ .is_read_only = is_on });
         }
         const initial = if (self.config.find(name)) |setting| setting.initial else "";
         const text = value orelse initial;
@@ -2849,7 +2908,24 @@ pub const Database = struct {
             return self.failAs("22023", err, given, text, .{ number, own_name, both[0], both[1] });
         } else |_| {};
         const text = "invalid value for parameter \"{s}\": \"{s}\"";
-        return self.failAs("22023", err, given, text, .{ own_name, given });
+        if (definition.kind == .choice) {
+            var buffer: [64]u8 = undefined; // PostgreSQL has the name of such a one as it is given.
+            const lower = std.ascii.lowerString(&buffer, own_name);
+            const failed = self.failAs("22023", err, given, text, .{ lower, given });
+            const groups = definition.kind.choice;
+            var list: [256]u8 = undefined;
+            var words: std.Io.Writer = .fixed(&list);
+            for (groups, 0..) |group, i| {
+                words.print("{s}{s}", .{ if (i > 0) ", " else "", group[0] }) catch return failed;
+            }
+            self.detail.suggest("Available values: {s}.", .{words.buffered()});
+            return failed;
+        }
+        const failed = self.failAs("22023", err, given, text, .{ own_name, given });
+        if (definition.kind == .date_style) if (text_style.DateStyle.unknownWord(given)) |word| {
+            self.detail.explain("Unrecognized key word: \"{s}\".", .{word});
+        } else self.detail.explain("Conflicting \"datestyle\" specifications.", .{});
+        return failed;
     }
 
     pub fn unknownSetting(self: *Database, name: []const u8) EngineError {
@@ -2873,6 +2949,11 @@ pub const Database = struct {
         }
         if (settings_mod.findOfTransaction(name)) |definition| {
             const txn = self.current_txn;
+            if (std.mem.eql(u8, definition.name, "transaction_deferrable")) {
+                const is_deferrable =
+                    if (txn) |current| current.is_deferrable else self.is_deferrable;
+                return if (is_deferrable) "on" else "off";
+            }
             if (definition.kind == .boolean) {
                 const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
                 return if (is_read_only or !self.takesChanges()) "on" else "off";
@@ -3143,6 +3224,12 @@ pub const Database = struct {
         if (has_failed) self.listener.rollback(self.io) else self.listener.commit(self.io);
         self.cursors.endTransaction(!has_failed);
         self.advisory_locks.giveBackTo(self.io, 0);
+    }
+
+    fn notStarted(self: *Database, err: EngineError, stmt: *const ast_mod.Stmt) EngineError {
+        if (err != error.ReadOnlyTransaction) return err;
+        const text = "cannot execute {s} in a read-only transaction";
+        return self.failAs("25006", err, "", text, .{stmt.command()});
     }
 
     /// Gives a statement its pages, before it looks at the schema.
@@ -3704,7 +3791,7 @@ pub const Database = struct {
         var ops = around.below();
         if (own == null) ops.outer_row = &row;
         const part = try self.openPart(plan, &ops, own);
-        part.close(self.allocator);
+        part.close();
     }
 
     /// Lets `ops` have what the operators of a query share. The plan has to live as long.
@@ -4445,12 +4532,15 @@ pub const Database = struct {
 
     /// A part of a query that ends before the statement does.
     pub const Part = struct {
+        db: *Database,
         rows: RowIterator,
         ops: *OperatorChain,
+        since: Pending,
 
-        pub fn close(self: Part, gpa: Allocator) void {
+        pub fn close(self: Part) void {
+            self.db.lookAtPending(self.since);
             self.rows.close();
-            self.ops.deinit(gpa);
+            self.ops.deinit(self.db.allocator);
         }
     };
 
@@ -4470,7 +4560,23 @@ pub const Database = struct {
         };
         errdefer ops.deinit(self.allocator);
         if (query_once.hasQueries(*const PlanNode, plan)) try self.keepResults(ops);
-        return .{ .rows = try self.buildIterator(plan, ops), .ops = ops };
+        const since = self.pendingParts();
+        const rows = try self.buildIterator(plan, ops);
+        return .{ .db = self, .rows = rows, .ops = ops, .since = since };
+    }
+
+    /// How many parts of the plan have no operators yet that EXPLAIN could show. Null without an
+    /// EXPLAIN.
+    const Pending = ?usize;
+
+    fn pendingParts(self: *const Database) Pending {
+        return if (self.explanation) |explanation| explanation.now().pending_count else null;
+    }
+
+    /// Shows the parts since then. They need what is about to be closed.
+    fn lookAtPending(self: *Database, since: Pending) void {
+        const count = since orelse return;
+        if (self.explanation) |explanation| explanation.lookAtPending(count);
     }
 
     /// The value of an expression that reads no row.
@@ -5403,6 +5509,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
         if (agg.group_by.len > 0 or agg.grouping_sets != null) return null;
+        if (agg.aggregates.len == 0) return null; // One row for HAVING without any of them.
         for (agg.aggregates) |*call| {
             if (call.func != .min and call.func != .max or call.filter != null) return null;
         }
@@ -5570,7 +5677,7 @@ pub const Database = struct {
         op.* = SubqueryOp.init(self.allocator, rows, scan.alias, scan.column_names);
         ops.subquery = op;
         if (scan.view == null) return op.iterator();
-        if (self.explanation) |explanation| try explanation.lookAtRest(scope.since);
+        if (self.explanation) |explanation| explanation.lookAtRest(scope.since);
         const view = try self.allocator.create(view_plan.ViewOp);
         view.* = .{ .db = self, .input = op.iterator(), .owner = self.acting.? };
         ops.view = view;
@@ -7706,7 +7813,9 @@ pub const Database = struct {
         parser.rewind();
         const stmt = try arena.create(ast_mod.Stmt, try self.parseText(&parser));
         // The client should not send all data for nothing.
-        if (stmt.copy.direction == .from) try self.checkNotReadOnly();
+        if (stmt.copy.direction == .from) {
+            self.checkNotReadOnly() catch |err| return self.notStarted(err, stmt);
+        }
         const query = try copy_mod.queryOf(self, arena.allocator(), &stmt.copy);
         const columns = try self.checkCopyQuery(arena, query);
         try copy_mod.checkForced(self, &stmt.copy, columns);
@@ -7877,6 +7986,7 @@ pub const Database = struct {
         plan: *query_once.Plan,
         ops: *OperatorChain,
         rows: RowIterator,
+        since: Pending,
 
         pub fn open(
             evaluator_ptr: *anyopaque,
@@ -7901,9 +8011,10 @@ pub const Database = struct {
             const ops = try db.allocator.create(OperatorChain);
             ops.* = .{ .outer_row = outer_row, .common = common };
             errdefer ops.deinit(db.allocator); // Destroys itself too.
+            const since = db.pendingParts();
             const rows = db.openQuery(plan.logical, ops) catch |err| return subqueryError(err);
             db.subquery_count += 1;
-            return .{ .db = db, .plan = plan, .ops = ops, .rows = rows };
+            return .{ .db = db, .plan = plan, .ops = ops, .rows = rows, .since = since };
         }
 
         /// The next row. The caller frees it.
@@ -7912,6 +8023,7 @@ pub const Database = struct {
         }
 
         pub fn close(self: *Subquery) void {
+            self.db.lookAtPending(self.since);
             self.rows.close();
             self.ops.deinit(self.db.allocator);
             self.plan.release();
@@ -8853,7 +8965,8 @@ pub const Database = struct {
         var execution: ?named_statement.Execution = try .open(self, arena.?, &stmt);
         const accessed = if (execution) |*own| own.accessTo(&stmt) else &stmt;
         if (!scope.is_started) {
-            try self.startStatement(scope, access orelse self.accessOf(accessed));
+            self.startStatement(scope, access orelse self.accessOf(accessed)) catch |err|
+                return self.notStarted(err, accessed);
         }
         scope.is_started = true;
         if (scope.access != .none) {
@@ -9179,7 +9292,7 @@ pub const Database = struct {
             .begin => |begin_stmt| {
                 self.beginAs(&begin_stmt.characteristics) catch |err| return switch (err) {
                     error.TransactionInProgress => .{
-                        .message = "ERROR: already in a transaction",
+                        .message = "ERROR: there is already a transaction in progress",
                     },
                     else => err,
                 };
@@ -9202,6 +9315,10 @@ pub const Database = struct {
                     const value = if (is_read_only) "on" else "off";
                     try self.setSetting("default_transaction_read_only", value, false);
                 }
+                if (characteristics.is_deferrable) |is_deferrable| {
+                    const value = if (is_deferrable) "on" else "off";
+                    try self.setSetting("default_transaction_deferrable", value, false);
+                }
                 return .{ .message = "SET" };
             },
             .set_constraints => |*given| {
@@ -9214,23 +9331,13 @@ pub const Database = struct {
                 try current.deferred.set(self, given);
                 return .{ .message = "SET CONSTRAINTS" };
             },
-            .commit => {
-                self.commitTransaction() catch |err| switch (err) {
-                    EngineError.NoActiveTransaction => return .{
-                        .message = "WARNING: there is no transaction in progress",
-                    },
-                    else => return err,
-                };
-                return .{ .message = "COMMIT" };
-            },
+            .commit => |own| return self.endBlock(true, own.is_chained),
             .rollback => |rb| {
                 if (rb.savepoint) |sp_name| {
                     // ROLLBACK TO SAVEPOINT name
                     self.rollbackToSavepoint(sp_name) catch |err| {
                         return switch (err) {
-                            EngineError.SavepointNotFound => .{
-                                .message = "ERROR: savepoint not found",
-                            },
+                            EngineError.SavepointNotFound => self.noSavepoint(sp_name),
                             EngineError.NoActiveTransaction => .{
                                 .message = "ERROR: no transaction in progress",
                             },
@@ -9238,15 +9345,8 @@ pub const Database = struct {
                         };
                     };
                     return .{ .message = "ROLLBACK" };
-                } else {
-                    self.rollbackTransaction() catch |err| switch (err) {
-                        EngineError.NoActiveTransaction => return .{
-                            .message = "WARNING: there is no transaction in progress",
-                        },
-                        else => return err,
-                    };
-                    return .{ .message = "ROLLBACK" };
                 }
+                return self.endBlock(false, rb.is_chained);
             },
             .savepoint => |sp_name| {
                 self.createSavepoint(sp_name) catch |err| {
@@ -9263,9 +9363,7 @@ pub const Database = struct {
             .release => |sp_name| {
                 self.releaseSavepoint(sp_name) catch |err| {
                     return switch (err) {
-                        EngineError.SavepointNotFound => .{
-                            .message = "ERROR: savepoint not found",
-                        },
+                        EngineError.SavepointNotFound => self.noSavepoint(sp_name),
                         EngineError.NoActiveTransaction => .{
                             .message = "ERROR: no transaction in progress",
                         },
@@ -9275,6 +9373,12 @@ pub const Database = struct {
                 return .{ .message = "RELEASE" };
             },
         }
+    }
+
+    fn noSavepoint(self: *Database, name: []const u8) QueryResult {
+        const text = "savepoint \"{s}\" does not exist";
+        self.detail.set(EngineError.SavepointNotFound, "3B001", null, text, .{name});
+        return .{ .message = "ERROR: savepoint not found" };
     }
 
     fn changeSequence(
@@ -15223,7 +15327,8 @@ test "MVCC: nested BEGIN returns error" {
     {
         var r = try db.exec("BEGIN");
         r.close(testing.allocator);
-        try testing.expectEqualStrings("ERROR: already in a transaction", r.message);
+        const text = "ERROR: there is already a transaction in progress";
+        try testing.expectEqualStrings(text, r.message);
     }
 
     try db.commitTransaction();

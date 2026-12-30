@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`DateStyle`, `IntervalStyle` and `bytea_output` do what they say.** `SET intervalstyle = iso_8601` was an error, and
+  Rails sends it with each connection, so it could not connect. See
+  [Date and interval styles](docs/SQL_REFERENCE.md#date-and-interval-styles).
+- **All the ways to write a date, a time and an interval** that PostgreSQL knows: `January 8, 1999`, `8 Jan 1999`,
+  `1/8/1999`, `19990108T040506`, `J2451187`, `1d 2h`, `1-2` and `P1Y2M`. See
+  [Ways to write them](docs/SQL_REFERENCE.md#ways-to-write-them).
+- `INTERVAL '3' DAY`, `INTERVAL '10:30' MINUTE TO SECOND` and columns such as `INTERVAL HOUR TO MINUTE`.
+- `MATCH FULL` for a foreign key of several columns.
+- `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN`, and `transaction_deferrable`.
+- `to_date` and `to_timestamp` take years with `BC`, templates without a year, and `TM`.
 - **Functions with parameters of any type:** `anyelement`, `anyarray`, `anyrange`, `anyenum`, `anynonarray`, and those
   that begin with `anycompatible`. See [Parameters of any type](docs/SQL_REFERENCE.md#parameters-of-any-type).
 - **`LIKE ANY (ARRAY['a%', 'b%'])`**, and the same with ALL, SOME, ILIKE, NOT LIKE and the regular expressions of `~`.
@@ -415,6 +425,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **Several statements in one message with a COMMIT among them.** `INSERT ...; COMMIT; INSERT ...; SELECT 1 / 0` kept
+  the second INSERT too, though the message ended with an error. What stands behind the COMMIT is one transaction now,
+  as in PostgreSQL.
+- Statements that ended the whole server: `SELECT ARRAY[NULL]`, `EXECUTE 'SELECT ROW(1, 2)::pair' INTO r` in PL/pgSQL,
+  CALL of a procedure whose only output is of a composite type, and EXPLAIN of a recursive query or a subquery in
+  LATERAL that reads the row beside it.
+- A variable of a PL/pgSQL block inside another one with the same name was NULL if its DEFAULT read the outer one:
+  `DECLARE total int := total + 1`.
+- An unknown name in PL/pgSQL has the error of PostgreSQL, `column "x" does not exist`.
+- `variance`, `stddev`, `corr` and the like give `NaN` if one of the numbers is `Infinity`.
+- `CREATE OR REPLACE FUNCTION` with one OUT parameter refused to replace a function that returns the same type.
+- `round(x, n)` and `trunc(x, n)` with an `n` below -2000 gave a wrong answer, and one above 2000 was cut to 2000.
+- `pg_typeof` of a column of a subquery that is only a text or NULL is `text`, and was `unknown`.
+- The errors for a statement in a transaction that failed, that can only read, or that is not there are those of
+  PostgreSQL: `cannot execute INSERT in a read-only transaction`.
 - A value of type REGCLASS, REGTYPE and the like was its number, such as `1259`, and not its name in a whole row
   (`to_jsonb(t)`, `SELECT t FROM t`), in a text column that a query fills, and in all that a function does with it, such
   as `RAISE NOTICE '%', rel`. A name as text for a parameter, a variable or a DEFAULT of such a type was an error.
@@ -634,6 +659,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- A text such as `day::text` depends on DateStyle now, so a new index or generated column cannot have it. Use
+  `to_char(day, 'YYYY-MM-DD')`. An index of an older version with such an expression goes on working, but not for a
+  session with another DateStyle: make it again with `to_char`.
 - A foreign key that cannot be, and an ON CONFLICT without a key that fits, have the errors of PostgreSQL, such as
   `there is no unique constraint matching given keys for referenced table "users"`.
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`

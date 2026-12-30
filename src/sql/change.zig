@@ -139,7 +139,7 @@ const Statement = struct {
         try self.begin(main, plan.changes_read);
         self.shareTriggers();
         const is_dry = db.isLooking();
-        if (!is_dry and self.hasCompany()) self.frozen = try inside.freeze(db);
+        if (!is_dry and try self.hasCompany()) self.frozen = try inside.freeze(db);
         defer self.thaw();
         if (!is_dry) for (self.begun.items) |change| try change.triggers.beforeStatement();
         try self.openWith(plan.ctes);
@@ -170,12 +170,18 @@ const Statement = struct {
     }
 
     /// Whether something can write while the statement still reads.
-    fn hasCompany(self: *const Statement) bool {
+    fn hasCompany(self: *const Statement) EngineError!bool {
         if (self.callsCompany() or self.taken != null) return true;
         for (self.begun.items) |change| {
             if (change.triggers.hasAnyBefore() or change.writer.batch != null) return true;
             // A query in ON CONFLICT or RETURNING runs when some rows are written.
             if (change.conflictClause() != null and self.has_queries) return true;
+            const reads = change.work != .insert or change.conflictClause() != null or
+                change.plan.root.values.query != null;
+            if (!reads or !change.target.table.isPartitioned()) continue;
+            const gpa = self.arena.allocator();
+            const name = change.target.table.name;
+            if (try trigger.partitionsHaveBefore(self.db, gpa, name)) return true;
         }
         return false;
     }

@@ -20,6 +20,7 @@ const executor = @import("executor.zig");
 const json_path_function = @import("json_path_function.zig");
 const reason = @import("reason.zig");
 const Record = @import("record.zig").Record;
+const text_style = @import("text_style.zig");
 const Value = executor.Value;
 
 pub const functions = [_]Entry{
@@ -178,6 +179,15 @@ pub fn textOf(gpa: Allocator, part: ?[]const u8) Error!Value {
     };
 }
 
+/// A day or a time of a day for JSON. The settings of the session do not count there, and the
+/// minutes of the zone are always there: `2024-01-31 10:00:00+00:00`.
+fn formatMoment(gpa: Allocator, value: Value) Error![]u8 {
+    const fixed: text_style.Fixed = .begin();
+    defer fixed.end();
+    if (value != .timestamptz) return cast.format(gpa, value);
+    return cast.formatInstant(gpa, value.timestamptz, .with_minutes);
+}
+
 /// Writes a value of any type as JSON. A TEXT is a string there, also if it holds JSON.
 pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error || Error)!void {
     switch (value) {
@@ -195,11 +205,10 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         .record => |record| return writeRecord(gpa, writer, record, false),
         else => {},
     }
-    // The minutes of the zone are always there: `2024-01-31T10:00:00+00:00`.
-    const text = if (value == .timestamptz)
-        try cast.formatInstant(gpa, value.timestamptz, .with_minutes)
-    else
-        try cast.format(gpa, value);
+    const text = switch (value) {
+        .date, .timestamp, .timestamptz => try formatMoment(gpa, value),
+        else => try cast.format(gpa, value),
+    };
     defer gpa.free(text);
     const is_bare = switch (value) {
         .integer, .boolean => true,

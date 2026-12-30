@@ -66,7 +66,9 @@ pub const Series = struct {
         const distance = try cast.cast(gpa, by, steps, .assignment);
         errdefer distance.free(gpa);
         const order = distance.compare(try cast.cast(gpa, zero, steps, .assignment));
-        if (order == .eq) return error.InvalidArgument;
+        if (order == .eq) {
+            return reason.give(error.InvalidArgument, "22023", "step size cannot equal zero", .{});
+        }
         const names = [_][]const u8{ "start value", "stop value", "step size" };
         for ([_]Value{ first, last, distance }, names) |value, name| {
             if (value == .real and !std.math.isFinite(value.real)) return error.InvalidArgument;

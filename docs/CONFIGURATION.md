@@ -63,11 +63,15 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 
 | Setting | Default | What it does |
 |---|---|---|
+| `bytea_output` | `hex` | How a [BYTEA](SQL_REFERENCE.md#date-and-interval-styles) becomes a text: `hex` as in `\x6162`, or `escape` as in `ab` |
 | `check_function_bodies` | `on` | Whether CREATE FUNCTION reads the body and says what is wrong with it. The files of `pg_dump` and `.dump` switch it off, because a body can name tables that come later |
 | `client_min_messages` | `notice` | The lowest level of the messages that a client gets, such as those of RAISE |
+| `DateStyle` | `ISO, MDY` | How dates and times [are shown](SQL_REFERENCE.md#date-and-interval-styles), and whether `1/8/1999` is in January (`MDY`), in August (`DMY`) or an error (`YMD`) |
+| `default_transaction_deferrable` | `off` | Whether a transaction that does not say so is DEFERRABLE, which changes nothing |
 | `default_transaction_isolation` | `read committed` | The isolation level of a transaction that names none |
 | `default_transaction_read_only` | `off` | Whether a transaction that does not say so can only read |
 | `idle_in_transaction_session_timeout` | `0` | How long a client of the server may leave its transaction open without a statement, before the connection ends. `0` is no limit |
+| `IntervalStyle` | `postgres` | How an INTERVAL [is shown](SQL_REFERENCE.md#date-and-interval-styles): `postgres`, `postgres_verbose`, `sql_standard` or `iso_8601` |
 | `lock_timeout` | `5s` | How long a statement that changes something waits for the transaction of another session. `0` is no limit. For an [advisory lock](SQL_REFERENCE.md#advisory-locks) a session waits as long as it takes, unless this is not the default or the transaction has changed something |
 | `maintenance_work_mem` | `64MB` | How much memory the entries of a new index may take. They are sorted and go into the index once it is full, so more memory makes an index on a large table faster. Not more than 2 GB are used |
 | `pg_trgm.similarity_threshold` | `0.3` | How similar two texts have to be for `%`, an operator of [`pg_trgm`](SQL_REFERENCE.md#pg_trgm) |
@@ -76,6 +80,7 @@ memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
 | `search_path` | `public` | The [schemas](SQL_REFERENCE.md#create-schema) in which a name without one is looked up. The first one takes what is new |
 | `statement_timeout` | `0` | How long a statement may take before it [has to stop](SQL_REFERENCE.md#stopping-a-statement). `0` is no limit |
 | `TimeZone` | `UTC` | The [time zone](SQL_REFERENCE.md#time-zones) in which a TIMESTAMPTZ is shown, and that a text without one has |
+| `transaction_deferrable` | | Whether the open transaction is DEFERRABLE |
 | `transaction_isolation` | | The isolation level of the open transaction. Can be set before its first query |
 | `transaction_read_only` | | Whether the open transaction can only read |
 | `transaction_timeout` | `0` | How long a transaction may take before the server ends the connection. `0` is no limit. In the library, only a statement that goes on for longer stops |
@@ -87,14 +92,11 @@ how values are written.
 
 | Setting | Value |
 |---|---|
-| `bytea_output` | `hex` |
 | `client_encoding`, `server_encoding` | `UTF8` |
-| `DateStyle` | `ISO`, with any order of day and month |
 | `default_text_search_config` | `pg_catalog.english`. Functions take the name of another one |
 | `in_hot_standby` | `on` if another one of [three servers](THREE_SERVERS.md) takes the changes |
 | `integer_datetimes` | `on` |
 | `password_encryption` | `scram-sha-256` |
-| `IntervalStyle` | `postgres` |
 | `server_version`, `server_version_num` | `16.0`, `160000`: the PostgreSQL that the server is most like |
 | `standard_conforming_strings` | `on` |
 | `wal_sync_method` | `fsync`, or `fsync_writethrough` if the database was opened with `--full-fsync` |

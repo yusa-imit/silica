@@ -169,6 +169,7 @@ fn resolveIn(
         .columns = columns,
         .parent = references.table,
         .parent_columns = parent_columns,
+        .is_full = references.is_full,
         .on_delete = references.on_delete,
         .on_update = references.on_update,
         .cleared_columns = try clearedColumns(db, gpa, child, columns, references),
@@ -372,7 +373,7 @@ pub const Reference = struct {
     }
 
     /// The key of the row that a row of the child names. Null if one of the values is NULL: then it
-    /// names none.
+    /// names none. But with MATCH FULL all of them have to be NULL for that.
     pub fn keyOfChild(
         self: *const Reference,
         db: *Database,
@@ -391,9 +392,10 @@ pub const Reference = struct {
         row: []const Value,
     ) EngineError!?[]const Value {
         const values = try gpa.alloc(Value, self.places.len);
+        const is_mixed = self.isMixed(row);
         for (values, self.places, 0..) |*value, place, i| {
             value.* = row[place];
-            if (value.* == .null_value) return null;
+            if (value.* == .null_value) if (is_mixed) continue else return null;
             const column = &self.parent.columns[self.index.columnAt(i)];
             if (isSameType(&self.child.columns[place], column)) continue;
             // Without the length or the scale of the column, which could change the value.
@@ -402,6 +404,14 @@ pub const Reference = struct {
                 return engine.evalError(err);
         }
         return values;
+    }
+
+    /// Whether a row of the child has a NULL and another value where MATCH FULL forbids both.
+    fn isMixed(self: *const Reference, row: []const Value) bool {
+        if (!self.key.is_full) return false;
+        var null_count: usize = 0;
+        for (self.places) |place| null_count += @intFromBool(row[place] == .null_value);
+        return null_count > 0 and null_count < self.places.len;
     }
 
     /// Whether the row that a row of the child names is there. Yes if it names none.
@@ -422,6 +432,7 @@ pub const Reference = struct {
         gpa: Allocator,
         values: []const Value,
     ) EngineError!bool {
+        for (values) |value| if (value == .null_value) return false;
         const index = try self.indexFor(db, gpa, values) orelse return false;
         const key = table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
             return Database.rowWriteError(err);
@@ -580,8 +591,13 @@ pub const Reference = struct {
         const text = "insert or update on table \"{s}\" violates foreign key constraint \"{s}\"";
         const args = .{ schema.ownName(self.child.name), self.name };
         const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
-        const key = try keyText(gpa, self.child, self.key.columns, row);
         db.detail.about(.{ .table = self.child.name, .constraint = self.name });
+        if (self.isMixed(row)) {
+            const why = "MATCH FULL does not allow mixing of null and nonnull key values.";
+            db.detail.explain(why, .{});
+            return err;
+        }
+        const key = try keyText(gpa, self.child, self.key.columns, row);
         const parent = schema.ownName(self.parent.name);
         if (try access.mayShow(db, self.child, .{ .columns = self.key.columns }))
             db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, parent })
@@ -1051,7 +1067,7 @@ pub fn namingOf(
 pub fn areSame(a: *const Constraint, b: *const Constraint) bool {
     const one = &a.rule.foreign_key;
     const other = &b.rule.foreign_key;
-    return std.mem.eql(u8, one.parent, other.parent) and
+    return std.mem.eql(u8, one.parent, other.parent) and one.is_full == other.is_full and
         one.on_delete == other.on_delete and one.on_update == other.on_update and
         haveSameNames(one.columns, other.columns) and
         haveSameNames(one.cleared_columns, other.cleared_columns) and

@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const text_style = @import("text_style.zig");
 const overload = @import("overload.zig");
 const partition_dump = @import("partition_dump.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -73,6 +74,8 @@ pub const Dump = struct {
 
     /// Write everything. The text ends with COMMIT only if all of it is there.
     pub fn writeDatabase(self: *Dump) anyerror!void {
+        const fixed: text_style.Fixed = .begin();
+        defer fixed.end();
         const exclusive = self.db.acquire();
         defer exclusive.release();
         const tables = try self.tableEntries();
@@ -176,6 +179,8 @@ pub const Dump = struct {
 
     /// Write the statements that make a table without its rows.
     pub fn writeSchema(self: *Dump, name: []const u8) anyerror!void {
+        const fixed: text_style.Fixed = .begin();
+        defer fixed.end();
         const exclusive = self.db.acquire();
         defer exclusive.release();
         const table = try self.db.catalog.getTable(name);
@@ -375,6 +380,7 @@ pub const Dump = struct {
         try self.writeFullName(key.parent);
         try self.out.writeAll(" ");
         try self.writeNames(key.parent_columns);
+        if (key.is_full) try self.out.writeAll(" MATCH FULL");
         const events = [_][]const u8{ "DELETE", "UPDATE" };
         for (events, [_]ast.ForeignKeyAction{ key.on_delete, key.on_update }) |event, action| {
             const text = switch (action) {
@@ -1634,7 +1640,8 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         },
         .time, .timestamp, .timestamptz, .interval => |found| {
             try writeUpper(out, @tagName(found));
-            if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
+            if (found == .interval) if (modifier.range()) |range| try range.write(out);
+            if (modifier.hasDigits()) try out.print("({d})", .{modifier.scale});
         },
         .@"enum" => try schema_mod.shown(modifier.enumeration.?.name).format(out),
         .record => try schema_mod.shown(modifier.composite.?.name).format(out),

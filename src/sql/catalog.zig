@@ -14,6 +14,7 @@ const constraint_mod = @import("constraint.zig");
 const composite_mod = @import("composite.zig");
 const Composite = composite_mod.Composite;
 const enumeration_mod = @import("enumeration.zig");
+const interval_text = @import("interval_text.zig");
 const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
 const partition_mod = @import("partition.zig");
@@ -328,6 +329,19 @@ pub const TypeModifier = struct {
             .domain = modifier.domain,
             .composite = modifier.composite,
         };
+    }
+
+    /// The precision of an INTERVAL with a range and no digits. A time has 2 and more with some.
+    pub const range_only = 1;
+
+    /// Whether a time or an interval says how many digits its seconds have.
+    pub fn hasDigits(modifier: TypeModifier) bool {
+        return modifier.precision > range_only;
+    }
+
+    /// Which units an INTERVAL can have. They stand in the place of a length. Null for all.
+    pub fn range(modifier: TypeModifier) ?interval_text.Range {
+        return if (modifier.length == 0) null else @bitCast(@as(u16, @intCast(modifier.length)));
     }
 
     /// The name of the type if CREATE TYPE or CREATE DOMAIN has made it, or an empty text.

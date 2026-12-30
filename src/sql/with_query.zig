@@ -435,7 +435,7 @@ pub fn openRecursion(
     const op = try db.allocator.create(RecursionOp);
     errdefer db.allocator.destroy(op);
     const part = try db.openPart(operation.left, chain, null);
-    errdefer part.close(db.allocator);
+    errdefer part.close();
     const columns = try part.rows.columns(db.allocator);
     defer db.allocator.free(columns);
     const working: *CommonTable = try .create(db.allocator, cte, columns, chain);
@@ -541,7 +541,7 @@ const RecursionOp = struct {
     }
 
     fn closePart(self: *RecursionOp) void {
-        if (self.part) |part| part.close(self.db.allocator);
+        if (self.part) |part| part.close();
         self.part = null;
     }
 

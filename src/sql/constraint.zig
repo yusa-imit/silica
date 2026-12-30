@@ -91,6 +91,8 @@ pub const ForeignKey = struct {
     parent: []const u8,
     /// Those that hold the values of `columns`, in the same order. They have a unique index.
     parent_columns: []const []const u8,
+    /// Either all of `columns` are NULL or none.
+    is_full: bool = false,
     on_delete: ast.ForeignKeyAction,
     on_update: ast.ForeignKeyAction,
     /// The ones of `columns` that `on_delete` sets to NULL or to their defaults. Empty for all.
@@ -107,6 +109,7 @@ pub const ForeignKey = struct {
             .columns = columns,
             .parent = parent,
             .parent_columns = parent_columns,
+            .is_full = self.is_full,
             .on_delete = self.on_delete,
             .on_update = self.on_update,
             .cleared_columns = try dupeNames(gpa, self.cleared_columns),

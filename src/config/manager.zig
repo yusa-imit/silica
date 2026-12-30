@@ -10,6 +10,8 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Path = @import("../sql/schema.zig").Path;
+const text_style = @import("../sql/text_style.zig");
+const DateStyle = text_style.DateStyle;
 const time_zone = @import("../sql/time_zone.zig");
 
 pub const Range = struct { min: i64 = std.math.minInt(i64), max: i64 = std.math.maxInt(i64) };
@@ -31,6 +33,8 @@ pub const Kind = union(enum) {
     time_zone,
     /// A list of names, with quotes as in a statement.
     names,
+    /// A form of dates, such as ISO, and an order of day and month. SET can name only one of them.
+    date_style,
 };
 
 pub const Definition = struct {
@@ -113,7 +117,7 @@ pub const ConfigManager = struct {
     pub fn register(self: *ConfigManager, definition: *const Definition) ConfigError!void {
         assert(self.indexOf(definition.name) == null);
         try self.settings.ensureUnusedCapacity(self.allocator, 1);
-        const initial = try canonical(self.allocator, definition, definition.default);
+        const initial = try canonical(self.allocator, definition, definition.default, "");
         errdefer self.allocator.free(initial);
         const session = try self.allocator.dupe(u8, initial);
         errdefer self.allocator.free(session);
@@ -207,6 +211,20 @@ pub const ConfigManager = struct {
         return parseAmount(setting.value(), &memory_units) catch unreachable;
     }
 
+    /// How the session writes dates, intervals and bytes.
+    pub fn textStyle(self: *const ConfigManager) text_style.Style {
+        // SAFETY: `canonical` has written the values.
+        const date = DateStyle.parse(self.get("DateStyle").?, .{}) orelse unreachable;
+        const interval = self.get("IntervalStyle").?;
+        const bytes = self.get("bytea_output").?;
+        return .{
+            .date = date.form,
+            .order = date.order,
+            .interval = std.meta.stringToEnum(text_style.IntervalForm, interval) orelse unreachable,
+            .bytes = std.meta.stringToEnum(text_style.BytesForm, bytes) orelse unreachable,
+        };
+    }
+
     /// Sets what RESET goes back to, and the value itself. Not for use in a transaction.
     pub fn setInitial(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
         const index = try self.indexFor(name);
@@ -225,9 +243,10 @@ pub const ConfigManager = struct {
             if (std.mem.findScalar(u8, name, '.') == null) return error.UnknownParameter;
             return if (isCustomName(name)) name else error.InvalidParameterName;
         };
-        const definition = self.settings.items[index].definition;
+        const setting = &self.settings.items[index];
+        const definition = setting.definition;
         if (definition.is_fixed) return error.FixedParameter;
-        self.allocator.free(try canonical(self.allocator, definition, text));
+        self.allocator.free(try canonical(self.allocator, definition, text, setting.value()));
         return definition.name;
     }
 
@@ -247,7 +266,7 @@ pub const ConfigManager = struct {
     fn start(self: *ConfigManager, index: usize, text: []const u8) ConfigError!void {
         assert(!self.in_transaction);
         const setting = &self.settings.items[index];
-        const initial = try canonical(self.allocator, setting.definition, text);
+        const initial = try canonical(self.allocator, setting.definition, text, setting.initial);
         errdefer self.allocator.free(initial);
         const session = try self.allocator.dupe(u8, initial);
         // No statement takes it back, so it is no change of one.
@@ -261,7 +280,7 @@ pub const ConfigManager = struct {
         const index = self.indexOf(name) orelse return error.UnknownParameter;
         const setting = &self.settings.items[index];
         assert(setting.definition.is_fixed);
-        const session = try canonical(self.allocator, setting.definition, text);
+        const session = try canonical(self.allocator, setting.definition, text, setting.value());
         // No transaction takes it back.
         self.free(self.swap(index, .{ .index = index, .session = session, .local = null }));
     }
@@ -271,7 +290,7 @@ pub const ConfigManager = struct {
         const index = try self.indexFor(name);
         const setting = &self.settings.items[index];
         if (setting.definition.is_fixed) return error.FixedParameter;
-        const session = try canonical(self.allocator, setting.definition, text);
+        const session = try canonical(self.allocator, setting.definition, text, setting.value());
         errdefer self.allocator.free(session);
         try self.change(index, .{ .index = index, .session = session, .local = null });
     }
@@ -281,7 +300,7 @@ pub const ConfigManager = struct {
         const index = try self.indexFor(name);
         const setting = &self.settings.items[index];
         if (setting.definition.is_fixed) return error.FixedParameter;
-        const local = try canonical(self.allocator, setting.definition, text);
+        const local = try canonical(self.allocator, setting.definition, text, setting.value());
         errdefer self.allocator.free(local);
         const session = try self.allocator.dupe(u8, setting.session);
         errdefer self.allocator.free(session);
@@ -413,7 +432,13 @@ const memory_units = [_]Unit{
 };
 
 /// A value as SHOW prints it. Caller owns the result.
-pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8) ConfigError![]u8 {
+pub fn canonical(
+    gpa: Allocator,
+    definition: *const Definition,
+    text: []const u8,
+    /// The value up to now, for what the text does not say. Empty if there is none.
+    before: []const u8,
+) ConfigError![]u8 {
     return switch (definition.kind) {
         .text => gpa.dupe(u8, text),
         .names => {
@@ -445,6 +470,11 @@ pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8
             if (is_named) break gpa.dupe(u8, group[0]);
         } else error.InvalidParameterValue,
         .time_zone => try time_zone.canonicalName(gpa, text) orelse error.InvalidParameterValue,
+        .date_style => {
+            const kept = DateStyle.parse(before, .{}) orelse DateStyle{};
+            const style = DateStyle.parse(text, kept) orelse return error.InvalidParameterValue;
+            return gpa.dupe(u8, style.name());
+        },
     };
 }
 

@@ -816,7 +816,7 @@ const Rows = struct {
                     .confrelid = parent.number,
                     .confupdtype = actionLetter(key.on_update),
                     .confdeltype = actionLetter(key.on_delete),
-                    .confmatchtype = "s",
+                    .confmatchtype = if (key.is_full) "f" else "s",
                     .confdelsetcols = if (key.cleared_columns.len > 0)
                         try self.placesOf(table, key.cleared_columns)
                     else

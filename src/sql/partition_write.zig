@@ -125,6 +125,11 @@ pub const Leaves = struct {
 
     /// The name of the table that takes a row.
     pub fn route(self: *Leaves, values: []const Value) EngineError![]const u8 {
+        if (self.root.own_bound) |*own| {
+            // The table is a partition itself, and its rows cannot go to another one.
+            _ = self.scratch.reset(.retain_capacity);
+            try own.check(self.db, self.scratch.allocator(), &self.root.table, values);
+        }
         var level = try self.levelOf(self.root.table.name);
         while (true) {
             const own = try self.next(level, values) orelse return self.noPartition(level, values);

@@ -42,6 +42,11 @@ pub fn offsetOf(name: []const u8, local_s: i64) ?i32 {
     return zone.clockOfLocal(local_s).offset_s;
 }
 
+/// Whether a name is one such as EST, which says how far a clock is ahead of UTC, not where it is.
+pub fn isAbbreviation(name: []const u8) bool {
+    return abbreviations.clockOf(name, 0, .local) != null;
+}
+
 pub const Zone = struct {
     /// The changes of the clocks that are in the file.
     changes: Changes,
@@ -84,7 +89,7 @@ pub const Zone = struct {
         return zone.hasOneClock() and zone.rule.standard.offset_s == 0;
     }
 
-    fn hasOneClock(zone: *const Zone) bool {
+    pub fn hasOneClock(zone: *const Zone) bool {
         return zone.changes.count() == 0 and zone.rule.summer == null;
     }
 

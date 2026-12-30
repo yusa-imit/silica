@@ -640,13 +640,20 @@ pub const Explanation = struct {
         return .{ .pending_count = self.pending.items.len, .query_count = query_count };
     }
 
-    /// Makes the operators of the parts since then that nobody has asked for rows. What they come
-    /// from does not have to live any longer.
-    pub fn lookAtRest(self: *Explanation, since: Since) Allocator.Error!void {
+    /// Makes the operators of the parts since then that nobody has asked for rows, and forgets the
+    /// queries. What they come from does not have to live any longer.
+    pub fn lookAtRest(self: *Explanation, since: Since) void {
+        self.lookAtPending(since.pending_count);
+        self.sub_plans.shrinkRetainingCapacity(since.query_count);
+    }
+
+    /// As `lookAtRest`, for parts whose queries are still to be shown.
+    pub fn lookAtPending(self: *Explanation, count: usize) void {
+        if (self.pending.items.len <= count) return;
         const was_looking = self.is_looking;
         self.is_looking = true;
         defer self.is_looking = was_looking;
-        while (self.pending.items.len > since.pending_count) {
+        while (self.pending.items.len > count) {
             const next = self.pending.pop().?;
             if (next.part.is_known) continue;
             const db = self.db;
@@ -660,7 +667,6 @@ pub const Explanation = struct {
                 },
             }
         }
-        self.sub_plans.shrinkRetainingCapacity(since.query_count);
     }
 
     /// The part of a query in an expression. Null for one that no node has mentioned, such as one

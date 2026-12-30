@@ -163,7 +163,7 @@ fn checkUnchanging(
         db.detail.explain("{s}() is not.", .{name});
         return err;
     }
-    if (try stored_time.changesWithZone(db, arena, table, code.sql, target)) {
+    if (try stored_time.changesWithSession(db, arena, table, code.sql, target)) {
         const err = db.refuse("42P17", "", text, .{});
         db.detail.explain(stored_time.why_changing, .{});
         db.detail.suggest(stored_time.how_to_fix, .{});

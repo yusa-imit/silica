@@ -166,6 +166,8 @@ pub const References = struct {
     table: []const u8,
     /// Empty if the statement does not say it. Then it is the PRIMARY KEY.
     columns: []const []const u8 = &.{},
+    /// `MATCH FULL`: either all columns of the key are NULL or none of them.
+    is_full: bool = false,
     on_delete: ForeignKeyAction = .no_action,
     on_update: ForeignKeyAction = .no_action,
     /// The columns that `ON DELETE SET NULL (column)` changes. Empty for all of the key.
@@ -1415,9 +1417,13 @@ pub const TransactionStmt = union(enum) {
     /// SET SESSION CHARACTERISTICS, for the ones from now on.
     set_session: TransactionCharacteristics,
     set_constraints: SetConstraints,
-    commit,
+    commit: struct {
+        /// AND CHAIN: a transaction like this one begins at once.
+        is_chained: bool = false,
+    },
     rollback: struct {
         savepoint: ?[]const u8 = null,
+        is_chained: bool = false,
     },
     savepoint: []const u8,
     release: []const u8,
@@ -1434,6 +1440,7 @@ pub const SetConstraints = struct {
 pub const TransactionCharacteristics = struct {
     isolation_level: ?IsolationLevel = null,
     is_read_only: ?bool = null,
+    is_deferrable: ?bool = null,
 };
 
 pub const TransactionMode = enum {
@@ -2457,6 +2464,55 @@ pub const Stmt = union(enum) {
         _ = self;
         _ = allocator;
         // AST nodes are allocated in an arena; no individual deallocation needed.
+    }
+
+    /// The words that the statement begins with, for errors.
+    pub fn command(self: *const Stmt) []const u8 {
+        return switch (self.*) {
+            .select => |*select| {
+                const clauses = select.locking_clauses;
+                return if (clauses.len == 0) "SELECT" else switch (clauses[0].strength) {
+                    .update => "SELECT FOR UPDATE",
+                    .no_key_update => "SELECT FOR NO KEY UPDATE",
+                    .share => "SELECT FOR SHARE",
+                    .key_share => "SELECT FOR KEY SHARE",
+                };
+            },
+            .create_table => |*create| if (create.view_text.len > 0)
+                "CREATE MATERIALIZED VIEW"
+            else if (create.as_select != null) "CREATE TABLE AS" else "CREATE TABLE",
+            .copy => |*copy| if (copy.direction == .from) "COPY FROM" else "COPY TO",
+            .refresh => "REFRESH MATERIALIZED VIEW",
+            .truncate => "TRUNCATE TABLE",
+            .schema => |own| switch (own) {
+                .create => "CREATE SCHEMA",
+                .rename => "ALTER SCHEMA",
+                .drop => "DROP SCHEMA",
+            },
+            .extension => |own| switch (own) {
+                .create => "CREATE EXTENSION",
+                .update, .move => "ALTER EXTENSION",
+                .drop => "DROP EXTENSION",
+            },
+            .do_block => "DO",
+            .alter_owner => |*own| switch (own.kind) {
+                inline else => |kind| "ALTER " ++ comptime &wordsOf(@tagName(kind)),
+            },
+            .stored_setting => "ALTER ... SET",
+            .default_privileges => "ALTER DEFAULT PRIVILEGES",
+            .owned => |*own| if (own.new_role == null) "DROP OWNED" else "REASSIGN OWNED",
+            .lock => "LOCK TABLE",
+            .declare_cursor => "DECLARE CURSOR",
+            inline else => |_, tag| &comptime wordsOf(@tagName(tag)),
+        };
+    }
+
+    /// `create_table` as `CREATE TABLE`.
+    fn wordsOf(comptime name: []const u8) [name.len]u8 {
+        @setEvalBranchQuota(10_000);
+        var words: [name.len]u8 = @splat(' ');
+        for (&words, name) |*to, from| to.* = if (from == '_') ' ' else std.ascii.toUpper(from);
+        return words;
     }
 
     /// The query of CREATE TABLE AS.

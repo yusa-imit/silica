@@ -60,6 +60,7 @@ const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
 const trigram_function = @import("trigram_function.zig");
 const system_types = @import("system_types.zig");
+const text_style = @import("text_style.zig");
 const Target = cast.Target;
 const window_name = @import("window_name.zig");
 const with_query = @import("with_query.zig");
@@ -279,12 +280,12 @@ pub const Sought = struct {
     }
 };
 
-/// What an expression has to do with the time zone of the session.
+/// What an expression has to do with the time zone of the session, and with how the session reads
+/// and writes days.
 pub const ZoneUse = struct {
-    /// The texts of the statement that become a TIMESTAMPTZ, or another time that begins with a
-    /// word such as `now`.
+    /// The texts of the statement that become a time or a day.
     moments: std.ArrayList(Moment) = .empty,
-    /// Whether the same row has another value in another zone.
+    /// Whether the same row has another value with other settings.
     changes_value: bool = false,
 
     pub const Moment = struct { text: []const u8, column_type: ColumnType };
@@ -3102,16 +3103,18 @@ const Typing = struct {
         const has_zone = target.column_type == .timestamptz;
         const has_words = switch (target.column_type) {
             .date, .time, .timestamp => self.source.zone_use != null,
+            .interval => self.source.zone_use != null and target.modifier.range() == null and
+                text_style.session.interval == .sql_standard, // It reads a sign in another way.
             else => false,
         };
         if (!has_zone and !has_words) return;
         const literal = rewrite.bare(expr);
         if (literal.* != .string_literal) return;
         const text = literal.string_literal;
-        if (self.source.zone_use) |use| if (has_zone or cast.namesToday(text)) {
+        if (self.source.zone_use) |use| {
             const moment: ZoneUse.Moment = .{ .text = text, .column_type = target.column_type };
             try use.moments.append(self.arena.allocator(), moment);
-        };
+        }
         if (!has_zone) return;
         if (self.shared) |shared| try shared.addMoment(literal);
     }
@@ -3130,6 +3133,28 @@ const Typing = struct {
         if (has_zone and has_none) use.changes_value = true;
     }
 
+    /// Notes that a value depends on DateStyle, IntervalStyle or bytea_output of the session if it
+    /// is the text of one that they are for, or the other way round.
+    fn noteStyle(self: *Typing, from: Target, to: Target) void {
+        const use = self.source.zone_use orelse return;
+        const reads = switch (to.column_type) {
+            .date, .time, .timestamp, .timestamptz, .interval => true,
+            else => false,
+        };
+        const is_from_text = from.column_type == .text or from.column_type == .citext;
+        const is_to_text = to.column_type == .text or to.column_type == .citext;
+        if (is_from_text and reads or is_to_text and hasStyle(from)) use.changes_value = true;
+    }
+
+    /// Whether the session says how the text of a value is.
+    fn hasStyle(target: Target) bool {
+        const inner = if (target.column_type == .array) target.element() else target;
+        return switch (inner.column_type) {
+            .date, .timestamp, .timestamptz, .interval, .blob, .record, .range, .multirange => true,
+            else => false,
+        };
+    }
+
     /// A text of the statement has to be a value of the type that it gets, also if no row needs it.
     fn checkText(self: *Typing, expr: *const Expr, target: Target) Error!void {
         if (target.modifier.enumeration != null) return self.checkLabel(expr, target);
@@ -3140,7 +3165,9 @@ const Typing = struct {
         if (literal.* != .string_literal) return;
         const value: Value = .{ .text = literal.string_literal };
         const arena = self.arena.allocator();
-        _ = cast.cast(arena, value, withoutLimits(target), .explicit) catch |err| {
+        // `3 4` is no INTERVAL, and it is one of DAY TO HOUR.
+        const wanted = if (target.column_type == .interval) target else withoutLimits(target);
+        _ = cast.cast(arena, value, wanted, .explicit) catch |err| {
             reason.pointAt(err, literal.string_literal);
             return switch (err) {
                 // What is missing here can be there for the row.
@@ -3654,6 +3681,7 @@ const Typing = struct {
                 try self.checkText(conversion.expr, target);
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
+                self.noteStyle(own, target);
                 if (system_function.inputFunction(target)) |name| {
                     const is_place = target.objectType() == .tid;
                     self.giveParameter(conversion.expr, if (is_place) target else plain(.text));
@@ -3941,6 +3969,8 @@ const Typing = struct {
             return self.missingOperator(a, "||", b);
         }
         self.noteMix(&.{ a, b, plain(.text) });
+        const is_text = a.column_type != .blob and b.column_type != .blob;
+        if (is_text) for ([_]Target{ a, b }) |own| self.noteStyle(own, plain(.text));
         try self.showNames(left, a, scope);
         try self.showNames(right, b, scope);
         const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
@@ -4502,7 +4532,13 @@ const Typing = struct {
         scope: *const Scope,
     ) Error!Target {
         const result = system_function.objectTarget(.regtype);
-        const target = try self.typeOf(value, scope);
+        const known = try self.typeOf(value, scope);
+        const is_as_it_is = switch (rewrite.bare(value).*) {
+            .string_literal, .null_literal, .bind_parameter => true,
+            else => isTyped(known),
+        };
+        // The column of a subquery is a text when nothing else is known about it.
+        const target = if (is_as_it_is) known else plain(.text);
         const shared = self.shared orelse return result;
         var text: std.Io.Writer.Allocating = .init(shared.arena);
         const own_name = target.modifier.typeName();
@@ -4640,6 +4676,7 @@ const Typing = struct {
                 if (own.column_type == .timestamptz) break true;
             } else result == .plain and result.plain.column_type == .timestamptz;
             if (has_zone and !keepsMoments(lower, types)) use.changes_value = true;
+            if (writesText(lower)) for (types) |own| self.noteStyle(own, plain(.text));
         }
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {
@@ -4707,6 +4744,16 @@ fn keepsMoments(name: []const u8, types: []const Target) bool {
     return for (types[1..]) |own| { // The width comes first.
         if (own.column_type != .timestamptz and isTyped(own)) break false;
     } else true;
+}
+
+/// Whether a function takes values of any type and makes a text of them.
+fn writesText(name: []const u8) bool {
+    const known = [_][]const u8{
+        "array_to_string", "concat", "concat_ws", "format", "quote_literal", "quote_nullable",
+    };
+    return for (known) |own| {
+        if (std.mem.eql(u8, own, name)) break true;
+    } else false;
 }
 
 // ── Types ──

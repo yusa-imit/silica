@@ -557,8 +557,8 @@ pub fn callProcedure(
     if (values.len == 0) return values;
     @memset(values, .null_value);
     const found = if (run.result) |own| own.* else return values;
-    const own: []const Value = if (found == .record) found.record.values else &.{found};
-    for (values, own, procedure.outputs) |*to, from, *output| {
+    // Always a row with all of them. One of them can be a row itself.
+    for (values, found.record.values, procedure.outputs) |*to, from, *output| {
         const value = convert(db, run.scratch.allocator(), from, output.type) catch |err|
             return run.fail(err);
         to.* = try value.dupe(gpa);
@@ -1010,10 +1010,10 @@ const Run = struct {
         self.has_result = true;
     }
 
-    /// What the OUT parameters have: a row, or one value alone.
+    /// What the OUT parameters have: a row, or one value alone if it is of a function.
     fn valueOfOutputs(self: *Run) Allocator.Error!Value {
         const values = try self.outputValues(self.gpa);
-        if (values.len == 1) return values[0];
+        if (values.len == 1 and !self.function.?.is_procedure) return values[0];
         return .{ .record = .{ .values = values } };
     }
 
@@ -1138,7 +1138,8 @@ const Run = struct {
             const columns = [_]typing.Column{.{ .name = "" }};
             return (try self.resultColumns(row, &columns))[0];
         }
-        if (row.len == 1 and (row[0] == .record or row[0] == .null_value)) return row[0];
+        const is_row = row.len == 1 and (row[0] == .record or row[0] == .null_value);
+        if (is_row and !function.is_procedure) return row[0];
         const scratch = self.scratch.allocator();
         const catalog = &self.db.catalog;
         const known = function_rows.columnsOf(catalog, scratch, function) catch |err|
@@ -1153,11 +1154,11 @@ const Run = struct {
         row: []const Value,
         wanted: ?[]const typing.Column,
     ) EngineError![]const Value {
-        if (row.len == 1 and self.function.?.givesRows() and row[0] == .record) {
-            return row[0].record.values;
-        }
+        const function = self.function.?;
+        const can_be_row = row.len == 1 and function.givesRows() and !function.is_procedure;
+        if (can_be_row and row[0] == .record) return row[0].record.values;
         const columns = wanted orelse return row;
-        if (row.len == 1 and self.function.?.givesRows()) {
+        if (can_be_row) {
             if (row[0] == .null_value and columns.len > 1) {
                 const values = try self.scratch.allocator().alloc(Value, columns.len);
                 @memset(values, .null_value);
@@ -1166,7 +1167,7 @@ const Run = struct {
         }
         if (row.len == columns.len) return row;
         const scratch = self.scratch.allocator();
-        return refuseCount(self.db, scratch, self.function.?, row.len, columns.len);
+        return refuseCount(self.db, scratch, function, row.len, columns.len);
     }
 
     fn statements(self: *Run, list: []const tree.Statement) EngineError!Next {
@@ -1250,10 +1251,12 @@ const Run = struct {
         // SAFETY: the parser takes it only in a function that gives a set.
         const rows = self.rows.?;
         const scratch = self.scratch.allocator();
-        const own = sql orelse {
-            return rows.add(scratch, .next, try self.outputValues(scratch), .any);
+        const value: Slot = if (sql) |own| try self.evalFor(own, self.resultType()) else value: {
+            const values = try self.outputValues(scratch);
+            const is_row = self.function.?.result.kind == .row; // The only output is a row.
+            if (!is_row) return rows.add(scratch, .next, values, .any);
+            break :value .{ .plain = values[0] };
         };
-        const value = try self.evalFor(own, self.resultType());
         if (!self.function.?.givesRows()) {
             return rows.add(scratch, .next, &.{try self.plainOf(value)}, .any);
         }

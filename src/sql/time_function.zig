@@ -18,6 +18,7 @@ const number_format = @import("number_format.zig");
 const reason = @import("reason.zig");
 const time_format = @import("time_format.zig");
 const time_scan = @import("time_scan.zig");
+const time_text = @import("time_text.zig");
 const time_zone = @import("time_zone.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -52,9 +53,7 @@ pub const functions = [_]Entry{
     .{ "make_timestamp", ofTimes(&.{
         .integer, .integer, .integer, .integer, .integer, .number,
     }, makeTimestamp) },
-    .{ "make_timestamptz", withZone(&.{
-        .integer, .integer, .integer, .integer, .integer, .number, .text,
-    }, makeTimestamptz) },
+    .{ "make_timestamptz", makingTimestamptz },
     // `(a, b) OVERLAPS (c, d)`
     .{ "overlaps", Function{
         .arguments = &.{ .time, .time, .time, .time },
@@ -151,7 +150,12 @@ pub fn zoneOf(value: Value, time_s: i64, sight: abbreviations.Sight) Error!Zone 
     if (abbreviations.clockOf(value.text, time_s, sight)) |clock| {
         return .fixed(clock.offset_s, clock.abbreviation.text());
     }
-    return Zone.find(value.text) orelse error.UnknownTimeZone;
+    return Zone.find(value.text) orelse unknownZone(value.text);
+}
+
+fn unknownZone(name: []const u8) Error {
+    const text = "time zone \"{s}\" not recognized";
+    return reason.give(error.UnknownTimeZone, "22023", text, .{name});
 }
 
 /// A TIME counts as an interval, as in PostgreSQL.
@@ -220,7 +224,8 @@ const Field = enum {
         .{ "doy", .doy },                         .{ "isoyear", .isoyear },
         .{ "julian", .julian },                   .{ "epoch", .epoch },
         .{ "timezone", .timezone },               .{ "timezone_hour", .timezone_hour },
-        .{ "timezone_minute", .timezone_minute },
+        .{ "timezone_minute", .timezone_minute }, .{ "timezone_h", .timezone_hour },
+        .{ "timezone_m", .timezone_minute },
     });
 
     /// The one that a function is asked for, of a value.
@@ -522,13 +527,46 @@ fn makeTimestamp(values: []const Value) Error!Value {
 }
 
 fn timestampOfParts(values: *const [6]Value) Error!i64 {
-    const midnight = try cast.midnight(try dateOf(values[0..3]));
+    const date = try dateOf(values[0..3]);
     const time = try timeOf(values[3..6]);
-    return cast.inRange(std.math.add(i64, midnight, time) catch return error.ValueOutOfRange);
+    const midnight = cast.midnight(date) catch return timestampTooFar();
+    return cast.inRange(std.math.add(i64, midnight, time) catch return timestampTooFar()) catch
+        return timestampTooFar();
 }
 
-fn makeTimestamptz(values: []const Value, zone: *const Zone) Error!Value {
-    return .{ .timestamptz = try zone.instantOf(try timestampOfParts(values[0..6])) };
+fn timestampTooFar() Error {
+    return reason.give(error.ValueOutOfRange, "22008", "timestamp out of range", .{});
+}
+
+const makingTimestamptz: Function = making: {
+    var result = ofTimes(&.{
+        .integer, .integer, .integer, .integer, .integer, .number, .text,
+    }, makeTimestamptz);
+    result.required = 6;
+    break :making result;
+};
+
+fn makeTimestamptz(values: []const Value) Error!Value {
+    const local = try timestampOfParts(values[0..6]);
+    if (values.len < 7) return .{ .timestamptz = try time_zone.session.instantOf(local) };
+    const zone = try zoneOfClock(values[6].text, local);
+    return .{ .timestamptz = try zone.instantOf(local) };
+}
+
+/// The zone of a clock that shows a time. `+2` is to the east here, as in the text of a time, and
+/// not to the west as in `SET TIME ZONE '+2'`.
+fn zoneOfClock(name: []const u8, local: i64) Error!Zone {
+    if (name.len > 0 and std.ascii.isDigit(name[0])) {
+        const text = "invalid input syntax for type numeric time zone: \"{s}\"";
+        const refused = reason.give(error.UnknownTimeZone, "22023", text, .{name});
+        reason.suggest("Numeric time zones must have \"-\" or \"+\" as first character.", .{});
+        return refused;
+    }
+    if (time_text.offsetOf(name)) |offset_s| return .ofOffset(offset_s) else |err| {
+        const text = "numeric time zone \"{s}\" out of range";
+        if (err == error.ValueOutOfRange) return reason.give(err, "22023", text, .{name});
+    }
+    return zoneOf(.{ .text = name }, @divFloor(local, calendar.micros_per_second), .local);
 }
 
 /// Of years, months, weeks, days, hours, minutes and seconds.
@@ -539,28 +577,32 @@ fn makeInterval(values: []const Value) Error!Value {
     }
     const seconds = if (values.len == 7) try cast.toReal(values[6]) else 0;
     const part = halfToEven(seconds * calendar.micros_per_second);
-    if (!(@abs(part) < 0x1p63)) return error.ValueOutOfRange; // NaN too.
+    if (!(@abs(part) < 0x1p63)) return intervalTooFar(); // NaN too.
     const minutes = @as(i128, numbers[4]) * 60 + numbers[5];
     const micros = minutes * calendar.micros_per_minute + @as(i64, @intFromFloat(part));
     const months = @as(i128, numbers[0]) * 12 + numbers[1];
     const days = @as(i128, numbers[2]) * 7 + numbers[3];
     return .{ .interval = .{
-        .months = std.math.cast(i32, months) orelse return error.ValueOutOfRange,
-        .days = std.math.cast(i32, days) orelse return error.ValueOutOfRange,
-        .micros = std.math.cast(i64, micros) orelse return error.ValueOutOfRange,
+        .months = std.math.cast(i32, months) orelse return intervalTooFar(),
+        .days = std.math.cast(i32, days) orelse return intervalTooFar(),
+        .micros = std.math.cast(i64, micros) orelse return intervalTooFar(),
     } };
 }
 
 /// The year -1 is 1 BC, and there is no year 0.
 fn dateOf(values: *const [3]Value) Error!i32 {
     const year = values[0].integer;
-    if (year == 0) return error.ValueOutOfRange;
-    const parts: Parts = .{
-        .year = if (year > 0) year else year +| 1,
-        .month = values[1].integer,
-        .day = values[2].integer,
+    const month = values[1].integer;
+    const day = values[2].integer;
+    const parts: Parts = .{ .year = if (year > 0) year else year +| 1, .month = month, .day = day };
+    if (year != 0) if (parts.date()) |date| return date else |_| {};
+    // There are too many digits only behind a sign, as in `2013-11--1`.
+    const text = "date field value out of range: {d}-{s}{d}-{s}{d}";
+    const zeros = [_][]const u8{
+        if (month >= 0 and month < 10) "0" else "", if (day >= 0 and day < 10) "0" else "",
     };
-    return parts.date();
+    const given = .{ year, zeros[0], month, zeros[1], day };
+    return reason.give(error.ValueOutOfRange, "22008", text, given);
 }
 
 /// Microseconds since midnight. 24:00 is the end of the day.
@@ -568,11 +610,20 @@ fn timeOf(values: *const [3]Value) Error!i64 {
     const hours = values[0].integer;
     const minutes = values[1].integer;
     const seconds = try cast.toReal(values[2]);
-    if (hours < 0 or hours > 24 or minutes < 0 or minutes > 59) return error.ValueOutOfRange;
-    if (!(seconds >= 0 and seconds <= 60)) return error.ValueOutOfRange; // NaN too.
-    const micros = hours * calendar.micros_per_hour + minutes * calendar.micros_per_minute +
-        @as(i64, @intFromFloat(halfToEven(seconds * calendar.micros_per_second)));
-    return if (micros > micros_per_day) error.ValueOutOfRange else micros;
+    const is_time = hours >= 0 and hours <= 24 and minutes >= 0 and minutes <= 59 and
+        seconds >= 0 and seconds <= 60; // NaN is no time.
+    if (is_time) {
+        const micros = hours * calendar.micros_per_hour + minutes * calendar.micros_per_minute +
+            @as(i64, @intFromFloat(halfToEven(seconds * calendar.micros_per_second)));
+        if (micros <= micros_per_day) return micros;
+    }
+    const text = "time field value out of range: {d}:{s}{d}:{s}{d}";
+    const zeros = [_][]const u8{
+        if (minutes >= 0 and minutes < 10) "0" else "",
+        if (seconds >= 0 and seconds < 10 and seconds == @trunc(seconds)) "0" else "",
+    };
+    const given = .{ hours, zeros[0], minutes, zeros[1], seconds };
+    return reason.give(error.ValueOutOfRange, "22008", text, given);
 }
 
 const halfToEven = arithmetic.halfToEven;
@@ -626,14 +677,14 @@ fn carryDays(interval: *Value.Interval) Error!void {
     const months = @divTrunc(interval.days, 30);
     interval.days -= months * 30;
     interval.months = std.math.add(i32, interval.months, months) catch
-        return error.ValueOutOfRange;
+        return intervalTooFar();
 }
 
 fn carryHours(interval: *Value.Interval) Error!void {
     const days = @divTrunc(interval.micros, micros_per_day);
     interval.micros -= days * micros_per_day;
     const sum = days + interval.days;
-    interval.days = std.math.cast(i32, sum) orelse return error.ValueOutOfRange;
+    interval.days = std.math.cast(i32, sum) orelse return intervalTooFar();
 }
 
 /// Gives the hours the sign of the days.
@@ -747,10 +798,15 @@ fn atTimeZone(values: []const Value) Error!Value {
 /// parts have the same width and one begins at the origin.
 fn dateBin(values: []const Value) Error!Value {
     const width = values[0].interval;
-    if (width.months != 0) return error.InvalidArgument;
+    if (width.months != 0) {
+        const text = "timestamps cannot be binned into intervals containing months or years";
+        return reason.give(error.InvalidArgument, "0A000", text, .{});
+    }
     const total = @as(i128, width.days) * micros_per_day + width.micros;
-    const step = std.math.cast(i64, total) orelse return error.ValueOutOfRange;
-    if (step <= 0) return error.InvalidArgument;
+    const step = std.math.cast(i64, total) orelse return intervalTooFar();
+    if (step <= 0) {
+        return reason.give(error.InvalidArgument, "22008", "stride must be greater than zero", .{});
+    }
     const has_zone = values[1] != .timestamp or values[2] == .timestamptz;
     const origin: i128 =
         if (has_zone) try cast.toInstant(values[2]) else try timestampOf(values[2]);
@@ -759,10 +815,15 @@ fn dateBin(values: []const Value) Error!Value {
     if (infinity.isValue(values[2])) {
         return reason.give(error.ValueOutOfRange, "22008", "origin out of range", .{});
     }
-    const distance = time - origin;
-    const start = std.math.cast(i64, origin + @divFloor(distance, step) * step) orelse
-        return error.ValueOutOfRange;
+    const distance = std.math.cast(i64, time - origin) orelse return intervalTooFar();
+    const first = origin + @divFloor(@as(i128, distance), step) * step;
+    const start = cast.inRange(std.math.cast(i64, first) orelse return timestampTooFar()) catch
+        return timestampTooFar();
     return if (has_zone) .{ .timestamptz = start } else .{ .timestamp = start };
+}
+
+fn intervalTooFar() Error {
+    return reason.give(error.ValueOutOfRange, "22008", "interval out of range", .{});
 }
 
 // ── Templates ────────────────────────
@@ -801,9 +862,14 @@ fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
     if (std.math.isNan(seconds)) {
         return reason.give(error.ValueOutOfRange, "22008", "timestamp cannot be NaN", .{});
     }
-    // From the year 1 to the year 200000.
-    if (!(seconds >= -62_135_596_800 and seconds < 6_249_223_225_600)) return error.ValueOutOfRange;
-    return .{ .timestamptz = @intFromFloat(halfToEven(seconds * calendar.micros_per_second)) };
+    const micros = halfToEven(seconds * calendar.micros_per_second);
+    const past_end: f64 = -@as(f64, @floatFromInt(std.math.minInt(i64)));
+    if (@abs(micros) < past_end) {
+        const near: i64 = @intFromFloat(micros);
+        if (cast.inRange(near)) |instant| return .{ .timestamptz = instant } else |_| {}
+    }
+    const text = "timestamp out of range: \"{d}\"";
+    return reason.give(error.ValueOutOfRange, "22008", text, .{seconds});
 }
 
 // ── The time between two times ──────────────────

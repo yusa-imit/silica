@@ -56,7 +56,7 @@ pub fn execute(
         if (stmt.options.analyze) try db.checkWriteAllowed();
         var result = try change.run(db, arena, &plan);
         result.close(db.allocator);
-        try own.lookAtRest(.{});
+        own.lookAtRest(.{});
     } else try readRows(db, own, &plan);
     times.execution_ns = nanosecondsSince(db, running);
 
@@ -87,7 +87,7 @@ fn readRows(
         var row = (rows.next() catch |err| return engine.rowError(err)) orelse break;
         row.deinit();
     }
-    try own.lookAtRest(.{});
+    own.lookAtRest(.{});
 }
 
 /// How many tables, queries and functions the statement has behind FROM, with the one that it

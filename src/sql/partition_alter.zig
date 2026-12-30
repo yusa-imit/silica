@@ -368,6 +368,7 @@ const Change = struct {
                     .references = .{
                         .table = key.parent,
                         .columns = key.parent_columns,
+                        .is_full = key.is_full,
                         .on_delete = key.on_delete,
                         .on_update = key.on_update,
                         .cleared_columns = key.cleared_columns,
