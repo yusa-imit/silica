@@ -809,27 +809,36 @@ def check_stopping(server):
 def check_stopping_anywhere(client):
     """A statement that stops while it changes many rows has changed none of them."""
     choose = random.Random(1)
+    # Many rows, because it takes some milliseconds until the wish to stop is there.
+    size = 7000
     client.query("CREATE TABLE stopped (id INTEGER PRIMARY KEY, n INTEGER, part INTEGER)")
     client.query("CREATE INDEX ON stopped (part, n)")
-    client.query("INSERT INTO stopped SELECT g, 0, g % 7 FROM generate_series(1, 500) g")
+    client.query(f"INSERT INTO stopped SELECT g, 0, g % 7 FROM generate_series(1, {size}) g")
     statements = [
-        ("UPDATE stopped SET n = n + 1", 0, 500),
-        ("INSERT INTO stopped SELECT id + 1000, n, part FROM stopped", 500, 0),
-        ("DELETE FROM stopped WHERE id > 1000", -500, 0),
+        ("UPDATE stopped SET n = n + 1", 0, size),
+        (f"INSERT INTO stopped SELECT id + {size}, n, part FROM stopped", size, 0),
+        (f"DELETE FROM stopped WHERE id > {size}", -size, 0),
     ]
-    count, total, longest, stops = 500, 0, 0.05, 0
+
+    def timed(sql):
+        begin = time.monotonic()
+        client.query(sql)
+        return time.monotonic() - begin
+
+    # How long each of them takes, as far as is known.
+    lengths = [0.05] * len(statements)
+    count, total, stops = size, 0, 0
     for number in range(150):
-        sql, new, change = statements[0 if number % 2 == 0 else 1 if count == 500 else 2]
+        kind = 0 if number % 2 == 0 else 1 if count == size else 2
+        sql, new, change = statements[kind]
         with futures.ThreadPoolExecutor(1) as pool:
-            begin = time.monotonic()
-            waiting = pool.submit(client.query, sql)
-            time.sleep(choose.random() * longest)
+            waiting = pool.submit(timed, sql)
+            time.sleep(choose.random() * lengths[kind])
             client.stop()
             try:
-                waiting.result()
-                longest = 0.8 * longest + 0.2 * (time.monotonic() - begin)
+                lengths[kind] = 0.5 * lengths[kind] + 0.5 * waiting.result()
                 count += new
-                total += change * (count // 500)
+                total += change * (count // size)
                 if new:
                     total = int(client.query("SELECT sum(n) FROM stopped")[0][0])
             except SqlError as error:
@@ -837,7 +846,7 @@ def check_stopping_anywhere(client):
                 stops += 1
         found = client.query("SELECT count(*), sum(n) FROM stopped")
         expect(found, [(str(count), str(total))])
-    expect(client.query("SELECT count(*) FROM stopped WHERE part = 3"), [(str(count // 500 * 72),)])
+    expect(client.query("SELECT count(*) FROM stopped WHERE part = 3"), [(str(count // 7),)])
     if stops < 10:
         raise AssertionError(f"only {stops} statements had to stop")
 

@@ -375,6 +375,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **A statement that writes many rows stops while it writes them**, and not only while it reads them: Ctrl-C and
+  `statement_timeout` had no effect on an `UPDATE` or a `DELETE` once it had found its rows. An `UPDATE` of 200,000 rows
+  went on for up to a second, and one of more rows for longer.
 - **DROP TABLE, DROP VIEW and DROP COLUMN took what the policy of another table reads**, and every query of that table
   was an error from then on. Now they need `CASCADE`, which drops the policy, and tell what needs the object.
 - **A new column could change what a policy means.** In `EXISTS (SELECT 1 FROM members WHERE team = owner_team)`, the

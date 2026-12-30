@@ -6654,6 +6654,7 @@ pub const Database = struct {
 
         var changes: std.ArrayList(ChangedRow) = .empty;
         for (rows) |row| {
+            try interrupt.goOn();
             const values = row.new.?;
             // 8-byte big-endian, so that the order of the bytes is the order of the numbers.
             var row_key: [8]u8 = undefined;
@@ -7366,6 +7367,7 @@ pub const Database = struct {
         // All rows get their new values before any of them is checked against a unique index.
         inline for (.{ updateRow, indexUpdatedRow }) |step| {
             for (updates) |update| {
+                try interrupt.goOn();
                 step(self, table, update) catch |err| return rowWriteError(err);
             }
         }
@@ -7596,6 +7598,7 @@ pub const Database = struct {
         deletes: []const RowScan.StoredEntry,
     ) EngineError!void {
         for (deletes) |stored| {
+            try interrupt.goOn();
             self.deleteRow(table, stored.key, stored.values) catch |err|
                 return rowWriteError(err);
         }

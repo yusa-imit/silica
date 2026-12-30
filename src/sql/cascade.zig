@@ -21,6 +21,7 @@ const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const Reference = foreign_key.Reference;
 const Leaves = @import("partition_write.zig").Leaves;
+const interrupt = @import("interrupt.zig");
 const PlanNode = @import("planner.zig").PlanNode;
 const StoredEntry = Database.RowScan.StoredEntry;
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -61,7 +62,10 @@ pub fn finish(
     var cascade: Cascade = .{ .db = triggers.db, .arena = &arena, .scratch = &scratch };
     defer cascade.deinit();
     try cascade.start(table.name, triggers, changes, leaves);
-    while (cascade.next()) |step| try cascade.take(step);
+    while (cascade.next()) |step| {
+        try interrupt.goOn();
+        try cascade.take(step);
+    }
 }
 
 const Table = struct {
