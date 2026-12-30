@@ -295,6 +295,8 @@ pub const Connection = struct {
     copying: ?*Copying = null,
     /// Whether the client knows that it is its turn.
     is_idle: bool = true,
+    /// Whose time `idleTimeout` has said last.
+    timeout_of: enum { idleness, transaction } = .idleness,
     session: SessionState,
 
     pub fn init(
@@ -409,15 +411,17 @@ pub const Connection = struct {
     }
 
     /// How long the client may wait until it sends the next message.
-    pub fn idleTimeout(self: *const Connection) Io.Timeout {
+    pub fn idleTimeout(self: *Connection) Io.Timeout {
         if (!self.is_idle or self.db.current_txn == null) return .none;
         const end = interrupt.transactionEnd(self.db);
+        self.timeout_of = .transaction;
         const limit_ms = self.db.config.milliseconds("idle_in_transaction_session_timeout");
         if (limit_ms == 0) return if (end) |at| timeoutAt(at) else .none;
         const limit: Io.Duration = .fromMilliseconds(@intCast(limit_ms));
         const own = Io.Clock.awake.now(self.db.io).addDuration(limit);
-        const last = end orelse return timeoutAt(own);
-        return timeoutAt(if (own.nanoseconds < last.nanoseconds) own else last);
+        if (end) |last| if (last.nanoseconds <= own.nanoseconds) return timeoutAt(last);
+        self.timeout_of = .idleness;
+        return timeoutAt(own);
     }
 
     fn timeoutAt(time: Io.Timestamp) Io.Timeout {
@@ -425,10 +429,7 @@ pub const Connection = struct {
     }
 
     pub fn writeIdleTooLong(self: *const Connection, writer: *Writer) !void {
-        if (interrupt.transactionEnd(self.db)) |end| {
-            const now = Io.Clock.awake.now(self.db.io);
-            if (now.nanoseconds >= end.nanoseconds) return writeTransactionOver(writer);
-        }
+        if (self.timeout_of == .transaction) return writeTransactionOver(writer);
         const text = "terminating connection due to idle-in-transaction timeout";
         try writeFatal(writer, "25P03", text);
     }
