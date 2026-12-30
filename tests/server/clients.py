@@ -1541,6 +1541,8 @@ def main():
     parser.add_argument("silica_exe")
     parser.add_argument("--seconds", type=float, default=10)
     arguments = parser.parse_args()
+    # A shell that starts this in the background has it ignored, and a server would inherit that.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
         for check in [check_passwords, check_backups, check_end]:

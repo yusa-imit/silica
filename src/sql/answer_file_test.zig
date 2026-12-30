@@ -587,3 +587,7 @@ test "the texts of definitions, when the path finds nothing" {
 test "what pg_depend and pg_rewrite say about what needs what" {
     try expectAnswers("dependency");
 }
+
+test "what ANALYZE finds out, in pg_stats and the views beside it" {
+    try expectAnswers("statistics");
+}

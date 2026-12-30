@@ -191,6 +191,7 @@ pub const Snapshot = struct {
                 known.rows.get(.pg_cursors) != null or
                 known.rows.get(.pg_prepared_statements) != null or
                 known.rows.get(.pg_stat_activity) != null or
+                known.rows.get(.pg_stats) != null or // As far as the user may read the tables.
                 known.rows.get(.pg_timezone_abbrevs) != null or
                 known.rows.get(.pg_timezone_names) != null;
             const has_same_path = known.path_key == db.catalog.path.key;

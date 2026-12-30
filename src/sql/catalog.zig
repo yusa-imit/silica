@@ -905,7 +905,6 @@ pub const Catalog = struct {
         // Another table with this name must not take over anything.
         for (if (table) |info| info.columns else &.{}) |column| {
             try self.deleteColumnEntries(name, column.name);
-            try self.dropColumnStats(name, column.name);
         }
         for (if (table) |info| info.indexes else &.{}) |index| {
             try self.setComment(index.index_name, "", "");
@@ -1078,6 +1077,7 @@ pub const Catalog = struct {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
         try self.moveComment(old_name, new_name);
+        try self.moveEntry(.statistics, old_name, new_name);
         try self.movePrivilegesOf(old_name, new_name);
         if (temporary_mod.isName(old_name)) try self.moveEntry(.on_commit, old_name, new_name);
         if (table.isView()) try self.moveEntry(.materialized_view, old_name, new_name);
@@ -1104,7 +1104,7 @@ pub const Catalog = struct {
     /// What a column has beside its entry in the table, each under a key of its own. Before there
     /// were sequences, `seq` had the last number of a column.
     const column_entry_kinds = [_][]const u8{
-        "default", "generated", "check", "modifier", "seq", "numbers", "comment",
+        "default", "generated", "check", "modifier", "seq", "numbers", "comment", "stats",
     };
 
     /// Store what a new column has beside its entry in the table.
@@ -2613,137 +2613,58 @@ pub const Catalog = struct {
 
     const STATS_KEY_PREFIX = "stats:";
 
-    fn makeTableStatsKey(self: *Catalog, table_name: []const u8) ![]u8 {
-        const key = try self.allocator.alloc(u8, STATS_KEY_PREFIX.len + table_name.len);
-        @memcpy(key[0..STATS_KEY_PREFIX.len], STATS_KEY_PREFIX);
-        @memcpy(key[STATS_KEY_PREFIX.len..], table_name);
-        return key;
-    }
-
-    fn makeColumnStatsKey(self: *Catalog, table_name: []const u8, column_name: []const u8) ![]u8 {
-        const key = try self.allocator.alloc(
-            u8,
-            STATS_KEY_PREFIX.len + table_name.len + 1 + column_name.len,
-        );
-        @memcpy(key[0..STATS_KEY_PREFIX.len], STATS_KEY_PREFIX);
-        @memcpy(key[STATS_KEY_PREFIX.len..][0..table_name.len], table_name);
-        key[STATS_KEY_PREFIX.len + table_name.len] = ':';
-        @memcpy(key[STATS_KEY_PREFIX.len + table_name.len + 1 ..], column_name);
-        return key;
-    }
-
-    /// Store table statistics.
-    pub fn createTableStats(self: *Catalog, table_name: []const u8, stats: TableStats) !void {
-        const key = try self.makeTableStatsKey(table_name);
-        defer self.allocator.free(key);
-
-        const value = try stats_mod.serializeTableStats(self.allocator, stats);
+    pub fn createTableStats(self: *Catalog, table: []const u8, facts: TableStats) !void {
+        const value = try stats_mod.serializeTableStats(self.allocator, facts);
         defer self.allocator.free(value);
-
-        // Upsert: delete existing stats first if present
-        const existing = try self.readKey(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        }
-
-        try self.tree.insert(key, value);
+        try self.setEntry(.statistics, table, value);
     }
 
-    /// Retrieve table statistics. Returns null if no stats exist.
-    pub fn getTableStats(self: *Catalog, table_name: []const u8) !?TableStats {
-        const key = try self.makeTableStatsKey(table_name);
-        defer self.allocator.free(key);
-
-        const value = try self.readKey(self.allocator, key) orelse return null;
+    /// Null if nobody has said ANALYZE yet.
+    pub fn getTableStats(self: *Catalog, table: []const u8) !?TableStats {
+        const value = try self.getEntry(self.allocator, .statistics, table) orelse return null;
         defer self.allocator.free(value);
-
         return try stats_mod.deserializeTableStats(value);
     }
 
-    /// Delete table statistics.
-    pub fn dropTableStats(self: *Catalog, table_name: []const u8) !void {
-        const key = try self.makeTableStatsKey(table_name);
-        defer self.allocator.free(key);
-
-        const existing = try self.readKey(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-        } else {
-            return; // No stats to drop — no-op
-        }
-
-        try self.tree.delete(key);
+    pub fn dropTableStats(self: *Catalog, table: []const u8) !void {
+        try self.removeEntry(.statistics, table);
     }
 
-    /// Store column statistics.
     pub fn createColumnStats(
         self: *Catalog,
-        table_name: []const u8,
-        column_name: []const u8,
-        stats: ColumnStats,
+        table: []const u8,
+        column: []const u8,
+        facts: *const ColumnStats,
     ) !void {
-        const key = try self.makeColumnStatsKey(table_name, column_name);
-        defer self.allocator.free(key);
-
-        const value = try stats_mod.serializeColumnStats(self.allocator, stats);
+        const name = try self.columnStatsName(table, column);
+        defer self.allocator.free(name);
+        const value = try stats_mod.serializeColumnStats(self.allocator, facts);
         defer self.allocator.free(value);
-
-        // Upsert: delete existing stats first if present
-        const existing = try self.readKey(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        }
-
-        try self.tree.insert(key, value);
+        try self.setEntry(.statistics, name, value);
     }
 
-    /// Retrieve column statistics. Returns null if no stats exist.
+    /// Null if there are none. `arena` owns the values.
     pub fn getColumnStats(
         self: *Catalog,
-        table_name: []const u8,
-        column_name: []const u8,
+        arena: Allocator,
+        table: []const u8,
+        column: []const u8,
     ) !?ColumnStats {
-        const key = try self.makeColumnStatsKey(table_name, column_name);
-        defer self.allocator.free(key);
-
-        const value = try self.readKey(self.allocator, key) orelse return null;
+        const name = try self.columnStatsName(table, column);
+        defer self.allocator.free(name);
+        const value = try self.getEntry(self.allocator, .statistics, name) orelse return null;
         defer self.allocator.free(value);
-
-        return try stats_mod.deserializeColumnStats(self.allocator, value);
+        return stats_mod.deserializeColumnStats(arena, value);
     }
 
-    /// Delete column statistics.
-    pub fn dropColumnStats(
-        self: *Catalog,
-        table_name: []const u8,
-        column_name: []const u8,
-    ) !void {
-        const key = try self.makeColumnStatsKey(table_name, column_name);
-        defer self.allocator.free(key);
-
-        const existing = try self.readKey(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-        } else {
-            return; // No stats to drop — no-op
-        }
-
-        try self.tree.delete(key);
+    pub fn dropColumnStats(self: *Catalog, table: []const u8, column: []const u8) !void {
+        const name = try self.columnStatsName(table, column);
+        defer self.allocator.free(name);
+        try self.removeEntry(.statistics, name);
     }
 
-    /// Check if table statistics exist.
-    pub fn tableStatsExist(self: *Catalog, table_name: []const u8) !bool {
-        const key = try self.makeTableStatsKey(table_name);
-        defer self.allocator.free(key);
-
-        const value = try self.readKey(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
+    fn columnStatsName(self: *Catalog, table: []const u8, column: []const u8) ![]u8 {
+        return std.mem.concat(self.allocator, u8, &.{ table, ":", column });
     }
 
     // ── Role Management ───────────────────────
@@ -5436,380 +5357,40 @@ test "the privileges that an earlier version has written" {
     try std.testing.expect(try tc.catalog.tree.get(gpa, "perm:t:users2:reader") != null);
 }
 
-test "Catalog createTableStats and getTableStats" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create table stats
-    const stats = TableStats.init(std.testing.io, 1000);
-    try tc.catalog.createTableStats("users", stats);
-
-    // Retrieve stats
-    const retrieved = try tc.catalog.getTableStats("users");
-    try std.testing.expect(retrieved != null);
-    try std.testing.expectEqual(@as(u64, 1000), retrieved.?.row_count);
-    try std.testing.expectEqual(stats.last_analyze_time, retrieved.?.last_analyze_time);
-
-    // Non-existent table returns null
-    const missing = try tc.catalog.getTableStats("nonexistent");
-    try std.testing.expect(missing == null);
-}
-
-test "Catalog createColumnStats and getColumnStats" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create column stats
-    const stats = ColumnStats{
-        .distinct_count = 500,
-        .null_fraction = 0.1,
-        .avg_width = 12.5,
-        .correlation = 0.85,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-    try tc.catalog.createColumnStats("users", "age", stats);
-
-    // Retrieve stats
-    const retrieved = try tc.catalog.getColumnStats("users", "age");
-    try std.testing.expect(retrieved != null);
-    defer if (retrieved) |r| r.deinit(allocator);
-
-    try std.testing.expectEqual(@as(u64, 500), retrieved.?.distinct_count);
-    try std.testing.expectEqual(@as(f64, 0.1), retrieved.?.null_fraction);
-    try std.testing.expectEqual(@as(f64, 12.5), retrieved.?.avg_width);
-    try std.testing.expectEqual(@as(f64, 0.85), retrieved.?.correlation);
-
-    // Non-existent column returns null
-    const missing = try tc.catalog.getColumnStats("users", "nonexistent");
-    try std.testing.expect(missing == null);
-}
-
-test "Catalog dropTableStats" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stats = TableStats.init(std.testing.io, 1000);
-    try tc.catalog.createTableStats("products", stats);
-
-    // Verify stats exist
-    try std.testing.expect(try tc.catalog.tableStatsExist("products"));
-
-    // Drop stats
-    try tc.catalog.dropTableStats("products");
-
-    // Verify stats are gone
-    try std.testing.expect(!try tc.catalog.tableStatsExist("products"));
-    const retrieved = try tc.catalog.getTableStats("products");
-    try std.testing.expect(retrieved == null);
-
-    // Dropping non-existent stats is a no-op
-    try tc.catalog.dropTableStats("nonexistent");
-}
-
-test "Catalog dropColumnStats" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stats = ColumnStats{
-        .distinct_count = 200,
-        .null_fraction = 0.0,
-        .avg_width = 8.0,
-        .correlation = 1.0,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-    try tc.catalog.createColumnStats("orders", "quantity", stats);
-
-    // Verify stats exist
-    const retrieved = try tc.catalog.getColumnStats("orders", "quantity");
-    try std.testing.expect(retrieved != null);
-    if (retrieved) |r| r.deinit(allocator);
-
-    // Drop stats
-    try tc.catalog.dropColumnStats("orders", "quantity");
-
-    // Verify stats are gone
-    const missing = try tc.catalog.getColumnStats("orders", "quantity");
-    try std.testing.expect(missing == null);
-
-    // Dropping non-existent stats is a no-op
-    try tc.catalog.dropColumnStats("orders", "nonexistent");
-}
-
-test "Catalog tableStatsExist" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Initially no stats
-    try std.testing.expect(!try tc.catalog.tableStatsExist("inventory"));
-
-    // Create stats
-    const stats = TableStats.init(std.testing.io, 500);
-    try tc.catalog.createTableStats("inventory", stats);
-
-    // Now stats exist
-    try std.testing.expect(try tc.catalog.tableStatsExist("inventory"));
-}
-
-test "Catalog column stats with MCVs and histogram" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create MCVs (serialization will copy the data, so these are temporary)
-    const value1_data = [_]u8{ 0x01, 0x2A, 0x00, 0x00, 0x00 };
-    const mcvs = [_]stats_mod.MostCommonValue{
-        .{ .value = &value1_data, .frequency = 0.25 },
-    };
-
-    // Create histogram (serialization will copy the data, so these are temporary)
-    const lower_data = [_]u8{ 0x01, 0x00, 0x00, 0x00, 0x00 };
-    const upper_data = [_]u8{ 0x01, 0x64, 0x00, 0x00, 0x00 };
-    const buckets = [_]stats_mod.HistogramBucket{
-        .{ .lower = &lower_data, .upper = &upper_data, .count = 100 },
-    };
-
-    const stats = ColumnStats{
-        .distinct_count = 100,
-        .null_fraction = 0.0,
-        .avg_width = 4.0,
-        .correlation = 0.95,
-        .most_common_values = &mcvs,
-        .histogram_buckets = &buckets,
-    };
-
-    try tc.catalog.createColumnStats("metrics", "value", stats);
-
-    const retrieved = try tc.catalog.getColumnStats("metrics", "value");
-    try std.testing.expect(retrieved != null);
-    defer if (retrieved) |r| r.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), retrieved.?.most_common_values.len);
-    try std.testing.expectEqual(@as(f64, 0.25), retrieved.?.most_common_values[0].frequency);
-
-    try std.testing.expectEqual(@as(usize, 1), retrieved.?.histogram_buckets.len);
-    try std.testing.expectEqual(@as(u64, 100), retrieved.?.histogram_buckets[0].count);
-}
-
-// ── Comprehensive Edge Case Tests for Statistics ───────────────
-
-// Re-enabled: bug #1 fixed on 2026-03-02
-test "Catalog update existing table stats" {
-    // if (true) return error.SkipZigTest;
-
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create initial stats
-    const stats1 = TableStats.init(std.testing.io, 1000);
-    try tc.catalog.createTableStats("users", stats1);
-
-    // Update with new stats (should overwrite)
-    const stats2 = TableStats.init(std.testing.io, 2000);
-    try tc.catalog.createTableStats("users", stats2);
-
-    // Retrieve and verify updated value
-    const retrieved = try tc.catalog.getTableStats("users");
-    try std.testing.expect(retrieved != null);
-    try std.testing.expectEqual(@as(u64, 2000), retrieved.?.row_count);
-}
-
-// Re-enabled: bug #1 fixed on 2026-03-02
-test "Catalog update existing column stats" {
-    // if (true) return error.SkipZigTest;
-
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create initial stats
-    const stats1 = ColumnStats{
-        .distinct_count = 100,
-        .null_fraction = 0.1,
-        .avg_width = 8.0,
-        .correlation = 0.5,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-    try tc.catalog.createColumnStats("users", "age", stats1);
-
-    // Update with new stats
-    const stats2 = ColumnStats{
-        .distinct_count = 200,
-        .null_fraction = 0.2,
-        .avg_width = 16.0,
-        .correlation = 0.8,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-    try tc.catalog.createColumnStats("users", "age", stats2);
-
-    // Verify updated stats
-    const retrieved = try tc.catalog.getColumnStats("users", "age");
-    try std.testing.expect(retrieved != null);
-    defer if (retrieved) |r| r.deinit(allocator);
-
-    try std.testing.expectEqual(@as(u64, 200), retrieved.?.distinct_count);
-    try std.testing.expectEqual(@as(f64, 0.2), retrieved.?.null_fraction);
-}
-
-test "Catalog stats with empty table name" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Empty table name should work (edge case for temporary tables)
-    const stats = TableStats.init(std.testing.io, 100);
-    try tc.catalog.createTableStats("", stats);
-
-    const retrieved = try tc.catalog.getTableStats("");
-    try std.testing.expect(retrieved != null);
-    try std.testing.expectEqual(@as(u64, 100), retrieved.?.row_count);
-}
-
-test "Catalog stats with very long table and column names" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // 255-character names (common database limit)
-    const long_table = &@as([255]u8, @splat('a'));
-    const long_column = &@as([255]u8, @splat('b'));
-
-    const stats = ColumnStats{
-        .distinct_count = 500,
-        .null_fraction = 0.0,
-        .avg_width = 8.0,
-        .correlation = 0.0,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-
-    try tc.catalog.createColumnStats(long_table, long_column, stats);
-
-    const retrieved = try tc.catalog.getColumnStats(long_table, long_column);
-    try std.testing.expect(retrieved != null);
-    defer if (retrieved) |r| r.deinit(allocator);
-
-    try std.testing.expectEqual(@as(u64, 500), retrieved.?.distinct_count);
-}
-
-test "Catalog column stats for multiple columns on same table" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const stats1 = ColumnStats{
-        .distinct_count = 100,
-        .null_fraction = 0.1,
-        .avg_width = 4.0,
-        .correlation = 0.9,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-
-    const stats2 = ColumnStats{
-        .distinct_count = 200,
-        .null_fraction = 0.2,
-        .avg_width = 8.0,
-        .correlation = 0.8,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-
-    const stats3 = ColumnStats{
-        .distinct_count = 50,
-        .null_fraction = 0.0,
-        .avg_width = 16.0,
-        .correlation = 0.5,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-
-    // Create stats for 3 columns on same table
-    try tc.catalog.createColumnStats("products", "id", stats1);
-    try tc.catalog.createColumnStats("products", "name", stats2);
-    try tc.catalog.createColumnStats("products", "price", stats3);
-
-    // Verify each column has independent stats
-    const id_stats = try tc.catalog.getColumnStats("products", "id");
-    try std.testing.expect(id_stats != null);
-    defer if (id_stats) |s| s.deinit(allocator);
-    try std.testing.expectEqual(@as(u64, 100), id_stats.?.distinct_count);
-
-    const name_stats = try tc.catalog.getColumnStats("products", "name");
-    try std.testing.expect(name_stats != null);
-    defer if (name_stats) |s| s.deinit(allocator);
-    try std.testing.expectEqual(@as(u64, 200), name_stats.?.distinct_count);
-
-    const price_stats = try tc.catalog.getColumnStats("products", "price");
-    try std.testing.expect(price_stats != null);
-    defer if (price_stats) |s| s.deinit(allocator);
-    try std.testing.expectEqual(@as(u64, 50), price_stats.?.distinct_count);
-}
-
-test "Catalog drop column stats preserves table stats" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Create table and column stats
-    const table_stats = TableStats.init(std.testing.io, 1000);
-    try tc.catalog.createTableStats("orders", table_stats);
-
-    const column_stats = ColumnStats{
-        .distinct_count = 500,
-        .null_fraction = 0.0,
-        .avg_width = 8.0,
-        .correlation = 0.5,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-    try tc.catalog.createColumnStats("orders", "amount", column_stats);
-
-    // Drop column stats
-    try tc.catalog.dropColumnStats("orders", "amount");
-
-    // Verify table stats still exist
-    const table_retrieved = try tc.catalog.getTableStats("orders");
-    try std.testing.expect(table_retrieved != null);
-    try std.testing.expectEqual(@as(u64, 1000), table_retrieved.?.row_count);
-
-    // Verify column stats are gone
-    const column_retrieved = try tc.catalog.getColumnStats("orders", "amount");
-    try std.testing.expect(column_retrieved == null);
-}
-
-test "Catalog zero distinct count edge case" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Column with all NULLs has zero distinct values
-    const stats = ColumnStats{
-        .distinct_count = 0,
-        .null_fraction = 1.0,
-        .avg_width = 0.0,
-        .correlation = 0.0,
-        .most_common_values = &.{},
-        .histogram_buckets = &.{},
-    };
-
-    try tc.catalog.createColumnStats("sparse_table", "nullable_col", stats);
-
-    const retrieved = try tc.catalog.getColumnStats("sparse_table", "nullable_col");
-    try std.testing.expect(retrieved != null);
-    defer if (retrieved) |r| r.deinit(allocator);
-
-    try std.testing.expectEqual(@as(u64, 0), retrieved.?.distinct_count);
-    try std.testing.expectEqual(@as(f64, 1.0), retrieved.?.null_fraction);
+test "the statistics of a table and of its columns stand each for itself" {
+    const gpa = std.testing.allocator;
+    var tc = try TestCatalog.setup(gpa);
+    defer tc.teardown(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all = &tc.catalog;
+
+    try std.testing.expectEqual(null, try all.getTableStats("orders"));
+    try std.testing.expectEqual(null, try all.getColumnStats(arena, "orders", "id"));
+    const old: TableStats = .{ .row_count = 5, .last_analyze_time = 1 };
+    const table: TableStats = .{ .row_count = 1000, .last_analyze_time = 2, .page_count = 9 };
+    try all.createTableStats("orders", old);
+    try all.createTableStats("orders", table);
+    try all.createColumnStats("orders", "id", &.{ .distinct = 7 });
+    const id: ColumnStats = .{ .distinct = -1, .width = 4, .bounds = &.{.{ .integer = 1 }} };
+    try all.createColumnStats("orders", "id", &id);
+    const long_name = &@as([255]u8, @splat('b'));
+    const long: ColumnStats = .{ .null_fraction = 1 };
+    try all.createColumnStats("orders", long_name, &long);
+
+    try std.testing.expectEqual(table, (try all.getTableStats("orders")).?);
+    try std.testing.expectEqualDeep(id, (try all.getColumnStats(arena, "orders", "id")).?);
+    try std.testing.expectEqualDeep(long, (try all.getColumnStats(arena, "orders", long_name)).?);
+
+    try all.dropColumnStats("orders", "id");
+    try all.dropColumnStats("orders", "id");
+    try std.testing.expectEqual(null, try all.getColumnStats(arena, "orders", "id"));
+    try std.testing.expectEqual(table, (try all.getTableStats("orders")).?);
+    try all.dropTableStats("orders");
+    try all.dropTableStats("orders");
+    try std.testing.expectEqual(null, try all.getTableStats("orders"));
+    try std.testing.expect(try all.getColumnStats(arena, "orders", long_name) != null);
 }
 
 test "IndexInfo with included columns" {

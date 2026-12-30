@@ -2791,8 +2791,9 @@ ANALYZE [(option, ...)] [table_name [(column_name, ...)], ...];
 CLUSTER [table_name [USING index_name]];
 ```
 
-`ANALYZE`, and `VACUUM ANALYZE`, count the values of the columns, from which the planner takes the order of the joins.
-Otherwise VACUUM and CLUSTER only check the names: the space of deleted rows is used again without them, and an index
+`ANALYZE`, and `VACUUM ANALYZE`, look at 30,000 rows of each table, and say in `pg_stats` what is in its columns: the
+share of NULL, how many different values there are, the common ones, and how the others are spread. See the
+[Operations Guide](OPERATIONS_GUIDE.md#analyze). Otherwise VACUUM and CLUSTER only check the names: the space of deleted rows is used again without them, and an index
 does not order the rows of its table. VACUUM cannot run in a transaction, as in PostgreSQL.
 
 ---
@@ -3547,6 +3548,7 @@ sees its own changes there.
 | `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
 | `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
+| `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-and-cluster) has found out. The columns that count reads and writes are NULL |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
 Others, such as `pg_inherits` and `pg_publication`, are there and have no rows. The number of a table comes from its

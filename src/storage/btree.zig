@@ -238,6 +238,37 @@ pub const BTree = struct {
         return ids.toOwnedSlice(gpa);
     }
 
+    /// The leaves in the order of their keys. Reads the pages above them, and the first leaf: in a
+    /// damaged tree one of the others can be another kind of page, which `Cursor.seekLeaf` refuses.
+    pub fn listLeaves(self: *BTree, gpa: std.mem.Allocator) ![]const u32 {
+        var level: std.ArrayList(u32) = .empty;
+        defer level.deinit(gpa);
+        try level.append(gpa, self.root_page_id);
+        for (0..DEPTH_MAX) |_| {
+            var next: std.ArrayList(u32) = .empty;
+            defer next.deinit(gpa);
+            for (level.items, 0..) |id, i| {
+                const page = try self.pages.view(id);
+                defer self.pages.release(page);
+                const header = try page.header();
+                if (header.page_type == .leaf and i == 0) return level.toOwnedSlice(gpa);
+                if (header.page_type != .internal) return BTreeError.PageCorrupt;
+                for (0..@as(usize, header.cell_count) + 1) |index| {
+                    const child = getChildAtIndex(
+                        page.data,
+                        self.pages.page_size,
+                        header.cell_count,
+                        @intCast(index),
+                    );
+                    try next.append(gpa, child);
+                }
+                if (next.items.len > self.pages.pageCount()) return BTreeError.PageCorrupt;
+            }
+            std.mem.swap(std.ArrayList(u32), &level, &next);
+        }
+        return BTreeError.PageCorrupt;
+    }
+
     // ── Point Lookup ────────────────────────
 
     /// Look up a key and return its value. Caller must free the returned slice.
@@ -1053,6 +1084,12 @@ pub const Cursor = struct {
             }
         }
         return BTreeError.PageCorrupt;
+    }
+
+    /// Position the cursor at the first key of a leaf, or behind it if it has none.
+    pub fn seekLeaf(self: *Cursor, leaf: u32) !void {
+        self.leaf_offset = 0;
+        return self.moveForward(leaf, 0);
     }
 
     /// Position the cursor at the last (largest) key in the tree.
@@ -4380,6 +4417,42 @@ test "BTree: a damaged tree that leads back to itself ends in an error" {
     try std.testing.expectError(error.PageCorrupt, tree.delete(&key));
     try std.testing.expectError(error.PageCorrupt, cursor.seek(&key));
     try std.testing.expectError(error.PageCorrupt, cursor.seekLast());
+    const leaves = try tree.listLeaves(allocator);
+    defer allocator.free(leaves);
+    try std.testing.expectEqual(tree.root_page_id, leaves[leaves.len - 1]);
+    try std.testing.expectError(error.InvalidNodeType, cursor.seekLeaf(tree.root_page_id));
+}
+
+test "the leaves of a tree, each read by itself" {
+    const gpa = std.testing.allocator;
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+    for ([_]usize{ 0, 3, 3000 }) |count| {
+        for (0..count) |i| {
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key, i, .big);
+            tree.insert(&key, "a value") catch |err| if (err != error.DuplicateKey) return err;
+        }
+        const leaves = try tree.listLeaves(gpa);
+        defer gpa.free(leaves);
+        try std.testing.expectEqual(count > 100, leaves.len > 100);
+
+        var cursor: Cursor = .init(gpa, &tree);
+        defer cursor.deinit();
+        var seen: usize = 0;
+        for (leaves) |leaf| {
+            try cursor.seekLeaf(leaf);
+            while (cursor.valid and cursor.page_id == leaf) : (seen += 1) {
+                const entry = (try cursor.next()).?;
+                defer gpa.free(entry.key);
+                defer gpa.free(entry.value);
+                try std.testing.expectEqual(seen, std.mem.readInt(u64, entry.key[0..8], .big));
+            }
+        }
+        try std.testing.expectEqual(count, seen);
+    }
 }
 
 test "BTree cursor passes over leaves without rows" {

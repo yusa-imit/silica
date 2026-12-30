@@ -59,10 +59,13 @@ test "ANALYZE of texts that are longer than an article" {
         "ANALYZE",
     });
     defer session.deinit();
-    const stats = (try session.db.catalog.getColumnStats("t", "a")).?;
-    defer stats.deinit(allocator);
-    try std.testing.expectEqual(30, stats.distinct_count);
-    for (stats.histogram_buckets) |bucket| try std.testing.expect(bucket.upper.len <= 1024);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const stats = (try session.db.catalog.getColumnStats(arena.allocator(), "t", "a")).?;
+    // Each row has another one, as far as anybody can say without a look at them.
+    try std.testing.expectEqual(-1, stats.distinct);
+    try std.testing.expectEqual(70_005, stats.width);
+    try std.testing.expectEqual(0, stats.bounds.len);
 }
 
 test "elements of a GIN index that are longer than a page" {

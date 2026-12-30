@@ -14,6 +14,7 @@ const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
+const ColumnStats = @import("stats.zig").ColumnStats;
 const Domain = @import("domain.zig").Domain;
 const default_privilege = @import("default_privilege.zig");
 const engine = @import("engine.zig");
@@ -21,9 +22,11 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
+const IndexInfo = catalog.IndexInfo;
 const Network = @import("network.zig").Network;
 const path_text = @import("path_text.zig");
 const Shown = path_text.Shown;
+const policy = @import("policy.zig");
 const privilege = @import("privilege.zig");
 const range = @import("range.zig");
 const role_mod = @import("role.zig");
@@ -91,6 +94,8 @@ const Rows = struct {
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
             .pg_stat_activity => try self.addSessions(),
+            .pg_stat_all_tables => try self.addTableStatistics(),
+            .pg_stats => try self.addColumnStatistics(),
             .pg_timezone_abbrevs, .pg_timezone_names => try self.addTimeZones(id),
             .pg_tablespace => {
                 for ([_][]const u8{ "pg_default", "pg_global" }, 1663..) |name, number| {
@@ -222,6 +227,7 @@ const Rows = struct {
             .table => try self.addTableClass(relation),
             .index => |index| try self.add(.pg_class, .{
                 .oid = relation.number,
+                .reltuples = try self.entryCount(index.table.name, index.info),
                 .relname = relation.own,
                 .relnamespace = relation.schema,
                 .relowner = try self.ownerOf(.table, index.table.name),
@@ -311,6 +317,13 @@ const Rows = struct {
         return if (relation.schema == own_schema) "t" else "p";
     }
 
+    /// Of an index, or -1 if nobody knows.
+    fn entryCount(self: *const Rows, table: []const u8, index: *const IndexInfo) !f64 {
+        if (index.condition.len > 0 or index.index_type == .gin) return -1;
+        const found = try self.snapshot.catalog.getTableStats(table) orelse return -1;
+        return @floatFromInt(found.row_count);
+    }
+
     fn addTableClass(self: *Rows, relation: *const Relation) !void {
         const table = relation.kind.table;
         const statistics = try self.snapshot.catalog.getTableStats(table.name);
@@ -330,6 +343,7 @@ const Rows = struct {
             .relam = heap,
             .relfilenode = table.data_root_page_id,
             .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
+            .relpages = if (statistics) |found| found.page_count else 0,
             .relkind = if (table.isView()) "m" else "r",
             .relpersistence = self.persistenceOf(relation),
             .relreplident = "d",
@@ -1334,6 +1348,91 @@ const Rows = struct {
 
     fn shownText(self: *Rows, sql: ?[]const u8) Allocator.Error!?[]const u8 {
         return try path_text.of(self.snapshot, self.arena, sql orelse return null, .expression);
+    }
+
+    // ── What ANALYZE has found out ──
+
+    /// Nothing here counts what is read and written.
+    fn addTableStatistics(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table and relation.kind != .system) continue;
+            if (relation.kind == .system and relation.kind.system.isView()) continue;
+            const found = if (relation.kind == .system) null else found: {
+                break :found try self.snapshot.catalog.getTableStats(relation.kind.table.name);
+            };
+            const time = if (found) |facts| facts.last_analyze_time else null;
+            try self.add(.pg_stat_all_tables, .{
+                .relid = relation.number,
+                .schemaname = self.snapshot.schemas.get(relation.schema).?,
+                .relname = relation.own,
+                .n_live_tup = if (found) |facts| facts.row_count else null,
+                // A change takes the place of the old row.
+                .n_dead_tup = 0,
+                .last_analyze = if (time) |micros| Value{ .timestamptz = micros } else null,
+            });
+        }
+    }
+
+    fn addColumnStatistics(self: *Rows) !void {
+        const db = self.snapshot.db;
+        const asker = try access.Asker.ofRole(db, db.catalog.user.current);
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table) continue;
+            const table = relation.kind.table;
+            // The values could be of rows that a policy hides from the user.
+            if (try policy.hidesRows(db, table.name)) continue;
+            for (table.columns) |*column| {
+                if (asker) |role| {
+                    const names = [_][]const u8{column.name};
+                    if (!try role.hasColumns(db, self.arena, table.name, &names, .select)) continue;
+                }
+                const facts = try self.snapshot.catalog.getColumnStats(
+                    self.arena,
+                    table.name,
+                    column.name,
+                ) orelse continue;
+                try self.addColumnFacts(relation, column.name, &facts);
+            }
+        }
+    }
+
+    fn addColumnFacts(
+        self: *Rows,
+        relation: *const Relation,
+        column: []const u8,
+        facts: *const ColumnStats,
+    ) !void {
+        const fractions = try self.arena.alloc(f64, facts.common_fractions.len);
+        for (fractions, facts.common_fractions) |*to, fraction| to.* = shortReal(fraction);
+        try self.add(.pg_stats, .{
+            .schemaname = self.snapshot.schemas.get(relation.schema).?,
+            .tablename = relation.own,
+            .attname = column,
+            .inherited = false,
+            .null_frac = shortReal(facts.null_fraction),
+            .avg_width = facts.width,
+            .n_distinct = shortReal(facts.distinct),
+            .most_common_vals = try self.arrayText(facts.common_values),
+            .most_common_freqs = if (fractions.len > 0) fractions else null,
+            .histogram_bounds = try self.arrayText(facts.bounds),
+            .correlation = if (facts.correlation) |found| shortReal(found) else null,
+        });
+    }
+
+    fn shortReal(value: f64) f64 {
+        return cast.ofShortReal(@floatCast(value));
+    }
+
+    /// Null if there are none.
+    fn arrayText(self: *Rows, values: []const Value) !?[]const u8 {
+        if (values.len == 0) return null;
+        const elements = try self.arena.dupe(Value, values);
+        // It is no array of several dimensions if the values are arrays.
+        for (elements) |*element| if (element.* == .array) {
+            const text = try cast.asText(self.arena, element.*);
+            element.* = .{ .text = text };
+        };
+        return try cast.asText(self.arena, .{ .array = elements });
     }
 
     // ── Roles ──

@@ -32,6 +32,8 @@ pub const Table = struct {
             .pg_roles,
             .pg_settings,
             .pg_stat_activity,
+            .pg_stat_all_tables,
+            .pg_stats,
             .pg_timezone_abbrevs,
             .pg_timezone_names,
             => true,
@@ -187,6 +189,8 @@ pub const Id = enum {
     pg_roles,
     pg_settings,
     pg_stat_activity,
+    pg_stat_all_tables,
+    pg_stats,
     pg_timezone_abbrevs,
     pg_timezone_names,
 };
@@ -480,6 +484,21 @@ pub const tables = [_]Table{
         \\backend_start timestamptz?, xact_start timestamptz?, query_start timestamptz?,
         \\state_change timestamptz?, wait_event_type text?, wait_event text?, state text?,
         \\backend_xid oid?, backend_xmin oid?, query_id int8?, query text?, backend_type text?
+    ),
+    .of(.pg_stat_all_tables, 12142,
+        \\relid oid?, schemaname name?, relname name?, seq_scan int8?, last_seq_scan timestamptz?,
+        \\seq_tup_read int8?, idx_scan int8?, last_idx_scan timestamptz?, idx_tup_fetch int8?,
+        \\n_tup_ins int8?, n_tup_upd int8?, n_tup_del int8?, n_tup_hot_upd int8?,
+        \\n_tup_newpage_upd int8?, n_live_tup int8?, n_dead_tup int8?, n_mod_since_analyze int8?,
+        \\n_ins_since_vacuum int8?, last_vacuum timestamptz?, last_autovacuum timestamptz?,
+        \\last_analyze timestamptz?, last_autoanalyze timestamptz?, vacuum_count int8?,
+        \\autovacuum_count int8?, analyze_count int8?, autoanalyze_count int8?
+    ),
+    .of(.pg_stats, 12053,
+        \\schemaname name?, tablename name?, attname name?, inherited bool?, null_frac float4?,
+        \\avg_width int4?, n_distinct float4?, most_common_vals text?, most_common_freqs float4[]?,
+        \\histogram_bounds text?, correlation float4?, most_common_elems text?,
+        \\most_common_elem_freqs float4[]?, elem_count_histogram float4[]?
     ),
     .of(.pg_timezone_abbrevs, 12122,
         \\abbrev text?, utc_offset interval?, is_dst bool?

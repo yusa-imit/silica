@@ -640,7 +640,7 @@ test findColumn {
 ///   blob: [len: u32][bytes...]
 ///   boolean: 1 byte (0 or 1)
 ///   null: 0 bytes (tag only)
-fn serializedValueSize(v: Value) usize {
+pub fn serializedValueSize(v: Value) usize {
     var s: usize = 1; // type tag
     switch (v) {
         .integer => s += 8,
@@ -1096,7 +1096,7 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
 }
 
 /// The values of a stored row, with NULL for those that are not `needed`. Null needs all.
-fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const bool) ![]Value {
+pub fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const bool) ![]Value {
     if (data.len < 2) return error.InvalidRowData;
     var pos: usize = 0;
 

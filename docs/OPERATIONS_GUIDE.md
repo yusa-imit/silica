@@ -719,122 +719,55 @@ done
 
 ### VACUUM
 
-**Purpose:**
-- Reclaim dead tuple space (from UPDATEs, DELETEs)
-- Update table statistics for query planner
-- Prevent transaction ID wraparound
+Silica needs no VACUUM: a change takes the place of the old row, so there are no dead rows, and the pages of
+deleted rows are used again. `VACUUM` is there for the scripts of PostgreSQL. `VACUUM ANALYZE` does what ANALYZE does.
 
-**Usage:**
-
-```sql
--- VACUUM all tables (cannot run inside transaction)
-VACUUM;
-
--- VACUUM specific table
-VACUUM users;
-
--- VACUUM with ANALYZE (update statistics)
-VACUUM ANALYZE users;
-
--- Auto-vacuum (background process)
--- Configured in silica.conf:
-autovacuum = on
-autovacuum_naptime = 1min
-autovacuum_vacuum_threshold = 50
-autovacuum_vacuum_scale_factor = 0.2
-```
-
-**When to run VACUUM:**
-
-- After bulk DELETE or UPDATE operations
-- When query performance degrades
-- Automatically via auto-vacuum (recommended)
-
-**Monitoring:**
-
-```sql
--- Check dead tuple ratio
-SELECT
-    schemaname,
-    relname,
-    n_live_tup AS live_tuples,
-    n_dead_tup AS dead_tuples,
-    ROUND(100.0 * n_dead_tup / NULLIF(n_live_tup + n_dead_tup, 0), 2) AS dead_ratio
-FROM pg_stat_user_tables
-WHERE n_dead_tup > 0
-ORDER BY dead_ratio DESC;
-```
+The file does not get smaller after a DELETE of many rows. To make it small, write a new one with
+[pg_dump](#pg_dump-a-backup-of-a-running-server) or `.dump`.
 
 ### ANALYZE
 
-**Purpose:**
-- Collect table statistics (row count, data distribution)
-- Improve query planner decisions (index selection, join order)
-
-**Usage:**
+`ANALYZE` says what is in the columns: how many different values there are, which ones are common, and how the others
+are spread. It looks at 30,000 rows of a table, chosen by chance, so it takes about as long for a very large table as
+for one of 30,000 leaves. Nothing starts it by itself.
 
 ```sql
--- ANALYZE all tables
+-- All tables, or one of them
 ANALYZE;
-
--- ANALYZE specific table
 ANALYZE orders;
 
--- ANALYZE specific column
-ANALYZE orders(user_id);
+-- What it has found out
+SELECT attname, null_frac, n_distinct, most_common_vals, most_common_freqs
+FROM pg_stats
+WHERE tablename = 'orders';
+
+-- How many rows each table had, and when that was
+SELECT relname, n_live_tup, last_analyze FROM pg_stat_user_tables ORDER BY n_live_tup DESC NULLS LAST;
 ```
 
-**When to run ANALYZE:**
+These are the numbers that PostgreSQL has, except that `most_common_elems` and the columns beside it are NULL. So are
+the columns of `pg_stat_user_tables` and `pg_stat_user_indexes` that count what is read and written, because
+nothing counts that. A query for indexes with `idx_scan = 0` gives no rows, whether they are used or not.
 
-- After bulk data loads (INSERT, COPY)
-- After creating new indexes
-- When query plans look incorrect (EXPLAIN)
-- Automatically via auto-analyze (recommended)
-
-**Configuration:**
-
-```ini
-autovacuum_analyze_threshold = 50
-autovacuum_analyze_scale_factor = 0.1
-```
+A query finds out by itself how many rows an index has for a condition, so ANALYZE is not needed for that.
 
 ### REINDEX
 
-**Purpose:**
-- Rebuild corrupted indexes
-- Compact bloated indexes
-- Improve index performance
-
-**Usage:**
+`REINDEX` builds an index again from the rows of its table. That repairs a damaged index, and makes one smaller
+that has lost many rows.
 
 ```sql
--- REINDEX specific index
-REINDEX INDEX idx_users_age;
+REINDEX INDEX orders_user_id_idx;
+REINDEX TABLE orders;
+REINDEX DATABASE;
 
--- REINDEX all indexes on a table
-REINDEX TABLE users;
-
--- REINDEX all indexes in database
-REINDEX DATABASE mydb;
-```
-
-**When to run REINDEX:**
-
-- After heavy UPDATE/DELETE workload (index bloat)
-- After index corruption detected
-- During low-traffic maintenance windows
-
-**Monitoring index bloat:**
-
-```sql
-SELECT
-    indexname,
-    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
-    idx_scan AS scans,
-    idx_tup_read AS tuples_read
+-- The largest indexes
+SELECT relname, indexrelname, pg_size_pretty(pg_relation_size(indexrelid)) AS size
 FROM pg_stat_user_indexes
 ORDER BY pg_relation_size(indexrelid) DESC;
 ```
+
+`REINDEX TABLE` and `REINDEX DATABASE` go on after an index that they cannot build, and end with its error.
 
 ---
 

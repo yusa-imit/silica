@@ -123,8 +123,8 @@ pub const SelectivityEstimator = struct {
         if (column_stats_map) |stats_map| {
             if (stats_map.get(col_name)) |col_stats| {
                 // If we have distinct count, use 1 / distinct_count
-                if (col_stats.distinct_count > 0) {
-                    const selectivity = 1.0 / @as(f64, @floatFromInt(col_stats.distinct_count));
+                if (col_stats.distinct > 0) {
+                    const selectivity = 1.0 / col_stats.distinct;
                     return @max(selectivity, MIN_SELECTIVITY);
                 }
             }
@@ -324,12 +324,10 @@ test "SelectivityEstimator: equality with distinct count" {
     defer stats_map.deinit();
 
     const col_stats = ColumnStats{
-        .distinct_count = 100,
+        .distinct = 100,
         .null_fraction = 0.0,
-        .avg_width = 4.0,
+        .width = 4,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
     try stats_map.put("age", col_stats);
 
@@ -354,12 +352,10 @@ test "SelectivityEstimator: IS NULL with null_fraction" {
     defer stats_map.deinit();
 
     const col_stats = ColumnStats{
-        .distinct_count = 100,
+        .distinct = 100,
         .null_fraction = 0.15, // 15% NULL
-        .avg_width = 4.0,
+        .width = 4,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
     try stats_map.put("email", col_stats);
 
@@ -378,12 +374,10 @@ test "SelectivityEstimator: IS NOT NULL with null_fraction" {
     defer stats_map.deinit();
 
     const col_stats = ColumnStats{
-        .distinct_count = 100,
+        .distinct = 100,
         .null_fraction = 0.15,
-        .avg_width = 4.0,
+        .width = 4,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
     try stats_map.put("email", col_stats);
 
@@ -846,15 +840,12 @@ test "SelectivityEstimator: IS NULL with zero null_fraction" {
     var stats_map = std.StringHashMap(ColumnStats).init(allocator);
     defer stats_map.deinit();
 
-    var col_stats = ColumnStats{
-        .distinct_count = 1000,
+    const col_stats = ColumnStats{
+        .distinct = 1000,
         .null_fraction = 0.0,
-        .avg_width = 8,
+        .width = 8,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
-    defer col_stats.deinit(allocator);
 
     try stats_map.put("id", col_stats);
 
@@ -874,15 +865,12 @@ test "SelectivityEstimator: IS NOT NULL with 100% null_fraction" {
     var stats_map = std.StringHashMap(ColumnStats).init(allocator);
     defer stats_map.deinit();
 
-    var col_stats = ColumnStats{
-        .distinct_count = 0,
+    const col_stats = ColumnStats{
+        .distinct = 0,
         .null_fraction = 1.0,
-        .avg_width = 0,
+        .width = 0,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
-    defer col_stats.deinit(allocator);
 
     try stats_map.put("optional_field", col_stats);
 
@@ -902,15 +890,12 @@ test "SelectivityEstimator: equality with distinct_count = 1" {
     var stats_map = std.StringHashMap(ColumnStats).init(allocator);
     defer stats_map.deinit();
 
-    var col_stats = ColumnStats{
-        .distinct_count = 1,
+    const col_stats = ColumnStats{
+        .distinct = 1,
         .null_fraction = 0.0,
-        .avg_width = 4,
+        .width = 4,
         .correlation = 0.0,
-        .most_common_values = &[_]stats_mod.MostCommonValue{},
-        .histogram_buckets = &[_]stats_mod.HistogramBucket{},
     };
-    defer col_stats.deinit(allocator);
 
     try stats_map.put("constant_col", col_stats);
 
