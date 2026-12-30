@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     // How much memory it takes to compile the engine once. `zig build` does not begin more of these
     // programs at a time than there is memory for. Four at once end a machine with 16 GB.
-    const engine_rss: usize = if (optimize == .debug) 0 else 6 << 30;
+    const engine_rss: usize = if (optimize == .debug) 0 else 7 << 30;
 
     // Sailor dependency
     const sailor_dep = b.dependency("sailor", .{
