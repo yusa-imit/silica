@@ -556,9 +556,7 @@ pub const Server = struct {
         };
         defer session.close();
         self.authenticate(&entry, &stream_reader.interface, &startup, &session) catch |err| {
-            if (err == error.Refused) return; // It has been told, and the log too.
-            log.warn("Startup handshake failed: {any}", .{readCause(stream_reader, err)});
-            return;
+            return self.sayWhy(client, &session, readCause(stream_reader, err));
         };
         client_reader.endLogin();
         self.clients.giveKey(&entry, session.advisory_locks.number);
@@ -569,8 +567,7 @@ pub const Server = struct {
         const seen = &session.advisory_locks.activity;
         seen.setClient(self.io, startup.user, client.socket.address);
         self.greet(client, &startup, &session, entry.key) catch |err| {
-            log.warn("Startup handshake failed: {any}", .{err});
-            return;
+            return self.sayWhy(client, &session, err);
         };
 
         // Create a connection handler with authenticated user
@@ -606,6 +603,37 @@ pub const Server = struct {
         response.clearRetainingCapacity();
     }
 
+    /// The connection ends before the first statement. A client that hears nothing takes it for a
+    /// broken network.
+    fn sayWhy(self: *Self, stream: net.Stream, session: *const Database, err: anyerror) void {
+        if (err == error.Refused) return; // It has been told, and the log too.
+        log.warn("Startup handshake failed: {any}", .{err});
+        const cause = session.detail.failure(err);
+        // This one makes clients that know more servers try the next.
+        const sqlstate = if (err == error.NotLeader) "57P03" else cause.sqlstate;
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        connection_mod.writeFatal(&write_buf.writer, sqlstate, cause.message) catch return;
+        self.flushResponse(stream, &write_buf) catch return;
+    }
+
+    /// Tells the client all it has to know before the first statement. If this server does not lead
+    /// its group any more since this began, the client gets a session that reads: it has not heard
+    /// yet that it could write.
+    fn greet(
+        self: *Self,
+        stream: net.Stream,
+        startup: *const wire.Startup,
+        session: *Database,
+        key: wire.BackendKeyData,
+    ) !void {
+        self.tellSettings(stream, startup, session, key) catch |err| {
+            if (err != error.NotLeader) return err;
+            session.pages.expects_newest = false;
+            return self.tellSettings(stream, startup, session, key);
+        };
+    }
+
     /// Takes the settings that a client asks for, and tells it what they are. Drivers have to know
     /// some of them to read and write values. Without `standard_conforming_strings`, libpq doubles
     /// each backslash in a text that it puts into a statement.
@@ -615,7 +643,7 @@ pub const Server = struct {
     /// PostgreSQL ends the connection if there is no such setting or value. Here only an unknown
     /// time zone does that, because all times would be wrong in another one. Other settings stay as
     /// they are.
-    fn greet(
+    fn tellSettings(
         self: *Self,
         stream: net.Stream,
         startup: *const wire.Startup,
@@ -664,7 +692,7 @@ pub const Server = struct {
             if (err == error.OutOfMemory) return err;
             if (std.ascii.eqlIgnoreCase(name, "TimeZone")) {
                 try self.refuseTimeZone(stream, value, write_buf);
-                return error.UnknownTimeZone;
+                return error.Refused;
             }
             log.info("{s} stays as it is: {t}", .{ name, err });
         };
@@ -1287,4 +1315,92 @@ test "Server.shutdown - stress test with rapid connections" {
     try std.testing.expect(finished);
     try std.testing.expectEqual(@as(usize, 0), server.active_connections.load(.acquire));
     try std.testing.expect(!server.running);
+}
+
+/// A server of a group that loses the lead when a session first asks whether it still has it, or
+/// that never finds out.
+const LostLead = struct {
+    leads_still: std.atomic.Value(bool) = .init(true),
+    never_knows: bool,
+
+    const Quorum = silica.quorum.Quorum;
+    const Transaction = @import("strata").store.Transaction;
+
+    fn quorum(self: *LostLead) Quorum {
+        return .{ .context = self, .vtable = &.{
+            .leads = leads,
+            .awaitNewest = awaitNewest,
+            .begin = begin,
+            .commit = commit,
+        } };
+    }
+
+    fn leads(context: *anyopaque) bool {
+        const self: *LostLead = @ptrCast(@alignCast(context));
+        return self.leads_still.load(.acquire);
+    }
+
+    fn awaitNewest(context: *anyopaque) Quorum.Error!void {
+        const self: *LostLead = @ptrCast(@alignCast(context));
+        if (!self.never_knows) self.leads_still.store(false, .release);
+        return error.NotLeader;
+    }
+
+    fn begin(_: *anyopaque) Quorum.Error!u64 {
+        return error.NotLeader;
+    }
+
+    fn commit(_: *anyopaque, _: *Transaction, _: u64) Quorum.Error!Quorum.Outcome {
+        return error.NotLeader;
+    }
+};
+
+test "a client that comes while the server loses the lead gets a session, or hears why not" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+    const path = try std.fs.path.join(allocator, &.{ dir_path, "test.db" });
+    defer allocator.free(path);
+    var server = try Server.init(io, allocator, .{ .database_path = path, .port = 0 });
+    defer server.deinit();
+
+    for ([_]bool{ false, true }) |never_knows| {
+        var group: LostLead = .{ .never_knows = never_knows };
+        server.database.storage.quorum = group.quorum();
+        defer server.database.storage.quorum = null;
+        const client = try server.listener.socket.address.connect(io, .{ .mode = .stream });
+        const accepted = try server.listener.accept(io);
+        _ = server.active_connections.fetchAdd(1, .acquire);
+        var serving = try io.concurrent(Server.handleConnection, .{ &server, accepted });
+        defer serving.await(io);
+        defer client.close(io);
+
+        const settings = "user\x00silica\x00\x00";
+        var writer = client.writer(io, &.{});
+        try writer.interface.writeInt(u32, 8 + settings.len, .big);
+        try writer.interface.writeInt(u32, wire.version_3_0, .big);
+        try writer.interface.writeAll(settings);
+        var buffer: [1024]u8 = undefined;
+        var reader = client.reader(io, &buffer);
+        var is_standby = false;
+        while (true) {
+            const kind = try reader.interface.takeByte();
+            const len = try reader.interface.takeInt(u32, .big);
+            const text = try reader.interface.take(len - 4);
+            if (std.mem.eql(u8, text, "in_hot_standby\x00on\x00")) is_standby = true;
+            if (kind == 'E') {
+                try std.testing.expect(never_knows);
+                try std.testing.expect(std.mem.find(u8, text, "C57P03\x00") != null);
+                try std.testing.expect(std.mem.startsWith(u8, text, "SFATAL\x00"));
+                break;
+            }
+            if (kind != 'Z') continue;
+            try std.testing.expect(!never_knows);
+            try std.testing.expect(is_standby);
+            break;
+        }
+    }
 }

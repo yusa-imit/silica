@@ -17,6 +17,7 @@ const patience_ms = cluster_mod.patience_ms;
 
 const accounts_count = 20;
 const balance_first = 100;
+const bulk_count = 3000;
 
 /// It can run more than once, as everything that goes through `Worker.insist`.
 const schema =
@@ -27,6 +28,9 @@ const schema =
     \\CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, balance BIGINT);
     \\CREATE INDEX IF NOT EXISTS account_balance ON account (balance);
     \\CREATE TABLE IF NOT EXISTS big (id INTEGER PRIMARY KEY, filler TEXT);
+    \\CREATE TABLE IF NOT EXISTS bulk (id INTEGER PRIMARY KEY, filler TEXT, n INTEGER);
+    \\INSERT INTO bulk SELECT g, repeat(md5(g::text), 30), 0 FROM generate_series(1, 3000) g
+    \\    ON CONFLICT DO NOTHING;
 ;
 
 /// What came of a query.
@@ -365,6 +369,43 @@ pub const Work = struct {
         }
     }
 
+    /// Changes more in one transaction than one record of the log can have. All servers have all of
+    /// it or nothing.
+    fn load(self: *Work, worker: *Worker) !void {
+        _ = self;
+        const cluster = worker.cluster;
+        var turn: u32 = 0;
+        while (worker.goesOn()) : (turn += 1) {
+            _ = try worker.run(
+                "UPDATE bulk SET n = n + 1, filler = repeat(md5((id * (n + 1))::text), 30)",
+            );
+            const query = "SELECT count(*), min(n), max(n) FROM bulk";
+            const outcome = try worker.run(query);
+            if (outcome == .done) try checkBulk(&outcome.done);
+            const node = &cluster.nodes[turn % nodes_count];
+            const timeout_ms = cluster.reply_timeout_ms;
+            var client = Client.open(cluster.gpa, cluster.io, node.port, timeout_ms) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                continue;
+            };
+            defer client.close();
+            const reply = client.ask(worker.arena_state.allocator(), query) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                continue;
+            };
+            if (reply.failure == null) try checkBulk(&reply);
+            // Not so often that the others hardly get to do anything
+            try cluster.io.sleep(.fromMilliseconds(200), .awake);
+        }
+    }
+
+    fn checkBulk(reply: *const Reply) !void {
+        const rows_count = try reply.number(0, 0);
+        if (rows_count == 0) return; // A server that has just come does not have them yet.
+        if (rows_count != bulk_count) return error.HalfDone;
+        if (try reply.number(0, 1) != try reply.number(0, 2)) return error.HalfDone;
+    }
+
     /// Tables come and go, and their pages are used again.
     fn define(self: *Work, worker: *Worker) !void {
         _ = self;
@@ -485,7 +526,7 @@ const Task = *const fn (*Work, *Worker) anyerror!void;
 pub const tasks_all = [_]Task{
     Work.count, Work.count, Work.pair,   Work.pair, Work.read,
     Work.count, Work.move,  Work.push,   Work.take, Work.take,
-    Work.read,  Work.move,  Work.define,
+    Work.read,  Work.move,  Work.define, Work.load,
 };
 
 pub fn runTask(task: Task, work: *Work, number: usize) anyerror!void {
@@ -500,7 +541,7 @@ pub fn runTask(task: Task, work: *Work, number: usize) anyerror!void {
     };
 }
 
-const tables = [_][]const u8{ "counter", "list", "queue", "account", "big" };
+const tables = [_][]const u8{ "counter", "list", "queue", "account", "big", "bulk" };
 
 /// All rows of a server, the same text for the same rows.
 pub fn describe(cluster: *Cluster, arena: Allocator, node: *const Node) ![]const u8 {

@@ -424,8 +424,6 @@ pub const EngineError = error{
     NotLeader,
     /// Another server has come to lead, and nobody here knows whether it has this commit.
     CommitUnknown,
-    /// The transaction has changed more than the log of a group takes at once.
-    TransactionTooLarge,
     /// SET, SHOW or RESET of a setting that does not exist.
     UnknownParameter,
     /// SET of a name with a dot whose parts are no names.
@@ -610,7 +608,6 @@ fn storageError(err: anyerror) EngineError {
         error.NotLeader => EngineError.NotLeader,
         error.CommitLost => EngineError.SerializationFailure,
         error.CommitUnknown => EngineError.CommitUnknown,
-        error.TransactionTooLarge => EngineError.TransactionTooLarge,
         else => EngineError.StorageError,
     };
 }
