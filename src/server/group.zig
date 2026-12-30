@@ -27,8 +27,13 @@
 //! If another server comes to lead in between, and has something else at that place in the log, the
 //! transaction is rolled back, and the client is told that it has to be repeated.
 //!
+//! What has changed too much for one record goes into the log in parts, and is committed with the
+//! last one. Until then the servers keep the parts in files (`parts.zig`). Those that do not lead
+//! also make the changes at once, in a transaction that stays open, so that nobody has to wait
+//! long for them at the last part.
+//!
 //! Allocation: `raft-log-size` for the log, which is in memory too, and each commit once more while
-//! it is on its way.
+//! it is on its way, or a part of it.
 
 const std = @import("std");
 const silica = @import("silica");
@@ -36,6 +41,7 @@ const strata = @import("strata");
 const synod = @import("synod");
 const synod_strata = @import("synod_strata");
 const listener_mod = @import("listener.zig");
+const parts_mod = @import("parts.zig");
 const servers_mod = @import("servers.zig");
 
 const Allocator = std.mem.Allocator;
@@ -45,7 +51,9 @@ const Io = std.Io;
 const Leadership = synod.host.Leadership;
 const Node = synod.group.Node;
 const Nodes = synod.group.Nodes;
+const Part = parts_mod.Head;
 const Pages = silica.pages.Pages;
+const Parts = parts_mod.Parts;
 const Position = synod.host.Position;
 const Quorum = silica.quorum.Quorum;
 const StateMachine = synod.interfaces.StateMachine;
@@ -77,7 +85,7 @@ pub const Options = struct {
 
     pub const log_bytes_min = 16 << 20;
 
-    /// How much one transaction can change. The log has to hold several.
+    /// The log has to hold several. A transaction that has changed more goes there in parts.
     pub fn recordLenMax(self: *const Options) u32 {
         return self.log_bytes_max / 8 - gather_len_max - 2 * limits.entry_bytes_max;
     }
@@ -91,6 +99,9 @@ const limits: synod.types.Message.Limits = .{
     .entry_bytes_max = 128 * 1024,
     .snapshot_bytes_max = synod.host.snapshot_bytes,
 };
+
+/// So that the others go on hearing the leader while they take one.
+const part_len_max = 4 << 20;
 
 const entries_max = 1 << 17;
 const ticks_per_timeout = 20;
@@ -140,6 +151,8 @@ pub const Group = struct {
     /// The log or the database has failed, so the server has to end.
     failure: std.atomic.Value(bool) = .init(false),
 
+    /// Held during `sync`, which the host and `tidyUp` call.
+    syncing: Io.Mutex = .init,
     /// Of everything below. Never held while anybody waits, for the store or for another server.
     mutex: Io.Mutex = .init,
     servers: synod.group.Group,
@@ -154,12 +167,20 @@ pub const Group = struct {
     /// transaction of the store.
     pending: ?*Pending = null,
     /// The last commit in the database.
+    committed: Position,
+    /// The last record of the log that this server has, `committed` or a part after it.
     has: Position,
+    parts: Parts,
+    /// The transaction in which this server does what another one has done. It stays open from the
+    /// first part of a commit to the last one.
+    follower: Transaction = undefined, // SAFETY: only used if `is_following`
+    is_following: bool = false,
 
     const Directories = struct {
         own: Io.Dir,
         log: Io.Dir,
         snapshots: Io.Dir,
+        parts: Io.Dir,
 
         fn open(io: Io, path: []const u8) !Directories {
             const options: Io.Dir.CreateDirPathOpenOptions = .{
@@ -173,22 +194,25 @@ pub const Group = struct {
             const log_dir = try own.createDirPathOpen(io, "log", options);
             errdefer log_dir.close(io);
             const snapshots = try own.createDirPathOpen(io, "snapshots", options);
-            return .{ .own = own, .log = log_dir, .snapshots = snapshots };
+            errdefer snapshots.close(io);
+            const parts = try own.createDirPathOpen(io, "parts", options);
+            errdefer parts.close(io);
+            try parts_mod.syncDirectory(io, own);
+            return .{ .own = own, .log = log_dir, .snapshots = snapshots, .parts = parts };
         }
 
         fn close(self: *const Directories, io: Io) void {
+            self.parts.close(io);
             self.snapshots.close(io);
             self.log.close(io);
             self.own.close(io);
         }
 
         fn syncDirectoryOf(io: Io, path: []const u8) !void {
-            if (@import("builtin").os.tag == .windows) return;
             const parent = std.fs.path.dirname(path) orelse ".";
             const dir = try Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
             defer dir.close(io);
-            const file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-            try file.sync(io);
+            try parts_mod.syncDirectory(io, dir);
         }
     };
 
@@ -220,6 +244,7 @@ pub const Group = struct {
         const directories: Directories = try .open(io, options.directory);
         errdefer directories.close(io);
         const nodes_first = try firstNodes(gpa, io, storage, options, directories.own);
+        const committed = try readPosition(io, storage);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -232,9 +257,14 @@ pub const Group = struct {
             .host = undefined,
             .nodes_first = nodes_first,
             .servers = undefined,
-            .has = try readPosition(io, storage),
+            .committed = committed,
+            .has = committed,
+            .parts = undefined,
         };
         errdefer self.nodes_first.deinit(gpa);
+        self.parts = try .open(gpa, io, directories.parts, options.has_sync, committed);
+        errdefer self.parts.close();
+        self.has = self.parts.position() orelse committed;
         self.options.nodes = try options.nodes.clone(gpa);
         errdefer self.options.nodes.deinit(gpa);
         try self.openLog();
@@ -365,6 +395,8 @@ pub const Group = struct {
     pub fn close(self: *Group) void {
         const gpa = self.gpa;
         assert(self.pending == null);
+        self.endFollowing();
+        self.parts.close();
         self.storage.quorum = null;
         self.host.deinit(gpa);
         self.servers.deinit();
@@ -386,7 +418,7 @@ pub const Group = struct {
         errdefer self.end();
         try self.tasks.concurrent(io, run, .{self});
         try self.tasks.concurrent(io, followLeadership, .{self});
-        try self.tasks.concurrent(io, forgetServers, .{self});
+        try self.tasks.concurrent(io, tidyUp, .{self});
         try self.transport.start(&self.listener, self.host.receiver());
     }
 
@@ -418,11 +450,16 @@ pub const Group = struct {
             log.err("the log of the group has failed, so the server ends: {t}", .{
                 self.log.fault orelse err,
             });
-            self.failure.store(true, .release);
-            self.giveUp();
-            self.clients.drop(.after_answer);
-            self.clients.ended.set(self.io);
+            self.fail();
         };
+    }
+
+    /// The disk may not have what this server has promised.
+    fn fail(self: *Group) void {
+        self.failure.store(true, .release);
+        self.giveUp();
+        self.clients.drop(.after_answer);
+        self.clients.ended.set(self.io);
     }
 
     // ── What sessions ask: `Quorum` ───────────────
@@ -479,36 +516,95 @@ pub const Group = struct {
         var pending: Pending = .{ .transaction = transaction, .position = undefined };
         {
             errdefer transaction.rollback(io);
-            var record: std.ArrayList(u8) = .empty;
-            defer record.deinit(self.gpa);
-            const len_max = self.options.recordLenMax();
-            const has_changed = transaction.write_changes(io, self.gpa, &record, len_max);
-            const is_unchanged = !(has_changed catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.ChangesTooLong => error.TransactionTooLarge,
-                else => error.StorageFailed,
-            });
-            if (is_unchanged) {
+            const term: Term = @fromBackingInt(token);
+            if (!try self.appendChanges(&pending, term)) {
                 transaction.rollback(io);
                 return .unchanged;
             }
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            assert(self.pending == null);
-            const term: Term = @fromBackingInt(token);
-            pending.position = self.host.append_in(term, record.items) catch |err|
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.NotLeader, error.HostStopped => error.CommitLost,
-                    error.RecordTooLong => unreachable, // `write_changes` has the same limit.
-                };
-            self.pending = &pending;
         }
         return switch (self.awaitOutcome(&pending)) {
             .committed => .committed,
             .lost => error.CommitLost,
             .unknown => error.CommitUnknown,
             .failed => error.StorageFailed,
+        };
+    }
+
+    /// Puts what the transaction has changed into the log. False if that is nothing.
+    fn appendChanges(self: *Group, pending: *Pending, term: Term) Quorum.Error!bool {
+        var record: std.ArrayList(u8) = .empty;
+        defer record.deinit(self.gpa);
+        const len_max = self.options.recordLenMax();
+        const has_changed = pending.transaction.write_changes(
+            self.io,
+            self.gpa,
+            &record,
+            len_max,
+        ) catch |err| {
+            if (err != error.ChangesTooLong) return changesError(err);
+            try self.appendParts(pending, term, &record);
+            return true;
+        };
+        if (has_changed) try self.append(record.items, pending, term, true);
+        return has_changed;
+    }
+
+    /// One record for each part. `record` is where they are put together.
+    fn appendParts(
+        self: *Group,
+        pending: *Pending,
+        term: Term,
+        record: *std.ArrayList(u8),
+    ) Quorum.Error!void {
+        const len_max = @min(self.options.recordLenMax(), part_len_max) - Part.size;
+        var changes = pending.transaction.changes_in_parts() catch |err| return changesError(err);
+        defer changes.deinit();
+        var part: Part = .{ .index = 0, .is_last = false };
+        while (!part.is_last) : (part.index += 1) {
+            record.clearRetainingCapacity();
+            const head = try record.addManyAsArray(self.gpa, Part.size);
+            head.* = @splat(0);
+            // The last one can be without any change
+            _ = changes.next(self.io, self.gpa, record, len_max) catch |err|
+                return changesError(err);
+            part.is_last = changes.is_over;
+            part.write(record.items[0..Part.size]);
+            // Without the lock: nothing would be applied meanwhile, and the log needs that before
+            // it has room again.
+            self.host.room_wait() catch |err| return appendError(err);
+            try self.append(record.items, pending, term, part.is_last);
+        }
+    }
+
+    fn append(
+        self: *Group,
+        record: []const u8,
+        pending: *Pending,
+        term: Term,
+        is_last: bool,
+    ) Quorum.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        assert(self.pending == null);
+        const position = self.host.append_in(term, record) catch |err| return appendError(err);
+        if (!is_last) return;
+        pending.position = position;
+        self.pending = pending;
+    }
+
+    fn changesError(err: anyerror) Quorum.Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.StorageFailed,
+        };
+    }
+
+    fn appendError(err: Host.AppendError) Quorum.Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NotLeader, error.HostStopped => error.CommitLost,
+            error.RecordTooLong => unreachable, // SAFETY: what makes them has the same limit.
+            error.Canceled => unreachable, // SAFETY: `commit` is not cancelable.
         };
     }
 
@@ -581,6 +677,8 @@ pub const Group = struct {
             if (now.term.order(pending.position.term) == .gt) self.settle(.lost);
         }
         if (now.term.order(self.term_over) != .gt) return;
+        // What another server had begun is over too, and the sessions need the store.
+        self.endFollowing();
         self.term = now.term;
         self.is_leading.store(true, .release);
         log.info("this server leads the group now, term {d}", .{@backingInt(now.term)});
@@ -712,11 +810,17 @@ pub const Group = struct {
         };
     }
 
-    /// Now and then, takes the servers off the list that are gone.
-    fn forgetServers(self: *Group) Io.Cancelable!void {
+    /// Now and then, takes the servers off the list that are gone, and deletes the parts of commits
+    /// that are over. The host asks for `sync` only when its log is full, and they can be large.
+    fn tidyUp(self: *Group) Io.Cancelable!void {
         const io = self.io;
         while (true) {
             try io.sleep(.fromMilliseconds(self.options.timeout_ms / 2), .awake);
+            if (self.hasOldParts()) sync(self) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                self.fail();
+                return;
+            };
             if (!self.leads()) continue;
             {
                 var next = self.nextServers(.forget) catch continue orelse continue;
@@ -761,12 +865,39 @@ pub const Group = struct {
         return self.has;
     }
 
+    fn hasOldParts(self: *Group) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.parts.old.items.len > 0;
+    }
+
     fn sync(ptr: *anyopaque) (StateMachine.ApplyError || Io.Cancelable)!void {
         const self: *Group = @ptrCast(@alignCast(ptr));
-        self.storage.store.sync(self.io) catch |err| {
+        const io = self.io;
+        try self.syncing.lock(io);
+        defer self.syncing.unlock(io);
+        const guard: Uncancelable = .begin(io);
+        defer guard.end();
+        const what = what: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            break :what self.parts.beginSync();
+        };
+        self.storage.store.sync(io) catch |err| {
             log.err("could not write the database: {t}", .{err});
             return error.StateMachineFailed;
         };
+        self.syncParts(what) catch |err| {
+            log.err("could not write the parts of a commit: {t}", .{err});
+            return error.StateMachineFailed;
+        };
+    }
+
+    fn syncParts(self: *Group, what: Parts.Sync) !void {
+        try self.parts.sync(what);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.parts.endSync(what);
     }
 
     /// The changes of a commit, `record`, are in the log for good.
@@ -781,14 +912,50 @@ pub const Group = struct {
                 return applyError(err);
             };
             self.settle(.committed);
-            return self.noteApplied(at);
+            return self.noteCommit(at);
+        };
+        const part: ?Part = .of(record);
+        if (part) |head| if (!head.is_last and at.term == self.term) {
+            // The session that has made the changes has them in its transaction.
+            self.endFollowing();
+            return self.keepPart(head, record, at);
         };
         // All of an older term comes before what is new, so the commit is not there.
         const pending = self.pending;
         const is_over = pending != null and at.term.order(pending.?.position.term) == .gt;
         self.makeWay(at, if (is_over) .lost else .unknown);
-        self.replaceBy(.{ .record = record }, at) catch |err| return applyError(err);
-        return self.noteApplied(at);
+        if (part) |head| if (!head.is_last) {
+            self.followPart(head, record) catch |err| return applyError(err);
+            return self.keepPart(head, record, at);
+        };
+        const source: Source = if (part) |head|
+            .{ .last_part = .{ .index = head.index, .changes = record[Part.size..] } }
+        else
+            .{ .record = record };
+        self.replaceBy(source, at) catch |err| return applyError(err);
+        return self.noteCommit(at);
+    }
+
+    fn keepPart(
+        self: *Group,
+        head: Part,
+        record: []const u8,
+        at: Position,
+    ) StateMachine.ApplyError!void {
+        self.parts.add(head, record[Part.size..], self.committed, at) catch |err|
+            return applyError(err);
+        self.has = at;
+    }
+
+    /// Precondition: `makeWay`.
+    fn followPart(self: *Group, head: Part, record: []const u8) !void {
+        if (head.index == 0) try self.beginFollowing();
+        // If this server has led in between or started again, all comes with the last part.
+        if (!self.is_following) return;
+        self.follower.apply_changes(self.io, record[Part.size..]) catch |err| {
+            self.endFollowing();
+            return err;
+        };
     }
 
     /// Becomes what another server had at some moment.
@@ -805,7 +972,7 @@ pub const Group = struct {
             return applyError(err);
         };
         log.info("got the database from another server of the group", .{});
-        return self.noteApplied(at);
+        return self.noteCommit(at);
     }
 
     fn applyError(err: anyerror) StateMachine.ApplyError {
@@ -813,8 +980,10 @@ pub const Group = struct {
         return error.StateMachineFailed;
     }
 
-    fn noteApplied(self: *Group, at: Position) StateMachine.ApplyError!void {
+    fn noteCommit(self: *Group, at: Position) StateMachine.ApplyError!void {
+        self.committed = at;
         self.has = at;
+        self.parts.noteCommit();
         self.followServers() catch |err| {
             log.err("could not follow a change of the servers: {t}", .{err});
             return error.StateMachineFailed;
@@ -829,30 +998,67 @@ pub const Group = struct {
         if (self.pending != null) self.settle(outcome);
     }
 
-    const Source = union(enum) { record: []const u8, database: *Io.Reader };
-
     /// Precondition: `makeWay`. Gives the mutex back while it waits for the store.
-    fn replaceBy(self: *Group, source: Source, at: Position) !void {
+    fn beginFollowing(self: *Group) !void {
+        self.endFollowing();
         const io = self.io;
         self.mutex.unlock(io);
         defer self.mutex.lockUncancelable(io);
-        var transaction: Transaction = undefined;
         const store = &self.storage.store;
         // A session that has a transaction is about to end it.
         const patience: Io.Duration = .fromSeconds(1);
         const timeout: Io.Timeout = .{ .duration = .{ .raw = patience, .clock = .awake } };
-        store.begin_write(&transaction, io, timeout) catch |err| {
+        store.begin_write(&self.follower, io, timeout) catch |err| {
             if (err != error.Timeout) return err;
             // It may wait for a client that does not take its answer.
             self.clients.drop(.now);
-            try store.begin_write(&transaction, io, .none);
+            try store.begin_write(&self.follower, io, .none);
         };
-        errdefer transaction.rollback(io);
-        switch (source) {
-            .record => |record| try transaction.apply_changes(io, record),
-            .database => |reader| try transaction.replace_all(io, reader),
+        self.is_following = true;
+    }
+
+    /// The commit that `follower` was for does not come, or it cannot be done.
+    fn endFollowing(self: *Group) void {
+        if (self.is_following) self.follower.rollback(self.io);
+        self.is_following = false;
+    }
+
+    const Source = union(enum) {
+        record: []const u8,
+        /// `index` others have come before it. They are done already if `is_following`.
+        last_part: struct { index: u32, changes: []const u8 },
+        database: *Io.Reader,
+    };
+
+    /// Precondition: `makeWay`. Gives the mutex back meanwhile, but nobody else needs what it uses.
+    fn replaceBy(self: *Group, source: Source, at: Position) !void {
+        const io = self.io;
+        const has_parts = source == .last_part and self.is_following and
+            source.last_part.index == self.parts.count();
+        if (!has_parts) try self.beginFollowing();
+        errdefer {
+            self.endFollowing();
+            self.parts.dropReceived();
         }
-        try commitWith(io, &transaction, at);
+        {
+            self.mutex.unlock(io);
+            defer self.mutex.lockUncancelable(io);
+            const transaction = &self.follower;
+            switch (source) {
+                .record => |record| try transaction.apply_changes(io, record),
+                .last_part => |part| {
+                    if (!has_parts) try self.parts.applyTo(transaction, part.index);
+                    try transaction.apply_changes(io, part.changes);
+                },
+                .database => |reader| {
+                    try self.parts.receive(reader, at);
+                    try transaction.replace_all(io, reader);
+                },
+            }
+        }
+        // With the mutex, so that nobody holds the database without `has` going with it.
+        try commitWith(io, &self.follower, at);
+        self.is_following = false;
     }
 
     /// The database knows then up to where it has the log. After an error the transaction is still
@@ -878,10 +1084,12 @@ pub const Group = struct {
         gpa: Allocator,
         io: Io,
         snapshot: strata.store.Snapshot,
+        /// Of the commit that comes after what is in the database.
+        parts: ?Parts.Copy,
 
         fn write(ptr: *anyopaque, writer: *Io.Writer) Application.Held.WriteError!void {
             const self: *Copy = @ptrCast(@alignCast(ptr));
-            self.snapshot.write_to(self.io, writer) catch |err| switch (err) {
+            self.writeAll(writer) catch |err| switch (err) {
                 error.WriteFailed => return error.WriteFailed,
                 error.Canceled => return error.Canceled,
                 else => {
@@ -891,8 +1099,14 @@ pub const Group = struct {
             };
         }
 
+        fn writeAll(self: *Copy, writer: *Io.Writer) !void {
+            if (self.parts) |*parts| try parts.write(self.io, writer);
+            try self.snapshot.write_to(self.io, writer);
+        }
+
         fn release(ptr: *anyopaque) void {
             const self: *Copy = @ptrCast(@alignCast(ptr));
+            if (self.parts) |parts| parts.file.close(self.io);
             self.snapshot.end(self.io);
             self.gpa.destroy(self);
         }
@@ -902,11 +1116,37 @@ pub const Group = struct {
         const self: *Group = @ptrCast(@alignCast(ptr));
         const copy = self.gpa.create(Copy) catch return error.StateMachineFailed;
         errdefer self.gpa.destroy(copy);
+        const parts = self.parts.copy() catch |err| return applyError(err);
+        errdefer if (parts) |file| file.file.close(self.io);
         const snapshot = self.storage.store.begin_read(self.io) catch |err| return applyError(err);
-        copy.* = .{ .gpa = self.gpa, .io = self.io, .snapshot = snapshot };
+        copy.* = .{ .gpa = self.gpa, .io = self.io, .snapshot = snapshot, .parts = parts };
         return .{ .ptr = copy, .vtable = &.{ .write = Copy.write, .release = Copy.release } };
     }
 };
+
+fn dropNobody(_: *anyopaque, _: Clients.How) void {}
+
+/// Has only what `apply`, `hold`, `restore`, `sync` and `followLeader` use.
+fn testGroup(storage: *Storage, dir: Io.Dir) !Group {
+    const io = std.testing.io;
+    var group: Group = undefined; // SAFETY: see above
+    group.gpa = std.testing.allocator;
+    group.io = io;
+    group.storage = storage;
+    // SAFETY: `dropNobody` needs neither.
+    group.clients = .{ .context = undefined, .dropFn = dropNobody, .ended = undefined };
+    group.mutex = .init;
+    group.syncing = .init;
+    group.is_leading = .init(false);
+    group.term = .zero;
+    group.term_over = .zero;
+    group.pending = null;
+    group.is_following = false;
+    group.committed = try Group.readPosition(io, storage);
+    group.parts = try .open(group.gpa, io, dir, true, group.committed);
+    group.has = group.parts.position() orelse group.committed;
+    return group;
+}
 
 test "what becomes of a commit when another server leads" {
     const gpa = std.testing.allocator;
@@ -931,14 +1171,10 @@ test "what becomes of a commit when another server leads" {
         try snapshot.write_to(io, &database.writer);
     }
 
-    // Only what `apply`, `restore` and `followLeader` use.
-    var group: Group = undefined;
-    group.gpa = gpa;
-    group.io = io;
-    group.storage = own.storage;
-    group.mutex = .init;
-    group.is_leading = .init(false);
-    group.term_over = .zero;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var group = try testGroup(own.storage, tmp.dir);
+    defer group.parts.close();
     const before: Position = .{ .term = @fromBackingInt(3), .end = 10 };
     const after: Position = .{ .term = @fromBackingInt(4), .end = 1 };
     for ([_]Group.Pending.Outcome{ .lost, .unknown }) |expected| {
@@ -973,4 +1209,245 @@ test "what becomes of a commit when another server leads" {
     // The others can write again
     try own.storage.store.begin_write(&transaction, io, .none);
     transaction.rollback(io);
+}
+
+/// A server that leads, and what it puts into the log.
+const TestLeader = struct {
+    database: silica.engine.Database,
+    arena_state: std.heap.ArenaAllocator,
+    prng: std.Random.DefaultPrng,
+    records: std.ArrayList(Record) = .empty,
+    at: Position = .{ .term = @fromBackingInt(1), .end = 0 },
+
+    const Record = struct { bytes: []const u8, at: Position };
+
+    fn init(seed: u64) !TestLeader {
+        const gpa = std.testing.allocator;
+        return .{
+            .database = try .open(std.testing.io, gpa, ":memory:", .{}),
+            .arena_state = .init(gpa),
+            .prng = .init(seed),
+        };
+    }
+
+    fn deinit(self: *TestLeader) void {
+        self.database.close();
+        self.arena_state.deinit();
+    }
+
+    /// A commit that changes this many pages. In parts if `is_large`. If it `is_lost`, the last
+    /// part does not come.
+    fn commit(self: *TestLeader, pages_count: u32, is_large: bool, is_lost: bool) !void {
+        const io = std.testing.io;
+        const arena = self.arena_state.allocator();
+        var transaction: Transaction = undefined; // SAFETY: `begin_write` sets it.
+        try self.database.storage.store.begin_write(&transaction, io, .none);
+        errdefer transaction.rollback(io);
+        for (0..pages_count) |_| {
+            const edit = try transaction.create(io, strata.store.page_type_min);
+            defer transaction.release_edit(edit);
+            const bytes = edit.bytes[edit.bytes.len / 2 ..];
+            self.prng.random().bytes(bytes[0 .. bytes.len - 16]);
+        }
+        var changes = try transaction.changes_in_parts();
+        defer changes.deinit();
+        var part: Part = .{ .index = 0, .is_last = false };
+        while (!part.is_last) : (part.index += 1) {
+            var record: std.ArrayList(u8) = .empty;
+            if (is_large) try record.appendNTimes(arena, 0, Part.size);
+            const len_max: usize = if (is_large) 12_000 else 1 << 30;
+            _ = try changes.next(io, arena, &record, len_max);
+            part.is_last = changes.is_over;
+            if (is_large) part.write(record.items[0..Part.size]);
+            if (part.is_last and is_lost) break;
+            self.at.end += record.items.len;
+            try self.records.append(arena, .{ .bytes = record.items, .at = self.at });
+        }
+        if (is_lost) {
+            // Another one leads now, and one more may have done so in between.
+            self.at = .{ .term = @fromBackingInt(@backingInt(self.at.term) + 2), .end = 0 };
+            return transaction.rollback(io);
+        }
+        try Group.commitWith(io, &transaction, self.at);
+    }
+};
+
+/// The bytes of the whole database.
+fn testCopy(arena: Allocator, storage: *Storage) ![]const u8 {
+    var writer: Io.Writer.Allocating = .init(arena);
+    var snapshot = try storage.store.begin_read(std.testing.io);
+    defer snapshot.end(std.testing.io);
+    try snapshot.write_to(std.testing.io, &writer.writer);
+    return writer.written();
+}
+
+/// Two servers, one of which follows a `TestLeader`. The other one takes its place now and then.
+const TestFollowers = struct {
+    databases: [2]silica.engine.Database,
+    directories: [2]std.testing.TmpDir,
+    groups: [2]Group,
+    which: usize = 0,
+    prng: std.Random.DefaultPrng,
+    /// How much of the file with the parts is on the disk for good.
+    synced: [2]struct { number: u64, size: u64 } = @splat(.{ .number = 0, .size = 0 }),
+
+    const Event = enum { restart, power_failure, sync, move, lead, nothing };
+
+    fn init(self: *TestFollowers, seed: u64) !void {
+        const io = std.testing.io;
+        self.* = .{
+            .databases = undefined, // SAFETY: set below
+            .directories = undefined, // SAFETY: set below
+            .groups = undefined, // SAFETY: set below
+            .prng = .init(seed),
+        };
+        for (&self.databases, &self.directories, &self.groups) |*database, *directory, *group| {
+            database.* = try .open(io, std.testing.allocator, ":memory:", .{});
+            directory.* = std.testing.tmpDir(.{ .iterate = true });
+            group.* = try testGroup(database.storage, directory.dir);
+        }
+    }
+
+    fn deinit(self: *TestFollowers) void {
+        for (&self.databases, &self.directories, &self.groups) |*database, *directory, *group| {
+            group.endFollowing();
+            group.parts.close();
+            directory.cleanup();
+            database.close();
+        }
+    }
+
+    fn follow(self: *TestFollowers, records: []const TestLeader.Record) !void {
+        const random = self.prng.random();
+        while (true) {
+            var group = &self.groups[self.which];
+            const record = for (records) |*record| {
+                if (record.at.order(group.has) == .gt) break record;
+            } else return;
+            try self.happen(random.enumValue(Event), record);
+            group = &self.groups[self.which];
+            // It can have less now, or be the other one, which has more.
+            const is_next = for (records) |*other| {
+                if (other.at.order(group.has) == .gt) break other == record;
+            } else false;
+            if (!is_next) continue;
+            // It may have been the leader when it got the parts.
+            if (random.uintLessThan(u32, 8) == 0) group.term = record.at.term;
+            Group.enter(group);
+            defer Group.leave(group);
+            try Group.apply(group, record.bytes, record.at);
+            try std.testing.expectEqual(record.at, group.has);
+        }
+    }
+
+    fn happen(self: *TestFollowers, event: Event, next: *const TestLeader.Record) !void {
+        const io = std.testing.io;
+        const group = &self.groups[self.which];
+        switch (event) {
+            .restart, .power_failure => {
+                if (event == .power_failure) try self.losePart(group);
+                group.endFollowing();
+                group.parts.close();
+                const directory = self.directories[self.which].dir;
+                group.* = try testGroup(group.storage, directory);
+            },
+            .sync => {
+                try Group.sync(group);
+                try std.testing.expectEqual(0, group.parts.old.items.len);
+                self.noteSynced();
+            },
+            .move => try self.move(),
+            .lead => {
+                // Only when nothing can come any more from the leader before
+                if (next.at.term.order(group.has.term) != .gt) return;
+                const term: Term = @fromBackingInt(@backingInt(next.at.term) - 1);
+                if (term.order(group.has.term) != .gt) return;
+                Group.enter(group);
+                defer Group.leave(group);
+                group.followLeader(.{ .term = term, .leader = .none, .ready = true });
+                try std.testing.expect(group.is_leading.load(.acquire));
+                // A session can begin.
+                var transaction: Transaction = undefined; // SAFETY: `begin_write` sets it.
+                try group.storage.store.begin_write(&transaction, io, .none);
+                transaction.rollback(io);
+            },
+            .nothing => {},
+        }
+    }
+
+    fn noteSynced(self: *TestFollowers) void {
+        const current = self.groups[self.which].parts.current;
+        self.synced[self.which] = if (current) |file|
+            .{ .number = file.number, .size = file.size }
+        else
+            .{ .number = 0, .size = 0 };
+    }
+
+    /// Of what is not on the disk for good, a part is lost.
+    fn losePart(self: *TestFollowers, group: *Group) !void {
+        const file = if (group.parts.current) |*file| file else return;
+        const synced = &self.synced[self.which];
+        const start = if (synced.number == file.number) synced.size else 0;
+        const size = self.prng.random().intRangeAtMost(u64, start, file.size);
+        try file.file.setLength(std.testing.io, size);
+    }
+
+    /// The other one gets all from this one, and goes on.
+    fn move(self: *TestFollowers) !void {
+        const from = &self.groups[self.which];
+        self.which ^= 1;
+        const to = &self.groups[self.which];
+        var writer: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer writer.deinit();
+        {
+            Group.enter(from);
+            defer Group.leave(from);
+            const held = try Group.hold(from);
+            defer held.vtable.release(held.ptr);
+            try held.vtable.write(held.ptr, &writer.writer);
+        }
+        Group.enter(to);
+        defer Group.leave(to);
+        // It would not ask for something that it has.
+        if (to.has.order(from.has) != .lt) return;
+        const bytes = writer.written();
+        if (self.prng.random().boolean()) {
+            // The file with it cannot be read any more in the middle.
+            var broken = Io.Reader.failing;
+            broken.buffer = bytes;
+            broken.end = self.prng.random().uintLessThan(usize, bytes.len);
+            const result = Group.restore(to, &broken, from.has);
+            try std.testing.expectError(error.ReadFailed, result);
+            try std.testing.expect(to.has.order(from.has) == .lt);
+        }
+        var reader: Io.Reader = .fixed(bytes);
+        try Group.restore(to, &reader, from.has);
+        try std.testing.expectEqual(from.has, to.has);
+        self.noteSynced();
+    }
+};
+
+test "commits in parts, and what can happen between two of them" {
+    var leader: TestLeader = try .init(1);
+    defer leader.deinit();
+    const arena = leader.arena_state.allocator();
+    try leader.commit(3, false, false);
+    try leader.commit(40, true, false);
+    try leader.commit(30, true, true);
+    try leader.commit(2, false, false);
+    try leader.commit(30, true, true);
+    try leader.commit(50, true, false);
+    try leader.commit(1, true, false);
+    const expected = try testCopy(arena, leader.database.storage);
+    try std.testing.expect(leader.records.items.len > 30);
+
+    for (0..100) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var followers: TestFollowers = undefined; // SAFETY: `init` sets it.
+        try followers.init(seed);
+        defer followers.deinit();
+        try followers.follow(leader.records.items);
+        const found = try testCopy(arena, followers.groups[followers.which].storage);
+        try std.testing.expectEqualSlices(u8, expected, found);
+    }
 }

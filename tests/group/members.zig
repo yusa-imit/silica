@@ -101,7 +101,7 @@ const Test = struct {
     }
 
     fn connect(self: *Test, id: u32) !Client {
-        return Client.open(self.arena, self.io, self.servers[id - 1].port, 5000);
+        return Client.open(self.arena, self.io, self.servers[id - 1].port, patience_ms);
     }
 
     fn run(self: *Test, id: u32, sql: []const u8) ![]const []const ?[]const u8 {
@@ -247,6 +247,8 @@ fn runAll(self: *Test) !void {
         try self.awaitValue(id, "SELECT string_agg(v, ' ') FROM t", "two three four five");
     }
 
+    try changeMuch(self);
+
     _ = try self.run(1, "LISTEN x; NOTIFY x, 'y'");
     for ([_]u32{ 2, 3 }) |id| {
         try self.expectFailure(id, "25006", "LISTEN x");
@@ -287,6 +289,21 @@ fn runAll(self: *Test) !void {
         const rows = try self.run(id, "RAFT STATUS");
         if (rows.len != 3) return error.WrongServers;
     }
+}
+
+/// Changes more in one transaction than the log can hold.
+fn changeMuch(self: *Test) !void {
+    _ = try self.run(1, "CREATE TABLE much AS " ++
+        "SELECT g AS id, repeat(md5(g::text), 30) AS v FROM generate_series(1, 40000) g");
+    const sum = "SELECT md5(string_agg(md5(v), '' ORDER BY id)) || count(*) FROM much";
+    const first = (try self.run(1, sum))[0][0].?;
+    for ([_]u32{ 2, 3 }) |id| try self.awaitValue(id, sum, first);
+    // One that comes back in the middle of it
+    try self.kill(3);
+    _ = try self.run(1, "UPDATE much SET v = repeat(md5(v), 30) WHERE id <= 20000");
+    try self.start(3, try self.address(3));
+    const second = (try self.run(1, sum))[0][0].?;
+    for ([_]u32{ 2, 3 }) |id| try self.awaitValue(id, sum, second);
 }
 
 /// The first server, which is out of the group and not running, becomes one on its own.

@@ -532,10 +532,6 @@ fn describeGroup(err: anyerror) ?Failure {
             .sqlstate = "08007",
             .message = "another server leads now, and may have the transaction or not",
         },
-        error.TransactionTooLarge => .{
-            .sqlstate = "54000",
-            .message = "the transaction has changed more than raft-log-size allows",
-        },
         error.NotInGroup => .{
             .sqlstate = "55000",
             .message = "the server is not one of a group",

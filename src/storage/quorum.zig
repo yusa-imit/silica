@@ -23,8 +23,6 @@ pub const Quorum = struct {
         CommitLost,
         /// Nobody here can say whether the commit counts.
         CommitUnknown,
-        /// It has changed more than one commit can have.
-        TransactionTooLarge,
         OutOfMemory,
         StorageFailed,
     };
