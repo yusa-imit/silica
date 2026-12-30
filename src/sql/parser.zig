@@ -57,6 +57,7 @@ pub const ParseError = struct {
     message: []const u8,
     token: Token,
     sqlstate: *const [5:0]u8 = syntax_error,
+    hint: []const u8 = "",
 };
 
 const syntax_error = "42601";
@@ -442,6 +443,7 @@ pub const Parser = struct {
             .sqlstate = last.sqlstate,
             .message = try gpa.dupe(u8, last.message),
             .position = position,
+            .hint = last.hint,
         };
 
         if (last.token.type == .eof) return .{
@@ -1287,6 +1289,16 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
+    /// `LIMIT 10, 5` of MySQL and SQLite. The first number is the one of OFFSET.
+    fn refuseLimitPair(self: *Parser) Error {
+        self.errors.append(self.infra_alloc, .{
+            .message = "LIMIT #,# syntax is not supported",
+            .token = self.peek(),
+            .hint = "Use separate LIMIT and OFFSET clauses.",
+        }) catch return error.OutOfMemory;
+        return error.ParseFailed;
+    }
+
     /// Parse LIMIT n, OFFSET n and FETCH FIRST n ROWS, each at most once, in any order.
     fn parseSelectLimit(self: *Parser, stmt: *ast.SelectStmt) Error!void {
         while (true) {
@@ -1296,6 +1308,7 @@ pub const Parser = struct {
                     try self.arena.create(ast.Expr, .null_literal)
                 else
                     try self.parseExpr(0);
+                if (self.check(.comma)) return self.refuseLimitPair();
             } else if (stmt.offset == null and self.match(.kw_offset)) {
                 stmt.offset = try self.parseExpr(0);
                 if (!self.match(.kw_row)) _ = self.match(.kw_rows);

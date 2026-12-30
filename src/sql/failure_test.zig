@@ -562,7 +562,9 @@ test "the detail of an error says which values are in the way" {
             "constraint u_t_id_fkey on table u depends on table t\n" ++
                 "view j depends on table t\nview v depends on table t",
         },
-        .{ "INSERT INTO t VALUES (3, 'x', -5)", "" },
+        .{ "INSERT INTO t VALUES (3, 'x', -5)", "Failing row contains (3, x, -5)." },
+        .{ "UPDATE t SET name = NULL WHERE id = 1", "Failing row contains (1, null, 10)." },
+        .{ "UPDATE v SET price = 100 WHERE id = 1", "Failing row contains (1, Ann, 100)." },
         .{ "SELECT nme FROM t", "" },
     }) |case| {
         const sql, const wanted = case;
@@ -572,6 +574,50 @@ test "the detail of an error says which values are in the way" {
             return err;
         };
     }
+}
+
+test "the detail of a row that breaks a rule shows the start of long values" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER NOT NULL, ok BOOLEAN, at DATE, raw BYTEA, name TEXT)",
+        "CREATE TABLE wide (a INTEGER NOT NULL, " ++ wide_columns ++ ")",
+        "CREATE ROLE writer",
+        "GRANT INSERT ON t TO writer",
+    });
+    defer session.deinit();
+    const row = "(NULL, true, '2026-01-02', '\\x0102', repeat('한글', 40))";
+    const shown = "Failing row contains (null, t, 2026-01-02, \\x0102, " ++
+        "한글한글한글한글한글한글한글한글한글한글한...).";
+    const found = try session.failureOf("INSERT INTO t VALUES " ++ row);
+    try std.testing.expectEqualStrings(shown, found.detail);
+
+    // A row of many long values is cut too, so that the names beside it have room.
+    const wide = try session.failureOf("INSERT INTO wide (a) VALUES (NULL)");
+    try std.testing.expect(std.mem.startsWith(u8, wide.detail, "Failing row contains (null, xxx"));
+    try std.testing.expect(std.mem.endsWith(u8, wide.detail, ", ...)."));
+    try std.testing.expectEqualStrings("wide", wide.object.table);
+    try std.testing.expectEqualStrings("a", wide.object.column);
+
+    // Who may not read the table is not shown what a default or a trigger has put into it.
+    try session.run("SET ROLE writer");
+    const hidden = try session.failureOf("INSERT INTO t (name) VALUES ('x')");
+    try std.testing.expectEqualStrings("", hidden.detail);
+}
+
+const wide_columns = columns: {
+    var text: []const u8 = "b0 TEXT DEFAULT repeat('x', 90)";
+    for (1..30) |i| {
+        text = text ++ std.fmt.comptimePrint(", b{d} TEXT DEFAULT repeat('x', 90)", .{i});
+    }
+    break :columns text;
+};
+
+test "LIMIT with two numbers is refused with what to write in its place" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    const found = try session.failureOf("SELECT id FROM t ORDER BY id LIMIT 10, 5");
+    try std.testing.expectEqualStrings("42601", found.sqlstate);
+    try std.testing.expectEqualStrings("LIMIT #,# syntax is not supported", found.message);
+    try std.testing.expectEqualStrings("Use separate LIMIT and OFFSET clauses.", found.hint);
 }
 
 test "a place in a text that the user has not written is left out" {

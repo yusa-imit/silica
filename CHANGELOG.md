@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER ROLE ... SET`** and `ALTER DATABASE ... SET` keep a setting such as `search_path` or `statement_timeout`
   for the sessions that begin later. `pg_db_role_setting`, `\drds` of psql, `pg_dumpall` and `.dump` have them. See
   [Configuration](docs/CONFIGURATION.md#the-statements).
+- The error for a row that breaks a NOT NULL, a CHECK or the CHECK OPTION of a view shows the row, as the DETAIL of
+  PostgreSQL does: `Failing row contains (1, null, 10).` Only who may read the whole table is shown it.
 - **Tables with triggers or policies can get another name or schema**, and so can the columns that these name. The
   triggers and policies follow, also the policies of other tables. It was an error.
 - `ALTER TRIGGER ... ON ... RENAME TO`.

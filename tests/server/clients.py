@@ -365,7 +365,8 @@ def check_schemas(server):
             )
         client.query(f"INSERT INTO {table} (hash, created_at) VALUES ($1, $2)", "abc", "17")
         found = {"schema": "drizzle", "table": "__drizzle_migrations"}
-        with expect_error("23502", **found, column="hash"):
+        row = "Failing row contains (2, null, 18)."
+        with expect_error("23502", **found, column="hash", detail=row):
             client.query(f"INSERT INTO {table} (created_at) VALUES (18)")
         again = {"constraint": "__drizzle_migrations_pkey", "detail": "Key (id)=(1) already exists."}
         with expect_error("23505", **found, **again):
@@ -412,7 +413,8 @@ def check_temporary_tables(server):
         expect(one.query(rows), [("1", "one"), ("2", "more of one")])
         expect(other.query(rows), [("1", "other"), ("2", "more of other")])
         schema = one.query("SELECT pg_my_temp_schema()::regnamespace::text")[0][0]
-        with expect_error("23502", schema=schema, table="wanted", column="name"):
+        found = {"schema": schema, "table": "wanted", "column": "name"}
+        with expect_error("23502", **found, detail="Failing row contains (3, null)."):
             one.query("INSERT INTO wanted (name) VALUES (NULL)")
         for sql in (f"SELECT * FROM {schema}.wanted", f"DROP TABLE {schema}.wanted"):
             with expect_error("0A000"):
@@ -466,7 +468,8 @@ def check_constraint_names(server):
             **people,
         ):
             client.query("INSERT INTO people VALUES ($1, $2)", 2, "a@b.c")
-        with expect_error("23502", column="mail", **people):
+        row = "Failing row contains (2, null)."
+        with expect_error("23502", column="mail", detail=row, **people):
             client.query("INSERT INTO people (id) VALUES (2)")
         with expect_error(
             "23503",
@@ -477,7 +480,7 @@ def check_constraint_names(server):
         ):
             client.query("INSERT INTO pets VALUES (2)")
         pets_check = {"schema": "public", "table": "pets", "constraint": "pets_owner_check"}
-        with expect_error("23514", **pets_check):
+        with expect_error("23514", detail="Failing row contains (0).", **pets_check):
             client.query("INSERT INTO pets VALUES (0)")
         with expect_error("42804", hint='You might need to specify "USING mail::integer".'):
             client.query("ALTER TABLE people ALTER mail TYPE INTEGER")

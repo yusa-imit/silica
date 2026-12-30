@@ -296,7 +296,7 @@ The error itself is one of `EngineError`, and `failure` says the rest, until the
 |---|---|
 | `sqlstate` | The code of PostgreSQL, such as `23505` |
 | `message` | `duplicate key value violates unique constraint "users_pkey"` |
-| `detail`, `hint` | `Key (id)=(1) already exists.`, and what to do about it. Empty if there is none |
+| `detail`, `hint` | `Key (id)=(1) already exists.` or `Failing row contains (1, null).`, and what to do about it. Empty if there is none |
 | `position` | The byte of the statement where the mistake is, or null |
 | `context` | The lines of the functions where it happened |
 | `object` | The names of the `table`, the `column` and the `constraint` |

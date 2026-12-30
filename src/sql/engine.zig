@@ -518,6 +518,27 @@ pub const KeyText = struct {
     }
 };
 
+/// The values of a row for a message, each with 64 bytes at most, as PostgreSQL shows them.
+fn rowText(arena: Allocator, values: []const Value) Allocator.Error![]const u8 {
+    const row_max = 640; // What `failure.Detail` has room for, with the names beside it.
+    var text: std.ArrayList(u8) = .empty;
+    for (values, 0..) |value, i| {
+        if (i > 0) try text.appendSlice(arena, ", ");
+        if (text.items.len > row_max) {
+            try text.appendSlice(arena, "...");
+            break;
+        }
+        const own = switch (value) {
+            .null_value => "null",
+            .boolean => |is_true| if (is_true) "t" else "f",
+            else => try cast.format(arena, value),
+        };
+        const shown = failure_mod.clipped(own, 64);
+        try text.print(arena, "{s}{s}", .{ shown, if (shown.len < own.len) "..." else "" });
+    }
+    return text.items;
+}
+
 /// The error of a statement for an error in one of its expressions.
 pub fn evalError(err: executor_mod.EvalError) EngineError {
     return switch (err) {
@@ -6396,19 +6417,23 @@ pub const Database = struct {
         }
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
-                return self.isNull(table.name, column.name);
+                const err = self.isNull(table.name, column.name);
+                return self.withRow(table, values, err);
             }
         }
         for (target.checks) |check| {
             // Unknown is no violation, as in the SQL standard.
             if (try self.truthOf(gpa, check.expr, &row) == false) {
-                return self.breaksCheck(table.name, check.name);
+                const err = self.breaksCheck(table.name, check.name);
+                return self.withRow(table, values, err);
             }
         }
         if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) {
                 const text = "new row violates check option for view \"{s}\"";
-                return self.fail(EngineError.CheckOptionViolation, "", text, .{target.named});
+                const code = EngineError.CheckOptionViolation;
+                const err = self.fail(code, "", text, .{target.named});
+                return self.withRow(table, values, err);
             }
         };
         try self.checkPolicies(gpa, target, target.row_policies, values);
@@ -6422,6 +6447,24 @@ pub const Database = struct {
             .{ column, schema_mod.ownName(table) },
         );
         self.detail.about(.{ .table = table, .column = column });
+        return err;
+    }
+
+    /// Says in the failure `err` which row could not be written, if the user may see all of it.
+    pub fn withRow(
+        self: *Database,
+        table: *const TableInfo,
+        values: []const Value,
+        err: EngineError,
+    ) EngineError {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const names = try arena.allocator().alloc([]const u8, table.columns.len);
+        for (names, table.columns) |*name, *column| name.* = column.name;
+        if (try access_mod.mayShow(self, table, .{ .columns = names })) {
+            const text = try rowText(arena.allocator(), values);
+            self.detail.explain("Failing row contains ({s}).", .{text});
+        }
         return err;
     }
 
@@ -8187,6 +8230,7 @@ pub const Database = struct {
             const why = try parser.failure(parser.arena.allocator());
             const code = EngineError.ParseError;
             self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
+            if (why.hint.len > 0) self.detail.suggest("{s}", .{why.hint});
             return code;
         };
         return stmt orelse self.fail(EngineError.ParseError, "", "there is no statement", .{});
