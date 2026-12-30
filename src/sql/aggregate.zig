@@ -21,6 +21,7 @@ const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
 const numeric = @import("numeric.zig");
+const rootOf = @import("numeric_function.zig").rootOf;
 const planner = @import("planner.zig");
 const range_mod = @import("range.zig");
 const SharedNames = @import("row_names.zig").SharedNames;
@@ -51,12 +52,19 @@ pub const Accumulator = struct {
     truth: ?bool = null,
     bits: ?i64 = null,
     points: Points = .{},
+    /// The sum of the squares, for the variance of numbers without a REAL.
+    squares: ?*numeric.Total = null,
     elements: std.ArrayList(Value) = .empty,
     text: std.ArrayList(u8) = .empty,
     /// The keys of the object, if there can be no two of the same.
     keys: ?*json_function.Keys = null,
 
     pub fn deinit(self: *Accumulator) void {
+        self.sum.deinit(self.gpa);
+        if (self.squares) |squares| {
+            squares.deinit(self.gpa);
+            self.gpa.destroy(squares);
+        }
         self.best.free(self.gpa);
         for (self.elements.items) |element| element.free(self.gpa);
         self.elements.deinit(self.gpa);
@@ -86,7 +94,7 @@ pub const Accumulator = struct {
         if (!takes_null) for (args) |arg| if (arg == .null_value) return;
         switch (self.func) {
             .count, .count_star => {},
-            .sum, .avg => try self.sum.add(args[0]),
+            .sum, .avg => try self.sum.add(self.gpa, args[0]),
             .min => try self.keepBest(args[0], .lt),
             .max => try self.keepBest(args[0], .gt),
             .bool_and, .every => self.truth = try truthOf(args[0]) and self.truth orelse true,
@@ -122,7 +130,10 @@ pub const Accumulator = struct {
             },
             .string_agg => return self.addText(args[0], args[1]),
             .var_pop, .var_samp, .variance, .stddev_pop, .stddev_samp, .stddev => {
-                self.points.add(0, try realOf(args[0]));
+                if (args[0] == .real)
+                    self.points.addOne(args[0].real)
+                else
+                    try self.addExact(args[0]);
             },
             .corr,
             .covar_pop,
@@ -227,8 +238,8 @@ pub const Accumulator = struct {
         };
         return switch (func) {
             .count, .count_star, .regr_count => .{ .integer = self.count },
-            .sum => self.sum.total(),
-            .avg => self.sum.average(self.count),
+            .sum => self.sum.total(self.gpa),
+            .avg => self.sum.average(self.gpa, self.count),
             .min, .max, .any_value, .range_intersect_agg => try self.best.dupe(self.gpa),
             .range_agg => {
                 const ranges = try self.gpa.alloc(range_mod.Range, self.elements.items.len);
@@ -242,11 +253,56 @@ pub const Accumulator = struct {
             .string_agg => .{ .text = try self.gpa.dupe(u8, self.text.items) },
             else => if (func.jsonRules()) |*rules|
                 try self.jsonResult(rules)
+            else if (self.squares) |squares|
+                try self.exactVariance(squares)
             else if (self.points.result(func)) |real|
                 .{ .real = real }
             else
                 .null_value,
         };
+    }
+
+    /// For a variance. PostgreSQL gives the one of exact numbers as an exact number.
+    fn addExact(self: *Accumulator, value: Value) Error!void {
+        const number: Value.Numeric = switch (value) {
+            .integer => |integer| .ofInteger(integer),
+            .numeric => |number| number,
+            else => return error.TypeError,
+        };
+        const squares = self.squares orelse created: {
+            const squares = try self.gpa.create(numeric.Total);
+            squares.* = .{};
+            self.squares = squares;
+            break :created squares;
+        };
+        try self.sum.add(self.gpa, .{ .numeric = number });
+        const square = try numeric.multiply(self.gpa, number, number);
+        defer square.free(self.gpa);
+        try squares.include(self.gpa, square);
+    }
+
+    /// `(n * sum(x * x) - sum(x) * sum(x)) / (n * (n - 1))`, or by `n * n` for all of the numbers.
+    fn exactVariance(self: *const Accumulator, squares: *const numeric.Total) Error!Value {
+        const is_sample = self.func != .var_pop and self.func != .stddev_pop;
+        if (is_sample and self.count < 2) return .null_value;
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const count: Value.Numeric = .ofInteger(self.count);
+        const sum = try self.sum.decimals.?.result(arena);
+        if (!sum.isFinite()) return .{ .numeric = .nan };
+        const square = try numeric.multiply(arena, sum, sum);
+        const all = try numeric.multiply(arena, count, try squares.result(arena));
+        const above = try numeric.subtract(arena, all, square);
+        if (above.isZero()) return .{ .numeric = .of(0, 0) };
+        const other: Value.Numeric = .ofInteger(if (is_sample) self.count - 1 else self.count);
+        const below = try numeric.multiply(arena, count, other);
+        const variance = try numeric.divide(arena, above, below);
+        const own = switch (self.func) {
+            .stddev, .stddev_samp, .stddev_pop => try rootOf(arena, variance, variance.scale),
+            else => variance,
+        };
+        return .{ .numeric = try own.dupe(self.gpa) };
     }
 };
 
@@ -255,11 +311,16 @@ pub const Accumulator = struct {
 const Sum = struct {
     has_number: bool = false,
     integers: i128 = 0,
-    decimals: ?Value.Numeric = null,
+    /// Null if no NUMERIC was there.
+    decimals: ?numeric.Total = null,
     reals: ?f64 = null,
     interval: ?Value.Interval = null,
 
-    fn add(self: *Sum, value: Value) Error!void {
+    fn deinit(self: *Sum, gpa: Allocator) void {
+        if (self.decimals) |*decimals| decimals.deinit(gpa);
+    }
+
+    fn add(self: *Sum, gpa: Allocator, value: Value) Error!void {
         if (value == .interval) {
             if (self.has_number) return error.TypeError;
             const sum = self.interval orelse {
@@ -274,7 +335,8 @@ const Sum = struct {
         switch (value) {
             .integer => |integer| self.integers += integer, // No i64 is large enough to overflow.
             .numeric => |decimal| {
-                self.decimals = if (self.decimals) |sum| try numeric.add(sum, decimal) else decimal;
+                if (self.decimals == null) self.decimals = .{};
+                try self.decimals.?.include(gpa, decimal);
             },
             .real => |real| {
                 const before = self.reals orelse {
@@ -290,28 +352,39 @@ const Sum = struct {
         }
     }
 
-    fn total(self: Sum) Error!Value {
+    fn total(self: *const Sum, gpa: Allocator) Error!Value {
         if (self.interval) |interval| return .{ .interval = interval };
-        if (self.reals != null) return .{ .real = self.toReal() };
-        const whole: Value.Numeric = .{ .value = self.integers, .scale = 0 };
-        if (self.decimals) |decimals| return .{ .numeric = try numeric.add(decimals, whole) };
+        if (self.reals != null) return .{ .real = try self.toReal(gpa) };
+        const whole: Value.Numeric = .of(self.integers, 0);
+        if (self.decimals) |*decimals| {
+            const sum = try decimals.result(gpa);
+            defer sum.free(gpa);
+            return .{ .numeric = try numeric.add(gpa, sum, whole) };
+        }
         // PostgreSQL gives NUMERIC for a sum of BIGINT, so that no sum is too large.
         const integer = std.math.cast(i64, self.integers) orelse return .{ .numeric = whole };
         return .{ .integer = integer };
     }
 
-    fn average(self: Sum, count: i64) Error!Value {
+    fn average(self: *const Sum, gpa: Allocator, count: i64) Error!Value {
         assert(count > 0);
-        if (self.reals != null) return .{ .real = self.toReal() / @as(f64, @floatFromInt(count)) };
-        const sum = try self.total();
-        if (sum == .interval) return arithmetic.apply(.divide, sum, .{ .integer = count });
+        if (self.reals != null) {
+            return .{ .real = try self.toReal(gpa) / @as(f64, @floatFromInt(count)) };
+        }
+        const sum = try self.total(gpa);
+        defer sum.free(gpa);
+        if (sum == .interval) return arithmetic.apply(gpa, .divide, sum, .{ .integer = count });
         const dividend = if (sum == .integer) numeric.ofInteger(sum.integer) else sum.numeric;
-        return .{ .numeric = try numeric.divide(dividend, numeric.ofInteger(count)) };
+        return .{ .numeric = try numeric.divide(gpa, dividend, .ofInteger(count)) };
     }
 
-    fn toReal(self: Sum) f64 {
+    fn toReal(self: *const Sum, gpa: Allocator) Error!f64 {
         var sum: f64 = @floatFromInt(self.integers);
-        if (self.decimals) |decimals| sum += cast.realOfNumeric(decimals);
+        if (self.decimals) |*decimals| {
+            const part = try decimals.result(gpa);
+            defer part.free(gpa);
+            sum += numeric.toReal(part);
+        }
         return sum + (self.reals orelse 0);
     }
 };
@@ -325,6 +398,15 @@ const Points = struct {
     squares_x: f64 = 0,
     squares_y: f64 = 0,
     products: f64 = 0,
+
+    /// A number that stands for itself, for a variance. The last bit is that of PostgreSQL.
+    fn addOne(self: *Points, x: f64) void {
+        self.count += 1;
+        self.sum_x += x;
+        if (self.count == 1) return;
+        const distance = x * self.count - self.sum_x;
+        self.squares_x += distance * distance / (self.count * (self.count - 1));
+    }
 
     fn add(self: *Points, y: f64, x: f64) void {
         self.count += 1;
@@ -390,7 +472,7 @@ fn realOf(value: Value) Error!f64 {
     return switch (value) {
         .integer => |integer| @floatFromInt(integer),
         .real => |real| real,
-        .numeric => |decimal| cast.realOfNumeric(decimal),
+        .numeric => |decimal| numeric.toReal(decimal),
         else => error.TypeError,
     };
 }
@@ -942,7 +1024,7 @@ test "functions of one number" {
         .{
             .avg,
             integers(&.{ 1, null, 4 }),
-            .{ .numeric = .{ .value = 25_000_000_000_000_000, .scale = 16 } },
+            .{ .numeric = .of(25_000_000_000_000_000, 16) },
         },
         .{ .avg, reals(&.{ 1, null, 4 }), .{ .real = 2.5 } },
         .{ .avg, reals(&.{}), .null_value },
@@ -963,7 +1045,7 @@ test "functions of one number" {
         .{ .var_samp, reals(&.{ 1, 2, 3 }), .{ .real = 1 } },
         .{ .var_samp, reals(&.{ 1, 3 }), .{ .real = 2 } },
         .{ .var_samp, reals(&.{5}), .null_value },
-        .{ .variance, integers(&.{ 2, 4 }), .{ .real = 2 } },
+        .{ .variance, integers(&.{ 2, 4 }), .{ .numeric = .of(20_000_000_000_000_000, 16) } },
         .{ .variance, reals(&.{5}), .null_value },
         .{ .stddev_pop, reals(&.{ 1, 2, 3 }), .{ .real = @sqrt(2.0 / 3.0) } },
         .{ .stddev_pop, reals(&.{5}), .{ .real = 0 } },
@@ -1068,7 +1150,6 @@ test "functions that collect values" {
 }
 
 test "a value that a function cannot take is an error" {
-    const largest: Value = .{ .numeric = .{ .value = std.math.maxInt(i128), .scale = 0 } };
     const day: Value = .{ .interval = .{ .months = 0, .days = 1, .micros = 0 } };
     const Case = struct { AggFunc, []const []const Value, Error };
     const cases = [_]Case{
@@ -1077,7 +1158,6 @@ test "a value that a function cannot take is an error" {
         .{ .var_pop, &.{&.{.{ .text = "7" }}}, error.TypeError },
         .{ .bit_or, reals(&.{1}), error.TypeError },
         .{ .bool_and, reals(&.{1}), error.TypeError },
-        .{ .sum, &.{ &.{largest}, &.{largest} }, error.ValueOutOfRange },
         .{ .sum, reals(&.{ 1e308, 1e308 }), error.ValueOutOfRange },
         .{ .sum, &.{ &.{day}, &.{.{ .integer = 0 }} }, error.TypeError },
         .{ .sum, &.{ &.{.{ .integer = 0 }}, &.{day} }, error.TypeError },
@@ -1094,15 +1174,13 @@ test "a value that a function cannot take is an error" {
 
 test "sums keep all digits" {
     const large: Value = .{ .integer = std.math.maxInt(i64) };
-    const half: Value = .{ .numeric = .{ .value = 5, .scale = 1 } };
-    const cent: Value = .{ .numeric = .{ .value = 1, .scale = 2 } };
-    try expectAggregate(.sum, &.{ &.{large}, &.{large} }, .{ .numeric = .{
-        .value = 2 * @as(i128, std.math.maxInt(i64)),
-        .scale = 0,
-    } });
+    const half: Value = .{ .numeric = .of(5, 1) };
+    const cent: Value = .{ .numeric = .of(1, 2) };
+    const twice: Value = .{ .numeric = .of(2 * @as(i128, std.math.maxInt(i64)), 0) };
+    try expectAggregate(.sum, &.{ &.{large}, &.{large} }, twice);
     const negative: Value = .{ .integer = -large.integer };
     try expectAggregate(.sum, &.{ &.{large}, &.{large}, &.{negative} }, large);
-    const mixed: Value = .{ .numeric = .{ .value = 351, .scale = 2 } };
+    const mixed: Value = .{ .numeric = .of(351, 2) };
     try expectAggregate(.sum, &.{ &.{half}, &.{cent}, &.{.{ .integer = 3 }} }, mixed);
     const day: Value = .{ .interval = .{ .months = 0, .days = 1, .micros = 0 } };
     const two: Value = .{ .interval = .{ .months = 0, .days = 2, .micros = 0 } };

@@ -471,8 +471,9 @@ const Follower = struct {
         number: []const u8,
         rounding: numeric_math.Rounding,
     ) Error![]const u8 {
-        const rounded = try numeric_math.rounded(try cast.parseNumeric(number), 0, rounding);
-        return cast.formatNumeric(self.arena, rounded);
+        const own = try cast.parseNumeric(self.arena, number);
+        const whole = try numeric_math.rounded(self.arena, own, 0, rounding);
+        return numeric_math.format(self.arena, whole);
     }
 
     fn double(self: *Follower, this: *const Step, item: Item, found: ?*List) Error!Result {
@@ -489,8 +490,8 @@ const Follower = struct {
         const real = cast.toReal(.{ .text = text }) catch std.math.inf(f64);
         if (std.math.isFinite(real)) {
             if (kind == .number) return self.goOn(this, item, found);
-            const numeric = try cast.numericOfReal(real);
-            const number = try cast.formatNumeric(self.arena, numeric);
+            const numeric = try cast.numericOfReal(self.arena, real);
+            const number = try numeric_math.format(self.arena, numeric);
             return self.goOn(this, .{ .json = number }, found);
         }
         if (kind == .number) {
@@ -581,14 +582,15 @@ const Follower = struct {
         left: []const u8,
         right: []const u8,
     ) Error![]const u8 {
-        const a = try cast.parseNumeric(left);
-        const b = try cast.parseNumeric(right);
-        return cast.formatNumeric(self.arena, try switch (operator) {
-            .add => numeric_math.add(a, b),
-            .subtract => numeric_math.subtract(a, b),
-            .multiply => numeric_math.multiply(a, b),
-            .divide => numeric_math.divide(a, b),
-            .remainder => numeric_math.remainder(a, b),
+        const arena = self.arena;
+        const a = try cast.parseNumeric(arena, left);
+        const b = try cast.parseNumeric(arena, right);
+        return numeric_math.format(arena, try switch (operator) {
+            .add => numeric_math.add(arena, a, b),
+            .subtract => numeric_math.subtract(arena, a, b),
+            .multiply => numeric_math.multiply(arena, a, b),
+            .divide => numeric_math.divide(arena, a, b),
+            .remainder => numeric_math.remainder(arena, a, b),
         });
     }
 

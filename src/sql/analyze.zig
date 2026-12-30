@@ -18,6 +18,7 @@ const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const Value = executor.Value;
 const interrupt = @import("interrupt.zig");
+const numeric = @import("numeric.zig");
 const partition_define = @import("partition_define.zig");
 const stats = @import("stats.zig");
 const system_types = @import("system_types.zig");
@@ -433,14 +434,9 @@ fn withLength(length: usize) usize {
 
 /// How many groups of four digits the number has, without those at the ends that are zero.
 fn decimalGroups(number: Value.Numeric) usize {
-    if (number.value == 0) return 0;
-    var digits: u256 = @abs(number.value);
-    // The point is between two groups.
-    for (0..(4 - number.scale % 4) % 4) |_| digits *= 10;
-    while (digits % 10_000 == 0) digits /= 10_000;
-    var count: usize = 0;
-    while (digits > 0) : (digits /= 10_000) count += 1;
-    return count;
+    if (!number.isFinite()) return 0;
+    var buffer: [21]u8 = undefined;
+    return numeric.Groups.of(number, &buffer).count();
 }
 
 fn storageError(err: anyerror) EngineError {

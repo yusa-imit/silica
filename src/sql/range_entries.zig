@@ -347,8 +347,8 @@ test "a number of a value keeps the order" {
             Value{ .integer = random.int(i64) >> random.int(u6) },
             Value{ .integer = random.int(i64) >> random.int(u6) },
         } else .{
-            Value{ .numeric = .{ .value = random.int(i40), .scale = random.uintLessThan(u8, 9) } },
-            Value{ .numeric = .{ .value = random.int(i40), .scale = random.uintLessThan(u8, 9) } },
+            Value{ .numeric = .of(random.int(i40), random.uintLessThan(u8, 9)) },
+            Value{ .numeric = .of(random.int(i40), random.uintLessThan(u8, 9)) },
         };
         const order = std.math.order(try numberOf(arena, a), try numberOf(arena, b));
         if (order != .eq) try std.testing.expectEqual(order, a.compare(b));

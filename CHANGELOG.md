@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **NUMERIC without the limit of 38 digits.** A number can have 131072 digits before the point and 16383 behind it, and
+  a type 1000 digits, as in PostgreSQL. Prisma makes `DECIMAL(65, 30)` for each `Decimal`, which was an error. The
+  numbers of up to 38 digits are as fast as before, and a file of an older version stays as it is. `NaN`, `Infinity` and
+  `-Infinity` are values of a NUMERIC too.
+- `sqrt`, `exp`, `ln`, `log` and `power` give a NUMERIC for one, with at least 16 digits, and `variance`, `stddev` and
+  the like give one for whole numbers and for a NUMERIC. They gave a DOUBLE PRECISION.
 - **The server says that it is PostgreSQL 16**, and no longer 14, for which support has ended. Programs that want 15 or
   later connect, such as new versions of Django, and `pg_dump` and psql ask for what these have. What was missing of
   15 and 16 is there now:

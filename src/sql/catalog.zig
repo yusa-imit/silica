@@ -269,9 +269,9 @@ pub const TypeModifier = struct {
     /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT, or an `ObjectType`.
     /// For a text, 0 is a TEXT, and the others are below. A `real` is a DOUBLE PRECISION under
     /// another name.
-    precision: u8 = 0,
+    precision: u16 = 0,
     /// For an array of INTEGERs, `vector` or 0. For a NUMERIC less than 0 if it has only hundreds.
-    scale: i8 = 0,
+    scale: i16 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
     enumeration: ?*const Enumeration = null,
@@ -298,6 +298,9 @@ pub const TypeModifier = struct {
 
     /// The name of the enumeration, the domain or the composite type stands behind them.
     pub const size = 7;
+    /// In the place of the precision: the precision and the scale of a NUMERIC that need more than
+    /// a byte each stand in the place of the length. Silica 2.0 did not have them.
+    const wide = 0xff;
 
     pub fn fromAst(data_type: ?ast.DataType, modifier: ast.TypeModifier) TypeModifier {
         return .{
@@ -344,9 +347,16 @@ pub const TypeModifier = struct {
 
     pub fn toBytes(modifier: TypeModifier) [size]u8 {
         var bytes: [size]u8 = undefined;
-        std.mem.writeInt(u32, bytes[0..4], modifier.length, .little);
-        bytes[4] = modifier.precision;
-        bytes[5] = @bitCast(modifier.scale);
+        const precision = std.math.cast(u8, modifier.precision) orelse wide;
+        const scale = std.math.cast(i8, modifier.scale);
+        const is_wide = precision == wide or scale == null;
+        const length = if (is_wide) numeric: {
+            assert(modifier.length == 0);
+            break :numeric @as(u32, modifier.precision) << 16 | @as(u16, @bitCast(modifier.scale));
+        } else modifier.length;
+        std.mem.writeInt(u32, bytes[0..4], length, .little);
+        bytes[4] = if (is_wide) wide else precision;
+        bytes[5] = @bitCast(scale orelse 0);
         bytes[6] = @backingInt(modifier.element);
         return bytes;
     }
@@ -355,13 +365,19 @@ pub const TypeModifier = struct {
     pub fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
         if (bytes.len < size) return error.InvalidSchemaData;
         const length = std.mem.readInt(u32, bytes[0..4], .little);
+        const element = std.enums.fromInt(ColumnType, bytes[6]) orelse
+            return error.InvalidSchemaData;
+        if (bytes[4] == wide) return .{
+            .precision = @intCast(length >> 16),
+            .scale = @bitCast(@as(u16, @truncate(length))),
+            .element = element,
+        };
         return .{
             .length = length,
             // Silica 2.0 had one text with a length, and no name for it.
             .precision = if (length > 0 and bytes[4] == 0) varchar else bytes[4],
-            .scale = @bitCast(bytes[5]),
-            .element = std.enums.fromInt(ColumnType, bytes[6]) orelse
-                return error.InvalidSchemaData,
+            .scale = @as(i8, @bitCast(bytes[5])),
+            .element = element,
         };
     }
 };

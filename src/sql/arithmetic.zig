@@ -7,6 +7,7 @@
 //! An INTEGER can be added to a DATE, which PostgreSQL allows for its smaller integers only.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
@@ -40,9 +41,9 @@ pub const Operator = enum {
 };
 
 /// `left operator right`. None of the two is NULL.
-pub fn apply(operator: Operator, left: Value, right: Value) Error!Value {
+pub fn apply(gpa: Allocator, operator: Operator, left: Value, right: Value) Error!Value {
     assert(left != .null_value and right != .null_value);
-    return compute(operator, left, right) catch |err| switch (err) {
+    return compute(gpa, operator, left, right) catch |err| switch (err) {
         error.ValueOutOfRange => tooLarge(err, left, right),
         error.TypeError => cast_failure.missingOperator(err, left, operator.sign(), right),
         else => |other| other,
@@ -74,8 +75,8 @@ fn tooLarge(err: Error, left: Value, right: Value) Error {
     return reason.give(err, "22008", "{s} out of range", .{name});
 }
 
-fn compute(operator: Operator, left: Value, right: Value) Error!Value {
-    if (isNumber(left) and isNumber(right)) return ofNumbers(operator, left, right);
+fn compute(gpa: Allocator, operator: Operator, left: Value, right: Value) Error!Value {
+    if (isNumber(left) and isNumber(right)) return ofNumbers(gpa, operator, left, right);
     return switch (operator) {
         .add => try sum(left, right) orelse try sum(right, left) orelse error.TypeError,
         .subtract => difference(left, right),
@@ -118,7 +119,7 @@ fn isNumber(value: Value) bool {
     };
 }
 
-fn ofNumbers(operator: Operator, left: Value, right: Value) Error!Value {
+fn ofNumbers(gpa: Allocator, operator: Operator, left: Value, right: Value) Error!Value {
     if (left == .real or right == .real) {
         return .{ .real = try ofReals(operator, try cast.toReal(left), try cast.toReal(right)) };
     }
@@ -128,11 +129,11 @@ fn ofNumbers(operator: Operator, left: Value, right: Value) Error!Value {
     const a = if (left == .integer) numeric.ofInteger(left.integer) else left.numeric;
     const b = if (right == .integer) numeric.ofInteger(right.integer) else right.numeric;
     return .{ .numeric = try switch (operator) {
-        .add => numeric.add(a, b),
-        .subtract => numeric.subtract(a, b),
-        .multiply => numeric.multiply(a, b),
-        .divide => numeric.divide(a, b),
-        .remainder => numeric.remainder(a, b),
+        .add => numeric.add(gpa, a, b),
+        .subtract => numeric.subtract(gpa, a, b),
+        .multiply => numeric.multiply(gpa, a, b),
+        .divide => numeric.divide(gpa, a, b),
+        .remainder => numeric.remainder(gpa, a, b),
     } };
 }
 

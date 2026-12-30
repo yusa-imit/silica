@@ -97,8 +97,8 @@ pub const DataType = enum {
 pub const TypeModifier = struct {
     element: ?DataType = null,
     length: u32 = 0,
-    precision: u8 = 0,
-    scale: i8 = 0,
+    precision: u16 = 0,
+    scale: i16 = 0,
     /// Null in a statement that the parser has read without a catalog.
     enumeration: ?*const Enumeration = null,
     /// The domain that is named. The rest is the type of its values.
@@ -443,7 +443,7 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_code => "char",
         .type_refcursor => "refcursor",
         .type_object => object: {
-            const object: catalog.ObjectType = @fromBackingInt(conversion.modifier.precision);
+            const object = catalog.ObjectType.of(.integer, .fromAst(null, conversion.modifier)).?;
             break :object @tagName(object);
         },
         .type_range, .type_multirange => |own| range: {

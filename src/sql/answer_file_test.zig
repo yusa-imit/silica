@@ -751,3 +751,7 @@ test "functions that PostgreSQL has since version 15 or 16" {
 test "ON DELETE SET NULL and SET DEFAULT for a part of the key" {
     try expectAnswers("foreign_key_clear");
 }
+
+test "numbers with more than 38 digits, NaN and infinity" {
+    try expectAnswers("numeric_length");
+}

@@ -1724,7 +1724,8 @@ is `?column?`.
 | `DOUBLE PRECISION`, `FLOAT`, `FLOAT8` | 8 bytes | IEEE 754 | 64-bit floating point, 17 digits |
 | `REAL`, `FLOAT4` | 8 bytes | IEEE 754 | The same, under another name |
 | `FLOAT(p)` | 8 bytes | IEEE 754 | A REAL for 1 to 24 bits, a DOUBLE PRECISION for 25 to 53 |
-| `NUMERIC(p, s)` | Variable | Exact decimal | Fixed-point (precision, scale) |
+| `NUMERIC` | Variable | 131072 digits before the point, 16383 behind it | An exact decimal |
+| `NUMERIC(p, s)` | Variable | `p` digits, `s` of them behind the point. 1000 at most | An exact decimal |
 | `DECIMAL(p, s)` | Variable | Exact decimal | Alias for NUMERIC |
 
 **Examples:**
@@ -1737,11 +1738,14 @@ CREATE TABLE products (
 ```
 
 A number with a point or an exponent, such as `1.50` or `1e3`, is a NUMERIC with all of its digits:
-`0.1 + 0.2` is `0.3`. A NUMERIC has 38 digits at most. A number that is too large or too small for
-that, such as `1e300`, is a DOUBLE PRECISION.
+`0.1 + 0.2` is `0.3`. Up to 38 digits are fast. More are as exact, and take longer: `NUMERIC(65, 30)`, which Prisma
+makes for a `Decimal`, has the speed of a short number as long as its values are short.
 
-A NUMERIC has 38 digits at most. `NUMERIC(3, 5)` has zeros behind its point, up to 0.00999, and `NUMERIC(3, -2)` is
-rounded to hundreds: 12345 becomes 12300.
+`NUMERIC(3, 5)` has zeros behind its point, up to 0.00999, and `NUMERIC(3, -2)` is rounded to hundreds: 12345 becomes
+12300. A NUMERIC can be `'NaN'`, `'Infinity'` and `'-Infinity'` too. As in PostgreSQL, NaN is equal to itself and larger
+than all other numbers, so that it has a place in an index. A type with a precision takes NaN, but nothing infinite.
+
+A REAL that becomes a NUMERIC has the 15 digits that are sure: `(0.1::REAL + 0.2::REAL)::NUMERIC` is 0.3.
 
 A REAL of PostgreSQL has 4 bytes, and so 6 digits. Here it keeps all digits of a DOUBLE PRECISION: only the name of
 the column is another one.
@@ -1841,8 +1845,8 @@ SELECT price FROM prices WHERE item = 1 AND current_date BETWEEN since AND until
 ```
 
 Whatever is added to them or taken away, they stay as they are. `isfinite` is false for them, and `extract` gives
-NULL for fields such as the month. The difference between one of them and another time is an error, and so is
-`extract(year FROM ...)`, because a NUMERIC cannot be infinite here. `date_part` can say it, as a REAL.
+NULL for fields such as the month and `Infinity` for the year. The difference between one of them and another time is an
+error.
 
 Some words are times too: `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`, also with a time behind such as
 `'tomorrow 09:00'`, and `'epoch'`, the begin of 1970. A DEFAULT, a CHECK or a view keeps the day when it was
@@ -2454,8 +2458,10 @@ Expressions have the syntax and the rules of PostgreSQL's advanced regular expre
 ### Math Functions
 
 `abs`, `ceil`, `floor`, `mod`, `div`, `gcd`, `lcm`, `round`, `sign` and `trunc` are exact for a NUMERIC.
-Roots, powers, logarithms and the functions of an angle give a REAL. An argument without a result, such as
-in `ln(0)` or `sqrt(-1)`, is an error.
+So are `sqrt`, `exp`, `ln`, `log` and `power`, up to the last digit that they give: at least 16 digits, and as many
+decimals as the number has. For whole numbers and a REAL, they give a REAL, as the functions of an angle always do:
+`sqrt(2)` is 1.4142135623730951, and `sqrt(2.000000000000000000000)` is 1.414213562373095048802. An argument without
+a result, such as in `ln(0)` or `sqrt(-1)`, is an error.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -2467,10 +2473,11 @@ in `ln(0)` or `sqrt(-1)`, is an error.
 | `mod(x, y)` | Remainder, as `%` | `mod(10, 3)` → 1 |
 | `div(x, y)` | How often y fits in x, a NUMERIC | `div(9, 4)` → 2 |
 | `gcd(x, y)`, `lcm(x, y)` | Greatest common divisor, least common multiple | `gcd(12, 18)` → 6 |
-| `factorial(n)` | A NUMERIC, up to 33 | `factorial(5)` → 120 |
+| `factorial(n)` | A NUMERIC, up to 32177 | `factorial(5)` → 120 |
 | `power(x, y)` | Exponentiation | `power(2, 3)` → 8 |
 | `sqrt(x)`, `cbrt(x)` | Square root, cube root | `sqrt(16)` → 4 |
 | `log(x)`, `log10(x)` | Base-10 logarithm | `log(100)` → 2 |
+| `log(base, x)` | Logarithm to another base, a NUMERIC | `log(2, 64)` → 6.0000000000000000 |
 | `ln(x)` | Natural logarithm | `ln(2.71828)` → 1 |
 | `exp(x)` | e^x | `exp(1)` → 2.71828 |
 | `pi()` | Pi constant | `pi()` → 3.14159... |
@@ -2756,6 +2763,8 @@ too many digits for the template is shown as `#`.
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 | `bit_and(expr)`, `bit_or(expr)`, `bit_xor(expr)` | Of the bits of whole numbers | `SELECT bit_or(flags) FROM users` |
+| `variance(expr)`, `stddev(expr)` | How far the values are from their average, as if they were a sample. `var_pop` and `stddev_pop` take them for all that there are. NUMERIC for whole numbers and NUMERIC | `SELECT stddev(age) FROM users` |
+| `corr(y, x)`, `covar_pop`, `covar_samp`, `regr_slope`, `regr_intercept`, `regr_r2` ... | What two columns have to do with each other, a REAL | `SELECT corr(price, sales) FROM products` |
 | `any_value(expr)` | One of the values that are not NULL | `SELECT any_value(name) FROM users` |
 | `range_agg(expr)`, `range_intersect_agg(expr)` | All [ranges](#range-types), or what they have in common | `SELECT range_agg(during) FROM bookings` |
 

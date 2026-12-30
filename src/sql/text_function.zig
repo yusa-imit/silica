@@ -841,13 +841,15 @@ fn sizeInBytes(gpa: Allocator, arguments: []const Value) Error!Value {
         },
         else => break,
     };
-    const number = try cast.parseNumeric(text[0..end]);
+    const number = try cast.parseNumeric(gpa, text[0..end]);
+    defer number.free(gpa);
     const unit = std.mem.trimStart(u8, text[end..], &std.ascii.whitespace);
     const units = [_][]const u8{ "bytes", "kB", "MB", "GB", "TB", "PB" };
     const exponent: u6 = if (unit.len == 0) 0 else for (units, 0..) |name, i| {
         if (std.ascii.eqlIgnoreCase(name, unit)) break @intCast(i);
     } else return error.InvalidArgument;
-    const bytes = try numeric.multiply(number, numeric.ofInteger(@as(i64, 1) << (10 * exponent)));
+    const bytes = try numeric.multiply(gpa, number, .ofInteger(@as(i64, 1) << (10 * exponent)));
+    defer bytes.free(gpa);
     return cast.cast(gpa, .{ .numeric = bytes }, .{ .column_type = .integer }, .explicit);
 }
 

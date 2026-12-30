@@ -307,8 +307,8 @@ fn valueToIndexKey(allocator: Allocator, val: Value) ![]u8 {
         },
         .numeric => |n| {
             const buf = try allocator.alloc(u8, 17);
-            buf[0] = n.scale;
-            const unsigned: u128 = @bitCast(n.value);
+            buf[0] = @truncate(n.scale);
+            const unsigned: u128 = @bitCast(n.short() orelse 0);
             const flipped = unsigned ^ (@as(u128, 1) << 127);
             std.mem.writeInt(u128, buf[1..17], flipped, .big);
             return buf;

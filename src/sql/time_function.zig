@@ -25,7 +25,8 @@ const Error = function_mod.Error;
 const Function = function_mod.Function;
 const Parts = calendar.Parts;
 const Value = @import("executor.zig").Value;
-const Numeric = Value.Numeric;
+const numeric = @import("numeric.zig");
+const Numeric = numeric.Numeric;
 const Zone = time_zone.Zone;
 
 const micros_per_day = calendar.micros_per_day;
@@ -65,7 +66,7 @@ pub const functions = [_]Entry{
     .{ "timezone", ofTimes(&.{ .zone, .moment_in_zone }, atTimeZone) },
     .{ "to_char", Function{ .arguments = &.{ .shown, .text }, .required = 2, .call = toChar } },
     .{ "to_date", ofTimes(&.{ .text, .text }, toDate) },
-    .{ "to_number", ofTimes(&.{ .text, .text }, toNumber) },
+    .{ "to_number", .{ .arguments = &.{ .text, .text }, .required = 2, .call = toNumber } },
     .{ "to_timestamp", Function{
         .arguments = &.{ .any, .text },
         .required = 1,
@@ -259,7 +260,7 @@ fn datePart(values: []const Value) Error!Value {
         error.InvalidArgument => return Field.refuse(unit, value, .missing),
         else => return err,
     };
-    return .{ .real = cast.realOfNumeric(part) };
+    return .{ .real = numeric.toReal(part) };
 }
 
 fn extract(values: []const Value) Error!Value {
@@ -276,10 +277,7 @@ fn extract(values: []const Value) Error!Value {
     if (infinity.isValue(value)) {
         const part = partOfInfinity(value, field);
         if (part == .null_value) return part;
-        const format = "cannot convert infinity to numeric";
-        const refused = reason.give(error.InvalidArgument, "0A000", format, .{});
-        reason.suggest("date_part gives it as a double precision.", .{});
-        return refused;
+        return .{ .numeric = if (part.real > 0) .infinity else .minus_infinity };
     }
     if (value == .date) switch (field) {
         .epoch => return .{ .numeric = whole(@as(i64, value.date) * 86_400) },
@@ -326,7 +324,7 @@ fn partOf(value: Value, field: Field) Error!Numeric {
 }
 
 fn whole(number: i64) Numeric {
-    return .{ .value = number, .scale = 0 };
+    return .ofInteger(number);
 }
 
 fn partOfTimestamp(timestamp: i64, field: Field) Error!Numeric {
@@ -353,11 +351,20 @@ fn partOfTimestamp(timestamp: i64, field: Field) Error!Numeric {
             const iso_year = calendar.IsoWeek.of(days).year;
             return whole(if (iso_year > 0) iso_year else iso_year - 1);
         },
-        .julian => cast.numericOfReal(@as(f64, @floatFromInt(calendar.julianDay(days))) +
+        .julian => julianOf(@as(f64, @floatFromInt(calendar.julianDay(days))) +
             @as(f64, @floatFromInt(parts.time())) / micros_per_day),
-        .epoch => .{ .value = timestamp, .scale = 6 },
+        .epoch => .of(timestamp, 6),
         .timezone, .timezone_hour, .timezone_minute => error.InvalidArgument,
     };
+}
+
+/// The digits that a REAL has are few enough to be in the value itself.
+fn julianOf(day: f64) Error!Numeric {
+    var buffer: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const number = try cast.numericOfReal(fixed.allocator(), day);
+    assert(number.short() != null);
+    return number;
 }
 
 fn partOfInterval(interval: Value.Interval, field: Field) Error!Numeric {
@@ -378,7 +385,7 @@ fn partOfInterval(interval: Value.Interval, field: Field) Error!Numeric {
             const days = @as(i128, parts.month) * 30 + parts.day;
             const seconds = @as(i128, parts.year) * 31_557_600 + days * 86_400;
             const micros = seconds * calendar.micros_per_second + interval.micros;
-            return .{ .value = micros, .scale = 6 };
+            return .of(micros, 6);
         },
         .week, .dow, .isodow, .doy, .isoyear, .julian => error.InvalidArgument,
         .timezone, .timezone_hour, .timezone_minute => error.InvalidArgument,
@@ -388,12 +395,12 @@ fn partOfInterval(interval: Value.Interval, field: Field) Error!Numeric {
 /// The seconds with their fraction, in one of three units.
 fn secondOf(parts: Parts, field: Field) Numeric {
     const micros = parts.second * calendar.micros_per_second + parts.micro;
-    return .{ .value = micros, .scale = switch (field) {
+    return .of(micros, switch (field) {
         .microseconds => 0,
         .milliseconds => 3,
         .second => 6,
         else => unreachable,
-    } };
+    });
 }
 
 /// The number of a century or a millennium, which begins with the year 1 or 1001 and not with 0.
@@ -646,14 +653,14 @@ fn isFinite(values: []const Value) Error!Value {
 
 /// Whether two spans of time have a moment in common. A span has two ends in any order, or one and
 /// how far away the other is. Its last moment does not belong to it, unless it is the only one.
-fn overlaps(_: Allocator, values: []const Value) Error!Value {
+fn overlaps(gpa: Allocator, values: []const Value) Error!Value {
     var moments: [4]Value = values[0..4].*;
     for ([_]usize{ 0, 2 }) |place| {
         if (values[place] == .interval) return error.TypeError;
         if (values[place + 1] != .interval) continue;
         const has_start = values[place] != .null_value;
         moments[place + 1] = if (has_start)
-            try arithmetic.apply(.add, values[place], values[place + 1])
+            try arithmetic.apply(gpa, .add, values[place], values[place + 1])
         else
             .null_value;
     }
@@ -772,8 +779,8 @@ fn toDate(values: []const Value) Error!Value {
     return .{ .date = try time_scan.dateOf(values[0].text, values[1].text) };
 }
 
-fn toNumber(values: []const Value) Error!Value {
-    const number = try number_format.parse(values[0].text, values[1].text) orelse
+fn toNumber(gpa: Allocator, values: []const Value) Error!Value {
+    const number = try number_format.parse(gpa, values[0].text, values[1].text) orelse
         return .null_value;
     return .{ .numeric = number };
 }

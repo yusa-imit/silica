@@ -84,12 +84,12 @@ fn isOpenAbove(parts: []const Range) bool {
     return parts.len > 0 and parts[parts.len - 1].upper == .null_value;
 }
 
-fn lowerEnd(_: Allocator, values: []const Value) Error!Value {
-    return range_mod.whole(partsOf(values[0])).lower;
+fn lowerEnd(gpa: Allocator, values: []const Value) Error!Value {
+    return range_mod.whole(partsOf(values[0])).lower.dupe(gpa);
 }
 
-fn upperEnd(_: Allocator, values: []const Value) Error!Value {
-    return range_mod.whole(partsOf(values[0])).upper;
+fn upperEnd(gpa: Allocator, values: []const Value) Error!Value {
+    return range_mod.whole(partsOf(values[0])).upper.dupe(gpa);
 }
 
 fn whole(gpa: Allocator, values: []const Value) Error!Value {
@@ -104,7 +104,7 @@ fn merged(gpa: Allocator, values: []const Value) Error!Value {
 }
 
 fn multirange(gpa: Allocator, values: []const Value) Error!Value {
-    return .{ .multirange = try gpa.dupe(Range, partsOf(values[0])) };
+    return .{ .multirange = try range_mod.dupeAll(gpa, partsOf(values[0])) };
 }
 
 fn partsAsArray(gpa: Allocator, values: []const Value) Error!Value {
@@ -152,15 +152,17 @@ fn Constructor(comptime kind: Kind) type {
                 }
                 made.has_lower, made.has_upper = try flagsOf(values[2].text);
             }
-            made.lower = try endOf(gpa, values[0]);
-            made.upper = try endOf(gpa, values[1]);
+            var scratch: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch.deinit();
+            made.lower = try endOf(scratch.allocator(), values[0]);
+            made.upper = try endOf(scratch.allocator(), values[1]);
             const own = try Range.init(kind, made);
             return .{ .range = try own.dupe(gpa) };
         }
 
-        fn endOf(gpa: Allocator, value: Value) Error!Value {
+        fn endOf(arena: Allocator, value: Value) Error!Value {
             const context: cast.Context = if (value == .text) .explicit else .assignment;
-            return cast.cast(gpa, value, kind.element(), context);
+            return cast.cast(arena, value, kind.element(), context);
         }
 
         fn multirange(gpa: Allocator, values: []const Value) Error!Value {

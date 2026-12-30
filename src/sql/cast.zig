@@ -20,6 +20,8 @@ const cast_failure = @import("cast_failure.zig");
 const json_path = @import("json_path.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
+const numeric_mod = @import("numeric.zig");
+const Numeric = numeric_mod.Numeric;
 const Place = @import("hidden_column.zig").Place;
 const range_mod = @import("range.zig");
 const reason = @import("reason.zig");
@@ -237,7 +239,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
     // From here on, a CITEXT is a text as any other one.
     if (value == .citext) return convert(gpa, .{ .text = value.citext }, target, context);
     if (value == .jsonb and context == .explicit) {
-        if (try scalarOfJsonb(value.jsonb, target)) |scalar| return scalar;
+        if (try scalarOfJsonb(gpa, value.jsonb, target)) |scalar| return scalar;
     }
     if (target.column_type == .time and infinity.isValue(value)) return .null_value;
     return switch (target.column_type) {
@@ -255,7 +257,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
             .timestamptz = try roundedMoment(try toInstant(value), target.modifier),
         },
         .interval => .{ .interval = try toInterval(value, target.modifier) },
-        .numeric => .{ .numeric = try toNumeric(value, target.modifier) },
+        .numeric => .{ .numeric = try toNumeric(gpa, value, target.modifier) },
         .uuid => .{ .uuid = switch (value) {
             .uuid => |bytes| bytes,
             .text => |text| try parseUuid(text),
@@ -383,9 +385,12 @@ fn keepsText(text: []const u8, value: Value) bool {
         .real => |real| {
             if (startsWithZeros(text)) return false;
             if (!std.math.isFinite(real)) return true;
-            const number = parseDecimal(trimmed(text)) catch return false;
-            const kept = decimalOfReal(real) catch return false;
-            return std.meta.eql(number.withoutZeros(), kept.withoutZeros());
+            // Of 400 digits, there is no REAL that has all.
+            var buffer: [2048]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+            const number = parseNumeric(fixed.allocator(), text) catch return false;
+            const kept = numericOfReal(fixed.allocator(), real) catch return false;
+            return numeric_mod.compare(number, kept) == .eq;
         },
         else => return true,
     }
@@ -504,8 +509,7 @@ fn toInteger(value: Value, context: Context) Error!i64 {
             return if (is_in_range) @intFromFloat(rounded) else Error.ValueOutOfRange;
         },
         .numeric => |v| {
-            const rounded = try rescaled(decimalOf(v), 0);
-            return std.math.cast(i64, rounded) orelse Error.ValueOutOfRange;
+            return numeric_mod.toWhole(i64, v, .nearest) orelse Error.ValueOutOfRange;
         },
         .boolean => |v| return if (context == .explicit) @intFromBool(v) else Error.TypeError,
         .text => |text| return parseWhole(i64, trimmed(text)),
@@ -517,7 +521,11 @@ pub fn toReal(value: Value) Error!f64 {
     switch (value) {
         .integer => |v| return @floatFromInt(v),
         .real => |v| return v,
-        .numeric => |v| return realOfNumeric(v),
+        .numeric => |v| {
+            const real = numeric_mod.toReal(v);
+            const is_out = if (std.math.isInf(real)) v.isFinite() else real == 0 and !v.isZero();
+            return if (is_out) Error.ValueOutOfRange else real;
+        },
         .text => |text| {
             const number = trimmed(text);
             if (std.mem.findScalar(u8, number, '_') != null) return Error.InvalidValue;
@@ -536,21 +544,6 @@ fn refuseCidr(text: []const u8, err: network_mod.Error) Error {
     const refused = reason.give(Error.InvalidValue, "22P02", why, .{text});
     reason.explain("Value has bits set to right of mask.", .{});
     return refused;
-}
-
-/// The nearest number to the decimal.
-pub fn realOfNumeric(numeric: Value.Numeric) f64 {
-    if (@abs(numeric.value) <= 1 << 53 and numeric.scale <= 22) {
-        // Both numbers are exact, so only the division rounds.
-        const divisor: f64 = @floatFromInt(powerOfTen(numeric.scale));
-        return @as(f64, @floatFromInt(numeric.value)) / divisor;
-    }
-    var buffer: [80]u8 = undefined;
-    // SAFETY: an i128 has at most 40 characters and the scale 3.
-    const text = std.fmt.bufPrint(&buffer, "{d}e-{d}", .{ numeric.value, numeric.scale }) catch
-        unreachable;
-    // SAFETY: digits, "e-" and digits are the text of a number.
-    return std.fmt.parseFloat(f64, text) catch unreachable;
 }
 
 fn toBoolean(value: Value, context: Context) Error!bool {
@@ -582,93 +575,148 @@ fn parseBoolean(text: []const u8) ?bool {
     return null;
 }
 
-/// `value * 10 ^ exponent`.
-const Decimal = struct {
-    value: i128,
-    exponent: i32,
-
-    /// The same number with the shortest value.
-    fn withoutZeros(decimal: Decimal) Decimal {
-        if (decimal.value == 0) return .{ .value = 0, .exponent = 0 };
-        var result = decimal;
-        while (@rem(result.value, 10) == 0) {
-            result.value = @divExact(result.value, 10);
-            result.exponent += 1;
-        }
-        return result;
-    }
-};
-
-fn decimalOf(numeric: Value.Numeric) Decimal {
-    return .{ .value = numeric.value, .exponent = -@as(i32, numeric.scale) };
-}
-
-/// The number that the shortest text of a real stands for.
-fn decimalOfReal(real: f64) Error!Decimal {
+/// The decimal that a real is shown as. The caller owns it.
+pub fn numericOfReal(gpa: Allocator, real: f64) Error!Numeric {
+    if (std.math.isNan(real)) return .nan;
+    if (std.math.isInf(real)) return if (real < 0) .minus_infinity else .infinity;
     var buffer: [64]u8 = undefined;
     // SAFETY: the shortest text of an f64 has at most 24 characters.
     const text = std.fmt.bufPrint(&buffer, "{e}", .{real}) catch unreachable;
-    return parseDecimal(text) catch return Error.ValueOutOfRange; // inf and nan.
+    return parseNumeric(gpa, text);
 }
 
-/// The decimal that a real is shown as.
-pub fn numericOfReal(real: f64) Error!Value.Numeric {
-    return numericOf(try decimalOfReal(real), .{});
+/// The 15 digits of a real that are sure, as in PostgreSQL: 0.1 + 0.2 becomes 0.3. The caller owns
+/// the number.
+fn sureNumericOfReal(gpa: Allocator, real: f64) Error!Numeric {
+    const float = std.fmt.float;
+    if (!std.math.isFinite(real) or real == 0) return numericOfReal(gpa, real);
+    const bits: u64 = @bitCast(@abs(real));
+    const tables = float.Backend64_TablesSmall;
+    const shown = float.binaryToDecimal(u64, bits, 52, 11, false, tables);
+    const extra = std.fmt.count("{d}", .{shown.mantissa}) -| 15;
+    const unit = std.math.pow(u64, 10, extra);
+    var number = shown.mantissa / unit;
+    const twice = shown.mantissa % unit * 2;
+    const order = if (twice == unit) orderOfShown(real) else std.math.order(twice, unit);
+    if (order == .gt or (order == .eq and number % 2 == 1)) number += 1;
+    var exponent = @as(i64, shown.exponent) + @as(i64, @intCast(extra));
+    while (number % 10 == 0) : (exponent += 1) number /= 10;
+
+    var buffer: [20]u8 = undefined;
+    // SAFETY: a u64 has at most 20 digits.
+    const digits = std.fmt.bufPrint(&buffer, "{d}", .{number}) catch unreachable;
+    return numeric_mod.ofDigits(gpa, real < 0, digits, -exponent);
 }
 
-fn toNumeric(value: Value, modifier: TypeModifier) Error!Value.Numeric {
-    const decimal: Decimal = switch (value) {
-        .numeric => |v| decimalOf(v),
-        .integer => |v| .{ .value = v, .exponent = 0 },
-        .real => |v| try decimalOfReal(v),
-        .text => |text| try parseDecimal(trimmed(text)),
+/// On which side of the text that shows a real its bits are, without the sign.
+fn orderOfShown(real: f64) std.math.Order {
+    var buffer: [64]u8 = undefined;
+    // SAFETY: the shortest text of an f64 has at most 24 characters.
+    const text = std.fmt.bufPrint(&buffer, "{e}", .{@abs(real)}) catch unreachable;
+    // SAFETY: it is the text of a number.
+    const middle = std.fmt.parseFloat(f128, text) catch unreachable;
+    return std.math.order(@as(f128, @abs(real)), middle);
+}
+
+fn toNumeric(gpa: Allocator, value: Value, modifier: TypeModifier) Error!Numeric {
+    const number: Numeric = switch (value) {
+        .numeric => |v| if (modifier.precision == 0)
+            return v.dupe(gpa)
+        else
+            return numeric_mod.fitted(gpa, v, modifier.precision, modifier.scale),
+        .integer => |v| .ofInteger(v),
+        .real => |v| try sureNumericOfReal(gpa, v),
+        .text => |text| try parseNumeric(gpa, text),
         else => return Error.TypeError,
     };
-    return numericOf(decimal, modifier);
+    if (modifier.precision == 0) return number;
+    defer number.free(gpa);
+    return numeric_mod.fitted(gpa, number, modifier.precision, modifier.scale);
 }
 
-/// The text as a NUMERIC with all of its digits.
-pub fn parseNumeric(text: []const u8) Error!Value.Numeric {
-    return numericOf(try parseDecimal(trimmed(text)), .{});
-}
+/// The text as a NUMERIC with all of its digits. The caller owns it.
+pub fn parseNumeric(gpa: Allocator, text: []const u8) Error!Numeric {
+    const own = trimmed(text);
+    if (infiniteOf(own)) |special| return special;
+    var scanner: Scanner = .{ .text = own };
+    const is_negative = scanner.takeSign();
+    if (baseOf(own[scanner.at..])) |base| return numericOfBase(gpa, own, base);
 
-fn numericOf(decimal: Decimal, modifier: TypeModifier) Error!Value.Numeric {
-    if (modifier.precision == 0) {
-        const scale = @max(0, -decimal.exponent);
-        if (scale > numeric_digits_max) return Error.ValueOutOfRange;
-        return .{ .value = try rescaled(decimal, scale), .scale = @intCast(scale) };
+    const start = scanner.at;
+    var value: u128 = 0;
+    var is_short = true;
+    var exponent: i64 = 0;
+    var digits_count: usize = 0;
+    var is_fraction = false;
+    while (scanner.peek()) |character| : (scanner.at += 1) switch (character) {
+        '0'...'9' => {
+            const moved, const is_far = @mulWithOverflow(value, 10);
+            value, const is_over = @addWithOverflow(moved, character - '0');
+            if (is_far | is_over != 0) is_short = false;
+            if (is_fraction) exponent -= 1;
+            digits_count += 1;
+        },
+        '.' => {
+            if (is_fraction) return Error.InvalidValue;
+            is_fraction = true;
+        },
+        else => if (!scanner.isGap(10)) break,
+    };
+    if (digits_count == 0) return Error.InvalidValue;
+    const mantissa = own[start..scanner.at];
+    if (scanner.take('e') or scanner.take('E')) {
+        const is_small = scanner.takeSign();
+        const power = try scanner.power();
+        exponent += if (is_small) -power else power;
     }
-    assert(modifier.precision <= numeric_digits_max);
-    const value = try rescaled(decimal, modifier.scale);
-    if (@abs(value) >= powerOfTen(modifier.precision)) return Error.ValueOutOfRange;
-    if (modifier.scale >= 0) return .{ .value = value, .scale = @intCast(modifier.scale) };
-    const hundreds: Decimal = .{ .value = value, .exponent = -@as(i32, modifier.scale) };
-    return .{ .value = try rescaled(hundreds, 0), .scale = 0 };
-}
+    if (!scanner.isAtEnd()) return Error.InvalidValue;
 
-/// The most digits that a NUMERIC can have.
-pub const numeric_digits_max = 38;
-
-fn powerOfTen(exponent: u32) u128 {
-    assert(exponent <= numeric_digits_max);
-    return std.math.pow(u128, 10, exponent);
-}
-
-/// `decimal * 10 ^ scale`, rounded to the nearest integer. A half goes away from zero.
-fn rescaled(decimal: Decimal, scale: i32) Error!i128 {
-    if (decimal.value == 0) return 0;
-    const shift = decimal.exponent + scale;
-    if (shift > numeric_digits_max) return Error.ValueOutOfRange;
-    if (shift >= 0) {
-        const factor: i128 = @intCast(powerOfTen(@intCast(shift)));
-        return std.math.mul(i128, decimal.value, factor) catch Error.ValueOutOfRange;
+    if (is_short and exponent <= 0 and -exponent <= numeric_mod.short_digits_max) {
+        if (std.math.cast(i128, value)) |digits| {
+            return .of(if (is_negative) -digits else digits, @intCast(-exponent));
+        }
     }
-    if (-shift > numeric_digits_max) return 0;
-    const divisor: i128 = @intCast(powerOfTen(@intCast(-shift)));
-    const quotient = @divTrunc(decimal.value, divisor);
-    const remainder = @abs(@rem(decimal.value, divisor));
-    if (remainder < @divExact(@abs(divisor), 2)) return quotient;
-    return if (decimal.value < 0) quotient - 1 else quotient + 1;
+    const digits = try gpa.alloc(u8, digits_count);
+    defer gpa.free(digits);
+    var count: usize = 0;
+    for (mantissa) |character| if (std.ascii.isDigit(character)) {
+        digits[count] = character;
+        count += 1;
+    };
+    return numeric_mod.ofDigits(gpa, is_negative, digits, -exponent);
+}
+
+/// `NaN`, `Infinity` or `-inf`, in any case.
+pub fn infiniteOf(text: []const u8) ?Numeric {
+    if (std.ascii.eqlIgnoreCase(text, "nan")) return .nan;
+    var scanner: Scanner = .{ .text = text };
+    const is_negative = scanner.takeSign();
+    const word = text[scanner.at..];
+    if (!std.ascii.eqlIgnoreCase(word, "infinity") and !std.ascii.eqlIgnoreCase(word, "inf")) {
+        return null;
+    }
+    return if (is_negative) .minus_infinity else .infinity;
+}
+
+/// `0xff` and the like, which can have as many digits as they want.
+fn numericOfBase(gpa: Allocator, text: []const u8, base: u8) Error!Numeric {
+    if (parseWhole(i128, text)) |whole| return .of(whole, 0) else |err| switch (err) {
+        error.ValueOutOfRange => {},
+        else => |other| return other,
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const is_negative = text[0] == '-';
+    const digits = std.mem.trimStart(u8, text, "+-")[2..];
+    const plain = try std.mem.replaceOwned(u8, arena, digits, "_", "");
+    var big: std.math.big.int.Managed = try .init(arena);
+    big.setString(base, plain) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidCharacter, error.InvalidBase => Error.InvalidValue,
+    };
+    if (is_negative) big.negate();
+    return numeric_mod.ofBig(gpa, &big, 0);
 }
 
 /// A whole number as SQL has it: `1_000`, `0x3e8`, `0o1750` or `0b1111101000`, and a sign.
@@ -706,39 +754,6 @@ pub fn baseOf(number: []const u8) ?u8 {
         'b', 'B' => 2,
         else => null,
     };
-}
-
-fn parseDecimal(text: []const u8) Error!Decimal {
-    var scanner: Scanner = .{ .text = text };
-    const is_negative = scanner.takeSign();
-    if (baseOf(text[scanner.at..]) != null) {
-        return .{ .value = try parseWhole(i128, text), .exponent = 0 };
-    }
-    var value: i128 = 0;
-    var exponent: i32 = 0;
-    var digits_count: usize = 0;
-    var is_fraction = false;
-    while (scanner.peek()) |character| : (scanner.at += 1) switch (character) {
-        '0'...'9' => {
-            value = std.math.mul(i128, value, 10) catch return Error.ValueOutOfRange;
-            value = std.math.add(i128, value, character - '0') catch return Error.ValueOutOfRange;
-            if (is_fraction) exponent -= 1;
-            digits_count += 1;
-        },
-        '.' => {
-            if (is_fraction) return Error.InvalidValue;
-            is_fraction = true;
-        },
-        else => if (!scanner.isGap(10)) break,
-    };
-    if (digits_count == 0) return Error.InvalidValue;
-    if (scanner.take('e') or scanner.take('E')) {
-        const is_small = scanner.takeSign();
-        const power = try scanner.power();
-        exponent += if (is_small) -power else power;
-    }
-    if (!scanner.isAtEnd()) return Error.InvalidValue;
-    return .{ .value = if (is_negative) -value else value, .exponent = exponent };
 }
 
 // ── Text and bytes ─────────────────────
@@ -856,7 +871,7 @@ fn toJsonb(gpa: Allocator, value: Value, context: Context) Error![]u8 {
 
 /// The number or the truth value that a JSONB has. Null if the type is no type of numbers and not
 /// BOOLEAN.
-fn scalarOfJsonb(jsonb: []const u8, target: Target) Error!?Value {
+fn scalarOfJsonb(gpa: Allocator, jsonb: []const u8, target: Target) Error!?Value {
     const is_boolean = target.column_type == .boolean;
     const text: Value = .{ .text = jsonb };
     const kind = json.kindOf(jsonb);
@@ -868,9 +883,10 @@ fn scalarOfJsonb(jsonb: []const u8, target: Target) Error!?Value {
     return switch (target.column_type) {
         .boolean => .{ .boolean = try toBoolean(text, .explicit) },
         .real => .{ .real = try toReal(text) },
-        .numeric => .{ .numeric = try toNumeric(text, target.modifier) },
+        .numeric => .{ .numeric = try toNumeric(gpa, text, target.modifier) },
         else => integer: {
-            const number: Value = .{ .numeric = try toNumeric(text, .{}) };
+            const number: Value = .{ .numeric = try toNumeric(gpa, text, .{}) };
+            defer number.free(gpa);
             const whole = try toInteger(number, .explicit);
             break :integer .{ .integer = try inBytes(whole, target.modifier) };
         },
@@ -972,7 +988,7 @@ fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
 /// The microseconds with as many digits of the second as the type has. A half goes away from 0.
 fn roundedMicros(micros: i128, modifier: TypeModifier) i128 {
     if (modifier.precision == 0) return micros;
-    const unit: i128 = @intCast(powerOfTen(@intCast(second_digits_max - modifier.scale)));
+    const unit = std.math.pow(i128, 10, @intCast(second_digits_max - modifier.scale));
     const half = @divTrunc(unit, 2);
     const moved = if (micros < 0) micros - half else micros + half;
     return moved - @rem(moved, unit);
@@ -1353,7 +1369,7 @@ const Scanner = struct {
             if (scanner.isGap(10)) continue;
             if (!std.ascii.isDigit(character)) break;
             number = number * 10 + (character - '0');
-            if (number > 9999) return Error.ValueOutOfRange;
+            if (number > 999_999) return Error.ValueOutOfRange;
         }
         return if (scanner.at == start) Error.InvalidValue else number;
     }
@@ -1630,7 +1646,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .timestamp => |v| formatTimestamp(gpa, v, ""),
         .timestamptz => |v| formatInstant(gpa, v, .shortest),
         .interval => |v| formatInterval(gpa, v),
-        .numeric => |v| formatNumeric(gpa, v),
+        .numeric => |v| numeric_mod.format(gpa, v),
         .uuid => |v| formatUuid(gpa, v),
         .inet, .cidr => |v| network_mod.format(gpa, v, if (value == .cidr) .always else .if_needed),
         .array => |v| formatArray(gpa, v),
@@ -1760,20 +1776,6 @@ pub fn formatInterval(gpa: Allocator, interval: Value.Interval) error{OutOfMemor
     defer gpa.free(time);
     try text.appendSlice(gpa, time);
     return text.toOwnedSlice(gpa);
-}
-
-/// Such as `123.45`, with as many digits after the point as the number has.
-pub fn formatNumeric(gpa: Allocator, numeric: Value.Numeric) error{OutOfMemory}![]u8 {
-    const digits = @abs(numeric.value);
-    const sign = if (numeric.value < 0) "-" else "";
-    if (numeric.scale == 0) return std.fmt.allocPrint(gpa, "{s}{d}", .{ sign, digits });
-    const divisor = powerOfTen(numeric.scale);
-    return std.fmt.allocPrint(gpa, "{s}{d}.{[2]d:0>[3]}", .{
-        sign,
-        digits / divisor,
-        digits % divisor,
-        numeric.scale,
-    });
 }
 
 pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {

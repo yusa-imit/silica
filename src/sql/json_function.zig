@@ -202,7 +202,8 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         try cast.format(gpa, value);
     defer gpa.free(text);
     const is_bare = switch (value) {
-        .integer, .numeric, .boolean => true,
+        .integer, .boolean => true,
+        .numeric => |number| number.isFinite(),
         .real => |real| std.math.isFinite(real),
         else => false,
     };
