@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const nowMs = cluster_mod.nowMs;
 const patience_ms = 20_000;
+/// Longer than a slow machine is busy with a commit of 38 MB: the test wants to know who leads.
+const raft_timeout = "2000";
 const servers_max = 4;
 
 const Server = struct {
@@ -47,7 +49,7 @@ const Test = struct {
             "--raft-nodes",
             nodes.?,
             "--raft-timeout",
-            "250",
+            raft_timeout,
             "--raft-log-size",
             "16mb",
         }));
