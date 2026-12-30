@@ -11,6 +11,7 @@ const cast_failure = @import("cast_failure.zig");
 const cursor = @import("cursor.zig");
 const json_constructor = @import("json_constructor.zig");
 const json_path_function = @import("json_path_function.zig");
+const pattern_list = @import("pattern_list.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
 const select_plan = @import("select_plan.zig");
@@ -137,8 +138,8 @@ pub const Printer = struct {
                 try out.writeAll(")");
             },
             .in_list => |in| try self.list(in.expr, in.list, in.negated),
-            .any => |any| try self.quantified(any.expr, any.op, "ANY", any.array),
-            .all => |all| try self.quantified(all.expr, all.op, "ALL", all.array),
+            .any => |any| try self.quantified(any.expr, any.op.sign(), "ANY", any.array),
+            .all => |all| try self.quantified(all.expr, all.op.sign(), "ALL", all.array),
             .case_expr => |*case| try self.caseOf(case),
             .cast => |conversion| {
                 const target: cast.Target =
@@ -169,6 +170,11 @@ pub const Printer = struct {
                 if (exists.negated) try out.writeAll(")");
             },
             .function_call => |*call| {
+                if (pattern_list.ofFunction(call.name)) |found| {
+                    const sign, const quantifier = found;
+                    const word = if (quantifier == .any) "ANY" else "ALL";
+                    return self.quantified(call.args[0], @tagName(sign), word, call.args[1]);
+                }
                 if (call.is_operator) if (signOf(call.name, call.args.len)) |sign| {
                     return self.operator(call.args[0], sign, call.args[1]);
                 };
@@ -410,13 +416,13 @@ pub const Printer = struct {
     fn quantified(
         self: *const Printer,
         expr: *const Expr,
-        op: ast.BinaryOp,
+        sign: []const u8,
         word: []const u8,
         array: *const Expr,
     ) Error!void {
         try self.out.writeAll("(");
         try self.write(expr);
-        try self.out.print(" {s} {s} (", .{ op.sign(), word });
+        try self.out.print(" {s} {s} (", .{ sign, word });
         try self.write(array);
         try self.out.writeAll("))");
     }

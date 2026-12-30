@@ -11,6 +11,7 @@ const json_path_function = @import("json_path_function.zig");
 const math_function = @import("math_function.zig");
 const network_function = @import("network_function.zig");
 const range_function = @import("range_function.zig");
+const pattern_list = @import("pattern_list.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
 const text_function = @import("text_function.zig");
@@ -38,6 +39,8 @@ pub const Argument = enum {
     integer,
     /// What `substring` looks for: the place where it begins, or a regular expression.
     place_or_pattern,
+    /// How many characters `substring` gives, or the escape character of a pattern.
+    count_or_escape,
     /// INTEGER, NUMERIC or REAL.
     number,
     /// The same, but a text of the statement is a NUMERIC and not a REAL.
@@ -84,8 +87,8 @@ pub const Argument = enum {
     /// The arrays of the call have elements of the type `element`.
     pub fn typeOfText(self: Argument, element: ColumnType) ?cast.Target {
         const column_type: ColumnType = switch (self) {
-            .any, .text, .text_or_bytes, .place_or_pattern, .zone, .range => return null,
-            .search_config, .document => return null,
+            .any, .text, .text_or_bytes, .place_or_pattern, .count_or_escape => return null,
+            .zone, .range, .search_config, .document => return null,
             .element => if (element == .untyped) return null else element,
             .bytes => .blob,
             .integer => .integer,
@@ -142,7 +145,7 @@ pub const Argument = enum {
             .bytes => own == .blob,
             .text_or_bytes => own == .text or own == .blob,
             .integer => own == .integer,
-            .place_or_pattern => own == .integer or own == .text,
+            .place_or_pattern, .count_or_escape => own == .integer or own == .text,
             .number, .decimal => own == .integer or own == .numeric or own == .real,
             .array, .texts, .reals => own == .array,
             .boolean => own == .boolean,
@@ -226,8 +229,8 @@ pub const Entry = struct { []const u8, Function };
 const functions = std.StaticStringMap(Function).initComptime(
     array_function.functions ++ json_function.functions ++ json_path_function.functions ++
         math_function.functions ++ network_function.functions ++ range_function.functions ++
-        regexp_function.functions ++ search_function.functions ++ text_function.functions ++
-        time_function.functions,
+        pattern_list.functions ++ regexp_function.functions ++ search_function.functions ++
+        text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

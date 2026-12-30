@@ -35,6 +35,7 @@ const network_function = @import("network_function.zig");
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const part_change = @import("part_change.zig");
+const pattern_list = @import("pattern_list.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
@@ -3572,6 +3573,7 @@ const Typing = struct {
             inline .any, .all => |each| {
                 const value = try self.typeOf(each.expr, scope);
                 const array = try self.typeOf(each.array, scope);
+                try checkList(array);
                 if (isTyped(value) and !areComparable(arrayOf(value), array)) {
                     return self.missingOperator(value, each.op.sign(), elementOf(array));
                 }
@@ -4068,6 +4070,9 @@ const Typing = struct {
             self.giveParameter(arg, plain(wanted));
         }
         const named = function_mod.find(name) orelse return;
+        if (pattern_list.ofFunction(name)) |own_sign| {
+            try self.checkPatterns(own_sign[0], types[0], types[1]);
+        }
         const own_types = try self.arena.allocator().alloc(ColumnType, types.len);
         for (own_types, types) |*to, each| to.* = each.column_type;
         const function = named.formFor(own_types);
@@ -4110,6 +4115,28 @@ const Typing = struct {
                 else => self.giveParameter(arg, target),
             }
         }
+    }
+
+    /// Refuses `a = ANY (b)` if `b` is no array.
+    fn checkList(list: Target) Error!void {
+        if (!isTyped(list) or list.column_type == .array) return;
+        const text = "op ANY/ALL (array) requires array on right side";
+        return reason.give(@as(Error, error.InvalidValue), "42809", text, .{});
+    }
+
+    /// Refuses `1 LIKE ANY (list)` and `text LIKE ANY (numbers)`.
+    fn checkPatterns(
+        self: *Typing,
+        sign: pattern_list.Sign,
+        text: Target,
+        list: Target,
+    ) Error!void {
+        try checkList(list);
+        // The texts of `ARRAY['a%', 'b%']` have become ones already.
+        const element = if (isTyped(list)) elementOf(list) else untyped;
+        const pattern = if (isTyped(element)) element else plain(.text);
+        if (isTextOrOpen(text) and isTextOrOpen(pattern)) return;
+        return self.missingOperator(text, @tagName(sign), pattern);
     }
 
     /// NULLIF compares its arguments with `=` and gives the left side of that: NULLIF(1, 2.5) is a
@@ -4883,6 +4910,22 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "regexp_count", gives_integer },
     .{ "regexp_instr", gives_integer },
     .{ "regexp_like", gives(.boolean) },
+    .{ "~~ any", gives(.boolean) },
+    .{ "~~ all", gives(.boolean) },
+    .{ "!~~ any", gives(.boolean) },
+    .{ "!~~ all", gives(.boolean) },
+    .{ "~~* any", gives(.boolean) },
+    .{ "~~* all", gives(.boolean) },
+    .{ "!~~* any", gives(.boolean) },
+    .{ "!~~* all", gives(.boolean) },
+    .{ "~ any", gives(.boolean) },
+    .{ "~ all", gives(.boolean) },
+    .{ "!~ any", gives(.boolean) },
+    .{ "!~ all", gives(.boolean) },
+    .{ "~* any", gives(.boolean) },
+    .{ "~* all", gives(.boolean) },
+    .{ "!~* any", gives(.boolean) },
+    .{ "!~* all", gives(.boolean) },
     .{ "regexp_match", .text_array },
     .{ "regexp_split_to_array", .text_array },
     .{ "regexp_replace", gives(.text) },

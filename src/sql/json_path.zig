@@ -9,6 +9,7 @@ const Writer = std.Io.Writer;
 
 const Characters = @import("characters.zig").Characters;
 const json = @import("json.zig");
+const pattern_mod = @import("pattern.zig");
 const reason = @import("reason.zig");
 const regex = @import("../util/regex.zig");
 const Scanner = @import("json_path_scan.zig").Scanner;
@@ -503,10 +504,8 @@ const Parser = struct {
         // A mistake in the expression is one of the path, also if no text comes to it.
         const characters: Characters = try .init(self.arena, pattern);
         const options = flags.options();
-        _ = regex.Regex.compile(self.arena, characters.codes, options, .not_needed) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return reason.give(error.InvalidValue, "2201B", "invalid regular expression", .{});
-        };
+        _ = pattern_mod.compile(self.arena, characters.codes, options, .not_needed) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidValue;
         return self.make(.{ .like_regex = .{ .text = text, .pattern = pattern, .flags = flags } });
     }
 

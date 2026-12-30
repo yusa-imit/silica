@@ -711,6 +711,20 @@ pub const BinaryOp = enum {
     /// `@@`, for a search in text and for a path into JSON.
     ts_match,
 
+    /// Whether it gives a BOOLEAN.
+    pub fn isCondition(self: BinaryOp) bool {
+        return switch (self) {
+            .equal, .not_equal, .less_than, .greater_than => true,
+            .less_than_or_equal, .greater_than_or_equal, .@"and", .@"or" => true,
+            .json_contains, .json_contained_by, .ts_match => true,
+            .json_key_exists, .json_any_key_exists, .json_all_keys_exist => true,
+            .add, .subtract, .multiply, .divide, .modulo, .concat => false,
+            .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => false,
+            .json_extract, .json_extract_text, .json_path_extract => false,
+            .json_path_extract_text, .json_delete_path => false,
+        };
+    }
+
     /// How a statement writes it.
     pub fn sign(self: BinaryOp) []const u8 {
         return switch (self) {

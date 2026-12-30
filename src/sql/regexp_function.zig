@@ -4,7 +4,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const Characters = @import("characters.zig").Characters;
+const characters_mod = @import("characters.zig");
+const Characters = characters_mod.Characters;
 const function_mod = @import("function.zig");
 const Argument = function_mod.Argument;
 const Database = @import("engine.zig").Database;
@@ -12,7 +13,9 @@ const Entry = function_mod.Entry;
 const Error = function_mod.Error;
 const Function = function_mod.Function;
 const Match = regex.Match;
+const pattern_mod = @import("pattern.zig");
 const regex = @import("../util/regex.zig");
+const reason = @import("reason.zig");
 const Regex = regex.Regex;
 const set_function = @import("set_function.zig");
 const Value = @import("executor.zig").Value;
@@ -54,10 +57,14 @@ const Flags = struct {
 
     fn parse(text: []const u8) Error!Flags {
         var flags: Flags = .{};
-        for (text) |letter| switch (letter) {
+        for (text, 0..) |letter, i| switch (letter) {
             'g' => flags.is_global = true,
             else => flags.options.set(letter) catch |err| switch (err) {
-                error.InvalidPattern => return error.InvalidArgument,
+                error.InvalidPattern => {
+                    const wrong = text[i..][0..characters_mod.lengthAt(text, i)];
+                    const words = "invalid regular expression option: \"{s}\"";
+                    return reason.give(error.InvalidArgument, "22023", words, .{wrong});
+                },
                 else => return err,
             },
         };
@@ -65,11 +72,22 @@ const Flags = struct {
     }
 
     /// For a function that finds one match, or always all.
-    fn parseWithoutGlobal(text: []const u8) Error!Flags {
+    fn parseWithoutGlobal(comptime function: []const u8, text: []const u8) Error!Flags {
         const flags: Flags = try .parse(text);
-        return if (flags.is_global) error.InvalidArgument else flags;
+        if (!flags.is_global) return flags;
+        const words = function ++ "() does not support the \"global\" option";
+        const err = reason.give(error.InvalidArgument, "22023", words, .{});
+        if (comptime std.mem.eql(u8, function, "regexp_match")) {
+            reason.suggest("Use the regexp_matches function instead.", .{});
+        }
+        return err;
     }
 };
+
+fn wrongNumber(comptime parameter: []const u8, number: i64) error{InvalidArgument} {
+    const words = "invalid value for parameter \"" ++ parameter ++ "\": {d}";
+    return reason.give(error.InvalidArgument, "22023", words, .{number});
+}
 
 /// The matches of an expression in a text, one after the other.
 const Matches = struct {
@@ -87,10 +105,10 @@ const Matches = struct {
         start: i64,
         groups: Regex.Groups,
     ) Error!Matches {
-        if (start < 1) return error.InvalidArgument;
+        if (start < 1) return wrongNumber("start", start);
         const pattern_codes = (try Characters.init(arena, pattern)).codes;
         const expression = try arena.create(Regex);
-        expression.* = try .compile(arena, pattern_codes, options, groups);
+        expression.* = try pattern_mod.compile(arena, pattern_codes, options, groups);
         const characters: Characters = try .init(arena, text);
         return .{
             .characters = characters,
@@ -109,7 +127,7 @@ const Matches = struct {
 
     /// The match with this number, from 1.
     fn at(self: *Matches, number: i64) Error!?Match {
-        if (number < 1) return error.InvalidArgument;
+        if (number < 1) return wrongNumber("n", number);
         for (1..@intCast(number)) |_| _ = try self.next() orelse return null;
         return self.next();
     }
@@ -136,7 +154,7 @@ fn textAt(arguments: []const Value, index: usize) []const u8 {
 fn isMatch(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    const flags: Flags = try .parseWithoutGlobal("regexp_like", textAt(arguments, 2));
     var matches: Matches = try .init(
         arena.allocator(),
         arguments[0].text,
@@ -148,10 +166,24 @@ fn isMatch(gpa: Allocator, arguments: []const Value) Error!Value {
     return .{ .boolean = try matches.searcher.isMatch() };
 }
 
+/// Whether a part of the text matches.
+pub fn fits(
+    gpa: Allocator,
+    text: []const u8,
+    pattern: []const u8,
+    ignores_case: bool,
+) Error!bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const options: regex.Options = .{ .ignore_case = ignores_case };
+    var matches: Matches = try .init(arena.allocator(), text, pattern, options, 1, .not_needed);
+    return matches.searcher.isMatch();
+}
+
 fn countMatches(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 3));
+    const flags: Flags = try .parseWithoutGlobal("regexp_count", textAt(arguments, 3));
     var matches: Matches = try .init(
         arena.allocator(),
         arguments[0].text,
@@ -178,7 +210,7 @@ fn firstMatch(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    const flags: Flags = try .parseWithoutGlobal("regexp_match", textAt(arguments, 2));
     var matches: Matches =
         try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .needed);
     const match = try matches.next() orelse return .null_value;
@@ -242,7 +274,7 @@ fn split(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    const flags: Flags = try .parseWithoutGlobal("regexp_split_to_array", textAt(arguments, 2));
     var matches: Matches =
         try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .not_needed);
     const text_end = matches.characters.codes.len;
@@ -277,7 +309,7 @@ fn find(
     number: i64,
     group: i64,
 ) Error!?Match {
-    if (group < 0) return error.InvalidArgument;
+    if (group < 0) return wrongNumber("subexpr", group);
     const match = try matches.at(number) orelse return null;
     // An expression without groups is its own first group.
     if (group == 0 or (group == 1 and matches.expression.groups_count == 0)) return match;
@@ -293,9 +325,9 @@ fn placeOf(gpa: Allocator, arguments: []const Value) Error!Value {
     const is_end = switch (integerAt(arguments, 4, 0)) {
         0 => false,
         1 => true,
-        else => return error.InvalidArgument,
+        else => |number| return wrongNumber("endoption", number),
     };
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 5));
+    const flags: Flags = try .parseWithoutGlobal("regexp_instr", textAt(arguments, 5));
     const start = integerAt(arguments, 2, 1);
     var matches: Matches =
         try .init(arena, arguments[0].text, arguments[1].text, flags.options, start, .needed);
@@ -310,7 +342,7 @@ fn textOf(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 4));
+    const flags: Flags = try .parseWithoutGlobal("regexp_substr", textAt(arguments, 4));
     const start = integerAt(arguments, 2, 1);
     var matches: Matches =
         try .init(arena, arguments[0].text, arguments[1].text, flags.options, start, .needed);
@@ -336,7 +368,7 @@ fn replace(gpa: Allocator, arguments: []const Value) Error!Value {
         flags = try .parse(textAt(arguments, 5));
     }
     const number = integerAt(arguments, 4, if (flags.is_global) 0 else 1);
-    if (number < 0) return error.InvalidArgument;
+    if (number < 0) return wrongNumber("n", number);
     const new: Replacement = try .parse(arena, arguments[2].text);
     const groups: Regex.Groups = if (new.has_groups) .needed else .not_needed;
     var matches: Matches =

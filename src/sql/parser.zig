@@ -43,6 +43,7 @@ const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const partition_syntax = @import("partition_syntax.zig");
+const pattern_list = @import("pattern_list.zig");
 const storage_option = @import("storage_option.zig");
 const stored_setting = @import("stored_setting.zig");
 const calendar = @import("calendar.zig");
@@ -7107,8 +7108,13 @@ pub const Parser = struct {
                 left = try self.parseInExpr(left, false);
                 continue;
             }
-            if (self.check(.kw_like) or self.check(.kw_ilike) or self.check(.kw_similar)) {
+            const is_similar = self.check(.kw_similar) and self.checkAhead(.kw_to, 1);
+            if (self.check(.kw_like) or self.check(.kw_ilike) or is_similar) {
                 left = try self.parseLikeExpr(left, false);
+                continue;
+            }
+            if (self.check(.like_operator)) {
+                left = try self.parseLikeOperator(left);
                 continue;
             }
             if (isRegexOperator(self.peek().type)) {
@@ -7158,8 +7164,8 @@ pub const Parser = struct {
                 left = try self.parseTerms(left, op, prec);
                 continue;
             }
-            if (self.check(.kw_any) or self.check(.kw_all)) {
-                left = try self.parseQuantified(left, op);
+            if (self.matchQuantifier()) |quantifier| {
+                left = try self.parseQuantified(left, op, quantifier);
                 continue;
             }
 
@@ -7216,11 +7222,14 @@ pub const Parser = struct {
         self: *Parser,
         value: *const ast.Expr,
         op: ast.BinaryOp,
+        quantifier: pattern_list.Quantifier,
     ) Error!*const ast.Expr {
-        const is_any = self.advance().type == .kw_any;
-        if (!self.check(.left_paren)) _ = try self.expect(.left_paren);
-        var operand = try self.parsePrimary();
-        while (operand.* == .paren) operand = operand.paren;
+        const is_any = quantifier == .any;
+        const operand = try self.parseList();
+        if (!op.isCondition()) {
+            const text = "op ANY/ALL (array) requires operator to yield boolean";
+            return self.refuse(self.peek(), "42809", text, .{});
+        }
         if (operand.* != .subquery) return self.quantified(is_any, value, op, operand);
         // `= ANY` is IN, and `<> ALL` is NOT IN.
         if (op == @as(ast.BinaryOp, if (is_any) .equal else .not_equal)) {
@@ -7232,6 +7241,39 @@ pub const Parser = struct {
         }
         const array = try self.arena.create(ast.Expr, .{ .array_subquery = operand.subquery });
         return self.quantified(is_any, value, op, array);
+    }
+
+    /// The word ANY, SOME or ALL behind an operator, or null. SOME is ANY.
+    fn matchQuantifier(self: *Parser) ?pattern_list.Quantifier {
+        if (!self.checkAhead(.left_paren, 1)) return null;
+        if (self.match(.kw_any) or self.matchWord("some")) return .any;
+        return if (self.match(.kw_all)) .all else null;
+    }
+
+    /// The parentheses behind ANY.
+    fn parseList(self: *Parser) Error!*const ast.Expr {
+        var operand = try self.parsePrimary();
+        while (operand.* == .paren) operand = operand.paren;
+        return operand;
+    }
+
+    /// The rest of `text LIKE ANY (patterns)`, or null if there is only one pattern.
+    fn parsePatterns(
+        self: *Parser,
+        text: *const ast.Expr,
+        sign: pattern_list.Sign,
+    ) Error!?*const ast.Expr {
+        const quantifier = self.matchQuantifier() orelse return null;
+        const list = try self.parseList();
+        const patterns = if (list.* != .subquery)
+            list
+        else
+            try self.arena.create(ast.Expr, .{ .array_subquery = list.subquery });
+        return try self.arena.create(ast.Expr, .{ .function_call = .{
+            .name = pattern_list.nameOf(sign, quantifier),
+            .args = try self.arena.dupeSlice(*const ast.Expr, &.{ text, patterns }),
+            .is_operator = true,
+        } });
     }
 
     fn quantified(
@@ -7664,11 +7706,19 @@ pub const Parser = struct {
             return json_constructor.parse(self, start, constructor);
         }
         const name = try self.expectCalled();
+        const is_quoted = self.tokens[self.pos - 1].type == .quoted_identifier;
+        if (!is_quoted and quantifiers.has(name)) {
+            const text = "ANY and ALL are not supported behind this operator";
+            return self.refuse(start, "0A000", text, .{});
+        }
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
         };
-        if (std.ascii.eqlIgnoreCase(name, "position")) return self.parsePosition(name);
+        if (std.ascii.eqlIgnoreCase(name, "position")) {
+            return self.parsePosition(name, is_quoted);
+        }
+        if (text_forms.has(name)) return self.parseTextForm();
         if (std.ascii.eqlIgnoreCase(name, "trim")) return self.parseTrim();
 
         var distinct = false;
@@ -7923,6 +7973,11 @@ pub const Parser = struct {
         if (std.ascii.eqlIgnoreCase(function, "substring")) switch (args.items.len) {
             1 => {
                 if (self.match(.kw_from)) return true;
+                if (self.match(.kw_similar)) {
+                    try args.append(self.alloc(), try self.parseExpr(0));
+                    try self.expectWord("escape");
+                    return true;
+                }
                 if (!self.match(.kw_for)) return false;
                 const one = try self.arena.create(ast.Expr, .{ .integer_literal = 1 });
                 try args.append(self.alloc(), one);
@@ -7940,9 +7995,36 @@ pub const Parser = struct {
         return false;
     }
 
-    /// The rest of `position(part IN text)`.
-    fn parsePosition(self: *Parser, name: []const u8) Error!*const ast.Expr {
+    /// The words that no function has as its name. Where an operator can stand before one of them,
+    /// `matchQuantifier` has taken it.
+    const quantifiers = std.StaticStringMapWithEql(
+        void,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(.{ .{"all"}, .{"any"}, .{"some"} });
+
+    /// The old functions of PostgreSQL that give the text of a value, or a text as it is.
+    const text_forms = std.StaticStringMap(void).initComptime(.{
+        .{"int2vectorout"}, .{"oidvectorout"}, .{"textin"}, .{"textout"},
+    });
+
+    fn parseTextForm(self: *Parser) Error!*const ast.Expr {
+        const value = try self.parseExpr(0);
+        _ = try self.expect(.right_paren);
+        return self.arena.create(ast.Expr, .{ .cast = .{
+            .expr = value,
+            .target_type = .type_text,
+        } });
+    }
+
+    /// The rest of `position(part IN text)`, or of `"position"(text, part)`, where the name is one
+    /// of a function and not a word of the language.
+    fn parsePosition(self: *Parser, name: []const u8, is_quoted: bool) Error!*const ast.Expr {
         const part = try self.parseExpr(precedence.membership + 1);
+        if (is_quoted and self.match(.comma)) {
+            const other = try self.parseExpr(0);
+            _ = try self.expect(.right_paren);
+            return self.callOf(name, &.{ part, other });
+        }
         _ = try self.expect(.kw_in);
         const text = try self.parseExpr(0);
         _ = try self.expect(.right_paren);
@@ -8386,7 +8468,10 @@ pub const Parser = struct {
     /// The rest of `value LIKE pattern ESCAPE '!'`, or of one with ILIKE or SIMILAR TO.
     fn parseLikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         const kind = self.advance().type;
-        if (kind == .kw_similar) _ = try self.expect(.kw_to);
+        if (kind == .kw_similar) _ = try self.expect(.kw_to) else {
+            const sign: pattern_list.Sign = .ofLike(kind == .kw_ilike, negated);
+            if (try self.parsePatterns(expr, sign)) |call| return call;
+        }
         var pattern = try self.parseExpr(precedence.membership + 1);
         if (self.matchWord("escape")) {
             const args = [_]*const ast.Expr{
@@ -8408,6 +8493,18 @@ pub const Parser = struct {
         } });
     }
 
+    /// `a ~~ b` is `a LIKE b`, but binds like the other operators.
+    fn parseLikeOperator(self: *Parser, text: *const ast.Expr) Error!*const ast.Expr {
+        const sign = std.meta.stringToEnum(pattern_list.Sign, self.lexeme(self.advance())).?;
+        if (try self.parsePatterns(text, sign)) |call| return call;
+        return self.arena.create(ast.Expr, .{ .like = .{
+            .expr = text,
+            .pattern = try self.parseExpr(precedence.other + 1),
+            .negated = sign.isNegated(),
+            .ilike = sign.ignoresCase(),
+        } });
+    }
+
     fn isRegexOperator(token: TokenType) bool {
         return switch (token) {
             .bitwise_not, .regex_match_any_case, .regex_no_match, .regex_no_match_any_case => true,
@@ -8417,7 +8514,9 @@ pub const Parser = struct {
 
     /// `a ~* b` is `regexp_like(a, b, 'i')`, and `!~` is the opposite of `~`.
     fn parseRegexExpr(self: *Parser, text: *const ast.Expr) Error!*const ast.Expr {
+        const sign = std.meta.stringToEnum(pattern_list.Sign, self.lexeme(self.peek())).?;
         const operator = self.advance().type;
+        if (try self.parsePatterns(text, sign)) |call| return call;
         const pattern = try self.parseExpr(precedence.other + 1);
         const flags = try self.arena.create(ast.Expr, .{ .string_literal = "i" });
         const is_any_case = operator == .regex_match_any_case or
@@ -8484,6 +8583,7 @@ pub const Parser = struct {
             .regex_match_any_case,
             .regex_no_match,
             .regex_no_match_any_case,
+            .like_operator,
             => precedence.other,
             .json_extract, .json_extract_text => precedence.other,
             // A parameter cannot follow a value, so `?` there is the operator for a key.

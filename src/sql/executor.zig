@@ -1884,6 +1884,9 @@ fn matchesElements(
         const is_match = if (element == .array)
             try matchesElements(gpa, quantifier, op, operand, element.array)
         else is_match: {
+            if (!isComparisonOp(op)) {
+                break :is_match try conditionHolds(gpa, op, operand, .{ .value = element });
+            }
             const is_known = isComparable(operand.value, element) or operand.isUntyped();
             if (!is_known) return EvalError.TypeError;
             break :is_match try compareOperands(gpa, op, operand, .{ .value = element });
@@ -1895,6 +1898,13 @@ fn matchesElements(
         if (truth == (quantifier == .any)) break;
     }
     return truth;
+}
+
+/// Whether `left op right` is true, for an operator such as `@>`.
+fn conditionHolds(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!Truth {
+    const answer = try evalOperands(gpa, op, left, right);
+    defer answer.free(gpa);
+    return truthOf(gpa, .{ .value = answer });
 }
 
 /// Whether there is an order between the values that PostgreSQL knows too.

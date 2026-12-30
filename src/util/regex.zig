@@ -27,6 +27,39 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// What is wrong with an expression that is none.
+pub const Fault = enum {
+    options,
+    embedded_option,
+    parentheses,
+    brackets,
+    braces,
+    repetition,
+    /// There is nothing in front of a `*`, or nothing that can be repeated.
+    operand,
+    escape,
+    group_number,
+    range,
+    class,
+
+    /// In the words of PostgreSQL.
+    pub fn text(self: Fault) []const u8 {
+        return switch (self) {
+            .options => "the options exclude each other",
+            .embedded_option => "invalid embedded option",
+            .parentheses => "parentheses () not balanced",
+            .brackets => "brackets [] not balanced",
+            .braces => "braces {} not balanced",
+            .repetition => "invalid repetition count(s)",
+            .operand => "quantifier operand invalid",
+            .escape => "invalid escape \\ sequence",
+            .group_number => "invalid backreference number",
+            .range => "invalid character range",
+            .class => "invalid character class",
+        };
+    }
+};
+
 pub const Options = struct {
     /// Only the letters A to Z have another case.
     ignore_case: bool = false,
@@ -71,14 +104,16 @@ pub const Regex = struct {
 
     pub const Groups = enum { needed, not_needed };
 
-    /// Lives as long as the arena.
+    /// Lives as long as the arena. Sets `fault` with `error.InvalidPattern`.
     pub fn compile(
         arena: Allocator,
         pattern: []const u21,
         options: Options,
         groups: Groups,
+        fault: *Fault,
     ) Error!Regex {
         var compiler: Compiler = .{ .arena = arena };
+        errdefer fault.* = compiler.fault;
         const parsed = try parser.parse(&compiler, pattern, options, groups);
         const program = try compiler.compile(parsed.node, .forward);
         const plan = try plan_mod.make(&compiler, parsed.node);

@@ -2253,10 +2253,15 @@ of one line go from left to right.
 | `SIMILAR TO pattern` | The same with `\|`, `*`, `+`, `?`, `{2,3}`, `(...)` and `[a-z]` |
 | `~ pattern`, `~* pattern` | A part of the text matches a regular expression, with any case for `~*` |
 | `NOT LIKE`, `NOT SIMILAR TO`, `!~`, `!~*` | The opposite |
+| `= ANY (list)`, `<> ALL (list)` | Whether the comparison is true for one element of an array, or for each of them |
+| `LIKE ANY (list)`, `~ ALL (list)` | The same for `LIKE`, `ILIKE`, `NOT LIKE` and regular expressions |
 
 A backslash takes the meaning from the character behind it: `LIKE '10\%'` finds `10%` only. `ESCAPE`
 names another character for that: `LIKE '10!%' ESCAPE '!'`. Patterns are for texts. `id LIKE '1%'` with
 an INTEGER is an error; use `CAST(id AS TEXT)`.
+
+`list` is an array, or a query with one column: `name ILIKE ANY (ARRAY['%kim%', '%lee%'])`. `SOME` is another
+word for ANY. `~~` is LIKE, `~~*` ILIKE, and `!~~` and `!~~*` are the opposite: a dump of PostgreSQL has these.
 
 ### Logical Operators
 
@@ -2402,6 +2407,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `right(str, n)` | Last n characters, or all but the first -n | `right('hello', 2)` → 'lo' |
 | `substring(str, start, len)` | A part, also as `substr` and as `substring(str FROM start FOR len)` | `substring('hello', 2, 3)` → 'ell' |
 | `substring(str FROM pattern)` | The part that a regular expression matches, or the first `(...)` of it | `substring('id=42' FROM '\d+')` → '42' |
+| `substring(str SIMILAR pattern ESCAPE '#')` | The part between two `#"` of a pattern of `SIMILAR TO` | `substring('id=42;' SIMILAR '%=#"[0-9]+#";%' ESCAPE '#')` → '42' |
 | `overlay(str, new, start, len)` | Replace a part, also as `overlay(str PLACING new FROM start FOR len)` | `overlay('hello', 'ipp', 3, 2)` → 'heippo' |
 | `strpos(str, part)` | Position of a part, or 0, also as `position(part IN str)` | `strpos('hello', 'll')` → 3 |
 | `starts_with(str, prefix)` | Check prefix | `starts_with('hello', 'he')` → true |
@@ -3606,7 +3612,7 @@ SELECT id FROM customers WHERE name % 'jon smit' ORDER BY name <-> 'jon smit' LI
 `<->`, `<<->`, `<->>`, `<<<->` and `<->>>` give the distances, which are 1 minus these similarities.
 
 An index with `gin_trgm_ops` or `gist_trgm_ops` helps with LIKE, ILIKE, `~`, `~*`, `=` and the operators of the
-table above, also behind AND and OR. Both make the same index here.
+table above, also behind AND and OR and with `ANY (list)`. Both make the same index here.
 
 - The index needs 3 characters in a row, or 2 with the start or the end of a word: `LIKE '%smi%'` and `LIKE 'sm%'`
   use it, and `LIKE '%sm%'` reads the whole table.

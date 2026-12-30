@@ -186,6 +186,8 @@ pub const TokenType = enum {
     regex_match_any_case, // ~*
     regex_no_match, // !~
     regex_no_match_any_case, // !~*
+    /// `~~`, `~~*`, `!~~` and `!~~*`, which are LIKE and ILIKE.
+    like_operator,
     left_shift, // <<
     right_shift, // >>
     json_extract, // ->
@@ -645,6 +647,10 @@ pub const Tokenizer = struct {
             '/' => return self.singleChar(.slash),
             '%' => return self.trigramOperator() orelse self.singleChar(.percent),
             '~' => {
+                if (std.mem.startsWith(u8, self.source[start..], "~~")) {
+                    self.pos += if (std.mem.startsWith(u8, self.source[start..], "~~*")) 3 else 2;
+                    return .{ .type = .like_operator, .start = start, .len = self.pos - start };
+                }
                 if (std.mem.startsWith(u8, self.source[start..], "~*")) {
                     self.pos += 2;
                     return .{ .type = .regex_match_any_case, .start = start, .len = 2 };
@@ -678,6 +684,10 @@ pub const Tokenizer = struct {
                 if (self.pos < self.source.len and self.source[self.pos] == '=') {
                     self.pos += 1;
                     return .{ .type = .not_equals, .start = start, .len = 2 };
+                }
+                if (std.mem.startsWith(u8, self.source[start..], "!~~")) {
+                    self.pos += if (std.mem.startsWith(u8, self.source[start..], "!~~*")) 3 else 2;
+                    return .{ .type = .like_operator, .start = start, .len = self.pos - start };
                 }
                 if (std.mem.startsWith(u8, self.source[start..], "!~*")) {
                     self.pos += 2;

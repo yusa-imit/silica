@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`LIKE ANY (ARRAY['a%', 'b%'])`**, and the same with ALL, SOME, ILIKE, NOT LIKE and the regular expressions of `~`.
+  An index of trigrams helps with it.
+- The names that a dump of PostgreSQL has in the place of what somebody has written: the operators `~~`, `~~*`, `!~~`
+  and `!~~*` for LIKE and ILIKE, `similar_to_escape` and `similar_escape` for SIMILAR TO, and
+  `"position"(text, part)`. A view of GitLab could not be loaded without them.
+- `substring(text SIMILAR pattern ESCAPE '#')`, which gives the part between two `#"`.
 - **Triggers with all rows of a statement**: `REFERENCING OLD TABLE AS before NEW TABLE AS after` gives the function
   of an AFTER trigger the changed rows as tables. For many rows that is faster than a trigger for each one.
 - **`CREATE CONSTRAINT TRIGGER`**, which can wait for the end of the transaction. `SET CONSTRAINTS` says when it runs.
@@ -407,6 +413,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- `1 + ANY (ARRAY[1])`, `'x' || ANY (...)` and `document @> ANY (...)` ended the whole server. The first two are errors,
+  as in PostgreSQL, and the last one works.
+- The error for a wrong regular expression says what is wrong with it, in the words of PostgreSQL:
+  `invalid regular expression: parentheses () not balanced`. So do those for the other arguments of the functions with
+  one, such as `g` for `regexp_match`. They were `the pattern is not valid` and
+  `the function has no value for this argument`.
+- `'x' LIKE 'x\'` is false and no error. The end of the pattern matters only if the text gets there.
 - `pg_trigger_depth()` in the `WHEN` of a trigger was one too many, so that `WHEN (pg_trigger_depth() = 0)`, which keeps
   a trigger from firing itself, kept it from firing at all.
 - `TG_ARGV` is NULL for a trigger without arguments, and `ALTER TABLE ... DISABLE TRIGGER` on a view says so in its

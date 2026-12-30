@@ -29,7 +29,7 @@ fn writeText(random: std.Random, writer: *std.Io.Writer, length_max: usize) !voi
 }
 
 fn writeCondition(random: std.Random, writer: *std.Io.Writer, column: []const u8) !void {
-    switch (random.uintLessThan(u8, 8)) {
+    switch (random.uintLessThan(u8, 9)) {
         0, 1, 2 => {
             const name = if (random.boolean()) "LIKE" else "ILIKE";
             try writer.print("{s} {s} '", .{ column, name });
@@ -54,6 +54,25 @@ fn writeCondition(random: std.Random, writer: *std.Io.Writer, column: []const u8
             try writer.print("{s} = '", .{column});
             try writeText(random, writer, 4);
             try writer.writeAll("'");
+        },
+        6 => {
+            const signs = [_][]const u8{ "LIKE", "~~*", "~", "NOT LIKE", "ILIKE" };
+            const words = [_][]const u8{ "ANY", "ALL", "SOME" };
+            const sign = signs[random.uintLessThan(usize, signs.len)];
+            const word = words[random.uintLessThan(usize, words.len)];
+            try writer.print("{s} {s} {s} (ARRAY[", .{ column, sign, word });
+            for (0..1 + random.uintLessThan(usize, 3)) |i| {
+                if (i > 0) try writer.writeAll(", ");
+                if (random.uintLessThan(u8, 6) == 0) {
+                    try writer.writeAll("NULL");
+                    continue;
+                }
+                const around = if (sign[0] == '~' and sign.len == 1) "" else "%";
+                try writer.print("'{s}", .{around});
+                try writeText(random, writer, 4);
+                try writer.print("{s}'", .{around});
+            }
+            try writer.writeAll("]::TEXT[])");
         },
         else => {
             const sign = if (random.boolean()) "~" else "~*";

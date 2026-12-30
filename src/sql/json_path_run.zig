@@ -19,6 +19,7 @@ const Moment = moments.Moment;
 const moments = @import("json_path_moment.zig");
 const numeric_math = @import("numeric.zig");
 const Path = json_path.Path;
+const pattern_mod = @import("pattern.zig");
 const reason = @import("reason.zig");
 const Regex = @import("../util/regex.zig").Regex;
 const Step = json_path.Step;
@@ -759,7 +760,8 @@ const Follower = struct {
                     errdefer _ = self.expressions.remove(condition);
                     const codes = (try Characters.init(self.arena, like.pattern)).codes;
                     const options = like.flags.options();
-                    entry.value_ptr.* = try .compile(self.arena, codes, options, .not_needed);
+                    const arena = self.arena;
+                    entry.value_ptr.* = try pattern_mod.compile(arena, codes, options, .not_needed);
                 }
                 const text = try json.stringBytes(self.arena, a.json);
                 const characters: Characters = try .init(self.arena, text);

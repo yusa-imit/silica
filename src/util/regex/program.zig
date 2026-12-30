@@ -7,7 +7,8 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Class = @import("class.zig").Class;
-const Error = @import("../regex.zig").Error;
+const Error = regex.Error;
+const regex = @import("../regex.zig");
 
 /// A regular expression as it is written.
 pub const Node = union(enum) {
@@ -80,6 +81,8 @@ pub const Compiler = struct {
     arena: Allocator,
     programs_count: u32 = 0,
     steps_count: usize = 0,
+    /// What `error.InvalidPattern` of the parser is about.
+    fault: regex.Fault = .options,
 
     /// Bounds the memory for `((a{255}){255}){255}`.
     const steps_max = 200_000;

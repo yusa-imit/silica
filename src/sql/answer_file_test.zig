@@ -783,3 +783,16 @@ test "triggers that do the work of a statement on a view" {
 test "what INSTEAD OF triggers can be, and what the catalog has of them" {
     try expectAnswers("instead_of_rule");
 }
+
+test "a text and the patterns of a list" {
+    try expectAnswers("pattern_list");
+    try expectAnswers("pattern_index");
+}
+
+test "what is wrong with a pattern" {
+    try expectAnswers("pattern_error");
+}
+
+test "the regular expression of a pattern of SIMILAR TO" {
+    try expectAnswers("similar_escape");
+}
