@@ -31,6 +31,7 @@ const Span = @import("stability.zig").Span;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const input_check = @import("input_check.zig");
+const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
@@ -38,6 +39,7 @@ const partition_condition = @import("partition_condition.zig");
 const partition_system = @import("partition_system.zig");
 const privilege_function = @import("privilege_function.zig");
 const random_function = @import("random_function.zig");
+const object_names = @import("object_names.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
@@ -403,6 +405,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "regtypein", named(.regtype, true) },
     .{ "regtypeout", nameOf(.regtype) },
     .{ "shobj_description", call(.description, &.{ number_oid, own_name }, 2, plain_text) },
+    .{ "record_names", stable(object_names.run, &.{ anything, plain_text }, 2, anything) },
     .{ "tidin", fixed(readPlace, &.{anything}, objectTarget(.tid)) },
     .{ "tidout", fixed(placeText, &.{anything}, plain_text) },
     .{ "to_regclass", named(.regclass, false) },
@@ -412,6 +415,36 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "to_regrole", named(.regrole, false) },
     .{ "to_regtype", named(.regtype, false) },
 });
+
+/// The value for a place of the type `target`. The names of objects become their numbers where the
+/// type is `regclass` or its like, also in an array or a row. Everything else stays as it is.
+pub fn withNumbers(
+    db: *Database,
+    arena: Allocator,
+    value: Value,
+    target: Target,
+) EvalError!Value {
+    const is_list = target.column_type == .array;
+    if (inputFunction(if (is_list) target.element() else target)) |name| {
+        const names = switch (value) {
+            .text => if (is_list) try cast.cast(arena, value, text_list, .assignment) else value,
+            .array => value,
+            else => return value,
+        };
+        if (is_list != (names == .array)) return value;
+        const function = find(name).?; // SAFETY: `inputFunction` has its name.
+        return run(db, arena, function, &.{names});
+    }
+    const composite = target.modifier.composite orelse return value;
+    if (is_list or value != .record) return value;
+    const record = value.record;
+    if (record.values.len != composite.fields.len) return value;
+    const own = try arena.alloc(Value, record.values.len);
+    for (own, record.values, composite.fields) |*to, from, *field| {
+        to.* = try withNumbers(db, arena, from, field.type);
+    }
+    return .{ .record = .{ .names = record.names, .values = own } };
+}
 
 pub fn find(name: []const u8) ?*const Function {
     const place = functions.getIndex(name) orelse return null;
@@ -492,7 +525,8 @@ pub fn run(
     };
     var arguments: [arguments_max]Value = @splat(.null_value);
     for (arguments[0..values.len], values, function.arguments[0..values.len]) |*to, value, wanted| {
-        to.* = try one.argument(value, wanted);
+        const has_names = function.kind == .number_of and value == .array;
+        to.* = if (has_names) value else try one.argument(value, wanted);
     }
     one.arguments = arguments[0..function.arguments.len];
     const result = one.answer(function.kind) catch |err| switch (err) {
@@ -800,9 +834,17 @@ pub const Call = struct {
         switch (kind) {
             .name_of => |object| return self.nameOfObject(object, self.arguments[0]),
             .number_of => |wanted| {
-                const text = self.arguments[0].text;
-                const found = try self.numberNamed(wanted.object, text, wanted.is_needed);
-                return if (found) |own| .{ .integer = own } else .null_value;
+                if (self.arguments[0] != .array) {
+                    const text = self.arguments[0].text;
+                    const found = try self.numberNamed(wanted.object, text, wanted.is_needed);
+                    return if (found) |own| .{ .integer = own } else .null_value;
+                }
+                const numbers = try self.arena.dupe(Value, self.arguments[0].array);
+                for (numbers) |*number| if (number.* == .text) {
+                    const found = try self.numberNamed(wanted.object, number.text, true);
+                    number.* = .{ .integer = found.? };
+                };
+                return .{ .array = numbers };
             },
             .vector_text => {
                 if (self.arguments[0] != .array) return error.TypeError;
@@ -916,9 +958,12 @@ pub const Call = struct {
             .updatable => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 if (found.kind == .table) return .{ .integer = 4 + 8 + 16 };
-                const columns = try self.writableColumns(found) orelse return .{ .integer = 0 };
-                const has_column = std.mem.findScalar(bool, columns, true) != null;
-                return .{ .integer = if (has_column) 4 + 8 + 16 else 16 };
+                var bits: i64 = if (self.flag(1)) try self.doneByTriggers(found) else 0;
+                if (try self.writableColumns(found)) |columns| {
+                    const has_column = std.mem.findScalar(bool, columns, true) != null;
+                    bits |= if (has_column) 4 + 8 + 16 else 16;
+                }
+                return .{ .integer = bits };
             },
             .column_updatable => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
@@ -937,6 +982,19 @@ pub const Call = struct {
             .plain => unreachable, // SAFETY: `run` has done it.
             .nothing => return .null_value,
         }
+    }
+
+    /// What INSTEAD OF triggers do with the rows of a view: 4 stands for UPDATE, 8 for INSERT and
+    /// 16 for DELETE.
+    fn doneByTriggers(self: *Call, found: *const Relation) EvalError!i64 {
+        var bits: i64 = 0;
+        const all = [_]ast.TriggerEvent{ .update, .insert, .delete };
+        for (all, [_]i64{ 4, 8, 16 }) |event, bit| {
+            const has = instead_of.has(&self.snapshot.catalog, found.name, event) catch |err|
+                return evalError(self.db, Database.catalogError(err));
+            if (has) bits |= bit;
+        }
+        return bits;
     }
 
     /// For each column of a view whether a statement can change it. Null if a statement cannot
@@ -1168,12 +1226,16 @@ pub const Call = struct {
                         return self.written();
                     }
                 }
+                for (try self.triggers()) |*trigger| {
+                    const constraint = &(trigger.trigger.constraint orelse continue);
+                    if (try numberOfTrigger(snapshot, trigger) != wanted) continue;
+                    try system_text.writeTriggerConstraint(out, constraint);
+                    return self.written();
+                }
                 return .null_value;
             },
             .trigger => {
-                const triggers = partition_system.triggers(snapshot, self.arena) catch |err|
-                    return evalError(self.db, Database.catalogError(err));
-                for (triggers) |*own| {
+                for (try self.triggers()) |*own| {
                     if (own.number != wanted) continue;
                     try self.writeTrigger(&own.trigger);
                     return self.written();
@@ -1200,6 +1262,19 @@ pub const Call = struct {
             else => unreachable, // `answer` calls it for these.
         }
         return self.written();
+    }
+
+    fn triggers(self: *Call) EvalError![]const partition_system.Trigger {
+        return partition_system.triggers(self.snapshot, self.arena) catch |err|
+            evalError(self.db, Database.catalogError(err));
+    }
+
+    fn numberOfTrigger(
+        snapshot: *Snapshot,
+        trigger: *const partition_system.Trigger,
+    ) Allocator.Error!u32 {
+        const own = &trigger.trigger;
+        return system_rows.constraintNumber(snapshot, own.table, own.name);
     }
 
     fn writeTrigger(

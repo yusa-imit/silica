@@ -30,6 +30,7 @@ const json_path_function = @import("json_path_function.zig");
 const json_record = @import("json_record.zig");
 const record_mod = @import("record.zig");
 const regexp_function = @import("regexp_function.zig");
+const statistics_function = @import("statistics_function.zig");
 const cast = @import("cast.zig");
 const Argument = @import("function.zig").Argument;
 const Target = cast.Target;
@@ -114,6 +115,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     } },
     .{ "pg_partition_ancestors", partition_system.ancestors_function },
     .{ "pg_partition_tree", partition_system.tree_function },
+    .{ statistics_function.name, statistics_function.rows_function },
+    .{ statistics_function.name ++ "_info", statistics_function.info_function },
     .{ "regexp_matches", regexp_function.matches_function },
     .{ "regexp_split_to_table", Function{
         .args_min = 2,

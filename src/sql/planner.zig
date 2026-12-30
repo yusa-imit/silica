@@ -619,6 +619,8 @@ pub const LogicalPlan = struct {
         /// Whether there are other tables. If so, `root` has a scan with a `command`, and it gives
         /// rows of the target together with rows of those.
         is_joined: bool,
+        /// Whether it is a view, and its triggers do the work. Then `root` reads the view.
+        is_instead: bool = false,
     };
 };
 
@@ -1438,6 +1440,7 @@ pub const Planner = struct {
             .table = stmt.table,
             .alias = stmt.alias,
             .is_joined = stmt.from != null,
+            .is_instead = self.schema.hasInstead(stmt.table, .update),
         };
         const where = if (stmt.is_only)
             try self.withoutPartitions(stmt.table, stmt.where)
@@ -1476,7 +1479,9 @@ pub const Planner = struct {
         beside: ?ast.JoinedTables,
         where: ?*const ast.Expr,
     ) PlanError!*const PlanNode {
-        var node: *const PlanNode = if (beside) |tables|
+        var node: *const PlanNode = if (target.is_instead)
+            try select_plan.planView(self, target, beside)
+        else if (beside) |tables|
             try select_plan.planBeside(self, target, command, tables)
         else
             try self.createNode(.{ .scan = .{ .table = target.table, .alias = target.alias } });
@@ -1509,7 +1514,8 @@ pub const Planner = struct {
         returning: ?[]const ast.ResultColumn,
     ) PlanError!?[]const ast.ResultColumn {
         const items = returning orelse return null;
-        return if (target.is_joined) try select_plan.expandStars(self, rows, items) else items;
+        const has_all = target.is_joined or target.is_instead;
+        return if (has_all) try select_plan.expandStars(self, rows, items) else items;
     }
 
     fn planMerge(self: *Planner, stmt: ast.MergeStmt) PlanError!LogicalPlan {
@@ -1528,6 +1534,7 @@ pub const Planner = struct {
             .table = stmt.table,
             .alias = stmt.alias,
             .is_joined = stmt.using != null,
+            .is_instead = self.schema.hasInstead(stmt.table, .delete),
         };
         const where = if (stmt.is_only)
             try self.withoutPartitions(stmt.table, stmt.where)

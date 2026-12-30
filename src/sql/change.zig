@@ -29,6 +29,8 @@ const explain = @import("explain.zig");
 const explain_plan = @import("explain_plan.zig");
 const Origin = @import("hidden_column.zig").Origin;
 const inside = @import("inside.zig");
+const instead_of = @import("instead_of.zig");
+const interrupt = @import("interrupt.zig");
 const materialized_view = @import("materialized_view.zig");
 const merge_mod = @import("merge.zig");
 const planner = @import("planner.zig");
@@ -135,6 +137,7 @@ const Statement = struct {
         db.change_depth += @intFromBool(is_change);
         defer db.change_depth -= @intFromBool(is_change);
         try self.begin(main, plan.changes_read);
+        self.shareTriggers();
         const is_dry = db.isLooking();
         if (!is_dry and self.hasCompany()) self.frozen = try inside.freeze(db);
         defer self.thaw();
@@ -321,9 +324,39 @@ const Statement = struct {
         defer self.db.leavePart(&scope);
         for (self.changes.items) |change| {
             const writer = &change.writer;
-            const table = &change.target.table;
-            try cascade.finish(table, &change.triggers, writer.done.items, writer.leaves);
+            const all = try self.allRowsOf(change);
+            const triggers = &change.triggers;
+            const done = writer.done.items;
+            try cascade.finish(&change.target.table, triggers, done, all, writer.leaves);
         }
+    }
+
+    /// The triggers for a statement fire once for each table and event.
+    fn shareTriggers(self: *Statement) void {
+        const all = self.begun.items;
+        for (all, 0..) |change, i| for (all[i + 1 ..]) |later| {
+            if (!std.mem.eql(u8, change.target.table.name, later.target.table.name)) continue;
+            later.triggers.begun_by_other.setUnion(change.events);
+        };
+    }
+
+    /// The rows that all changes of the statement have written to the table of this one. The later
+    /// ones of them fire the triggers of the statement.
+    fn allRowsOf(self: *Statement, change: *Change) Allocator.Error![]const ChangedRow {
+        const name = change.target.table.name;
+        var rows: std.ArrayList(ChangedRow) = .empty;
+        var is_later = false;
+        for (self.changes.items) |other| {
+            if (other == change) {
+                is_later = true;
+            } else {
+                if (!std.mem.eql(u8, name, other.target.table.name)) continue;
+                if (is_later) change.triggers.ended_by_other.setUnion(other.events);
+            }
+            if (!change.triggers.hasTransition()) continue;
+            try rows.appendSlice(self.arena.allocator(), other.writer.done.items);
+        }
+        return rows.items;
     }
 
     fn openTarget(
@@ -346,7 +379,11 @@ const Change = struct {
     plan: *const LogicalPlan,
     ops: *OperatorChain = undefined,
     target: WriteTarget = undefined,
+    /// Whether it is a view, and its triggers do the work.
+    is_instead: bool = false,
     triggers: Triggers = undefined,
+    /// What it can do to rows.
+    events: trigger.EventSet = .empty,
     work: Work = undefined,
     writer: RowWriter = undefined,
     /// What RETURNING gives. The allocator of the database owns it.
@@ -372,7 +409,8 @@ const Change = struct {
         const statement = self.statement;
         const db = statement.db;
         const arena = statement.arena.allocator();
-        if (self.plan.shows_hidden) try self.target.showHidden(db, arena);
+        if (self.plan.shows_hidden and !self.is_instead) try self.target.showHidden(db, arena);
+        self.events = events.kinds();
         self.triggers = try .load(db, statement.arena, &self.target, events);
         const calls_company = statement.callsCompany();
         self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
@@ -398,8 +436,11 @@ const Change = struct {
     fn run(self: *Change) EngineError!void {
         switch (self.work) {
             .insert => try self.insertRows(self.plan.root.values),
-            .update => |columns| try self.updateRows(self.plan.root.project, columns),
-            .delete => try self.deleteRows(),
+            .update => |columns| if (self.is_instead)
+                try self.updateInstead(self.plan.root.project, columns)
+            else
+                try self.updateRows(self.plan.root.project, columns),
+            .delete => if (self.is_instead) try self.deleteInstead() else try self.deleteRows(),
             .merge => |*merge| {
                 const taken = if (self.statement.taken) |*taken| taken else null;
                 try merge.run(self.plan.root, self.ops, taken, &self.writer);
@@ -429,14 +470,19 @@ const Change = struct {
     // ── INSERT ──
 
     fn beginInsert(self: *Change, insert: PlanNode.Values) EngineError!trigger.Events {
-        self.target = try self.statement.openTarget(insert.table, .{
-            .kind = .insert,
-            .reads_rows = insert.returning != null,
-        }, .change);
+        const db = self.statement.db;
+        self.is_instead = instead_of.has(&db.catalog, insert.table, .insert) catch |err|
+            return Database.catalogError(err);
+        self.target = if (self.is_instead)
+            try instead_of.target(db, self.statement.arena, insert.table)
+        else
+            try self.statement.openTarget(insert.table, .{
+                .kind = .insert,
+                .reads_rows = insert.returning != null,
+            }, .change);
         self.target.overriding = insert.overriding;
         self.work = .insert;
         const clause = insert.on_conflict orelse return .{ .insert = true };
-        const db = self.statement.db;
         try db.checkConflictTarget(&self.target.table, clause.conflict_target);
         if (clause.action == .update) {
             try exclusion.checkUpdate(db, &self.target.table, clause.conflict_target);
@@ -474,7 +520,7 @@ const Change = struct {
                 try self.insertRow(try db.evalInsertRow(gpa, target, targets, exprs, &no_columns));
             }
         }
-        if (self.writer.is_prompt) return;
+        if (self.writer.is_prompt or self.is_instead) return;
         try self.writer.finishInserts(target, insert.on_conflict);
         if (!self.returnsWritten()) return;
         for (self.writer.done.items) |row| try self.takeInserted(row);
@@ -511,6 +557,11 @@ const Change = struct {
     }
 
     fn insertRow(self: *Change, values: []Value) EngineError!void {
+        if (self.is_instead) {
+            const gpa = self.statement.arena.allocator();
+            const new = try self.insteadOf(gpa, .{ .old = null, .new = values }) orelse return;
+            return self.returnInserted(.{ .old = null, .new = new });
+        }
         const clause = self.plan.root.values.on_conflict;
         const row = try self.writer.insert(&self.target, values, clause) orelse return;
         if (!self.returnsWritten()) return self.returnInserted(row);
@@ -662,8 +713,74 @@ const Change = struct {
         try self.writer.finish();
     }
 
+    // ── A view whose triggers do the work ──
+
+    /// Lets the triggers of the view do what the statement wants of a row. The result is what
+    /// RETURNING shows of it, or null if they have left the row out. `gpa` owns the result.
+    fn insteadOf(self: *Change, gpa: Allocator, row: ChangedRow) EngineError!?[]const Value {
+        try interrupt.goOn();
+        const done = try self.triggers.insteadOfRow(gpa, row) orelse return null;
+        self.writer.count += 1;
+        return done.new orelse done.old;
+    }
+
+    fn openView(self: *Change) EngineError!instead_of.Rows {
+        const statement = self.statement;
+        const named = &self.plan.target.?;
+        const root = self.plan.root;
+        const plan = if (root.* == .project) root.project.input else root;
+        const name = named.alias orelse named.table;
+        const gpa = statement.arena.allocator();
+        return .open(statement.db, gpa, plan, name, self.target.names, self.ops);
+    }
+
+    fn updateInstead(
+        self: *Change,
+        set: PlanNode.Project,
+        columns: []const u16,
+    ) EngineError!void {
+        const db = self.statement.db;
+        var rows = try self.openView();
+        defer rows.close();
+        if (db.explanation) |explanation| {
+            for (set.columns) |*column| try explanation.meetHere(column.expr);
+        }
+        if (db.isLooking()) return;
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        while (try rows.next()) |row| {
+            _ = arena.reset(.retain_capacity);
+            const old = try rows.values(gpa);
+            const target = &self.target;
+            const new = try db.assignValues(gpa, target, set.columns, columns, old, row);
+            const shown = try self.insteadOf(gpa, .{ .old = old, .new = new }) orelse continue;
+            try self.returnRow(&try rows.with(gpa, shown));
+        }
+    }
+
+    fn deleteInstead(self: *Change) EngineError!void {
+        const db = self.statement.db;
+        var rows = try self.openView();
+        defer rows.close();
+        if (db.isLooking()) return;
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        while (try rows.next()) |row| {
+            _ = arena.reset(.retain_capacity);
+            const old = try rows.values(gpa);
+            if (try self.insteadOf(gpa, .{ .old = old, .new = null }) == null) continue;
+            try self.returnRow(row);
+        }
+    }
+
     fn openChanged(self: *Change, write_policy: policy.Write) EngineError!WriteTarget {
         const named = self.plan.target.?;
+        if (named.is_instead) {
+            self.is_instead = true;
+            return instead_of.target(self.statement.db, self.statement.arena, named.table);
+        }
         const target = try self.statement.openTarget(named.table, write_policy, .change);
         if (target.view == null or !named.is_joined) return target;
         const text = "a statement with other tables beside it cannot change the view \"{s}\"";
@@ -686,6 +803,7 @@ const Change = struct {
 
     fn beginMerge(self: *Change, stmt: *const ast.MergeStmt) EngineError!trigger.Events {
         const statement = self.statement;
+        try merge_mod.checkTarget(statement.db, stmt.target);
         self.target = try statement.openTarget(stmt.target, .{
             .kind = .update,
             .reads_rows = false,

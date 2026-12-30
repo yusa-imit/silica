@@ -20,6 +20,7 @@ const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const overload = @import("overload.zig");
 const partition_dump = @import("partition_dump.zig");
+const polymorphic = @import("polymorphic.zig");
 const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
@@ -54,6 +55,8 @@ pub const Dump = struct {
     column_sequences: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The views that nobody can read any more. An earlier version let the tables of a view go.
     broken_views: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The views of extensions.
+    brought_views: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The tables, and the functions with their rows, that are not in the text yet.
     tables_left: std.StringArrayHashMapUnmanaged(void) = .empty,
     functions_left: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -210,12 +213,21 @@ pub const Dump = struct {
         return tables.items;
     }
 
+    pub fn leavesOut(self: *const Dump, view: []const u8) bool {
+        return self.broken_views.contains(view) or self.brought_views.contains(view);
+    }
+
     fn viewsInOrder(self: *Dump) ![]const relation.View {
         const arena = self.arena.allocator();
         var tree: ast.AstArena = .init(arena); // Goes with the arena.
         var lasting: std.ArrayList(relation.View) = .empty;
         for (try relation.viewsInOrder(self.db, &tree)) |view| {
-            if (!temporary.isName(view.name)) try lasting.append(arena, view);
+            if (temporary.isName(view.name)) continue;
+            // CREATE EXTENSION makes them.
+            const is_brought = try extension.ofView(&self.db.catalog, view.name) != null;
+            if (is_brought) {
+                try self.brought_views.put(arena, view.name, {});
+            } else try lasting.append(arena, view);
         }
         return lasting.items;
     }
@@ -612,14 +624,14 @@ pub const Dump = struct {
 
     fn writeComments(self: *Dump) anyerror!void {
         for (try self.entries(.table)) |entry| {
-            if (self.broken_views.contains(entry.name)) continue;
+            if (self.leavesOut(entry.name)) continue;
             self.object = entry.name;
             const table = try self.db.catalog.getTable(entry.name);
             defer table.deinit(self.db.allocator);
             try self.writeCommentsOf(&table);
         }
         for (try self.entries(.view)) |entry| {
-            if (self.broken_views.contains(entry.name)) continue;
+            if (self.leavesOut(entry.name)) continue;
             self.object = entry.name;
             try self.writeComment("VIEW", entry.name, "");
             var arena: ast.AstArena = .init(self.db.allocator);
@@ -1373,7 +1385,7 @@ pub const Dump = struct {
             try self.out.writeAll("\n");
             const has_target = try self.db.catalog.tableExists(trigger.table) or
                 try self.db.catalog.viewExists(trigger.table);
-            if (!has_target or self.broken_views.contains(trigger.table)) {
+            if (!has_target or self.leavesOut(trigger.table)) {
                 // DROP TABLE of an earlier version kept them.
                 try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
                 continue;
@@ -1393,14 +1405,39 @@ pub const Dump = struct {
     }
 
     /// How somebody with another `search_path` names what a trigger names.
-    pub const TriggerNames = struct { table: []const u8, function: []const u8 };
+    pub const TriggerNames = struct {
+        table: []const u8,
+        function: []const u8,
+        /// The table behind FROM.
+        from: []const u8,
+    };
+
+    /// All of it, as PostgreSQL shows it.
+    fn writeTriggerConstraint(
+        self: *Dump,
+        constraint: *const ast.TriggerConstraint,
+        from: []const u8,
+        is_written: bool,
+    ) !void {
+        if (from.len > 0) {
+            try self.out.writeAll(" FROM ");
+            if (is_written) try self.out.writeAll(from) else try self.writeFullName(from);
+        }
+        const flags = constraint.flags;
+        try self.out.writeAll(if (flags.is_deferrable) " DEFERRABLE" else " NOT DEFERRABLE");
+        try self.out.writeAll(" INITIALLY ");
+        try self.out.writeAll(if (flags.is_deferred) "DEFERRED" else "IMMEDIATE");
+    }
 
     pub fn writeTriggerStatement(
         self: *Dump,
         trigger: *const StoredTrigger,
         shown: ?TriggerNames,
     ) !void {
-        try self.out.writeAll("CREATE TRIGGER ");
+        try self.out.writeAll(if (trigger.constraint == null)
+            "CREATE TRIGGER "
+        else
+            "CREATE CONSTRAINT TRIGGER ");
         try self.writeName(trigger.name);
         try self.out.writeAll(switch (trigger.timing) {
             .before => " BEFORE",
@@ -1424,6 +1461,18 @@ pub const Dump = struct {
             try self.out.writeAll(names.table)
         else
             try self.writeFullName(trigger.table);
+        if (trigger.constraint) |*constraint| {
+            const from = if (shown) |names| names.from else constraint.from;
+            try self.writeTriggerConstraint(constraint, from, shown != null);
+        }
+        if (!trigger.transition.isEmpty()) try self.out.writeAll(" REFERENCING");
+        for ([_][]const u8{ " OLD TABLE AS ", " NEW TABLE AS " }, [_][]const u8{
+            trigger.transition.old,
+            trigger.transition.new,
+        }) |words, name| if (name.len > 0) {
+            try self.out.writeAll(words);
+            try self.writeName(name);
+        };
         try self.out.writeAll(" FOR EACH ");
         try writeUpper(self.out, @tagName(trigger.level));
         try self.writeExpression(" WHEN (", trigger.when_sql, ")");
@@ -1596,7 +1645,8 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         },
         .range => try writeUpper(out, target.rangeKind().?.name()),
         .multirange => try writeUpper(out, target.rangeKind().?.multirangeName()),
-        .untyped => unreachable,
+        // Of a function.
+        .untyped => try out.writeAll(polymorphic.Kind.of(target).?.name()),
         else => |found| try writeUpper(out, @tagName(found)),
     }
 }
@@ -2452,5 +2502,21 @@ test "a dump of partitions gives them again" {
         \\CREATE TRIGGER t BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION f();
         \\ALTER TABLE m2 DISABLE TRIGGER t;
         \\CREATE VIEW only_m AS SELECT m.id FROM ONLY m;
+    );
+}
+
+test "triggers with tables, constraint triggers, and those of a view" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+        \\CREATE TABLE other (id INTEGER);
+        \\CREATE VIEW v AS SELECT t.id, name FROM t JOIN other ON other.id = t.id;
+        \\CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+        \\CREATE TRIGGER a AFTER UPDATE ON t REFERENCING OLD TABLE AS "old rows"
+        \\  NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION f();
+        \\CREATE CONSTRAINT TRIGGER b AFTER INSERT OR UPDATE OF name ON t FROM other
+        \\  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id > 1) EXECUTE FUNCTION f('x');
+        \\CREATE CONSTRAINT TRIGGER c AFTER DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+        \\CREATE TRIGGER d INSTEAD OF INSERT OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION f();
+        \\INSERT INTO t VALUES (1, 'x');
     );
 }

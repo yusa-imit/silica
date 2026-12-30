@@ -14,6 +14,7 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const Dependents = @import("dependents.zig").Dependents;
 const enum_type = @import("enum_type.zig");
+const extension = @import("extension.zig");
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
 const notice = @import("notice.zig");
@@ -133,7 +134,18 @@ fn dropped(
         });
         return err;
     };
+    if (found == .view) try checkNotBrought(db, name);
     return found;
+}
+
+fn checkNotBrought(db: *Database, name: []const u8) EngineError!void {
+    const of_extension = extension.ofView(&db.catalog, name) catch |err|
+        return Database.catalogError(err);
+    const own = (of_extension orelse return).name;
+    const text = "cannot drop view {f} because extension {s} requires it";
+    const err = db.fail(EngineError.DependentObjects, name, text, .{ schema.shown(name), own });
+    db.detail.suggest("You can drop extension {s} instead.", .{own});
+    return err;
 }
 
 // ── DROP ──
@@ -154,6 +166,9 @@ pub fn drop(
     try going.addDependents();
     const reasons = going.reasons.items;
     if (reasons.len > 0 and !stmt.cascade) return going.refuse(kind, stmt);
+    for (going.tables.items) |name| {
+        try db.current_txn.?.deferred.checkTable(db, name, "DROP TABLE");
+    }
     try going.tell();
     try going.drop(stmt.cascade);
 }
@@ -170,6 +185,29 @@ pub fn dropViews(
         _ = try going.add(if (kind == .view) &going.views else &going.tables, name);
     }
     try going.addDependents();
+    try going.drop(true);
+}
+
+/// Drops the views that an extension has brought, before it goes itself.
+pub fn dropOfExtension(
+    db: *Database,
+    arena: *ast.AstArena,
+    name: []const u8,
+    views: []const []const u8,
+    is_cascade: bool,
+) EngineError!void {
+    var going: Going = .{ .db = db, .arena = arena };
+    for (views) |view| if (try kindOf(db, view) == .view) {
+        _ = try going.add(&going.views, view);
+    };
+    try going.addDependents();
+    if (going.reasons.items.len > 0 and !is_cascade) {
+        const text = "cannot drop extension {s}" ++ others_depend ++ "it";
+        const err = db.fail(EngineError.DependentObjects, name, text, .{name});
+        try explain(db, arena.allocator(), going.reasons.items);
+        return err;
+    }
+    try going.tell();
     try going.drop(true);
 }
 

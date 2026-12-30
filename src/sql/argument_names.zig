@@ -11,6 +11,9 @@ pub const Parameter = struct {
 };
 
 pub fn find(function: []const u8) ?[]const Parameter {
+    // That of an extension can be in any schema.
+    const own = if (std.mem.cutScalarLast(u8, function, '.')) |parts| parts[1] else function;
+    if (std.ascii.eqlIgnoreCase(own, "pg_stat_statements_reset")) return &reset;
     return functions.get(function);
 }
 
@@ -49,6 +52,12 @@ const path = [_]Parameter{
     .{ .name = "path" },
     .{ .name = "vars", .default = &empty_object },
     .{ .name = "silent", .default = &no },
+};
+
+const reset = [_]Parameter{
+    .{ .name = "userid", .default = &zero },
+    .{ .name = "dbid", .default = &zero },
+    .{ .name = "queryid", .default = &zero },
 };
 
 const functions = std.StaticStringMapWithEql(

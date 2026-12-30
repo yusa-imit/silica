@@ -70,6 +70,8 @@ pub const DataType = enum {
     /// The precision is a `range.Kind`.
     type_range,
     type_multirange,
+    /// `anyelement` and its like, which only functions have. See `polymorphic.zig`.
+    type_polymorphic,
     /// `name` and `"char"`, the types of the names and the codes in the catalog.
     type_name,
     type_code,
@@ -710,6 +712,20 @@ pub const BinaryOp = enum {
     // Full-text search
     /// `@@`, for a search in text and for a path into JSON.
     ts_match,
+
+    /// Whether it gives a BOOLEAN.
+    pub fn isCondition(self: BinaryOp) bool {
+        return switch (self) {
+            .equal, .not_equal, .less_than, .greater_than => true,
+            .less_than_or_equal, .greater_than_or_equal, .@"and", .@"or" => true,
+            .json_contains, .json_contained_by, .ts_match => true,
+            .json_key_exists, .json_any_key_exists, .json_all_keys_exist => true,
+            .add, .subtract, .multiply, .divide, .modulo, .concat => false,
+            .bitwise_and, .bitwise_or, .bitwise_xor, .left_shift, .right_shift => false,
+            .json_extract, .json_extract_text, .json_path_extract => false,
+            .json_path_extract_text, .json_delete_path => false,
+        };
+    }
 
     /// How a statement writes it.
     pub fn sign(self: BinaryOp) []const u8 {
@@ -1900,13 +1916,39 @@ pub const CreateTriggerStmt = struct {
     events: std.EnumSet(TriggerEvent),
     /// Columns for UPDATE OF clause (empty for other events)
     update_columns: []const []const u8 = &.{},
+    /// Behind REFERENCING.
+    transition: TransitionNames = .{},
     level: TriggerLevel = .row,
+    /// Null without the word CONSTRAINT.
+    constraint: ?TriggerConstraint = null,
     /// WHEN (condition) clause
     when_condition: ?*const Expr = null,
     /// Source text of WHEN condition
     when_condition_sql: ?[]const u8 = null,
     action: TriggerAction,
     or_replace: bool = false,
+};
+
+/// `CREATE CONSTRAINT TRIGGER`
+pub const TriggerConstraint = struct {
+    flags: ConstraintFlags = .{},
+    /// The table behind FROM, which has no effect. Empty without one.
+    from: []const u8 = "",
+};
+
+/// What a trigger calls the tables with the rows of its statement, as they were and as they are.
+/// Empty for one that it does not have.
+pub const TransitionNames = struct {
+    old: []const u8 = "",
+    new: []const u8 = "",
+
+    pub fn isEmpty(self: TransitionNames) bool {
+        return self.old.len == 0 and self.new.len == 0;
+    }
+
+    pub fn eql(self: TransitionNames, other: TransitionNames) bool {
+        return std.mem.eql(u8, self.old, other.old) and std.mem.eql(u8, self.new, other.new);
+    }
 };
 
 /// What a trigger does.

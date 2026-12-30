@@ -36,6 +36,7 @@ const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
+const polymorphic = @import("polymorphic.zig");
 const plpgsql = @import("plpgsql.zig");
 const policy_mod = @import("policy.zig");
 const role = @import("role.zig");
@@ -43,6 +44,7 @@ const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const partition_syntax = @import("partition_syntax.zig");
+const pattern_list = @import("pattern_list.zig");
 const storage_option = @import("storage_option.zig");
 const stored_setting = @import("stored_setting.zig");
 const calendar = @import("calendar.zig");
@@ -50,6 +52,7 @@ const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
 const temporary = @import("temporary.zig");
 const time_zone = @import("time_zone.zig");
+const transition_mod = @import("transition.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
 
@@ -126,6 +129,8 @@ pub const Parser = struct {
     user: privilege.User = .{},
     /// The WITH queries that the FROM of the part that is being read can name.
     with_names: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Of the trigger that the text is a part of.
+    transition: ?ast.TransitionNames = null,
     /// The names that `path` has found somewhere else than in `public`, by the start of their
     /// token.
     found_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
@@ -692,6 +697,13 @@ pub const Parser = struct {
             if (!has_schema and isName(start) and self.namesWithQuery(self.nameOf(start))) {
                 return .{ .name = try self.expectIdentifier(), .token = start };
             }
+            const has_only = self.checkWord("only") and !self.checkAhead(.dot, 1);
+            self.pos += @intFromBool(has_only);
+            if (try self.transitionTable()) |name| {
+                const alias = try self.expectIdentifier();
+                return .{ .name = name, .token = start, .alias = alias };
+            }
+            self.pos -= @intFromBool(has_only);
             return self.expectTarget();
         }
         self.pos += 2;
@@ -715,6 +727,21 @@ pub const Parser = struct {
     fn aliasOf(full: []const u8) ?[]const u8 {
         const name = schema_mod.ownName(full);
         return if (name.len < full.len) name else null;
+    }
+
+    /// The next name if the trigger that runs has given it to a table, as the catalog has it.
+    fn transitionTable(self: *Parser) Error!?[]const u8 {
+        const names = &(self.transition orelse return null);
+        const token = self.peek();
+        if (!isName(token) or self.checkAhead(.dot, 1)) return null;
+        return transition_mod.fullName(self.alloc(), names, self.nameOf(token));
+    }
+
+    /// Refuse to change such a table.
+    fn checkChanged(self: *Parser) Error!void {
+        if (try self.transitionTable() == null) return;
+        const text = "relation \"{s}\" cannot be the target of a modifying statement";
+        return self.refuse(self.peek(), not_supported, text, .{self.nameOf(self.peek())});
     }
 
     /// A table that a statement reads or changes, maybe behind `ONLY`.
@@ -2018,6 +2045,10 @@ pub const Parser = struct {
         try self.noteTable(table.name, table.token, &alias);
 
         var tablesample: ?ast.TableSample = null;
+        if (self.check(.kw_tablesample) and transition_mod.isOne(table.name)) {
+            const text = "TABLESAMPLE clause can only be applied to tables and materialized views";
+            return self.refuse(table.token, not_supported, text, .{});
+        }
         if (self.match(.kw_tablesample)) {
             tablesample = try self.parseTableSample();
         }
@@ -2491,6 +2522,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_insert);
         _ = try self.expect(.kw_into);
 
+        try self.checkChanged();
         const table = try self.expectRelation();
         const alias = if (self.match(.kw_as)) try self.expectIdentifier() else aliasOf(table);
 
@@ -2706,6 +2738,7 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
+        try self.checkChanged();
         const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         _ = try self.expect(.kw_set);
@@ -2906,6 +2939,7 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
+        try self.checkChanged();
         const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         const using = if (self.match(.kw_using)) try self.parseTables() else null;
@@ -2935,6 +2969,7 @@ pub const Parser = struct {
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
+        try self.checkChanged();
         const target = try self.expectTarget();
         const target_alias = try self.parseTargetAlias() orelse target.alias;
 
@@ -3060,7 +3095,7 @@ pub const Parser = struct {
             if (self.checkAhead(.kw_function, 2) or self.wordsAhead(&.{"procedure"}, 2)) {
                 return .{ .create_function = try self.parseCreateFunction(true) };
             }
-            if (self.checkAhead(.kw_trigger, 2)) {
+            if (self.checkAhead(.kw_trigger, 2) or self.checkAhead(.kw_constraint, 2)) {
                 return .{ .create_trigger = try self.parseCreateTrigger(true) };
             }
             if (self.checkAhead(.kw_role, 2)) {
@@ -3105,7 +3140,7 @@ pub const Parser = struct {
         if (self.check(.kw_domain)) {
             return .{ .create_domain = try self.parseCreateDomain() };
         }
-        if (self.check(.kw_trigger)) {
+        if (self.check(.kw_trigger) or self.check(.kw_constraint)) {
             return .{ .create_trigger = try self.parseCreateTrigger(false) };
         }
         if (role.matchKind(self)) |word| {
@@ -4101,7 +4136,7 @@ pub const Parser = struct {
         return references;
     }
 
-    const ConstraintKind = enum { key, check, foreign_key, exclusion };
+    const ConstraintKind = enum { key, check, foreign_key, exclusion, trigger };
 
     /// `[NOT] DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` and `NOT VALID`, in any
     /// order.
@@ -4143,6 +4178,10 @@ pub const Parser = struct {
         }
         if (is_not_valid and kind == .exclusion) {
             const text = "EXCLUDE constraints cannot be marked NOT VALID";
+            return self.refuse(first, not_supported, text, .{});
+        }
+        if (is_not_valid and kind == .trigger) {
+            const text = "TRIGGER constraints cannot be marked NOT VALID";
             return self.refuse(first, not_supported, text, .{});
         }
         return .{
@@ -5735,7 +5774,10 @@ pub const Parser = struct {
         parameter: *const ast.FunctionParam,
         before: ?ast.FunctionParam,
     ) Error!void {
-        if (parameter.mode == .variadic and parameter.type.data_type != .type_array) {
+        const target: cast.Target = .fromAst(parameter.type.data_type, parameter.type.modifier);
+        const kind = polymorphic.Kind.of(target);
+        const is_array = target.column_type == .array or kind != null and kind.?.isArray();
+        if (parameter.mode == .variadic and !is_array) {
             return self.refuse(start, "42P13", "VARIADIC parameter must be an array", .{});
         }
         const last = before orelse return;
@@ -5782,6 +5824,7 @@ pub const Parser = struct {
     /// The type of a parameter or of a result. It has no limits, as in PostgreSQL: `VARCHAR(3)` is
     /// any VARCHAR.
     fn parseParameterType(self: *Parser) Error!?ast.TypeName {
+        if (try self.matchPolymorphic()) |own| return own;
         var own = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse return null;
         switch (own.modifier.element orelse own.data_type) {
             .type_varchar, .type_char, .type_numeric, .type_decimal => {},
@@ -5792,6 +5835,22 @@ pub const Parser = struct {
         own.modifier.precision = 0;
         own.modifier.scale = 0;
         return own;
+    }
+
+    /// `anyelement` and its like.
+    fn matchPolymorphic(self: *Parser) Error!?ast.TypeName {
+        const before = self.pos;
+        const schema = try self.takeSchema();
+        const is_of_system = if (schema) |own| std.mem.eql(u8, own, own_schema) else true;
+        if (is_of_system and isName(self.peek())) {
+            if (polymorphic.Kind.named(self.nameOf(self.peek()))) |kind| {
+                _ = self.advance();
+                const precision = @backingInt(kind);
+                return .{ .data_type = .type_polymorphic, .modifier = .{ .precision = precision } };
+            }
+        }
+        self.pos = before;
+        return null;
     }
 
     /// `table.column%TYPE`, or null if something else comes.
@@ -6086,9 +6145,17 @@ pub const Parser = struct {
             _ = try self.expect(.kw_or);
             _ = try self.expect(.kw_replace);
         }
+        const is_constraint = self.match(.kw_constraint);
+        if (is_constraint and is_replacing) {
+            const text = "CREATE OR REPLACE CONSTRAINT TRIGGER is not supported";
+            return self.refuse(self.peek(), not_supported, text, .{});
+        }
         _ = try self.expect(.kw_trigger);
         const name = try self.expectIdentifier();
-        const timing: ast.TriggerTiming = if (self.match(.kw_before))
+        const timing: ast.TriggerTiming = if (is_constraint) after: {
+            _ = try self.expect(.kw_after);
+            break :after .after;
+        } else if (self.match(.kw_before))
             .before
         else if (self.match(.kw_after))
             .after
@@ -6101,14 +6168,18 @@ pub const Parser = struct {
         const events = try self.parseTriggerEvents(&update_columns);
         _ = try self.expect(.kw_on);
         const table_name = try self.expectRelation();
-        if (self.checkWord("referencing")) {
-            const text = "REFERENCING of a trigger is not supported yet";
-            return self.refuse(self.peek(), not_supported, text, .{});
-        }
+        const constraint = if (is_constraint) try self.parseTriggerConstraint() else null;
+        const transition: ast.TransitionNames =
+            if (is_constraint) .{} else try self.parseReferencing();
 
         // As in PostgreSQL, STATEMENT is the default.
         var level: ast.TriggerLevel = .statement;
-        if (self.match(.kw_for)) {
+        if (is_constraint) {
+            _ = try self.expect(.kw_for);
+            _ = self.match(.kw_each);
+            _ = try self.expect(.kw_row);
+            level = .row;
+        } else if (self.match(.kw_for)) {
             _ = self.match(.kw_each);
             if (self.match(.kw_row)) {
                 level = .row;
@@ -6132,12 +6203,56 @@ pub const Parser = struct {
             .timing = timing,
             .events = events,
             .update_columns = update_columns.items,
+            .transition = transition,
             .level = level,
+            .constraint = constraint,
             .when_condition = when_condition,
             .when_condition_sql = when_condition_sql,
             .action = try self.parseTriggerAction(),
             .or_replace = is_replacing,
         };
+    }
+
+    /// What only `CREATE CONSTRAINT TRIGGER` has behind the table: `FROM` and when it runs.
+    fn parseTriggerConstraint(self: *Parser) Error!ast.TriggerConstraint {
+        const from = if (self.match(.kw_from)) try self.expectRelation() else "";
+        return .{ .from = from, .flags = try self.parseConstraintFlags(.trigger, true) };
+    }
+
+    /// `REFERENCING OLD TABLE AS a NEW TABLE AS b`, in any order.
+    fn parseReferencing(self: *Parser) Error!ast.TransitionNames {
+        var names: ast.TransitionNames = .{};
+        if (!self.matchWord("referencing")) return names;
+        while (true) {
+            const start = self.peek();
+            const is_new = self.checkWord("new");
+            if (!is_new and !self.checkWord("old")) {
+                if (!names.isEmpty()) break;
+                return self.failWith("expected OLD TABLE or NEW TABLE");
+            }
+            _ = self.advance();
+            if (!self.match(.kw_table)) {
+                if (!self.match(.kw_row)) return self.failWith("expected TABLE");
+                const text = "ROW variable naming in the REFERENCING clause is not supported";
+                try self.errors.append(self.infra_alloc, .{
+                    .message = text,
+                    .token = start,
+                    .sqlstate = not_supported,
+                    .hint = "Use OLD TABLE or NEW TABLE for naming transition tables.",
+                });
+                return error.ParseFailed;
+            }
+            _ = self.match(.kw_as);
+            const name = try self.expectIdentifier();
+            const own = if (is_new) &names.new else &names.old;
+            if (own.len > 0) {
+                const word = if (is_new) "NEW" else "OLD";
+                const text = "{s} TABLE cannot be specified multiple times";
+                return self.refuse(start, "42P17", text, .{word});
+            }
+            own.* = name;
+        }
+        return names;
     }
 
     /// `INSERT OR UPDATE OF a, b OR DELETE`
@@ -7014,8 +7129,13 @@ pub const Parser = struct {
                 left = try self.parseInExpr(left, false);
                 continue;
             }
-            if (self.check(.kw_like) or self.check(.kw_ilike) or self.check(.kw_similar)) {
+            const is_similar = self.check(.kw_similar) and self.checkAhead(.kw_to, 1);
+            if (self.check(.kw_like) or self.check(.kw_ilike) or is_similar) {
                 left = try self.parseLikeExpr(left, false);
+                continue;
+            }
+            if (self.check(.like_operator)) {
+                left = try self.parseLikeOperator(left);
                 continue;
             }
             if (isRegexOperator(self.peek().type)) {
@@ -7065,8 +7185,8 @@ pub const Parser = struct {
                 left = try self.parseTerms(left, op, prec);
                 continue;
             }
-            if (self.check(.kw_any) or self.check(.kw_all)) {
-                left = try self.parseQuantified(left, op);
+            if (self.matchQuantifier()) |quantifier| {
+                left = try self.parseQuantified(left, op, quantifier);
                 continue;
             }
 
@@ -7123,11 +7243,14 @@ pub const Parser = struct {
         self: *Parser,
         value: *const ast.Expr,
         op: ast.BinaryOp,
+        quantifier: pattern_list.Quantifier,
     ) Error!*const ast.Expr {
-        const is_any = self.advance().type == .kw_any;
-        if (!self.check(.left_paren)) _ = try self.expect(.left_paren);
-        var operand = try self.parsePrimary();
-        while (operand.* == .paren) operand = operand.paren;
+        const is_any = quantifier == .any;
+        const operand = try self.parseList();
+        if (!op.isCondition()) {
+            const text = "op ANY/ALL (array) requires operator to yield boolean";
+            return self.refuse(self.peek(), "42809", text, .{});
+        }
         if (operand.* != .subquery) return self.quantified(is_any, value, op, operand);
         // `= ANY` is IN, and `<> ALL` is NOT IN.
         if (op == @as(ast.BinaryOp, if (is_any) .equal else .not_equal)) {
@@ -7139,6 +7262,39 @@ pub const Parser = struct {
         }
         const array = try self.arena.create(ast.Expr, .{ .array_subquery = operand.subquery });
         return self.quantified(is_any, value, op, array);
+    }
+
+    /// The word ANY, SOME or ALL behind an operator, or null. SOME is ANY.
+    fn matchQuantifier(self: *Parser) ?pattern_list.Quantifier {
+        if (!self.checkAhead(.left_paren, 1)) return null;
+        if (self.match(.kw_any) or self.matchWord("some")) return .any;
+        return if (self.match(.kw_all)) .all else null;
+    }
+
+    /// The parentheses behind ANY.
+    fn parseList(self: *Parser) Error!*const ast.Expr {
+        var operand = try self.parsePrimary();
+        while (operand.* == .paren) operand = operand.paren;
+        return operand;
+    }
+
+    /// The rest of `text LIKE ANY (patterns)`, or null if there is only one pattern.
+    fn parsePatterns(
+        self: *Parser,
+        text: *const ast.Expr,
+        sign: pattern_list.Sign,
+    ) Error!?*const ast.Expr {
+        const quantifier = self.matchQuantifier() orelse return null;
+        const list = try self.parseList();
+        const patterns = if (list.* != .subquery)
+            list
+        else
+            try self.arena.create(ast.Expr, .{ .array_subquery = list.subquery });
+        return try self.arena.create(ast.Expr, .{ .function_call = .{
+            .name = pattern_list.nameOf(sign, quantifier),
+            .args = try self.arena.dupeSlice(*const ast.Expr, &.{ text, patterns }),
+            .is_operator = true,
+        } });
     }
 
     fn quantified(
@@ -7571,11 +7727,19 @@ pub const Parser = struct {
             return json_constructor.parse(self, start, constructor);
         }
         const name = try self.expectCalled();
+        const is_quoted = self.tokens[self.pos - 1].type == .quoted_identifier;
+        if (!is_quoted and quantifiers.has(name)) {
+            const text = "ANY and ALL are not supported behind this operator";
+            return self.refuse(start, "0A000", text, .{});
+        }
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
         };
-        if (std.ascii.eqlIgnoreCase(name, "position")) return self.parsePosition(name);
+        if (std.ascii.eqlIgnoreCase(name, "position")) {
+            return self.parsePosition(name, is_quoted);
+        }
+        if (text_forms.has(name)) return self.parseTextForm();
         if (std.ascii.eqlIgnoreCase(name, "trim")) return self.parseTrim();
 
         var distinct = false;
@@ -7830,6 +7994,11 @@ pub const Parser = struct {
         if (std.ascii.eqlIgnoreCase(function, "substring")) switch (args.items.len) {
             1 => {
                 if (self.match(.kw_from)) return true;
+                if (self.match(.kw_similar)) {
+                    try args.append(self.alloc(), try self.parseExpr(0));
+                    try self.expectWord("escape");
+                    return true;
+                }
                 if (!self.match(.kw_for)) return false;
                 const one = try self.arena.create(ast.Expr, .{ .integer_literal = 1 });
                 try args.append(self.alloc(), one);
@@ -7847,9 +8016,36 @@ pub const Parser = struct {
         return false;
     }
 
-    /// The rest of `position(part IN text)`.
-    fn parsePosition(self: *Parser, name: []const u8) Error!*const ast.Expr {
+    /// The words that no function has as its name. Where an operator can stand before one of them,
+    /// `matchQuantifier` has taken it.
+    const quantifiers = std.StaticStringMapWithEql(
+        void,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(.{ .{"all"}, .{"any"}, .{"some"} });
+
+    /// The old functions of PostgreSQL that give the text of a value, or a text as it is.
+    const text_forms = std.StaticStringMap(void).initComptime(.{
+        .{"int2vectorout"}, .{"oidvectorout"}, .{"textin"}, .{"textout"},
+    });
+
+    fn parseTextForm(self: *Parser) Error!*const ast.Expr {
+        const value = try self.parseExpr(0);
+        _ = try self.expect(.right_paren);
+        return self.arena.create(ast.Expr, .{ .cast = .{
+            .expr = value,
+            .target_type = .type_text,
+        } });
+    }
+
+    /// The rest of `position(part IN text)`, or of `"position"(text, part)`, where the name is one
+    /// of a function and not a word of the language.
+    fn parsePosition(self: *Parser, name: []const u8, is_quoted: bool) Error!*const ast.Expr {
         const part = try self.parseExpr(precedence.membership + 1);
+        if (is_quoted and self.match(.comma)) {
+            const other = try self.parseExpr(0);
+            _ = try self.expect(.right_paren);
+            return self.callOf(name, &.{ part, other });
+        }
         _ = try self.expect(.kw_in);
         const text = try self.parseExpr(0);
         _ = try self.expect(.right_paren);
@@ -8293,7 +8489,10 @@ pub const Parser = struct {
     /// The rest of `value LIKE pattern ESCAPE '!'`, or of one with ILIKE or SIMILAR TO.
     fn parseLikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         const kind = self.advance().type;
-        if (kind == .kw_similar) _ = try self.expect(.kw_to);
+        if (kind == .kw_similar) _ = try self.expect(.kw_to) else {
+            const sign: pattern_list.Sign = .ofLike(kind == .kw_ilike, negated);
+            if (try self.parsePatterns(expr, sign)) |call| return call;
+        }
         var pattern = try self.parseExpr(precedence.membership + 1);
         if (self.matchWord("escape")) {
             const args = [_]*const ast.Expr{
@@ -8315,6 +8514,18 @@ pub const Parser = struct {
         } });
     }
 
+    /// `a ~~ b` is `a LIKE b`, but binds like the other operators.
+    fn parseLikeOperator(self: *Parser, text: *const ast.Expr) Error!*const ast.Expr {
+        const sign = std.meta.stringToEnum(pattern_list.Sign, self.lexeme(self.advance())).?;
+        if (try self.parsePatterns(text, sign)) |call| return call;
+        return self.arena.create(ast.Expr, .{ .like = .{
+            .expr = text,
+            .pattern = try self.parseExpr(precedence.other + 1),
+            .negated = sign.isNegated(),
+            .ilike = sign.ignoresCase(),
+        } });
+    }
+
     fn isRegexOperator(token: TokenType) bool {
         return switch (token) {
             .bitwise_not, .regex_match_any_case, .regex_no_match, .regex_no_match_any_case => true,
@@ -8324,7 +8535,9 @@ pub const Parser = struct {
 
     /// `a ~* b` is `regexp_like(a, b, 'i')`, and `!~` is the opposite of `~`.
     fn parseRegexExpr(self: *Parser, text: *const ast.Expr) Error!*const ast.Expr {
+        const sign = std.meta.stringToEnum(pattern_list.Sign, self.lexeme(self.peek())).?;
         const operator = self.advance().type;
+        if (try self.parsePatterns(text, sign)) |call| return call;
         const pattern = try self.parseExpr(precedence.other + 1);
         const flags = try self.arena.create(ast.Expr, .{ .string_literal = "i" });
         const is_any_case = operator == .regex_match_any_case or
@@ -8391,6 +8604,7 @@ pub const Parser = struct {
             .regex_match_any_case,
             .regex_no_match,
             .regex_no_match_any_case,
+            .like_operator,
             => precedence.other,
             .json_extract, .json_extract_text => precedence.other,
             // A parameter cannot follow a value, so `?` there is the operator for a key.

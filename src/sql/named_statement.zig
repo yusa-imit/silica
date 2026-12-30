@@ -219,6 +219,10 @@ fn parseDeallocate(parser: *Parser) Parser.Error!ast.DeallocateStmt {
 /// The text of the statement that an EXECUTE runs. Null if `sql` is none, or if the session has no
 /// such statement. It lives as long as the statement has its name.
 pub fn queryOf(db: *const Database, sql: []const u8) ?[]const u8 {
+    return (executedIn(db, sql) orelse return null).query;
+}
+
+fn executedIn(db: *const Database, sql: []const u8) ?*const Named {
     var buffer: [64]u8 = undefined;
     var tokens: tokenizer.Tokenizer = .init(sql);
     if (!std.ascii.eqlIgnoreCase(tokens.next().lexeme(sql), "EXECUTE")) return null;
@@ -230,8 +234,20 @@ pub fn queryOf(db: *const Database, sql: []const u8) ?[]const u8 {
         std.ascii.lowerString(&buffer, written)
     else
         written;
-    const named = db.named.get(name) orelse return null;
-    return named.query;
+    return db.named.get(name);
+}
+
+/// What `pg_stat_statements` counts for a statement: the PREPARE for an EXECUTE, and nothing for
+/// PREPARE and DEALLOCATE.
+pub fn countedText(db: *const Database, sql: []const u8) ?[]const u8 {
+    var tokens: tokenizer.Tokenizer = .init(sql);
+    const first = tokens.next();
+    if (first.type != .identifier) return if (first.type == .eof) null else sql;
+    const word = first.lexeme(sql);
+    if (std.ascii.eqlIgnoreCase(word, "PREPARE")) return null;
+    if (std.ascii.eqlIgnoreCase(word, "DEALLOCATE")) return null;
+    const named = executedIn(db, sql) orelse return sql;
+    return named.text;
 }
 
 /// The EXECUTE that a statement is, or that it has in it.
@@ -257,7 +273,7 @@ pub fn prepare(
     try db.checkStatement(stmt.stmt.*);
     const given = try gpa.alloc(Target, stmt.types.len);
     for (given, stmt.types) |*to, from| to.* = targetOf(from);
-    const description = try db.describeStatement(arena, stmt.stmt.*, given);
+    const description = try db.describeStatement(arena, stmt.stmt.*, given, .all);
     const parameters = try gpa.dupe(Target, description.parameters);
     for (parameters, 0..) |*parameter, i| {
         if (parameter.modifier.domain == null) parameter.* = typing.withoutLength(parameter.*);
@@ -270,7 +286,7 @@ pub fn prepare(
     }
     if (db.named.get(stmt.name) != null) return exists(db, stmt.name);
     // Now all parameters have a type, and so do the columns that are one of them.
-    const settled = try db.describeStatement(arena, stmt.stmt.*, parameters);
+    const settled = try db.describeStatement(arena, stmt.stmt.*, parameters, .all);
     // The text can go on behind the statement.
     const end = failure.positionOf(text, stmt.query).? + stmt.query.len;
     try db.named.add(db.allocator, &.{
@@ -393,7 +409,7 @@ pub const Execution = struct {
         const known = self.named.columns;
         try db.checkStatement(self.stmt);
         const parameters = self.named.parameters;
-        const description = try db.describeStatement(self.arena, self.stmt, parameters);
+        const description = try db.describeStatement(self.arena, self.stmt, parameters, .all);
         const is_same = if (description.columns) |columns|
             known != null and hasSameColumns(columns, known.?)
         else

@@ -232,6 +232,13 @@ pub const Renaming = struct {
                 &.{ .kind = .trigger, .owner = new.table, .name = trigger.name },
             );
         }
+        for (try own.listTriggers(self.arena.allocator())) |trigger| {
+            const constraint = trigger.constraint orelse continue;
+            if (!std.mem.eql(u8, constraint.from, self.change.table)) continue;
+            var new = trigger.*;
+            new.constraint.?.from = self.change.new_name;
+            try own.changeTrigger(trigger, &new);
+        }
     }
 
     /// The columns behind UPDATE OF, and those of NEW and OLD in WHEN.

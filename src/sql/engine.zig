@@ -78,6 +78,7 @@ const temporary = @import("temporary.zig");
 const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
+const transition_mod = @import("transition.zig");
 const trigger_mod = @import("trigger.zig");
 const typing = @import("typing.zig");
 const Triggers = trigger_mod.Triggers;
@@ -124,6 +125,7 @@ const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
 const inside = @import("inside.zig");
+const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
@@ -162,6 +164,9 @@ const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
+const statement_shape = @import("statement_shape.zig");
+const StatementKey = @import("../tx/statement_statistics.zig").Key;
+const statistics_function = @import("statistics_function.zig");
 const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
@@ -219,6 +224,8 @@ const table_rules = @import("table_rules.zig");
 const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
 const view_mod = @import("view.zig");
+const updatable_view = @import("updatable_view.zig");
+const UpdatableView = updatable_view.UpdatableView;
 const view_plan = @import("view_plan.zig");
 const set_function = @import("set_function.zig");
 const UnfoldOp = set_function.UnfoldOp;
@@ -714,6 +721,12 @@ pub const QueryResult = struct {
     /// The rows are those of a BINARY cursor.
     is_binary: bool = false,
 
+    /// How many rows a statement has that has kept them all.
+    fn keptCount(self: *const QueryResult) u64 {
+        const kept = (self._ops orelse return 0).materialized orelse return 0;
+        return kept.rows.len;
+    }
+
     pub fn close(self: *QueryResult, allocator: Allocator) void {
         if (self.rows) |r| r.close();
         if (self._ops) |ops| ops.deinit(allocator);
@@ -738,8 +751,9 @@ pub const PreparedStatement = struct {
     /// Parameter count (number of ? placeholders).
     param_count: usize,
     access: Database.Access,
-    /// The text of a statement that has no plan to execute, such as CREATE VIEW.
-    text: ?[]const u8 = null,
+    text: []const u8,
+    /// Whether `plan` runs it. Others, such as CREATE VIEW, run from their text.
+    has_plan: bool,
     /// Bound parameter values (indexed by position).
     bound_params: []?Value,
     /// Track which parameters have been bound (for validation).
@@ -771,7 +785,7 @@ pub const PreparedStatement = struct {
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         if (self.db.isTransactionFailed()) return error.TransactionError;
         for (self.bound_flags) |is_bound| if (!is_bound) return error.UnboundParameter;
-        if (self.text) |sql| return self.db.execWith(sql, self.bound_params);
+        if (!self.has_plan) return self.db.execWith(self.text, self.bound_params);
 
         // Create a fresh execution arena for this execution.
         // This arena is used for parameter substitution (creating new AST nodes)
@@ -787,6 +801,7 @@ pub const PreparedStatement = struct {
         // error.
         return self.db.executePlanWithParams(
             execution_arena,
+            self.text,
             self.plan,
             self.access,
             self.bound_params,
@@ -845,6 +860,7 @@ pub const OperatorChain = struct {
     common_tables: std.ArrayList(*CommonTable) = .empty,
     common_scans: std.ArrayList(*CommonScanOp) = .empty,
     system_scans: std.ArrayList(*SystemScanOp) = .empty,
+    transition_scans: std.ArrayList(*transition_mod.ScanOp) = .empty,
     /// LATERAL join operator.
     lateral_join: ?*LateralJoinOp = null,
     arrange: ?*ArrangeOp = null,
@@ -1005,6 +1021,8 @@ pub const OperatorChain = struct {
         self.common_scans.deinit(allocator);
         for (self.system_scans.items) |op| op.destroy();
         self.system_scans.deinit(allocator);
+        for (self.transition_scans.items) |op| op.destroy();
+        self.transition_scans.deinit(allocator);
         // The rows of a WITH query come from operators in the chains below.
         for (self.common_tables.items) |table| table.closeSource();
         for (self.children.items) |chain| chain.deinit(allocator);
@@ -1042,6 +1060,12 @@ const OpenRows = struct {
     deadline: ?interrupt.Deadline,
     /// `Database.statement`. The rows need it anyway: their plan has parts of it.
     statement: ?[]const u8,
+    /// `Database.Scope.text` and `Database.statement_began_at`
+    text: []const u8 = "",
+    began_at: Io.Timestamp,
+    /// How many have been read, unless they are not those of a table: EXPLAIN and SHOW.
+    count: u64 = 0,
+    counts_rows: bool = true,
 
     /// What the session was doing.
     const Outer = struct {
@@ -1061,6 +1085,7 @@ const OpenRows = struct {
             .source = source,
             .deadline = db.deadline,
             .statement = db.statement,
+            .began_at = db.statement_began_at,
         };
     }
 
@@ -1082,13 +1107,16 @@ const OpenRows = struct {
         self.db.useTimeZone();
         if (self.kept_count < self.kept.items.len) {
             defer self.kept_count += 1;
+            self.count += 1;
             return self.kept.items[self.kept_count];
         }
         if (self.is_read) return self.failure orelse null;
         const outer = self.enter();
         defer self.leave(&outer);
         errdefer self.has_failed = true;
-        return nextOf(self.rows) catch |err| self.causeOf(err);
+        const row = nextOf(self.rows) catch |err| return self.causeOf(err);
+        self.count += @intFromBool(row != null);
+        return row;
     }
 
     /// See `Database.causeOf`.
@@ -1141,6 +1169,8 @@ const OpenRows = struct {
         self.source = .idle;
         if (self.is_statement) {
             self.db.endStatement(self.has_failed);
+            const count = if (self.counts_rows) self.count else 0;
+            if (!self.has_failed) self.db.countStatement(self.text, self.began_at, count);
             self.db.endQuery();
         }
         self.is_statement = false;
@@ -1509,8 +1539,14 @@ pub const Database = struct {
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
-    /// The text that is running, null between two of them. Empty for a plan without its text.
+    /// The text that is running, null between two of them.
     statement: ?[]const u8 = null,
+    statement_began_at: Io.Timestamp = .zero,
+    /// The COPY that the statements belong to that run for it.
+    copied_text: ?[]const u8 = null,
+    /// Whether the database had `pg_stat_statements` at the last look, and which commit that was.
+    is_counting: bool = false,
+    counting_commit: ?u64 = null,
     /// Of `execDescribed`, while it runs.
     described_rows: ?*DescribedRows = null,
     /// See `failure`.
@@ -1861,13 +1897,13 @@ pub const Database = struct {
         try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
-        const plan = try self.planOf(arena, stmt, types);
+        const plan = try self.planOf(arena, stmt, types, .all);
 
-        const text: ?[]const u8 = switch (plan.plan_type) {
-            .select_query, .insert, .update, .delete, .merge, .call => null,
-            else => try arena.allocator().dupe(u8, sql),
+        const has_plan = switch (plan.plan_type) {
+            .select_query, .insert, .update, .delete, .merge, .call => true,
+            else => false,
         };
-        const takes_parameters = text == null or stmt == .explain or stmt.ownQuery() != null;
+        const takes_parameters = has_plan or stmt == .explain or stmt.ownQuery() != null;
         if (param_count > 0 and !takes_parameters) {
             const message = "a statement of this kind takes no parameters";
             return self.fail(EngineError.UnboundParameter, "", message, .{});
@@ -1889,7 +1925,8 @@ pub const Database = struct {
             .template_arena = arena,
             .plan = plan,
             .param_count = param_count,
-            .text = text,
+            .text = try arena.allocator().dupe(u8, sql),
+            .has_plan = has_plan,
             .bound_params = bound_params,
             .bound_flags = bound_flags,
         };
@@ -2065,7 +2102,7 @@ pub const Database = struct {
                 try self.checkStatement(.{ .select = query.* });
             },
         }
-        return self.describeStatement(arena, stmt, given);
+        return self.describeStatement(arena, stmt, given, .all);
     }
 
     pub fn describeStatement(
@@ -2073,12 +2110,13 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
         given: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!typing.Description {
         const gpa = arena.allocator();
         const parameters = try gpa.alloc(cast.Target, @max(countParameters(&stmt), given.len));
         @memset(parameters, .{ .column_type = .untyped });
         @memcpy(parameters[0..given.len], given);
-        return typing.describe(arena, self.typeSource(), stmt, parameters) catch |err|
+        return typing.describe(arena, self.typeSource(), stmt, parameters, shown) catch |err|
             return self.typingError(err);
     }
 
@@ -2114,6 +2152,7 @@ pub const Database = struct {
     fn executePlanWithParams(
         self: *Database,
         execution_arena: *AstArena,
+        text: []const u8,
         plan: LogicalPlan,
         access: Access,
         params: []const ?Value,
@@ -2130,7 +2169,7 @@ pub const Database = struct {
             else
                 EngineError.ExecutionError;
         };
-        var scope = self.enter("");
+        var scope = self.enter(text);
         defer self.leave(&scope);
         self.startStatement(&scope, access) catch |err| {
             execution_arena.deinit();
@@ -2427,7 +2466,7 @@ pub const Database = struct {
             return err;
         };
         const has_temporary = self.pages.is_writing and self.catalog.temporary.mark != null;
-        if (txn.deferred.broken.items.len > 0 or has_temporary) {
+        if (!txn.deferred.isEmpty() or has_temporary) {
             const outer_source = self.pages.source;
             defer self.pages.source = outer_source;
             self.pages.source = .{ .transaction = self.pages.transaction_count };
@@ -2480,7 +2519,7 @@ pub const Database = struct {
 
     /// What the changes of a transaction still need before they are committed.
     fn endChanges(self: *Database, txn: *TransactionContext, has_temporary: bool) EngineError!void {
-        if (txn.deferred.broken.items.len > 0) try txn.deferred.check(self);
+        if (!txn.deferred.isEmpty()) try txn.deferred.check(self);
         if (has_temporary) try temporary.endTransaction(self);
     }
 
@@ -2998,6 +3037,8 @@ pub const Database = struct {
     /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
     /// inside another one has a scope of its own.
     pub const Scope = struct {
+        /// As the caller has it. `Database.statement` can be gone before the end.
+        text: []const u8,
         /// The text of the statement around this one, if there is one.
         outer_statement: ?[]const u8,
         /// What the statement around this one reads.
@@ -3030,6 +3071,7 @@ pub const Database = struct {
     fn enter(self: *Database, statement: []const u8) Scope {
         self.useTimeZone();
         const scope: Scope = .{
+            .text = statement,
             .outer_statement = self.statement,
             .outer_source = self.pages.source,
             .outer_watched = interrupt.begin(self),
@@ -3038,6 +3080,7 @@ pub const Database = struct {
             .cursors = self.cursors.mark(),
         };
         if (self.statement == null) {
+            self.statement_began_at = Io.Clock.awake.now(self.io);
             self.detail = .{};
             self.index_rules.forget();
             self.partition_routes.forget();
@@ -3168,14 +3211,18 @@ pub const Database = struct {
             return cause;
         };
         errdefer result.close(self.allocator);
+        if (is_statement and scope.access != .none) self.noteCounting();
         if (scope.access != .write) {
             if (result.rows != null) {
                 const open_rows = try self.keepReading(&result);
                 open_rows.skips_all = scope.skips_all;
                 open_rows.is_statement = is_statement;
+                open_rows.text = scope.text;
+                open_rows.counts_rows = countsRows(&result);
                 scope.has_rows = true;
             } else if (is_statement) {
                 self.endStatement(false);
+                self.countResult(scope.text, &result);
             }
             return result;
         }
@@ -3198,7 +3245,53 @@ pub const Database = struct {
         } else if (scope.savepoint) |number| {
             if (self.pages.is_writing) self.endSavepoint(number);
         }
+        if (is_statement) self.countResult(scope.text, &result);
         return result;
+    }
+
+    // ── For pg_stat_statements ──
+
+    /// Finds out whether the database has the extension. The statement still has its pages.
+    fn noteCounting(self: *Database) void {
+        const commit = self.commitRead();
+        if (commit != null and commit == self.counting_commit) return;
+        self.is_counting = self.catalog.hasEntry(.extension, statistics_function.name) catch return;
+        self.counting_commit = commit;
+    }
+
+    fn countResult(self: *Database, text: []const u8, result: *const QueryResult) void {
+        const rows = if (!countsRows(result))
+            0
+        else if (result.rows != null and result.rows_affected == 0)
+            result.keptCount()
+        else
+            result.rows_affected;
+        self.countStatement(text, self.statement_began_at, rows);
+    }
+
+    fn countsRows(result: *const QueryResult) bool {
+        for ([_][]const u8{ "EXPLAIN", "SHOW" }) |word| {
+            if (std.mem.startsWith(u8, result.message, word)) return false;
+        }
+        return true;
+    }
+
+    /// A statement has ended without an error. Whether there is memory for its numbers is none of
+    /// its business.
+    fn countStatement(self: *Database, text: []const u8, began_at: Io.Timestamp, rows: u64) void {
+        if (!self.is_counting) return;
+        const counted = named_statement.countedText(self, self.copied_text orelse text) orelse
+            return;
+        const time = began_at.durationTo(Io.Clock.awake.now(self.io));
+        const statistics = &self.storage.statistics;
+        const user = self.chosen_user;
+        const key: StatementKey = .of(user, statement_shape.numberOf(counted, self.pathKey()));
+        if (!statistics.has(self.io, key)) {
+            const shape = statement_shape.textOf(self.allocator, counted) catch return;
+            defer self.allocator.free(shape);
+            statistics.add(self.io, self.storage.gpa, key, user, shape) catch return;
+        }
+        statistics.count(self.io, key, time, rows);
     }
 
     /// What to say of an error of the open transaction. If another server leads now, it all comes
@@ -3960,11 +4053,33 @@ pub const Database = struct {
         // Check if the name refers to a table
         if (self.catalog.getTable(scan.table)) |_table_info| {
             var table_info = _table_info;
-            return self.buildTableScan(scan, ops, &table_info);
+            if (!transition_mod.isOne(scan.table)) {
+                return self.buildTableScan(scan, ops, &table_info);
+            }
+            defer table_info.deinit(self.allocator);
+            return self.buildTransitionScan(scan, ops, &table_info);
         } else |_| {
             assert(!scan.is_view);
             return self.buildSystemScan(scan, ops);
         }
+    }
+
+    fn buildTransitionScan(
+        self: *Database,
+        scan: PlanNode.Scan,
+        ops: *OperatorChain,
+        table: *const TableInfo,
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        try ops.transition_scans.ensureUnusedCapacity(gpa, 1);
+        const names = try self.scannedNames(gpa, scan, table.columns);
+        const op = transition_mod.ScanOp.create(gpa, &self.catalog, scan.table, names) catch |err| {
+            freeNames(gpa, names);
+            return err;
+        };
+        ops.transition_scans.appendAssumeCapacity(op);
+        const explanation = self.explanation orelse return op.iterator();
+        return explain_plan.scanOther(explanation, op.iterator(), scan, .seq_scan);
     }
 
     fn buildSystemScan(
@@ -5698,7 +5813,7 @@ pub const Database = struct {
         /// The table or the view that the statement names.
         named: []const u8,
         /// The view that the statement names, or null if it names the table.
-        view: ?UpdatableViewInfo,
+        view: ?UpdatableView,
         /// What the statement can name: the columns of the view, or those of the table.
         columns: []const TargetColumn,
         /// What a row has to fulfil beside the WHERE of the statement: the WHERE of the view, and
@@ -5801,11 +5916,11 @@ pub const Database = struct {
         command: policy_mod.Write,
     ) EngineError!WriteTarget {
         const is_table = self.catalog.tableExists(name) catch return EngineError.StorageError;
-        const view: ?UpdatableViewInfo = if (is_table)
+        const view: ?UpdatableView = if (is_table)
             null
         else
-            self.resolveUpdatableView(arena, &arena.arena, name) orelse
-                return self.noTarget(name);
+            updatable_view.find(self, arena, name) orelse
+                return self.noTarget(name, command.kind);
 
         const table = self.catalog.getTable(if (view) |info| info.base_table else name) catch
             return self.noTable(name);
@@ -5870,10 +5985,10 @@ pub const Database = struct {
         if (writes_rows) for (table.columns, 0..) |column, i| {
             const default_sql = domain_type.defaultOf(&column);
             if (default_sql.len > 0) {
-                defaults[i] = try self.storedExpr(arena, table, &.{}, default_sql);
+                defaults[i] = try self.storedValue(arena, table, &column, default_sql);
             }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
-                const expr = try self.storedExpr(arena, table, &.{}, column.generated_expr);
+                const expr = try self.storedValue(arena, table, &column, column.generated_expr);
                 try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
             }
         };
@@ -5921,7 +6036,7 @@ pub const Database = struct {
     fn targetColumns(
         arena: Allocator,
         table: *const catalog_mod.TableInfo,
-        view: ?UpdatableViewInfo,
+        view: ?UpdatableView,
     ) EngineError![]const TargetColumn {
         var columns: std.ArrayList(TargetColumn) = .empty;
         const all_columns = [_]ast_mod.ResultColumn{.all_columns};
@@ -5961,7 +6076,7 @@ pub const Database = struct {
     ) EngineError!?[]const bool {
         var arena: AstArena = .init(gpa);
         defer arena.deinit();
-        const view = self.resolveUpdatableView(&arena, &arena.arena, name) orelse return null;
+        const view = updatable_view.find(self, &arena, name) orelse return null;
         const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
         defer table.deinit(self.allocator);
         const columns = try targetColumns(arena.allocator(), &table, view);
@@ -5982,7 +6097,7 @@ pub const Database = struct {
     ) EngineError!?ChangedByView {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const view = self.resolveUpdatableView(&arena, &arena.arena, name) orelse return null;
+        const view = updatable_view.find(self, &arena, name) orelse return null;
         const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
         defer table.deinit(self.allocator);
         var own: std.ArrayList([]const u8) = .empty;
@@ -6003,19 +6118,30 @@ pub const Database = struct {
         return if (inner.* == .column_ref) inner.column_ref.name else null;
     }
 
-    /// The places in the table of columns that a statement gives values to.
+    /// The places in the table of the columns that SET names.
     pub fn assignedColumns(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         names: []const []const u8,
     ) EngineError![]const u16 {
+        return self.columnsNamed(arena, target, names, "update");
+    }
+
+    /// `use` is what the statement does with a column.
+    fn columnsNamed(
+        self: *Database,
+        arena: Allocator,
+        target: *const WriteTarget,
+        names: []const []const u8,
+        comptime use: []const u8,
+    ) EngineError![]const u16 {
         const indexes = try arena.alloc(u16, names.len);
         for (names, indexes, 0..) |name, *index, i| {
             const column = for (target.columns) |column| {
                 if (std.ascii.eqlIgnoreCase(column.name, name)) break column;
             } else return self.noColumn(target.named, name);
-            index.* = column.index orelse return self.computedColumn(name);
+            index.* = column.index orelse return self.computedColumn(target, name, use);
             if (std.mem.findScalar(u16, indexes[0..i], index.*) != null) {
                 const text = "column \"{s}\" specified more than once";
                 return self.refuse("42701", name, text, .{name});
@@ -6032,8 +6158,8 @@ pub const Database = struct {
         columns: ?[]const []const u8,
         values_count: usize,
     ) EngineError![]const u16 {
-        if (columns) |names| return self.assignedColumns(arena, target, names);
-        return self.insertTargetsByPosition(arena, &target.table, target.columns, values_count);
+        if (columns) |names| return self.columnsNamed(arena, target, names, "insert into");
+        return self.insertTargetsByPosition(arena, target, values_count);
     }
 
     /// Without a column list, the values are for the columns in their order. Rows can leave out
@@ -6042,17 +6168,18 @@ pub const Database = struct {
     fn insertTargetsByPosition(
         self: *Database,
         arena: Allocator,
-        table: *const catalog_mod.TableInfo,
-        columns: []const TargetColumn,
+        target: *const WriteTarget,
         values_count: usize,
     ) EngineError![]const u16 {
+        const columns = target.columns;
         const all = try arena.alloc(u16, columns.len);
         // How many columns come before the first that fills itself.
         var plain_count: usize = columns.len;
         var others: std.ArrayList(u16) = .empty;
         for (columns, all, 0..) |wanted, *index, place| {
-            index.* = wanted.index orelse return self.computedColumn(wanted.name);
-            const column = &table.columns[index.*];
+            index.* = wanted.index orelse
+                return self.computedColumn(target, wanted.name, "insert into");
+            const column = &target.table.columns[index.*];
             if (column.flags.is_generated or column.isSerial()) {
                 plain_count = @min(plain_count, place);
             } else try others.append(arena, index.*);
@@ -6068,9 +6195,20 @@ pub const Database = struct {
     }
 
     /// A column of a view that no column of its table has the value of.
-    fn computedColumn(self: *Database, name: []const u8) EngineError {
-        const text = "column \"{s}\" of the view computes its value, so it cannot be changed";
-        return self.fail(EngineError.ViewNotUpdatable, name, text, .{name});
+    fn computedColumn(
+        self: *Database,
+        target: *const WriteTarget,
+        name: []const u8,
+        comptime use: []const u8,
+    ) EngineError {
+        const text = "cannot " ++ use ++ " column \"{s}\" of view \"{s}\"";
+        const args = .{ name, schema_mod.ownName(target.named) };
+        const err = self.failAs("0A000", EngineError.ViewNotUpdatable, name, text, args);
+        self.detail.explain(
+            "View columns that are not columns of their base relation are not updatable.",
+            .{},
+        );
+        return err;
     }
 
     // ── The rows that a statement writes ─────────────────
@@ -6466,6 +6604,21 @@ pub const Database = struct {
         sql: []const u8,
     ) EngineError!*const ast_mod.Expr {
         return self.typedRowExpr(arena, table, row_names, try self.parseStoredExpr(arena, sql));
+    }
+
+    /// As `storedExpr`, for the value that a column gets.
+    pub fn storedValue(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        column: *const ColumnInfo,
+        sql: []const u8,
+    ) EngineError!*const ast_mod.Expr {
+        const expr = try self.parseStoredExpr(arena, sql);
+        const columns = try self.rowColumns(arena.allocator(), table, &.{});
+        const target: cast.Target = .ofColumn(column);
+        return typing.shareTypesFor(arena, self.typeSource(), expr, columns, target) catch |err|
+            return self.typingError(err);
     }
 
     /// See `storedExpr`.
@@ -7022,7 +7175,7 @@ pub const Database = struct {
             defer table.deinit(self.allocator);
             try sequence.restartOf(self, arena.allocator(), &table);
         };
-        for (triggers) |*of_table| try of_table.after(&.{});
+        for (triggers) |*of_table| try of_table.afterStatements(&.{});
     }
 
     /// Remove all rows of a table.
@@ -7574,7 +7727,7 @@ pub const Database = struct {
         const stmt = try self.parseText(&parser);
         defer self.statement = statement;
         try self.checkStatement(stmt);
-        const description = try self.describeStatement(arena, stmt, &.{});
+        const description = try self.describeStatement(arena, stmt, &.{}, .all);
         return description.columns orelse
             self.refuse("0A000", "", "the query of COPY has to give rows", .{});
     }
@@ -7905,7 +8058,8 @@ pub const Database = struct {
             return subqueryError(db.typingError(err));
         const value = db.valueOf(arena.allocator(), typed, &no_columns) catch |err|
             return subqueryError(err);
-        return cast.cast(gpa, value, parameter.type, .assignment);
+        const own = try system_function.withNumbers(db, arena.allocator(), value, parameter.type);
+        return cast.cast(gpa, own, parameter.type, .assignment);
     }
 
     fn sqEvalScalar(
@@ -8283,7 +8437,7 @@ pub const Database = struct {
     /// needs the result for `leaveCall`.
     pub fn enterFunction(self: *Database, function: *const StoredFunction) EngineError!OuterCall {
         if (!function.is_definer) return self.enterCall(function.path, null);
-        const owner = try self.ownerOf(&.{ .kind = .function, .name = function.name });
+        const owner = try self.ownerOf(&.{ .kind = .function, .name = function.keptName() });
         return self.enterCall(function.path, .{
             .name = owner,
             .is_function = true,
@@ -8382,7 +8536,8 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!ast_mod.Stmt {
-        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt, &.{}), &.{});
+        const needs_types = try self.checkedStatement(stmt, &.{});
+        return self.withSharedTypes(arena, stmt, needs_types, &.{}, .all);
     }
 
     /// What an analyzer has read.
@@ -8537,10 +8692,9 @@ pub const Database = struct {
     }
 
     /// Neither a table nor a view whose rows are those of one table.
-    fn noTarget(self: *Database, name: []const u8) EngineError {
+    fn noTarget(self: *Database, name: []const u8, command: ast_mod.PolicyCommand) EngineError {
         if (!(self.catalog.viewExists(name) catch false)) return self.noTable(name);
-        const text = "cannot change rows of view \"{s}\", which is more than a part of one table";
-        return self.refuse("55000", name, text, .{name});
+        return updatable_view.refuse(self, name, command);
     }
 
     pub fn noTable(self: *Database, name: []const u8) EngineError {
@@ -9006,7 +9160,7 @@ pub const Database = struct {
             else => {},
         }
 
-        const plan = try self.planOf(arena.?, stmt, &.{});
+        const plan = try self.planOf(arena.?, stmt, &.{}, .all);
         if (plan.needsWriting() and scope.access != .write) {
             scope.has_to_write = true;
             return EngineError.ReadOnlyTransaction;
@@ -9158,10 +9312,11 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
         parameters: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!LogicalPlan {
         self.catalog.effects = .{};
         const needs_types = try self.checkedStatement(stmt, parameters);
-        const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
+        const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters, shown);
         var plan = try self.plainPlan(arena, typed);
         try view_plan.expand(self, arena, &plan);
         var optimizer = Optimizer.init(arena);
@@ -9191,6 +9346,7 @@ pub const Database = struct {
         /// Whether a table of the statement can have values of an enum or of a CHAR.
         needs_types: bool,
         parameters: []const cast.Target,
+        shown: typing.Shown,
     ) EngineError!ast_mod.Stmt {
         const own = try arena.allocator().dupe(cast.Target, parameters);
         for (own) |*parameter| switch (parameter.column_type) {
@@ -9198,7 +9354,8 @@ pub const Database = struct {
             // What the client sends as a text becomes what it stands beside, such as a label.
             else => parameter.* = .{ .column_type = .untyped },
         };
-        const known: typing.Known = .{ .parameters = own, .declared = parameters };
+        const known: typing.Known =
+            .{ .parameters = own, .declared = parameters, .shown = shown };
         return self.allowedTypes(arena, stmt, known, needs_types);
     }
 
@@ -9211,7 +9368,7 @@ pub const Database = struct {
         return self.allowedTypes(
             arena,
             query,
-            .{ .shows_names = false },
+            .{ .shown = .none },
             try self.needsTypes(query),
         );
     }
@@ -9281,8 +9438,9 @@ pub const Database = struct {
             };
         }
         const stmt: ast_mod.Stmt = .{ .select = body.* };
-        const known: typing.Known = .{ .outer = columns };
-        const typed = try self.allowedTypes(arena, stmt, known, try self.needsTypes(stmt));
+        const known: typing.Known = .{ .outer = columns, .shown = .none };
+        const needs_types = typing.needTypes(columns) or try self.needsTypes(stmt);
+        const typed = try self.allowedTypes(arena, stmt, known, needs_types);
         return typed.select;
     }
 
@@ -9648,6 +9806,7 @@ pub const Database = struct {
                 .findRowType = @ptrCast(&catalogFindRowType),
                 .findFunction = @ptrCast(&catalogFindFunction),
                 .hasFunctionOfRow = @ptrCast(&catalogHasFunctionOfRow),
+                .hasInstead = @ptrCast(&catalogHasInstead),
             },
         };
     }
@@ -9671,6 +9830,11 @@ pub const Database = struct {
             found = .procedure;
         };
         return found;
+    }
+
+    /// An error of the disk comes back when the statement looks at its target.
+    fn catalogHasInstead(self: *Database, name: []const u8, event: ast_mod.TriggerEvent) bool {
+        return instead_of.has(&self.catalog, name, event) catch false;
     }
 
     fn catalogHasFunctionOfRow(self: *Database, name: []const u8) bool {
@@ -9703,6 +9867,11 @@ pub const Database = struct {
 
     /// A plan has the names of the columns, so its arena owns the result.
     fn catalogGetTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
+        if (transition_mod.tableOf(&self.catalog, name)) |changed| {
+            const table = self.catalogGetTable(arena, changed) orelse return null;
+            const own = arena.dupe(u8, name) catch return null;
+            return .{ .name = own, .columns = table.columns, .constraints = &.{} };
+        }
         const value = self.catalog.tree.get(self.allocator, name) catch return null;
         if (value) |v| {
             defer self.allocator.free(v);
@@ -9780,113 +9949,6 @@ pub const Database = struct {
     fn catalogTableExists(self: *Database, name: []const u8) bool {
         if (self.catalog.tableExists(name) catch false) return true;
         return self.catalog.viewExists(name) catch false;
-    }
-
-    // ── Updatable View Support ─────────────────────
-
-    /// Info extracted from an updatable view definition.
-    pub const UpdatableViewInfo = struct {
-        /// The single base table name.
-        base_table: []const u8,
-        /// The view's WHERE clause (null if no filter).
-        where_clause: ?*const ast_mod.Expr,
-        /// View column names → base table column names mapping.
-        /// For simple views (SELECT * or SELECT col1, col2), these are
-        /// the column expressions from the SELECT.
-        view_columns: []const ast_mod.ResultColumn,
-        check_option: ast_mod.CheckOption,
-        /// The names that `CREATE VIEW v (a, b)` gives to the columns, or none.
-        column_names: []const []const u8,
-    };
-
-    /// Check if a view name refers to an updatable view and return info about it.
-    /// An updatable view must:
-    /// - Reference exactly one base table (no JOINs)
-    /// - Have no GROUP BY and no HAVING, and no aggregate, window or set function
-    /// - Have no DISTINCT
-    /// - Have no set operations (UNION/INTERSECT/EXCEPT)
-    /// - Have no subqueries in FROM
-    /// Returns null if the name is not a view or the view is not updatable.
-    fn resolveUpdatableView(
-        self: *Database,
-        view_arena: *AstArena,
-        infra_arena: *std.heap.ArenaAllocator,
-        view_name: []const u8,
-    ) ?UpdatableViewInfo {
-        const view_info = self.catalog.getView(view_name) catch return null;
-        // Dupe SQL into infra_arena so AST string references survive view_info.deinit()
-        defer view_info.deinit();
-        const duped_sql = infra_arena.allocator().dupe(u8, view_info.sql) catch return null;
-        const own_names = infra_arena.allocator().alloc(
-            []const u8,
-            view_info.column_names.len,
-        ) catch return null;
-        for (own_names, view_info.column_names) |*copy, name| {
-            copy.* = infra_arena.allocator().dupe(u8, name) catch return null;
-        }
-        const check_opt = view_info.options.check;
-
-        var p = Parser.init(infra_arena.allocator(), duped_sql, view_arena) catch return null;
-        defer p.deinit();
-        self.restoreNames(&p) catch return null;
-
-        const stmt = (p.parseStatement() catch return null) orelse return null;
-
-        const view_select = switch (stmt) {
-            .create_view => |cv| cv.select,
-            .select => |s| s,
-            else => return null,
-        };
-
-        // Must not have DISTINCT
-        if (view_select.distinct) return null;
-        if (view_select.distinct_on.len > 0) return null;
-
-        // Must not have GROUP BY / HAVING
-        if (view_select.group_by.len > 0) return null;
-        if (view_select.having != null) return null;
-
-        // Must not have LIMIT or OFFSET: a statement would change rows that the view does not show
-        if (view_select.limit != null or view_select.offset != null) return null;
-
-        // Must not have set operations
-        if (view_select.set_operation != null) return null;
-
-        // Must not have CTEs
-        if (view_select.with.queries.len > 0) return null;
-
-        // Must not have JOINs
-        if (view_select.joins.len > 0) return null;
-
-        // Must have a FROM clause with a simple table name (not a subquery or table function)
-        const from = view_select.from orelse return null;
-        const base_table = switch (from.*) {
-            .table_name => |tn| tn.name,
-            .subquery => return null,
-            .table_function => return null, // Table functions not supported in updatable views
-            .values_table => return null, // VALUES tables not supported in updatable views
-            // MATCH_RECOGNIZE not supported in updatable views (Phase 1 doesn't support this)
-            .match_recognize => return null,
-            .joined => return null,
-        };
-
-        // Verify the base table actually exists (not another view — for simplicity)
-        if (!(self.catalog.tableExists(base_table) catch false)) return null;
-
-        for (view_select.columns) |column| switch (column) {
-            .expr => |expr| for (std.enums.values(select_plan.Call)) |call| {
-                if (select_plan.contains(call, expr.value)) return null;
-            },
-            .all_columns, .table_all_columns => {},
-        };
-
-        return .{
-            .base_table = base_table,
-            .where_clause = view_select.where,
-            .view_columns = view_select.columns,
-            .check_option = check_opt,
-            .column_names = own_names,
-        };
     }
 };
 
@@ -18367,7 +18429,7 @@ test "non-updatable view rejects INSERT (aggregates)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT count(*) FROM t1");
 
     const result = db.exec("INSERT INTO v1 VALUES (5)");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "non-updatable view rejects INSERT (DISTINCT)" {
@@ -18387,7 +18449,7 @@ test "non-updatable view rejects INSERT (DISTINCT)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT DISTINCT id FROM t1");
 
     const result = db.exec("INSERT INTO v1 VALUES (1)");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "non-updatable view rejects INSERT (GROUP BY)" {
@@ -18407,7 +18469,7 @@ test "non-updatable view rejects INSERT (GROUP BY)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT cat, count(*) FROM t1 GROUP BY cat");
 
     const result = db.exec("INSERT INTO v1 VALUES ('a', 1)");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "INSERT through updatable view with star columns" {
@@ -18736,7 +18798,7 @@ test "non-updatable view rejects INSERT (set operation / UNION)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT id FROM t1 UNION SELECT id FROM t2");
 
     const result = db.exec("INSERT INTO v1 VALUES (5)");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "non-updatable view rejects UPDATE (JOIN)" {
@@ -18759,7 +18821,7 @@ test "non-updatable view rejects UPDATE (JOIN)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT t1.id, t1.val FROM t1 JOIN t2 ON t1.id = t2.id");
 
     const result = db.exec("UPDATE v1 SET val = 20 WHERE id = 1");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "non-updatable view rejects DELETE (HAVING clause)" {
@@ -18782,7 +18844,7 @@ test "non-updatable view rejects DELETE (HAVING clause)" {
     );
 
     const result = db.exec("DELETE FROM v1 WHERE cat = 'a'");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 test "non-updatable view rejects INSERT (CTE)" {
@@ -18803,7 +18865,7 @@ test "non-updatable view rejects INSERT (CTE)" {
     _ = try db.exec("CREATE VIEW v1 AS WITH cte AS (SELECT id FROM t1) SELECT id FROM cte");
 
     const result = db.exec("INSERT INTO v1 VALUES (2)");
-    try testing.expectError(EngineError.AnalysisError, result);
+    try testing.expectError(EngineError.ViewNotUpdatable, result);
 }
 
 // ── Stabilization: set operation edge case tests ───────────────

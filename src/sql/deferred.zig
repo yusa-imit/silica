@@ -1,4 +1,5 @@
-//! The keys and foreign keys that a transaction may break for a while.
+//! The keys and foreign keys that a transaction may break for a while, and the constraint triggers
+//! that run at its end.
 //!
 //! Most rows fulfil a DEFERRABLE foreign key at once, also when it is DEFERRED. Only a key that
 //! does not is kept here, and is looked at again when the transaction commits. By then the row that
@@ -6,7 +7,8 @@
 //! values that two rows have in a UNIQUE or a PRIMARY KEY.
 //!
 //! Nothing leaves the list before the transaction ends: ROLLBACK TO can bring back a row that SET
-//! CONSTRAINTS IMMEDIATE has not seen.
+//! CONSTRAINTS IMMEDIATE has not seen. A trigger runs once, and again if ROLLBACK TO has taken back
+//! what it did.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,20 +22,26 @@ const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const Reference = foreign_key.Reference;
+const interrupt = @import("interrupt.zig");
+const partition_trigger = @import("partition_trigger.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
 const schema = @import("schema.zig");
+const trigger_mod = @import("trigger.zig");
 const Value = executor.Value;
 
 /// Those of one transaction.
 pub const Deferred = struct {
     /// Owns the rest.
     arena: std.heap.ArenaAllocator,
-    broken: std.ArrayList(Broken) = .empty,
+    /// In the order in which they came.
+    waiting: std.ArrayList(Waiting) = .empty,
+    /// The places in `waiting` of the triggers that have run, in that order.
+    ran: std.ArrayList(usize) = .empty,
     /// What SET CONSTRAINTS has said, the newest last.
     orders: std.ArrayList(Order) = .empty,
 
-    /// A place in both lists, for a savepoint.
-    pub const Mark = struct { broken: usize, orders: usize };
+    /// A place in each list, for a savepoint.
+    pub const Mark = struct { waiting: usize, ran: usize, orders: usize };
 
     pub fn init(gpa: Allocator) Deferred {
         return .{ .arena = .init(gpa) };
@@ -44,12 +52,22 @@ pub const Deferred = struct {
     }
 
     pub fn mark(self: *const Deferred) Mark {
-        return .{ .broken = self.broken.items.len, .orders = self.orders.items.len };
+        return .{
+            .waiting = self.waiting.items.len,
+            .ran = self.ran.items.len,
+            .orders = self.orders.items.len,
+        };
     }
 
     pub fn rollbackTo(self: *Deferred, place: Mark) void {
-        self.broken.shrinkRetainingCapacity(place.broken);
+        for (self.ran.items[place.ran..]) |i| self.waiting.items[i].call.has_run = false;
+        self.ran.shrinkRetainingCapacity(place.ran);
+        self.waiting.shrinkRetainingCapacity(place.waiting);
         self.orders.shrinkRetainingCapacity(place.orders);
+    }
+
+    pub fn isEmpty(self: *const Deferred) bool {
+        return self.waiting.items.len == 0;
     }
 
     /// Whether the constraint is checked at the end of the transaction, as things are now.
@@ -81,13 +99,13 @@ pub const Deferred = struct {
             const place = table.columnIndex(name) orelse return EngineError.ColumnNotFound;
             value.* = try row[place].dupe(gpa);
         }
-        try self.broken.append(gpa, .{
+        try self.waiting.append(gpa, .{ .key = .{
             .table = try gpa.dupe(u8, reference.child.name),
             .changed_table = try gpa.dupe(u8, table.name),
             .constraint = try gpa.dupe(u8, reference.name),
             .changed = changed,
             .values = values,
-        });
+        } });
     }
 
     /// Look at a UNIQUE or a PRIMARY KEY again at the end, of which two rows have these values.
@@ -98,48 +116,99 @@ pub const Deferred = struct {
         values: []const Value,
     ) EngineError!void {
         const gpa = self.arena.allocator();
-        const own = try gpa.alloc(Value, values.len);
-        for (own, values) |*copy, value| copy.* = try value.dupe(gpa);
         const name = try gpa.dupe(u8, table);
-        try self.broken.append(gpa, .{
+        try self.waiting.append(gpa, .{ .key = .{
             .table = name,
             .changed_table = name,
             .constraint = try gpa.dupe(u8, constraint),
             .changed = null,
-            .values = own,
-        });
+            .values = try copyOf(gpa, values),
+        } });
+    }
+
+    /// Run a constraint trigger of a table for a row at the end.
+    pub fn keepCall(
+        self: *Deferred,
+        table: []const u8,
+        trigger: []const u8,
+        row: trigger_mod.ChangedRow,
+    ) EngineError!void {
+        const gpa = self.arena.allocator();
+        try self.waiting.append(gpa, .{ .call = .{
+            .table = try gpa.dupe(u8, table),
+            .trigger = try gpa.dupe(u8, trigger),
+            .row = .{
+                .old = if (row.old) |old| try copyOf(gpa, old) else null,
+                .new = if (row.new) |new| try copyOf(gpa, new) else null,
+            },
+        } });
+    }
+
+    fn copyOf(gpa: Allocator, values: []const Value) Allocator.Error![]const Value {
+        const own = try gpa.alloc(Value, values.len);
+        for (own, values) |*copy, value| copy.* = try value.dupe(gpa);
+        return own;
     }
 
     /// At the end of the transaction.
-    pub fn check(self: *const Deferred, db: *Database) EngineError!void {
-        for (self.broken.items) |*broken| try broken.check(db);
+    pub fn check(self: *Deferred, db: *Database) EngineError!void {
+        try self.checkThose(db, null);
     }
 
-    /// SET CONSTRAINTS. The constraints that are IMMEDIATE from now on are checked first.
-    pub fn set(self: *Deferred, db: *Database, given: *const ast.SetConstraints) EngineError!void {
-        const gpa = self.arena.allocator();
-        if (!given.is_deferred) for (self.broken.items) |*broken| {
-            const is_meant = if (given.names) |names| has(names, broken.constraint) else true;
-            if (is_meant) try broken.check(db);
-        };
-        const is_deferred = given.is_deferred;
-        const names = given.names orelse {
-            return self.orders.append(gpa, .{ .constraint = null, .is_deferred = is_deferred });
-        };
-        for (names) |name| {
-            const own = try gpa.dupe(u8, name);
-            try self.orders.append(gpa, .{ .constraint = own, .is_deferred = is_deferred });
+    /// Checks the constraints with these names, or all. A trigger can add more of them.
+    fn checkThose(
+        self: *Deferred,
+        db: *Database,
+        names: ?[]const []const u8,
+    ) EngineError!void {
+        var triggers: trigger_mod.Late = .init(db);
+        defer triggers.deinit();
+        var i: usize = 0;
+        while (i < self.waiting.items.len) : (i += 1) {
+            try interrupt.goOn();
+            const waiting = self.waiting.items[i];
+            if (names) |those| if (!has(those, waiting.constraint())) continue;
+            switch (waiting) {
+                .key => |*key| try key.check(db),
+                .call => |*call| {
+                    if (call.has_run) continue;
+                    try self.ran.append(self.arena.allocator(), i);
+                    self.waiting.items[i].call.has_run = true;
+                    try triggers.run(call.table, call.trigger, call.row);
+                },
+            }
         }
     }
 
-    /// Refuse to alter or empty a table that has a broken key, which could not be found after that.
+    /// SET CONSTRAINTS. The constraints that are IMMEDIATE from now on are checked now.
+    pub fn set(self: *Deferred, db: *Database, given: *const ast.SetConstraints) EngineError!void {
+        const gpa = self.arena.allocator();
+        const is_deferred = given.is_deferred;
+        if (given.names == null) {
+            try self.orders.append(gpa, .{ .constraint = null, .is_deferred = is_deferred });
+        }
+        for (given.names orelse &.{}) |name| {
+            const own = try gpa.dupe(u8, name);
+            try self.orders.append(gpa, .{ .constraint = own, .is_deferred = is_deferred });
+        }
+        if (!is_deferred) try self.checkThose(db, given.names);
+    }
+
+    /// Refuse to alter or empty a table that has a broken key, which could not be found after that,
+    /// or a trigger that waits.
     pub fn checkTable(
         self: *const Deferred,
         db: *Database,
         table: []const u8,
         comptime statement: []const u8,
     ) EngineError!void {
-        for (self.broken.items) |*broken| {
+        const text = "cannot " ++ statement ++ " \"{s}\" because it has pending trigger events";
+        if (try self.withCall(db, table, null)) |changed| {
+            return db.refuse("55006", changed, text, .{schema.ownName(changed)});
+        }
+        for (self.waiting.items) |*waiting| {
+            if (waiting.* != .key) continue;
+            const broken = &waiting.key;
             const is_meant = std.mem.eql(u8, broken.table, table) or
                 std.mem.eql(u8, broken.changed_table, table);
             if (!is_meant) continue;
@@ -148,14 +217,35 @@ pub const Deferred = struct {
                     error.ForeignKeyViolation, error.UniqueConstraintViolation => {},
                     else => return err,
                 }
-                const text = "cannot " ++ statement ++ " \"{s}\" because it has pending " ++
-                    "trigger events";
                 const refused = db.refuse("55006", table, text, .{schema.ownName(table)});
                 const detail = "Constraint \"{s}\" of table \"{s}\" is broken until now.";
                 db.detail.explain(detail, .{ broken.constraint, schema.ownName(broken.table) });
                 return refused;
             };
         }
+    }
+
+    /// The table or the partition of it that has a row for which a trigger waits: the one with the
+    /// name, or any. Null if there is none.
+    pub fn withCall(
+        self: *const Deferred,
+        db: *Database,
+        table: []const u8,
+        trigger: ?[]const u8,
+    ) EngineError!?[]const u8 {
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        defer arena.deinit();
+        var seen: []const u8 = ""; // Most calls are for the same table.
+        for (self.waiting.items) |*waiting| {
+            if (waiting.* != .call) continue;
+            const call = &waiting.call;
+            if (call.has_run or std.mem.eql(u8, call.table, seen)) continue;
+            if (trigger) |name| if (!std.mem.eql(u8, call.trigger, name)) continue;
+            const gpa = arena.allocator();
+            if (try partition_trigger.isIn(db, gpa, call.table, table)) return call.table;
+            seen = call.table;
+        }
+        return null;
     }
 
     fn has(names: []const []const u8, wanted: []const u8) bool {
@@ -171,6 +261,27 @@ const Order = struct {
     /// Null for all.
     constraint: ?[]const u8,
     is_deferred: bool,
+};
+
+const Waiting = union(enum) {
+    key: Broken,
+    call: Call,
+
+    fn constraint(self: *const Waiting) []const u8 {
+        return switch (self.*) {
+            .key => |*key| key.constraint,
+            .call => |*call| call.trigger,
+        };
+    }
+};
+
+/// A call of a constraint trigger.
+const Call = struct {
+    /// The table with the row, which can be a partition of the one with the trigger.
+    table: []const u8,
+    trigger: []const u8,
+    row: trigger_mod.ChangedRow,
+    has_run: bool = false,
 };
 
 const Broken = struct {
@@ -243,6 +354,7 @@ pub fn checkNames(db: *Database, names: []const []const u8) EngineError!void {
     const gpa = arena.allocator();
     const tables = db.catalog.listEntries(gpa, .table) catch |err|
         return Database.catalogError(err);
+    const triggers = db.catalog.listTriggers(gpa) catch |err| return Database.catalogError(err);
     for (names) |name| {
         var is_there = false;
         for (tables) |entry| {
@@ -250,10 +362,19 @@ pub fn checkNames(db: *Database, names: []const []const u8) EngineError!void {
             defer table.deinit(db.allocator);
             const constraint: *const Constraint = table.findConstraint(name) orelse continue;
             is_there = true;
-            if (constraint.flags.is_deferrable) continue;
-            return db.refuse("42809", name, "constraint \"{s}\" is not deferrable", .{name});
+            if (!constraint.flags.is_deferrable) return cannotWait(db, name);
+        }
+        for (triggers) |trigger| {
+            const constraint = trigger.constraint orelse continue;
+            if (!std.mem.eql(u8, trigger.name, name)) continue;
+            is_there = true;
+            if (!constraint.flags.is_deferrable) return cannotWait(db, name);
         }
         if (is_there) continue;
         return db.refuse("42704", name, "constraint \"{s}\" does not exist", .{name});
     }
+}
+
+fn cannotWait(db: *Database, name: []const u8) EngineError {
+    return db.refuse("42809", name, "constraint \"{s}\" is not deferrable", .{name});
 }

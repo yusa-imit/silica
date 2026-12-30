@@ -41,13 +41,13 @@ pub fn parse(
     if (options.is_literal) {
         const is_plain = !options.is_expanded and !options.newline_stops and
             !options.has_line_anchors;
-        if (!is_plain) return error.InvalidPattern;
+        if (!is_plain) return parser.fail(.options);
     } else {
         try parser.readPrefix();
     }
     if (parser.options.is_literal) return .{ .node = try parser.literal(), .groups_count = 0 };
     const node = try parser.alternation(0);
-    if (!parser.isAtEnd()) return error.InvalidPattern;
+    if (!parser.isAtEnd()) return parser.fail(.parentheses);
     return .{ .node = node, .groups_count = parser.groups_count };
 }
 
@@ -63,6 +63,11 @@ const Parser = struct {
 
     fn arena(self: *const Parser) Allocator {
         return self.compiler.arena;
+    }
+
+    fn fail(self: *const Parser, fault: regex.Fault) error{InvalidPattern} {
+        self.compiler.fault = fault;
+        return error.InvalidPattern;
     }
 
     fn isAtEnd(self: *const Parser) bool {
@@ -96,16 +101,17 @@ const Parser = struct {
             self.options.is_literal = true;
             return;
         }
-        if (!self.eatAll("***:") and self.eatAll("***")) return error.InvalidPattern;
+        if (!self.eatAll("***:") and self.eatAll("***")) return self.fail(.operand);
         const start = self.at;
         if (!self.eatAll("(?") or !isLetter(self.peek())) {
             self.at = start;
             return;
         }
         while (isLetter(self.peek())) : (self.at += 1) {
-            try self.options.set(@intCast(self.pattern[self.at]));
+            self.options.set(@intCast(self.pattern[self.at])) catch |err|
+                return if (err == error.InvalidPattern) self.fail(.embedded_option) else err;
         }
-        if (!self.eat(')')) return error.InvalidPattern;
+        if (!self.eat(')')) return self.fail(.embedded_option);
     }
 
     fn isLetter(character: ?u21) bool {
@@ -181,10 +187,10 @@ const Parser = struct {
             '.' => self.any(),
             '^' => .{ .assertion = if (has_lines) .line_start else .text_start },
             '$' => .{ .assertion = if (has_lines) .line_end else .text_end },
-            '*', '+', '?' => error.InvalidPattern,
+            '*', '+', '?' => self.fail(.operand),
             '{' => brace: {
                 self.skipBlanks();
-                if (isDigit(self.peek())) return error.InvalidPattern;
+                if (isDigit(self.peek())) return self.fail(.operand);
                 break :brace try self.single('{');
             },
             else => self.single(character),
@@ -198,14 +204,14 @@ const Parser = struct {
             if (self.eat('!')) return self.look(depth, .forward, true);
             if (self.eatAll("<=")) return self.look(depth, .backward, false);
             if (self.eatAll("<!")) return self.look(depth, .backward, true);
-            if (!self.eat(':')) return error.InvalidPattern;
+            if (!self.eat(':')) return self.fail(.operand);
         } else if (!self.is_in_look) {
             self.groups_count += 1;
             if (self.groups == .needed) capture = self.groups_count;
         }
         const child = try self.arena().create(Node);
         child.* = try self.alternation(depth + 1);
-        if (!self.eat(')')) return error.InvalidPattern;
+        if (!self.eat(')')) return self.fail(.parentheses);
         return .{ .group = .{ .child = child, .capture = capture } };
     }
 
@@ -219,7 +225,7 @@ const Parser = struct {
         self.is_in_look = true;
         defer self.is_in_look = was_in_look;
         const child = try self.alternation(depth + 1);
-        if (!self.eat(')')) return error.InvalidPattern;
+        if (!self.eat(')')) return self.fail(.parentheses);
         return .{ .assertion = .{ .look = .{
             .program = try self.compiler.compile(child, direction),
             .is_negative = is_negative,
@@ -260,8 +266,8 @@ const Parser = struct {
                     self.skipBlanks();
                     max = if (isDigit(self.peek())) try self.count() else null;
                 }
-                if (!self.eat('}')) return error.InvalidPattern;
-                if (max) |limit| if (limit < min) return error.InvalidPattern;
+                if (!self.eat('}')) return self.fail(if (self.isAtEnd()) .braces else .repetition);
+                if (max) |limit| if (limit < min) return self.fail(.repetition);
             },
             else => return atom,
         }
@@ -285,7 +291,7 @@ const Parser = struct {
         while (self.peek()) |character| : (self.at += 1) {
             if (!isDigit(character)) break;
             number = number * 10 + (character - '0');
-            if (number > repeat_max) return error.InvalidPattern;
+            if (number > repeat_max) return self.fail(.repetition);
         }
         self.skipBlanks();
         return number;
@@ -331,7 +337,7 @@ const Parser = struct {
 
     /// Reads what is after a backslash.
     fn readEscape(self: *Parser) Error!Escape {
-        const character = self.peek() orelse return error.InvalidPattern;
+        const character = self.peek() orelse return self.fail(.escape);
         self.at += 1;
         if (character > 0x7f or !std.ascii.isAlphanumeric(@intCast(character))) {
             return .{ .character = character };
@@ -342,7 +348,7 @@ const Parser = struct {
             'b' => .{ .character = 0x08 },
             'B' => .{ .character = '\\' },
             'c' => control: {
-                const letter = self.peek() orelse return error.InvalidPattern;
+                const letter = self.peek() orelse return self.fail(.escape);
                 self.at += 1;
                 break :control .{ .character = letter & 0x1f };
             },
@@ -367,7 +373,7 @@ const Parser = struct {
             'y' => .{ .assertion = .word_edge },
             'Y' => .{ .assertion = .no_word_edge },
             'Z' => .{ .assertion = .text_end },
-            else => error.InvalidPattern,
+            else => self.fail(.escape),
         };
     }
 
@@ -379,9 +385,9 @@ const Parser = struct {
             if (character > 0x7f) break;
             const digit = std.fmt.charToDigit(@intCast(character), 16) catch break;
             number = number * 16 + digit;
-            if (number > class_mod.character_max) return error.InvalidPattern;
+            if (number > class_mod.character_max) return self.fail(.escape);
         }
-        if (self.at - start < digits_min) return error.InvalidPattern;
+        if (self.at - start < digits_min) return self.fail(.escape);
         return @intCast(number);
     }
 
@@ -397,7 +403,7 @@ const Parser = struct {
             }
             const is_known = group_index <= self.groups_count;
             if (is_known and !self.is_in_look) return error.UnsupportedPattern;
-            if (is_known or self.at - start == 1) return error.InvalidPattern;
+            if (is_known or self.at - start == 1) return self.fail(.group_number);
             self.at = start;
         }
         var number: u21 = 0;
@@ -408,7 +414,7 @@ const Parser = struct {
             if (longer > 0xff) break;
             number = longer;
         }
-        if (self.at == start) return error.InvalidPattern;
+        if (self.at == start) return self.fail(.escape);
         return number;
     }
 
@@ -437,16 +443,16 @@ const Parser = struct {
             .character => |character| character,
             .class => |name| return builder.addNamed(name),
             .others => |name| return builder.addOthers(name),
-            .range => return error.InvalidPattern,
+            .range => return self.fail(.range),
         };
         if (self.peek() != '-' or self.isBeforeEnd()) return builder.add(first, first);
         self.at += 1;
         const last = switch (try self.readElement(false)) {
             .character => |character| character,
             .range => '-',
-            .class, .others => return error.InvalidPattern,
+            .class, .others => return self.fail(.range),
         };
-        if (last < first) return error.InvalidPattern;
+        if (last < first) return self.fail(.range);
         try builder.add(first, last);
     }
 
@@ -464,7 +470,7 @@ const Parser = struct {
     };
 
     fn readElement(self: *Parser, is_first: bool) Error!Element {
-        const character = self.peek() orelse return error.InvalidPattern;
+        const character = self.peek() orelse return self.fail(.brackets);
         const is_last = self.isBeforeEnd();
         self.at += 1;
         switch (character) {
@@ -472,12 +478,12 @@ const Parser = struct {
                 .character => |escaped| .{ .character = escaped },
                 .class => |name| .{ .class = name },
                 .others => |name| .{ .others = name },
-                .assertion => error.InvalidPattern,
+                .assertion => self.fail(.escape),
             },
             '-' => return if (is_first or is_last) .{ .character = '-' } else .range,
-            ']' => return if (is_first) .{ .character = ']' } else error.InvalidPattern,
+            ']' => return if (is_first) .{ .character = ']' } else self.fail(.range),
             '[' => {
-                const kind = self.peek() orelse return error.InvalidPattern;
+                const kind = self.peek() orelse return self.fail(.brackets);
                 if (kind != ':' and kind != '.' and kind != '=') return .{ .character = '[' };
                 self.at += 1;
                 return self.readNamed(kind);
@@ -490,7 +496,7 @@ const Parser = struct {
     fn readNamed(self: *Parser, kind: u21) Error!Element {
         const start = self.at;
         while (true) : (self.at += 1) {
-            if (self.pattern.len - self.at < 2) return error.InvalidPattern;
+            if (self.pattern.len - self.at < 2) return self.fail(.brackets);
             if (self.pattern[self.at] == kind and self.pattern[self.at + 1] == ']') break;
         }
         const name = self.pattern[start..self.at];
@@ -500,12 +506,12 @@ const Parser = struct {
             return .{ .character = name[0] };
         }
         var buffer: [8]u8 = undefined;
-        if (name.len > buffer.len) return error.InvalidPattern;
+        if (name.len > buffer.len) return self.fail(.class);
         for (name, buffer[0..name.len]) |character, *byte| {
-            byte.* = std.math.cast(u8, character) orelse return error.InvalidPattern;
+            byte.* = std.math.cast(u8, character) orelse return self.fail(.class);
         }
         const class = std.meta.stringToEnum(class_mod.Name, buffer[0..name.len]) orelse
-            return error.InvalidPattern;
+            return self.fail(.class);
         if (self.options.ignore_case and (class == .lower or class == .upper)) {
             return .{ .class = .alpha };
         }

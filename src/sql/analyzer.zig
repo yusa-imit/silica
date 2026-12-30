@@ -141,7 +141,21 @@ pub const SchemaProvider = struct {
         /// The type of a column of a table with all that the catalog knows about it. The names are
         /// of such a column.
         getColumnType: *const fn (ptr: *anyopaque, table: []const u8, column: []const u8) ?Target,
+        /// Whether INSTEAD OF triggers of a view do what a statement does.
+        hasInstead: *const fn (
+            ptr: *anyopaque,
+            name: []const u8,
+            event: ast.TriggerEvent,
+        ) bool = never,
     };
+
+    fn never(_: *anyopaque, _: []const u8, _: ast.TriggerEvent) bool {
+        return false;
+    }
+
+    pub fn hasInstead(self: SchemaProvider, name: []const u8, event: ast.TriggerEvent) bool {
+        return self.vtable.hasInstead(self.ptr, name, event);
+    }
 
     pub fn getColumnType(self: SchemaProvider, table: []const u8, column: []const u8) ?Target {
         return self.vtable.getColumnType(self.ptr, table, column);
@@ -460,6 +474,7 @@ pub const Analyzer = struct {
             }
         }
         if (call.columns.len > 0) {
+            self.needs_types = true; // As for one in an expression.
             const found = self.schema.findFunction(call.name, call.args.len);
             if (found == .other_arguments or found == .procedure) self.noteWrongCall(.{
                 .is_other_kind = found == .procedure,
@@ -2492,7 +2507,8 @@ pub const Analyzer = struct {
         if (executor.takesArguments(name, count)) |is_fit| {
             if (!is_fit) return self.noteWrongCall(wrong);
         } else switch (self.schema.findFunction(name, count)) {
-            .function => {},
+            // Its result can be a `regclass`, and a client gets the name of the table.
+            .function => self.needs_types = true,
             .other_arguments => return self.noteWrongCall(wrong),
             .procedure => {
                 var other = wrong;

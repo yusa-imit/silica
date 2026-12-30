@@ -27,6 +27,7 @@ const json_path = @import("json_path.zig");
 const json_path_function = @import("json_path_function.zig");
 const json_path_index = @import("json_path_index.zig");
 const list_entries = @import("list_entries.zig");
+const pattern_list = @import("pattern_list.zig");
 const regex = @import("../util/regex.zig");
 const rewrite = @import("rewrite.zig");
 const trigram = @import("trigram.zig");
@@ -83,6 +84,11 @@ fn searchFor(condition: *const Condition, expr: *const Expr) EngineError!?Search
             }
             if (std.mem.eql(u8, call.name, json_path_function.exists_operator)) {
                 return fitting(condition, call.args[0], call.args[1], json_path_index.existing);
+            }
+            if (pattern_list.ofFunction(call.name)) |own| {
+                const sign, const quantifier = own;
+                if (sign.isNegated()) return null;
+                return patterns(condition, call.args, sign, quantifier);
             }
             const operator = trigram_function.operatorOf(&call) orelse return null;
             const limit = operator.limitIn(condition.db);
@@ -195,6 +201,44 @@ fn matching(condition: *const Condition, args: []const *const Expr) EngineError!
     const gpa = condition.arena.allocator();
     const wanted = try trigram.wantedForRegex(gpa, pattern.text, options);
     return searchIn(condition, place, wanted);
+}
+
+/// `texts LIKE ANY (list)` and `texts ~ ALL (list)`: what each pattern of the list wants.
+fn patterns(
+    condition: *const Condition,
+    args: []const *const Expr,
+    sign: pattern_list.Sign,
+    quantifier: pattern_list.Quantifier,
+) EngineError!?Search {
+    const place = try findIndex(condition, .trgm_ops, args[0]) orelse return null;
+    const given = try condition.valueOfConstant(args[1]) orelse return null;
+    if (given == .null_value) return null;
+    const arena = condition.arena.allocator();
+    const list = cast.convert(arena, given, .{
+        .column_type = .array,
+        .modifier = .{ .element = .text },
+    }, .assignment) catch return null;
+    var searches: std.ArrayList(Search) = .empty;
+    for (list.array) |pattern| {
+        // The rows of a NULL are none, so another pattern has to find them.
+        if (pattern == .null_value and quantifier == .any) continue;
+        const wanted = if (pattern != .text)
+            null
+        else if (sign.isLike())
+            try trigram.wantedFor(arena, .like, pattern.text)
+        else
+            try trigram.wantedForRegex(arena, pattern.text, .{ .ignore_case = sign.ignoresCase() });
+        const search = try searchIn(condition, place, wanted) orelse {
+            if (quantifier == .all) continue;
+            return null;
+        };
+        try searches.append(arena, search);
+    }
+    if (searches.items.len == 0) return null;
+    return switch (quantifier) {
+        .any => .{ .any = searches.items },
+        .all => .{ .all = searches.items },
+    };
 }
 
 fn searchIn(condition: *const Condition, place: Place, wanted: ?Wanted) EngineError!?Search {

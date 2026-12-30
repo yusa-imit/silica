@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const characters_mod = @import("characters.zig");
 const Characters = characters_mod.Characters;
 const letters = @import("../util/letters.zig");
+const reason = @import("reason.zig");
 const regex = @import("../util/regex.zig");
 
 const escape = '\\';
@@ -20,7 +21,6 @@ pub fn isLike(
     pattern: []const u8,
     options: LikeOptions,
 ) error{InvalidPattern}!bool {
-    if (endsInEscape(pattern)) return error.InvalidPattern;
     var text_at: usize = 0;
     var pattern_at: usize = 0;
     // Behind the last `%`, and the end of the text that it stands for so far.
@@ -38,6 +38,10 @@ pub fn isLike(
         if (pattern_at < pattern.len) {
             const is_any = pattern[pattern_at] == '_';
             const at = pattern_at + @intFromBool(pattern[pattern_at] == escape);
+            if (at == pattern.len) {
+                const words = "LIKE pattern must not end with escape character";
+                return reason.give(error.InvalidPattern, "22025", words, .{});
+            }
             const length = characters_mod.lengthAt(pattern, at);
             const character = text[text_at..][0..text_length];
             if (is_any or isSame(character, pattern[at..][0..length], options)) {
@@ -76,85 +80,132 @@ fn isSame(a: []const u8, b: []const u8, options: LikeOptions) bool {
     return letters.small(left) == letters.small(right);
 }
 
-fn endsInEscape(pattern: []const u8) bool {
-    var count: usize = 0;
-    while (count < pattern.len and pattern[pattern.len - 1 - count] == escape) count += 1;
-    return count % 2 == 1;
-}
-
 /// Whether the whole text fits.
 pub fn isSimilar(
     gpa: Allocator,
     text: []const u8,
     pattern: []const u8,
     options: LikeOptions,
-) regex.Error!bool {
+) (regex.Error || error{InvalidArgument})!bool {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const codes = (try Characters.init(arena, pattern)).codes;
+    const codes = (try Characters.init(arena, try expressionOf(arena, pattern, "\\"))).codes;
     const own_options: regex.Options = .{ .ignore_case = options.ignore_case };
-    const expression: regex.Regex =
-        try .compile(arena, try expressionOf(arena, codes), own_options, .not_needed);
+    const expression = try compile(arena, codes, own_options, .not_needed);
     const text_codes = (try Characters.init(arena, text)).codes;
     var searcher = try expression.searcher(arena, text_codes);
     return searcher.isMatch();
 }
 
-/// The regular expression that means the same as a pattern of `SIMILAR TO`.
-fn expressionOf(arena: Allocator, pattern: []const u21) regex.Error![]const u21 {
-    var expression: std.ArrayList(u21) = .empty;
-    try append(arena, &expression, "^(?:");
+/// A regular expression of a statement. The error says what is wrong with it.
+pub fn compile(
+    arena: Allocator,
+    pattern: []const u21,
+    options: regex.Options,
+    groups: regex.Regex.Groups,
+) regex.Error!regex.Regex {
+    var fault: regex.Fault = .options;
+    return regex.Regex.compile(arena, pattern, options, groups, &fault) catch |err| {
+        if (err != error.InvalidPattern) return err;
+        const text = "invalid regular expression: {s}";
+        return reason.give(error.InvalidPattern, "2201B", text, .{fault.text()});
+    };
+}
+
+/// The regular expression that means the same as a pattern of `SIMILAR TO`, as PostgreSQL writes
+/// it. The character behind an escape character stands for itself, but a `"` divides the pattern in
+/// three parts, and `substring` gives the text of the one in the middle. There is no escape
+/// character if the text for it is empty.
+pub fn expressionOf(
+    gpa: Allocator,
+    pattern: []const u8,
+    own_escape: []const u8,
+) error{ OutOfMemory, InvalidArgument }![]u8 {
+    if (own_escape.len > 0 and characters_mod.lengthAt(own_escape, 0) != own_escape.len) {
+        return wrongEscape();
+    }
+    var expression: std.ArrayList(u8) = .empty;
+    errdefer expression.deinit(gpa);
+    try expression.appendSlice(gpa, "^(?:");
+    var brackets: Brackets = .{};
+    var quote_count: usize = 0;
     var at: usize = 0;
-    while (at < pattern.len) : (at += 1) {
-        const character = pattern[at];
-        switch (character) {
-            '%' => try append(arena, &expression, ".*"),
-            '_' => try append(arena, &expression, "."),
-            '(' => try append(arena, &expression, "(?:"),
-            '.', '^', '$' => try expression.appendSlice(arena, &.{ escape, character }),
-            '[' => at = try appendBrackets(arena, &expression, pattern, at),
-            escape => {
-                at += 1;
-                // `\"` divides a pattern for SUBSTRING.
-                if (at == pattern.len or pattern[at] == '"') return error.InvalidPattern;
-                try expression.appendSlice(arena, &.{ escape, pattern[at] });
-            },
-            else => try expression.append(arena, character),
+    while (at < pattern.len) {
+        const character = pattern[at..][0..characters_mod.lengthAt(pattern, at)];
+        at += character.len;
+        if (!std.mem.eql(u8, character, own_escape)) {
+            const is_inside = brackets.depth > 0;
+            brackets.take(character[0]);
+            if (is_inside and character[0] == '\\') try expression.append(gpa, '\\');
+            try expression.appendSlice(gpa, if (is_inside) character else plainPart(character));
+            continue;
+        }
+        if (at == pattern.len) break;
+        const next = pattern[at..][0..characters_mod.lengthAt(pattern, at)];
+        at += next.len;
+        if (next[0] == '"' and brackets.depth == 0) {
+            quote_count += 1;
+            try expression.appendSlice(gpa, try separator(quote_count));
+        } else {
+            brackets.take('x'); // It has no meaning, whatever it is.
+            try expression.append(gpa, '\\');
+            try expression.appendSlice(gpa, next);
         }
     }
-    try append(arena, &expression, ")$");
-    return expression.items;
+    try expression.appendSlice(gpa, ")$");
+    return expression.toOwnedSlice(gpa);
 }
 
-fn append(arena: Allocator, expression: *std.ArrayList(u21), text: []const u8) !void {
-    for (text) |byte| try expression.append(arena, byte);
+pub fn wrongEscape() error{InvalidArgument} {
+    const err = reason.give(error.InvalidArgument, "22025", "invalid escape string", .{});
+    reason.suggest("Escape string must be empty or one character.", .{});
+    return err;
 }
 
-/// Returns the place of the last one of the brackets. `%` and `_` mean themselves in them.
-fn appendBrackets(
-    arena: Allocator,
-    expression: *std.ArrayList(u21),
-    pattern: []const u21,
-    start: usize,
-) regex.Error!usize {
-    var at = start + 1;
-    if (at < pattern.len and pattern[at] == '^') at += 1;
-    const first = at;
-    while (at < pattern.len and (at == first or pattern[at] != ']')) : (at += 1) {
-        if (pattern[at] == escape) at += 1;
-        if (at + 1 >= pattern.len or pattern[at] != '[') continue;
-        // The brackets of `[:alpha:]` in the brackets.
-        const kind = pattern[at + 1];
-        if (kind != ':' and kind != '.' and kind != '=') continue;
-        at += 2;
-        while (at + 1 < pattern.len and !(pattern[at] == kind and pattern[at + 1] == ']')) at += 1;
-        at += 1;
+/// What a character means outside of brackets.
+fn plainPart(character: []const u8) []const u8 {
+    return switch (character[0]) {
+        '%' => ".*",
+        '_' => ".",
+        '(' => "(?:",
+        '\\' => "\\\\",
+        '.' => "\\.",
+        '^' => "\\^",
+        '$' => "\\$",
+        else => character,
+    };
+}
+
+/// The end of a part of the pattern and the begin of the next one. The part in the middle is the
+/// group. The first one takes as little as it can, and `{1,1}` says that.
+fn separator(number: usize) error{InvalidArgument}![]const u8 {
+    if (number == 1) return "){1,1}?(";
+    if (number == 2) return "){1,1}(?:";
+    const text = "SQL regular expression may not contain more than two " ++
+        "escape-double-quote separators";
+    return reason.give(error.InvalidArgument, "2200C", text, .{});
+}
+
+/// Where a pattern is in `[...]`, in which `%` and `_` stand for themselves. `[:alpha:]` inside has
+/// its own brackets.
+const Brackets = struct {
+    depth: usize = 0,
+    /// A `]` that comes first stands for itself, also behind a `^`.
+    place: enum { start, behind_caret, inside } = .inside,
+
+    fn take(self: *Brackets, sign: u8) void {
+        if (self.depth == 0) {
+            if (sign == '[') self.* = .{ .depth = 1, .place = .start };
+            return;
+        }
+        const is_end = sign == ']' and self.place == .inside;
+        if (is_end) self.depth -= 1;
+        if (sign == '[') self.depth += 1;
+        const is_caret = sign == '^' and self.place == .start;
+        self.place = if (is_caret) .behind_caret else .inside;
     }
-    if (at >= pattern.len) return error.InvalidPattern;
-    try expression.appendSlice(arena, pattern[start .. at + 1]);
-    return at;
-}
+};
 
 /// The same as `isLike` for texts and patterns without a backslash, with all ways to go on.
 fn isLikeSlowly(text: []const u8, pattern: []const u8) bool {

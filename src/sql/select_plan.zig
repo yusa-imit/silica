@@ -267,7 +267,26 @@ pub fn planBeside(
     command: ast.PolicyCommand,
     beside: ast.JoinedTables,
 ) PlanError!*const PlanNode {
-    const first = try planTargetScan(planner, target, command);
+    return joinBeside(planner, try planTargetScan(planner, target, command), beside);
+}
+
+/// The rows of a view whose triggers do the work of a statement, together with those of the tables
+/// beside it.
+pub fn planView(
+    planner: *Planner,
+    target: planner_mod.LogicalPlan.Target,
+    beside: ?ast.JoinedTables,
+) PlanError!*const PlanNode {
+    const view = targetRef(target.table, target.alias);
+    const first = try planner.planTableRef(&view);
+    return joinBeside(planner, first, beside orelse return first);
+}
+
+fn joinBeside(
+    planner: *Planner,
+    first: *const PlanNode,
+    beside: ast.JoinedTables,
+) PlanError!*const PlanNode {
     return planJoin(planner, first, .{
         .join_type = .cross,
         .table = if (beside.joins.len == 0)

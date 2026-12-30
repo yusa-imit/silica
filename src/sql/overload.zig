@@ -5,6 +5,8 @@
 //! name, and so is the name in a call once somebody has chosen: `typing.zig` with the types of the
 //! arguments, or `sql_function.zig` with their values.
 //!
+//! Behind that, a function with `anyelement` has the types of a call, see `polymorphic.zig`.
+//!
 //! The choice is that of PostgreSQL: the function with exactly the types of the arguments, or else
 //! the one with the most of them, then the one with the most types that are preferred.
 
@@ -14,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const Target = cast.Target;
 const Catalog = @import("catalog.zig").Catalog;
+const polymorphic = @import("polymorphic.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const Parameter = stored_function.Parameter;
@@ -67,7 +70,7 @@ pub fn haveSameTypes(a: []const Parameter, b: []const Parameter) bool {
     } else true;
 }
 
-fn haveSameDomain(a: Target, b: Target) bool {
+pub fn haveSameDomain(a: Target, b: Target) bool {
     const left = a.modifier.domain orelse return b.modifier.domain == null;
     const right = b.modifier.domain orelse return false;
     return std.mem.eql(u8, left.name, right.name);
@@ -101,18 +104,14 @@ pub fn choose(
     functions: []const *const StoredFunction,
     given: []const Target,
 ) Allocator.Error!Choice {
-    const types = try arena.dupe(Target, given);
-    for (types) |*own| {
-        const is_open = own.column_type == .array and own.element().column_type == .untyped;
-        if (is_open) own.* = Target.arrayOf(.{ .column_type = .text });
-    }
+    const types = try withTexts(arena, given);
     var left: std.ArrayList(*const StoredFunction) = .empty;
     for (functions) |function| {
         if (!function.takesCount(types.len)) continue;
         const parameters = function.arguments();
         const fits = for (types, parameters[0..types.len]) |from, *to| {
             if (!becomes(from, to.type)) break false;
-        } else true;
+        } else try polymorphic.settle(arena, parameters, types) != null;
         if (fits) try left.append(arena, function);
     }
     if (left.items.len == 0) return .none;
@@ -123,6 +122,16 @@ pub fn choose(
     if (left.items.len > 1) try keepCategories(arena, &left, types);
     if (left.items.len > 1) keepLikeOthers(&left, types);
     return if (left.items.len == 1) .{ .one = left.items[0] } else .many;
+}
+
+/// The types of arguments, where an array of nothing but texts and NULLs is one of TEXT.
+pub fn withTexts(arena: Allocator, given: []const Target) Allocator.Error![]const Target {
+    const types = try arena.dupe(Target, given);
+    for (types) |*own| {
+        const is_open = own.column_type == .array and own.element().column_type == .untyped;
+        if (is_open) own.* = Target.arrayOf(.{ .column_type = .text });
+    }
+    return types;
 }
 
 const Measure = enum {
@@ -221,7 +230,7 @@ fn keepLikeOthers(left: *std.ArrayList(*const StoredFunction), types: []const Ta
     left.shrinkRetainingCapacity(1);
 }
 
-fn isSame(a: Target, b: Target) bool {
+pub fn isSame(a: Target, b: Target) bool {
     if (a.column_type != b.column_type) return false;
     if (a.isOtherOwn(b) or hasOwnType(a) != hasOwnType(b)) return false;
     if (a.column_type == .array) return isSame(a.element(), b.element());
@@ -233,7 +242,7 @@ fn hasOwnType(target: Target) bool {
 }
 
 /// The letter of `typcategory` in the system table `pg_type`.
-fn categoryOf(target: Target) u8 {
+pub fn categoryOf(target: Target) u8 {
     if (target.column_type == .array) return 'A';
     if (target.modifier.enumeration != null) return 'E';
     if (target.column_type == .record) return 'C';
@@ -242,7 +251,7 @@ fn categoryOf(target: Target) u8 {
     return if (system_types.find(number)) |found| found.type.category else 'U';
 }
 
-fn isPreferred(target: Target) bool {
+pub fn isPreferred(target: Target) bool {
     if (target.column_type == .array or hasOwnType(target)) return false;
     const number = system_types.numberOf(target) orelse return false;
     return if (system_types.find(number)) |found| found.type.isPreferred() else false;

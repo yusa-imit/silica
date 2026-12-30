@@ -20,10 +20,12 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const QueryResult = engine.QueryResult;
 const executor = @import("executor.zig");
+const object_names = @import("object_names.zig");
 const Parser = @import("parser.zig").Parser;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const system_function = @import("system_function.zig");
+const transition = @import("transition.zig");
 const typing = @import("typing.zig");
 const Column = typing.Column;
 const Value = executor.Value;
@@ -65,6 +67,9 @@ pub const Cursor = struct {
     seen: std.ArrayList([]Value) = .empty,
     seen_size: usize = 0,
     keeps_rows: bool,
+    /// The rows of a cursor of a function have the number of a `regclass`. This is what gives a
+    /// client its name, for each column that needs it. See `object_names.functionOf`.
+    names: []const ?[]const u8 = &.{},
     /// The number of the row that it is on, from 1 on. 0 before the first row.
     place: u64 = 0,
     /// It is behind the last row, which `place` has the number of.
@@ -106,6 +111,12 @@ pub const Cursor = struct {
     /// Whether FETCH PRIOR can go to a row.
     pub fn canGoBack(self: *const Cursor) bool {
         return self.keeps_rows;
+    }
+
+    /// The columns as a client gets them.
+    pub fn columnsFor(self: *const Cursor, arena: Allocator) Allocator.Error![]const Column {
+        if (self.names.len == 0) return self.columns;
+        return typing.shownColumns(arena, self.columns, .all);
     }
 
     // ── Reading ──
@@ -406,6 +417,7 @@ const Tables = struct {
                 const alias = table.alias orelse table.name;
                 if (!self.isWanted(alias)) return;
                 if (!table.is_in_schema and self.isWithQuery(table.name)) return;
+                if (transition.isOne(table.name)) return;
                 const info = self.db.openTable(table.name) catch return;
                 defer info.deinit(self.db.allocator);
                 try self.list.append(self.arena, .{
@@ -839,10 +851,14 @@ fn openStatement(db: *Database, cursor: *Cursor, given: ast.Stmt) EngineError!vo
         // The body of the function can be gone before the cursor is.
         var stmt = try rewrite.copyOf(arena.allocator(), ast.Stmt, given);
         if (stmt == .select) try cursor.addPlaces(db, arena, &stmt.select);
-        const plan = try db.planOf(arena, stmt, &.{});
-        const columns = (try db.describeStatement(arena, stmt, &.{})).columns.?;
+        const plan = try db.planOf(arena, stmt, &.{}, .none);
+        const columns = (try db.describeStatement(arena, stmt, &.{}, .none)).columns.?;
         const own = columns[0 .. columns.len - cursor.current.len];
-        cursor.columns = try copyColumns(cursor.arena.allocator(), own);
+        const gpa = cursor.arena.allocator();
+        cursor.columns = try copyColumns(gpa, own);
+        const names = try gpa.alloc(?[]const u8, own.len);
+        for (names, own) |*name, *column| name.* = try object_names.functionOf(gpa, column);
+        cursor.names = names;
         break :plan plan;
     };
     const is_change = given != .select;
@@ -881,9 +897,25 @@ pub fn fetch(db: *Database, stmt: *const ast.FetchStmt) EngineError!QueryResult 
     var table: Database.OwnedTable = try .init(db.allocator, names);
     errdefer table.deinit();
     const count = try cursor.move(db, stmt.step, .{ .table = &table });
+    if (cursor.names.len > 0) try showNames(db, cursor, &table);
     var result = try table.toResult(messageOf(db, "FETCH", count));
     result.is_binary = cursor.is_binary;
     return result;
+}
+
+/// Puts the names of the objects in the place of their numbers.
+fn showNames(db: *Database, cursor: *const Cursor, table: *Database.OwnedTable) EngineError!void {
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    for (table.rows.items) |values| for (values, cursor.names) |*value, name| {
+        const function = name orelse continue;
+        _ = arena.reset(.retain_capacity);
+        const shown = object_names.shownBy(db, arena.allocator(), value.*, function) catch |err|
+            return engine.evalError(err);
+        const own = try shown.dupe(table.gpa);
+        value.free(table.gpa);
+        value.* = own;
+    };
 }
 
 fn messageOf(db: *Database, word: []const u8, count: u64) []const u8 {
@@ -920,7 +952,7 @@ pub fn describe(
     stmt: *const ast.FetchStmt,
 ) EngineError!typing.Description {
     const cursor = if (stmt.is_move) null else db.cursors.find(stmt.name);
-    const columns = if (cursor) |own| try copyColumns(arena, own.columns) else null;
+    const columns = if (cursor) |own| try copyColumns(arena, try own.columnsFor(arena)) else null;
     return .{ .columns = columns, .parameters = &.{} };
 }
 

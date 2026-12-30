@@ -755,3 +755,68 @@ test "ON DELETE SET NULL and SET DEFAULT for a part of the key" {
 test "numbers with more than 38 digits, NaN and infinity" {
     try expectAnswers("numeric_length");
 }
+
+test "tables with the rows that a statement has changed, for triggers" {
+    try expectAnswers("transition");
+    try expectAnswers("transition_change");
+    try expectAnswers("transition_partition");
+}
+
+test "triggers that cannot have such tables" {
+    try expectAnswers("transition_rule");
+}
+
+test "constraint triggers" {
+    try expectAnswers("constraint_trigger");
+    try expectAnswers("constraint_trigger_partition");
+}
+
+test "constraint triggers that wait for the end of the transaction" {
+    try expectAnswers("constraint_trigger_wait");
+}
+
+test "triggers that do the work of a statement on a view" {
+    try expectAnswers("instead_of");
+    try expectAnswers("instead_of_query");
+}
+
+test "what INSTEAD OF triggers can be, and what the catalog has of them" {
+    try expectAnswers("instead_of_rule");
+}
+
+test "a text and the patterns of a list" {
+    try expectAnswers("pattern_list");
+    try expectAnswers("pattern_index");
+}
+
+test "what is wrong with a pattern" {
+    try expectAnswers("pattern_error");
+}
+
+test "the regular expression of a pattern of SIMILAR TO" {
+    try expectAnswers("similar_escape");
+}
+
+test "the names of objects for a parameter, a variable and a trigger" {
+    try expectAnswers("object_name_call");
+}
+
+test "the names of objects in RETURNING, in rows and in what WITH changes" {
+    try expectAnswers("object_name_row");
+}
+
+test "the names of objects in the results of functions" {
+    try expectAnswers("object_name_result");
+}
+
+test "the names of objects in PL/pgSQL and in cursors" {
+    try expectAnswers("object_name_body");
+}
+
+test "the names of objects in JSON, texts, arrays and window functions" {
+    try expectAnswers("object_name_place");
+}
+
+test "the names of objects in columns with a DEFAULT, a CHECK or another type" {
+    try expectAnswers("object_name_column");
+}

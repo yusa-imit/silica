@@ -58,6 +58,8 @@ pub const RowWriter = struct {
     leaf: ?*Leaf = null,
     /// How many rows the statement has had for partitions.
     turn_count: u64 = 0,
+    /// Whether it inserts a row that an UPDATE puts into another partition.
+    is_moving: bool = false,
 
     const batch_max = 1000;
 
@@ -152,6 +154,8 @@ pub const RowWriter = struct {
         const statement = self.ofStatement();
         const done_count = statement.done.items.len;
         if (self.is_prompt) try self.finish();
+        statement.is_moving = true;
+        defer statement.is_moving = false;
         const row = try statement.insert(leaf.leaves.root, given, null) orelse return null;
         if (self.is_prompt)
             statement.done.items[done_count].moved = row.new
@@ -205,8 +209,13 @@ pub const RowWriter = struct {
         if (self.leaf) |leaf| if (self.triggers.hasBeforeRow()) try leaf.checkStays(values);
         try self.db.completeRow(gpa, target, values);
         const partition = if (self.leaf == null) "" else target.table.name;
-        const row: ChangedRow =
-            .{ .old = null, .new = values, .partition = partition, .turn = self.nextTurn() };
+        const row: ChangedRow = .{
+            .old = null,
+            .new = values,
+            .partition = partition,
+            .turn = self.nextTurn(),
+            .has_arrived = self.ofStatement().is_moving,
+        };
         if (!self.is_prompt) {
             try self.inserts.append(gpa, row);
             if (self.batch == null or self.inserts.items.len < batch_max) return row;

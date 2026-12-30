@@ -48,20 +48,25 @@ pub fn finish(
     table: *const TableInfo,
     triggers: *const Triggers,
     changes: []ChangedRow,
+    /// These, and those of the other changes that the statement has made in `table`.
+    all: []const ChangedRow,
     /// Has the partitions if the table is divided.
     leaves: ?*Leaves,
 ) EngineError!void {
     if (leaves) |own| {
-        if (!own.needsRows()) return triggers.after(&.{});
-        std.mem.sort(ChangedRow, changes, {}, ChangedRow.comesBefore);
-    } else if (!needsRows(table)) return triggers.after(changes);
+        const needs_rows = own.needsRows();
+        if (needs_rows or triggers.hasTransition()) {
+            std.mem.sort(ChangedRow, changes, {}, ChangedRow.comesBefore);
+        }
+        if (!needs_rows) return triggers.afterStatements(all);
+    } else if (!needsRows(table)) return triggers.after(changes, all);
     var arena: ast.AstArena = .init(triggers.db.allocator);
     defer arena.deinit();
     var scratch: std.heap.ArenaAllocator = .init(triggers.db.allocator);
     defer scratch.deinit();
     var cascade: Cascade = .{ .db = triggers.db, .arena = &arena, .scratch = &scratch };
     defer cascade.deinit();
-    try cascade.start(table.name, triggers, changes, leaves);
+    try cascade.start(table.name, triggers, changes, all, leaves);
     while (cascade.next()) |step| {
         try interrupt.goOn();
         try cascade.take(step);
@@ -81,6 +86,17 @@ const Table = struct {
     /// of those after it. They run once, however many rows of the parent change.
     has_begun: std.EnumArray(ast.TriggerEvent, bool) = .initFill(false),
     end: std.EnumArray(ast.TriggerEvent, usize) = .initFill(0),
+    /// All rows that have changed, if a trigger has a name for them.
+    changed: std.ArrayList(ChangedRow) = .empty,
+
+    fn note(
+        self: *Table,
+        arena: Allocator,
+        triggers: *const Triggers,
+        changes: []const ChangedRow,
+    ) Allocator.Error!void {
+        if (triggers.hasTransition()) try self.changed.appendSlice(arena, changes);
+    }
 };
 
 /// A table with a foreign key, and the table that the key names.
@@ -151,9 +167,11 @@ const Cascade = struct {
         name: []const u8,
         triggers: *const Triggers,
         changes: []const ChangedRow,
+        all: []const ChangedRow,
         leaves: ?*Leaves,
     ) EngineError!void {
         const table = try self.openTable(name) orelse return self.db.noTable(name);
+        try table.note(self.arena.allocator(), triggers, all);
         if (leaves == null) {
             try self.wait(table, triggers, changes);
         } else try self.waitForParts(changes, leaves.?);
@@ -220,7 +238,7 @@ const Cascade = struct {
             .end => |event| {
                 // Another statement for the same table can have come since.
                 const is_last = step.table.end.get(event) == self.steps_done - 1;
-                return if (is_last) step.triggers.afterStatement(event);
+                return if (is_last) step.triggers.afterStatement(event, step.table.changed.items);
             },
         };
         if (change.new) |new| {
@@ -240,7 +258,7 @@ const Cascade = struct {
         if (change.new != null) {
             for (try self.parentsOf(step.table)) |*reference| try self.check(reference, change);
         }
-        try step.triggers.afterRow(change);
+        try step.triggers.afterRow(change, step.table.changed.items);
     }
 
     // ── Tables ──
@@ -531,6 +549,7 @@ const Cascade = struct {
             _ = try writer.delete(row);
         }
         try writer.finish();
+        try child.table.note(self.arena.allocator(), triggers, writer.done.items);
         try self.wait(child.table, triggers, writer.done.items);
         try self.waitForEnd(child.table, triggers, .delete);
         try db.advanceStatement();
@@ -544,6 +563,7 @@ const Cascade = struct {
         const done = writer.done.items;
         writer.done = .empty;
         std.mem.sort(ChangedRow, done, {}, ChangedRow.comesBefore);
+        try divided.table.note(self.arena.allocator(), &statement.triggers, done);
         try self.waitForParts(done, writer.leaves.?);
         try self.waitForEnd(divided.table, &statement.triggers, divided.event);
         try self.db.advanceStatement();
@@ -573,6 +593,7 @@ const Cascade = struct {
             _ = try writer.update(row, assignments, places, &no_columns);
         }
         try writer.finish();
+        try child.table.note(self.arena.allocator(), triggers, writer.done.items);
         try self.wait(child.table, triggers, writer.done.items);
         try self.waitForEnd(child.table, triggers, .update);
         try db.advanceStatement();

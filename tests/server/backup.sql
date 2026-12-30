@@ -146,6 +146,17 @@ CREATE VIEW all_json AS SELECT JSON_ARRAYAGG(nick ORDER BY id) AS nicks, JSON_OB
 INSERT INTO tenant_users VALUES (1, 0, 'x', NULL), (1, 1, NULL, '{}');
 INSERT INTO tenant_posts VALUES (1, 1, 1, 12345, 0.00126);
 
+-- Other triggers.
+CREATE FUNCTION counted() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+CREATE TRIGGER all_at_once AFTER UPDATE ON posts REFERENCING OLD TABLE AS "old rows" NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION counted();
+CREATE CONSTRAINT TRIGGER at_the_end AFTER INSERT OR UPDATE OF body ON posts FROM tenant_users
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id > 1) EXECUTE FUNCTION counted('x');
+CREATE CONSTRAINT TRIGGER at_once AFTER DELETE ON posts FOR EACH ROW EXECUTE FUNCTION counted();
+COMMENT ON TRIGGER at_the_end ON posts IS 'waits';
+CREATE VIEW authors AS SELECT p.id, u.name FROM posts p JOIN users u ON u.id = p.author;
+CREATE TRIGGER new_author INSTEAD OF INSERT OR UPDATE ON authors FOR EACH ROW EXECUTE FUNCTION counted();
+
 -- Rows.
 INSERT INTO users (name, mail, tags, size, lucky) VALUES
     ('ann', 'Ann@x', '{a,"b c",NULL}', '(1,"It''s ok","{sad,""b\\""q""}")', 3), ('bob', NULL, NULL, NULL, NULL);

@@ -19,6 +19,7 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const failure = @import("failure.zig");
 const foreign_key = @import("foreign_key.zig");
+const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const materialized_view = @import("materialized_view.zig");
 const Parser = @import("parser.zig").Parser;
@@ -179,8 +180,13 @@ pub fn write(
     const gpa = arena.allocator();
     const load = piece.load;
     const name = stmt.source.table.name;
-    var target = try db.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
-    defer target.table.deinit(db.allocator);
+    const is_instead = instead_of.has(&db.catalog, name, .insert) catch |err|
+        return Database.catalogError(err);
+    var target = if (is_instead)
+        try instead_of.target(db, arena, name)
+    else
+        try db.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
+    defer if (!is_instead) target.table.deinit(db.allocator);
     try materialized_view.checkUse(db, &target.table, .copy);
     // It writes the numbers of an identity as they are.
     target.overriding = .system_value;
@@ -207,6 +213,7 @@ pub fn write(
         .stmt = stmt,
         .load = load,
         .target = &target,
+        .is_instead = is_instead,
         .columns = columns,
         .targets = targets,
         .triggers = &triggers,
@@ -225,7 +232,8 @@ pub fn write(
         .binary => for (piece.rows.?) |values| try rows.add(values, load.count + 1),
     }
     if (piece.is_last and rows.keeps_rows) {
-        try cascade.finish(&target.table, &triggers, load.changes.items, writer.leaves);
+        const rows_written = load.changes.items;
+        try cascade.finish(&target.table, &triggers, rows_written, rows_written, writer.leaves);
     }
 }
 
@@ -255,6 +263,8 @@ const Rows = struct {
     stmt: *const CopyStmt,
     load: *Load,
     target: *const Database.WriteTarget,
+    /// Whether it is a view, and its triggers do the work.
+    is_instead: bool,
     /// The names of the values of a row, and their places in the table.
     columns: []const []const u8,
     targets: []const u16,
@@ -460,6 +470,11 @@ const Rows = struct {
         const load = self.load;
         const proposed: ChangedRow = .{ .old = null, .new = row };
         const gpa = arena.allocator();
+        if (self.is_instead) {
+            const done = try self.triggers.insteadOfRow(gpa, proposed);
+            load.count += @intFromBool(done != null);
+            return;
+        }
         const leaf = if (self.leaves) |leaves| try leaves.leafFor(row) else null;
         const target = if (leaf) |own| &own.target else self.target;
         const triggers = if (leaf) |own| &own.triggers else self.triggers;

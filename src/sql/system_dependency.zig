@@ -63,6 +63,9 @@ pub fn list(snapshot: *Snapshot, arena: Allocator) ![]const Dependency {
                 try all.addRowType(relation, object);
                 const rule = try ruleOf(snapshot, relation.name);
                 try all.add(.{ .object = rule, .needs = object, .kind = .internal });
+                if (try extension.ofView(&snapshot.catalog, relation.name)) |own| {
+                    try all.addToExtension(object, own.name);
+                }
             },
             .composite => |composite| {
                 const itself: Object = .{ .class = .pg_type, .number = relation.row_type };

@@ -11,7 +11,8 @@
 //! shard and giving it back to another, where nobody looks for it, and maps new slabs forever: a
 //! join that needed 16 MB got 300 bytes more for every row. Here a thread changes its shard only if
 //! another thread is in the way, and before it maps a slab, it takes what the other shards have
-//! free.
+//! free. It waits a moment for one that another thread has right now. Without that, a thread that
+//! gives back what another one gets would make the other one map slab after slab.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -38,6 +39,17 @@ pub const Shard = struct {
     next_addresses: [class_count]usize = @splat(0),
     /// For each class, the first free piece, or 0.
     free_addresses: [class_count]usize = @splat(0),
+
+    /// Another thread has a shard for some nanoseconds, if the system does not stop it just then.
+    /// To wait without an end is no choice for a thread that has a shard itself: the other one may
+    /// wait for that.
+    fn lockSoon(shard: *Shard) bool {
+        for (0..50) |_| {
+            if (shard.mutex.tryLock()) return true;
+            std.atomic.spinLoopHint();
+        }
+        return false;
+    }
 };
 
 /// Larger pieces than those of slabs, but not the largest.
@@ -160,7 +172,7 @@ pub const SlabAllocator = struct {
     fn takeFromOthers(self: *SlabAllocator, own: *const Shard, class: usize) usize {
         @branchHint(.unlikely);
         for (self.shards) |*shard| {
-            if (shard == own or !shard.mutex.tryLock()) continue;
+            if (shard == own or !shard.lockSoon()) continue;
             defer shard.mutex.unlock();
             const address = shard.free_addresses[class];
             shard.free_addresses[class] = 0;

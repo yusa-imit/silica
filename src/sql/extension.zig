@@ -19,6 +19,8 @@ const enum_type = @import("enum_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
+const privilege = @import("privilege.zig");
+const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const system_function = @import("system_function.zig");
 const system_operators = @import("system_operators.zig");
@@ -26,7 +28,9 @@ const changing = system_function.changing;
 const fixed = system_function.fixed;
 const Function = system_function.Function;
 const stable = system_function.stable;
+const statistics = @import("statistics_function.zig");
 const Target = @import("cast.zig").Target;
+const tokenizer = @import("tokenizer.zig");
 const trigram = @import("trigram_function.zig");
 const unaccent = @import("unaccent.zig");
 const uuid = @import("uuid_function.zig");
@@ -38,9 +42,13 @@ pub const Extension = struct {
     /// Whether each database has it from the start.
     is_given: bool = false,
     functions: []const Entry = &.{},
+    views: []const View = &.{},
     /// The type that it brings, which has its name.
     type: ?ast.DataType = null,
 };
+
+/// CREATE EXTENSION makes it. All may read it.
+const View = struct { name: []const u8, query: []const u8 };
 
 /// The name of an extension and of its type.
 pub const caseless_name = "citext";
@@ -90,6 +98,25 @@ pub const all = [_]Extension{
             .{ "gen_random_bytes", changing(crypto.randomBytes, &.{integer}, 1, bytes) },
             .{ "gen_salt", changing(crypto.genSalt, &.{ text, integer }, 1, text) },
             .{ "hmac", fixed(crypto.hmac, &.{ text_or_bytes, text_or_bytes, text }, bytes) },
+        },
+    },
+    .{
+        .name = statistics.name,
+        .version = "1.10",
+        .description = "track planning and execution statistics of all SQL statements executed",
+        .functions = &.{.{
+            statistics.name ++ "_reset",
+            changing(statistics.reset, &statistics.reset_arguments, 0, text),
+        }},
+        .views = &.{
+            .{
+                .name = statistics.name,
+                .query = "SELECT * FROM " ++ statistics.name ++ "(true)",
+            },
+            .{
+                .name = statistics.name ++ "_info",
+                .query = "SELECT * FROM " ++ statistics.name ++ "_info()",
+            },
         },
     },
     .{
@@ -378,7 +405,9 @@ fn move(
         return db.refuse("0A000", name, why, .{name});
     }
     try checkNames(db, gpa, extension, wanted);
+    try relation.dropOfExtension(db, arena, name, try viewsOf(gpa, extension, old), false);
     try store(db, gpa, extension, wanted);
+    try createViews(db, gpa, extension, wanted);
 }
 
 /// The schema of the functions of an extension that the database has.
@@ -433,8 +462,8 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has btree_gin, btree_gist, citext, pg_trgm, pgcrypto, " ++
-            "unaccent and uuid-ossp, and PL/pgSQL without one.";
+        const others = "Silica has btree_gin, btree_gist, citext, pg_stat_statements, pg_trgm, " ++
+            "pgcrypto, unaccent and uuid-ossp, and PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };
@@ -456,6 +485,69 @@ fn create(
     }
     try checkNames(db, arena, extension, wanted);
     try store(db, arena, extension, wanted);
+    try createViews(db, arena, extension, wanted);
+}
+
+fn createViews(
+    db: *Database,
+    arena: Allocator,
+    extension: *const Extension,
+    wanted: []const u8,
+) EngineError!void {
+    for (extension.views) |*view| {
+        const name = try quoted(arena, wanted, view.name);
+        for ([_][3][]const u8{
+            .{ "CREATE VIEW ", " AS ", view.query },
+            .{ "GRANT SELECT ON ", " TO PUBLIC", "" },
+        }) |parts| {
+            const sql = try std.mem.concat(arena, u8, &.{ parts[0], name, parts[1], parts[2] });
+            var result = try db.execSQLUnlocked(sql);
+            result.close(db.allocator);
+        }
+    }
+}
+
+/// `"extensions".pg_stat_statements`, as a statement has it.
+fn quoted(arena: Allocator, wanted: []const u8, own: []const u8) Allocator.Error![]const u8 {
+    var text_of_name: std.Io.Writer.Allocating = .init(arena);
+    const out = &text_of_name.writer;
+    tokenizer.writeName(out, wanted) catch return error.OutOfMemory;
+    out.writeByte('.') catch return error.OutOfMemory;
+    tokenizer.writeName(out, own) catch return error.OutOfMemory;
+    return text_of_name.written();
+}
+
+/// The extension that a view with this name in the catalog came with, or null.
+pub fn ofView(catalog: *Catalog, full: []const u8) !?*const Extension {
+    const name = schema.split(full);
+    for (&all) |*extension| for (extension.views) |*view| {
+        if (!std.mem.eql(u8, view.name, name.own)) continue;
+        const gpa = catalog.allocator;
+        const entry = try catalog.getEntry(gpa, .extension, extension.name) orelse return null;
+        defer gpa.free(entry);
+        return if (name.isIn(schemaIn(entry))) extension else null;
+    };
+    return null;
+}
+
+/// The privileges of a view that an extension has just brought.
+pub fn firstPrivileges(arena: Allocator, owner: []const u8) Allocator.Error!privilege.List {
+    var list: privilege.List = try .initial(arena, .table, owner);
+    try list.give(arena, privilege.everybody, .initOne(.select), false);
+    return list;
+}
+
+/// The names of its views in the catalog.
+fn viewsOf(
+    arena: Allocator,
+    extension: *const Extension,
+    own_schema: []const u8,
+) Allocator.Error![]const []const u8 {
+    const names = try arena.alloc([]const u8, extension.views.len);
+    for (names, extension.views) |*name, *view| {
+        name.* = try schema.join(arena, own_schema, view.name);
+    }
+    return names;
 }
 
 /// Adds what calls the functions of an extension or has its type.
@@ -498,6 +590,10 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
         try addDependents(&others, gpa, extension, try schemaOf(db, gpa, extension));
     }
     try others.dropOrRefuse("extension", names.items, stmt.cascade);
+    for (going.items) |extension| {
+        const views = try viewsOf(gpa, extension, try schemaOf(db, gpa, extension));
+        try relation.dropOfExtension(db, arena, extension.name, views, stmt.cascade);
+    }
     for (names.items) |name| {
         db.catalog.describe(&.{ .kind = .extension, .name = name }, "") catch |err|
             return Database.catalogError(err);

@@ -32,6 +32,7 @@ pub const Wanted = struct {
     /// A query stops there. Null for all rows.
     rows_max: ?usize = null,
     has_columns: bool = false,
+    shown: typing.Shown = .none,
 };
 
 /// Runs a query or a statement that changes rows as a part of the statement that is running.
@@ -55,8 +56,8 @@ pub fn read(
             arena.deinit();
             db.allocator.destroy(arena);
         }
-        const plan = try db.planOf(arena, stmt, &.{});
-        if (wanted.has_columns) rows.columns = try columnsOf(db, gpa, arena, stmt);
+        const plan = try db.planOf(arena, stmt, &.{}, wanted.shown);
+        if (wanted.has_columns) rows.columns = try columnsOf(db, gpa, arena, stmt, wanted.shown);
         break :plan plan;
     };
     // Cursors have the rows as they were.
@@ -101,12 +102,14 @@ fn columnsOf(
     gpa: Allocator,
     arena: *ast.AstArena,
     stmt: ast.Stmt,
+    shown: typing.Shown,
 ) EngineError![]const typing.Column {
-    const own = (try db.describeStatement(arena, stmt, &.{})).columns orelse return &.{};
+    const known = try db.describeStatement(arena, stmt, &.{}, shown);
+    const own = known.columns orelse return &.{};
     const columns = try gpa.alloc(typing.Column, own.len);
     for (columns, own) |*to, *column| {
         const name = try gpa.dupe(u8, column.name);
-        to.* = .{ .name = name, .type = typing.keptType(column.type) };
+        to.* = .{ .name = name, .type = column.type };
     }
     return columns;
 }
@@ -119,10 +122,17 @@ pub fn run(db: *Database, stmt: ast.Stmt) EngineError!void {
 }
 
 /// The statement of a text that a function has made. `arena` owns it.
-pub fn parse(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError!ast.Stmt {
+pub fn parse(
+    db: *Database,
+    arena: *ast.AstArena,
+    sql: []const u8,
+    /// Of the trigger that the function belongs to.
+    transition: ast.TransitionNames,
+) EngineError!ast.Stmt {
     const gpa = arena.allocator();
     var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
     try db.restoreNames(&parser);
+    parser.transition = transition;
     const stmt = parser.parseOnlyStatement() catch |err| {
         if (err == error.OutOfMemory) return EngineError.OutOfMemory;
         const why = try parser.failure(gpa);

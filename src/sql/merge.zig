@@ -15,6 +15,7 @@ const explain_plan = @import("explain_plan.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
 const RowWriter = @import("row_writer.zig").RowWriter;
+const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 
@@ -45,6 +46,17 @@ const Action = union(enum) {
     },
 };
 
+/// Refuses a view as the target.
+pub fn checkTarget(db: *Database, name: []const u8) EngineError!void {
+    const is_view = db.catalog.viewExists(name) catch |err| return Database.catalogError(err);
+    if (!is_view) return;
+    const text = "cannot execute MERGE on relation \"{s}\"";
+    const args = .{schema.ownName(name)};
+    const err = db.failAs("0A000", EngineError.ViewNotUpdatable, name, text, args);
+    db.detail.explain("This operation is not supported for views.", .{});
+    return err;
+}
+
 /// What a MERGE does. `change.zig` calls the functions in their order.
 pub const Merge = struct {
     db: *Database,
@@ -71,11 +83,6 @@ pub const Merge = struct {
         stmt: *const ast.MergeStmt,
         target: *const WriteTarget,
     ) EngineError!void {
-        if (target.view != null) {
-            const text = "MERGE cannot change the view \"{s}\"";
-            const args = .{stmt.target};
-            return db.failAs("0A000", EngineError.ViewNotUpdatable, stmt.target, text, args);
-        }
         const name = target.table.name;
         const inserts =
             try policy.forWrite(db, arena, name, .{ .kind = .insert, .reads_rows = false });

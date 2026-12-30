@@ -338,7 +338,8 @@ There is no exporter for Prometheus. A program that asks for these every minute 
 | Space on the disk | `df`, `SELECT pg_database_size(current_database())` | A commit without space fails, and changes nothing |
 | The last good backup | The age of its file | |
 
-Nothing writes slow statements into a log. `pg_stat_activity` has those that run, and a client can measure its own.
+Nothing writes slow statements into a log. `pg_stat_activity` has those that run, and the extension
+[`pg_stat_statements`](SQL_REFERENCE.md#pg_stat_statements) how long all others took.
 
 ---
 

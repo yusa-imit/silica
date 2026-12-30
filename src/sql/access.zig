@@ -21,6 +21,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const grant = @import("grant.zig");
+const instead_of = @import("instead_of.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const policy = @import("policy.zig");
@@ -330,13 +331,13 @@ pub fn mayShow(
 /// one who reads it.
 pub fn checkExecute(db: *Database, function: *const StoredFunction) EngineError!void {
     const asker = try Asker.ofRole(db, db.catalog.user.current) orelse return;
-    if (Access.has(&db.access.functions, asker.name, function.name)) return;
+    if (Access.has(&db.access.functions, asker.name, function.keptName())) return;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
-    const place: Place = .{ .kind = .function, .name = function.name };
+    const place: Place = .{ .kind = .function, .name = function.keptName() };
     if (!try asker.has(db, arena.allocator(), &place, .execute)) return denied(db, &place);
     const statement = db.access.statement.allocator();
-    const key = try Access.keyFor(statement, asker.name, function.name);
+    const key = try Access.keyFor(statement, asker.name, function.keptName());
     try db.access.functions.put(statement, key, {});
 }
 
@@ -459,6 +460,15 @@ const Change = struct {
         try self.checkAs(self.asker, name, wanted, columns);
         try db.access.approve(self.asker.name, name);
         if (try relation.kindOf(db, name) != .view) return;
+        const event: ast.TriggerEvent = switch (wanted) {
+            .insert => .insert,
+            .update => .update,
+            .delete => .delete,
+            else => .truncate, // No view has a trigger for it.
+        };
+        const has_triggers = instead_of.has(&db.catalog, name, event) catch |err|
+            return Database.catalogError(err);
+        if (has_triggers) return;
         // What a view stands for is read and changed with the privileges of its owner, or with
         // `security_invoker` with those of whoever names it.
         const changed = try db.changedByView(self.arena, name, columns orelse &.{}) orelse return;

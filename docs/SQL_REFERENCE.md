@@ -1671,9 +1671,9 @@ COMMIT;  -- Only alice committed
 SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE};
 ```
 
-Says for the rest of the transaction when the keys and foreign keys that are `DEFERRABLE` are checked: at its end, or
-after each statement. `IMMEDIATE` checks at once what has been put off, and is an error if a key is
-broken.
+Says for the rest of the transaction when the keys and foreign keys that are `DEFERRABLE` are checked, and when
+[constraint triggers](#triggers-that-wait) run: at its end, or after each statement. `IMMEDIATE` does at once what has
+been put off, and is an error if a key is broken.
 
 ---
 
@@ -2253,10 +2253,15 @@ of one line go from left to right.
 | `SIMILAR TO pattern` | The same with `\|`, `*`, `+`, `?`, `{2,3}`, `(...)` and `[a-z]` |
 | `~ pattern`, `~* pattern` | A part of the text matches a regular expression, with any case for `~*` |
 | `NOT LIKE`, `NOT SIMILAR TO`, `!~`, `!~*` | The opposite |
+| `= ANY (list)`, `<> ALL (list)` | Whether the comparison is true for one element of an array, or for each of them |
+| `LIKE ANY (list)`, `~ ALL (list)` | The same for `LIKE`, `ILIKE`, `NOT LIKE` and regular expressions |
 
 A backslash takes the meaning from the character behind it: `LIKE '10\%'` finds `10%` only. `ESCAPE`
 names another character for that: `LIKE '10!%' ESCAPE '!'`. Patterns are for texts. `id LIKE '1%'` with
 an INTEGER is an error; use `CAST(id AS TEXT)`.
+
+`list` is an array, or a query with one column: `name ILIKE ANY (ARRAY['%kim%', '%lee%'])`. `SOME` is another
+word for ANY. `~~` is LIKE, `~~*` ILIKE, and `!~~` and `!~~*` are the opposite: a dump of PostgreSQL has these.
 
 ### Logical Operators
 
@@ -2402,6 +2407,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `right(str, n)` | Last n characters, or all but the first -n | `right('hello', 2)` → 'lo' |
 | `substring(str, start, len)` | A part, also as `substr` and as `substring(str FROM start FOR len)` | `substring('hello', 2, 3)` → 'ell' |
 | `substring(str FROM pattern)` | The part that a regular expression matches, or the first `(...)` of it | `substring('id=42' FROM '\d+')` → '42' |
+| `substring(str SIMILAR pattern ESCAPE '#')` | The part between two `#"` of a pattern of `SIMILAR TO` | `substring('id=42;' SIMILAR '%=#"[0-9]+#";%' ESCAPE '#')` → '42' |
 | `overlay(str, new, start, len)` | Replace a part, also as `overlay(str PLACING new FROM start FOR len)` | `overlay('hello', 'ipp', 3, 2)` → 'heippo' |
 | `strpos(str, part)` | Position of a part, or 0, also as `position(part IN str)` | `strpos('hello', 'll')` → 3 |
 | `starts_with(str, prefix)` | Check prefix | `starts_with('hello', 'he')` → true |
@@ -2987,6 +2993,16 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
   [Indexes](#create-index-1).
 
+#### Changing rows through a view
+
+`INSERT`, `UPDATE`, `DELETE` and `COPY FROM` take a view that reads one table, without `WITH`, `DISTINCT`, `GROUP BY`,
+`HAVING`, `LIMIT`, `OFFSET`, `UNION` and the like, and without aggregates, window functions and functions that give
+several rows in its columns. They change the table. A column of the view that is computed can only be read, and a view
+over another view changes nothing. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not take such a view.
+
+For any other view, and for what should happen instead, there are
+[INSTEAD OF triggers](#triggers-that-do-the-work-of-a-statement).
+
 ### DROP VIEW
 
 ```text
@@ -3043,9 +3059,12 @@ FOR EACH STATEMENT EXECUTE FUNCTION refresh_posts_per_user();
 ### CREATE TRIGGER
 
 ```text
-CREATE [OR REPLACE] TRIGGER trigger_name
-{BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE} [OR ...]
+CREATE [OR REPLACE] [CONSTRAINT] TRIGGER trigger_name
+{BEFORE | AFTER | INSTEAD OF} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE} [OR ...]
 ON table_name
+[FROM other_table]
+[[NOT] DEFERRABLE] [INITIALLY {IMMEDIATE | DEFERRED}]
+[REFERENCING {OLD | NEW} TABLE [AS] name [...]]
 [FOR EACH {ROW | STATEMENT}]
 [WHEN (condition)]
 {EXECUTE FUNCTION function_name('argument', ...) | AS 'statement; ...'};
@@ -3073,7 +3092,7 @@ EXECUTE FUNCTION set_updated_at();
 - What a BEFORE trigger for each row returns is the row that is written. With NULL, nothing happens to this
   row. What other triggers return does not matter.
 - The function also has `TG_OP` (`'INSERT'` and so on), `TG_TABLE_NAME`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL` and the
-  arguments in `TG_ARGV[0]` to `TG_ARGV[TG_NARGS - 1]`.
+  arguments in `TG_ARGV[0]` to `TG_ARGV[TG_NARGS - 1]`. `TG_RELID::regclass` is the table with its schema.
 - `to_jsonb(NEW)` and `ROW(NEW.*)` take the whole row, for a table that keeps what has changed.
 
 With AS, the body stands in the trigger itself. It has one or more `INSERT`, `UPDATE`, `DELETE`, `MERGE` or
@@ -3093,13 +3112,98 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
   BEFORE triggers for each row run before their row is written, and AFTER triggers when all rows are. For the
   same row, they go by name.
 - A BEFORE trigger that changes the row in the table by a statement is an error (SQLSTATE 27000).
-- A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are. Without an end, it is
-  the error `stack depth limit exceeded` (54001).
+- A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are, and is 0 in the `WHEN` of a
+  trigger that a statement of yours fires. Without an end, it is the error `stack depth limit exceeded` (54001).
 - Without FOR EACH, a trigger is for each statement.
 - A trigger goes with its table to another name or schema, and its `UPDATE OF` and `WHEN` follow a column. A column that
   they name, and the function of a trigger, can be dropped only with `CASCADE`, which drops the trigger too. The names
   in a function do not follow, nor those in the statements behind `AS`, whose columns cannot get another name.
-- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported.
+
+#### All rows of a statement at once
+
+An `AFTER` trigger can have the rows that the statement has changed as tables. `OLD TABLE` has them as they were, for
+`UPDATE` and `DELETE`, and `NEW TABLE` as they are now, for `INSERT` and `UPDATE`:
+
+```sql
+CREATE FUNCTION count_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE customers c SET order_count = order_count + n
+  FROM (SELECT customer_id, count(*) AS n FROM added GROUP BY customer_id) a
+  WHERE c.id = a.customer_id;
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER orders_counted
+AFTER INSERT ON orders
+REFERENCING NEW TABLE AS added
+FOR EACH STATEMENT
+EXECUTE FUNCTION count_orders();
+```
+
+For many rows, that is faster than a trigger for each of them. Such a trigger has one event and no `UPDATE OF`. A
+trigger of a partitioned table sees the rows of all partitions, one of a partition only those of a statement that
+names it. With `FOR EACH ROW` it cannot be on a partitioned table or a partition.
+
+#### Triggers that wait
+
+A `CONSTRAINT` trigger is an `AFTER` trigger for each row that can wait for the end of the transaction, as a foreign key
+can. It checks what is only true when all statements are done:
+
+```sql
+CREATE FUNCTION check_balance() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (SELECT sum(amount) FROM entries WHERE booking_id = NEW.booking_id) <> 0 THEN
+    RAISE EXCEPTION 'booking % does not add up', NEW.booking_id USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER balanced
+AFTER INSERT OR UPDATE ON entries
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_balance();
+```
+
+- It runs once for each row that has changed, with the rows of that time in `OLD` and `NEW`. `WHEN` is looked at when
+  the row changes. An error of the function is one of `COMMIT`, which takes the transaction back.
+- `SET CONSTRAINTS balanced IMMEDIATE` runs at once what waits, and `DEFERRED` puts it off.
+- While something waits, the table cannot be changed by `ALTER TABLE`, `TRUNCATE` or `DROP TABLE` (55006).
+- The table behind `FROM` is only for the eye. `CREATE OR REPLACE` does not take such a trigger.
+
+#### Triggers that do the work of a statement
+
+An `INSTEAD OF` trigger belongs to a view, and does what `INSERT`, `UPDATE` or `DELETE` of the view should do. It runs
+for each row, and the view can be any query:
+
+```sql
+CREATE VIEW members AS
+SELECT u.id, u.name, t.name AS team FROM users u JOIN teams t ON t.id = u.team_id;
+
+CREATE FUNCTION change_member() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE users SET name = NEW.name, team_id = (SELECT id FROM teams WHERE name = NEW.team)
+  WHERE id = OLD.id;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER members_changed
+INSTEAD OF UPDATE ON members
+FOR EACH ROW
+EXECUTE FUNCTION change_member();
+
+UPDATE members SET team = 'red' WHERE name = 'Ann' RETURNING *;
+```
+
+- What the function returns is the row that `RETURNING` shows. With NULL, the row does not count as changed.
+- `UPDATE ... FROM`, `DELETE ... USING` and `COPY FROM` take the view too. `MERGE` does not, and `ON CONFLICT` can only
+  be `DO NOTHING` without columns.
+- Such a trigger has no `WHEN` and no `UPDATE OF`. Who changes the view needs only the privilege for the view.
+
+#### Changing a trigger
 
 `ALTER TABLE table_name {ENABLE | DISABLE} TRIGGER {trigger_name | ALL}` turns triggers on and off, and so does
 `ALTER TRIGGER trigger_name {ENABLE | DISABLE}`. `ALTER TRIGGER trigger_name ON table_name RENAME TO new_name` gives one
@@ -3169,6 +3273,27 @@ SELECT describe(5), describe(DATE '2026-01-01');
 - If several schemas of `search_path` have functions with the name, only those of the first schema count.
 - What a view or a DEFAULT calls is chosen each time that it is read. So a function that somebody makes later and that
   fits better takes the place of the other.
+
+#### Parameters of Any Type
+
+`anyelement` is the type of the argument, whatever that is, and `anyarray` an array of the same type. The result can
+have them too:
+
+```sql
+CREATE FUNCTION last_of(list anyarray) RETURNS anyelement LANGUAGE sql IMMUTABLE
+AS 'SELECT list[array_upper(list, 1)]';
+
+SELECT last_of(ARRAY[1, 2, 3]), last_of(ARRAY['a', 'b']);
+```
+
+- All arguments for `anyelement` have to have one type, and it is the one of the elements of `anyarray` and of the ends
+  of `anyrange`. `first(1, 2.5)` is the error `function first(integer, numeric) does not exist`.
+- Arguments for `anycompatible`, `anycompatiblearray` and `anycompatiblerange` can have several types, of which one
+  takes the others: `first(1, 2.5)` works with a NUMERIC.
+- `anynonarray` takes no array, and `anyenum` only the values of an ENUM.
+- A text or a NULL alone has no type here: `last_of('{1,2}')` is an error, and `last_of('{1,2}'::int[])` works.
+- In PL/pgSQL, `result list%TYPE` is a variable with the type of a parameter.
+- A function with exactly the types of the arguments comes before one with `anyelement`.
 
 #### In SQL
 
@@ -3418,9 +3543,9 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
-extension. DROP EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of
-its functions or operators, and with CASCADE it drops those too.
+`btree_gist`, `pg_stat_statements`, and `plpgsql`, which is always there. Any other one is an error (`0A000`).
+`gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a column, a default, an index, a view or a
+constraint uses its type or one of its functions or operators, and with CASCADE it drops those too.
 
 ### uuid-ossp
 
@@ -3446,6 +3571,34 @@ its functions or operators, and with CASCADE it drops those too.
 Each round more takes `crypt` twice as long, which is what protects a password: 6 is the default as in
 PostgreSQL, and 10 to 12 is what most programs use today. Passwords with DES (`gen_salt('des')`) and the PGP
 functions such as `pgp_sym_encrypt` are missing.
+
+### pg_stat_statements
+
+Which statements take the most time. As long as the database has the extension, Silica counts each statement of all
+sessions. Statements that differ only in their constants count as one, with `$1`, `$2` and so on in their place.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+SELECT calls, round(total_exec_time) AS total_ms, mean_exec_time AS mean_ms, rows, query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+| Name | Description |
+|------|-------------|
+| `pg_stat_statements` | A view with the columns of version 1.10: `userid`, `dbid`, `queryid`, `query`, `calls`, `rows`, and `total_exec_time`, `min_exec_time`, `max_exec_time`, `mean_exec_time` and `stddev_exec_time` in milliseconds. The ones about plans, pages, the log and the compiler are 0 |
+| `pg_stat_statements_info` | `stats_reset` is when the counting began, and `dealloc` how often there was no room for all |
+| `pg_stat_statements_reset([userid, dbid, queryid])` | Begins again, for a role, for a statement, or for all. Only a superuser can |
+
+The time is from the beginning of a statement until its last row has been read, with the time for its plan. A statement
+that fails counts for nothing, and neither do those inside of functions. A role sees only the texts of its own
+statements, and a superuser all of them. The password in `ALTER ROLE ... PASSWORD` is never there.
+
+Unlike PostgreSQL, nothing has to be in `shared_preload_libraries`. The numbers are only in memory, so they are gone
+when the server stops, and each server of a group has its own. There is room for 5000 statements and 16 MiB of text;
+after that, the ones that are used least go first.
 
 ### pg_trgm
 
@@ -3480,7 +3633,7 @@ SELECT id FROM customers WHERE name % 'jon smit' ORDER BY name <-> 'jon smit' LI
 `<->`, `<<->`, `<->>`, `<<<->` and `<->>>` give the distances, which are 1 minus these similarities.
 
 An index with `gin_trgm_ops` or `gist_trgm_ops` helps with LIKE, ILIKE, `~`, `~*`, `=` and the operators of the
-table above, also behind AND and OR. Both make the same index here.
+table above, also behind AND and OR and with `ANY (list)`. Both make the same index here.
 
 - The index needs 3 characters in a row, or 2 with the start or the end of a word: `LIKE '%smi%'` and `LIKE 'sm%'`
   use it, and `LIKE '%sm%'` reads the whole table.
@@ -3775,6 +3928,18 @@ ORDER BY ordinal_position;
 `'users'::regclass` is the number of a table, and shows its name. `regtype`, `regproc`, `regprocedure`,
 `regnamespace` and `regrole` do the same for other things. `to_regclass('users')` and its like give NULL
 and no error if there is no such thing.
+
+These are types for columns, parameters and variables too. JSON and a text column get the name:
+
+```sql
+CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
+CREATE TABLE audited (relation REGCLASS PRIMARY KEY, since DATE DEFAULT CURRENT_DATE);
+INSERT INTO audited (relation) VALUES ('users');
+SELECT relation, relation::oid, to_jsonb(audited) FROM audited;
+```
+
+The number comes from the name here. So it is another one after `ALTER TABLE ... RENAME`, and a REGCLASS that was kept
+before shows its number then.
 
 | Function | What it gives |
 |---|---|

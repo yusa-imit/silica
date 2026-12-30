@@ -86,6 +86,10 @@ pub fn settledWhen(
     stmt: *const ast.CreateTriggerStmt,
 ) EngineError!?[]const u8 {
     const sql = stmt.when_condition_sql orelse return null;
+    // Those of a view have no row.
+    const is_view = db.catalog.viewExists(stmt.table_name) catch |err|
+        return Database.catalogError(err);
+    if (is_view) return try settledExpr(db, arena, &.{}, sql, .{ .column_type = .boolean });
     const table = try db.openTable(stmt.table_name);
     defer table.deinit(db.allocator);
     const columns = try db.rowColumns(arena.allocator(), &table, &.{ "new", "old" });

@@ -26,6 +26,7 @@ const parser_mod = @import("parser.zig");
 const Parser = parser_mod.Parser;
 const rewrite = @import("rewrite.zig");
 const slot_mark = @import("select_plan.zig").slot_mark;
+const system_function = @import("system_function.zig");
 const tree = @import("plpgsql_tree.zig");
 const typing = @import("typing.zig");
 
@@ -36,6 +37,8 @@ pub const Use = struct {
     /// The column, or null for the record as a whole and for what is no record.
     field: ?u32 = null,
     type: Target,
+    /// Those of the record as a whole.
+    columns: ?[]const typing.Column = null,
 };
 
 /// SQL whose variables are found.
@@ -44,6 +47,9 @@ pub const Found = struct {
     /// The variables in the order of their names here.
     uses: []const Use,
     names: []const []const u8,
+    /// The function that gives the text of an expression whose value is the number of an object,
+    /// such as a table.
+    text_function: ?[]const u8 = null,
 
     pub const Code = union(enum) {
         expr: *const Expr,
@@ -71,6 +77,8 @@ pub const Finder = struct {
     /// How many of the first variables are parameters, which have a number too.
     parameter_count: usize,
     sql: *const tree.Sql,
+    /// The names of the trigger for the rows of its statement.
+    transition: ast.TransitionNames,
     items: std.ArrayList(typing.Variables.Variable) = .empty,
     /// For each of `items`.
     uses: std.ArrayList(Use) = .empty,
@@ -154,6 +162,7 @@ pub const Finder = struct {
             .uses_numbered_params = false,
             .catalog = &self.db.catalog,
             .path = self.db.catalog.path,
+            .transition = self.transition,
         };
         return self.parseCode(&parser) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -186,7 +195,15 @@ pub const Finder = struct {
         const source = self.db.typeSource();
         const typed = typing.shareTypesIn(self.arena, source, found.code.expr, columns) catch |err|
             return self.db.typingError(err);
-        return .{ .code = .{ .expr = typed }, .uses = found.uses, .names = found.names };
+        // What is wrong with it is an error once it runs.
+        const own = typing.typeWith(self.arena, source, typed, columns) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else null;
+        return .{
+            .code = .{ .expr = typed },
+            .uses = found.uses,
+            .names = found.names,
+            .text_function = if (own) |target| system_function.textFunction(target) else null,
+        };
     }
 
     // ── Variables ──
@@ -235,7 +252,7 @@ pub const Finder = struct {
             .column_type = .record,
             .modifier = .{ .composite = self.row_types[variable] },
         };
-        const whole: Use = .{ .variable = variable, .type = own };
+        const whole: Use = .{ .variable = variable, .type = own, .columns = columns };
         try self.add(label, name, whole);
         for (columns orelse &.{}, 0..) |*column, field| {
             try self.items.append(gpa, .{
@@ -506,7 +523,7 @@ fn withName(from: ast.ResultColumn, copy: ast.ResultColumn) ast.ResultColumn {
 fn variableColumns(arena: Allocator, found: *const Found) Allocator.Error![]const typing.Column {
     const columns = try arena.alloc(typing.Column, found.uses.len);
     for (columns, found.uses, found.names) |*column, *use, name| {
-        column.* = .{ .name = name, .type = use.type };
+        column.* = .{ .name = name, .type = use.type, .fields = use.columns };
     }
     return columns;
 }
@@ -538,11 +555,25 @@ pub const Values = struct {
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
 
+    fn valueOf(self: *Values, value: Value, use: *const Use) Allocator.Error!Expr {
+        const columns = use.columns orelse &.{};
+        const has_types = value == .record and use.type.modifier.composite == null and
+            columns.len == value.record.values.len;
+        if (!has_types) return cast.variableToExpr(self.arena, value, use.type);
+        const fields = try self.arena.alloc(*const Expr, columns.len);
+        for (fields, value.record.values, columns) |*field, own, *column| {
+            const to = try self.arena.create(Expr);
+            to.* = try cast.variableToExpr(self.arena, own, column.type);
+            field.* = to;
+        }
+        return .{ .record = .{ .names = value.record.names, .values = fields } };
+    }
+
     pub fn expr(self: *Values, from: *const Expr) Allocator.Error!*const Expr {
         if (from.* == .column_ref) for (self.names, 0..) |name, i| {
             if (from.column_ref.name.ptr != name.ptr) continue;
             const to = try self.arena.create(Expr);
-            to.* = try cast.variableToExpr(self.arena, self.values[i], self.uses[i].type);
+            to.* = try self.valueOf(self.values[i], &self.uses[i]);
             return to;
         };
         return rewrite.children(self.arena, self, from);

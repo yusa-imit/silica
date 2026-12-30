@@ -27,6 +27,23 @@ const schema = [_][]const u8{
         "RETURN coalesce(NEW, OLD); END $$",
     "CREATE TRIGGER noted AFTER INSERT OR UPDATE OR DELETE ON child " ++
         "FOR EACH ROW EXECUTE FUNCTION note()",
+    "CREATE FUNCTION sums() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " ++
+        "INSERT INTO log (what) SELECT 'sum ' || sum(n) FROM changed; RETURN NULL; END $$",
+    "CREATE TRIGGER summed AFTER UPDATE ON child REFERENCING NEW TABLE AS changed " ++
+        "FOR EACH STATEMENT EXECUTE FUNCTION sums()",
+    "CREATE FUNCTION look() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " ++
+        "PERFORM count(*) FROM log; RETURN NULL; END $$",
+    "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON log DEFERRABLE INITIALLY DEFERRED " ++
+        "FOR EACH ROW EXECUTE FUNCTION look()",
+    "CREATE VIEW kin AS SELECT c.id, p.name, c.n FROM child c JOIN parent p " ++
+        "ON p.id = c.parent_id",
+    "CREATE FUNCTION change_kin() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " ++
+        "IF TG_OP <> 'INSERT' THEN DELETE FROM child WHERE id = OLD.id; END IF; " ++
+        "IF TG_OP <> 'DELETE' THEN INSERT INTO child (parent_id, n) " ++
+        "SELECT id, NEW.n FROM parent WHERE name = NEW.name; END IF; " ++
+        "RETURN coalesce(NEW, OLD); END $$",
+    "CREATE TRIGGER changed INSTEAD OF INSERT OR UPDATE OR DELETE ON kin " ++
+        "FOR EACH ROW EXECUTE FUNCTION change_kin()",
     "CREATE VIEW busy AS SELECT p.name, sum(c.n) AS n FROM parent p JOIN child c " ++
         "ON c.parent_id = p.id GROUP BY p.name",
     "INSERT INTO parent SELECT g, 'p' || g FROM generate_series(1, 4) g",
@@ -48,6 +65,9 @@ const changes = [_][]const u8{
         "WHEN NOT MATCHED THEN INSERT (parent_id, n) VALUES (p.id, 1)",
     "WITH gone AS (DELETE FROM child WHERE n < 4 RETURNING *) " ++
         "INSERT INTO log (what) SELECT words FROM gone",
+    "INSERT INTO kin (name, n) SELECT name, 5 FROM parent RETURNING *",
+    "UPDATE kin SET n = n + 1 WHERE name <> 'p2'",
+    "DELETE FROM kin USING parent p WHERE p.name = kin.name AND kin.n > p.id",
     "CREATE TABLE copied AS SELECT * FROM child ORDER BY n",
     "CREATE UNIQUE INDEX ON child (words, id)",
     "CREATE INDEX ON child USING gin (to_tsvector('english', words))",

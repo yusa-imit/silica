@@ -898,6 +898,36 @@ def check_ended_sessions(server):
             expect_end(client, ask, "transaction timeout")
 
 
+def check_statistics(server):
+    """What all clients have run, in pg_stat_statements."""
+    with server.connect() as admin, server.connect() as client:
+        admin.query("CREATE EXTENSION pg_stat_statements")
+        admin.query("CREATE TABLE counted (id INTEGER)")
+        admin.query("SELECT pg_stat_statements_reset()")
+        client.query("INSERT INTO counted VALUES (1), (2), (3)")
+        for wanted in (1, 5):
+            client.query("SELECT id FROM counted WHERE id = $1", wanted)
+        client.prepare("above", "SELECT id FROM counted WHERE id > $1::INTEGER AND id < 9")
+        client.execute("above", 1)
+        client.execute("above", 0)
+        with expect_error("22012"):
+            client.query("SELECT id / 0 FROM counted")
+        expect(
+            admin.query(
+                "SELECT calls, rows, query, total_exec_time > 0 FROM pg_stat_statements "
+                "WHERE query LIKE '%counted%' AND query NOT LIKE '%calls%' "
+                'ORDER BY query COLLATE "C"'
+            ),
+            [
+                ("1", "3", "INSERT INTO counted VALUES ($1), ($2), ($3)", "t"),
+                ("2", "1", "SELECT id FROM counted WHERE id = $1", "t"),
+                ("2", "5", "SELECT id FROM counted WHERE id > $1::INTEGER AND id < $2", "t"),
+            ],
+        )
+        admin.query("DROP EXTENSION pg_stat_statements")
+        admin.query("DROP TABLE counted")
+
+
 def check_activity(server):
     """What a client does, as another one sees it."""
     with server.connect() as client, server.connect() as other:
@@ -1548,6 +1578,7 @@ CHECKS = [
     check_stopping,
     check_ended_sessions,
     check_activity,
+    check_statistics,
     check_lost_client,
     check_pipeline,
     check_copy,

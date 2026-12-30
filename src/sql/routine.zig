@@ -9,6 +9,7 @@ const ast = @import("ast.zig");
 const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const TypeModifier = @import("catalog.zig").TypeModifier;
+const constraint_mod = @import("constraint.zig");
 const default_privilege = @import("default_privilege.zig");
 const Dependents = @import("dependents.zig").Dependents;
 const engine = @import("engine.zig");
@@ -22,7 +23,9 @@ const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
 const overload = @import("overload.zig");
+const object_names = @import("object_names.zig");
 const own_function = @import("own_function.zig");
+const polymorphic = @import("polymorphic.zig");
 const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
 const schema = @import("schema.zig");
@@ -92,12 +95,38 @@ fn createFunction(
         return Database.catalogError(err);
     const old = overload.withTypes(others, function.parameters);
     if (old) |same| if (stmt.or_replace) try checkReplaced(db, arena, same, function);
+    if (polymorphic.unknownResult(function)) |kind| {
+        const err = db.refuse("42P13", "", "cannot determine result data type", .{});
+        db.detail.explain("{f}", .{polymorphic.Unknown{ .kind = kind }});
+        return err;
+    }
     // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
     const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
+    try checkBody(db, arena, try stored_function.withExample(arena, function), is_checked);
+    const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
+        return Database.catalogError(err);
+    if (of_extension != null) return nameIsTaken(db, stmt.name);
+    var own = function.*;
+    if (old) |same| {
+        if (!stmt.or_replace) return nameIsTaken(db, stmt.name);
+        own.name = same.name;
+    } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
+        return Database.catalogError(err);
+    db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
+    if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
+}
+
+fn checkBody(
+    db: *Database,
+    arena: Allocator,
+    function: *const StoredFunction,
+    is_checked: bool,
+) EngineError!void {
     switch (function.language) {
         .unknown => {
             const text = "language \"{s}\" does not exist";
-            return db.refuse("42704", stmt.language, text, .{stmt.language});
+            const language = function.language_name;
+            return db.refuse("42704", language, text, .{language});
         },
         .plpgsql => if (is_checked) try plpgsql.check(db, function),
         .sql => {
@@ -121,17 +150,6 @@ fn createFunction(
             }
         },
     }
-    const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
-        return Database.catalogError(err);
-    if (of_extension != null) return nameIsTaken(db, stmt.name);
-    var own = function.*;
-    if (old) |same| {
-        if (!stmt.or_replace) return nameIsTaken(db, stmt.name);
-        own.name = same.name;
-    } else own.name = overload.freeName(&db.catalog, arena, stmt.name) catch |err|
-        return Database.catalogError(err);
-    db.catalog.storeFunction(&own) catch |err| return Database.catalogError(err);
-    if (old == null) try default_privilege.apply(db, &.{ .kind = .function, .name = own.name });
 }
 
 /// The functions that take or give values of a type, which the rows of a table are too, while the
@@ -520,13 +538,17 @@ pub fn call(
 
     const gpa = db.allocator;
     const names = try arena.alloc([]const u8, outputs.len);
-    for (names, procedure.outputs, 1..) |*name, *output, number| {
+    const shown = try arena.dupe(Value, outputs);
+    for (names, shown, procedure.outputs, 1..) |*name, *value, *output, number| {
         name.* = output.name;
         if (name.len == 0) name.* = try std.fmt.allocPrint(arena, "column{d}", .{number});
+        const column: typing.Column = .{ .name = "", .type = output.type };
+        value.* = object_names.shown(db, arena, value.*, &column) catch |err|
+            return engine.evalError(err);
     }
     var table: Database.OwnedTable = try .init(gpa, names);
     errdefer table.deinit();
-    try table.appendValues(outputs);
+    try table.appendValues(shown);
     return table.toResult("CALL");
 }
 
@@ -641,6 +663,13 @@ fn noTrigger(db: *Database, name: []const u8, table: ?[]const u8) EngineError {
     return db.refuse("42704", name, text, .{ name, schema.ownName(own) });
 }
 
+/// Refuses a name that is neither one of a table nor of a view.
+fn checkOwner(db: *Database, name: []const u8) EngineError!void {
+    if (try relation.kindOf(db, name) == .view) return;
+    const info = try db.openTable(name);
+    info.deinit(db.allocator);
+}
+
 fn dropTrigger(
     db: *Database,
     arena: Allocator,
@@ -650,10 +679,7 @@ fn dropTrigger(
         if (stmt.if_exists and try relation.kindOf(db, table) == null) {
             return schema.tellMissing(db, "relation", table);
         }
-        if (!stmt.if_exists) {
-            const info = try db.openTable(table);
-            info.deinit(db.allocator);
-        }
+        if (!stmt.if_exists) try checkOwner(db, table);
     }
     const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
         if (stmt.table_name) |table| {
@@ -675,10 +701,7 @@ fn alterTrigger(
     arena: Allocator,
     stmt: *const ast.AlterTriggerStmt,
 ) EngineError!void {
-    if (stmt.table_name) |table| {
-        const info = try db.openTable(table);
-        info.deinit(db.allocator);
-    }
+    if (stmt.table_name) |table| try checkOwner(db, table);
     const found = try findTrigger(db, arena, stmt.name, stmt.table_name);
     if (stmt.change == .rename) {
         const own = found orelse {
@@ -706,6 +729,16 @@ fn renameTrigger(
         return partition_trigger.isTaken(db, table, name);
     }
     try partition_trigger.checkName(db, arena, table, name, own.level);
+    if (own.constraint != null) {
+        // The rows that wait know it by its name, which ROLLBACK TO could bring back.
+        if (try db.current_txn.?.deferred.withCall(db, table, own.name) != null) {
+            const text = "cannot ALTER TRIGGER \"{s}\" because it has pending trigger events";
+            return db.refuse("55006", own.name, text, .{own.name});
+        }
+        const info = try db.openTable(table);
+        defer info.deinit(db.allocator);
+        if (info.findConstraint(name) != null) return constraint_mod.exists(db, table, name);
+    }
     var renamed = own.*;
     renamed.name = name;
     db.catalog.changeTrigger(own, &renamed) catch |err| return Database.catalogError(err);

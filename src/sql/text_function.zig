@@ -14,6 +14,7 @@ const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
 const reason = @import("reason.zig");
 const regexp_function = @import("regexp_function.zig");
+const pattern_mod = @import("pattern.zig");
 const range_function = @import("range_function.zig");
 const search_function = @import("search_function.zig");
 const text_hash = @import("text_hash.zig");
@@ -99,6 +100,13 @@ pub const functions = [_]Entry{
     .{ "sha256", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha256)) },
     .{ "sha384", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha384)) },
     .{ "sha512", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha512)) },
+    .{ "similar_escape", Function{
+        .arguments = &.{ .text, .text },
+        .required = 2,
+        .takes_null = true,
+        .call = similarEscape,
+    } },
+    .{ "similar_to_escape", optional(&.{ .text, .text }, 1, similarToEscape) },
     .{ "split_part", fixed(&.{ .text, .text, .integer }, splitPart) },
     .{ "starts_with", fixed(&.{ .text, .text }, startsWith) },
     .{ "string_to_array", Function{
@@ -109,7 +117,11 @@ pub const functions = [_]Entry{
     } },
     .{ "strpos", fixed(&.{ .text, .text }, strpos) },
     .{ "substr", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
-    .{ "substring", optional(&.{ .text_or_bytes, .place_or_pattern, .integer }, 2, substring) },
+    .{ "substring", optional(
+        &.{ .text_or_bytes, .place_or_pattern, .count_or_escape },
+        2,
+        substring,
+    ) },
     .{ "to_hex", fixed(&.{.integer}, toHex) },
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
     .{ "trim", trimmer(trimBoth, std.mem.trim) },
@@ -256,14 +268,19 @@ fn right(gpa: Allocator, arguments: []const Value) Error!Value {
 }
 
 /// `substring(text, start, count)`. The first character is 1. A start before it counts too:
-/// `substring('abc', 0, 2)` is `a`.
+/// `substring('abc', 0, 2)` is `a`. `substring(text, pattern)` has a regular expression, and
+/// `substring(text, pattern, escape)` a pattern of `SIMILAR TO`.
 fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
-    if (arguments[1] == .text) {
-        if (arguments[0] != .text or arguments.len > 2) return error.InvalidArgument;
-        return regexp_function.firstGroup(gpa, arguments[0].text, arguments[1].text);
+    if (arguments[1] == .text and (arguments.len == 2 or arguments[2] == .text)) {
+        if (arguments[0] != .text) return error.InvalidArgument;
+        const text, const written = .{ arguments[0].text, arguments[1].text };
+        if (arguments.len == 2) return regexp_function.firstGroup(gpa, text, written);
+        const expression = try pattern_mod.expressionOf(gpa, written, arguments[2].text);
+        defer gpa.free(expression);
+        return regexp_function.firstGroup(gpa, text, expression);
     }
-    const start: i128 = arguments[1].integer;
-    const count: i128 = if (arguments.len == 3) arguments[2].integer else std.math.maxInt(i64);
+    const start: i128 = try countIn(arguments[1]);
+    const count: i128 = if (arguments.len == 3) try countIn(arguments[2]) else std.math.maxInt(i64);
     if (count < 0) {
         const text = "negative substring length not allowed";
         return reason.give(error.InvalidArgument, "22011", text, .{});
@@ -275,13 +292,37 @@ fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
     return copyOf(gpa, whole[offsetOf(whole, from)..offsetOf(whole, to)]);
 }
 
+/// A whole number, or the one in a text of the statement: `substring('abc', '2', 1)`.
+fn countIn(value: Value) Error!i64 {
+    if (value == .integer) return value.integer;
+    const text = std.mem.trim(u8, value.text, " \t\n\r");
+    return std.fmt.parseInt(i64, text, 10) catch {
+        const words = "invalid input syntax for type integer: \"{s}\"";
+        return reason.give(error.InvalidArgument, "22P02", words, .{value.text});
+    };
+}
+
+/// `similar_to_escape(pattern, escape)`: the regular expression that means the same as a pattern of
+/// `SIMILAR TO`. A dump of PostgreSQL has it in the place of that.
+fn similarToEscape(gpa: Allocator, arguments: []const Value) Error!Value {
+    const own_escape = if (arguments.len == 2) arguments[1].text else "\\";
+    return .{ .text = try pattern_mod.expressionOf(gpa, arguments[0].text, own_escape) };
+}
+
+/// The older form of `similar_to_escape`, which takes a NULL as a backslash.
+fn similarEscape(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[0] == .null_value) return .null_value;
+    const own_escape = if (arguments[1] == .null_value) "\\" else arguments[1].text;
+    return .{ .text = try pattern_mod.expressionOf(gpa, arguments[0].text, own_escape) };
+}
+
 /// The pattern of LIKE with a backslash in the place of another escape character. An empty one
 /// leaves no way to take the meaning of `%` away.
 fn likeEscape(gpa: Allocator, arguments: []const Value) Error!Value {
     const pattern = arguments[0].text;
     const character = arguments[1].text;
     const is_one = character.len > 0 and characters_mod.lengthAt(character, 0) == character.len;
-    if (character.len > 0 and !is_one) return error.InvalidArgument;
+    if (character.len > 0 and !is_one) return pattern_mod.wrongEscape();
 
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(gpa);
