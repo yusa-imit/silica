@@ -24,6 +24,7 @@ const Io = std.Io;
 const Pages = pages_mod.Pages;
 const Quorum = quorum_mod.Quorum;
 const Store = strata.store.Store;
+const SyncPolicy = strata.file.file.SyncPolicy;
 const assert = std.debug.assert;
 const log = std.log.scoped(.storage);
 
@@ -35,6 +36,8 @@ pub const Options = struct {
     /// Whether a commit waits until it is on the disk. Without, a commit survives the end of the
     /// process, but not a power cut.
     is_durable: bool,
+    /// Whether it waits for the cache of the drive too, where the system can (`F_FULLFSYNC`).
+    waits_for_drive: bool = false,
     /// Whether a server of a group opens it. Others must not change what the servers agree on. A
     /// commit survives a power cut only if `store.sync` was called after it.
     is_of_group: bool = false,
@@ -180,11 +183,25 @@ pub const Storage = struct {
             .page_count_max = std.math.maxInt(u32),
             .cache_pages_max = cache_pages,
             .transaction_pages_max = cache_pages,
-            .sync_policy = if (options.is_durable) .fsync else .none,
+            .sync_policy = syncPolicy(&options),
             .is_commit_synced = !options.is_of_group,
             .write_back_bytes = write_back_bytes,
             .log_segment_bytes_max = write_back_bytes,
         };
+    }
+
+    fn syncPolicy(options: *const Options) SyncPolicy {
+        if (!options.is_durable) return .none;
+        return if (options.waits_for_drive) .full_fsync else .fsync;
+    }
+
+    /// How a copy of the database waits for the disk, which it does in any case.
+    pub fn copyPolicy(self: *const Storage) SyncPolicy {
+        return if (self.waitsForDrive()) .full_fsync else .fsync;
+    }
+
+    pub fn waitsForDrive(self: *const Storage) bool {
+        return self.store.options.sync_policy == .full_fsync;
     }
 
     /// How many pages may be in memory for reading. One in memory has all of its pages there.

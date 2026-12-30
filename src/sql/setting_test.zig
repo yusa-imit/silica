@@ -127,6 +127,21 @@ test "shared_buffers says how large the cache is" {
     try third.expect("SHOW shared_buffers", "128MB");
 }
 
+test "wal_sync_method says whether a commit waits for the cache of the drive" {
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    try session.expect("SHOW wal_sync_method", "fsync");
+
+    const options: OpenOptions = .{ .full_fsync = true };
+    const gpa = std.testing.allocator;
+    var other: Session = .{ .db = try Database.open(std.testing.io, gpa, ":memory:", options) };
+    defer other.deinit();
+    try other.expect("SHOW wal_sync_method", "fsync_writethrough");
+    var third: Session = .{ .db = try other.db.openSession(gpa, .{}) };
+    defer third.deinit();
+    try third.expect("SHOW wal_sync_method", "fsync_writethrough");
+}
+
 test "pg_settings has numbers and what they count" {
     var session = try Session.init(&.{});
     defer session.deinit();

@@ -350,6 +350,10 @@ pub const OpenOptions = struct {
     /// can take the last commits and damage the file; the end of the process alone does neither.
     /// No effect in memory.
     wal_mode: bool = true,
+    /// On macOS, a commit waits until the drive has written what is in its cache too, so that a
+    /// power cut takes no commit (`F_FULLFSYNC`). It takes many times as long. No effect on other
+    /// systems, which always wait for it, and without `wal_mode`.
+    full_fsync: bool = false,
     /// For a server that is one of a group (`src/server/group.zig`). Nobody else gets its database
     /// open, as `error.DataOfGroup` says. A commit does not wait for the disk: the disks of most of
     /// the servers have it already, in their log.
@@ -1498,6 +1502,7 @@ pub const Database = struct {
             .page_size = opts.page_size,
             .cache_pages = opts.cache_size,
             .is_durable = opts.wal_mode,
+            .waits_for_drive = opts.full_fsync,
             .is_of_group = opts.is_of_group,
             .is_exclusive = opts.exclusive,
             .write_back_pages = opts.write_back_pages,
@@ -1534,7 +1539,7 @@ pub const Database = struct {
         pages.quorum = storage.quorum;
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
-        try showCacheSize(&config, storage);
+        try showStorage(&config, storage);
         if (opts.lock_timeout_ms) |wait_ms| {
             // For SET and SHOW, 0 is no limit.
             var buffer: [16]u8 = undefined;
@@ -1574,12 +1579,16 @@ pub const Database = struct {
         return db;
     }
 
-    fn showCacheSize(config: *ConfigManager, storage: *const Storage) !void {
+    /// The settings that say how the database was opened.
+    fn showStorage(config: *ConfigManager, storage: *const Storage) !void {
         const bytes = @as(u64, storage.cachePages()) * storage.store.page_size;
         var buffer: [24]u8 = undefined;
         // SAFETY: a u64 has 20 digits at most.
         const text = std.fmt.bufPrint(&buffer, "{d}kB", .{bytes >> 10}) catch unreachable;
         try config.setFixed("shared_buffers", text);
+        const waits_for_drive = storage.waitsForDrive();
+        const method = if (waits_for_drive) "fsync_writethrough" else "fsync";
+        try config.setFixed("wal_sync_method", method);
     }
 
     /// The parameters that SET changes, with the values of the config file if there is one.
@@ -1682,7 +1691,8 @@ pub const Database = struct {
         // Without `iterate`, some systems give a handle that cannot be synced.
         const dir = try cwd.openDir(self.io, directory, .{ .iterate = true });
         defer dir.close(self.io);
-        try lease.snapshot.copy_to(self.io, dir, std.fs.path.basename(path), .fsync);
+        const policy = self.storage.copyPolicy();
+        try lease.snapshot.copy_to(self.io, dir, std.fs.path.basename(path), policy);
     }
 
     // ── Exclusive Use ──────────────────────
@@ -2702,7 +2712,8 @@ pub const Database = struct {
 
     fn fixedSetting(self: *Database, name: []const u8) EngineError {
         const own_name = self.config.find(name).?.definition.name;
-        const is_of_start = std.mem.eql(u8, own_name, "shared_buffers");
+        const is_of_start = std.mem.eql(u8, own_name, "shared_buffers") or
+            std.mem.eql(u8, own_name, "wal_sync_method");
         const text = "parameter \"{s}\" cannot be changed{s}";
         const rest = if (is_of_start) " without restarting the server" else "";
         return self.fail(EngineError.FixedParameter, "", text, .{ own_name, rest });

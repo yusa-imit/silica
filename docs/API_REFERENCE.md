@@ -72,6 +72,7 @@ pub const OpenOptions = struct {
     cache_size: u32 = 2000,          // Pages kept in memory, and changed ones of a transaction
     wal_mode: bool = true,           // Commits wait for the disk: see "What a Commit Promises"
                                      // in the README
+    full_fsync: bool = false,        // On macOS, commits wait for the cache of the drive too
     exclusive: bool = true,          // Fail if the file is open already. If all say `false`, each
                                      // Database of the process is a session of its own
     write_back_pages: u32 = 1000,    // Pages in the log until a commit copies them to the file

@@ -6,9 +6,9 @@ What Silica does not have at all is in the [README](../README.md#what-is-not-the
 
 ### Power cuts on macOS and Windows
 
-On macOS, Silica calls `fsync`, which does not wait for the cache of the drive (`F_FULLFSYNC` would), so a
-power cut can take the last commits. The power cut tests simulate a disk that keeps what an fsync has
-reported. On macOS and Windows, CI only checks the build.
+On macOS, Silica calls `fsync`, which does not wait for the cache of the drive, so a power cut can take the last
+commits. `--full-fsync` or `OpenOptions.full_fsync` waits for it (`F_FULLFSYNC`). The power cut tests simulate a disk
+that keeps what an fsync has reported. On macOS and Windows, CI only checks the build.
 
 ## In v2.0.0
 

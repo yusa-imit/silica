@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`--full-fsync`** and `OpenOptions.full_fsync`: on macOS, a commit waits until the drive has written what is in its
+  cache, so that a power cut takes no commit. It takes many times as long, so it is not the default, as in SQLite and
+  PostgreSQL. `SHOW wal_sync_method` says which one it is.
 - **Several functions with one name**, as `describe(INTEGER)` and `describe(DATE)`, and the same for procedures. A call
   takes the one that fits its arguments, by the rules of PostgreSQL. ALTER, DROP, COMMENT, GRANT and `pg_dump` tell
   them apart by their types. See

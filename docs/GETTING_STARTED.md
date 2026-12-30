@@ -213,6 +213,7 @@ The fields of `silica.Value` say what a value is: `.integer`, `.real`, `.text`, 
 |---|---|---|
 | `cache_size` | 2000 | Pages to keep in memory, of 4096 bytes each |
 | `wal_mode` | `true` | With `false`, commits are faster and a power cut can damage the file |
+| `full_fsync` | `false` | With `true`, a commit on macOS waits for the cache of the drive too, so that a power cut takes none. It is much slower |
 | `exclusive` | `true` | Fail with `error.FileLocked` if the file is open already. With `false` everywhere, each `Database` of one process is a session with its own transactions |
 
 The path `:memory:` makes a database that ends with `close`.

@@ -60,6 +60,11 @@ const CliFlags = [_]sailor.arg.FlagDef{
         .type = .string,
         .help = "Memory for pages of the database (default: " ++ memory_size.cache_default ++ ")",
     },
+    .{
+        .name = "full-fsync",
+        .type = .bool,
+        .help = "On macOS, a commit waits for the cache of the drive too",
+    },
     .{ .name = "tui", .short = 't', .type = .bool, .help = "Launch TUI database browser" },
     .{ .name = "host", .type = .string, .help = "Server host (default: 127.0.0.1)" },
     .{ .name = "port", .short = 'p', .type = .string, .help = "Server port (default: 5433)" },
@@ -103,7 +108,7 @@ fn runServer(
         &problem.writer,
     ) catch exitWith(stderr, problem.written());
 
-    const cache_pages = cachePagesOf(arg_parser, stderr);
+    const opening: Opening = .of(arg_parser, stderr);
 
     // Create server
     var server = server_mod.Server.init(init.io, allocatorOf(init), .{
@@ -111,7 +116,8 @@ fn runServer(
         .port = port,
         .max_connections = max_connections,
         .database_path = db_path,
-        .cache_pages = cache_pages,
+        .cache_pages = opening.cache_pages,
+        .full_fsync = opening.full_fsync,
         .environ_map = init.environ_map,
         .group = if (group) |*options| options else null,
         .login = login,
@@ -133,11 +139,28 @@ fn runServer(
     });
 }
 
-fn cachePagesOf(arg_parser: anytype, stderr: anytype) u32 {
-    const text = arg_parser.getString(memory_size.cache_flag, memory_size.cache_default);
-    return memory_size.cachePages(text) orelse
-        exitWith(stderr, "cache-size has to be a size from 128kb on, like 512mb");
-}
+/// What the arguments say about the way to open a database.
+const Opening = struct {
+    cache_pages: u32,
+    full_fsync: bool,
+
+    fn of(arg_parser: anytype, stderr: anytype) Opening {
+        const text = arg_parser.getString(memory_size.cache_flag, memory_size.cache_default);
+        return .{
+            .cache_pages = memory_size.cachePages(text) orelse
+                exitWith(stderr, "cache-size has to be a size from 128kb on, like 512mb"),
+            .full_fsync = arg_parser.getBool("full-fsync", false),
+        };
+    }
+
+    /// The same as another one was opened.
+    fn like(db: *const Database) Opening {
+        return .{
+            .cache_pages = db.storage.cachePages(),
+            .full_fsync = db.storage.waitsForDrive(),
+        };
+    }
+};
 
 /// Says what is wrong with the arguments or the server.
 fn exitWith(stderr: anytype, message: []const u8) noreturn {
@@ -172,9 +195,10 @@ fn leaveGroupOf(init: std.process.Init, path: []const u8) !void {
     try db.storage.leaveGroup(io);
 }
 
-fn openForShell(init: std.process.Init, path: []const u8, cache_pages: u32) !Database {
+fn openForShell(init: std.process.Init, path: []const u8, opening: Opening) !Database {
     return .open(init.io, allocatorOf(init), path, .{
-        .cache_size = cache_pages,
+        .cache_size = opening.cache_pages,
+        .full_fsync = opening.full_fsync,
         .environ_map = init.environ_map,
     });
 }
@@ -265,7 +289,7 @@ pub fn main(init: std.process.Init) !void {
 
     var mode = initialMode(&arg_parser, stderr);
 
-    var db = openForShell(init, db_path, cachePagesOf(&arg_parser, stderr)) catch |e| {
+    var db = openForShell(init, db_path, .of(&arg_parser, stderr)) catch |e| {
         printError(stderr, describeOpenError(e));
         stderr.flush() catch {};
         std.process.exit(1);
@@ -503,16 +527,16 @@ fn reopenDatabase(
 ) void {
     std.debug.assert(new_path.len > 0);
     std.debug.assert(db_path.len > 0);
-    const cache_pages = db.storage.cachePages();
+    const opening: Opening = .like(db);
     // Close current database
     db.close();
     // Try to open new database
-    db.* = openForShell(init, new_path, cache_pages) catch |err| {
+    db.* = openForShell(init, new_path, opening) catch |err| {
         printError(stderr, describeOpenError(err));
         stderr.writeAll("Reopening original database.\n") catch {};
         stderr.flush() catch {};
         // Reopen original database on failure
-        db.* = openForShell(init, db_path.*, cache_pages) catch {
+        db.* = openForShell(init, db_path.*, opening) catch {
             printError(stderr, "Failed to reopen original database. Exiting.");
             stderr.flush() catch {};
             std.process.exit(1);
