@@ -10,7 +10,7 @@ const Definition = manager.Definition;
 const Kind = manager.Kind;
 
 /// The version of PostgreSQL that the server says it is. Drivers choose by it what they send.
-pub const server_version = "14.0";
+pub const server_version = "16.0";
 
 const on_only: Kind = .{ .choice = &.{&.{ "on", "true", "yes", "1" }} };
 const part: Kind = .{ .real = .{ .min = 0, .max = 1 } };
@@ -217,7 +217,7 @@ pub const all = [_]Definition{
     .{
         .name = "server_version_num",
         .kind = .text,
-        .default = "140000",
+        .default = "160000",
         .description = "The same as a number",
         .is_fixed = true,
     },

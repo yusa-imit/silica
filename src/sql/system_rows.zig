@@ -218,15 +218,32 @@ const Rows = struct {
         name: []const u8,
     ) !?[]const []const u8 {
         const place: privilege.Place = .{ .kind = kind, .owner = owner, .name = name };
-        const list = try self.snapshot.privilegesOf(&place) orelse return null;
+        const known = try self.snapshot.privilegesOf(&place) orelse return null;
+        const list = try self.shownList(&place, &known);
         return if (list.untouched == null) try list.texts(self.arena) else null;
+    }
+
+    /// The schema `public` belongs to the role that stands for the owner of the database, if no
+    /// statement has given it to another one.
+    fn shownList(
+        self: *Rows,
+        place: *const privilege.Place,
+        list: *const privilege.List,
+    ) Allocator.Error!privilege.List {
+        const is_public = place.kind == .schema and std.mem.eql(u8, place.name, "public");
+        if (!is_public or !std.mem.eql(u8, list.owner, system_catalog.own_name)) return list.*;
+        var shown = list.*;
+        shown.items = try list.items.clone(self.arena);
+        try shown.moveTo(self.arena, system_catalog.database_owner_name);
+        return shown;
     }
 
     /// The number of the owner of an object.
     fn ownerOf(self: *Rows, kind: privilege.Kind, name: []const u8) !u32 {
-        const list = try self.snapshot.privilegesOf(&.{ .kind = kind, .name = name });
-        const known = list orelse return system_catalog.owner;
-        return system_text.roleNamed(self.snapshot, known.owner) orelse system_catalog.owner;
+        const place: privilege.Place = .{ .kind = kind, .name = name };
+        const known = try self.snapshot.privilegesOf(&place) orelse return system_catalog.owner;
+        const list = try self.shownList(&place, &known);
+        return system_text.roleNamed(self.snapshot, list.owner) orelse system_catalog.owner;
     }
 
     // ── Relations ──
@@ -576,6 +593,7 @@ const Rows = struct {
                 .indnatts = parts.places.len,
                 .indnkeyatts = index.columnCount(),
                 .indisunique = index.is_unique,
+                .indnullsnotdistinct = index.are_nulls_equal,
                 .indisprimary = if (constraint) |found| found.rule == .primary_key else false,
                 .indisexclusion = if (constraint) |found| found.rule == .exclusion else false,
                 .indimmediate = !is_deferrable,
@@ -1620,6 +1638,13 @@ const Rows = struct {
             .rolconfig = if (table == .pg_roles) try self.settingsOfRole(system_catalog.own_name),
             .oid = system_catalog.owner,
         });
+        try self.add(table, .{
+            .rolname = system_catalog.database_owner_name,
+            .rolinherit = true,
+            .rolconnlimit = -1,
+            .rolpassword = @as(?[]const u8, if (shows_passwords) null else "********"),
+            .oid = system_catalog.database_owner,
+        });
         const roles = &self.snapshot.roles;
         for (roles.keys(), roles.values()) |number, *role| try self.add(table, .{
             .rolname = role.name,
@@ -1713,8 +1738,9 @@ const Rows = struct {
     fn addFirstPrivileges(self: *Rows) !void {
         for ([_]Schema{ .pg_catalog, .public }) |schema| {
             const place: privilege.Place = .{ .kind = .schema, .name = @tagName(schema) };
-            const list: privilege.List =
+            const first: privilege.List =
                 try .initialOf(self.arena, &place, privilege.own_name);
+            const list = try self.shownList(&place, &first);
             try self.add(.pg_init_privs, .{
                 .objoid = @backingInt(schema),
                 .classoid = numberOfTable(.pg_namespace),
