@@ -111,11 +111,7 @@ const Builder = struct {
         else
             "";
         defer if (self.index.isCovering()) db.allocator.free(covered);
-        // NULL is not equal to NULL.
-        const has_null = for (values) |value| {
-            if (value == .null_value) break true;
-        } else false;
-        try self.batch.add(.{ key, row_key }, covered, has_null);
+        try self.batch.add(.{ key, row_key }, covered, self.index.isFree(values));
     }
 
     /// Put the entries that are there so far into the index.

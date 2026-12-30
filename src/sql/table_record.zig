@@ -163,6 +163,13 @@ fn typeByte(column: *const ColumnInfo) u8 {
     return @backingInt(column.column_type);
 }
 
+/// What a record says about the values that can be in an index twice. It was a `bool` once.
+const Unique = packed struct(u8) {
+    is: bool,
+    are_nulls_equal: bool,
+    _: u6 = 0,
+};
+
 fn writeIndex(out: *Writer, index: *const IndexInfo) PartError!void {
     try writeText(out, index.index_name);
     try writeText(out, index.column_name);
@@ -170,7 +177,8 @@ fn writeIndex(out: *Writer, index: *const IndexInfo) PartError!void {
     try writeCount(out, index.other_columns.len);
     for (index.other_columns) |place| try out.writeInt(u16, place, .little);
     try out.writeInt(u32, index.root_page_id, .little);
-    try out.writeByte(@intFromBool(index.is_unique));
+    const unique: Unique = .{ .is = index.is_unique, .are_nulls_equal = index.are_nulls_equal };
+    try out.writeByte(@bitCast(unique));
     try out.writeByte(@backingInt(index.index_type));
     try out.writeByte(@backingInt(index.state));
     try writeNames(out, index.included_columns);
@@ -433,7 +441,10 @@ const Record = struct {
         index.root_page_id = try self.in.takeInt(u32, .little);
         const format = old orelse .composite_key;
         if (format.has(.index_type)) {
-            index.is_unique = try self.in.takeByte() != 0;
+            const unique: Unique = @bitCast(try self.in.takeByte());
+            if (unique._ != 0) return error.InvalidSchemaData;
+            index.is_unique = unique.is;
+            index.are_nulls_equal = unique.are_nulls_equal;
             index.index_type = try self.takeEnum(IndexType);
         }
         if (format.has(.state)) index.state = try self.takeEnum(IndexState);

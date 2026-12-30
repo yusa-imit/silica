@@ -417,12 +417,19 @@ pub const Dump = struct {
         try self.writeConstraintName(table, constraint);
         switch (constraint.rule) {
             .primary_key => try self.out.writeAll(" PRIMARY KEY "),
-            .unique => try self.out.writeAll(" UNIQUE "),
+            .unique => {
+                try self.out.writeAll(" UNIQUE ");
+                const index = table.keyIndexOf(constraint);
+                if (index.are_nulls_equal) try self.out.writeAll("NULLS NOT DISTINCT ");
+            },
             .check => |sql| try self.writeExpression(" CHECK (", sql, ")"),
             .foreign_key => |*key| try self.writeForeignKey(key),
             .exclusion => |signs| try self.writeExclusion(table, constraint, signs),
         }
-        if (constraint.keyColumns()) |names| try self.writeNames(names);
+        if (constraint.keyColumns()) |names| {
+            try self.writeNames(names);
+            try self.writeIncluded(table.keyIndexOf(constraint).included_columns);
+        }
         try self.writeFlags(constraint.flags);
     }
 
@@ -438,7 +445,7 @@ pub const Dump = struct {
         constraint: *const Constraint,
     ) !void {
         const arena = self.arena.allocator();
-        const made = try constraint_mod.madeName(arena, table, &constraint.rule, 0);
+        const made = try constraint_mod.madeName(arena, table, constraint, 0);
         if (std.mem.eql(u8, constraint.name, made)) return;
         try self.out.writeAll(" CONSTRAINT ");
         try self.writeName(constraint.name);
@@ -454,7 +461,11 @@ pub const Dump = struct {
         if (constraints.len == 0 or constraints[0].rule != kind) return false;
         if (constraints[0].flags.is_not_valid) return false; // PostgreSQL does not take it there.
         const only = switch (constraints[0].rule) {
-            .primary_key, .unique => |names| if (names.len == 1) names[0] else return false,
+            .primary_key, .unique => |names| only: {
+                const index = table.keyIndexOf(&constraints[0]);
+                if (names.len > 1 or index.included_columns.len > 0) return false;
+                break :only names[0];
+            },
             .check => |sql| constraint_mod.onlyColumn(table, sql),
             .foreign_key, .exclusion => return false,
         };
@@ -509,6 +520,8 @@ pub const Dump = struct {
         while (isBehind(table, column, rest, .unique)) : (rest = rest[1..]) {
             try self.writeConstraintName(table, &rest[0]);
             try self.out.writeAll(" UNIQUE");
+            const index = table.keyIndexOf(&rest[0]);
+            if (index.are_nulls_equal) try self.out.writeAll(" NULLS NOT DISTINCT");
             try self.writeFlags(rest[0].flags);
         }
         if (standsAlone(column.default_expr)) {
@@ -542,6 +555,7 @@ pub const Dump = struct {
             }
             try self.out.writeAll(" ");
             try self.writeIndexParts(table, &index, null);
+            if (index.are_nulls_equal) try self.out.writeAll(" NULLS NOT DISTINCT");
             try self.writeExpression(" WHERE ", index.condition, "");
             try self.out.writeAll(";\n");
         }
@@ -566,9 +580,13 @@ pub const Dump = struct {
             if (signs) |texts| try self.out.print(" WITH {s}", .{texts[i]});
         }
         try self.out.writeAll(")");
-        if (index.included_columns.len == 0) return;
+        try self.writeIncluded(index.included_columns);
+    }
+
+    fn writeIncluded(self: *Dump, names: []const []const u8) !void {
+        if (names.len == 0) return;
         try self.out.writeAll(" INCLUDE ");
-        try self.writeNames(index.included_columns);
+        try self.writeNames(names);
     }
 
     fn writeExclusion(
@@ -577,9 +595,7 @@ pub const Dump = struct {
         constraint: *const Constraint,
         signs: []const []const u8,
     ) !void {
-        const index = for (table.indexes) |*index| {
-            if (table.isNamedLike(index, constraint.name)) break index;
-        } else return error.InvalidSchemaData;
+        const index = table.indexOf(constraint) orelse return error.InvalidSchemaData;
         try self.out.writeAll(" EXCLUDE USING ");
         try writeUpper(self.out, @tagName(index.index_type));
         try self.out.writeAll(" ");
@@ -1782,6 +1798,21 @@ test "a dump makes constraints and indexes of several columns again" {
         \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
         \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
         \\
+    );
+}
+
+test "a dump says what the index of a key has besides its columns" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (id SERIAL, a INTEGER UNIQUE NULLS NOT DISTINCT, b INTEGER UNIQUE,
+        \\  "C c" TEXT CONSTRAINT one UNIQUE NULLS NOT DISTINCT DEFERRABLE,
+        \\  PRIMARY KEY (id) INCLUDE (a, "C c"), UNIQUE NULLS NOT DISTINCT (a, b),
+        \\  CONSTRAINT two UNIQUE NULLS NOT DISTINCT (b) INCLUDE (b, "C c") INITIALLY DEFERRED);
+        \\CREATE UNIQUE INDEX i ON t (b, a) INCLUDE (id) NULLS NOT DISTINCT WHERE a > 3;
+        \\INSERT INTO t (a, b) VALUES (1, 1);
+        \\CREATE TABLE p (a INTEGER, b TEXT, UNIQUE NULLS NOT DISTINCT (a) INCLUDE (b))
+        \\  PARTITION BY LIST (a);
+        \\CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, NULL);
+        \\INSERT INTO p VALUES (NULL, 'x'), (1, 'y');
     );
 }
 

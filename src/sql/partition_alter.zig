@@ -124,7 +124,7 @@ pub fn originOf(
     constraint: *const Constraint,
 ) ?*const Constraint {
     if (constraint.hasIndex()) {
-        const index = indexOf(table, constraint) orelse return null;
+        const index = table.indexOf(constraint) orelse return null;
         for (parent.indexes) |*own| {
             if (std.mem.eql(u8, own.index_name, index.parent)) return parent.constraintOf(own);
         }
@@ -132,13 +132,6 @@ pub fn originOf(
     }
     const found = parent.findConstraint(constraint.name) orelse return null;
     return if (std.meta.activeTag(found.rule) == constraint.rule) found else null;
-}
-
-pub fn indexOf(table: *const TableInfo, constraint: *const Constraint) ?*const IndexInfo {
-    for (table.indexes) |*index| {
-        if (table.constraintOf(index) == constraint) return index;
-    }
-    return null;
 }
 
 /// Where a row belongs must not change.

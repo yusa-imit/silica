@@ -43,7 +43,7 @@ CREATE TABLE table_name (
 **Column constraints:**
 - `PRIMARY KEY` — Unique identifier, creates B+Tree index
 - `NOT NULL` — Disallow NULL values
-- `UNIQUE` — Unique constraint, creates B+Tree index
+- `UNIQUE [NULLS [NOT] DISTINCT]` — Unique constraint, creates B+Tree index
 - `CHECK (expression)` — A condition that no row may break. It can name the columns of the row, and no
   subquery or aggregate. NULL is no violation. A column can have several.
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
@@ -54,10 +54,12 @@ CREATE TABLE table_name (
   column of a row of the other table, see "Foreign keys"
 
 **Table constraints**, which stand behind the columns or between them:
-- `PRIMARY KEY (col1, col2, ...)` — No two rows have the same values in all of these columns, and none
-  has NULL in one of them
-- `UNIQUE (col1, col2, ...)` — No two rows have the same values in all of these columns. A row with
-  NULL in one of them is like no other row.
+- `PRIMARY KEY (col1, col2, ...) [INCLUDE (column, ...)]` — No two rows have the same values in all of these
+  columns, and none has NULL in one of them
+- `UNIQUE [NULLS [NOT] DISTINCT] (col1, col2, ...) [INCLUDE (column, ...)]` — No two rows have the same values in all
+  of these columns. A row with NULL in one of them is like no other row, but with `NULLS NOT DISTINCT` a NULL is a
+  value like any other: `UNIQUE NULLS NOT DISTINCT (user_id, deleted_at)` lets one row of a user in that is not deleted.
+  The columns of INCLUDE do not belong to the key, and are in its [index](#create-index) too.
 - `CHECK (expression)` — Table-level check
 - `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
   same for several columns together
@@ -319,7 +321,8 @@ ALTER [COLUMN] column_name ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(opt
 ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | RESTART [WITH number] } ...
 ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
 ALTER [COLUMN] column_name DROP EXPRESSION [IF EXISTS]
-ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
+ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) [INCLUDE (column_name, ...)]
+    | UNIQUE [NULLS [NOT] DISTINCT] (column_name, ...) [INCLUDE (column_name, ...)]
     | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ...
     | EXCLUDE [USING method] (column_name WITH operator, ...) ... } [NOT VALID]
 ADD [CONSTRAINT name] {PRIMARY KEY | UNIQUE} USING INDEX index_name
@@ -2760,7 +2763,7 @@ the session that is changing something, and fails in a transaction that is READ 
 CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] index_name]
 ON table_name [USING method] (
     {column | function(...) | (expression)} [ASC | DESC] [NULLS {FIRST | LAST}], ...
-) [INCLUDE (column, ...)] [WHERE condition];
+) [INCLUDE (column, ...)] [NULLS [NOT] DISTINCT] [WHERE condition];
 ```
 
 An index finds the rows for these conditions, in WHERE of a SELECT, an UPDATE and a DELETE:
@@ -2823,7 +2826,10 @@ for an index with `WHERE deleted_at IS NULL`. The condition can be there in the 
 the query says about the column: `n = 5`, `n > 5` and `n IN (4, 5)` are enough for an index with `WHERE n > 3`, and
 `n > 2` is not. Any comparison of `n` is enough for `WHERE n IS NOT NULL`.
 
-ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
+A UNIQUE index lets any number of rows with NULL in, because a NULL is not equal to another one. With `NULLS NOT
+DISTINCT` it is.
+
+ASC, DESC, NULLS FIRST and LAST, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index

@@ -31,6 +31,7 @@ const stored_policy = @import("stored_policy.zig");
 const StoredPolicy = stored_policy.StoredPolicy;
 const stored_trigger = @import("stored_trigger.zig");
 const StoredTrigger = stored_trigger.StoredTrigger;
+const Value = @import("executor.zig").Value;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -470,6 +471,8 @@ pub const IndexInfo = struct {
     index_type: IndexType = .btree,
     /// Whether this is a unique index
     is_unique: bool = false,
+    /// NULLS NOT DISTINCT: for a unique index NULL is a value like any other.
+    are_nulls_equal: bool = false,
     /// Index build state (building, valid, invalid)
     state: IndexState = .valid,
     /// Native GIN storage strategy (`.none` for non-GIN or legacy B+Tree-fallback GIN indexes)
@@ -543,6 +546,14 @@ pub const IndexInfo = struct {
     pub fn allowsOne(self: *const IndexInfo) bool {
         // CREATE INDEX of today refuses a unique index that only lists what is in the values.
         return self.is_unique and self.hasRowEntries();
+    }
+
+    /// Whether a unique index lets rows with these values in, however many there are. NULL is not
+    /// equal to NULL.
+    pub fn isFree(self: *const IndexInfo, values: []const Value) bool {
+        if (self.are_nulls_equal) return false;
+        for (values) |value| if (value == .null_value) return true;
+        return false;
     }
 
     /// Whether it has all rows, and columns of the table alone.
@@ -727,6 +738,23 @@ pub const TableInfo = struct {
             if (self.isNamedLike(index, constraint.name)) return constraint;
         }
         return null;
+    }
+
+    /// The index of a PRIMARY KEY, a UNIQUE or an EXCLUDE.
+    pub fn indexOf(self: *const TableInfo, constraint: *const Constraint) ?*const IndexInfo {
+        for (self.indexes) |*index| {
+            if (self.isNamedLike(index, constraint.name)) return index;
+        }
+        return null;
+    }
+
+    /// What the index of a key has besides its columns, also if it is not there yet.
+    pub fn keyIndexOf(self: *const TableInfo, constraint: *const Constraint) ast.KeyIndex {
+        const index = self.indexOf(constraint) orelse return constraint.index;
+        return .{
+            .included_columns = index.included_columns,
+            .are_nulls_equal = index.are_nulls_equal,
+        };
     }
 
     /// The index of a constraint has the same name. In the catalog, that of the index has the
@@ -3379,6 +3407,8 @@ test "serialize and deserialize index with INCLUDE columns" {
             .column_index = 1,
             .root_page_id = 100,
             .included_columns = &included_cols,
+            .is_unique = true,
+            .are_nulls_equal = true,
         },
     };
 
@@ -3408,6 +3438,8 @@ test "serialize and deserialize index with INCLUDE columns" {
     try std.testing.expectEqual(@as(usize, 2), idx.included_columns.len);
     try std.testing.expectEqualStrings("email", idx.included_columns[0]);
     try std.testing.expectEqualStrings("phone", idx.included_columns[1]);
+    try std.testing.expect(idx.is_unique);
+    try std.testing.expect(idx.are_nulls_equal);
 }
 
 test "serialize and deserialize hash index" {

@@ -13,6 +13,7 @@ const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
+const TypeName = @import("cast_failure.zig").TypeName;
 const constraint_mod = @import("constraint.zig");
 const column_names = @import("column_names.zig");
 const deferrable_key = @import("deferrable_key.zig");
@@ -24,6 +25,7 @@ const IndexInfo = catalog.IndexInfo;
 const StoredEntry = Database.RowScan.StoredEntry;
 const partition_alter = @import("partition_alter.zig");
 const partition_define = @import("partition_define.zig");
+const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const table_index = @import("table_index.zig");
 const materialized_view = @import("materialized_view.zig");
@@ -52,7 +54,8 @@ pub fn ofTable(
     }
     for (stmt.table_constraints) |constraint| {
         if (constraint.rule != .foreign_key) continue;
-        const key = try resolve(db, gpa, &table, constraint.rule.foreign_key);
+        const definition = constraint.rule.foreign_key;
+        const key = try resolve(db, gpa, &table, constraint.name, definition);
         try keys.append(gpa, .{
             .name = constraint.name orelse "",
             .rule = .{ .foreign_key = key },
@@ -72,7 +75,7 @@ pub fn ofColumn(
     var keys: std.ArrayList(Constraint) = .empty;
     for (definition.constraints) |constraint| {
         if (constraint.rule != .foreign_key) continue;
-        const key = try resolve(db, gpa, table, .{
+        const key = try resolve(db, gpa, table, constraint.name, .{
             .columns = try gpa.dupe([]const u8, &.{definition.name}),
             .references = constraint.rule.foreign_key,
         });
@@ -90,16 +93,25 @@ fn resolve(
     db: *Database,
     gpa: Allocator,
     child: *const TableInfo,
+    name: ?[]const u8,
     definition: ast.ForeignKey,
 ) EngineError!ForeignKey {
     const references = &definition.references;
     if (std.mem.eql(u8, references.table, child.name)) {
-        return resolveIn(db, gpa, child, child, definition);
+        return resolveIn(db, gpa, child, child, name, definition);
     }
+    try checkKind(db, references.table);
     const parent = try db.openTable(references.table);
     defer parent.deinit(db.allocator);
     try materialized_view.checkUse(db, &parent, .reference);
-    return resolveIn(db, gpa, child, &parent, definition);
+    return resolveIn(db, gpa, child, &parent, name, definition);
+}
+
+fn checkKind(db: *Database, name: []const u8) EngineError!void {
+    const kind = try relation.kindOf(db, name) orelse return;
+    if (kind != .view and kind != .sequence) return;
+    const text = "referenced relation \"{s}\" is not a table";
+    return db.refuse("42809", name, text, .{schema.ownName(name)});
 }
 
 fn resolveIn(
@@ -107,34 +119,37 @@ fn resolveIn(
     gpa: Allocator,
     child: *const TableInfo,
     parent: *const TableInfo,
+    /// Null if the statement gives none.
+    name: ?[]const u8,
     definition: ast.ForeignKey,
 ) EngineError!ForeignKey {
     const invalid = EngineError.InvalidForeignKey;
     const references = &definition.references;
+    const parent_name = schema.ownName(parent.name);
     const named = if (references.columns.len > 0)
         references.columns
     else
         parent.primaryKey() orelse {
-            const text = "\"{s}\" has no PRIMARY KEY, so REFERENCES has to name columns";
-            return db.failAs("42704", invalid, references.table, text, .{references.table});
+            const text = "there is no primary key for referenced table \"{s}\"";
+            return db.failAs("42704", invalid, references.table, text, .{parent_name});
         };
-    try checkNames(db, child, definition.columns);
-    try checkNames(db, parent, named);
+    try checkNames(db, child, definition.columns, "referencing-columns");
+    try checkNames(db, parent, named, "referenced-columns");
     const child_places = try placesOf(gpa, child, definition.columns);
     const parent_places = try placesOf(gpa, parent, named);
-    if (child_places.len != parent_places.len) {
-        const text = "a foreign key has {d} columns, and names {d} of \"{s}\"";
-        const args = .{ child_places.len, parent_places.len, references.table };
-        return db.fail(invalid, references.table, text, args);
-    }
     const index = uniqueIndex(parent, parent_places) orelse {
-        const text = "the columns that a foreign key names are no PRIMARY KEY or UNIQUE of \"{s}\"";
-        return db.fail(invalid, references.table, text, .{references.table});
+        const text = "there is no unique constraint matching given keys for referenced table " ++
+            "\"{s}\"";
+        return db.fail(invalid, references.table, text, .{parent_name});
     };
     if (deferrable_key.isIndex(parent, &index)) {
         const kind = if (references.columns.len > 0) "unique constraint" else "primary key";
         const text = "cannot use a deferrable {s} for referenced table \"{s}\"";
-        return db.refuse("55000", references.table, text, .{ kind, references.table });
+        return db.refuse("55000", references.table, text, .{ kind, parent_name });
+    }
+    if (child_places.len != parent_places.len) {
+        const text = "number of referencing and referenced columns for foreign key disagree";
+        return db.fail(invalid, references.table, text, .{});
     }
 
     const changes_child = references.on_update != .no_action and references.on_update != .restrict;
@@ -142,45 +157,63 @@ fn resolveIn(
         references.on_delete == .set_null or references.on_delete == .set_default;
     const columns = try gpa.alloc([]const u8, child_places.len);
     const parent_columns = try gpa.alloc([]const u8, child_places.len);
-    for (columns, parent_columns, child_places, parent_places) |*name, *parent_name, from, to| {
+    for (columns, parent_columns, child_places, parent_places) |*own, *other, from, to| {
         const column = &child.columns[from];
-        const wanted = &parent.columns[to];
-        if (!canName(column, wanted)) return cannotName(db, column, wanted, parent);
         // The action could not write it.
         if (column.flags.is_generated and (changes_child or clears_child)) {
             const text = "a foreign key cannot change column \"{s}\", which is a generated column";
             return db.refuse("42601", column.name, text, .{column.name});
         }
-        name.* = try gpa.dupe(u8, column.name);
-        parent_name.* = try gpa.dupe(u8, parent.columns[to].name);
+        own.* = try gpa.dupe(u8, column.name);
+        other.* = try gpa.dupe(u8, parent.columns[to].name);
     }
-    return .{
+    const key: ForeignKey = .{
         .columns = columns,
         .parent = references.table,
         .parent_columns = parent_columns,
         .on_delete = references.on_delete,
         .on_update = references.on_update,
     };
+    for (child_places, parent_places) |from, to| {
+        const column = &child.columns[from];
+        const wanted = &parent.columns[to];
+        if (canName(column, wanted)) continue;
+        const new: Constraint = .{ .rule = .{ .foreign_key = key } };
+        const own_name = name orelse try constraint_mod.madeName(gpa, child, &new, 0);
+        return cannotName(db, own_name, column, wanted);
+    }
+    return key;
 }
 
 fn cannotName(
     db: *Database,
+    name: []const u8,
     column: *const ColumnInfo,
     wanted: *const ColumnInfo,
-    parent: *const TableInfo,
 ) EngineError {
-    const text = "column \"{s}\" is {t}, and cannot name \"{s}\" of \"{s}\", which is {t}";
-    return db.fail(EngineError.TypeMismatch, column.name, text, .{
-        column.name, column.column_type, wanted.name, parent.name, wanted.column_type,
-    });
+    const text = "foreign key constraint \"{s}\" cannot be implemented";
+    const err = db.fail(EngineError.TypeMismatch, column.name, text, .{name});
+    const own_type: TypeName = .{ .target = .ofColumn(column) };
+    const wanted_type: TypeName = .{ .target = .ofColumn(wanted) };
+    const why = "Key columns \"{s}\" and \"{s}\" are of incompatible types: {f} and {f}.";
+    db.detail.explain(why, .{ column.name, wanted.name, own_type, wanted_type });
+    return err;
 }
 
-fn checkNames(db: *Database, table: *const TableInfo, names: []const []const u8) EngineError!void {
+fn checkNames(
+    db: *Database,
+    table: *const TableInfo,
+    names: []const []const u8,
+    comptime which: []const u8,
+) EngineError!void {
     for (names, 0..) |name, i| {
-        if (table.columnIndex(name) == null) return db.noColumn(table.name, name);
+        if (table.columnIndex(name) == null) {
+            const text = "column \"{s}\" referenced in foreign key constraint does not exist";
+            return db.fail(EngineError.ColumnNotFound, name, text, .{name});
+        }
         for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(name, other)) {
-            const text = "column \"{s}\" appears twice in a foreign key";
-            return db.fail(EngineError.InvalidForeignKey, name, text, .{name});
+            const text = "foreign key " ++ which ++ " list must not contain duplicates";
+            return db.fail(EngineError.InvalidForeignKey, name, text, .{});
         };
     }
 }
@@ -653,7 +686,8 @@ pub fn addToTable(
     definition: ast.ForeignKey,
     flags: ast.ConstraintFlags,
 ) EngineError!void {
-    const key = try resolve(db, gpa, table, definition);
+    const own_name = if (name.len > 0) name else null;
+    const key = try resolve(db, gpa, table, own_name, definition);
     var keys = [_]Constraint{
         .{ .name = name, .rule = .{ .foreign_key = key }, .flags = flags },
     };
@@ -723,11 +757,11 @@ fn checkKeys(
     if (keys.items.len == 0) return;
     const added: Added = try .init(db, gpa, child, keys.items);
     defer added.deinit(db);
-    for (added.references) |*reference| {
+    for (added.references, keys.items) |*reference, *key| {
         for (reference.places, 0..) |from, i| {
             const column = &child.columns[from];
             const wanted = &reference.parent.columns[reference.index.columnAt(i)];
-            if (!canName(column, wanted)) return cannotName(db, column, wanted, reference.parent);
+            if (!canName(column, wanted)) return cannotName(db, key.name, column, wanted);
         }
     }
     try checkRows(db, gpa, child, keys.items);

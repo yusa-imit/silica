@@ -19,6 +19,7 @@ const TypeName = cast_failure.TypeName;
 const catalog = @import("catalog.zig");
 const IndexInfo = catalog.IndexInfo;
 const IndexType = catalog.IndexType;
+const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
 const constraint_mod = @import("constraint.zig");
 const Constraint = constraint_mod.Constraint;
@@ -125,12 +126,13 @@ pub fn add(
         const text = "access method \"{t}\" does not support exclusion constraints";
         return db.refuse("0A000", "", text, .{method});
     }
-    try db.checkIndexWidth(stmt.columns.len);
+    try db.checkIndexWidth(stmt.columns.len + stmt.included_columns.len);
     for (stmt.columns) |*item| if (item.column()) |column| {
         if (table.columnIndex(column) != null) continue;
         const text = "column \"{s}\" named in key does not exist";
         return db.fail(EngineError.ColumnNotFound, column, text, .{column});
     };
+    try table_rules.checkKeyColumns(db, table, stmt.included_columns);
     const made = try index_rule.define(db, arena, table, stmt, method, .expression);
     for (exclusion.signs, made.targets) |sign, target| try checkSign(db, gpa, method, sign, target);
 

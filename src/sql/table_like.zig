@@ -46,13 +46,19 @@ pub fn expanded(
                 continue;
             }
             const names = constraint.keyColumns() orelse continue;
-            const own = try gpa.alloc([]const u8, names.len);
-            for (own, names) |*to, name| to.* = try gpa.dupe(u8, name);
+            const index = table.keyIndexOf(constraint);
+            const own: ast.Key = .{
+                .columns = try dupeNames(gpa, names),
+                .index = .{
+                    .included_columns = try dupeNames(gpa, index.included_columns),
+                    .are_nulls_equal = index.are_nulls_equal,
+                },
+            };
             try constraints.append(gpa, .{
                 .rule = if (constraint.rule == .primary_key)
-                    .{ .primary_key = .{ .columns = own } }
+                    .{ .primary_key = own }
                 else
-                    .{ .unique = .{ .columns = own } },
+                    .{ .unique = own },
                 .flags = constraint.flags,
             });
         }
@@ -64,6 +70,12 @@ pub fn expanded(
     whole.columns = columns.items;
     whole.table_constraints = constraints.items;
     return whole;
+}
+
+fn dupeNames(gpa: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+    const own = try gpa.alloc([]const u8, names.len);
+    for (own, names) |*to, name| to.* = try gpa.dupe(u8, name);
+    return own;
 }
 
 /// A table, a view with the columns of its query, or a composite type.

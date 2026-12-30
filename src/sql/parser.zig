@@ -3998,8 +3998,9 @@ pub const Parser = struct {
         }
 
         if (self.match(.kw_unique)) {
+            const are_nulls_equal = self.matchNullsDistinct();
             try storage_option.parseOfKey(self);
-            return .unique;
+            return .{ .unique = .{ .are_nulls_equal = are_nulls_equal } };
         }
 
         if (self.match(.kw_default)) {
@@ -4162,15 +4163,12 @@ pub const Parser = struct {
     fn parseTableRule(self: *Parser) Error!ast.TableRule {
         if (self.match(.kw_primary)) {
             _ = try self.expect(.kw_key);
-            const columns = try self.parseKeyColumns();
-            try storage_option.parseOfKey(self);
-            return .{ .primary_key = .{ .columns = columns } };
+            return .{ .primary_key = try self.parseKey(false) };
         }
 
         if (self.match(.kw_unique)) {
-            const columns = try self.parseKeyColumns();
-            try storage_option.parseOfKey(self);
-            return .{ .unique = .{ .columns = columns } };
+            const are_nulls_equal = self.matchNullsDistinct();
+            return .{ .unique = try self.parseKey(are_nulls_equal) };
         }
 
         if (self.match(.kw_check)) return .{ .check = try self.parseCheck() };
@@ -4181,6 +4179,16 @@ pub const Parser = struct {
 
         try self.addError(self.peek(), "expected table constraint");
         return error.ParseFailed;
+    }
+
+    fn parseKey(self: *Parser, are_nulls_equal: bool) Error!ast.Key {
+        const columns = try self.parseKeyColumns();
+        const included = try self.parseIncluded();
+        try storage_option.parseOfKey(self);
+        return .{
+            .columns = columns,
+            .index = .{ .included_columns = included, .are_nulls_equal = are_nulls_equal },
+        };
     }
 
     fn parseExclusion(self: *Parser) Error!ast.Exclusion {
@@ -4198,7 +4206,7 @@ pub const Parser = struct {
             if (!self.match(.comma)) break;
         }
         _ = try self.expect(.right_paren);
-        const included = if (self.match(.kw_include)) try self.parseIncluded(items.items) else &.{};
+        const included = try self.parseIncluded();
         try storage_option.parseOfKey(self);
         const condition = if (self.match(.kw_where)) try self.parseCheck() else null;
         return .{ .signs = signs.items, .index = .{
@@ -4236,9 +4244,9 @@ pub const Parser = struct {
         const index_type = try self.parseIndexMethod();
         _ = try self.expect(.left_paren);
         const items = try self.parseIndexItems();
-        const included = if (self.match(.kw_include)) try self.parseIncluded(items) else &.{};
+        const included = try self.parseIncluded();
         const method = index_type orelse try self.parseIndexMethod();
-        try self.parseNullsDistinct();
+        const are_nulls_equal = self.matchNullsDistinct();
         if (self.match(.kw_with)) _ = try storage_option.parseList(self, .ofIndex(method));
         try storage_option.parseTablespace(self);
         return .{
@@ -4250,6 +4258,7 @@ pub const Parser = struct {
             .is_only = named.is_only,
             .columns = items,
             .included_columns = included,
+            .are_nulls_equal = are_nulls_equal,
             .index_type = method,
             .condition = if (self.match(.kw_where)) try self.parseIndexCondition() else null,
         };
@@ -4300,33 +4309,16 @@ pub const Parser = struct {
         return item;
     }
 
-    /// The columns of INCLUDE. None of them can be one of the index itself.
-    fn parseIncluded(self: *Parser, items: []const ast.IndexItem) Error![]const []const u8 {
-        _ = try self.expect(.left_paren);
-        var names: std.ArrayList([]const u8) = .empty;
-        while (true) {
-            const token = self.peek();
-            const name = try self.expectIdentifier();
-            for (names.items) |other| if (std.mem.eql(u8, name, other)) {
-                const text = "column \"{s}\" appears twice in INCLUDE";
-                return self.refuse(token, "42701", text, .{name});
-            };
-            for (items) |*item| if (std.mem.eql(u8, name, item.column() orelse continue)) {
-                const text = "column \"{s}\" is in the index and in INCLUDE";
-                return self.refuse(token, "42701", text, .{name});
-            };
-            try names.append(self.alloc(), name);
-            if (!self.match(.comma)) break;
-        }
-        _ = try self.expect(.right_paren);
-        return names.items;
+    /// The columns of INCLUDE, if it is there.
+    fn parseIncluded(self: *Parser) Error![]const []const u8 {
+        if (!self.match(.kw_include)) return &.{};
+        return self.parseKeyColumns();
     }
 
-    fn parseNullsDistinct(self: *Parser) Error!void {
-        const start = self.peek();
-        if (self.matchWords(&.{ "nulls", "distinct" })) return;
-        if (!self.matchWords(&.{ "nulls", "not", "distinct" })) return;
-        return self.refuse(start, not_supported, "NULLS NOT DISTINCT is not supported", .{});
+    /// Whether NULLS NOT DISTINCT is next. NULLS DISTINCT says what is so without it.
+    fn matchNullsDistinct(self: *Parser) bool {
+        if (self.matchWords(&.{ "nulls", "distinct" })) return false;
+        return self.matchWords(&.{ "nulls", "not", "distinct" });
     }
 
     fn parseIndexCondition(self: *Parser) Error!ast.Check {

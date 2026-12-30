@@ -6707,14 +6707,14 @@ pub const Database = struct {
         return true;
     }
 
-    /// The key of a row that has these values in the columns of an index, or null. No row has
-    /// them if one is NULL, because NULL is not equal to NULL. Caller owns the returned slice.
+    /// The key of a row that has these values in the columns of an index, or null if there is none
+    /// or that does not matter. Caller owns the returned slice.
     fn findEqualRow(
         self: *Database,
         idx: *const catalog_mod.IndexInfo,
         values: []const Value,
     ) !?[]u8 {
-        for (values) |value| if (value == .null_value) return null;
+        if (idx.isFree(values)) return null;
         const key = try self.indexKey(values);
         defer self.allocator.free(key);
         return table_index.findRow(self.allocator, self.pages, idx.root_page_id, key);
@@ -6809,9 +6809,9 @@ pub const Database = struct {
             if (!try self.isTarget(&arena, table_info, idx, target)) continue;
             return if (deferrable_key.isIndex(table_info, idx)) self.noArbiter() else {};
         }
-        const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
-        const part = rewrite.nameIn(target.index.items[0].expr) orelse "";
-        return self.refuse("42P10", part, text, .{table_info.name});
+        const text = "there is no unique or exclusion constraint matching the ON CONFLICT " ++
+            "specification";
+        return self.refuse("42P10", "", text, .{});
     }
 
     fn noArbiter(self: *Database) EngineError {
@@ -9347,13 +9347,15 @@ pub const Database = struct {
             try index_rule.methodNamed(self, name)
         else
             .btree;
-        try self.checkIndexWidth(stmt.columns.len);
+        try self.checkIndexWidth(stmt.columns.len + stmt.included_columns.len);
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         const definition =
             try index_rule.define(self, &arena, &table_info, stmt, index_type, .expression);
         for (stmt.included_columns) |name| {
-            if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
+            if (table_info.columnIndex(name) != null) continue;
+            const text = "column \"{s}\" does not exist";
+            return self.fail(EngineError.ColumnNotFound, name, text, .{name});
         }
         const gin_opclass: catalog_mod.GinOpClass =
             .ofIndex(index_type, definition.types, definition.index.classes);
@@ -9364,6 +9366,7 @@ pub const Database = struct {
         index.included_columns = stmt.included_columns;
         index.index_type = index_type;
         index.is_unique = stmt.unique;
+        index.are_nulls_equal = stmt.are_nulls_equal;
         index.gin_opclass = gin_opclass;
         if (table_info.isPartitioned()) {
             if (stmt.concurrently) {

@@ -723,3 +723,11 @@ test "what depends on one of several functions" {
 test "privileges and owners of functions with the same name" {
     try expectAnswers("overload_access");
 }
+
+test "NULLS NOT DISTINCT, and INCLUDE behind a key" {
+    try expectAnswers("key_indexes");
+}
+
+test "foreign keys that cannot be" {
+    try expectAnswers("foreign_key_error");
+}

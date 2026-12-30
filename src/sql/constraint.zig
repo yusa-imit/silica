@@ -19,6 +19,7 @@ const exclusion = @import("exclusion.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const index_build = @import("index_build.zig");
+const index_rule = @import("index_rule.zig");
 const notice = @import("notice.zig");
 const partition_define = @import("partition_define.zig");
 const relation = @import("relation.zig");
@@ -36,6 +37,8 @@ pub const Constraint = struct {
     name: []const u8 = "",
     rule: Rule,
     flags: ast.ConstraintFlags = .{},
+    /// What its index is to have, up to when that is made. Later the index itself says it.
+    index: ast.KeyIndex = .{},
 
     pub const Rule = union(enum) {
         primary_key: []const []const u8,
@@ -150,8 +153,12 @@ pub const List = struct {
                 .check => |check| .{ .check = check.sql },
                 .not_null, .default, .foreign_key => continue,
             };
-            const flags = constraint.flags;
-            try self.add(.{ .name = constraint.name orelse "", .rule = rule, .flags = flags });
+            try self.add(.{
+                .name = constraint.name orelse "",
+                .rule = rule,
+                .flags = constraint.flags,
+                .index = if (constraint.rule == .unique) constraint.rule.unique else .{},
+            });
         }
     }
 
@@ -162,22 +169,36 @@ pub const List = struct {
             .check => |check| .{ .check = check.sql },
             .foreign_key, .exclusion => return,
         };
-        const flags = definition.flags;
-        try self.add(.{ .name = definition.name orelse "", .rule = rule, .flags = flags });
+        try self.add(.{
+            .name = definition.name orelse "",
+            .rule = rule,
+            .flags = definition.flags,
+            .index = switch (definition.rule) {
+                .primary_key, .unique => |key| key.index,
+                else => .{},
+            },
+        });
     }
 
     /// A UNIQUE with the columns of another key says nothing new. As in PostgreSQL, one of the two
     /// is left: the PRIMARY KEY if there is one, with the first of the names. Both stay if only one
-    /// is DEFERRABLE.
+    /// is DEFERRABLE, or if their indexes differ.
     fn add(self: *List, new: Constraint) Allocator.Error!void {
         if (new.keyColumns()) |names| for (self.items.items) |*old| {
             const old_names = old.keyColumns() orelse continue;
-            if (old_names.len != names.len or old.flags != new.flags) continue;
-            for (old_names, names) |old_name, name| {
-                if (!std.ascii.eqlIgnoreCase(old_name, name)) break;
-            } else return merge(old, new);
+            if (old.flags != new.flags) continue;
+            if (old.index.are_nulls_equal != new.index.are_nulls_equal) continue;
+            if (!areEqual(old_names, names)) continue;
+            if (!areEqual(old.index.included_columns, new.index.included_columns)) continue;
+            return merge(old, new);
         };
         try self.items.append(self.arena, new);
+    }
+
+    fn areEqual(old: []const []const u8, new: []const []const u8) bool {
+        if (old.len != new.len) return false;
+        for (old, new) |a, b| if (!std.ascii.eqlIgnoreCase(a, b)) return false;
+        return true;
     }
 
     /// As `add`, for a constraint of an old record, where one index served all keys that have the
@@ -218,7 +239,9 @@ pub fn indexOf(
         .column_index = places[0],
         .other_columns = places[1..],
         .root_page_id = 0,
+        .included_columns = constraint.index.included_columns,
         .is_unique = true,
+        .are_nulls_equal = constraint.index.are_nulls_equal,
     };
 }
 
@@ -248,7 +271,7 @@ pub fn giveNames(
         }
         var number: usize = 0;
         constraint.name = while (true) : (number += 1) {
-            const name = try madeName(arena, table, &constraint.rule, number);
+            const name = try madeName(arena, table, constraint, number);
             if (!taken.contains(name)) break name;
         };
         try taken.put(arena, constraint.name, {});
@@ -287,13 +310,14 @@ fn collectNames(
 pub fn madeName(
     arena: Allocator,
     table: *const TableInfo,
-    rule: *const Constraint.Rule,
+    constraint: *const Constraint,
     number: usize,
 ) Allocator.Error![]const u8 {
+    const rule = &constraint.rule;
     const only: [1][]const u8 = .{if (rule.* == .check) onlyColumn(table, rule.check) else ""};
     const columns: []const []const u8 = switch (rule.*) {
         .primary_key => &.{},
-        .unique => |names| names,
+        .unique => |names| try indexNames(arena, names, table.keyIndexOf(constraint)),
         .check => if (only[0].len > 0) &only else &.{},
         .foreign_key => |*key| key.columns,
         .exclusion => &.{}, // It gets its name with its index.
@@ -307,6 +331,21 @@ pub fn madeName(
     };
     const middle = try std.mem.join(arena, "_", columns);
     return joinedName(arena, schema.ownName(table.name), middle, label, number);
+}
+
+/// What the columns of the index of a key are called, each only once.
+fn indexNames(
+    arena: Allocator,
+    keys: []const []const u8,
+    index: ast.KeyIndex,
+) Allocator.Error![]const []const u8 {
+    if (index.included_columns.len == 0) return keys;
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, keys);
+    for (index.included_columns) |name| {
+        try names.append(arena, try index_rule.uniqueName(arena, names.items, name));
+    }
+    return names.items;
 }
 
 /// `first_middle_label`, or `first_label` if `middle` is empty.
@@ -495,10 +534,10 @@ pub fn addAlone(
     switch (new[0].rule) {
         .primary_key => |names| {
             if (table.primaryKey() != null) return table_rules.hasPrimaryKey(db, table.name);
-            try table_rules.checkKey(db, table, names);
+            try table_rules.checkKey(db, table, &definition.rule.primary_key);
             altered.columns = try withoutNull(db, gpa, table, names);
         },
-        .unique => |names| try table_rules.checkKey(db, table, names),
+        .unique => try table_rules.checkKey(db, table, &definition.rule.unique),
         .check => |sql| if (definition.flags.is_not_valid)
             try table_rules.checkCondition(db, arena, table, sql)
         else

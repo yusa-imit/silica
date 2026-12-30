@@ -150,7 +150,7 @@ pub const ColumnRule = union(enum) {
         autoincrement: bool = false,
     },
     not_null,
-    unique,
+    unique: KeyIndex,
     default: struct {
         expr: *const Expr,
         sql: []const u8,
@@ -220,15 +220,25 @@ pub const TableConstraint = struct {
 };
 
 pub const TableRule = union(enum) {
-    primary_key: struct {
-        columns: []const []const u8,
-    },
-    unique: struct {
-        columns: []const []const u8,
-    },
+    primary_key: Key,
+    unique: Key,
     check: Check,
     foreign_key: ForeignKey,
     exclusion: Exclusion,
+};
+
+/// The columns whose values may be in one row only.
+pub const Key = struct {
+    columns: []const []const u8,
+    index: KeyIndex = .{},
+};
+
+/// What a key says about its index.
+pub const KeyIndex = struct {
+    /// INCLUDE: columns that are in the index too, and do not belong to the key.
+    included_columns: []const []const u8 = &.{},
+    /// NULLS NOT DISTINCT: two rows cannot both have a NULL there.
+    are_nulls_equal: bool = false,
 };
 
 /// EXCLUDE: an index that has no name and no table yet, and the operator of each of its columns.
@@ -1361,6 +1371,8 @@ pub const CreateIndexStmt = struct {
     columns: []const IndexItem = &.{},
     /// Non-indexed columns included in the index for covering (index-only) scans
     included_columns: []const []const u8 = &.{},
+    /// NULLS NOT DISTINCT: a unique index takes NULL as a value like any other.
+    are_nulls_equal: bool = false,
     /// WHERE: only the rows that meet it are in the index.
     condition: ?Check = null,
     /// Index type: "btree" or "hash" (null means default to btree)
@@ -2621,7 +2633,7 @@ test "WindowDef named window" {
 test "ColumnRule variants" {
     const c1: ColumnRule = .{ .primary_key = .{ .autoincrement = true } };
     const c2: ColumnRule = .not_null;
-    const c3: ColumnRule = .unique;
+    const c3: ColumnRule = .{ .unique = .{} };
 
     switch (c1) {
         .primary_key => |pk| try std.testing.expect(pk.autoincrement),
