@@ -6,7 +6,9 @@ const Allocator = std.mem.Allocator;
 
 const executor = @import("executor.zig");
 const HiddenValues = executor.HiddenValues;
+const index_row = @import("index_row.zig");
 const Label = @import("enumeration.zig").Label;
+const LentEntry = @import("../storage/btree.zig").Cursor.LentEntry;
 const Network = @import("network.zig").Network;
 const Range = @import("range.zig").Range;
 const Row = executor.Row;
@@ -38,30 +40,55 @@ pub const LentRow = struct {
         needed: ?[]const bool,
         hidden: ?HiddenValues,
     ) ReadError!Row {
-        const gpa = self.arena.child_allocator;
-        _ = self.arena.reset(.retain_capacity);
         // A row has no more columns than its table: DROP COLUMN writes all rows anew.
-        if (self.values.len == 0) self.values = try gpa.alloc(Value, names.list.len);
+        const values = try self.start(names);
         const own_count = names.list.len - if (hidden) |*last| last.len else 0;
-        const own = self.values[0..own_count];
+        const own = values[0..own_count];
         const count = try lendColumns(self.arena.allocator(), bytes, needed, own);
         for (own[count..], count..) |*value, place| {
             value.* = if (defaults) |known| known[place] else .null_value;
         }
-        if (hidden) |*last| @memcpy(self.values[own_count..], last);
+        if (hidden) |*last| @memcpy(values[own_count..], last);
+        return self.rowOf(names);
+    }
+
+    /// The place for the values of the next row, which takes that of the last one.
+    fn start(self: *LentRow, names: *const RowNames) Allocator.Error![]Value {
+        _ = self.arena.reset(.retain_capacity);
+        if (self.values.len > 0) return self.values;
+        self.values = try self.arena.child_allocator.alloc(Value, names.list.len);
+        return self.values;
+    }
+
+    fn rowOf(self: *LentRow, names: *RowNames) Row {
         return .{
             .columns = names.list,
             .names = names,
             .values = self.values,
-            .allocator = gpa,
+            .allocator = self.arena.child_allocator,
             .is_lent = true,
         };
+    }
+
+    /// Takes the row out of an entry of an index, with NULL in the columns that nobody needs. Null
+    /// if only the table has all values. The row needs `entry` and `names`.
+    pub fn readEntry(
+        self: *LentRow,
+        source: *const index_row.Source,
+        entry: LentEntry,
+        names: *RowNames,
+    ) ReadError!?Row {
+        const values = try self.start(names);
+        @memset(values, .null_value);
+        const arena = self.arena.allocator();
+        if (!try source.read(arena, entry, values)) return null;
+        return self.rowOf(names);
     }
 };
 
 /// Like `deserializeColumns` for a row that nobody frees: its texts are parts of `data`, and what
 /// else needs memory is in `arena`. The result says how many of `values` the row has.
-fn lendColumns(
+pub fn lendColumns(
     arena: Allocator,
     data: []const u8,
     needed: ?[]const bool,

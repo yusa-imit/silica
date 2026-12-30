@@ -60,23 +60,42 @@ pub const ArrangeOp = struct {
     /// Belongs to this.
     places: []const usize,
     shared_names: SharedNames = .{},
+    /// The last row of the input, and its values in the new order.
+    input_row: ?Row = null,
+    lent: []Value = &.{},
 
     pub fn next(self: *ArrangeOp) ExecError!?Row {
-        var row = try self.input.next() orelse return null;
-        errdefer row.deinit();
+        const row = try self.lend() orelse return null;
+        return try row.clone(self.gpa);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *ArrangeOp) ExecError!?Row {
+        self.forgetInput();
+        self.input_row = try self.input.lend() orelse return null;
+        var row = self.input_row.?;
         assert(row.values.len == self.places.len and row.columns.len == self.places.len);
         const names = self.shared_names.next() orelse
             try self.shared_names.start(self.gpa, try self.arranged(self.gpa, row.columns));
-        errdefer names.release();
-        const values = try self.gpa.alloc(Value, self.places.len);
-        for (values, self.places) |*value, place| value.* = row.values[place];
-        row.rename(names);
-        row.allocator.free(row.values);
-        row.values = values;
+        defer names.release(); // `shared_names` keeps them.
+        if (self.lent.len == 0) self.lent = try self.gpa.alloc(Value, self.places.len);
+        for (self.lent, self.places) |*value, place| value.* = row.values[place];
+        row.columns = names.list;
+        row.names = names;
+        row.values = self.lent;
+        row.is_lent = true;
         return row;
     }
 
+    fn forgetInput(self: *ArrangeOp) void {
+        if (self.input_row) |*row| row.deinit();
+        self.input_row = null;
+    }
+
     pub fn close(self: *ArrangeOp) void {
+        self.forgetInput();
+        self.gpa.free(self.lent);
+        self.lent = &.{};
         self.shared_names.close();
         self.input.close();
     }

@@ -147,6 +147,8 @@ pub const Node = struct {
     /// How a join finds the rows of one of its sides by their values. It can still read the whole
     /// side in the place of that.
     found: ?*Found = null,
+    /// How many rows that an index has found were read from the table.
+    fetch_count: u64 = 0,
 
     /// How many rows the conditions have left out.
     pub fn removedCount(self: *const Node) u64 {
@@ -394,6 +396,13 @@ pub const Explanation = struct {
     pub fn top(self: *const Explanation) ?*Node {
         const nodes = self.open.items;
         return if (!self.isNew() or nodes.len == 0) null else nodes[nodes.len - 1];
+    }
+
+    /// The node of the last operator, also of one that was there before.
+    pub fn last(self: *const Explanation) ?*Node {
+        if (self.isNew()) return self.top();
+        const nodes = self.part.nodes.items;
+        return if (self.next_node > nodes.len) null else nodes[self.next_node - 1];
     }
 
     /// Something on the last operator that leaves rows out, or only reads them.

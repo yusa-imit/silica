@@ -536,6 +536,14 @@ test "GIN indexes of several columns" {
     try expectAnswers("gin_columns");
 }
 
+test "window functions give the rows in their order" {
+    try expectAnswers("window_order");
+}
+
+test "queries that are answered for many rows at once" {
+    try expectAnswers("grouped_queries");
+}
+
 test "channels that a session listens to" {
     try expectAnswers("channel");
 }

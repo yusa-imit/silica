@@ -1,6 +1,10 @@
 //! The allocator of the program: small pieces of memory from slabs of 64 KB, larger ones from the
 //! operating system.
 //!
+//! Some of the larger ones are kept when they are free. A query that puts some MB into a hash
+//! table or a sort gets them again in the next one, without the time that the system needs to hand
+//! out and clear each page of them.
+//!
 //! It is made like `std.heap.SmpAllocator`: the state is in shards, and each thread stays with one
 //! of them, so that threads seldom wait for each other. That one goes on to the next shard for
 //! good when its own has no memory of a size left. So a loop can end up getting memory from one
@@ -9,6 +13,7 @@
 //! another thread is in the way, and before it maps a slab, it takes what the other shards have
 //! free.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -33,6 +38,55 @@ pub const Shard = struct {
     next_addresses: [class_count]usize = @splat(0),
     /// For each class, the first free piece, or 0.
     free_addresses: [class_count]usize = @splat(0),
+};
+
+/// Larger pieces than those of slabs, but not the largest.
+const Kept = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    /// For each size, the first free piece, or 0.
+    free_addresses: [size_count]usize = @splat(0),
+    /// How much memory the free pieces have.
+    size: usize = 0,
+
+    const piece_max = 16 * 1024 * 1024;
+    const size_count = std.math.log2(piece_max) - std.math.log2(slab_size) + 1;
+    const size_max = 64 * 1024 * 1024;
+
+    /// Null for a piece that goes back to the system. Windows counts all memory that a program has
+    /// asked for, and not only what it has touched.
+    fn placeOf(size: usize, alignment: Alignment) ?usize {
+        if (builtin.os.tag == .windows or size > piece_max) return null;
+        if (alignment.toByteUnits() > std.heap.page_size_min) return null;
+        return classOf(size, alignment) - class_count;
+    }
+
+    fn lock(self: *Kept) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// The address of a free piece, or 0.
+    fn take(self: *Kept, place: usize) usize {
+        self.lock();
+        defer self.mutex.unlock();
+        const address = self.free_addresses[place];
+        if (address == 0) return 0;
+        const first: *const usize = @ptrFromInt(address);
+        self.free_addresses[place] = first.*;
+        self.size -= sizeOf(place + class_count);
+        return address;
+    }
+
+    /// False if there are enough of them.
+    fn give(self: *Kept, place: usize, first: *usize) bool {
+        const size = sizeOf(place + class_count);
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.size + size > size_max) return false;
+        self.size += size;
+        first.* = self.free_addresses[place];
+        self.free_addresses[place] = @intFromPtr(first);
+        return true;
+    }
 };
 
 const shard_count_max = 128;
@@ -62,6 +116,7 @@ pub const SlabAllocator = struct {
     shards: []Shard,
     /// How many slabs have been mapped. They are never given back.
     slab_count: std.atomic.Value(usize) = .init(0),
+    kept: Kept = .{},
 
     pub fn allocator(self: *SlabAllocator) Allocator {
         return .{ .ptr = self, .vtable = &.{
@@ -82,7 +137,7 @@ pub const SlabAllocator = struct {
     fn alloc(context: *anyopaque, size: usize, alignment: Alignment, _: usize) ?[*]u8 {
         const self: *SlabAllocator = @ptrCast(@alignCast(context));
         const class = classOf(size, alignment);
-        if (class >= class_count) return PageAllocator.map(size, alignment);
+        if (class >= class_count) return self.allocLarge(size, alignment);
 
         const shard = self.lockShard();
         defer shard.mutex.unlock();
@@ -128,7 +183,7 @@ pub const SlabAllocator = struct {
         const new_class = classOf(new_size, alignment);
         if (class < class_count) return new_class == class;
         if (new_class < class_count) return false;
-        return PageAllocator.realloc(memory, alignment, new_size, false) != null;
+        return reallocLarge(memory, alignment, new_size, false) != null;
     }
 
     fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, new_size: usize, _: usize) ?[*]u8 {
@@ -136,18 +191,46 @@ pub const SlabAllocator = struct {
         const new_class = classOf(new_size, alignment);
         if (class < class_count) return if (new_class == class) memory.ptr else null;
         if (new_class < class_count) return null;
-        return PageAllocator.realloc(memory, alignment, new_size, true);
+        return reallocLarge(memory, alignment, new_size, true);
     }
 
     fn free(context: *anyopaque, memory: []u8, alignment: Alignment, _: usize) void {
         const self: *SlabAllocator = @ptrCast(@alignCast(context));
         const class = classOf(memory.len, alignment);
-        if (class >= class_count) return PageAllocator.unmap(@alignCast(memory));
+        if (class >= class_count) return self.freeLarge(memory, alignment);
         const first: *usize = @ptrCast(@alignCast(memory.ptr));
         const shard = self.lockShard();
         defer shard.mutex.unlock();
         first.* = shard.free_addresses[class];
         shard.free_addresses[class] = @intFromPtr(first);
+    }
+
+    /// How much of the system's memory a large piece has.
+    fn mappedSize(size: usize, alignment: Alignment) usize {
+        const place = Kept.placeOf(size, alignment) orelse return size;
+        return sizeOf(place + class_count);
+    }
+
+    fn allocLarge(self: *SlabAllocator, size: usize, alignment: Alignment) ?[*]u8 {
+        if (Kept.placeOf(size, alignment)) |place| {
+            const address = self.kept.take(place);
+            if (address != 0) return @ptrFromInt(address);
+        }
+        return PageAllocator.map(mappedSize(size, alignment), alignment);
+    }
+
+    fn reallocLarge(memory: []u8, alignment: Alignment, new_size: usize, may_move: bool) ?[*]u8 {
+        const mapped = memory.ptr[0..mappedSize(memory.len, alignment)];
+        const new_mapped_size = mappedSize(new_size, alignment);
+        return PageAllocator.realloc(mapped, alignment, new_mapped_size, may_move);
+    }
+
+    fn freeLarge(self: *SlabAllocator, memory: []u8, alignment: Alignment) void {
+        if (Kept.placeOf(memory.len, alignment)) |place| {
+            if (self.kept.give(place, @ptrCast(@alignCast(memory.ptr)))) return;
+        }
+        const mapped = memory.ptr[0..mappedSize(memory.len, alignment)];
+        PageAllocator.unmap(@alignCast(mapped));
     }
 };
 
@@ -156,6 +239,15 @@ const testing = std.testing;
 fn testInstance(shards: []Shard) SlabAllocator {
     for (shards) |*shard| shard.* = .{};
     return .{ .shards = shards };
+}
+
+fn unmapKept(instance: *SlabAllocator) void {
+    for (0..Kept.size_count) |place| while (true) {
+        const address = instance.kept.take(place);
+        if (address == 0) break;
+        const memory: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(address);
+        PageAllocator.unmap(memory[0..sizeOf(place + class_count)]);
+    };
 }
 
 test "SlabAllocator: what each allocator has to do" {
@@ -186,6 +278,66 @@ test "SlabAllocator: pieces do not overlap" {
         const size_max = @as(usize, 1) << random.uintAtMost(u6, bits_max);
         pieces[slot] = try gpa.alloc(u8, random.intRangeAtMost(usize, 1, size_max));
         @memset(pieces[slot], @truncate(slot));
+    }
+}
+
+test "SlabAllocator: large pieces are kept, but not too many" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var shards: [2]Shard = undefined;
+    var instance = testInstance(&shards);
+    const gpa = instance.allocator();
+    defer unmapKept(&instance);
+    const first = try gpa.alloc(u8, 100_000);
+    const address = first.ptr;
+    gpa.free(first);
+    try testing.expectEqual(128 * 1024, instance.kept.size);
+    const second = try gpa.alloc(u8, 130_000);
+    try testing.expectEqual(address, second.ptr);
+    try testing.expectEqual(0, instance.kept.size);
+    gpa.free(second);
+
+    var pieces: [20][]u8 = undefined;
+    for (&pieces, 0..) |*piece, i| {
+        piece.* = try gpa.alloc(u8, 10_000_000);
+        @memset(piece.*, @intCast(i));
+    }
+    for (pieces, 0..) |piece, i| {
+        try testing.expect(std.mem.allEqual(u8, piece, @intCast(i)));
+        gpa.free(piece);
+    }
+    try testing.expect(instance.kept.size <= Kept.size_max);
+    try testing.expect(instance.kept.size >= Kept.size_max - Kept.piece_max);
+}
+
+test "SlabAllocator: large pieces change their size" {
+    var shards: [2]Shard = undefined;
+    var instance = testInstance(&shards);
+    defer unmapKept(&instance);
+    const gpa = instance.allocator();
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    for (0..200) |i| {
+        const bits = random.intRangeAtMost(u5, 10, 25);
+        const size = random.intRangeAtMost(usize, 1, @as(usize, 1) << bits);
+        const old_size = list.items.len;
+        const kept_size = @min(old_size, size);
+        // Look at some places only: the whole takes long without optimization.
+        const places = [_]usize{ 0, kept_size / 3, kept_size -| 1 };
+        var old: [places.len]u8 = @splat(0);
+        if (kept_size > 0) for (&old, places) |*byte, place| {
+            byte.* = list.items[place];
+        };
+        if (size < old_size) {
+            list.shrinkAndFree(gpa, size);
+        } else {
+            try list.resize(gpa, size);
+        }
+        if (kept_size > 0) for (old, places) |byte, place| {
+            try testing.expectEqual(byte, list.items[place]);
+        };
+        for ([_]usize{ 0, size / 3, size / 2, size - 1 }) |place| list.items[place] = @truncate(i);
     }
 }
 

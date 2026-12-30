@@ -567,6 +567,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
+  of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
+  joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.
+- **A subquery for each row runs once for all of them if that is faster**: `WHERE (SELECT count(*) FROM comments c
+  WHERE c.post_id = p.id) > 5` for 100,000 posts takes 0.23 s and not 1.9. This also holds for EXISTS and NOT EXISTS.
+- **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
+  and no more than one copy of it. A join of 200,000 rows with 20,000 takes a third of the time, `ORDER BY ... LIMIT`
+  without an index two thirds.
+- `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
+  begins with `user_id`. It read and sorted the whole table.
+- `LIKE '%text%'` takes half the time.
+- The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
+- The server keeps up to 64 MB of the memory that a statement has given back, for the next one.
 - **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of
   them: `SELECT * FROM active_users WHERE id = 5`, or a view with GROUP BY for one group. They read the whole table, and
   a view kept all of its rows in memory. A WITH query that one place reads is a subquery now, and `MATERIALIZED` and

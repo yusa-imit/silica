@@ -38,7 +38,7 @@ EXPLAIN (COSTS off) SELECT * FROM posts WHERE user_id = 5 AND n = 2 AND id > 7;
 --> Index Scan using posts_user on posts
 -->   Index Cond: ((user_id = 5) AND (n = 2))
 -->   Filter: (id > 7)
-EXPLAIN (COSTS off) SELECT count(*) FROM users;
+EXPLAIN (COSTS off) SELECT count(name) FROM users;
 --> Aggregate
 -->   ->  Seq Scan on users
 EXPLAIN (COSTS off) SELECT age, count(*) FROM users GROUP BY age;
@@ -131,9 +131,9 @@ EXPLAIN (COSTS off) SELECT * FROM generate_series(1, 3) g WHERE g > 1;
 EXPLAIN (COSTS off) SELECT generate_series(1, 3);
 --> ProjectSet
 -->   ->  Result
-EXPLAIN (COSTS off) SELECT age FROM users UNION SELECT n FROM posts;
+EXPLAIN (COSTS off) SELECT name FROM users UNION SELECT title FROM posts;
 --> HashAggregate
--->   Group Key: users.age
+-->   Group Key: users.name
 -->   ->  Append
 -->         ->  Seq Scan on users
 -->         ->  Seq Scan on posts
@@ -153,7 +153,7 @@ EXPLAIN (COSTS off) INSERT INTO users (id) VALUES (100000);
 EXPLAIN (COSTS off) INSERT INTO users (id) VALUES (100000), (100001);
 --> Insert on users
 -->   ->  Values Scan on "*VALUES*"
-EXPLAIN (COSTS off) INSERT INTO users (id) SELECT id + 100000 FROM posts;
+EXPLAIN (COSTS off) INSERT INTO users (id, name) SELECT id + 100000, title FROM posts;
 --> Insert on users
 -->   ->  Seq Scan on posts
 EXPLAIN (COSTS off) INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
@@ -329,7 +329,7 @@ EXPLAIN (COSTS off) INSERT INTO posts SELECT id, id, email, 5 FROM users WHERE i
 --> Insert on posts
 -->   ->  Index Scan using users_pkey on users
 -->         Index Cond: (id = 5)
-EXPLAIN (COSTS off) UPDATE users SET age = (SELECT max(n) FROM posts) WHERE id = 5;
+EXPLAIN (COSTS off) UPDATE users SET name = (SELECT max(title) FROM posts) WHERE id = 5;
 --> Update on users
 -->   InitPlan 1 (returns $0)
 -->     ->  Aggregate

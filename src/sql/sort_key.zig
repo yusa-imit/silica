@@ -52,15 +52,33 @@ pub const Evaluator = struct {
         row: *const Row,
     ) Error![]const Value {
         glance.forget(self.gpa);
-        const values = glance.values[0..exprs.len];
-        const are_lent = glance.are_lent[0..exprs.len];
-        for (values, are_lent, exprs) |*value, *is_lent, expr| {
-            const lent = executor.lentValue(row, expr);
-            value.* = lent orelse try self.eval(expr, row);
-            is_lent.* = lent != null;
-            glance.count += 1;
-        }
-        return values;
+        for (exprs) |expr| try self.lookAt(glance, expr, row);
+        return glance.values[0..exprs.len];
+    }
+
+    /// The same for the items of ORDER BY.
+    pub fn lookAtKeys(
+        self: Evaluator,
+        glance: *Glance,
+        items: []const ast.OrderByItem,
+        row: *const Row,
+    ) Error![]const Value {
+        glance.forget(self.gpa);
+        for (items) |item| try self.lookAt(glance, item.expr, row);
+        return glance.values[0..items.len];
+    }
+
+    /// Puts the value of one more expression into `glance`.
+    pub fn lookAt(
+        self: Evaluator,
+        glance: *Glance,
+        expr: *const ast.Expr,
+        row: *const Row,
+    ) Error!void {
+        if (executor.lentValue(row, expr)) |value| return glance.addLent(value);
+        glance.values[glance.count] = try self.eval(expr, row);
+        glance.are_lent[glance.count] = false;
+        glance.count += 1;
     }
 
     /// The values of the items of ORDER BY. The caller frees the result with `freeValues`.
@@ -94,6 +112,26 @@ pub const Glance = struct {
     values: []Value,
     are_lent: []bool,
     count: usize = 0,
+
+    /// For rows with so many values.
+    pub fn init(gpa: Allocator, count: usize) Allocator.Error!Glance {
+        const values = try gpa.alloc(Value, count);
+        errdefer gpa.free(values);
+        return .{ .values = values, .are_lent = try gpa.alloc(bool, count) };
+    }
+
+    pub fn deinit(self: *Glance, gpa: Allocator) void {
+        self.forget(gpa);
+        gpa.free(self.values);
+        gpa.free(self.are_lent);
+    }
+
+    /// Adds a value of the row.
+    pub fn addLent(self: *Glance, value: Value) void {
+        self.values[self.count] = value;
+        self.are_lent[self.count] = true;
+        self.count += 1;
+    }
 
     /// Frees what does not belong to the row.
     pub fn forget(self: *Glance, gpa: Allocator) void {

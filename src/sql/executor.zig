@@ -52,6 +52,10 @@ const rewrite = @import("rewrite.zig");
 const RowNames = @import("row_names.zig").RowNames;
 const SharedNames = @import("row_names.zig").SharedNames;
 const join_key = @import("join_key.zig");
+const row_store = @import("row_store.zig");
+const KeptRow = row_store.KeptRow;
+const RowStore = row_store.RowStore;
+const RowTable = @import("row_table.zig").RowTable;
 const json = @import("json.zig");
 const json_part = @import("json_part.zig");
 const letters = @import("../util/letters.zig");
@@ -76,7 +80,7 @@ const pages_mod = @import("../storage/pages.zig");
 const Pages = pages_mod.Pages;
 const TestPages = pages_mod.TestPages;
 const gin_index_mod = @import("../storage/gin_index.zig");
-const index_entry_mod = @import("index_entry.zig");
+const index_row = @import("index_row.zig");
 const table_index = @import("table_index.zig");
 const time_zone = @import("time_zone.zig");
 const value_key = @import("value_key.zig");
@@ -539,7 +543,7 @@ pub const Row = struct {
         return if (width == null) self.values[0] else .{ .record = .{ .values = self.values } };
     }
 
-    /// Create a deep copy of this row.
+    /// A row with own values, which reads the same rows around it.
     pub fn clone(self: *const Row, allocator: Allocator) !Row {
         const cols = if (self.names) |names|
             names.hold().list
@@ -561,6 +565,10 @@ pub const Row = struct {
             .names = self.names,
             .values = vals,
             .allocator = allocator,
+            .outer = self.outer,
+            .common = self.common,
+            .results = self.results,
+            .is_read = self.is_read,
         };
     }
 };
@@ -1459,6 +1467,8 @@ pub const Operand = struct {
     expr: ?*const ast.Expr = null,
     /// Whether the value is a row of a query that `IN` compares with `(a, b)`.
     is_query_row: bool = false,
+    /// Whether the value belongs to the row or to the statement, see `lentValue`.
+    is_lent: bool = false,
 
     /// A text that stands in the statement has no type of its own. It takes the type of the value
     /// that it is compared with: `id = '7'` compares numbers.
@@ -2170,10 +2180,12 @@ noinline fn evalLike(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Truth {
-    const value = try evalExpr(io, gpa, like.expr, row, catalog);
-    defer value.free(gpa);
-    const pattern = try evalExpr(io, gpa, like.pattern, row, catalog);
-    defer pattern.free(gpa);
+    const lent = lentValue(row, like.expr);
+    const value = lent orelse try evalExpr(io, gpa, like.expr, row, catalog);
+    defer if (lent == null) value.free(gpa);
+    const lent_pattern = lentValue(row, like.pattern);
+    const pattern = lent_pattern orelse try evalExpr(io, gpa, like.pattern, row, catalog);
+    defer if (lent_pattern == null) pattern.free(gpa);
     if (value == .null_value or pattern == .null_value) return null;
     const text, const wanted = .{ value.plain(), pattern.plain() };
     if (text != .text or wanted != .text) return EvalError.TypeError;
@@ -2266,6 +2278,14 @@ pub fn lentValue(row: *const Row, expr: *const ast.Expr) ?Value {
         .string_literal => |text| .{ .text = text },
         else => null,
     };
+}
+
+/// Where a row has the value of an expression that is only the name of a column. Null for any other
+/// expression, and for a column of a row around this one.
+pub fn columnPlace(row: *const Row, expr: *const ast.Expr) ?usize {
+    var bare = expr;
+    while (bare.* == .paren) bare = bare.paren;
+    return if (bare.* == .column_ref) row.placeOf(bare.column_ref) else null;
 }
 
 /// `array[1]`, `array[1][2]` or `array[2:3]`.
@@ -2604,19 +2624,50 @@ fn evalNamed(
     catalog: ?*Catalog,
 ) EvalError!Value {
     if (args.len < named.required) return EvalError.TypeError;
+    // SAFETY: `ArgumentRoom` says how many of them there are.
+    var room: ArgumentRoom = undefined;
+    if (args.len <= ArgumentRoom.count) {
+        const operands, const values = .{ room.operands[0..args.len], room.values[0..args.len] };
+        return callNamed(io, gpa, name, named, args, row, catalog, operands, values);
+    }
     const operands = try gpa.alloc(Operand, args.len);
     defer gpa.free(operands);
+    const values = try gpa.alloc(Value, args.len);
+    defer gpa.free(values);
+    return callNamed(io, gpa, name, named, args, row, catalog, operands, values);
+}
+
+/// Has the arguments of most calls, which come once for each row.
+const ArgumentRoom = struct {
+    operands: [count]Operand,
+    values: [count]Value,
+
+    const count = 4;
+};
+
+/// `operands` and `values` are the room for the arguments.
+fn callNamed(
+    io: Io,
+    gpa: Allocator,
+    name: []const u8,
+    named: Function,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+    operands: []Operand,
+    values: []Value,
+) EvalError!Value {
     var count: usize = 0;
-    defer for (operands[0..count]) |operand| operand.value.free(gpa);
+    defer for (operands[0..count]) |operand| if (!operand.is_lent) operand.value.free(gpa);
     for (operands, args) |*operand, arg| {
-        operand.* = .{ .value = try evalExpr(io, gpa, arg, row, catalog), .expr = arg };
+        const lent = lentValue(row, arg);
+        const value = lent orelse try evalExpr(io, gpa, arg, row, catalog);
+        operand.* = .{ .value = value, .expr = arg, .is_lent = lent != null };
         count += 1;
     }
     const function = if (named.others.len == 0) named else formFor(named, operands);
     if (args.len < function.required) return EvalError.TypeError;
     const element = elementTypeOf(function, operands);
-    const values = try gpa.alloc(Value, args.len);
-    defer gpa.free(values);
     var has_null = false;
     for (values, operands, 0..) |*value, *operand, i| {
         const argument = function.argument(i) orelse return EvalError.TypeError;
@@ -2630,8 +2681,9 @@ fn evalNamed(
                 argument.typeOfValue(cast.typeOf(operand.value));
             if (target) |wanted| {
                 const typed = try cast.cast(gpa, operand.value, wanted, .assignment);
-                operand.value.free(gpa);
+                if (!operand.is_lent) operand.value.free(gpa);
                 operand.value = typed;
+                operand.is_lent = false;
             }
             if (!argument.takes(cast.typeOf(operand.value))) {
                 const err: EvalError = EvalError.TypeError;
@@ -3477,6 +3529,13 @@ pub const IndexScanOp = struct {
     /// The number of the table if the last of `col_names` are the hidden columns.
     hidden_table: ?u32 = null,
     reader: stored_row.Reader = .{},
+    /// Where the entries have all columns that the query reads, or null if they do not.
+    source: ?index_row.Source = null,
+    /// Counts the rows that were read from the table.
+    fetch_count: ?*u64 = null,
+    lent: ?LentRow = null,
+    /// The stored row that `lent` needs.
+    held: []const u8 = "",
 
     pub fn init(
         allocator: Allocator,
@@ -3500,41 +3559,75 @@ pub const IndexScanOp = struct {
     }
 
     pub fn next(self: *IndexScanOp) ExecError!?Row {
+        if (self.source != null) {
+            const row = try self.lend() orelse return null;
+            return try row.clone(self.allocator);
+        }
         // There can be more rows behind one that is not visible.
-        while (try self.nextKey()) |key| {
-            try interrupt.goOn();
-            if (try self.rowOf(&key)) |row| return row;
+        while (try self.nextEntry()) |entry| {
+            const key = table_index.rowKeyOf(entry.key);
+            const data = try self.find(&key) orelse continue;
+            defer self.allocator.free(data);
+            const stored = stored_row.split(data);
+            return try readStored(
+                self.allocator,
+                stored.values,
+                self.col_names,
+                self.col_defaults,
+                self.needed,
+                hiddenValues(self.hidden_table, &key, stored.header),
+                &self.shared_names,
+            );
         }
         return null;
     }
 
-    fn nextKey(self: *IndexScanOp) ExecError!?table_index.RowKey {
-        return self.entries.next() catch |err| switch (err) {
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *IndexScanOp) ExecError!?Row {
+        const names = try self.shared_names.of(self.allocator, self.col_names);
+        defer names.release(); // `shared_names` keeps them.
+        if (self.lent == null) self.lent = .init(self.allocator);
+        const lent = &self.lent.?;
+        while (try self.nextEntry()) |entry| {
+            if (self.source) |*source| {
+                if (!try source.shows(self.reader, entry)) continue;
+                if (try lent.readEntry(source, entry, names)) |row| return row;
+            }
+            const key = table_index.rowKeyOf(entry.key);
+            const data = try self.find(&key) orelse continue;
+            self.allocator.free(self.held);
+            self.held = data;
+            const stored = stored_row.split(data);
+            const hidden = hiddenValues(self.hidden_table, &key, stored.header);
+            return try lent.read(stored.values, names, self.col_defaults, self.needed, hidden);
+        }
+        return null;
+    }
+
+    fn nextEntry(self: *IndexScanOp) ExecError!?Cursor.LentEntry {
+        try interrupt.goOn();
+        return self.entries.nextEntry() catch |err| switch (err) {
             error.OutOfMemory => ExecError.OutOfMemory,
             else => ExecError.StorageError,
         };
     }
 
-    /// The row with a key, or null if the statement cannot see it.
-    fn rowOf(self: *IndexScanOp, key: []const u8) ExecError!?Row {
+    /// The stored row with a key, or null if the statement cannot see it. The caller owns it.
+    fn find(self: *IndexScanOp, key: []const u8) ExecError!?[]const u8 {
+        if (self.fetch_count) |count| count.* += 1;
         var tree = BTree.init(self.pages, self.data_root_page_id);
         const found = tree.get(self.allocator, key) catch return ExecError.StorageError;
         const data = found orelse return null;
-        defer self.allocator.free(data);
-        const stored = stored_row.split(data);
-        if (!self.reader.sees(stored.header)) return null;
-        return try readStored(
-            self.allocator,
-            stored.values,
-            self.col_names,
-            self.col_defaults,
-            self.needed,
-            hiddenValues(self.hidden_table, key, stored.header),
-            &self.shared_names,
-        );
+        if (self.reader.sees(stored_row.split(data).header)) return data;
+        self.allocator.free(data);
+        return null;
     }
 
     pub fn close(self: *IndexScanOp) void {
+        self.allocator.free(self.held);
+        self.held = "";
+        if (self.lent) |*lent| lent.deinit();
+        self.lent = null;
         self.shared_names.close();
         self.entries.deinit();
     }
@@ -3791,108 +3884,6 @@ pub const BitmapHeapScanOp = struct {
     }
 };
 
-/// Index-only scan: cursors over a covering (INCLUDE) secondary index B+Tree
-/// directly, decoding each leaf via `index_entry.decodeIndexEntry` instead of
-/// fetching from the data B+Tree. Modeled on `ScanOp` but iterating the index
-/// tree — used for full/ordered scans where the WHERE clause (if any) doesn't
-/// narrow to a single equality lookup (that case is `IndexScanOp`).
-pub const IndexOnlyScanOp = struct {
-    allocator: Allocator,
-    tree: BTree,
-    cursor: ?Cursor = null,
-    /// Column names in the exact order they were encoded into the covering
-    /// entries (index key column first, then INCLUDE columns).
-    covering_columns: []const []const u8,
-    /// Requested output columns, a subset/reordering of `covering_columns`.
-    col_names: []const []const u8,
-    shared_names: SharedNames = .{},
-    opened: bool = false,
-    reader: stored_row.Reader = .{},
-
-    pub fn init(
-        allocator: Allocator,
-        pages: *Pages,
-        index_root_page_id: u32,
-        covering_columns: []const []const u8,
-        col_names: []const []const u8,
-    ) IndexOnlyScanOp {
-        return .{
-            .allocator = allocator,
-            .tree = BTree.init(pages, index_root_page_id),
-            .covering_columns = covering_columns,
-            .col_names = col_names,
-        };
-    }
-
-    /// Must be called after the IndexOnlyScanOp is at its final heap location.
-    pub fn initCursor(self: *IndexOnlyScanOp) void {
-        self.cursor = Cursor.init(self.allocator, &self.tree);
-    }
-
-    pub fn open(self: *IndexOnlyScanOp) ExecError!void {
-        if (self.cursor == null) self.initCursor();
-        self.cursor.?.seekFirst() catch return ExecError.StorageError;
-        self.opened = true;
-    }
-
-    /// The values of an entry are those of `covering_columns`, in the same order.
-    fn buildCoveringRow(self: *IndexOnlyScanOp, entry_values: []const Value) ExecError!Row {
-        const out_values = try self.allocator.alloc(Value, self.col_names.len);
-        var out_i: usize = 0;
-        errdefer {
-            for (out_values[0..out_i]) |v| v.free(self.allocator);
-            self.allocator.free(out_values);
-        }
-        while (out_i < out_values.len) : (out_i += 1) {
-            const i = for (self.covering_columns, 0..) |column, i| {
-                if (std.mem.eql(u8, column, self.col_names[out_i])) break i;
-            } else return ExecError.ColumnNotFound;
-            if (i >= entry_values.len) return ExecError.InvalidRowData;
-            out_values[out_i] = try entry_values[i].dupe(self.allocator);
-        }
-        const names = try self.shared_names.of(self.allocator, self.col_names);
-        return .{
-            .columns = names.list,
-            .names = names,
-            .values = out_values,
-            .allocator = self.allocator,
-        };
-    }
-
-    pub fn next(self: *IndexOnlyScanOp) ExecError!?Row {
-        if (!self.opened) try self.open();
-
-        while (true) {
-            try interrupt.goOn();
-            const found = self.cursor.?.read() catch return ExecError.StorageError;
-            const entry = found orelse return null;
-            const decoded = index_entry_mod.decodeIndexEntry(self.allocator, entry.value) catch
-                return ExecError.InvalidRowData;
-            defer self.allocator.free(decoded.row_key);
-            defer {
-                for (decoded.values) |v| v.free(self.allocator);
-                self.allocator.free(decoded.values);
-            }
-
-            if (!self.reader.sees(decoded.header)) continue;
-            return try self.buildCoveringRow(decoded.values);
-        }
-    }
-
-    pub fn close(self: *IndexOnlyScanOp) void {
-        self.shared_names.close();
-        if (self.cursor) |*c| c.deinit();
-    }
-
-    pub fn columns(self: *IndexOnlyScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
-        return gpa.dupe([]const u8, self.col_names);
-    }
-
-    pub fn iterator(self: *IndexOnlyScanOp) RowIterator {
-        return RowIterator.from(self);
-    }
-};
-
 /// The rows of a table that its GIN indexes have found, or that a condition on `ctid` names.
 pub const GinIndexScanOp = struct {
     allocator: Allocator,
@@ -4045,6 +4036,9 @@ pub const ProjectOp = struct {
     catalog: ?*Catalog,
     /// The names of the result, once the first row is there.
     shared_names: SharedNames = .{},
+    /// The last row that `lend` has got, and the values that it has made of it.
+    input_row: ?Row = null,
+    glance: ?sort_key.Glance = null,
 
     pub fn init(
         io: Io,
@@ -4067,8 +4061,7 @@ pub const ProjectOp = struct {
         defer row.deinit();
 
         const gpa = self.allocator;
-        const names = self.shared_names.next() orelse
-            try self.shared_names.start(gpa, try self.namesOf(gpa, row.columns));
+        const names = try self.sharedNames(&row);
         errdefer names.release();
         const values = try gpa.alloc(Value, names.list.len);
         var count: usize = 0;
@@ -4076,23 +4069,70 @@ pub const ProjectOp = struct {
             for (values[0..count]) |value| value.free(gpa);
             gpa.free(values);
         }
-
         for (self.columns) |column| {
-            const star = starOf(column.expr) orelse {
-                const expr = column.value orelse column.expr;
-                values[count] = try evalExpr(self.io, gpa, expr, &row, self.catalog);
-                count += 1;
+            if (starOf(column.expr)) |star| {
+                for (row.columns, 0..) |name, i| {
+                    if (!star.takes(name)) continue;
+                    values[count] = try valueAt(&row, i).dupe(gpa);
+                    count += 1;
+                }
                 continue;
-            };
-            for (row.columns, 0..) |name, i| {
-                if (!star.takes(name)) continue;
-                const value = if (i < row.values.len) row.values[i] else .null_value;
-                values[count] = try value.dupe(gpa);
-                count += 1;
             }
+            const expr = column.value orelse column.expr;
+            values[count] = try evalExpr(self.io, gpa, expr, &row, self.catalog);
+            count += 1;
         }
         std.debug.assert(count == values.len);
         return .{ .columns = names.list, .names = names, .values = values, .allocator = gpa };
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *ProjectOp) ExecError!?Row {
+        const gpa = self.allocator;
+        self.forgetInput();
+        self.input_row = try self.input.lend() orelse return null;
+        const row = &self.input_row.?;
+        const names = try self.sharedNames(row);
+        defer names.release(); // `shared_names` keeps them.
+        if (self.glance == null) self.glance = try .init(gpa, names.list.len);
+        const glance = &self.glance.?;
+        const evaluator: sort_key.Evaluator =
+            .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
+        for (self.columns) |column| {
+            const star = starOf(column.expr) orelse {
+                try evaluator.lookAt(glance, column.value orelse column.expr, row);
+                continue;
+            };
+            for (row.columns, 0..) |name, i| {
+                if (star.takes(name)) glance.addLent(valueAt(row, i));
+            }
+        }
+        std.debug.assert(glance.count == names.list.len);
+        return .{
+            .columns = names.list,
+            .names = names,
+            .values = glance.values,
+            .allocator = gpa,
+            .is_lent = true,
+        };
+    }
+
+    /// Nobody has the last row of `lend` any more.
+    fn forgetInput(self: *ProjectOp) void {
+        if (self.glance) |*glance| glance.forget(self.allocator);
+        if (self.input_row) |*row| row.deinit();
+        self.input_row = null;
+    }
+
+    fn sharedNames(self: *ProjectOp, row: *const Row) Allocator.Error!*RowNames {
+        const gpa = self.allocator;
+        return self.shared_names.next() orelse
+            try self.shared_names.start(gpa, try self.namesOf(gpa, row.columns));
+    }
+
+    /// A row from before ALTER TABLE ADD COLUMN is shorter.
+    fn valueAt(row: *const Row, place: usize) Value {
+        return if (place < row.values.len) row.values[place] else .null_value;
     }
 
     /// `*` or `t.*` in a SELECT list.
@@ -4129,6 +4169,8 @@ pub const ProjectOp = struct {
     }
 
     pub fn close(self: *ProjectOp) void {
+        self.forgetInput();
+        if (self.glance) |*glance| glance.deinit(self.allocator);
         self.input.close();
         self.shared_names.close();
     }
@@ -4145,6 +4187,7 @@ pub const ProjectOp = struct {
             .ptr = self,
             .vtable = &.{
                 .next = @ptrCast(&ProjectOp.next),
+                .lend = @ptrCast(&ProjectOp.lend),
                 .close = @ptrCast(&ProjectOp.close),
                 .columns = @ptrCast(&ProjectOp.outputColumns),
             },
@@ -4207,6 +4250,20 @@ pub const SubqueryOp = struct {
         return row;
     }
 
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *SubqueryOp) ExecError!?Row {
+        const list = try self.ensureNames();
+        var row = try self.input.lend() orelse return null;
+        errdefer row.deinit();
+        const names = try self.shared_names.of(self.allocator, list);
+        if (row.is_lent) {
+            defer names.release(); // `shared_names` keeps them.
+            row.columns = names.list;
+            row.names = names;
+        } else row.rename(names);
+        return row;
+    }
+
     pub fn close(self: *SubqueryOp) void {
         self.shared_names.close();
         self.input.close();
@@ -4233,6 +4290,13 @@ pub const OuterRowOp = struct {
 
     pub fn next(self: *OuterRowOp) ExecError!?Row {
         var row = try self.input.next() orelse return null;
+        row.outer = self.outer;
+        return row;
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *OuterRowOp) ExecError!?Row {
+        var row = try self.input.lend() orelse return null;
         row.outer = self.outer;
         return row;
     }
@@ -4286,30 +4350,34 @@ pub const LimitOp = struct {
     }
 
     pub fn next(self: *LimitOp) ExecError!?Row {
-        // Skip offset rows
-        while (self.skipped < self.offset_count) {
-            var row = try self.input.next() orelse return null;
+        return self.read(RowIterator.next);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *LimitOp) ExecError!?Row {
+        return self.read(RowIterator.lend);
+    }
+
+    fn read(
+        self: *LimitOp,
+        comptime nextOf: fn (RowIterator) ExecError!?Row,
+    ) ExecError!?Row {
+        while (self.skipped < self.offset_count) : (self.skipped += 1) {
+            var row = try self.input.lend() orelse return null;
             row.deinit();
-            self.skipped += 1;
         }
-
-        // Check limit
-        if (self.limit_count) |lim| {
-            if (self.returned >= lim) {
-                if (!self.with_ties or self.tie_key == null) return null;
-                // WITH TIES mode: continue returning rows that match the boundary ORDER BY key
-                var row = try self.input.next() orelse return null;
-                errdefer row.deinit();
-                const key = try self.evaluator().evalKeys(self.order_by, &row);
-                defer sort_key.freeValues(self.allocator, key);
-                if (sort_key.equalAll(key, self.tie_key.?)) return row;
-                row.deinit();
-                return null;
-            }
-        }
-
-        var row = try self.input.next() orelse return null;
+        const is_full = if (self.limit_count) |count| self.returned >= count else false;
+        if (is_full and (!self.with_ties or self.tie_key == null)) return null;
+        var row = try nextOf(self.input) orelse return null;
         errdefer row.deinit();
+        if (is_full) {
+            // With WITH TIES, the rows that are equal to the last one come too.
+            const key = try self.evaluator().evalKeys(self.order_by, &row);
+            defer sort_key.freeValues(self.allocator, key);
+            if (sort_key.equalAll(key, self.tie_key.?)) return row;
+            row.deinit();
+            return null;
+        }
         self.returned += 1;
         if (self.with_ties and self.returned == self.limit_count) {
             std.debug.assert(self.tie_key == null);
@@ -4338,7 +4406,6 @@ pub const LimitOp = struct {
 
 // ── Sort Operator ─────────────────────────
 
-/// In-memory sort. Reads all rows, sorts them, and then gives them.
 /// The first row of each input, which are the rows that `min` and `max` need.
 pub const FirstRowsOp = struct {
     allocator: Allocator,
@@ -4375,6 +4442,7 @@ pub const FirstRowsOp = struct {
     }
 };
 
+/// In-memory sort. Reads all rows, sorts them, and then gives them.
 pub const SortOp = struct {
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -4391,11 +4459,18 @@ pub const SortOp = struct {
     /// The rows that are sorted, those of one group if the input has an order.
     entries: std.ArrayList(Entry) = .empty,
     index: usize = 0,
+    /// The place of the last row of the `row_goal` first ones, once there are so many. No row
+    /// behind it is kept.
+    bound: ?usize = null,
     /// The first row of the next group.
     next_entry: ?Entry = null,
     is_input_read: bool = false,
-    /// With the names of `kept_as`.
-    shared_names: SharedNames = .{},
+    /// The first one has the rows of `entries`, and the second one that of `next_entry`.
+    stores: [2]RowStore,
+    /// What `lend` gives, once there is a row: the values of the input, and those of `kept_as`.
+    result: ?Row = null,
+    /// For each item of `order_by`, its place in the rows of the input if it is a column.
+    key_places: []?usize = &.{},
 
     /// The input has the order of the first items of `order_by`.
     pub const SortedBy = struct {
@@ -4404,18 +4479,13 @@ pub const SortOp = struct {
         whole_max: usize,
     };
 
-    /// A row and its values for `order_by`.
+    /// A row and its values for `order_by`, all in a store.
     const Entry = struct {
-        row: Row,
-        keys: []Value,
+        keys: []const Value,
+        row: KeptRow,
 
         fn lessThan(items: []const ast.OrderByItem, a: Entry, b: Entry) bool {
             return sort_key.compareAll(items, a.keys, b.keys) == .lt;
-        }
-
-        fn deinit(self: *Entry, gpa: Allocator) void {
-            self.row.deinit();
-            sort_key.freeValues(gpa, self.keys);
         }
     };
 
@@ -4430,21 +4500,43 @@ pub const SortOp = struct {
             .allocator = allocator,
             .input = input,
             .order_by = order_by,
+            .stores = @splat(.init(allocator)),
         };
     }
 
-    fn readEntry(self: *SortOp) ExecError!?Entry {
-        const evaluator: sort_key.Evaluator = .{
-            .io = self.io,
-            .gpa = self.allocator,
-            .catalog = self.catalog,
-        };
-        var row = try self.input.next() orelse {
-            self.is_input_read = true;
-            return null;
-        };
-        errdefer row.deinit();
-        return .{ .row = row, .keys = try evaluator.evalKeys(self.order_by, &row) };
+    /// Finds out what the rows of the input look like.
+    fn start(self: *SortOp, row: *const Row) Allocator.Error!void {
+        const gpa = self.allocator;
+        self.key_places = try gpa.alloc(?usize, self.order_by.len);
+        for (self.key_places, self.order_by) |*place, item| place.* = columnPlace(row, item.expr);
+        const list = try self.columnsAfter(gpa, row.columns);
+        errdefer gpa.free(list);
+        const values = try gpa.alloc(Value, list.len);
+        errdefer gpa.free(values);
+        var result = row.*;
+        result.names = try RowNames.create(gpa, list);
+        result.columns = list;
+        result.values = values;
+        result.allocator = gpa;
+        result.is_lent = true;
+        self.result = result;
+    }
+
+    /// Copies a row into one of the stores.
+    fn keep(
+        self: *SortOp,
+        store: *RowStore,
+        values: []const Value,
+        keys: []const Value,
+    ) Allocator.Error!Entry {
+        const row = try store.add(values);
+        const arena = store.arena.allocator();
+        const own_keys = try arena.alloc(Value, keys.len);
+        for (own_keys, keys, self.key_places) |*to, value, key_place| {
+            // The row has a copy of a column already.
+            to.* = if (key_place) |place| row.valueAt(place) else try value.dupe(arena);
+        }
+        return .{ .row = row, .keys = own_keys };
     }
 
     /// Reads the rows that come before all others that are left, and sorts them.
@@ -4453,25 +4545,38 @@ pub const SortOp = struct {
         const gpa = self.allocator;
         self.entries.clearRetainingCapacity();
         self.index = 0;
-        while (self.next_entry orelse try self.readEntry()) |next_entry| {
-            var entry = next_entry;
-            self.next_entry = null;
-            errdefer entry.deinit(gpa);
-            if (self.sorted_by) |sorted_by| {
-                if (self.entries.items.len > 0) {
-                    const first = &self.entries.items[0];
-                    if (!try isOneGroup(gpa, sorted_by, first.keys, entry.keys)) {
-                        self.next_entry = entry;
-                        break;
-                    }
-                } else if (try self.isInPlace(sorted_by, entry.keys)) {
-                    return self.entries.append(gpa, entry);
-                }
-            }
+        self.bound = null;
+        if (self.next_entry) |entry| {
             try self.entries.append(gpa, entry);
-            const goal = self.row_goal orelse continue;
-            if (self.entries.items.len / 2 > goal +| 50) try self.keepFirst(goal);
+            self.next_entry = null;
+            std.mem.swap(RowStore, &self.stores[0], &self.stores[1]);
         }
+        self.stores[1].clear();
+        if (self.entries.items.len > 0 and try self.isInPlace()) return;
+
+        const evaluator: sort_key.Evaluator =
+            .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
+        var glance: sort_key.Glance = try .init(gpa, self.order_by.len);
+        defer glance.deinit(gpa);
+        while (try self.input.lend()) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            defer glance.forget(gpa);
+            if (self.result == null) try self.start(&row);
+            const keys = try evaluator.lookAtKeys(&glance, self.order_by, &row);
+            if (!try self.isOfGroup(keys)) {
+                self.next_entry = try self.keep(&self.stores[1], row.values, keys);
+                break;
+            }
+            if (self.bound) |place| {
+                const last = &self.entries.items[place];
+                if (sort_key.compareAll(self.order_by, keys, last.keys) != .lt) continue;
+            }
+            try self.entries.append(gpa, try self.keep(&self.stores[0], row.values, keys));
+            if (self.entries.items.len == 1 and try self.isInPlace()) return;
+            const goal = self.row_goal orelse continue;
+            if (self.entries.items.len / 2 > goal +| 50) try self.keepFirst(@intCast(goal));
+        } else self.is_input_read = true;
         try self.sortEntries();
     }
 
@@ -4480,16 +4585,30 @@ pub const SortOp = struct {
         try stable_sort.sort(Entry, self.allocator, entries, self.order_by, Entry.lessThan);
     }
 
-    fn keepFirst(self: *SortOp, count: u64) stable_sort.Error!void {
+    fn keepFirst(self: *SortOp, count: usize) stable_sort.Error!void {
+        std.debug.assert(self.next_entry == null);
         try self.sortEntries();
-        const kept: usize = @intCast(count);
-        for (self.entries.items[kept..]) |*entry| entry.deinit(self.allocator);
-        self.entries.shrinkRetainingCapacity(kept);
+        self.entries.shrinkRetainingCapacity(count);
+        // The memory of the others is free only if these are somewhere else.
+        const values = self.result.?.values;
+        const own_values = values[0 .. values.len - self.keptLen()];
+        for (self.entries.items) |*entry| {
+            entry.row.load(own_values);
+            entry.* = try self.keep(&self.stores[1], own_values, entry.keys);
+        }
+        std.mem.swap(RowStore, &self.stores[0], &self.stores[1]);
+        self.stores[1].clear();
+        self.bound = if (count > 0) count - 1 else null;
     }
 
-    /// Whether the order of the input says nothing about which of two rows is first.
-    fn isOneGroup(gpa: Allocator, sorted_by: SortedBy, a: []Value, b: []Value) !bool {
-        for (a[0..sorted_by.item_count], b[0..sorted_by.item_count]) |x, y| {
+    /// Whether the order of the input says nothing about whether a row is before those of the
+    /// group.
+    fn isOfGroup(self: *const SortOp, keys: []const Value) Allocator.Error!bool {
+        const sorted_by = self.sorted_by orelse return true;
+        if (self.entries.items.len == 0) return true;
+        const gpa = self.allocator;
+        const first = self.entries.items[0].keys;
+        for (first[0..sorted_by.item_count], keys[0..sorted_by.item_count]) |x, y| {
             if (x.compare(y) == .eq) continue;
             const x_key = try value_key.ofRow(gpa, &.{x});
             defer gpa.free(x_key);
@@ -4502,10 +4621,11 @@ pub const SortOp = struct {
         return true;
     }
 
-    /// Whether no row behind this one can come before it.
-    fn isInPlace(self: *const SortOp, sorted_by: SortedBy, keys: []const Value) !bool {
+    /// Whether no row that comes behind the first one of the group can be before it.
+    fn isInPlace(self: *const SortOp) Allocator.Error!bool {
+        const sorted_by = self.sorted_by orelse return false;
         if (sorted_by.item_count < self.order_by.len) return false;
-        for (keys) |value| {
+        for (self.entries.items[0].keys) |value| {
             const key = try value_key.ofRow(self.allocator, &.{value});
             defer self.allocator.free(key);
             if (key.len > sorted_by.whole_max) return false;
@@ -4514,16 +4634,27 @@ pub const SortOp = struct {
     }
 
     pub fn next(self: *SortOp) ExecError!?Row {
-        if (self.index >= self.entries.items.len) {
+        const row = try self.lend() orelse return null;
+        return try row.clone(self.allocator);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *SortOp) ExecError!?Row {
+        if (self.index == self.entries.items.len) {
             if (self.is_input_read and self.next_entry == null) return null;
             try self.readGroup();
             if (self.entries.items.len == 0) return null;
         }
         const entry = &self.entries.items[self.index];
-        if (self.keptLen() > 0) try self.keepKeys(entry);
         self.index += 1;
-        sort_key.freeValues(self.allocator, entry.keys);
-        return entry.row;
+        const values = self.result.?.values;
+        var count = values.len - self.keptLen();
+        entry.row.load(values[0..count]);
+        if (count < values.len) for (self.kept_as, entry.keys) |name, value| if (name != null) {
+            values[count] = value;
+            count += 1;
+        };
+        return self.result;
     }
 
     fn keptLen(self: *const SortOp) usize {
@@ -4532,39 +4663,15 @@ pub const SortOp = struct {
         return len;
     }
 
-    /// Move the values that a later clause reads from the keys to the row.
-    fn keepKeys(self: *SortOp, entry: *Entry) Allocator.Error!void {
-        const row = &entry.row;
-        const own_len = row.columns.len;
-        std.debug.assert(row.values.len <= own_len);
-        const names = self.shared_names.next() orelse try self.shared_names.start(
-            self.allocator,
-            try self.columnsAfter(self.allocator, row.columns),
-        );
-        errdefer names.release();
-        const values = try self.allocator.alloc(Value, names.list.len);
-        @memcpy(values[0..row.values.len], row.values);
-        // A row from before ALTER TABLE ADD COLUMN is shorter.
-        @memset(values[row.values.len..own_len], .null_value);
-        var count = own_len;
-        for (self.kept_as, entry.keys) |name, *key| {
-            if (name == null) continue;
-            values[count] = key.*;
-            key.* = .null_value;
-            count += 1;
-        }
-        std.debug.assert(count == values.len);
-        row.rename(names);
-        row.allocator.free(row.values);
-        row.values = values;
-        row.allocator = self.allocator;
-    }
-
     pub fn close(self: *SortOp) void {
-        for (self.entries.items[self.index..]) |*entry| entry.deinit(self.allocator);
-        if (self.next_entry) |*entry| entry.deinit(self.allocator);
-        self.entries.deinit(self.allocator);
-        self.shared_names.close();
+        const gpa = self.allocator;
+        self.entries.deinit(gpa);
+        for (&self.stores) |*store| store.deinit();
+        gpa.free(self.key_places);
+        if (self.result) |*row| {
+            row.names.?.release();
+            gpa.free(row.values);
+        }
         self.input.close();
     }
 
@@ -5312,37 +5419,60 @@ pub const JoinOp = struct {
     shared_names: SharedNames = .{},
     left_width: usize = 0,
     right_width: usize = 0,
-    /// The values of the pair that is compared, or of one side of it. The rows own them.
+    /// The values of the pair that is compared, or of one side of it. The rows own them. A row of
+    /// the result is here up to the next one.
     pair: []Value = &.{},
 
     /// The rows of this side are all in memory, as `held_rows`. Those of the other one come one
     /// after the other.
     held: Side = .right,
-    held_rows: std.ArrayListUnmanaged(Row) = .empty,
+    held_rows: KeptRows,
     /// Which of `held_rows` have a match, if one without a match is in the result.
     held_matched: std.DynamicBitSetUnmanaged = .{},
     keys: std.ArrayList(join_key.Key) = .empty,
     /// Whether the ON condition says only that the columns of `keys` are equal.
     has_all: bool = false,
-    /// Whether `buckets` has all of `held_rows`. If not, each one is compared.
-    has_buckets: bool = false,
+    /// Whether `table` has all of `held_rows`. If not, each one is compared.
+    has_table: bool = false,
     /// The places in `held_rows` by the hash of the key.
-    buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(usize)) = .empty,
+    table: RowTable = .{},
 
     /// Rows of the other side that have been read already, or those that `held_rows` were found
-    /// for. Those before `next_in_batch` are gone.
-    batch: std.ArrayListUnmanaged(Row) = .empty,
+    /// for.
+    batch: KeptRows,
     next_in_batch: usize = 0,
     batch_size: usize = 32,
 
-    /// The row of the other side.
-    row: ?Row = null,
+    /// Whether there is a row of the other side in the pair, which can have more matches.
+    has_row: bool = false,
+    /// That row, if the operator below has it.
+    lent_row: ?Row = null,
     is_matched: bool = false,
-    /// The held rows to compare `row` with. Null means all of them.
-    candidates: ?[]const usize = null,
-    next_candidate: usize = 0,
+    /// Whether the row is compared only with the held rows that `table` has for it.
+    has_hash: bool = false,
+    /// The next held row to compare it with.
+    next_candidate: ?usize = null,
     /// The next held row to look at when the other side is at its end.
     next_unmatched: usize = 0,
+
+    const KeptRows = struct {
+        rows: std.ArrayList(KeptRow) = .empty,
+        store: RowStore,
+
+        fn deinit(self: *KeptRows, gpa: Allocator) void {
+            self.rows.deinit(gpa);
+            self.store.deinit();
+        }
+
+        fn clear(self: *KeptRows) void {
+            self.rows.clearRetainingCapacity();
+            self.store.clear();
+        }
+
+        fn add(self: *KeptRows, gpa: Allocator, row: *const Row) Allocator.Error!void {
+            try self.rows.append(gpa, try self.store.add(row.values));
+        }
+    };
 
     pub fn init(
         io: Io,
@@ -5360,6 +5490,8 @@ pub const JoinOp = struct {
             .join_type = join_type,
             .on_condition = on_condition,
             .arena = .init(allocator),
+            .held_rows = .{ .store = .init(allocator) },
+            .batch = .{ .store = .init(allocator) },
         };
     }
 
@@ -5377,31 +5509,59 @@ pub const JoinOp = struct {
     }
 
     pub fn next(self: *JoinOp) ExecError!?Row {
+        const row = try self.lend() orelse return null;
+        return try row.clone(self.allocator);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *JoinOp) ExecError!?Row {
+        if (!try self.advance()) return null;
+        const names = try self.shared_names.of(self.allocator, self.names);
+        defer names.release(); // `shared_names` keeps them.
+        return .{
+            .columns = names.list,
+            .names = names,
+            .values = self.pair,
+            .allocator = self.allocator,
+            .is_lent = true,
+        };
+    }
+
+    /// Puts the next row of the result into `pair`. False if there are no more.
+    fn advance(self: *JoinOp) ExecError!bool {
         if (!self.is_started) try self.start();
-        while (self.row != null or try self.readRow()) {
+        while (self.has_row or try self.readRow()) {
             while (self.nextHeld()) |index| {
                 try interrupt.goOn();
                 if (!try self.isMatch(index)) continue;
                 self.is_matched = true;
                 if (self.keeps(self.held)) self.held_matched.set(index);
-                return try self.result(&self.row.?, &self.held_rows.items[index]);
+                return true;
             }
-            var row = self.row.?;
-            self.row = null;
-            defer row.deinit();
             if (!self.is_matched and self.keeps(self.held.other())) {
-                return try self.result(&row, null);
+                self.is_matched = true;
+                @memset(self.sideOf(self.held), .null_value);
+                return true;
             }
+            self.forgetRow();
         }
-        if (!self.keeps(self.held)) return null;
-        while (self.next_unmatched < self.held_rows.items.len) {
+        if (!self.keeps(self.held)) return false;
+        while (self.next_unmatched < self.held_rows.rows.items.len) {
             const index = self.next_unmatched;
             self.next_unmatched += 1;
-            if (!self.held_matched.isSet(index)) {
-                return try self.result(null, &self.held_rows.items[index]);
-            }
+            if (self.held_matched.isSet(index)) continue;
+            @memset(self.sideOf(self.held.other()), .null_value);
+            self.held_rows.rows.items[index].load(self.sideOf(self.held));
+            return true;
         }
-        return null;
+        return false;
+    }
+
+    /// Nobody reads the row of the other side any more.
+    fn forgetRow(self: *JoinOp) void {
+        if (self.lent_row) |*row| row.deinit();
+        self.lent_row = null;
+        self.has_row = false;
     }
 
     /// Whether a row of this side without a match is in the result, with NULLs.
@@ -5438,7 +5598,7 @@ pub const JoinOp = struct {
         if (self.finder) |finder| if (finder.side == .left) {
             // Whether these are few enough to look for the others.
             if (try self.readUpTo(batch_max + 1, .right, &self.held_rows)) {
-                if (try self.find(self.held_rows.items)) |rows| {
+                if (try self.find(self.held_rows.rows.items)) |rows| {
                     self.named_left = self.left;
                     self.left = rows;
                 }
@@ -5452,7 +5612,7 @@ pub const JoinOp = struct {
 
     /// The rows of the other side that can have a match in these, or null if the whole side has to
     /// be read.
-    fn find(self: *JoinOp, rows: []const Row) ExecError!?RowIterator {
+    fn find(self: *JoinOp, rows: []const KeptRow) ExecError!?RowIterator {
         const finder = self.finder.?;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
@@ -5462,7 +5622,7 @@ pub const JoinOp = struct {
             const values = try arena.alloc(Value, rows.len);
             const other = finder.side.other();
             for (values, rows) |*value, *row| {
-                self.setSide(other, row.values);
+                row.load(self.sideOf(other));
                 value.* = try self.valueOf(arena, key.at(other)) orelse return null;
             }
             const name = self.names[key.at(finder.side).column];
@@ -5498,46 +5658,32 @@ pub const JoinOp = struct {
     /// reading both of them until one ends. There can be rows of both already.
     fn hold(self: *JoinOp) ExecError!void {
         std.debug.assert(self.next_in_batch == 0);
-        var count_max: usize = @max(batch_max, self.batch.items.len);
+        var count_max: usize = @max(batch_max, self.batch.rows.items.len);
         while (!try self.readUpTo(count_max, .right, &self.held_rows)) {
             if (!self.has_order and try self.readUpTo(count_max, .left, &self.batch)) {
-                std.mem.swap(std.ArrayListUnmanaged(Row), &self.batch, &self.held_rows);
+                std.mem.swap(KeptRows, &self.batch, &self.held_rows);
                 self.held = .left;
                 break;
             }
             count_max *= 2;
         }
         if (self.keeps(self.held)) {
-            const count = self.held_rows.items.len;
+            const count = self.held_rows.rows.items.len;
             self.held_matched = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, count);
         }
         try self.hashHeld();
     }
 
     /// Whether the side has no more rows. `rows` has all that it has given then.
-    fn readUpTo(
-        self: *JoinOp,
-        count_max: usize,
-        side: Side,
-        rows: *std.ArrayListUnmanaged(Row),
-    ) ExecError!bool {
-        while (rows.items.len < count_max) {
-            var row = try self.nextOf(side) orelse break;
-            errdefer row.deinit();
-            try rows.append(self.allocator, row);
+    fn readUpTo(self: *JoinOp, count_max: usize, side: Side, kept: *KeptRows) ExecError!bool {
+        while (kept.rows.items.len < count_max) {
+            var row = try self.lendOf(side) orelse break;
+            defer row.deinit();
+            try kept.add(self.allocator, &row);
         }
         return self.ended.contains(side);
     }
 
-    fn nextOf(self: *JoinOp, side: Side) ExecError!?Row {
-        if (self.ended.contains(side)) return null;
-        const source = if (side == .left) self.left else self.right;
-        const row = try source.next();
-        if (row == null) self.ended.insert(side);
-        return row;
-    }
-
-    /// The same for a row that is gone before the next one comes.
     fn lendOf(self: *JoinOp, side: Side) ExecError!?Row {
         if (self.ended.contains(side)) return null;
         const source = if (side == .left) self.left else self.right;
@@ -5549,20 +5695,19 @@ pub const JoinOp = struct {
     /// Reads the next rows of the left side, and those of the right side that they can match.
     /// False if there are no more.
     fn readBatch(self: *JoinOp) ExecError!bool {
-        std.debug.assert(self.next_in_batch == self.batch.items.len);
-        self.batch.clearRetainingCapacity();
+        std.debug.assert(self.next_in_batch == self.batch.rows.items.len);
+        self.batch.clear();
         self.next_in_batch = 0;
-        for (self.held_rows.items) |*row| row.deinit();
-        self.held_rows.clearRetainingCapacity();
+        self.held_rows.clear();
         _ = try self.readUpTo(self.batch_size, .left, &self.batch);
-        if (self.batch.items.len == 0) return false;
+        if (self.batch.rows.items.len == 0) return false;
         self.batch_size = @min(2 * self.batch_size, batch_max);
-        if (try self.find(self.batch.items)) |rows| {
+        if (try self.find(self.batch.rows.items)) |rows| {
             defer rows.close();
-            while (try rows.next()) |found| {
+            while (try rows.lend()) |found| {
                 var row = found;
-                errdefer row.deinit();
-                try self.held_rows.append(self.allocator, row);
+                defer row.deinit();
+                try self.held_rows.add(self.allocator, &row);
             }
             try self.hashHeld();
         } else {
@@ -5572,39 +5717,46 @@ pub const JoinOp = struct {
         return true;
     }
 
-    /// The next row of the side that is not held.
-    fn nextOther(self: *JoinOp) ExecError!?Row {
-        while (self.next_in_batch == self.batch.items.len) {
-            if (self.finder == null) return self.lendOf(self.held.other());
-            if (!try self.readBatch()) return null;
+    /// Puts the next row of the side that is not held into the pair. False if there are no more.
+    fn nextOther(self: *JoinOp) ExecError!bool {
+        while (self.next_in_batch == self.batch.rows.items.len) {
+            if (self.finder == null) {
+                const side = self.held.other();
+                self.lent_row = try self.lendOf(side) orelse return false;
+                row_store.copy(self.lent_row.?.values, self.sideOf(side));
+                return true;
+            }
+            if (!try self.readBatch()) return false;
         }
-        defer self.next_in_batch += 1;
-        return self.batch.items[self.next_in_batch];
+        self.batch.rows.items[self.next_in_batch].load(self.sideOf(self.held.other()));
+        self.next_in_batch += 1;
+        return true;
     }
 
     fn readRow(self: *JoinOp) ExecError!bool {
-        std.debug.assert(self.row == null);
-        self.row = try self.nextOther() orelse return false;
+        std.debug.assert(!self.has_row and self.lent_row == null);
+        if (!try self.nextOther()) return false;
+        self.has_row = true;
         self.is_matched = false;
-        self.next_candidate = 0;
-        const side = self.held.other();
-        self.setSide(side, self.row.?.values);
-        self.candidates = null;
-        if (self.has_buckets) switch (try self.keyHash(side)) {
+        self.next_candidate = if (self.held_rows.rows.items.len == 0) null else 0;
+        self.has_hash = false;
+        if (self.has_table) switch (try self.keyHash(self.held.other())) {
             .unknown => {},
-            .none => self.candidates = &.{},
+            .none => self.next_candidate = null,
             .hash => |hash| {
-                const bucket = self.buckets.get(hash);
-                self.candidates = if (bucket) |rows| rows.items else &.{};
+                self.has_hash = true;
+                self.next_candidate = self.table.first(hash);
             },
         };
         return true;
     }
 
-    /// Puts the values of a row into the pair.
-    fn setSide(self: *JoinOp, side: Side, values: []const Value) void {
-        const start_of_side = if (side == .left) 0 else self.left_width;
-        @memcpy(self.pair[start_of_side..][0..values.len], values);
+    /// The part of the pair that has the values of this side.
+    fn sideOf(self: *const JoinOp, side: Side) []Value {
+        return switch (side) {
+            .left => self.pair[0..self.left_width],
+            .right => self.pair[self.left_width..],
+        };
     }
 
     fn pairRow(self: *const JoinOp) Row {
@@ -5617,17 +5769,19 @@ pub const JoinOp = struct {
     }
 
     fn nextHeld(self: *JoinOp) ?usize {
-        const count = if (self.candidates) |rows| rows.len else self.held_rows.items.len;
-        if (self.next_candidate == count) return null;
-        defer self.next_candidate += 1;
-        const rows = self.candidates orelse return self.next_candidate;
-        return rows[self.next_candidate];
+        const index = self.next_candidate orelse return null;
+        const count = self.held_rows.rows.items.len;
+        self.next_candidate = if (self.has_hash)
+            self.table.after(index)
+        else if (index + 1 < count) index + 1 else null;
+        return index;
     }
 
-    /// Whether the ON condition is true for the row of the other side and this one.
+    /// Whether the ON condition is true for the row of the other side and this one, which is in the
+    /// pair then.
     fn isMatch(self: *JoinOp, held_index: usize) ExecError!bool {
+        self.held_rows.rows.items[held_index].load(self.sideOf(self.held));
         const condition = self.on_condition orelse return true;
-        self.setSide(self.held, self.held_rows.items[held_index].values);
         if (self.has_all) return self.hasEqualKeys();
         const row = self.pairRow();
         return try evalCondition(self.io, self.allocator, condition, &row, self.catalog) == true;
@@ -5648,50 +5802,24 @@ pub const JoinOp = struct {
         return true;
     }
 
-    /// A row of the result. A side that is null has NULL in each of its columns.
-    fn result(self: *JoinOp, other: ?*const Row, held: ?*const Row) ExecError!Row {
-        const gpa = self.allocator;
-        const left, const right = if (self.held == .right) .{ other, held } else .{ held, other };
-        const width = self.left_width + self.right_width;
-        const names = try self.shared_names.of(gpa, self.names);
-        errdefer names.release();
-        const values = try gpa.alloc(Value, width);
-        @memset(values, .null_value);
-        errdefer {
-            for (values) |value| value.free(gpa);
-            gpa.free(values);
-        }
-        if (left) |row| {
-            for (values[0..self.left_width], row.values) |*to, from| to.* = try from.dupe(gpa);
-        }
-        if (right) |row| {
-            for (values[self.left_width..], row.values) |*to, from| to.* = try from.dupe(gpa);
-        }
-        return .{ .columns = names.list, .names = names, .values = values, .allocator = gpa };
-    }
-
     // ── Hashing ─────────────────────────
 
     fn hashHeld(self: *JoinOp) ExecError!void {
-        var others = self.buckets.valueIterator();
-        while (others.next()) |bucket| bucket.deinit(self.allocator);
-        self.buckets.clearRetainingCapacity();
+        const gpa = self.allocator;
+        self.table.clear();
         for (self.keys.items) |*key| key.kind = null;
-        self.has_buckets = self.keys.items.len > 0;
-        if (!self.has_buckets) return;
-        for (self.held_rows.items, 0..) |*row, index| {
-            self.setSide(self.held, row.values);
-            const hash = switch (try self.keyHash(self.held)) {
-                .none => continue,
-                .unknown => {
-                    self.has_buckets = false;
-                    return;
-                },
-                .hash => |hash| hash,
-            };
-            const bucket = try self.buckets.getOrPutValue(self.allocator, hash, .empty);
-            try bucket.value_ptr.append(self.allocator, index);
+        self.has_table = false;
+        if (self.keys.items.len == 0) return;
+        for (self.held_rows.rows.items) |*row| {
+            row.load(self.sideOf(self.held));
+            switch (try self.keyHash(self.held)) {
+                .none => try self.table.add(gpa, null),
+                .unknown => return,
+                .hash => |hash| try self.table.add(gpa, hash),
+            }
         }
+        try self.table.link(gpa);
+        self.has_table = true;
     }
 
     const KeyHash = union(enum) {
@@ -5736,16 +5864,12 @@ pub const JoinOp = struct {
 
     pub fn close(self: *JoinOp) void {
         const gpa = self.allocator;
-        if (self.row) |*row| row.deinit();
-        for (self.batch.items[self.next_in_batch..]) |*row| row.deinit();
+        self.forgetRow();
         self.batch.deinit(gpa);
-        for (self.held_rows.items) |*row| row.deinit();
         self.held_rows.deinit(gpa);
         self.held_matched.deinit(gpa);
         self.keys.deinit(gpa);
-        var buckets = self.buckets.valueIterator();
-        while (buckets.next()) |bucket| bucket.deinit(gpa);
-        self.buckets.deinit(gpa);
+        self.table.deinit(gpa);
         self.shared_names.close();
         gpa.free(self.names);
         gpa.free(self.pair);
@@ -6277,10 +6401,11 @@ pub const DistinctOp = struct {
     /// Empty = plain DISTINCT (use all columns).
     on_exprs: []const *const ast.Expr,
     catalog: ?*Catalog = null,
-    /// Hash set of seen keys for deduplication.
+    /// The keys of the rows so far, which are in the arena.
     seen: std.StringHashMapUnmanaged(void) = .empty,
-    /// Track all allocated keys for cleanup.
-    allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
+    arena: std.heap.ArenaAllocator,
+    /// That of the row that is looked at.
+    key: std.ArrayList(u8) = .empty,
 
     pub fn init(
         io: Io,
@@ -6293,60 +6418,52 @@ pub const DistinctOp = struct {
             .allocator = allocator,
             .input = input,
             .on_exprs = on_exprs,
+            .arena = .init(allocator),
         };
     }
 
-    /// Build the dedup key for a row.
-    fn buildKey(self: *DistinctOp, row: *const Row) ExecError![]u8 {
+    fn readKey(self: *DistinctOp, row: *const Row) ExecError!void {
+        const gpa = self.allocator;
+        self.key.clearRetainingCapacity();
         if (self.on_exprs.len == 0) {
-            return value_key.ofRow(self.allocator, row.values);
-        }
-
-        var vals = std.ArrayListUnmanaged(Value).empty;
-        defer {
-            for (vals.items) |v| v.free(self.allocator);
-            vals.deinit(self.allocator);
+            for (row.values) |value| try value_key.append(gpa, &self.key, value);
         }
         for (self.on_exprs) |expr| {
-            const v = try evalExpr(self.io, self.allocator, expr, row, self.catalog);
-            vals.append(self.allocator, v) catch {
-                v.free(self.allocator);
-                return ExecError.OutOfMemory;
-            };
+            const lent = lentValue(row, expr);
+            const value = lent orelse try evalExpr(self.io, gpa, expr, row, self.catalog);
+            defer if (lent == null) value.free(gpa);
+            try value_key.append(gpa, &self.key, value);
         }
-        return value_key.ofRow(self.allocator, vals.items);
+    }
+
+    /// Whether no row before this one has the same key.
+    fn isNew(self: *DistinctOp, row: *const Row) ExecError!bool {
+        try self.readKey(row);
+        const place = try self.seen.getOrPut(self.allocator, self.key.items);
+        if (place.found_existing) return false;
+        errdefer self.seen.removeByPtr(place.key_ptr);
+        place.key_ptr.* = try self.arena.allocator().dupe(u8, self.key.items);
+        return true;
     }
 
     pub fn next(self: *DistinctOp) ExecError!?Row {
-        while (true) {
-            var row = try self.input.next() orelse return null;
-            const key = self.buildKey(&row) catch |err| {
-                row.deinit();
-                return err;
-            };
-            if (self.seen.contains(key)) {
-                self.allocator.free(key);
+        while (try self.input.lend()) |next_row| {
+            var row = next_row;
+            errdefer row.deinit();
+            if (!try self.isNew(&row)) {
                 row.deinit();
                 continue;
             }
-            self.allocated_keys.append(self.allocator, key) catch {
-                self.allocator.free(key);
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            self.seen.put(self.allocator, key, {}) catch {
-                row.deinit();
-                return ExecError.OutOfMemory;
-            };
-            return row;
+            return if (row.is_lent) try row.clone(self.allocator) else row;
         }
+        return null;
     }
 
     pub fn close(self: *DistinctOp) void {
         self.input.close();
         self.seen.deinit(self.allocator);
-        for (self.allocated_keys.items) |key| self.allocator.free(key);
-        self.allocated_keys.deinit(self.allocator);
+        self.key.deinit(self.allocator);
+        self.arena.deinit();
     }
 
     pub fn columns(self: *DistinctOp, gpa: Allocator) Allocator.Error![]const []const u8 {

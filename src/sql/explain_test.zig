@@ -49,13 +49,13 @@ test "EXPLAIN of the ways to find rows" {
         },
         .{
             "SELECT name FROM users WHERE age BETWEEN 3 AND 5",
-            \\Index Scan using users_age on users
+            \\Index Only Scan using users_age on users
             \\  Index Cond: ((age >= 3) AND (age <= 5))
             ,
         },
         .{
             "SELECT age FROM users",
-            \\Index Only Scan using users_age on users
+            \\Seq Scan on users
             ,
         },
         .{
@@ -212,7 +212,7 @@ test "EXPLAIN of queries inside queries" {
             \\  InitPlan 1 (returns $0)
             \\    ->  Aggregate
             \\          ->  Limit
-            \\                ->  Index Scan Backward using posts_pkey on posts
+            \\                ->  Index Only Scan Backward using posts_pkey on posts
             ,
         },
         .{
@@ -220,7 +220,7 @@ test "EXPLAIN of queries inside queries" {
             \\Index Scan using users_pkey on users
             \\  Index Cond: (id = ANY (SubPlan 1))
             \\  SubPlan 1
-            \\    ->  Seq Scan on posts
+            \\    ->  Index Only Scan using posts_user on posts
             \\          Filter: (n = 3)
             ,
         },
@@ -229,7 +229,7 @@ test "EXPLAIN of queries inside queries" {
             \\Seq Scan on users u
             \\  Filter: (NOT (SubPlan 1))
             \\  SubPlan 1
-            \\    ->  Index Scan using posts_user on posts p
+            \\    ->  Index Only Scan using posts_user on posts p
             \\          Index Cond: (user_id = u.id)
             ,
         },
@@ -241,7 +241,7 @@ test "EXPLAIN of queries inside queries" {
             \\  ->  Seq Scan on users u
             \\  SubPlan 1
             \\    ->  Aggregate
-            \\          ->  Index Scan using posts_user on posts p
+            \\          ->  Index Only Scan using posts_user on posts p
             \\                Index Cond: (user_id = u.id)
             ,
         },
@@ -276,7 +276,7 @@ test "EXPLAIN of queries inside queries" {
             \\  ->  Seq Scan on users b
             \\  SubPlan 1
             \\    ->  Aggregate
-            \\          ->  Index Scan using posts_user on posts p
+            \\          ->  Index Only Scan using posts_user on posts p
             \\                Index Cond: ((user_id = a.id) AND (n = b.age))
             ,
         },
@@ -393,7 +393,7 @@ test "EXPLAIN of changes" {
             \\        SubPlan 1
             \\          ->  Aggregate
             \\                ->  Limit
-            \\                      ->  Index Scan Backward using posts_user on posts p
+            \\                      ->  Index Only Scan Backward using posts_user on posts p
             \\                            Index Cond: (user_id = users.id)
             ,
         },
@@ -409,22 +409,6 @@ test "what EXPLAIN ANALYZE counts" {
             \\        Index Cond: (id < 4)
             \\  ->  Index Scan using posts_user on posts p (actual rows=0 loops=1)
             \\        Index Cond: ((n = 3) AND (user_id = u.id))
-            ,
-        },
-        .{
-            "SELECT id, (SELECT count(*) FROM posts p WHERE p.user_id = u.id AND EXISTS " ++
-                "(SELECT 1 FROM users x WHERE x.id = p.n)) FROM users u WHERE id < 4",
-            \\Index Scan using users_pkey on users u (actual rows=3 loops=1)
-            \\  Index Cond: (id < 4)
-            \\  SubPlan 1
-            \\    ->  Aggregate (actual rows=1 loops=3)
-            \\          ->  Index Scan using posts_user on posts p (actual rows=2 loops=3)
-            \\                Index Cond: (user_id = u.id)
-            \\                Filter: (SubPlan 2)
-            \\                Rows Removed by Filter: 1
-            \\                SubPlan 2
-            \\                  ->  Index Scan using users_pkey on users x (actual rows=1 loops=9)
-            \\                        Index Cond: (id = p.n)
             ,
         },
         .{
@@ -526,6 +510,28 @@ test "what EXPLAIN ANALYZE counts" {
     });
 }
 
+test "what EXPLAIN ANALYZE counts in a query inside another one" {
+    const sql = "SELECT id, (SELECT count(*) FROM posts p WHERE p.user_id = u.id AND EXISTS " ++
+        "(SELECT 1 FROM users x WHERE x.id = p.n)) FROM users u WHERE id < 4";
+    const plan =
+        \\Index Only Scan using users_pkey on users u (actual rows=3 loops=1)
+        \\  Index Cond: (id < 4)
+        \\  Heap Fetches: 0
+        \\  SubPlan 1
+        \\    ->  Aggregate (actual rows=1 loops=3)
+        \\          ->  Index Only Scan using posts_user on posts p (actual rows=2 loops=3)
+        \\                Index Cond: (user_id = u.id)
+        \\                Filter: (SubPlan 2)
+        \\                Rows Removed by Filter: 1
+        \\                Heap Fetches: 0
+        \\                SubPlan 2
+        \\                  ->  Index Only Scan using users_pkey on users x (actual rows=1 loops=9)
+        \\                        Index Cond: (id = p.n)
+        \\                        Heap Fetches: 0
+    ;
+    try expectPlans("(ANALYZE, COSTS off, TIMING off, SUMMARY off)", &.{.{ sql, plan }});
+}
+
 test "what EXPLAIN guesses" {
     try expectPlans("", &.{
         .{
@@ -542,7 +548,7 @@ test "what EXPLAIN guesses" {
         .{
             "SELECT count(*) FROM posts WHERE n > 3",
             \\Aggregate  (cost=28.37..28.38 rows=1 width=8)
-            \\  ->  Seq Scan on posts  (cost=0.00..27.60 rows=309 width=44)
+            \\  ->  Index Only Scan using posts_user on posts  (cost=0.00..27.60 rows=309 width=44)
             \\        Filter: (n > 3)
             ,
         },
@@ -573,7 +579,7 @@ test "what EXPLAIN guesses" {
             "SELECT id FROM users UNION ALL SELECT id FROM posts",
             \\Append  (cost=0.00..36.28 rows=1228 width=72)
             \\  ->  Seq Scan on users  (cost=0.00..11.00 rows=300 width=72)
-            \\  ->  Seq Scan on posts  (cost=0.00..25.28 rows=928 width=44)
+            \\  ->  Index Only Scan using posts_pkey on posts  (cost=0.00..25.28 rows=928 width=44)
             ,
         },
     });
@@ -678,8 +684,9 @@ test "EXPLAIN shows a policy, and not what a function does" {
         },
         .{
             "SELECT titles(id) FROM users WHERE id < 3",
-            \\Index Scan using users_pkey on users (actual rows=2 loops=1)
+            \\Index Only Scan using users_pkey on users (actual rows=2 loops=1)
             \\  Index Cond: (id < 3)
+            \\  Heap Fetches: 0
             ,
         },
         .{

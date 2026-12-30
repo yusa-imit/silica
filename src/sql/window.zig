@@ -18,7 +18,11 @@ const Value = executor.Value;
 const interrupt = @import("interrupt.zig");
 const planner = @import("planner.zig");
 const reason = @import("reason.zig");
-const SharedNames = @import("row_names.zig").SharedNames;
+const rewrite = @import("rewrite.zig");
+const RowNames = @import("row_names.zig").RowNames;
+const row_store = @import("row_store.zig");
+const KeptRow = row_store.KeptRow;
+const RowStore = row_store.RowStore;
 const WindowFunc = planner.WindowFunc;
 const sort_key = @import("sort_key.zig");
 const stable_sort = @import("stable_sort.zig");
@@ -37,11 +41,18 @@ pub const WindowOp = struct {
     /// The names of their columns.
     names: []const []const u8,
     catalog: ?*Catalog = null,
-    rows: std.ArrayList(Row) = .empty,
+    /// The rows of the input.
+    rows: std.ArrayList(KeptRow) = .empty,
+    /// Has the rows, and the values of the functions.
+    store: RowStore,
+    /// For each function, its values for the rows.
+    results: []const []const Value = &.{},
+    /// The places of the rows in the order in which they come, that of the last function.
+    order: []const usize = &.{},
     index: usize = 0,
     is_materialized: bool = false,
-    /// The names of the input, and those above.
-    shared_names: SharedNames = .{},
+    /// What `lend` gives, once there is a row: the values of the input, and those of the functions.
+    result: ?Row = null,
 
     pub fn init(
         io: Io,
@@ -57,70 +68,104 @@ pub const WindowOp = struct {
             .input = input,
             .funcs = funcs,
             .names = names,
+            .store = .init(allocator),
         };
     }
 
     fn materialize(self: *WindowOp) ExecError!void {
         const gpa = self.allocator;
-        while (try self.input.next()) |next_row| {
+        const arena = self.store.arena.allocator();
+        // All functions read the rows as they come in, without the results of the others.
+        var input: ?Row = null;
+        defer if (input) |*row| closeRow(gpa, row);
+        while (try self.input.lend()) |next_row| {
             var row = next_row;
-            errdefer row.deinit();
-            try self.rows.append(gpa, row);
+            defer row.deinit();
+            if (input == null) {
+                input = try openRow(gpa, &row, &.{});
+                if (self.result == null) self.result = try openRow(gpa, &row, self.names);
+            }
+            try self.rows.append(gpa, try self.store.add(row.values));
+        }
+        if (input == null) {
+            self.is_materialized = true;
+            return;
         }
 
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const evaluator: Evaluator = .{ .io = self.io, .gpa = arena, .catalog = self.catalog };
-        // All functions read the rows as they come in, so no row gets a result before the end.
-        const results = try arena.alloc([]Value, self.funcs.len);
-        for (results, self.funcs) |*values, func| {
-            values.* = try arena.alloc(Value, self.rows.items.len);
-            try computeFunction(evaluator, &func.window_function, self.rows.items, values.*);
+        var temporary: std.heap.ArenaAllocator = .init(gpa);
+        defer temporary.deinit();
+        var sorted: std.heap.ArenaAllocator = .init(gpa);
+        defer sorted.deinit();
+        const rows: Rows = .{ .kept = self.rows.items, .row = &input.? };
+        const results = try arena.alloc([]const Value, self.funcs.len);
+        var members: []const Member = &.{};
+        for (results, self.funcs, 0..) |*to, func, i| {
+            const call = &func.window_function;
+            var evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
+            if (i == 0 or !hasSameOrder(&self.funcs[i - 1].window_function, call)) {
+                _ = sorted.reset(.retain_capacity);
+                evaluator.gpa = sorted.allocator();
+                members = try sortMembers(evaluator, call, rows);
+            }
+            _ = temporary.reset(.retain_capacity);
+            evaluator.gpa = temporary.allocator();
+            const values = try evaluator.gpa.alloc(Value, members.len);
+            try computeFunction(evaluator, call, rows, members, values);
+            const own = try arena.alloc(Value, values.len);
+            for (own, values) |*value, result| value.* = try result.dupe(arena);
+            to.* = own;
         }
-        for (self.rows.items, 0..) |*row, i| try self.extend(row, results, i);
+        // Many expect the rows in this order, though nothing promises it.
+        const order = try arena.alloc(usize, members.len);
+        for (order, members) |*place, member| place.* = member.place;
+        self.order = order;
+        self.results = results;
         self.is_materialized = true;
     }
 
-    /// Add the results for a row to it.
-    fn extend(self: *WindowOp, row: *Row, results: []const []const Value, i: usize) !void {
-        const own_len = row.columns.len;
-        assert(row.values.len <= own_len);
-        const names = self.shared_names.next() orelse try self.shared_names.start(
-            self.allocator,
-            try std.mem.concat(self.allocator, []const u8, &.{ row.columns, self.names }),
-        );
-        errdefer names.release();
-        const values = try self.allocator.alloc(Value, own_len + results.len);
-        @memcpy(values[0..row.values.len], row.values);
-        // A row from before ALTER TABLE ADD COLUMN is shorter.
-        @memset(values[row.values.len..own_len], .null_value);
-        var count = own_len;
-        errdefer {
-            for (values[own_len..count]) |value| value.free(self.allocator);
-            self.allocator.free(values);
-        }
-        for (results) |of_function| {
-            values[count] = try of_function[i].dupe(self.allocator);
-            count += 1;
-        }
-        row.rename(names);
-        row.allocator.free(row.values);
-        row.values = values;
-        row.allocator = self.allocator;
+    /// A row like this one, with more columns behind it. Its values are not there yet.
+    fn openRow(gpa: Allocator, row: *const Row, more: []const []const u8) Allocator.Error!Row {
+        const list = try std.mem.concat(gpa, []const u8, &.{ row.columns, more });
+        errdefer gpa.free(list);
+        const values = try gpa.alloc(Value, list.len);
+        errdefer gpa.free(values);
+        @memset(values, .null_value);
+        var result = row.*;
+        result.names = try RowNames.create(gpa, list);
+        result.columns = list;
+        result.values = values;
+        result.allocator = gpa;
+        result.is_lent = true;
+        return result;
+    }
+
+    fn closeRow(gpa: Allocator, row: *const Row) void {
+        row.names.?.release();
+        gpa.free(row.values);
     }
 
     pub fn next(self: *WindowOp) ExecError!?Row {
+        const row = try self.lend() orelse return null;
+        return try row.clone(self.allocator);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *WindowOp) ExecError!?Row {
         if (!self.is_materialized) try self.materialize();
-        if (self.index >= self.rows.items.len) return null;
-        defer self.index += 1;
-        return self.rows.items[self.index];
+        if (self.index == self.order.len) return null;
+        const place = self.order[self.index];
+        self.index += 1;
+        const values = self.result.?.values;
+        const own_len = values.len - self.funcs.len;
+        self.rows.items[place].load(values[0..own_len]);
+        for (values[own_len..], self.results) |*value, of_function| value.* = of_function[place];
+        return self.result;
     }
 
     pub fn close(self: *WindowOp) void {
-        self.shared_names.close();
-        for (self.rows.items[self.index..]) |*row| row.deinit();
+        if (self.result) |*row| closeRow(self.allocator, row);
         self.rows.deinit(self.allocator);
+        self.store.deinit();
         self.input.close();
     }
 
@@ -135,9 +180,19 @@ pub const WindowOp = struct {
     }
 };
 
+/// The rows of the input, one of which is whole.
+const Rows = struct {
+    kept: []const KeptRow,
+    row: *Row,
+
+    fn at(self: Rows, place: usize) *const Row {
+        self.kept[place].load(self.row.values);
+        return self.row;
+    }
+};
+
 /// A row in the order of a window.
 const Member = struct {
-    row: *const Row,
     /// Its place in the input.
     place: usize,
     partition: []const Value,
@@ -153,48 +208,84 @@ const Member = struct {
     }
 };
 
+/// Whether two functions read the rows in the same partitions and the same order.
+fn hasSameOrder(a: *const ast.WindowFunctionExpr, b: *const ast.WindowFunctionExpr) bool {
+    const as_written: rewrite.AsWritten = .{};
+    return rewrite.equal(as_written, @TypeOf(a.partition_by), a.partition_by, b.partition_by) and
+        rewrite.equal(as_written, @TypeOf(a.order_by), a.order_by, b.order_by);
+}
+
+/// The rows in the order in which a function reads them. They are in the arena that `evaluator`
+/// uses.
+fn sortMembers(
+    evaluator: Evaluator,
+    call: *const ast.WindowFunctionExpr,
+    rows: Rows,
+) Error![]const Member {
+    assert(call.window_name == null); // The planner has put in what the name stands for.
+    const members = try evaluator.gpa.alloc(Member, rows.kept.len);
+    const width = call.partition_by.len + call.order_by.len;
+    const all_keys = try evaluator.gpa.alloc(Value, members.len * width);
+    for (members, 0..) |*member, place| {
+        const partition = all_keys[place * width ..][0..call.partition_by.len];
+        const keys = all_keys[place * width ..][call.partition_by.len..width];
+        const row = rows.at(place);
+        // The rows are kept as long as these.
+        for (partition, call.partition_by) |*value, expr| {
+            value.* = executor.lentValue(row, expr) orelse try evaluator.eval(expr, row);
+        }
+        for (keys, call.order_by) |*value, item| {
+            value.* = executor.lentValue(row, item.expr) orelse try evaluator.eval(item.expr, row);
+        }
+        member.* = .{ .place = place, .partition = partition, .keys = keys };
+    }
+    try stable_sort.sort(Member, evaluator.gpa, members, call.order_by, Member.lessThan);
+    return members;
+}
+
 /// Fill `results` with the values of a function for all rows. They are in the arena that
 /// `evaluator` uses.
 fn computeFunction(
     evaluator: Evaluator,
     call: *const ast.WindowFunctionExpr,
-    rows: []const Row,
+    rows: Rows,
+    members: []const Member,
     results: []Value,
 ) Error!void {
-    assert(rows.len == results.len);
-    assert(call.window_name == null); // The planner has put in what the name stands for.
-    const members = try evaluator.gpa.alloc(Member, rows.len);
-    for (members, rows, 0..) |*member, *row, place| member.* = .{
-        .row = row,
-        .place = place,
-        .partition = try evaluator.evalAll(call.partition_by, row),
-        .keys = try evaluator.evalKeys(call.order_by, row),
-    };
-    try stable_sort.sort(Member, evaluator.gpa, members, call.order_by, Member.lessThan);
-
+    assert(members.len == results.len);
     var start: usize = 0;
     for (members, 0..) |member, i| {
         if (sort_key.equalAll(members[start].partition, member.partition)) continue;
-        try computePartition(evaluator, call, members[start..i], results);
+        try computePartition(evaluator, call, rows, members[start..i], results);
         start = i;
     }
-    if (start < members.len) try computePartition(evaluator, call, members[start..], results);
+    if (start == members.len) return;
+    try computePartition(evaluator, call, rows, members[start..], results);
 }
 
 fn computePartition(
     evaluator: Evaluator,
     call: *const ast.WindowFunctionExpr,
+    rows: Rows,
     members: []const Member,
     results: []Value,
 ) Error!void {
+    const function = WindowFunc.fromName(call.name);
+    if (function == .row_number) {
+        for (members, 1..) |member, number| {
+            results[member.place] = .{ .integer = @intCast(number) };
+        }
+        return;
+    }
     var partition: Partition = .{
         .evaluator = evaluator,
         .call = call,
+        .rows = rows,
         .members = members,
         .peers = try evaluator.gpa.alloc(Range, members.len),
     };
     try partition.findPeers();
-    if (WindowFunc.fromName(call.name)) |func| {
+    if (function) |func| {
         for (members, 0..) |member, i| {
             try interrupt.goOn();
             results[member.place] = try partition.valueOf(func, i);
@@ -213,6 +304,7 @@ const Range = struct {
 const Partition = struct {
     evaluator: Evaluator,
     call: *const ast.WindowFunctionExpr,
+    rows: Rows,
     members: []const Member,
     /// For each row the rows with the same key of ORDER BY.
     peers: []Range,
@@ -234,6 +326,11 @@ const Partition = struct {
         assert(start == self.members.len);
     }
 
+    /// Valid up to the next call.
+    fn rowAt(self: *const Partition, i: usize) *const Row {
+        return self.rows.at(self.members[i].place);
+    }
+
     /// The place of the group of peers that a row belongs to.
     fn groupOf(self: *const Partition, i: usize) usize {
         var low: usize = 0;
@@ -249,7 +346,7 @@ const Partition = struct {
         const len = self.members.len;
         const peers = self.peers[i];
         return switch (func) {
-            .row_number => .{ .integer = @intCast(i + 1) },
+            .row_number => unreachable, // SAFETY: `computePartition` has these.
             .rank => .{ .integer = @intCast(peers.start + 1) },
             .dense_rank => .{ .integer = @intCast(self.groupOf(i) + 1) },
             .percent_rank => .{ .real = if (len == 1) 0 else quotient(peers.start, len - 1) },
@@ -269,7 +366,7 @@ const Partition = struct {
 
     /// The first buckets are one larger if the rows do not go into them evenly.
     fn ntile(self: *Partition, i: usize) Error!Value {
-        const argument = try self.evaluator.eval(self.call.args[0], self.members[0].row);
+        const argument = try self.evaluator.eval(self.call.args[0], self.rowAt(0));
         if (argument == .null_value) return .null_value;
         if (argument != .integer) return error.TypeError;
         if (argument.integer <= 0) return error.ValueOutOfRange;
@@ -287,7 +384,7 @@ const Partition = struct {
     /// lag and lead.
     fn neighbor(self: *Partition, i: usize, direction: i64) Error!Value {
         const args = self.call.args;
-        const row = self.members[i].row;
+        const row = self.rowAt(i);
         const offset: Value = if (args.len > 1)
             try self.evaluator.eval(args[1], row)
         else
@@ -296,7 +393,7 @@ const Partition = struct {
         if (offset != .integer) return error.TypeError;
         const place = @as(i128, i) + @as(i128, offset.integer) * direction;
         if (place >= 0 and place < self.members.len) {
-            return self.evaluator.eval(args[0], self.members[@intCast(place)].row);
+            return self.evaluator.eval(args[0], self.rowAt(@intCast(place)));
         }
         return if (args.len > 2) self.evaluator.eval(args[2], row) else .null_value;
     }
@@ -306,7 +403,7 @@ const Partition = struct {
         const place = switch (which) {
             .first, .last => 1,
             .nth => place: {
-                const argument = try self.evaluator.eval(args[1], self.members[i].row);
+                const argument = try self.evaluator.eval(args[1], self.rowAt(i));
                 if (argument == .null_value) return .null_value;
                 if (argument != .integer) return error.TypeError;
                 if (argument.integer <= 0) return error.ValueOutOfRange;
@@ -320,7 +417,7 @@ const Partition = struct {
             const k = if (which == .last) frame.end - 1 - (offset - frame.start) else offset;
             if (self.isExcluded(i, k)) continue;
             count += 1;
-            if (count == place) return self.evaluator.eval(args[0], self.members[k].row);
+            if (count == place) return self.evaluator.eval(args[0], self.rowAt(k));
         }
         return .null_value;
     }
@@ -348,7 +445,7 @@ const Partition = struct {
             for (taken.end..frame.end) |k| {
                 try interrupt.goOn();
                 if (self.isExcluded(i, k)) continue;
-                const row = self.members[k].row;
+                const row = self.rowAt(k);
                 try aggregate.addRow(&accumulator, self.evaluator, call.filter_clause, args, row);
             }
             taken.end = frame.end;
@@ -410,7 +507,7 @@ const Partition = struct {
         i: usize,
         edge: Edge,
     ) Error!usize {
-        const offset = try self.evaluator.eval(expr, self.members[i].row);
+        const offset = try self.evaluator.eval(expr, self.rowAt(i));
         if (offset == .null_value) return refuse("22004", edge, "null");
         if (mode == .range) return self.rangeEdge(offset, is_preceding, i, edge);
         const bigint: cast.Target = .{ .column_type = .integer };

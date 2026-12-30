@@ -61,7 +61,7 @@ fn readersOf(
     if (cte.is_materialized == true or cte.cycle != null) return null;
     const query = cte.body.select;
     if (query.locking_clauses.len > 0 or with_query.readsItself(cte)) return null;
-    if (rewrite.any(Volatile{}, *const ast.SelectStmt, query)) return null;
+    if (canChange(query)) return null;
     // A query in an expression finds the WITH queries by their names when it runs.
     const has_queries = query_once.hasQueries(ast.SelectStmt, query.*);
     if (has_queries and rewrite.any(HasWith{}, ast.SelectStmt, rest.*)) return null;
@@ -88,7 +88,11 @@ const HasWith = struct {
     }
 };
 
-/// Whether something can have another answer when it runs again, or do something.
+/// Whether a query can have other rows when it runs again in the same statement, or do something.
+pub fn canChange(query: *const ast.SelectStmt) bool {
+    return rewrite.any(Volatile{}, *const ast.SelectStmt, query);
+}
+
 const Volatile = struct {
     pub const enters_queries = true;
 

@@ -223,7 +223,7 @@ pub fn writeRows(db: *Database, sql: []const u8, writer: *Writer) !u64 {
     const format: value_format.Format = if (is_binary) .binary else .text;
     const fields = try arena.alloc(?[]const u8, columns.len);
     var count: u64 = 0;
-    while (try rows.next()) |next_row| : (count += 1) {
+    while (try rows.lend()) |next_row| : (count += 1) {
         var row = next_row;
         defer row.deinit();
         if (row.values.len != columns.len) return error.UnexpectedRows;

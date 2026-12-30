@@ -387,8 +387,9 @@ SET maintenance_work_mem = '512MB';
 ```
 
 **Statements** have no limit of their own: `work_mem` can be set, as programs do that, and has no effect. ORDER BY
-without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the statement
-runs.
+without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the
+statement runs. Of each row, this is what the query reads, so `SELECT id, title` needs less than `SELECT *`. The
+server keeps up to 64 MB of what a statement has given back, for the next one.
 
 ### Very Large Tables
 

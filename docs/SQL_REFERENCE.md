@@ -1090,6 +1090,10 @@ A subquery that reads no column of the query around it runs once, as in PostgreS
 `nextval()`. One that reads a column, such as `users.id` above, runs for each row, so an index on what it compares
 with that column makes it much faster.
 
+If the runs for the rows so far have cost more than reading its tables once, it runs one time for all rows, grouped by
+that column, and each row finds its answer there. This is for one that compares the column with `=` and has an
+aggregate, stands in EXISTS, or gives a column, also with ORDER BY and LIMIT 1. EXPLAIN shows it as it runs for one row.
+
 ### Whole Rows
 
 The name of a table, or its alias, is a value too: its row, with all columns. `u.*` is the same inside a function and
@@ -1362,6 +1366,9 @@ rows of a week, and `ORDER BY price RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING` t
 
 `OVER (w ROWS 1 PRECEDING)` begins with the window `w` of the WINDOW clause, and adds an ORDER BY if `w` has none, and
 a frame. `OVER w` has all of `w`.
+
+If the query has no ORDER BY, its rows come in the order of the last window. Nothing promises this, here or in
+PostgreSQL, so write an ORDER BY if it matters.
 
 **Examples:**
 ```sql
@@ -2774,8 +2781,9 @@ ANALYZE is not needed for this.
 
 `ORDER BY created_at DESC LIMIT 20` reads the last entries of an index on `created_at`, and `min(created_at)` and
 `max(created_at)` read one. An index on `(user_id, created_at)` does so for `WHERE user_id = 5 ORDER BY created_at
-DESC LIMIT 20`. ORDER BY can have more columns behind those of the index. It has to ask for NULLs where they are
-without NULLS FIRST or LAST, unless the column has none.
+DESC LIMIT 20`, and one that begins with `user_id` for `SELECT DISTINCT ON (user_id) ... LIMIT 20`. ORDER BY can have
+more columns behind those of the index. It has to ask for NULLs where they are without NULLS FIRST or LAST, unless the
+column has none.
 
 A join looks for the rows of one table in an index on the column that the ON condition compares, if the other
 table has few rows that fit: `users u JOIN posts p ON p.user_id = u.id WHERE u.id = 5` reads the posts of one user
@@ -2795,9 +2803,15 @@ read once, for a condition, a join or an ORDER BY outside of it:
 The condition of a [policy](#row-level-security) finds rows too, together with that of the query. For `tenant_id =
 current_setting('app.tenant_id')::int`, make an index with `tenant_id` first.
 
-A query that needs only the indexed columns and the included ones reads the index and not the table. The name of
-an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
-as `users_email_idx`.
+A query that needs only the indexed columns and the included ones reads the index and not the table: `SELECT count(*)
+FROM posts WHERE status = 'draft'` with an index on `status`. Without a condition, it reads the smallest index that has
+what it needs, if that is much smaller than the table. EXPLAIN calls this an `Index Only Scan`, and EXPLAIN ANALYZE
+counts the rows that it needed from the table all the same as `Heap Fetches`. The key of an index does not have every
+value as it was written: not one of REAL, INTERVAL, INET, CITEXT or NUMERIC without a precision, and of a long text only
+the first part. What stands in INCLUDE is there whole.
+
+The name of an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it,
+such as `users_email_idx`.
 
 **An index of an expression** finds the rows for `lower(email) = 'a@b.c'` and the other conditions above if it has
 `lower(email)`, written in the same way. The expression reads one row and gives the same value each time: a subquery,

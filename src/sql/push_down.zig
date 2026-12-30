@@ -24,7 +24,7 @@ const ColumnRef = planner.ColumnRef;
 const PlanNode = planner.PlanNode;
 const rewrite = @import("rewrite.zig");
 
-const Parts = std.ArrayList(*const Expr);
+pub const Parts = std.ArrayList(*const Expr);
 
 /// The rows of a join for which `condition` is true. Null stands for all of them.
 pub fn filterJoin(

@@ -17,6 +17,8 @@ const Operand = executor.Operand;
 const Row = executor.Row;
 const Truth = executor.Truth;
 const Value = executor.Value;
+const grouped_query = @import("grouped_query.zig");
+const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 
 /// The answers of the queries that are inside the expressions of one query. They live as long as
@@ -45,6 +47,8 @@ pub const Results = struct {
         var entries = self.runs.valueIterator();
         while (entries.next()) |entry| {
             entry.*.clear(gpa);
+            if (entry.*.plan) |plan| plan.release();
+            entry.*.grouped.deinit();
             gpa.destroy(entry.*);
         }
         self.runs.deinit(gpa);
@@ -63,10 +67,14 @@ pub const Results = struct {
 };
 
 /// What is known of a query inside an expression.
-const Entry = struct {
+pub const Entry = struct {
     /// Whether it has read the row that the expression is for, or one around that in its query.
     reads_row: bool = false,
     answer: ?Answer = null,
+    /// How it runs, for the next row.
+    plan: ?*Plan = null,
+    /// For one that reads the row, which does not have to run for each of them.
+    grouped: grouped_query.State = .{},
 
     fn clear(self: *Entry, gpa: Allocator) void {
         if (self.answer) |*answer| switch (answer.*) {
@@ -79,6 +87,32 @@ const Entry = struct {
 };
 
 const Answer = union(enum) { value: Value, exists: bool, list: List };
+
+/// The plan of a query, which each use of it holds.
+pub const Plan = struct {
+    gpa: Allocator,
+    /// Has the plan.
+    arena: ast.AstArena,
+    logical: planner.LogicalPlan = undefined,
+    /// `Catalog.table_version` for which it was made.
+    table_version: u64,
+    holder_count: u32 = 1,
+
+    /// The caller is the first who holds it, and gives it its plan.
+    pub fn create(gpa: Allocator, table_version: u64) Allocator.Error!*Plan {
+        const self = try gpa.create(Plan);
+        self.* = .{ .gpa = gpa, .arena = .init(gpa), .table_version = table_version };
+        return self;
+    }
+
+    pub fn release(self: *Plan) void {
+        assert(self.holder_count > 0);
+        self.holder_count -= 1;
+        if (self.holder_count > 0) return;
+        self.arena.deinit();
+        self.gpa.destroy(self);
+    }
+};
 
 /// One use of a query, for one row.
 pub const Run = struct {
@@ -111,6 +145,28 @@ pub const Run = struct {
     pub fn known(self: *const Run) ?*const Answer {
         if (self.results == null) return null;
         return if (self.entry.answer) |*answer| answer else null;
+    }
+
+    /// The plan of an earlier row, if the tables are the same as then. The caller holds it.
+    pub fn plan(self: *const Run, table_version: u64) ?*Plan {
+        if (self.results == null) return null;
+        const own = self.entry.plan orelse return null;
+        if (own.table_version != table_version) return null;
+        own.holder_count += 1;
+        return own;
+    }
+
+    /// Keeps the plan for the next row.
+    pub fn keepPlan(self: *Run, own: *Plan) void {
+        if (self.results == null) return;
+        own.holder_count += 1;
+        if (self.entry.plan) |last| last.release();
+        self.entry.plan = own;
+    }
+
+    /// What is known of the query if it reads the row that it is for.
+    pub fn ofRow(self: *const Run) ?*Entry {
+        return if (self.results != null and self.entry.reads_row) self.entry else null;
     }
 
     /// Whether the answer could be the same for all rows.
@@ -208,21 +264,22 @@ pub const List = struct {
         return executor.compareOperands(gpa, .equal, needle, other);
     }
 
-    fn isSimple(value: Value) bool {
-        return switch (value) {
-            .integer, .real, .numeric, .text, .citext, .uuid, .inet, .cidr, .boolean => true,
-            .@"enum" => true,
-            .date, .time, .timestamp, .timestamptz => true,
-            else => false,
-        };
-    }
-
     fn hashOf(value: Value) u64 {
         var hasher: std.hash.Wyhash = .init(0);
         executor.hashValue(&hasher, value);
         return hasher.final();
     }
 };
+
+/// Whether values of its type that are equal have equal hashes.
+pub fn isSimple(value: Value) bool {
+    return switch (value) {
+        .integer, .real, .numeric, .text, .citext, .uuid, .inet, .cidr, .boolean => true,
+        .@"enum" => true,
+        .date, .time, .timestamp, .timestamptz => true,
+        else => false,
+    };
+}
 
 /// Whether one of the expressions in a plan has a query.
 pub fn hasQueries(comptime T: type, plan: T) bool {

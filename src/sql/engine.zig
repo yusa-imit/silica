@@ -105,7 +105,8 @@ const Explanation = explain.Explanation;
 const explain_plan = @import("explain_plan.zig");
 const explain_statement = @import("explain_statement.zig");
 const failure_mod = @import("failure.zig");
-const index_entry_mod = @import("index_entry.zig");
+const index_entry = @import("index_entry.zig");
+const index_only = @import("index_only.zig");
 const index_lookup = @import("index_lookup.zig");
 const list_entries = @import("list_entries.zig");
 const list_search = @import("list_search.zig");
@@ -117,6 +118,7 @@ const NewRows = @import("new_rows.zig").NewRows;
 const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const query_once = @import("query_once.zig");
+const grouped_query = @import("grouped_query.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
@@ -227,7 +229,6 @@ const DistinctOp = executor_mod.DistinctOp;
 const SetOpOp = executor_mod.SetOpOp;
 const WindowOp = executor_mod.WindowOp;
 const IndexScanOp = executor_mod.IndexScanOp;
-const IndexOnlyScanOp = executor_mod.IndexOnlyScanOp;
 const serializeRow = executor_mod.serializeRow;
 const deserializeRow = executor_mod.deserializeRow;
 const evalExpr = executor_mod.evalExpr;
@@ -808,7 +809,6 @@ pub const PreparedStatement = struct {
 pub const OperatorChain = struct {
     scan: ?*ScanOp = null,
     index_scan: ?*IndexScanOp = null,
-    index_only_scan: ?*IndexOnlyScanOp = null,
     gin_index_scan: ?*executor_mod.GinIndexScanOp = null,
     filter: ?*FilterOp = null,
     project: ?*ProjectOp = null,
@@ -850,6 +850,8 @@ pub const OperatorChain = struct {
     outer_row: ?*const executor_mod.Row = null,
     /// How many rows of the next operator are wanted at most, if it is a sort.
     row_goal: ?u64 = null,
+    /// About how many sorted rows are wanted, by an operator that can stop before the end.
+    sorted_goal: ?u64 = null,
     first_rows: ?*FirstRowsOp = null,
     /// What the rows of the next operator have to have, if it can tell which rows have it.
     hint: ?*index_join.Hint = null,
@@ -919,13 +921,6 @@ pub const OperatorChain = struct {
             if (is.needed) |needed| allocator.free(needed);
             is.arena.deinit();
             allocator.destroy(is);
-        }
-        if (self.index_only_scan) |ios| {
-            for (ios.col_names) |name| allocator.free(@constCast(name));
-            allocator.free(ios.col_names);
-            for (ios.covering_columns) |name| allocator.free(@constCast(name));
-            allocator.free(ios.covering_columns);
-            allocator.destroy(ios);
         }
         if (self.gin_index_scan) |gs| {
             for (gs.col_names) |name| allocator.free(@constCast(name));
@@ -1066,6 +1061,18 @@ const OpenRows = struct {
     }
 
     pub fn next(self: *OpenRows) ExecError!?Row {
+        return self.read(RowIterator.next);
+    }
+
+    /// See `RowIterator.lend`.
+    pub fn lend(self: *OpenRows) ExecError!?Row {
+        return self.read(RowIterator.lend);
+    }
+
+    fn read(
+        self: *OpenRows,
+        comptime nextOf: fn (RowIterator) ExecError!?Row,
+    ) ExecError!?Row {
         if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
         if (self.skips_all) return null;
         self.db.useTimeZone();
@@ -1077,7 +1084,7 @@ const OpenRows = struct {
         const outer = self.enter();
         defer self.leave(&outer);
         errdefer self.has_failed = true;
-        return self.rows.next() catch |err| self.causeOf(err);
+        return nextOf(self.rows) catch |err| self.causeOf(err);
     }
 
     /// See `Database.causeOf`.
@@ -1403,8 +1410,10 @@ pub const Database = struct {
     /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
-    /// How many times the session has looked for rows in an index, for the tests.
+    /// How many times the session has looked for rows in an index.
     index_scan_count: u64 = 0,
+    /// How often a query inside an expression has run.
+    subquery_count: u64 = 0,
     /// Learns what the operators of a query are, while EXPLAIN has them made.
     explanation: ?*Explanation = null,
     /// The advisory locks that the session has.
@@ -3310,7 +3319,7 @@ pub const Database = struct {
     }
 
     /// What the rows of the current statement are read with.
-    fn rowReader(self: *const Database) stored_row.Reader {
+    pub fn rowReader(self: *const Database) stored_row.Reader {
         const txn = self.current_txn orelse return .{};
         return .{ .transaction = txn.xid, .command = txn.cid };
     }
@@ -3564,7 +3573,7 @@ pub const Database = struct {
     /// Lets EXPLAIN see the operators of a query inside an expression.
     pub fn lookAtQuery(self: *Database, query: *const ast_mod.SelectStmt) EngineError!void {
         const row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        var subquery: Subquery = Subquery.open(self, query, query.*, &row) catch |err|
+        var subquery: Subquery = Subquery.open(self, query, query.*, &row, null) catch |err|
             return evalError(err);
         subquery.close();
     }
@@ -3663,7 +3672,7 @@ pub const Database = struct {
         var plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
         try view_plan.expand(self, arena, &plan);
-        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
+        var optimizer = Optimizer.init(arena);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
         ops.common = around.common;
         ops.outer_row = around.outer_row;
@@ -3702,8 +3711,16 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         switch (node.*) {
             .project, .arrange, .shared_columns, .sort, .join => {},
+            .distinct => |distinct| {
+                // Nobody knows how many rows of the sorted ones have the same first values.
+                if (distinct.on_exprs.len > 0) if (ops.row_goal) |goal| {
+                    ops.sorted_goal = goal *| 100;
+                };
+                ops.row_goal = null;
+            },
             else => ops.row_goal = null, // It can need more rows than it gives.
         }
+        if (node.* != .distinct and node.* != .sort) ops.sorted_goal = null;
         if (ops.hints) |hints| {
             if (hints.of(node)) |hint| ops.hint = hint;
         }
@@ -3790,11 +3807,8 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         if (scan.command != null) return self.buildTargetScan(scan, null, ops);
         const policies = try self.openPolicies(scan, ops) orelse return self.buildScan(scan, ops);
-        var whole = scan;
-        // The policies can read columns that the statement does not.
-        whole.index_only = false;
-        ops.needed = null;
-        return self.readableRows(policies, try self.buildScan(whole, ops));
+        ops.needed = null; // The policies can read columns that the statement does not.
+        return self.readableRows(policies, try self.buildScan(scan, ops));
     }
 
     /// The rows that a statement can change. Those that `condition` does not take can be missing.
@@ -3823,7 +3837,7 @@ pub const Database = struct {
         return if (policies) |own| self.readableRows(own, rows) else rows;
     }
 
-    fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
+    pub fn hasPolicies(self: *Database, scan: PlanNode.Scan) EngineError!bool {
         return !scan.is_cte and try policy_mod.holdsFor(self, scan.named());
     }
 
@@ -4413,68 +4427,7 @@ pub const Database = struct {
 
         // Register SSI read for SERIALIZABLE transactions
 
-        // Check if this is an index-only scan
-        if (scan.index_only) {
-            // Find the covering index that matches the columns we need
-            var covering_idx: ?*const catalog_mod.IndexInfo = null;
-            for (table_info.indexes) |*idx| {
-                if (idx.state != .valid or !idx.isCovering()) continue;
-                if (optimizer_mod.isCovered(table_info, idx, scan.columns)) {
-                    covering_idx = idx;
-                    break;
-                }
-            }
-            if (covering_idx == null) {
-                // Fallback to regular scan if we can't find a suitable covering index
-                // (shouldn't happen if the plan is correct, but be safe)
-                return EngineError.IndexNotFound;
-            }
-            const idx = covering_idx.?;
-
-            // The columns of the entries, as `encodeCoveringEntry` has them. Use same alias
-            // formatting as requested_col_names for correct matching in buildCoveringRow
-            const key_count = idx.columnCount();
-            const cov_cols = try self.allocator.alloc(
-                []const u8,
-                key_count + idx.included_columns.len,
-            );
-            for (cov_cols[0..key_count], 0..) |*name, i| {
-                const column = table_info.columns[idx.columnAt(i)].name;
-                name.* = try scanColumn(self.allocator, scan, column);
-            }
-            for (cov_cols[key_count..], idx.included_columns) |*name, column| {
-                name.* = try scanColumn(self.allocator, scan, column);
-            }
-
-            // Build col_names with requested columns only (subset of covering_columns)
-            const requested_col_names = self.allocator.alloc(
-                []const u8,
-                scan.columns.len,
-            ) catch return EngineError.OutOfMemory;
-            for (scan.columns, 0..) |col_ref, i| {
-                requested_col_names[i] = scanColumn(self.allocator, scan, col_ref.column) catch
-                    return EngineError.OutOfMemory;
-            }
-
-            const index_scan_op = self.allocator.create(
-                IndexOnlyScanOp,
-            ) catch return EngineError.OutOfMemory;
-            index_scan_op.* = IndexOnlyScanOp.init(
-                self.allocator,
-                self.pages,
-                idx.root_page_id,
-                cov_cols,
-                requested_col_names,
-            );
-            // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
-            index_scan_op.reader = self.rowReader();
-            index_scan_op.initCursor(); // Must be called after heap placement
-
-            ops.index_only_scan = index_scan_op;
-            const rows = index_scan_op.iterator();
-            const way: explain_plan.Way = .{ .index_only = idx.index_name };
-            return self.explainScan(rows, scan, table_info, way);
-        }
+        if (try self.buildWholeIndex(scan, table_info, ops)) |rows| return rows;
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
         const col_defaults = try self.columnDefaults(table_info);
@@ -4692,13 +4645,22 @@ pub const Database = struct {
         }
 
         const found = search orelse return null;
-        if (!try self.isWorthIt(&table, &found)) return null;
+        if (!try self.isWorthIt(&table, &found, index_cost)) {
+            const cost = try self.costOf(&arena, scan, &table, found.index, ops);
+            if (!try self.isWorthIt(&table, &found, cost)) return null;
+        }
         Hint.noteSearch(ops.hint, &table, name, found.index, found.listed_count, found.row_count);
-        const own = try self.explainScan(
+        self.index_scan_count += 1;
+        const own = try self.explainIndexScan(
             try self.buildIndexScan(scan, &table, &found, ops),
             scan,
             &table,
-            .{ .index = .{ .condition = &condition, .search = &found } },
+            .{ .index = .{
+                .condition = &condition,
+                .search = &found,
+                .is_only = ops.index_scan.?.source != null,
+            } },
+            ops,
         );
         // The condition must not read rows that the policies hide, because its errors tell what is
         // in them.
@@ -4787,9 +4749,11 @@ pub const Database = struct {
             table_count,
         ) orelse return null;
         const best_cost = if (best) |search| search.row_count * index_cost else table_count;
-        if (ordered.search.row_count * index_cost >= @min(best_cost, table_count)) return null;
+        const cost = try self.costOf(&arena, scan, &table, ordered.search.index, ops);
+        if (ordered.search.row_count * cost >= @min(best_cost, table_count)) return null;
 
-        const own = try self.explainScan(
+        self.index_scan_count += 1;
+        const own = try self.explainIndexScan(
             try self.buildIndexScan(scan, &table, &ordered.search, ops),
             scan,
             &table,
@@ -4797,7 +4761,9 @@ pub const Database = struct {
                 .condition = &condition,
                 .search = &ordered.search,
                 .is_backward = ordered.direction == .backward,
+                .is_only = ops.index_scan.?.source != null,
             } },
+            ops,
         );
         ops.index_scan.?.entries.direction = ordered.direction;
         const readable = if (policies) |rules| try self.readableRows(rules, own) else own;
@@ -4816,14 +4782,33 @@ pub const Database = struct {
         return search.finds_one or search.listed_count > 1 or search.row_count < 100;
     }
 
-    /// Whether an index is faster than to read the whole table. It has to find each row by its key.
+    /// Whether an index is faster than to read the whole table. One of its rows costs `cost`.
     fn isWorthIt(
         self: *Database,
         table: *const TableInfo,
         search: *const index_search.Search,
+        cost: f64,
     ) EngineError!bool {
         if (search.finds_one or search.row_count < 20) return true;
-        return search.row_count * index_cost < try self.guessRowCount(table);
+        // Each value of a list has to be found first.
+        const finding = if (cost < index_cost)
+            @as(f64, @floatFromInt(search.spans.len)) * index_cost
+        else
+            0;
+        return finding + search.row_count * cost < try self.guessRowCount(table);
+    }
+
+    /// How many rows of a scan a row through an index costs. Often it has to be found by its key.
+    fn costOf(
+        self: *Database,
+        arena: *AstArena,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        index: *const catalog_mod.IndexInfo,
+        ops: *const OperatorChain,
+    ) EngineError!f64 {
+        const source = try index_only.sourceOf(self, arena.allocator(), scan, table, index, ops);
+        return if (source == null) index_cost else index_only.cost;
     }
 
     /// About how many rows have to be read for a condition. A row through an index counts as
@@ -4915,9 +4900,49 @@ pub const Database = struct {
         rows.needed = needed;
         rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
+        errdefer rows.arena.deinit();
+        const arena = rows.arena.allocator();
+        rows.source = try index_only.sourceOf(self, arena, scan, table, search.index, ops);
         ops.index_scan = rows;
-        self.index_scan_count += 1;
         return rows.iterator();
+    }
+
+    /// All rows of a table out of an index that is smaller than it and has what the query reads.
+    /// Null if there is none.
+    fn buildWholeIndex(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        ops: *OperatorChain,
+    ) EngineError!?RowIterator {
+        const gpa = self.allocator;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const found = try index_only.find(self, arena.allocator(), scan, table, ops) orelse
+            return null;
+        const search: index_search.Search = .{
+            .index = found.index,
+            .spans = &.{.{ .low = "", .high = null }},
+            .listed_count = 0,
+            .finds_one = false,
+        };
+        const rows = try self.buildIndexScan(scan, table, &search, ops);
+        const way: explain_plan.Way = .{ .index_only = found.index.index_name };
+        return try self.explainIndexScan(rows, scan, table, way, ops);
+    }
+
+    fn explainIndexScan(
+        self: *Database,
+        rows: RowIterator,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        way: explain_plan.Way,
+        ops: *const OperatorChain,
+    ) EngineError!RowIterator {
+        const explanation = self.explanation orelse return rows;
+        const result = try explain_plan.scanTable(explanation, rows, scan, table, way);
+        if (explanation.last()) |node| ops.index_scan.?.fetch_count = &node.fetch_count;
+        return result;
     }
 
     /// The names of the columns of a table in the rows of a scan.
@@ -5327,9 +5352,17 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const row_goal = ops.row_goal;
+        const sorted_goal = ops.sorted_goal;
         ops.row_goal = null;
-        const ordered = if (row_goal) |goal|
-            try self.buildOrderedRows(sort.input, sort.order_by, goal, .all, ops)
+        ops.sorted_goal = null;
+        // All rows are faster in the order of an index if nobody needs the table.
+        const source = if (sort.input.* == .filter) sort.input.filter.input else sort.input;
+        const goal = row_goal orelse sorted_goal orelse if (indexableScan(source)) |scan|
+            (if (scan.is_partitioned) null else @as(?u64, std.math.maxInt(u32)))
+        else
+            null;
+        const ordered = if (goal) |count|
+            try self.buildOrderedRows(sort.input, sort.order_by, count, .all, ops)
         else
             null;
         const input = if (ordered) |own| own.rows else try self.buildIterator(sort.input, ops);
@@ -6921,7 +6954,7 @@ pub const Database = struct {
         for (values[key_count..], idx.included_columns) |*value, name| {
             value.* = vals[table_info.columnIndex(name) orelse return error.InvalidSchemaData];
         }
-        return index_entry_mod.encodeIndexEntry(self.allocator, row_key, header, values);
+        return index_entry.encode(self.allocator, row_key, header, values);
     }
 
     /// Build a GIN index again if it still has the form of Silica 2.0.
@@ -7537,7 +7570,8 @@ pub const Database = struct {
         const arena = condition.arena.allocator();
         if (try index_search.findPlaces(arena, condition)) |places| return .{ .places = places };
         const search = try self.findRows(condition) orelse return .all;
-        return if (try self.isWorthIt(condition.table, &search)) .{ .search = search } else .all;
+        const is_worth_it = try self.isWorthIt(condition.table, &search, index_cost);
+        return if (is_worth_it) .{ .search = search } else .all;
     }
 
     fn dupeKeys(self: *Database, places: []const table_index.RowKey) EngineError![][]u8 {
@@ -7778,55 +7812,80 @@ pub const Database = struct {
     }
 
     /// A query inside an expression, for one row of the query around it.
-    const Subquery = struct {
+    pub const Subquery = struct {
         db: *Database,
-        arena: *AstArena,
+        plan: *query_once.Plan,
         ops: *OperatorChain,
         rows: RowIterator,
 
-        fn open(
+        pub fn open(
             evaluator_ptr: *anyopaque,
             /// The query as the statement has it.
             query: *const ast_mod.SelectStmt,
             stmt: ast_mod.SelectStmt,
             outer_row: *const Row,
+            /// Keeps the plan. Null if the query is only there for this use.
+            run: ?*query_once.Run,
         ) executor_mod.EvalError!Subquery {
             const db: *Database = @ptrCast(@alignCast(evaluator_ptr));
             const scope = db.explainPart(if (db.explanation) |own| own.partOf(query) else null);
             defer db.leavePart(&scope);
-            const arena = try db.allocator.create(AstArena);
-            arena.* = .init(db.allocator);
-            errdefer {
-                arena.deinit();
-                db.allocator.destroy(arena);
-            }
             const common = outer_row.commonTables();
-            var planner: Planner = .init(arena, db.schemaProvider());
-            planner.common = common;
-            var plan = planner.plan(.{ .select = stmt }) catch |err| return subqueryError(err);
-            view_plan.expand(db, arena, &plan) catch |err| return subqueryError(err);
-            var optimizer: Optimizer = .init(arena);
-            const optimized = optimizer.optimize(plan) catch |err| return subqueryError(err);
+            const version = db.catalog.table_version;
+            const known = if (run) |own| own.plan(version) else null;
+            const plan = known orelse db.planSubquery(stmt, common) catch |err|
+                return subqueryError(err);
+            errdefer plan.release();
+            if (known == null) if (run) |own| own.keepPlan(plan);
 
             const ops = try db.allocator.create(OperatorChain);
             ops.* = .{ .outer_row = outer_row, .common = common };
             errdefer ops.deinit(db.allocator); // Destroys itself too.
-            const rows = db.openQuery(optimized, ops) catch |err| return subqueryError(err);
-            return .{ .db = db, .arena = arena, .ops = ops, .rows = rows };
+            const rows = db.openQuery(plan.logical, ops) catch |err| return subqueryError(err);
+            db.subquery_count += 1;
+            return .{ .db = db, .plan = plan, .ops = ops, .rows = rows };
         }
 
         /// The next row. The caller frees it.
-        fn next(self: *Subquery) executor_mod.EvalError!?Row {
+        pub fn next(self: *Subquery) executor_mod.EvalError!?Row {
             return self.rows.next() catch |err| subqueryError(err);
         }
 
-        fn close(self: *Subquery) void {
+        pub fn close(self: *Subquery) void {
             self.rows.close();
             self.ops.deinit(self.db.allocator);
-            self.arena.deinit();
-            self.db.allocator.destroy(self.arena);
+            self.plan.release();
         }
     };
+
+    /// The columns of the tables that a query inside an expression reads. `arena` owns them.
+    pub fn columnsOfFrom(
+        self: *Database,
+        arena: *AstArena,
+        query: *const ast_mod.SelectStmt,
+        common: ?*const CommonTable,
+    ) ![]const planner_mod.ColumnRef {
+        var planner: Planner = .init(arena, self.schemaProvider());
+        planner.common = common;
+        return select_plan.columnsOfFrom(&planner, query);
+    }
+
+    /// The caller holds the result, which borrows from `query`.
+    fn planSubquery(
+        self: *Database,
+        query: ast_mod.SelectStmt,
+        common: ?*const CommonTable,
+    ) !*query_once.Plan {
+        const plan: *query_once.Plan = try .create(self.allocator, self.catalog.table_version);
+        errdefer plan.release();
+        var planner: Planner = .init(&plan.arena, self.schemaProvider());
+        planner.common = common;
+        var logical = try planner.plan(.{ .select = query });
+        try view_plan.expand(self, &plan.arena, &logical);
+        var optimizer: Optimizer = .init(&plan.arena);
+        plan.logical = try optimizer.optimize(logical);
+        return plan;
+    }
 
     /// The error of an expression for an error in a query inside it.
     pub fn subqueryError(err: anyerror) executor_mod.EvalError {
@@ -7960,14 +8019,20 @@ pub const Database = struct {
             const names = outer_row.columns;
             const body = db.bodyWithSharedTypes(&arena, stmt, count.of_function, names) catch |err|
                 return subqueryError(err);
-            return valueOfQuery(gpa, db, &body, outer_row, count);
+            return valueOfQuery(gpa, db, &body, outer_row, count, null);
         }
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
         if (run.known()) |answer| return answer.value.dupe(gpa);
-        const value = try valueOfQuery(gpa, db, stmt, &run.row, count);
+        if (run.ofRow()) |entry| {
+            if (try grouped_query.find(db, entry, stmt, .value, outer_row)) |value| {
+                return value.dupe(gpa);
+            }
+        }
+        const value = try valueOfQuery(gpa, db, stmt, &run.row, count, &run);
         errdefer value.free(gpa);
         try run.keep(.{ .value = value });
+        if (run.ofRow()) |entry| try grouped_query.note(db, &entry.grouped, value);
         return value;
     }
 
@@ -7977,8 +8042,9 @@ pub const Database = struct {
         query: *const ast_mod.SelectStmt,
         outer_row: *const Row,
         count: executor_mod.SubqueryEvaluator.Rows,
+        run: ?*query_once.Run,
     ) executor_mod.EvalError!Value {
-        var subquery: Subquery = try .open(db, query, query.*, outer_row);
+        var subquery: Subquery = try .open(db, query, query.*, outer_row, run);
         defer subquery.close();
         const value: Value = value: {
             var row = try subquery.next() orelse return .null_value;
@@ -8000,18 +8066,27 @@ pub const Database = struct {
         outer_row: *const Row,
     ) executor_mod.EvalError!bool {
         _ = gpa;
+        const db: *Database = @ptrCast(@alignCast(ptr));
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
         if (run.known()) |answer| return answer.exists;
-        var subquery: Subquery = try .open(ptr, stmt, select_plan.withoutOutputs(stmt.*), &run.row);
+        if (run.ofRow()) |entry| {
+            if (try grouped_query.find(db, entry, stmt, .exists, outer_row)) |value| {
+                return value.boolean;
+            }
+        }
+        const without_outputs = select_plan.withoutOutputs(stmt.*);
+        var subquery: Subquery = try .open(ptr, stmt, without_outputs, &run.row, &run);
         defer subquery.close();
         const first = try subquery.next();
         if (first) |next_row| {
             var row = next_row;
             row.deinit();
         }
-        try run.keep(.{ .exists = first != null });
-        return first != null;
+        const exists = first != null;
+        try run.keep(.{ .exists = exists });
+        if (run.ofRow()) |entry| try grouped_query.note(db, &entry.grouped, .{ .boolean = exists });
+        return exists;
     }
 
     fn sqEvalContains(
@@ -8026,7 +8101,7 @@ pub const Database = struct {
         const width = needle.width();
         if (run.known()) |answer| return answer.list.contains(gpa, needle);
         if (run.isOpen()) {
-            var list = try listOfQuery(run.allocator(), ptr, stmt, &run.row, width);
+            var list = try listOfQuery(ptr, stmt, &run, width);
             const truth = list.contains(gpa, needle) catch |err| {
                 list.deinit(run.allocator());
                 return err;
@@ -8034,7 +8109,7 @@ pub const Database = struct {
             run.keepList(list);
             return truth;
         }
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row);
+        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, &run);
         defer subquery.close();
         var found: executor_mod.Truth = false;
         while (try subquery.next()) |next_row| {
@@ -8064,7 +8139,7 @@ pub const Database = struct {
         if (!run.isOpen()) return null;
         const gpa = self.allocator;
         const detail = self.detail;
-        const value = valueOfQuery(gpa, self, query, &run.row, .at_most_one) catch |err| {
+        const value = valueOfQuery(gpa, self, query, &run.row, .at_most_one, &run) catch |err| {
             self.detail = detail;
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         };
@@ -8084,7 +8159,7 @@ pub const Database = struct {
         if (run.known()) |answer| return &answer.list;
         if (!run.isOpen()) return null;
         const detail = self.detail;
-        const list = listOfQuery(run.allocator(), self, query, &run.row, null) catch |err| {
+        const list = listOfQuery(self, query, &run, null) catch |err| {
             self.detail = detail;
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         };
@@ -8092,15 +8167,15 @@ pub const Database = struct {
         return if (run.known()) |answer| &answer.list else null;
     }
 
-    /// The rows of a query for IN. The caller frees them.
+    /// The rows of a query for IN. The caller frees them, or lets `run` keep them.
     fn listOfQuery(
-        gpa: Allocator,
         ptr: *anyopaque,
         stmt: *const ast_mod.SelectStmt,
-        outer_row: *const Row,
+        run: *query_once.Run,
         width: ?usize,
     ) executor_mod.EvalError!query_once.List {
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, outer_row);
+        const gpa = run.allocator();
+        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, run);
         defer subquery.close();
         var list: query_once.List = .{};
         errdefer list.deinit(gpa);
@@ -8131,7 +8206,7 @@ pub const Database = struct {
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
         if (run.known()) |answer| return answer.value.dupe(gpa);
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row);
+        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, &run);
         defer subquery.close();
         var values: std.ArrayList(Value) = .empty;
         errdefer {
@@ -9178,7 +9253,7 @@ pub const Database = struct {
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters);
         var plan = try self.plainPlan(arena, typed);
         try view_plan.expand(self, arena, &plan);
-        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
+        var optimizer = Optimizer.init(arena);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
         const effects = &self.catalog.effects;
         best.changes_sequences = stmt == .select and
@@ -42069,8 +42144,7 @@ test "step 6: WHERE equality on indexed column finds its row through the coverin
     const plan = try planText(allocator, &explain_result);
     defer allocator.free(plan);
 
-    // It reads the row of the table then, and not the columns that the index has too.
-    try testing.expect(std.mem.find(u8, plan, "Index Scan using idx_orders_user") != null);
+    try testing.expect(std.mem.find(u8, plan, "Index Only Scan using idx_orders_user") != null);
 
     // Verify SELECT results are correct
     var select_result = try db.execSQL(
@@ -42237,7 +42311,7 @@ test "step 6: Partial coverage fallback to heap scan" {
     try testing.expectEqual(@as(usize, 2), row_count);
 }
 
-test "step 6: Non-covering index regression test (must not use Index Only Scan)" {
+test "step 6: an index without a column of the query does not answer it alone" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
@@ -42273,16 +42347,13 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     );
     defer r3.close(allocator);
 
-    // Even though we SELECT email only, since the index is non-covering (no INCLUDE clause),
-    // it should NOT be marked as Index Only Scan (non-covering)
     var explain_result = try db.execSQL(
-        "EXPLAIN SELECT email FROM customers WHERE email = 'user1@example.com'",
+        "EXPLAIN SELECT email, phone FROM customers WHERE email = 'user1@example.com'",
     );
     defer explain_result.close(allocator);
     const plan = try planText(allocator, &explain_result);
     defer allocator.free(plan);
 
-    // Should NOT use Index Only Scan (non-covering index)
     try testing.expect(std.mem.find(u8, plan, "Index Only Scan") == null);
 
     // Verify SELECT results are correct (regression guard)

@@ -314,9 +314,6 @@ pub const PlanNode = union(enum) {
         columns: []const ColumnRef = &.{},
         /// Whether `table` is a query in WITH, and not a table that can have the same name.
         is_cte: bool = false,
-        /// Index-only scan flag: if true, all required columns are in the index, no heap fetch
-        /// needed
-        index_only: bool = false,
         /// TABLESAMPLE clause (null = no sampling).
         tablesample: ?ast.TableSample = null,
         /// The statement that changes the rows of the table, if the scan is there to find them.

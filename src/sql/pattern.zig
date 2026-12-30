@@ -48,8 +48,22 @@ pub fn isLike(
         }
         pattern_at = rest_at orelse return false;
         skipped_to += characters_mod.lengthAt(text, skipped_to);
+        if (pattern_at < pattern.len and !options.ignore_case) {
+            if (isStart(pattern[pattern_at])) {
+                skipped_to = std.mem.findScalarPos(u8, text, skipped_to, pattern[pattern_at]) orelse
+                    return false;
+            }
+        }
         text_at = skipped_to;
     }
+}
+
+/// Whether a byte of a pattern stands for itself, and no other character has it inside.
+fn isStart(byte: u8) bool {
+    return switch (byte) {
+        '%', '_', escape, 0x80...0xbf => false,
+        else => true,
+    };
 }
 
 fn isSame(a: []const u8, b: []const u8, options: LikeOptions) bool {
@@ -140,4 +154,43 @@ fn appendBrackets(
     if (at >= pattern.len) return error.InvalidPattern;
     try expression.appendSlice(arena, pattern[start .. at + 1]);
     return at;
+}
+
+/// The same as `isLike` for texts and patterns without a backslash, with all ways to go on.
+fn isLikeSlowly(text: []const u8, pattern: []const u8) bool {
+    if (pattern.len == 0) return text.len == 0;
+    if (pattern[0] == '%') {
+        if (isLikeSlowly(text, pattern[1..])) return true;
+        return text.len > 0 and isLikeSlowly(text[characters_mod.lengthAt(text, 0)..], pattern);
+    }
+    if (text.len == 0) return false;
+    const character = text[0..characters_mod.lengthAt(text, 0)];
+    const length = characters_mod.lengthAt(pattern, 0);
+    if (pattern[0] != '_' and !std.mem.eql(u8, character, pattern[0..length])) return false;
+    return isLikeSlowly(text[character.len..], pattern[length..]);
+}
+
+test "random patterns" {
+    var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
+    const random = prng.random();
+    // The last two are parts of characters.
+    const parts = [_][]const u8{ "%", "_", "a", "b", "가", "각", "é", "\xea", "\xb0" };
+    var count: usize = 0;
+    for (0..20_000) |_| {
+        var text_buffer: [64]u8 = undefined;
+        var text: std.ArrayList(u8) = .initBuffer(&text_buffer);
+        for (0..random.uintLessThan(usize, 12)) |_| {
+            text.appendSliceAssumeCapacity(parts[random.intRangeLessThan(usize, 2, parts.len)]);
+        }
+        var pattern_buffer: [64]u8 = undefined;
+        var pattern: std.ArrayList(u8) = .initBuffer(&pattern_buffer);
+        for (0..random.uintLessThan(usize, 8)) |_| {
+            pattern.appendSliceAssumeCapacity(parts[random.uintLessThan(usize, parts.len)]);
+        }
+        errdefer std.debug.print("{x} {x}\n", .{ text.items, pattern.items });
+        const expected = isLikeSlowly(text.items, pattern.items);
+        try std.testing.expectEqual(expected, try isLike(text.items, pattern.items, .{}));
+        count += @intFromBool(expected);
+    }
+    try std.testing.expect(count > 500);
 }

@@ -50,6 +50,8 @@ pub const Way = union(enum) {
         condition: *const index_lookup.Condition,
         search: *const index_search.Search,
         is_backward: bool = false,
+        /// Nobody needs the table.
+        is_only: bool = false,
     };
 
     pub const Bitmaps = struct { is_any: bool, predicate: *const Expr, parts: []const Bitmap };
@@ -68,7 +70,7 @@ pub fn scanTable(
     const kind: Kind = switch (way) {
         .all => if (scan.tablesample == null) .seq_scan else .sample_scan,
         .index_only => .index_only_scan,
-        .index => .index_scan,
+        .index => |found| if (found.is_only) .index_only_scan else .index_scan,
         .places => .tid_scan,
         .lists, .bitmaps => .bitmap_heap_scan,
     };
