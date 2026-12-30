@@ -165,7 +165,7 @@ fn shiftedRight(arguments: []const Value) Error!Value {
 fn abs(gpa: Allocator, arguments: []const Value) Error!Value {
     return switch (arguments[0]) {
         .integer => |v| if (v < 0) .{
-            .integer = std.math.negate(v) catch return error.ValueOutOfRange,
+            .integer = std.math.negate(v) catch return arithmetic.beyondBigint(),
         } else arguments[0],
         .real => |v| .{ .real = @abs(v) },
         .numeric => |v| .{ .numeric = try numeric.absolute(gpa, v) },
@@ -253,7 +253,7 @@ fn gcd(gpa: Allocator, arguments: []const Value) Error!Value {
     if (arguments[0] == .integer and arguments[1] == .integer) {
         const a, const b = .{ @abs(arguments[0].integer), @abs(arguments[1].integer) };
         const divisor = if (a == 0 or b == 0) a | b else std.math.gcd(a, b);
-        return .{ .integer = std.math.cast(i64, divisor) orelse return error.ValueOutOfRange };
+        return .{ .integer = std.math.cast(i64, divisor) orelse return arithmetic.beyondBigint() };
     }
     const other = try asNumeric(arguments[1]);
     return .{ .numeric = try numeric.commonDivisor(gpa, try asNumeric(arguments[0]), other) };
@@ -265,7 +265,7 @@ fn lcm(gpa: Allocator, arguments: []const Value) Error!Value {
         const b: u128 = @abs(arguments[1].integer);
         if (a == 0 or b == 0) return .{ .integer = 0 };
         const multiple = a / std.math.gcd(a, b) * b;
-        return .{ .integer = std.math.cast(i64, multiple) orelse return error.ValueOutOfRange };
+        return .{ .integer = std.math.cast(i64, multiple) orelse return arithmetic.beyondBigint() };
     }
     const other = try asNumeric(arguments[1]);
     return .{ .numeric = try numeric.commonMultiple(gpa, try asNumeric(arguments[0]), other) };

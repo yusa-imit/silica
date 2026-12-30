@@ -886,6 +886,11 @@ SELECT u.username, p.title, c.content
 FROM users u
 LEFT JOIN (posts p INNER JOIN comments c ON p.id = c.post_id) ON u.id = p.user_id;
 
+-- The same without them: the inner join ends with the first ON
+SELECT u.username, p.title, c.content
+FROM users u
+LEFT JOIN posts p INNER JOIN comments c ON p.id = c.post_id ON u.id = p.user_id;
+
 -- With a name behind them, they are one table, whose columns can get names too
 SELECT pc.title, pc.content AS comment
 FROM (posts p INNER JOIN comments c ON p.id = c.post_id) AS pc (post, author, title, body);
@@ -1051,6 +1056,7 @@ GROUP BY DATE(created_at);
 -- By the name or the number of a column of the result, and by several groupings at once
 SELECT upper(category) AS name, COUNT(*) FROM products GROUP BY name ORDER BY 2 DESC;
 SELECT category, brand, SUM(sales) FROM products GROUP BY ROLLUP (category, brand);
+SELECT category, brand, SUM(sales) FROM products GROUP BY category, CUBE (brand);
 
 -- Conditions and an order inside of an aggregate
 SELECT COUNT(*) FILTER (WHERE price > 100), string_agg(name, ', ' ORDER BY price) FROM products;
@@ -1059,6 +1065,11 @@ SELECT COUNT(*) FILTER (WHERE price > 100), string_agg(name, ', ' ORDER BY price
 Every column of the select list, of HAVING and of ORDER BY has to be in GROUP BY or in an aggregate.
 If the primary key of a table is in GROUP BY, all of its columns can be used. In `GROUP BY name`, a
 column of the table comes before an alias; in `ORDER BY name`, the alias comes first.
+
+`GROUPING SETS (a, (b, c), ())` groups by each of its lists, `ROLLUP (a, b)` by `(a, b)`, `a` and all rows, and
+`CUBE (a, b)` by every part of the list. They can stand inside of each other, and with a comma between them each set
+of one comes with each set of the other. `GROUP BY DISTINCT` leaves out sets that come twice. `GROUPING(a, b)` says
+which keys a row has no value of its own for.
 
 ### Subqueries
 
@@ -1705,7 +1716,7 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 
 | Literal | |
 |---------|---|
-| `'it''s'` | A text. A backslash is a backslash. |
+| `'it''s'` | A text. A backslash is a backslash. It can go on in the next line, in quotes of its own |
 | `E'one\ntwo'` | A text with escapes: `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'`, the bytes `\101` and `\x41`, and the characters `\u0041` and `\U0001F600` |
 | `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
 | `42`, `1_000_000`, `0x1F`, `0o17`, `0b101` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
@@ -1761,9 +1772,8 @@ A REAL of PostgreSQL has 4 bytes, and so 6 digits. Here it keeps all digits of a
 the column is another one.
 
 A whole number in a statement is an INTEGER if it fits, and else a BIGINT. A result has the larger type of what it
-is made of. `sum` of a SMALLINT or an INTEGER is a BIGINT, and `sum` of a BIGINT a NUMERIC. Silica computes with
-8 bytes, so `2147483647 + 1` is an error only where the result has to be an INTEGER: in a column, in a cast, or
-for a client of the server.
+is made of, and is an error if it has no room there, as in `2147483647 + 1` and `price * quantity` of two INTEGERs.
+`price::BIGINT * quantity` is a BIGINT. `sum` of a SMALLINT or an INTEGER is one too, and `sum` of a BIGINT a NUMERIC.
 
 In a database that Silica 2.0 has made, the columns with the type INTEGER or SMALLINT are BIGINT now. That is
 what they were: these types had 8 bytes too. `ALTER TABLE t ALTER COLUMN a TYPE INTEGER` makes one smaller.
@@ -2476,6 +2486,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `concat(value1, ...)` | Join, without NULLs | `concat('a', 1, NULL)` → 'a1' |
 | `concat_ws(sep, value1, ...)` | Join with a separator | `concat_ws(',', 'a', 2)` → 'a,2' |
 | `format(template, value1, ...)` | Put values in for `%s`, `%I`, `%L` | `format('%s!', 'hi')` → 'hi!' |
+| `concat(VARIADIC list)` | The values of an array, for each function that takes any number of values | `concat_ws(',', VARIADIC ARRAY[1, 2])` → '1,2' |
 | `quote_ident(str)` | A name with quotes if it needs them | `quote_ident('My t')` → "My t" |
 | `parse_ident(name [, strict])` | The parts of a name with points. What is behind the name is an error, unless `strict` is false | `parse_ident('App."Users"')` → {app,Users} |
 | `quote_literal(value)` | A literal with quotes | `quote_literal(5)` → '5' with the quotes |
@@ -3000,6 +3011,8 @@ key with it.
 ```sql
 REINDEX INDEX index_name;
 REINDEX TABLE table_name;
+REINDEX SCHEMA schema_name;
+REINDEX DATABASE;
 ```
 
 ### VACUUM, ANALYZE and CLUSTER
@@ -3437,8 +3450,10 @@ This is the language of PostgreSQL, with:
 - Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`,
   `table%ROWTYPE`, `record` and arrays, and `ALIAS FOR`.
 - `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`,
-  also with `SLICE 1` for the lists in an array, `EXIT` and `CONTINUE`.
+  also with `SLICE 1` for the lists in an array and with a variable for each field of its rows, `EXIT` and `CONTINUE`.
 - All statements of SQL, CALL too, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
+- The answers of EXPLAIN and SHOW like those of a query: `SHOW work_mem INTO text`, `RETURN QUERY EXPLAIN ...`,
+  `EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan`.
 - `EXECUTE format('...') USING ...` for SQL that is made when it runs.
 - `EXCEPTION WHEN unique_violation THEN ...`, which takes back what the block has done, `SQLSTATE`, `SQLERRM` and
   `GET STACKED DIAGNOSTICS`.
@@ -4119,8 +4134,6 @@ What Silica does not know is an error, so most of what is different shows itself
 - **Texts have the order of their bytes**, `COLLATE "C"`: `'B' < 'a'`, and `ä` comes after `z`. A database of PostgreSQL
   mostly has the order of a language. `ORDER BY lower(name)` is close to that for English.
 - **REAL has all digits of a DOUBLE PRECISION**, so `0.1::REAL::DOUBLE PRECISION` is 0.1 and not 0.10000000149011612.
-- **`2147483647 + 1`** is 2147483648. PostgreSQL says that an INTEGER is out of range. It is an error here too when the
-  value goes into an INTEGER column.
 - **Keys count at the end of a statement**, so `UPDATE t SET id = id + 1` works. PostgreSQL looks at each row and
   fails, or not, by the order of the rows.
 - **Rows have the order of their numbers** in a query without ORDER BY, also after an UPDATE. PostgreSQL moves changed

@@ -388,7 +388,7 @@ pub const Cursor = struct {
 /// Whether each row of the query stands for one of each table.
 fn hasRowsOfTables(query: *const ast.SelectStmt) bool {
     if (query.distinct or query.distinct_on.len > 0 or query.set_operation != null) return false;
-    if (query.group_by.len > 0 or query.group_by_spec != null or query.having != null) return false;
+    if (query.group_by.len > 0 or query.grouping_sets != null or query.having != null) return false;
     for (query.columns) |*column| if (column.* == .expr) {
         for ([_]select_plan.Call{ .aggregate, .window }) |call| {
             if (select_plan.contains(call, column.expr.value)) return false;

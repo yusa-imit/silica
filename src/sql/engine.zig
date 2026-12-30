@@ -186,6 +186,7 @@ const StandbyMode = standby_mod.StandbyCoordinator.StandbyMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
+const Limit = @import("../config/shown.zig").Limit;
 const config_file = @import("../config/file.zig");
 const ConfigLoader = config_file.ConfigLoader;
 const findConfigFile = config_file.findConfigFile;
@@ -2904,8 +2905,10 @@ pub const Database = struct {
             else => null,
         };
         if (limits) |both| if (std.fmt.parseFloat(f64, given)) |number| {
-            const text = "{d} is outside the valid range for parameter \"{s}\" ({d} .. {d})";
-            return self.failAs("22023", err, given, text, .{ number, own_name, both[0], both[1] });
+            const text = "{d} is outside the valid range for parameter \"{s}\" ({f} .. {f})";
+            const low: Limit = .{ .number = both[0] };
+            const high: Limit = .{ .number = both[1] };
+            return self.failAs("22023", err, given, text, .{ number, own_name, low, high });
         } else |_| {};
         const text = "invalid value for parameter \"{s}\": \"{s}\"";
         if (definition.kind == .choice) {
@@ -2968,7 +2971,7 @@ pub const Database = struct {
     }
 
     /// SHOW, for one setting or, with null, for all of them.
-    fn showSettings(self: *Database, name: ?[]const u8) EngineError!QueryResult {
+    pub fn showSettings(self: *Database, name: ?[]const u8) EngineError!QueryResult {
         self.applySettings();
         const definitions = [_][]const config_mod.Definition{
             &settings_mod.of_transaction, &settings_mod.all,
@@ -9274,14 +9277,20 @@ pub const Database = struct {
         }
 
         const plan = try self.planOf(arena.?, stmt, &.{}, .all);
-        if (plan.needsWriting() and scope.access != .write) {
-            scope.has_to_write = true;
-            return EngineError.ReadOnlyTransaction;
-        }
+        if (plan.needsWriting()) try self.checkHasWriting();
 
         const owned_arena = arena.?;
         arena = null;
         return self.executePlan(owned_arena, plan);
+    }
+
+    /// For a plan that turns out to write, such as one with a function that does. The statement
+    /// begins again then, as one that writes.
+    pub fn checkHasWriting(self: *Database) EngineError!void {
+        const scope = self.scope.?;
+        if (scope.access == .write) return;
+        scope.has_to_write = true;
+        return EngineError.ReadOnlyTransaction;
     }
 
     fn runTransactionStatement(
@@ -9733,7 +9742,11 @@ pub const Database = struct {
 
                 try self.reindexTable(&table_info);
             },
-            .database => try self.reindexDatabase(),
+            .schema => |name| {
+                try schema_mod.checkThere(self, name);
+                try self.reindexTables(name);
+            },
+            .database => try self.reindexTables(null),
         }
 
         return .{ .message = "REINDEX" };
@@ -9799,8 +9812,9 @@ pub const Database = struct {
         return self.reindexTable(&table_info);
     }
 
-    /// Rebuild every index of every table, with the same error handling as `reindexTable`.
-    fn reindexDatabase(self: *Database) EngineError!void {
+    /// Rebuild every index of every table, or of those in a schema, with the same error handling
+    /// as `reindexTable`.
+    fn reindexTables(self: *Database, schema: ?[]const u8) EngineError!void {
         const tables = self.catalog.listTables(self.allocator) catch |err| return catalogError(err);
         defer {
             for (tables) |t| self.allocator.free(t);
@@ -9809,6 +9823,9 @@ pub const Database = struct {
 
         var first_error: ?EngineError = null;
         for (tables) |table_name| {
+            if (schema) |own| {
+                if (!std.mem.eql(u8, schema_mod.split(table_name).schema, own)) continue;
+            }
             const table_info = self.openTable(table_name) catch |err| {
                 if (first_error == null) first_error = err;
                 continue;

@@ -521,12 +521,14 @@ pub const Expr = union(enum) {
     unary_op: struct {
         op: UnaryOp,
         operand: *const Expr,
+        size: IntegerSize = .eight,
     },
     /// Binary operation: expr op expr
     binary_op: struct {
         op: BinaryOp,
         left: *const Expr,
         right: *const Expr,
+        size: IntegerSize = .eight,
     },
     /// Function call: func(args...)
     function_call: struct {
@@ -547,6 +549,7 @@ pub const Expr = union(enum) {
         /// The type of the row that a function of `json_fields.zig` makes.
         row_type: ?*const Composite = null,
         overload: Overload = .only,
+        size: IntegerSize = .eight,
     },
     /// expr BETWEEN low AND high
     between: struct {
@@ -662,6 +665,10 @@ pub const WhenClause = struct {
     condition: *const Expr,
     result: *const Expr,
 };
+
+/// The bytes of a whole number that an operator or a function gives. One without room in them is
+/// an error.
+pub const IntegerSize = enum(u8) { eight = 8, four = 4, two = 2 };
 
 pub const UnaryOp = enum {
     negate,
@@ -977,18 +984,6 @@ pub const SetOperation = struct {
     types: []const ?TypeName = &.{},
 };
 
-/// GROUP BY specification supporting ROLLUP, CUBE, and GROUPING SETS.
-pub const GroupBySpec = union(enum) {
-    /// Regular GROUP BY — single grouping set
-    regular: []const *const Expr,
-    /// ROLLUP(e1, e2, ...) — hierarchical aggregation: (e1,e2), (e1), ()
-    rollup: []const *const Expr,
-    /// CUBE(e1, e2, ...) — all 2^n combinations: (e1,e2), (e1), (e2), ()
-    cube: []const *const Expr,
-    /// GROUPING SETS((e1,e2), (e1), ()) — explicit grouping list
-    grouping_sets: []const []const *const Expr,
-};
-
 /// SELECT statement.
 pub const SelectStmt = struct {
     with: With = .{},
@@ -1003,7 +998,9 @@ pub const SelectStmt = struct {
     group_by: []const *const Expr = &.{},
     /// GROUP BY specification (ROLLUP/CUBE/GROUPING SETS)
     /// If non-null, overrides group_by with expanded grouping spec
-    group_by_spec: ?*const GroupBySpec = null,
+    /// All sets of keys if GROUP BY has more than keys: those of GROUPING SETS, ROLLUP and CUBE.
+    /// `group_by` is empty then.
+    grouping_sets: ?[]const []const *const Expr = null,
     having: ?*const Expr = null,
     order_by: []const OrderByItem = &.{},
     limit: ?*const Expr = null,
@@ -1521,6 +1518,8 @@ pub const ReindexStmt = union(enum) {
     index: []const u8,
     /// REINDEX TABLE <table_name>
     table: []const u8,
+    /// REINDEX SCHEMA <schema_name>
+    schema: []const u8,
     /// REINDEX DATABASE
     database,
 };

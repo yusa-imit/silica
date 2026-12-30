@@ -631,7 +631,7 @@ const SelectPlan = struct {
 
     fn hasGroups(self: *const SelectPlan) bool {
         const stmt = self.stmt;
-        if (stmt.group_by.len > 0 or stmt.group_by_spec != null) return true;
+        if (stmt.group_by.len > 0 or stmt.grouping_sets != null) return true;
         if (stmt.having != null) return true;
         for (self.outputs) |output| if (contains(.aggregate, output.expr)) return true;
         for (stmt.distinct_on) |expr| if (contains(.aggregate, expr)) return true;
@@ -641,40 +641,13 @@ const SelectPlan = struct {
     }
 
     fn resolveKeys(self: *SelectPlan) PlanError!void {
-        const spec = self.stmt.group_by_spec orelse {
+        const sets = self.stmt.grouping_sets orelse {
             for (self.stmt.group_by) |item| _ = try self.addKey(item);
             return;
         };
-        var sets = std.ArrayListUnmanaged([]const usize).empty;
-        switch (spec.*) {
-            .regular => |items| try sets.append(self.arena, try self.addKeys(items)),
-            .rollup => |items| {
-                const keys = try self.addKeys(items);
-                for (0..keys.len + 1) |left_out| {
-                    try sets.append(self.arena, keys[0 .. keys.len - left_out]);
-                }
-            },
-            .cube => |items| {
-                const keys = try self.addKeys(items);
-                if (keys.len > cube_keys_max) {
-                    const text = "CUBE has room for {d} columns, not {d}";
-                    return self.planner.refuse("54011", null, text, .{ cube_keys_max, keys.len });
-                }
-                var mask = @as(u32, 1) << @intCast(keys.len);
-                while (mask > 0) {
-                    mask -= 1;
-                    var set = std.ArrayListUnmanaged(usize).empty;
-                    for (keys, 0..) |key, i| {
-                        if (mask >> @intCast(i) & 1 == 1) try set.append(self.arena, key);
-                    }
-                    try sets.append(self.arena, set.items);
-                }
-            },
-            .grouping_sets => |list| for (list) |items| {
-                try sets.append(self.arena, try self.addKeys(items));
-            },
-        }
-        self.grouping_sets = sets.items;
+        const places = try self.arena.alloc([]const usize, sets.len);
+        for (places, sets) |*own, items| own.* = try self.addKeys(items);
+        self.grouping_sets = places;
     }
 
     fn addKeys(self: *SelectPlan, items: []const *const Expr) PlanError![]const usize {
@@ -1405,7 +1378,7 @@ const one_column = [_]ast.ResultColumn{.{ .expr = .{ .value = &one } }};
 /// A query that has rows whenever `stmt` has them, for EXISTS. It leaves out the SELECT list if
 /// that says nothing about it, so an error in the list is no error of EXISTS.
 pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
-    if (stmt.set_operation != null or stmt.group_by_spec != null or stmt.having != null or
+    if (stmt.set_operation != null or stmt.grouping_sets != null or stmt.having != null or
         stmt.offset != null) return stmt;
     if (stmt.limit) |limit| if (!isOneOrMore(limit)) return stmt;
     for (stmt.columns) |column| {

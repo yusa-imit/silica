@@ -14,6 +14,7 @@ const range_function = @import("range_function.zig");
 const pattern_list = @import("pattern_list.zig");
 const regexp_function = @import("regexp_function.zig");
 const search_function = @import("search_function.zig");
+const spread_function = @import("spread_function.zig");
 const text_function = @import("text_function.zig");
 const time_function = @import("time_function.zig");
 const Value = @import("executor.zig").Value;
@@ -230,7 +231,7 @@ const functions = std.StaticStringMap(Function).initComptime(
     array_function.functions ++ json_function.functions ++ json_path_function.functions ++
         math_function.functions ++ network_function.functions ++ range_function.functions ++
         pattern_list.functions ++ regexp_function.functions ++ search_function.functions ++
-        text_function.functions ++ time_function.functions,
+        spread_function.functions ++ text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

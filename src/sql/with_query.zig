@@ -72,7 +72,7 @@ fn mistakeOfStep(cte: *const ast.CteDefinition, step: *const ast.SelectStmt) ?[]
         }
     }
     if (step.having != null) return no_aggregates;
-    const has_groups = step.group_by.len > 0 or step.group_by_spec != null or step.distinct;
+    const has_groups = step.group_by.len > 0 or step.grouping_sets != null or step.distinct;
     if (cte.cycle != null and has_groups) return no_groups_in_cycle;
 
     const from = step.from orelse return outside_from;

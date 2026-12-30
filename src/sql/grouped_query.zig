@@ -211,7 +211,7 @@ const Groups = struct {
     fn regroup(self: *Groups, db: *Database, common: ?*const CommonTable) !bool {
         const query = &self.query;
         if (query.with.queries.len > 0 or query.set_operation != null or
-            query.locking_clauses.len > 0 or query.group_by_spec != null or
+            query.locking_clauses.len > 0 or query.grouping_sets != null or
             query.group_by.len > 0 or query.having != null or query.offset != null or
             query.distinct or query.with_ties or query.from == null) return false;
         if (with_inline.canChange(query)) return false;

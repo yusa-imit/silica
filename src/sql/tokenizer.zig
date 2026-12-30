@@ -30,7 +30,46 @@ pub fn unquoteString(arena: Allocator, literal: []const u8) UnquoteError![]const
     if (literal[0] != '\'') return unescape(arena, literal[2 .. literal.len - 1]);
     const inner = literal[1 .. literal.len - 1];
     if (std.mem.findScalar(u8, inner, '\'') == null) return inner;
-    return std.mem.replaceOwned(u8, arena, inner, "''", "'");
+    var text: std.ArrayList(u8) = try .initCapacity(arena, inner.len);
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, inner, at, '\'')) |quote| {
+        text.appendSliceAssumeCapacity(inner[at..quote]);
+        at = takeQuote(inner, quote, &text);
+    }
+    text.appendSliceAssumeCapacity(inner[at..]);
+    return text.items;
+}
+
+/// Goes on behind a quote inside of a literal: it is the first one of two, which are a quote, or
+/// the literal ends at it and goes on in a later line.
+fn takeQuote(inner: []const u8, quote: usize, text: *std.ArrayList(u8)) usize {
+    const next = quote + 1;
+    if (continuation(inner[next..])) |len| return next + len;
+    assert(inner[next] == '\'');
+    text.appendAssumeCapacity('\'');
+    return next + 1;
+}
+
+/// A literal goes on after its end if nothing but blanks and at least one end of a line come
+/// before the next quote, as in the SQL standard: `'a'` and `'b'` in two lines are `'ab'`. `rest`
+/// begins behind the first part. Gives where the next part begins, behind its quote.
+fn continuation(rest: []const u8) ?usize {
+    var has_newline = false;
+    var at: usize = 0;
+    while (at < rest.len) switch (rest[at]) {
+        '\n', '\r' => {
+            has_newline = true;
+            at += 1;
+        },
+        ' ', '\t', 0x0b, 0x0c => at += 1,
+        '-' => {
+            if (!std.mem.startsWith(u8, rest[at..], "--")) return null;
+            at = std.mem.findScalarPos(u8, rest, at, '\n') orelse return null;
+        },
+        '\'' => return if (has_newline) at + 1 else null,
+        else => return null,
+    };
+    return null;
 }
 
 /// The text between the quotes of an `E'...'`.
@@ -38,9 +77,8 @@ fn unescape(arena: Allocator, inner: []const u8) UnquoteError![]const u8 {
     var text: std.ArrayList(u8) = try .initCapacity(arena, inner.len);
     var at: usize = 0;
     while (at < inner.len) {
-        if (inner[at] == '\'') { // The first one of two.
-            text.appendAssumeCapacity('\'');
-            at += 2;
+        if (inner[at] == '\'') {
+            at = takeQuote(inner, at, &text);
         } else if (inner[at] == '\\') {
             at += 1 + try unescapeOne(inner[at + 1 ..], &text);
         } else {
@@ -990,6 +1028,7 @@ pub const Tokenizer = struct {
                     self.pos += 1;
                     continue;
                 }
+                if (self.goesOn()) continue;
                 return .{ .type = .string_literal, .start = start, .len = self.pos - start };
             }
             self.pos += 1;
@@ -997,6 +1036,12 @@ pub const Tokenizer = struct {
 
         // Unterminated string
         return .{ .type = .invalid, .start = start, .len = self.pos - start };
+    }
+
+    /// Whether the literal that ended here goes on in a later line. If so, goes to that part.
+    fn goesOn(self: *Tokenizer) bool {
+        self.pos += @intCast(continuation(self.source[self.pos..]) orelse return false);
+        return true;
     }
 
     /// `E'...'`, where a backslash takes away the meaning of the quote after it.
@@ -1010,7 +1055,7 @@ pub const Tokenizer = struct {
                 continue;
             }
             self.pos += 1;
-            if (rest[0] == '\'') {
+            if (rest[0] == '\'' and !self.goesOn()) {
                 return .{ .type = .string_literal, .start = start, .len = self.pos - start };
             }
         }
@@ -1578,6 +1623,9 @@ test "the escapes of a string literal" {
         .{ "E'\\U00110000'", error.InvalidEscape },
         .{ "E'\\xEA'", error.InvalidText },
         .{ "E'\\0'", error.InvalidText },
+        .{ "'a'\n'b'", "ab" },
+        .{ "'it''s'  -- it's\n\t'''one'\r\n ''", "it's'one" },
+        .{ "E'\\n'\n'\\t''\\''", "\n\t''" },
         .{ "$$$$", "" },
         .{ "$$it's \\n$$", "it's \\n" },
         .{ "$a$ $$ $a$", " $$ " },

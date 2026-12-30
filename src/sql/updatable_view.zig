@@ -58,7 +58,9 @@ const others = " are not automatically updatable.";
 /// Why the rows of a query are not those of one table, or null if they are.
 fn obstacleIn(db: *Database, query: *const ast.SelectStmt) ?[]const u8 {
     if (query.distinct or query.distinct_on.len > 0) return "Views containing DISTINCT" ++ others;
-    if (query.group_by.len > 0) return "Views containing GROUP BY" ++ others;
+    if (query.group_by.len > 0 or query.grouping_sets != null) {
+        return "Views containing GROUP BY" ++ others;
+    }
     if (query.having != null) return "Views containing HAVING" ++ others;
     if (query.set_operation != null) {
         return "Views containing UNION, INTERSECT, or EXCEPT" ++ others;

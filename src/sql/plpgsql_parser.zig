@@ -692,6 +692,7 @@ pub const Reader = struct {
         const can_have_into = switch (sql.peek().type) {
             .kw_select, .kw_with, .kw_values, .kw_table => true,
             .kw_insert, .kw_update, .kw_delete, .kw_merge => true,
+            .kw_explain, .kw_show => true,
             else => false,
         };
         if (can_have_into) {
@@ -1004,14 +1005,14 @@ pub const Reader = struct {
     }
 
     fn readElements(self: *Reader) Error!tree.Loop.Kind {
-        const place = try self.readPlace();
+        const places = try self.readPlaces();
         const has_slice = self.sql.matchWord("slice");
         const slice = if (has_slice) try self.sql.parseTypeNumber() else 0;
         try self.sql.expectWord("in");
         try self.sql.expectWord("array");
         const array = try self.readExpression();
         try self.sql.expectWord("loop");
-        return .{ .elements = .{ .place = place, .array = array, .slice = slice } };
+        return .{ .elements = .{ .places = places, .array = array, .slice = slice } };
     }
 
     fn readFor(self: *Reader) Error!tree.Loop.Kind {

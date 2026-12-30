@@ -864,3 +864,27 @@ test "rows that go to another partition change once, and stay below the table of
 test "HAVING and arrays with composite types and NULL, and rounding far from the point" {
     try expectAnswers("unusual_values");
 }
+
+test "whole numbers without room in their type" {
+    try expectAnswers("integer_size");
+}
+
+test "functions that read the answer of EXPLAIN and SHOW, and EXPLAIN of functions" {
+    try expectAnswers("plpgsql_explain");
+}
+
+test "the settings of the planner" {
+    try expectAnswers("planner_setting");
+}
+
+test "GROUP BY with several lists of sets, joins with all ON behind them, and texts in lines" {
+    try expectAnswers("query_syntax");
+}
+
+test "VARIADIC for a function of silica, format, and string_agg of a BYTEA" {
+    try expectAnswers("spread_function");
+}
+
+test "FOREACH over rows with several variables, and REINDEX SCHEMA" {
+    try expectAnswers("foreach");
+}

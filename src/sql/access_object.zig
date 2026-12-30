@@ -72,6 +72,7 @@ pub fn check(db: *Database, arena: Allocator, stmt: *const ast.Stmt) EngineError
         .copy => |*copy| try own.mayCopy(copy),
         .reindex => |*reindex| switch (reindex.*) {
             .index, .table => |name| try own.ownsRelation(name),
+            .schema => |name| try own.ownsSchema(name),
             .database => return access.notOwner(db, "database", privilege.own_name),
         },
         .create_type, .alter_type, .drop_type => try own.aboutType(stmt),

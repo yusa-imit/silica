@@ -1052,12 +1052,23 @@ const Formatter = struct {
     /// The argument with a number, which is 1 for the first one after the template.
     fn valueAt(self: *Formatter, number: ?usize) Error!Value {
         const index = if (number) |one| blk: {
-            if (one == 0) return error.InvalidArgument;
-            break :blk one - 1;
+            if (one > 0) break :blk one - 1;
+            const text = "format specifies argument 0, but arguments are numbered from 1";
+            return invalid(text, .{});
         } else self.next_index;
-        if (index >= self.values.len) return error.InvalidArgument;
+        if (index >= self.values.len) return invalid("too few arguments for format()", .{});
         self.next_index = index + 1;
         return self.values[index];
+    }
+
+    fn invalid(comptime text: []const u8, args: anytype) Error {
+        return reason.give(error.InvalidArgument, "22023", text, args);
+    }
+
+    fn unterminated() Error {
+        const err = invalid("unterminated format() type specifier", .{});
+        reason.suggest("For a single \"%\" use \"%%\".", .{});
+        return err;
     }
 
     fn writeValue(self: *Formatter) Error!void {
@@ -1075,7 +1086,15 @@ const Formatter = struct {
         if (width == 0 and self.peek() == '*') width = try self.takeWidth();
         if (width < 0) is_left = true;
 
-        const kind = self.take() orelse return error.InvalidArgument;
+        const kind = self.take() orelse return unterminated();
+        if (std.mem.findScalar(u8, "sIL", kind) == null) {
+            const len = std.unicode.utf8ByteSequenceLength(kind) catch 1;
+            const own = self.template[self.at - 1 ..];
+            const text = "unrecognized format() type specifier \"{s}\"";
+            const err = invalid(text, .{own[0..@min(len, own.len)]});
+            reason.suggest("For a single \"%\" use \"%%\".", .{});
+            return err;
+        }
         const value = try self.valueAt(position);
         var shown: std.ArrayList(u8) = .empty;
         defer shown.deinit(self.gpa);
@@ -1093,7 +1112,10 @@ const Formatter = struct {
         assert(self.peek() == '*');
         self.at += 1;
         const number = try self.takeNumber();
-        if (number != null and self.take() != '$') return error.InvalidArgument;
+        if (number != null and self.take() != '$') {
+            const text = "width argument position must be ended by \"$\"";
+            return invalid(text, .{});
+        }
         const value = try self.valueAt(number);
         if (value == .null_value) return 0;
         return if (value == .integer) value.integer else error.TypeError;
@@ -1103,7 +1125,10 @@ const Formatter = struct {
         switch (kind) {
             's' => if (value != .null_value) try appendShown(self.gpa, out, value),
             'I' => {
-                if (value == .null_value) return error.InvalidArgument;
+                if (value == .null_value) {
+                    const text = "null values cannot be formatted as an SQL identifier";
+                    return reason.give(error.InvalidArgument, "22004", text, .{});
+                }
                 var name: std.ArrayList(u8) = .empty;
                 defer name.deinit(self.gpa);
                 try appendShown(self.gpa, &name, value);
@@ -1113,7 +1138,7 @@ const Formatter = struct {
                 if (value == .null_value) return out.appendSlice(self.gpa, "NULL");
                 try appendLiteral(self.gpa, out, value);
             },
-            else => return error.InvalidArgument,
+            else => unreachable, // SAFETY: `writeValue` lets no other one come here.
         }
     }
 };

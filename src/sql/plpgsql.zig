@@ -1611,10 +1611,10 @@ const Run = struct {
                 // The statements of the loop can change the array.
                 const copy = try value.dupe(self.owner);
                 defer copy.free(self.owner);
-                const list = try self.partsOf(&of.place, copy.array, of.slice);
+                const list = try self.partsOf(of.places, copy.array, of.slice);
                 defer self.owner.free(list);
                 for (list) |element| {
-                    try self.assign(&of.place, .{ .plain = element });
+                    try self.giveElement(of.places, element);
                     if (after(try self.statements(own.statements), label)) |next| return next;
                 }
                 self.setFound(list.len);
@@ -1623,10 +1623,18 @@ const Run = struct {
         }
     }
 
+    fn giveElement(self: *Run, places: []const tree.Place, element: Value) EngineError!void {
+        if (places.len == 1) return self.assign(&places[0], .{ .plain = element });
+        if (element == .null_value) return self.giveRow(places, &.{}, null);
+        if (element == .record) return self.giveRow(places, &.{}, element.record.values);
+        const text = "cannot assign non-composite value to a row variable";
+        return self.db.refuse("42804", "", text, .{});
+    }
+
     /// What FOREACH gives its variable, one after the other.
     fn partsOf(
         self: *Run,
-        place: *const tree.Place,
+        places: []const tree.Place,
         array: []const Value,
         slice: u32,
     ) EngineError![]const Value {
@@ -1635,8 +1643,10 @@ const Run = struct {
             const text = "slice dimension ({d}) is out of the valid range 0..{d}";
             return self.db.refuse("2202E", "", text, .{ slice, dimensions });
         }
+        const place = &places[0];
         const known = self.compiled.known[place.variable];
-        const is_array = known == .plain and known.plain.column_type == .array;
+        const is_array = places.len == 1 and
+            known == .plain and known.plain.column_type == .array;
         if (place.steps.len == 0 and is_array != (slice > 0)) {
             const text = if (is_array)
                 "FOREACH loop variable must not be of an array type"
@@ -2189,10 +2199,9 @@ const Run = struct {
             .dynamic => |*dynamic| stmt: {
                 const text = try self.dynamicOf(dynamic);
                 self.sql = text.sql;
-                break :stmt text.stmt orelse {
-                    const refused = "a loop needs a query that gives rows";
-                    return self.db.refuse("42601", "", refused, .{});
-                };
+                const stmt = text.stmt orelse return self.refuseToOpen(text.sql);
+                if (!givesRows(&stmt)) return self.refuseToOpen(text.sql);
+                break :stmt stmt;
             },
         };
         const rows = try self.readInto(gpa, stmt, wanted);
@@ -2227,7 +2236,7 @@ const Run = struct {
 
     fn checkCanRun(self: *Run, stmt: *const ast.Stmt) EngineError!void {
         const word = switch (stmt.*) {
-            .select => return,
+            .select, .explain, .show => return,
             .insert => "INSERT",
             .update => "UPDATE",
             .delete => "DELETE",
@@ -2254,8 +2263,8 @@ const Run = struct {
         }
         const rows = try self.read(stmt, try self.wantedFor(stmt, into));
         self.sql = "";
-        self.setFound(rows.count);
-        if (into) |own| try self.takeRow(own, &rows, stmt != .select);
+        if (stmt == .select or changesRows(&stmt)) self.setFound(rows.count);
+        if (into) |own| try self.takeRow(own, &rows, changesRows(&stmt));
     }
 
     /// CALL. The variables that stand for OUT parameters get their values.
@@ -2316,17 +2325,25 @@ const Run = struct {
 
     fn givesRows(stmt: *const ast.Stmt) bool {
         return switch (stmt.*) {
-            .select => true,
+            .select, .explain, .show => true,
             inline .insert, .update, .delete => |*change| change.returning != null,
             else => false,
         };
     }
 
-    /// Whether the statement is one of those that read or change rows.
+    fn changesRows(stmt: *const ast.Stmt) bool {
+        return switch (stmt.*) {
+            .select, .explain, .show => false,
+            else => true,
+        };
+    }
+
+    /// Whether the statement is one of those that read or change rows, or tell about them.
     fn isPlanned(sql: *const tree.Sql) bool {
         return switch (sql.tokens[0].type) {
             .kw_select, .kw_with, .kw_values, .kw_table, .left_paren => true,
             .kw_insert, .kw_update, .kw_delete, .kw_merge => true,
+            .kw_explain, .kw_show => true,
             else => false,
         };
     }
@@ -2344,7 +2361,7 @@ const Run = struct {
     ) Allocator.Error!inside.Wanted {
         const own = into orelse return .{};
         return .{
-            .rows_max = if (stmt != .select) null else if (own.is_strict) 2 else 1,
+            .rows_max = if (changesRows(&stmt)) null else if (own.is_strict) 2 else 1,
             .has_columns = self.needsColumns(own.places),
             .shown = try self.shownFor(own.places),
         };
@@ -2424,7 +2441,8 @@ const Run = struct {
             .dynamic => |*dynamic| try self.dynamicOf(dynamic),
         };
         const stmt = text.stmt orelse return self.refuseToOpen(text.sql);
-        if (stmt == .call or !givesRows(&stmt)) return self.refuseToOpen(text.sql);
+        const has_plan = stmt != .call and stmt != .explain and stmt != .show;
+        if (!has_plan or !givesRows(&stmt)) return self.refuseToOpen(text.sql);
         try self.checkCanRun(&stmt);
         if (stmt != .select) try inside.checkCanChange(self.db);
         self.sql = text.sql;
@@ -2535,7 +2553,7 @@ const Run = struct {
         }
         const stmt = try inside.parse(db, arena, sql, self.transition);
         switch (stmt) {
-            .select, .insert, .update, .delete, .merge, .call => {},
+            .select, .insert, .update, .delete, .merge, .call, .explain, .show => {},
             .transaction => |own| switch (own) {
                 .set, .set_session, .set_constraints => return .{ .sql = sql, .stmt = null },
                 else => {
@@ -2578,7 +2596,7 @@ const Run = struct {
         self.sql = "";
         // Unlike other statements, EXECUTE leaves FOUND as it is.
         const own = into orelse return;
-        try self.takeRow(own, &rows, stmt != .select);
+        try self.takeRow(own, &rows, changesRows(&stmt));
     }
 
     /// Runs a statement such as CREATE TABLE.
@@ -2593,7 +2611,7 @@ const Run = struct {
             .set, .set_session, .set_constraints => {},
             else => return self.refuseTransaction(&stmt.transaction),
         };
-        if (stmt == .vacuum or stmt == .copy or stmt == .explain or stmt == .show) {
+        if (stmt == .vacuum or stmt == .copy) {
             const text = "this statement is not supported in PL/pgSQL";
             return db.refuse("0A000", "", text, .{});
         }

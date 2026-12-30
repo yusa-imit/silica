@@ -1995,7 +1995,8 @@ pub fn evalExpr(
         .unary_op => |op| {
             const operand = try evalExpr(io, allocator, op.operand, row, catalog);
             defer operand.free(allocator);
-            return evalUnaryOp(allocator, op.op, .{ .value = operand, .expr = op.operand });
+            const side: Operand = .{ .value = operand, .expr = op.operand };
+            return arithmetic.sized(try evalUnaryOp(allocator, op.op, side), op.size);
         },
 
         .binary_op => |op| {
@@ -2006,17 +2007,21 @@ pub fn evalExpr(
                 return truthValue(try evalComparison(io, allocator, &op, row, catalog));
             }
             const lent_left = lentValue(row, op.left);
-            const left = lent_left orelse try evalExpr(io, allocator, op.left, row, catalog);
+            const left = lent_left orelse evalExpr(io, allocator, op.left, row, catalog) catch |err|
+                return if (counts(err, op.left, &.{op.right})) err else .null_value;
             defer if (lent_left == null) left.free(allocator);
             const lent_right = lentValue(row, op.right);
-            const right = lent_right orelse try evalExpr(io, allocator, op.right, row, catalog);
+            const right = lent_right orelse
+                evalExpr(io, allocator, op.right, row, catalog) catch |err|
+                return if (counts(err, op.right, &.{op.left})) err else .null_value;
             defer if (lent_right == null) right.free(allocator);
-            return evalOperands(
+            const result = try evalOperands(
                 allocator,
                 op.op,
                 .{ .value = left, .expr = op.left },
                 .{ .value = right, .expr = op.right },
             );
+            return arithmetic.sized(result, op.size);
         },
 
         .is_null => |is| {
@@ -2076,7 +2081,10 @@ pub fn evalExpr(
             if (fc.row_type != null) {
                 return json_fields.evaluate(io, allocator, &fc, row, catalog);
             }
-            return evalFunctionCall(io, allocator, fc, row, catalog);
+            return arithmetic.sized(
+                try evalFunctionCall(io, allocator, fc, row, catalog),
+                fc.size,
+            );
         },
 
         // Window function values are pre-computed by WindowOp and stored in the row.
@@ -2190,7 +2198,8 @@ noinline fn evalInRange(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Truth {
-    const value = try evalExpr(io, gpa, between.expr, row, catalog);
+    const value = evalExpr(io, gpa, between.expr, row, catalog) catch |err|
+        return if (counts(err, between.expr, &.{ between.low, between.high })) err else null;
     defer value.free(gpa);
     const low = try evalExpr(io, gpa, between.low, row, catalog);
     defer low.free(gpa);
@@ -2298,10 +2307,12 @@ fn evalComparison(
     catalog: ?*Catalog,
 ) EvalError!Truth {
     const lent_left = lentValue(row, operation.left);
-    const left = lent_left orelse try evalExpr(io, gpa, operation.left, row, catalog);
+    const left = lent_left orelse evalExpr(io, gpa, operation.left, row, catalog) catch |err|
+        return if (counts(err, operation.left, &.{operation.right})) err else null;
     defer if (lent_left == null) left.free(gpa);
     const lent_right = lentValue(row, operation.right);
-    const right = lent_right orelse try evalExpr(io, gpa, operation.right, row, catalog);
+    const right = lent_right orelse evalExpr(io, gpa, operation.right, row, catalog) catch |err|
+        return if (counts(err, operation.right, &.{operation.left})) err else null;
     defer if (lent_right == null) right.free(gpa);
     return compareOperands(
         gpa,
@@ -2310,6 +2321,34 @@ fn evalComparison(
         .{ .value = right, .expr = operation.right },
     );
 }
+
+/// Whether the error of an operand is one of the statement. PostgreSQL knows that `x * y = NULL` is
+/// NULL before it reads a row, and never finds out that `x * y` has no room in its type. An operand
+/// without a column is computed at the same time as that.
+noinline fn counts(
+    err: EvalError,
+    operand: *const ast.Expr,
+    others: []const *const ast.Expr,
+) bool {
+    switch (err) {
+        error.ValueOutOfRange, error.DivisionByZero, error.InvalidArgument => {},
+        else => return true,
+    }
+    for (others) |other| {
+        var expr = rewrite.bare(other);
+        while (expr.* == .cast) expr = rewrite.bare(expr.cast.expr);
+        if (expr.* != .null_literal) return true;
+    }
+    return !rewrite.any(ReadsColumn{}, *const ast.Expr, operand);
+}
+
+const ReadsColumn = struct {
+    pub const enters_queries = true;
+
+    pub fn holds(_: ReadsColumn, expr: *const ast.Expr) ?bool {
+        return if (expr.* == .column_ref) true else null;
+    }
+};
 
 /// The value of an expression that is only the name of a column or a text. It belongs to the row or
 /// to the statement, so that an operator does not have to copy a long text to look at it. Null for
@@ -2474,7 +2513,9 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     }
     std.debug.assert(op == .negate);
     return switch (operand) {
-        .integer => |v| .{ .integer = std.math.negate(v) catch return EvalError.ValueOutOfRange },
+        .integer => |v| .{ .integer = std.math.negate(v) catch |err| switch (err) {
+            error.Overflow => return arithmetic.beyondBigint(),
+        } },
         .real => |v| .{ .real = -v },
         .numeric => |v| .{ .numeric = try numeric_math.negated(gpa, v) },
         .interval => |v| .{ .interval = try arithmetic.negated(v) },
@@ -5085,19 +5126,21 @@ pub const MatchRecognizeOp = struct {
             .unary_op => |op| {
                 const operand = try self.evalMatchExpr(alloc, op.operand, ctx);
                 defer operand.free(alloc);
-                return evalUnaryOp(alloc, op.op, .{ .value = operand, .expr = op.operand });
+                const side: Operand = .{ .value = operand, .expr = op.operand };
+                return arithmetic.sized(try evalUnaryOp(alloc, op.op, side), op.size);
             },
             .binary_op => |op| {
                 const left = try self.evalMatchExpr(alloc, op.left, ctx);
                 defer left.free(alloc);
                 const right = try self.evalMatchExpr(alloc, op.right, ctx);
                 defer right.free(alloc);
-                return evalOperands(
+                const result = try evalOperands(
                     alloc,
                     op.op,
                     .{ .value = left, .expr = op.left },
                     .{ .value = right, .expr = op.right },
                 );
+                return arithmetic.sized(result, op.size);
             },
             else => {},
         }
