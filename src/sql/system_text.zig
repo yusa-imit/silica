@@ -381,7 +381,19 @@ pub fn writeConstraint(
             try writeExclusion(out, snapshot, table.?, constraint.name, signs, is_pretty);
         },
     }
-    const flags = constraint.flags;
+    try writeConstraintFlags(out, constraint.flags);
+}
+
+/// What `pg_get_constraintdef` has for a constraint trigger.
+pub fn writeTriggerConstraint(
+    out: *Writer,
+    constraint: *const ast.TriggerConstraint,
+) Writer.Error!void {
+    try out.writeAll("TRIGGER");
+    try writeConstraintFlags(out, constraint.flags);
+}
+
+fn writeConstraintFlags(out: *Writer, flags: ast.ConstraintFlags) Writer.Error!void {
     if (flags.is_deferrable) try out.writeAll(" DEFERRABLE");
     if (flags.is_deferred) try out.writeAll(" INITIALLY DEFERRED");
     if (flags.is_not_valid) try out.writeAll(" NOT VALID");
@@ -741,6 +753,11 @@ pub fn writeTrigger(
     };
     var dump: Dump = .init(snapshot.db, out);
     defer dump.deinit();
-    const names: Dump.TriggerNames = .{ .table = table.written(), .function = function };
+    var from: Writer.Allocating = .init(arena);
+    if (trigger.constraint) |*constraint| {
+        if (constraint.from.len > 0) try writeTable(&from.writer, snapshot, constraint.from);
+    }
+    const names: Dump.TriggerNames =
+        .{ .table = table.written(), .function = function, .from = from.written() };
     try dump.writeTriggerStatement(&shown, names);
 }

@@ -113,6 +113,7 @@ const Compiled = struct {
     const Ready = struct {
         schema: u64,
         shapes: []const u32,
+        transition: ast.TransitionNames,
         /// See `Run.fired_table`.
         table: []const u8,
         found: Found,
@@ -381,7 +382,7 @@ fn checkCalls(
     for (body.main.action.block.statements) |*statement| {
         const sql = statement.action.run.sql;
         if (!Run.isCall(sql)) continue;
-        const stmt = try inside.parse(db, arena, sql.text);
+        const stmt = try inside.parse(db, arena, sql.text, .{});
         const procedure = try routine.procedureCalled(db, &stmt.call, types);
         if (procedure.outputs.len > 0) return db.refuse("0A000", "", no_outputs_in_sql, .{});
     }
@@ -617,7 +618,7 @@ pub fn fire(
         const text = "control reached end of trigger procedure without RETURN";
         return run.fail(db.refuse("2F005", "", text, .{}));
     }
-    if (event.trigger.level == .statement or event.trigger.timing != .before) return null;
+    if (event.trigger.level == .statement or event.trigger.timing == .after) return null;
     const result = run.record_result;
     if (result.isNull()) return null;
     if (result.values.len != event.types.len) {
@@ -805,6 +806,8 @@ const Run = struct {
     record_result: Record = .{},
     /// The table whose trigger runs, or empty.
     fired_table: []const u8 = "",
+    /// The names of the trigger for the rows of its statement.
+    transition: ast.TransitionNames = .{},
     row_count: u64 = 0,
     /// Where it is. Null before the first statement.
     place: ?Place = null,
@@ -884,6 +887,7 @@ const Run = struct {
         const first = self.compiled.given.trigger.?;
         const own = event.trigger;
         self.fired_table = event.table;
+        self.transition = own.transition;
         for (std.enums.values(TriggerVariable), first..) |variable, place| {
             const text: []const u8 = switch (variable) {
                 .new, .old => {
@@ -899,6 +903,7 @@ const Run = struct {
                     continue;
                 },
                 .tg_argv => {
+                    if (own.arguments.len == 0) continue; // NULL, as in PostgreSQL.
                     const list = try self.gpa.alloc(Value, own.arguments.len);
                     for (list, own.arguments) |*to, argument| to.* = .{ .text = argument };
                     try self.keep(place, .{ .array = list });
@@ -1956,6 +1961,7 @@ const Run = struct {
         }
         for (list.items) |*entry| {
             if (entry.schema != version or !std.mem.eql(u32, entry.shapes, shapes)) continue;
+            if (!entry.transition.eql(self.transition)) continue;
             if (std.mem.eql(u8, entry.table, self.fired_table)) return &entry.found;
         }
         const arena = compiled.arena.allocator();
@@ -1971,12 +1977,17 @@ const Run = struct {
             .row_types = try self.rowTypes(arena),
             .parameter_count = compiled.parameter_count,
             .sql = sql,
+            .transition = self.transition,
         };
         const found = try finder.find();
         if (found.code == .expr) try self.checkNames(&found);
         try list.append(arena, .{
             .schema = version,
             .shapes = try arena.dupe(u32, shapes),
+            .transition = .{
+                .old = try arena.dupe(u8, self.transition.old),
+                .new = try arena.dupe(u8, self.transition.new),
+            },
             .table = try arena.dupe(u8, self.fired_table),
             .found = found,
         });
@@ -2405,7 +2416,7 @@ const Run = struct {
             const found = (try self.ready(argument)).*;
             target.* = try names_mod.typeOf(db, arena, &found, to.*);
         }
-        const stmt = try inside.parse(db, arena, sql);
+        const stmt = try inside.parse(db, arena, sql, self.transition);
         switch (stmt) {
             .select, .insert, .update, .delete, .merge, .call => {},
             .transaction => |own| switch (own) {
@@ -2459,7 +2470,7 @@ const Run = struct {
         const scratch = self.scratch.allocator();
         const arena = try scratch.create(ast.AstArena);
         arena.* = .init(scratch);
-        const stmt = try inside.parse(db, arena, sql);
+        const stmt = try inside.parse(db, arena, sql, self.transition);
         const is_setting = stmt == .set or stmt == .reset or stmt == .transaction;
         if (stmt == .transaction) switch (stmt.transaction) {
             .set, .set_session, .set_constraints => {},

@@ -178,12 +178,13 @@ const Rows = struct {
         try self.list.append(self.arena, values);
     }
 
+    /// A constraint that is no foreign key has a blank in the place of the actions of one.
     fn emptyValue(column: *const ColumnInfo) Value {
         return switch (column.column_type) {
             .integer => .{ .integer = 0 },
             .real => .{ .real = 0 },
             .boolean => .{ .boolean = false },
-            .text => .{ .text = "" },
+            .text => .{ .text = if (std.mem.startsWith(u8, column.name, "conf")) " " else "" },
             .blob => .{ .blob = "" },
             .array => .{ .array = &.{} },
             else => .null_value,
@@ -725,6 +726,26 @@ const Rows = struct {
                 try self.addConstraint(relation, constraint);
             }
         }
+        for (try partition_system.triggers(self.snapshot, self.arena)) |*own| {
+            if (own.trigger.constraint != null) try self.addTriggerConstraint(&own.trigger);
+        }
+    }
+
+    fn addTriggerConstraint(self: *Rows, trigger: *const StoredTrigger) !void {
+        const relation = self.snapshot.findRelation(trigger.table) orelse return;
+        const flags = trigger.constraint.?.flags;
+        try self.add(.pg_constraint, .{
+            .oid = try constraintNumber(self.snapshot, trigger.table, trigger.name),
+            .conname = trigger.name,
+            .connamespace = relation.schema,
+            .contype = "t",
+            .condeferrable = flags.is_deferrable,
+            .condeferred = flags.is_deferred,
+            .convalidated = true,
+            .conrelid = relation.number,
+            .conislocal = true,
+            .connoinherit = true,
+        });
     }
 
     fn addConstraint(
@@ -1483,7 +1504,16 @@ const Rows = struct {
                 .function => |call| call,
             };
             const has_condition = trigger.when_sql.len > 0;
+            const constraint: ast.TriggerConstraint = trigger.constraint orelse .{};
+            const from = self.snapshot.findRelation(constraint.from);
             try self.add(.pg_trigger, .{
+                .tgconstrrelid = if (from) |table| table.number else 0,
+                .tgconstraint = if (trigger.constraint == null)
+                    0
+                else
+                    try constraintNumber(self.snapshot, trigger.table, trigger.name),
+                .tgdeferrable = constraint.flags.is_deferrable,
+                .tginitdeferred = constraint.flags.is_deferred,
                 .oid = own.number,
                 .tgrelid = relation.number,
                 .tgparentid = own.parent,
@@ -1494,8 +1524,14 @@ const Rows = struct {
                 .tgenabled = if (trigger.is_enabled) "O" else "D",
                 .tgnargs = call.arguments.len,
                 .tgqual = if (has_condition) @as(?[]const u8, trigger.when_sql) else null,
+                .tgoldtable = givenName(trigger.transition.old),
+                .tgnewtable = givenName(trigger.transition.new),
             });
         }
+    }
+
+    fn givenName(name: []const u8) ?[]const u8 {
+        return if (name.len > 0) name else null;
     }
 
     fn triggerBits(trigger: *const StoredTrigger) u16 {

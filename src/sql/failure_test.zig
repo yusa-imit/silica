@@ -149,13 +149,13 @@ test "a view is told from a table that does not exist" {
         .{
             "CREATE TRIGGER x AFTER INSERT ON v FOR EACH ROW AS 'SELECT 1'",
             "42809",
-            no_table,
+            "\"v\" is a view",
             "v FOR EACH ROW AS 'SELECT 1'",
         },
         .{
             "DELETE FROM j",
             "55000",
-            "cannot change rows of view \"j\", which is more than a part of one table",
+            "cannot delete from view \"j\"",
             "j",
         },
     });

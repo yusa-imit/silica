@@ -547,6 +547,6 @@ test "the views of information_schema" {
         error.ParseError,
         "INSERT INTO information_schema.tables (table_name) VALUES ('a')",
     );
-    try session.expectError(error.AnalysisError, "DELETE FROM counted");
-    try session.expectError(error.AnalysisError, "DELETE FROM numbered");
+    try session.expectError(error.ViewNotUpdatable, "DELETE FROM counted");
+    try session.expectError(error.ViewNotUpdatable, "DELETE FROM numbered");
 }

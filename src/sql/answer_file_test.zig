@@ -755,3 +755,31 @@ test "ON DELETE SET NULL and SET DEFAULT for a part of the key" {
 test "numbers with more than 38 digits, NaN and infinity" {
     try expectAnswers("numeric_length");
 }
+
+test "tables with the rows that a statement has changed, for triggers" {
+    try expectAnswers("transition");
+    try expectAnswers("transition_change");
+    try expectAnswers("transition_partition");
+}
+
+test "triggers that cannot have such tables" {
+    try expectAnswers("transition_rule");
+}
+
+test "constraint triggers" {
+    try expectAnswers("constraint_trigger");
+    try expectAnswers("constraint_trigger_partition");
+}
+
+test "constraint triggers that wait for the end of the transaction" {
+    try expectAnswers("constraint_trigger_wait");
+}
+
+test "triggers that do the work of a statement on a view" {
+    try expectAnswers("instead_of");
+    try expectAnswers("instead_of_query");
+}
+
+test "what INSTEAD OF triggers can be, and what the catalog has of them" {
+    try expectAnswers("instead_of_rule");
+}

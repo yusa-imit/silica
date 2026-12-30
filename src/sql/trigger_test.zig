@@ -203,7 +203,6 @@ test "a trigger gives values of every type on" {
 test "a trigger runs statements that change rows, and nothing else" {
     var session = try Session.init(&.{
         "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
-        "CREATE VIEW v AS SELECT id, x FROM t",
     });
     defer session.deinit();
     const create = "CREATE TRIGGER bad AFTER INSERT ON t FOR EACH ";
@@ -219,31 +218,48 @@ test "a trigger runs statements that change rows, and nothing else" {
     try session.expectError(error.ParseError, create ++ "ROW AS ''");
     try session.expectError(
         error.AnalysisError,
-        "CREATE TRIGGER bad INSTEAD OF INSERT ON v FOR EACH ROW AS 'SELECT 1'",
+        "CREATE TRIGGER bad INSTEAD OF INSERT ON t FOR EACH ROW AS 'SELECT 1'",
     );
 }
 
-test "a view with an INSTEAD OF trigger from an older version takes no rows" {
+test "an INSTEAD OF trigger with statements" {
     var session = try Session.init(&.{
-        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
-        "CREATE VIEW v AS SELECT id FROM t",
-        "INSERT INTO v VALUES (1)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE VIEW v AS SELECT id, x * 10 AS big FROM t",
+        "CREATE TRIGGER i INSTEAD OF INSERT ON v FOR EACH ROW " ++
+            "AS 'INSERT INTO t VALUES (NEW.id, NEW.big / 10)'",
+        "CREATE TRIGGER u INSTEAD OF UPDATE ON v FOR EACH ROW " ++
+            "AS 'UPDATE t SET id = NEW.id, x = NEW.big / 10 WHERE id = OLD.id'",
+        "CREATE TRIGGER d INSTEAD OF DELETE ON v FOR EACH ROW " ++
+            "AS 'DELETE FROM t WHERE id = OLD.id'",
+        "INSERT INTO v VALUES (1, 10), (2, 20), (3, 30)",
     });
     defer session.deinit();
-    try session.db.beginWriting();
-    try session.db.catalog.createTrigger(&.{
-        .name = "instead",
-        .table_name = "v",
-        .timing = .instead_of,
-        .events = .initOne(.insert),
-        .action = .{ .statements = "SELECT 1" },
+    try session.expect("UPDATE v SET big = big * 2 WHERE id > 1 RETURNING *", "2|40;3|60");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|1;2|4;3|6");
+    try session.run("DELETE FROM v WHERE big > 40");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|1;2|4");
+    // Without one, the view changes its table.
+    try session.run("ALTER TRIGGER d DISABLE");
+    try session.run("DELETE FROM v WHERE id = 1");
+    try session.expect("SELECT * FROM t", "2|4");
+}
+
+test "EXPLAIN of a statement that INSTEAD OF triggers do" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE VIEW v AS SELECT id, x FROM t",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        "CREATE TRIGGER i INSTEAD OF UPDATE ON v FOR EACH ROW EXECUTE FUNCTION f()",
+        "INSERT INTO t VALUES (1, 10)",
     });
-    try session.db.commitTransaction();
-    try session.expectError(error.ViewNotUpdatable, "INSERT INTO v VALUES (2)");
-    try session.run("DELETE FROM v");
-    try session.run("ALTER TRIGGER instead DISABLE");
-    try session.run("INSERT INTO v VALUES (3)");
-    try session.expect("SELECT id FROM t", "3");
+    defer session.deinit();
+    try session.expect(
+        "EXPLAIN (COSTS OFF) UPDATE v SET x = 5 WHERE id = 1",
+        "Update on v;  ->  Subquery Scan on v;" ++
+            "        ->  Index Scan using t_pkey on t;              Index Cond: (id = 1)",
+    );
+    try session.expect("SELECT x FROM t", "10");
 }
 
 test "a column that the statements of a trigger name keeps its name" {

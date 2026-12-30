@@ -5,6 +5,10 @@
 //!   0xffff: u16, version: u8, flags: u8, events: u8, table, name, WHEN
 //!   count: u16, columns behind UPDATE OF
 //!   the function and count: u16, its arguments, or the statements
+//!   from version 2: the names behind OLD TABLE and NEW TABLE, constraint: u8
+//!   for a constraint trigger: the table behind FROM
+//!
+//! A trigger without any of the last ones has version 1.
 //!
 //! The name of a record is the table, a zero byte and the name of the trigger. Older records begin
 //! with the length of their table (u16), have only one event, and have the name of the trigger.
@@ -24,7 +28,10 @@ pub const StoredTrigger = struct {
     events: Events,
     /// Those behind UPDATE OF. Without any, each column counts.
     update_columns: []const []const u8 = &.{},
+    transition: ast.TransitionNames = .{},
     level: ast.TriggerLevel,
+    /// Null if it is no constraint trigger.
+    constraint: ?ast.TriggerConstraint = null,
     /// Empty if there is none.
     when_sql: []const u8 = "",
     action: ast.TriggerAction,
@@ -39,7 +46,9 @@ pub const StoredTrigger = struct {
             .timing = stmt.timing,
             .events = stmt.events,
             .update_columns = stmt.update_columns,
+            .transition = stmt.transition,
             .level = stmt.level,
+            .constraint = stmt.constraint,
             .when_sql = stmt.when_condition_sql orelse "",
             .action = stmt.action,
         };
@@ -57,7 +66,7 @@ pub const StoredTrigger = struct {
 };
 
 const mark = 0xffff;
-const version_now = 1;
+const version_now = 2;
 
 const Flags = packed struct(u8) {
     timing: enum(u2) { before, after, instead_of },
@@ -65,6 +74,14 @@ const Flags = packed struct(u8) {
     is_enabled: bool,
     calls_function: bool,
     _: u3 = 0,
+};
+
+/// How a constraint trigger is stored. All bits are 0 for another one.
+const ConstraintBits = packed struct(u8) {
+    is_there: bool = false,
+    is_deferrable: bool = false,
+    is_deferred: bool = false,
+    _: u5 = 0,
 };
 
 const Writer = std.Io.Writer;
@@ -102,7 +119,9 @@ fn writeRecord(
     var each = trigger.events.iterator();
     while (each.next()) |event| events |= @as(u8, 1) << @backingInt(event);
     try out.writeInt(u16, mark, .little);
-    try out.writeAll(&.{ version_now, @bitCast(flags), events });
+    const has_more = !trigger.transition.isEmpty() or trigger.constraint != null;
+    const version: u8 = if (has_more) version_now else 1;
+    try out.writeAll(&.{ version, @bitCast(flags), events });
     for ([_][]const u8{ trigger.table, trigger.name, trigger.when_sql }) |text| {
         try writeText(out, text);
     }
@@ -114,6 +133,17 @@ fn writeRecord(
             try writeTexts(out, call.arguments);
         },
     }
+    if (!has_more) return;
+    try writeText(out, trigger.transition.old);
+    try writeText(out, trigger.transition.new);
+    const constraint = trigger.constraint orelse return out.writeByte(0);
+    const bits: ConstraintBits = .{
+        .is_there = true,
+        .is_deferrable = constraint.flags.is_deferrable,
+        .is_deferred = constraint.flags.is_deferred,
+    };
+    try out.writeByte(@bitCast(bits));
+    try writeText(out, constraint.from);
 }
 
 fn writeTexts(
@@ -149,7 +179,8 @@ const Reader = struct {
 
     fn readNew(self: *Reader) Error!StoredTrigger {
         _ = try self.number(u16);
-        if (try self.number(u8) != version_now) return error.InvalidSchemaData;
+        const version = try self.number(u8);
+        if (version == 0 or version > version_now) return error.InvalidSchemaData;
         const flag_bits = try self.number(u8);
         if (flag_bits & 3 == 3) return error.InvalidSchemaData;
         const flags: Flags = @bitCast(flag_bits);
@@ -162,7 +193,7 @@ const Reader = struct {
         const table = try self.text(u32);
         const name = try self.text(u32);
         const when_sql = try self.text(u32);
-        return .{
+        var trigger: StoredTrigger = .{
             .name = name,
             .table = table,
             .timing = switch (flags.timing) {
@@ -180,6 +211,17 @@ const Reader = struct {
                 .{ .statements = try self.text(u32) },
             .is_enabled = flags.is_enabled,
         };
+        if (version > 1) try self.readMore(&trigger);
+        return trigger;
+    }
+
+    fn readMore(self: *Reader, trigger: *StoredTrigger) Error!void {
+        trigger.transition = .{ .old = try self.text(u32), .new = try self.text(u32) };
+        const bits: ConstraintBits = @bitCast(try self.number(u8));
+        if (!bits.is_there) return;
+        const flags: ast.ConstraintFlags =
+            .{ .is_deferrable = bits.is_deferrable, .is_deferred = bits.is_deferred };
+        trigger.constraint = .{ .flags = flags, .from = try self.text(u32) };
     }
 
     /// The record of Silica 2.0.
@@ -254,6 +296,44 @@ test "a record gives the trigger back" {
     for (0..record.len) |len| {
         const cut = read(arena_state.allocator(), "", record[0..len]);
         try testing.expectError(error.InvalidSchemaData, cut);
+    }
+}
+
+test "a record has the transition tables and the constraint" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const triggers = [_]StoredTrigger{ .{
+        .name = "count",
+        .table = "posts",
+        .timing = .after,
+        .events = .initOne(.update),
+        .transition = .{ .old = "before", .new = "after" },
+        .level = .statement,
+        .action = .{ .function = .{ .name = "count", .arguments = &.{} } },
+        .record_name = "posts\x00count",
+    }, .{
+        .name = "last",
+        .table = "posts",
+        .timing = .after,
+        .events = .initOne(.insert),
+        .level = .row,
+        .constraint = .{
+            .flags = .{ .is_deferrable = true, .is_deferred = true },
+            .from = "users",
+        },
+        .action = .{ .function = .{ .name = "look", .arguments = &.{"a"} } },
+        .record_name = "posts\x00last",
+    } };
+    for (&triggers) |*trigger| {
+        const record = try write(gpa, trigger);
+        defer gpa.free(record);
+        const found = try read(arena_state.allocator(), trigger.record_name, record);
+        try testing.expectEqualDeep(trigger.*, found);
+        for (0..record.len) |len| {
+            const cut = read(arena_state.allocator(), "", record[0..len]);
+            try testing.expectError(error.InvalidSchemaData, cut);
+        }
     }
 }
 

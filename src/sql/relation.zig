@@ -166,6 +166,9 @@ pub fn drop(
     try going.addDependents();
     const reasons = going.reasons.items;
     if (reasons.len > 0 and !stmt.cascade) return going.refuse(kind, stmt);
+    for (going.tables.items) |name| {
+        try db.current_txn.?.deferred.checkTable(db, name, "DROP TABLE");
+    }
     try going.tell();
     try going.drop(stmt.cascade);
 }

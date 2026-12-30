@@ -119,10 +119,17 @@ pub fn run(db: *Database, stmt: ast.Stmt) EngineError!void {
 }
 
 /// The statement of a text that a function has made. `arena` owns it.
-pub fn parse(db: *Database, arena: *ast.AstArena, sql: []const u8) EngineError!ast.Stmt {
+pub fn parse(
+    db: *Database,
+    arena: *ast.AstArena,
+    sql: []const u8,
+    /// Of the trigger that the function belongs to.
+    transition: ast.TransitionNames,
+) EngineError!ast.Stmt {
     const gpa = arena.allocator();
     var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
     try db.restoreNames(&parser);
+    parser.transition = transition;
     const stmt = parser.parseOnlyStatement() catch |err| {
         if (err == error.OutOfMemory) return EngineError.OutOfMemory;
         const why = try parser.failure(gpa);

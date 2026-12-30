@@ -29,6 +29,20 @@ pub fn inherited(
     return null;
 }
 
+/// Whether a table is `above`, or a partition of it at any depth. `gpa` is an arena.
+pub fn isIn(
+    db: *Database,
+    gpa: Allocator,
+    table: []const u8,
+    above: []const u8,
+) EngineError!bool {
+    var name = table;
+    while (name.len > 0) : (name = try parentOf(db, gpa, name)) {
+        if (std.mem.eql(u8, name, above)) return true;
+    }
+    return false;
+}
+
 fn parentOf(db: *Database, gpa: Allocator, table: []const u8) EngineError![]const u8 {
     if (!(db.catalog.tableExists(table) catch |err| return Database.catalogError(err))) return "";
     const info = try db.openTable(table);
@@ -75,6 +89,16 @@ pub fn checkAttached(
     parent: []const u8,
     table: []const u8,
 ) EngineError!void {
+    const own = db.catalog.triggersOf(gpa, table) catch |err| return Database.catalogError(err);
+    for (own) |trigger| {
+        if (trigger.level != .row or trigger.transition.isEmpty()) continue;
+        const text = "trigger \"{s}\" prevents table \"{s}\" from becoming a partition";
+        const shown = .{ trigger.name, schema.ownName(table) };
+        const refused = db.refuse("0A000", trigger.name, text, shown);
+        const why = "ROW triggers with transition tables are not supported on partitions.";
+        db.detail.explain(why, .{});
+        return refused;
+    }
     var above = parent;
     while (above.len > 0) : (above = try parentOf(db, gpa, above)) {
         const triggers = db.catalog.triggersOf(gpa, above) catch |err|

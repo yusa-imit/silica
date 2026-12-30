@@ -8,9 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`CREATE EXTENSION pg_stat_statements`** says which statements take the most time: how often each one ran, how long it
-  took and how many rows it had, with `$1` in the place of its constants. Many schemas of Rails and others have it, so
-  they could not be loaded.
+- **Triggers with all rows of a statement**: `REFERENCING OLD TABLE AS before NEW TABLE AS after` gives the function
+  of an AFTER trigger the changed rows as tables. For many rows that is faster than a trigger for each one.
+- **`CREATE CONSTRAINT TRIGGER`**, which can wait for the end of the transaction. `SET CONSTRAINTS` says when it runs.
+- **`INSTEAD OF` triggers** do what INSERT, UPDATE and DELETE of a view should do, also for a view that joins tables or
+  computes its columns. The errors for a view that cannot be changed are those of PostgreSQL now, and say why.
+- **`CREATE EXTENSION pg_stat_statements`** says which statements take the most time: how often each one ran, how long
+  it took and how many rows it had, with `$1` in the place of its constants. Many schemas of Rails and others have it,
+  so they could not be loaded.
 - **NUMERIC without the limit of 38 digits.** A number can have 131072 digits before the point and 16383 behind it, and
   a type 1000 digits, as in PostgreSQL. Prisma makes `DECIMAL(65, 30)` for each `Decimal`, which was an error. The
   numbers of up to 38 digits are as fast as before, and a file of an older version stays as it is. `NaN`, `Infinity` and
@@ -402,6 +407,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- `pg_trigger_depth()` in the `WHEN` of a trigger was one too many, so that `WHEN (pg_trigger_depth() = 0)`, which keeps
+  a trigger from firing itself, kept it from firing at all.
+- `TG_ARGV` is NULL for a trigger without arguments, and `ALTER TABLE ... DISABLE TRIGGER` on a view says so in its
+  error.
 - `0x1F / 2` was 15.5: a number of base 16 was a REAL.
 - `setseed` did nothing. After it, `random()` gives the same numbers again, and the same as in PostgreSQL.
 - `JSON_ARRAYAGG` leaves NULL out, as the standard and PostgreSQL say, unless there is `NULL ON NULL`.

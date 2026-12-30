@@ -141,7 +141,21 @@ pub const SchemaProvider = struct {
         /// The type of a column of a table with all that the catalog knows about it. The names are
         /// of such a column.
         getColumnType: *const fn (ptr: *anyopaque, table: []const u8, column: []const u8) ?Target,
+        /// Whether INSTEAD OF triggers of a view do what a statement does.
+        hasInstead: *const fn (
+            ptr: *anyopaque,
+            name: []const u8,
+            event: ast.TriggerEvent,
+        ) bool = never,
     };
+
+    fn never(_: *anyopaque, _: []const u8, _: ast.TriggerEvent) bool {
+        return false;
+    }
+
+    pub fn hasInstead(self: SchemaProvider, name: []const u8, event: ast.TriggerEvent) bool {
+        return self.vtable.hasInstead(self.ptr, name, event);
+    }
 
     pub fn getColumnType(self: SchemaProvider, table: []const u8, column: []const u8) ?Target {
         return self.vtable.getColumnType(self.ptr, table, column);

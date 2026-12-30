@@ -50,6 +50,7 @@ const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
 const temporary = @import("temporary.zig");
 const time_zone = @import("time_zone.zig");
+const transition_mod = @import("transition.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
 
@@ -126,6 +127,8 @@ pub const Parser = struct {
     user: privilege.User = .{},
     /// The WITH queries that the FROM of the part that is being read can name.
     with_names: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Of the trigger that the text is a part of.
+    transition: ?ast.TransitionNames = null,
     /// The names that `path` has found somewhere else than in `public`, by the start of their
     /// token.
     found_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
@@ -692,6 +695,13 @@ pub const Parser = struct {
             if (!has_schema and isName(start) and self.namesWithQuery(self.nameOf(start))) {
                 return .{ .name = try self.expectIdentifier(), .token = start };
             }
+            const has_only = self.checkWord("only") and !self.checkAhead(.dot, 1);
+            self.pos += @intFromBool(has_only);
+            if (try self.transitionTable()) |name| {
+                const alias = try self.expectIdentifier();
+                return .{ .name = name, .token = start, .alias = alias };
+            }
+            self.pos -= @intFromBool(has_only);
             return self.expectTarget();
         }
         self.pos += 2;
@@ -715,6 +725,21 @@ pub const Parser = struct {
     fn aliasOf(full: []const u8) ?[]const u8 {
         const name = schema_mod.ownName(full);
         return if (name.len < full.len) name else null;
+    }
+
+    /// The next name if the trigger that runs has given it to a table, as the catalog has it.
+    fn transitionTable(self: *Parser) Error!?[]const u8 {
+        const names = &(self.transition orelse return null);
+        const token = self.peek();
+        if (!isName(token) or self.checkAhead(.dot, 1)) return null;
+        return transition_mod.fullName(self.alloc(), names, self.nameOf(token));
+    }
+
+    /// Refuse to change such a table.
+    fn checkChanged(self: *Parser) Error!void {
+        if (try self.transitionTable() == null) return;
+        const text = "relation \"{s}\" cannot be the target of a modifying statement";
+        return self.refuse(self.peek(), not_supported, text, .{self.nameOf(self.peek())});
     }
 
     /// A table that a statement reads or changes, maybe behind `ONLY`.
@@ -2018,6 +2043,10 @@ pub const Parser = struct {
         try self.noteTable(table.name, table.token, &alias);
 
         var tablesample: ?ast.TableSample = null;
+        if (self.check(.kw_tablesample) and transition_mod.isOne(table.name)) {
+            const text = "TABLESAMPLE clause can only be applied to tables and materialized views";
+            return self.refuse(table.token, not_supported, text, .{});
+        }
         if (self.match(.kw_tablesample)) {
             tablesample = try self.parseTableSample();
         }
@@ -2491,6 +2520,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_insert);
         _ = try self.expect(.kw_into);
 
+        try self.checkChanged();
         const table = try self.expectRelation();
         const alias = if (self.match(.kw_as)) try self.expectIdentifier() else aliasOf(table);
 
@@ -2706,6 +2736,7 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
+        try self.checkChanged();
         const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         _ = try self.expect(.kw_set);
@@ -2906,6 +2937,7 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
+        try self.checkChanged();
         const table = try self.expectTarget();
         const alias = try self.parseTargetAlias() orelse table.alias;
         const using = if (self.match(.kw_using)) try self.parseTables() else null;
@@ -2935,6 +2967,7 @@ pub const Parser = struct {
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
+        try self.checkChanged();
         const target = try self.expectTarget();
         const target_alias = try self.parseTargetAlias() orelse target.alias;
 
@@ -3060,7 +3093,7 @@ pub const Parser = struct {
             if (self.checkAhead(.kw_function, 2) or self.wordsAhead(&.{"procedure"}, 2)) {
                 return .{ .create_function = try self.parseCreateFunction(true) };
             }
-            if (self.checkAhead(.kw_trigger, 2)) {
+            if (self.checkAhead(.kw_trigger, 2) or self.checkAhead(.kw_constraint, 2)) {
                 return .{ .create_trigger = try self.parseCreateTrigger(true) };
             }
             if (self.checkAhead(.kw_role, 2)) {
@@ -3105,7 +3138,7 @@ pub const Parser = struct {
         if (self.check(.kw_domain)) {
             return .{ .create_domain = try self.parseCreateDomain() };
         }
-        if (self.check(.kw_trigger)) {
+        if (self.check(.kw_trigger) or self.check(.kw_constraint)) {
             return .{ .create_trigger = try self.parseCreateTrigger(false) };
         }
         if (role.matchKind(self)) |word| {
@@ -4101,7 +4134,7 @@ pub const Parser = struct {
         return references;
     }
 
-    const ConstraintKind = enum { key, check, foreign_key, exclusion };
+    const ConstraintKind = enum { key, check, foreign_key, exclusion, trigger };
 
     /// `[NOT] DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` and `NOT VALID`, in any
     /// order.
@@ -4143,6 +4176,10 @@ pub const Parser = struct {
         }
         if (is_not_valid and kind == .exclusion) {
             const text = "EXCLUDE constraints cannot be marked NOT VALID";
+            return self.refuse(first, not_supported, text, .{});
+        }
+        if (is_not_valid and kind == .trigger) {
+            const text = "TRIGGER constraints cannot be marked NOT VALID";
             return self.refuse(first, not_supported, text, .{});
         }
         return .{
@@ -6086,9 +6123,17 @@ pub const Parser = struct {
             _ = try self.expect(.kw_or);
             _ = try self.expect(.kw_replace);
         }
+        const is_constraint = self.match(.kw_constraint);
+        if (is_constraint and is_replacing) {
+            const text = "CREATE OR REPLACE CONSTRAINT TRIGGER is not supported";
+            return self.refuse(self.peek(), not_supported, text, .{});
+        }
         _ = try self.expect(.kw_trigger);
         const name = try self.expectIdentifier();
-        const timing: ast.TriggerTiming = if (self.match(.kw_before))
+        const timing: ast.TriggerTiming = if (is_constraint) after: {
+            _ = try self.expect(.kw_after);
+            break :after .after;
+        } else if (self.match(.kw_before))
             .before
         else if (self.match(.kw_after))
             .after
@@ -6101,14 +6146,18 @@ pub const Parser = struct {
         const events = try self.parseTriggerEvents(&update_columns);
         _ = try self.expect(.kw_on);
         const table_name = try self.expectRelation();
-        if (self.checkWord("referencing")) {
-            const text = "REFERENCING of a trigger is not supported yet";
-            return self.refuse(self.peek(), not_supported, text, .{});
-        }
+        const constraint = if (is_constraint) try self.parseTriggerConstraint() else null;
+        const transition: ast.TransitionNames =
+            if (is_constraint) .{} else try self.parseReferencing();
 
         // As in PostgreSQL, STATEMENT is the default.
         var level: ast.TriggerLevel = .statement;
-        if (self.match(.kw_for)) {
+        if (is_constraint) {
+            _ = try self.expect(.kw_for);
+            _ = self.match(.kw_each);
+            _ = try self.expect(.kw_row);
+            level = .row;
+        } else if (self.match(.kw_for)) {
             _ = self.match(.kw_each);
             if (self.match(.kw_row)) {
                 level = .row;
@@ -6132,12 +6181,56 @@ pub const Parser = struct {
             .timing = timing,
             .events = events,
             .update_columns = update_columns.items,
+            .transition = transition,
             .level = level,
+            .constraint = constraint,
             .when_condition = when_condition,
             .when_condition_sql = when_condition_sql,
             .action = try self.parseTriggerAction(),
             .or_replace = is_replacing,
         };
+    }
+
+    /// What only `CREATE CONSTRAINT TRIGGER` has behind the table: `FROM` and when it runs.
+    fn parseTriggerConstraint(self: *Parser) Error!ast.TriggerConstraint {
+        const from = if (self.match(.kw_from)) try self.expectRelation() else "";
+        return .{ .from = from, .flags = try self.parseConstraintFlags(.trigger, true) };
+    }
+
+    /// `REFERENCING OLD TABLE AS a NEW TABLE AS b`, in any order.
+    fn parseReferencing(self: *Parser) Error!ast.TransitionNames {
+        var names: ast.TransitionNames = .{};
+        if (!self.matchWord("referencing")) return names;
+        while (true) {
+            const start = self.peek();
+            const is_new = self.checkWord("new");
+            if (!is_new and !self.checkWord("old")) {
+                if (!names.isEmpty()) break;
+                return self.failWith("expected OLD TABLE or NEW TABLE");
+            }
+            _ = self.advance();
+            if (!self.match(.kw_table)) {
+                if (!self.match(.kw_row)) return self.failWith("expected TABLE");
+                const text = "ROW variable naming in the REFERENCING clause is not supported";
+                try self.errors.append(self.infra_alloc, .{
+                    .message = text,
+                    .token = start,
+                    .sqlstate = not_supported,
+                    .hint = "Use OLD TABLE or NEW TABLE for naming transition tables.",
+                });
+                return error.ParseFailed;
+            }
+            _ = self.match(.kw_as);
+            const name = try self.expectIdentifier();
+            const own = if (is_new) &names.new else &names.old;
+            if (own.len > 0) {
+                const word = if (is_new) "NEW" else "OLD";
+                const text = "{s} TABLE cannot be specified multiple times";
+                return self.refuse(start, "42P17", text, .{word});
+            }
+            own.* = name;
+        }
+        return names;
     }
 
     /// `INSERT OR UPDATE OF a, b OR DELETE`

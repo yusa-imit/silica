@@ -417,7 +417,17 @@ pub fn checkName(
     is_key: bool,
 ) EngineError!void {
     if (is_key and try isRelationBeside(db, table.name, name)) return db.tableExists(name);
-    if (table.findConstraint(name) != null) return exists(db, table.name, name);
+    const has_name = table.findConstraint(name) != null or try hasTrigger(db, table.name, name);
+    if (has_name) return exists(db, table.name, name);
+}
+
+/// Whether the table has a constraint trigger with the name.
+fn hasTrigger(db: *Database, table: []const u8, name: []const u8) EngineError!bool {
+    var arena: std.heap.ArenaAllocator = .init(db.allocator);
+    defer arena.deinit();
+    const trigger = db.catalog.findTrigger(arena.allocator(), table, name) catch |err|
+        return Database.catalogError(err);
+    return if (trigger) |own| own.constraint != null else false;
 }
 
 pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
@@ -712,6 +722,14 @@ pub fn drop(
 ) EngineError!void {
     const name = part.name;
     const dropped = table.findConstraint(name) orelse {
+        if (try hasTrigger(db, table.name, name)) {
+            const own = schema.ownName(table.name);
+            const text = "cannot drop constraint {s} on table {s} because trigger {s} on table " ++
+                "{s} requires it";
+            const err = db.refuse("2BP01", name, text, .{ name, own, name, own });
+            db.detail.suggest("You can drop trigger {s} on table {s} instead.", .{ name, own });
+            return err;
+        }
         if (!part.if_exists) return notFound(db, table.name, name);
         const text = "constraint \"{s}\" of relation \"{s}\" does not exist";
         return notice.skip(db, "00000", text, .{ name, schema.ownName(table.name) });
@@ -800,12 +818,15 @@ pub fn alter(
     name: []const u8,
     flags: ast.ConstraintFlags,
 ) EngineError!void {
-    const constraint = table.findConstraint(name) orelse return notFound(db, table.name, name);
-    if (constraint.rule != .foreign_key) {
+    const constraint = table.findConstraint(name) orelse other: {
+        if (!try hasTrigger(db, table.name, name)) return notFound(db, table.name, name);
+        break :other null;
+    };
+    if (constraint == null or constraint.?.rule != .foreign_key) {
         const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key constraint";
         return db.refuse("42809", name, text, .{ name, schema.ownName(table.name) });
     }
-    var changed = constraint.*;
+    var changed = constraint.?.*;
     changed.flags.is_deferrable = flags.is_deferrable;
     changed.flags.is_deferred = flags.is_deferred;
     try replace(db, gpa, table, changed);
@@ -835,8 +856,14 @@ pub fn rename(
 ) EngineError!void {
     const old_name = names.old_name;
     const new_name = names.new_name;
-    const renamed = table.findConstraint(old_name) orelse
-        return notFound(db, table.name, old_name);
+    const renamed = table.findConstraint(old_name) orelse {
+        if (!try hasTrigger(db, table.name, old_name)) return notFound(db, table.name, old_name);
+        const text = "constraint \"{s}\" of relation \"{s}\" has its name from a trigger";
+        const own = schema.ownName(table.name);
+        const err = db.refuse("0A000", old_name, text, .{ old_name, own });
+        db.detail.suggest("Use ALTER TRIGGER ... RENAME TO instead.", .{});
+        return err;
+    };
     try checkName(db, table, new_name, renamed.hasIndex());
     const constraints = try gpa.dupe(Constraint, table.constraints);
     for (constraints) |*constraint| {

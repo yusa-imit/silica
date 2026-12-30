@@ -30,6 +30,8 @@ const StoredFunction = stored_function.StoredFunction;
 const stored_policy = @import("stored_policy.zig");
 const StoredPolicy = stored_policy.StoredPolicy;
 const stored_trigger = @import("stored_trigger.zig");
+const transition_mod = @import("transition.zig");
+const Transition = transition_mod.Transition;
 const StoredTrigger = stored_trigger.StoredTrigger;
 const Value = @import("executor.zig").Value;
 
@@ -897,6 +899,10 @@ pub const Catalog = struct {
     statement_time: ?i64 = null,
     /// How often a table has changed its columns or its indexes, or could have.
     table_version: u64 = 0,
+    /// The rows of a statement that the trigger which runs can read as tables. Set by `Triggers`.
+    transition: ?*const Transition = null,
+    /// How many there have been.
+    transition_count: u64 = 0,
     /// What the views and functions do that have been named since `Database` has cleared this.
     effects: Effects = .{},
     /// Gets what is read here, if somebody wants to know.
@@ -1027,8 +1033,13 @@ pub const Catalog = struct {
     fn dropTriggersOf(self: *Catalog, table_name: []const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const triggers = try self.triggersOf(arena.allocator(), table_name);
-        for (triggers) |trigger| try self.dropTrigger(trigger);
+        for (try self.listTriggers(arena.allocator())) |trigger| {
+            // A constraint trigger can name another table.
+            const from = if (trigger.constraint) |constraint| constraint.from else "";
+            const goes = std.mem.eql(u8, trigger.table, table_name) or
+                std.mem.eql(u8, from, table_name);
+            if (goes) try self.dropTrigger(trigger);
+        }
     }
 
     /// Store a new definition of a table under its name, and free the trees of the old one that it
@@ -1547,6 +1558,7 @@ pub const Catalog = struct {
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
     pub fn getTable(self: *Catalog, name: []const u8) !TableInfo {
+        if (transition_mod.isOne(name)) return transition_mod.describe(self, name);
         const value = try self.readKey(self.allocator, name) orelse
             return CatalogError.TableNotFound;
         defer self.allocator.free(value);

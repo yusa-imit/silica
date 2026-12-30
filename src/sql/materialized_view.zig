@@ -174,7 +174,7 @@ pub fn checkAction(
         .rename_constraint => "RENAME CONSTRAINT",
         .attach_partition => "ATTACH PARTITION",
         .detach_partition => "DETACH PARTITION",
-        .trigger => "ENABLE TRIGGER",
+        .trigger => |change| if (change.is_enabled) "ENABLE TRIGGER" else "DISABLE TRIGGER",
         .row_security => |change| switch (change) {
             .enable => "ENABLE ROW SECURITY",
             .disable => "DISABLE ROW SECURITY",

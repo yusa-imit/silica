@@ -1671,9 +1671,9 @@ COMMIT;  -- Only alice committed
 SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE};
 ```
 
-Says for the rest of the transaction when the keys and foreign keys that are `DEFERRABLE` are checked: at its end, or
-after each statement. `IMMEDIATE` checks at once what has been put off, and is an error if a key is
-broken.
+Says for the rest of the transaction when the keys and foreign keys that are `DEFERRABLE` are checked, and when
+[constraint triggers](#triggers-that-wait) run: at its end, or after each statement. `IMMEDIATE` does at once what has
+been put off, and is an error if a key is broken.
 
 ---
 
@@ -2987,6 +2987,16 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 - A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
   [Indexes](#create-index-1).
 
+#### Changing rows through a view
+
+`INSERT`, `UPDATE`, `DELETE` and `COPY FROM` take a view that reads one table, without `WITH`, `DISTINCT`, `GROUP BY`,
+`HAVING`, `LIMIT`, `OFFSET`, `UNION` and the like, and without aggregates, window functions and functions that give
+several rows in its columns. They change the table. A column of the view that is computed can only be read, and a view
+over another view changes nothing. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not take such a view.
+
+For any other view, and for what should happen instead, there are
+[INSTEAD OF triggers](#triggers-that-do-the-work-of-a-statement).
+
 ### DROP VIEW
 
 ```text
@@ -3043,9 +3053,12 @@ FOR EACH STATEMENT EXECUTE FUNCTION refresh_posts_per_user();
 ### CREATE TRIGGER
 
 ```text
-CREATE [OR REPLACE] TRIGGER trigger_name
-{BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE} [OR ...]
+CREATE [OR REPLACE] [CONSTRAINT] TRIGGER trigger_name
+{BEFORE | AFTER | INSTEAD OF} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE} [OR ...]
 ON table_name
+[FROM other_table]
+[[NOT] DEFERRABLE] [INITIALLY {IMMEDIATE | DEFERRED}]
+[REFERENCING {OLD | NEW} TABLE [AS] name [...]]
 [FOR EACH {ROW | STATEMENT}]
 [WHEN (condition)]
 {EXECUTE FUNCTION function_name('argument', ...) | AS 'statement; ...'};
@@ -3093,13 +3106,98 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
   BEFORE triggers for each row run before their row is written, and AFTER triggers when all rows are. For the
   same row, they go by name.
 - A BEFORE trigger that changes the row in the table by a statement is an error (SQLSTATE 27000).
-- A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are. Without an end, it is
-  the error `stack depth limit exceeded` (54001).
+- A trigger can fire others and itself. `pg_trigger_depth()` says how deep they are, and is 0 in the `WHEN` of a
+  trigger that a statement of yours fires. Without an end, it is the error `stack depth limit exceeded` (54001).
 - Without FOR EACH, a trigger is for each statement.
 - A trigger goes with its table to another name or schema, and its `UPDATE OF` and `WHEN` follow a column. A column that
   they name, and the function of a trigger, can be dropped only with `CASCADE`, which drops the trigger too. The names
   in a function do not follow, nor those in the statements behind `AS`, whose columns cannot get another name.
-- `INSTEAD OF` and `REFERENCING OLD TABLE` are not supported.
+
+#### All rows of a statement at once
+
+An `AFTER` trigger can have the rows that the statement has changed as tables. `OLD TABLE` has them as they were, for
+`UPDATE` and `DELETE`, and `NEW TABLE` as they are now, for `INSERT` and `UPDATE`:
+
+```sql
+CREATE FUNCTION count_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE customers c SET order_count = order_count + n
+  FROM (SELECT customer_id, count(*) AS n FROM added GROUP BY customer_id) a
+  WHERE c.id = a.customer_id;
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER orders_counted
+AFTER INSERT ON orders
+REFERENCING NEW TABLE AS added
+FOR EACH STATEMENT
+EXECUTE FUNCTION count_orders();
+```
+
+For many rows, that is faster than a trigger for each of them. Such a trigger has one event and no `UPDATE OF`. A
+trigger of a partitioned table sees the rows of all partitions, one of a partition only those of a statement that
+names it. With `FOR EACH ROW` it cannot be on a partitioned table or a partition.
+
+#### Triggers that wait
+
+A `CONSTRAINT` trigger is an `AFTER` trigger for each row that can wait for the end of the transaction, as a foreign key
+can. It checks what is only true when all statements are done:
+
+```sql
+CREATE FUNCTION check_balance() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (SELECT sum(amount) FROM entries WHERE booking_id = NEW.booking_id) <> 0 THEN
+    RAISE EXCEPTION 'booking % does not add up', NEW.booking_id USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER balanced
+AFTER INSERT OR UPDATE ON entries
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_balance();
+```
+
+- It runs once for each row that has changed, with the rows of that time in `OLD` and `NEW`. `WHEN` is looked at when
+  the row changes. An error of the function is one of `COMMIT`, which takes the transaction back.
+- `SET CONSTRAINTS balanced IMMEDIATE` runs at once what waits, and `DEFERRED` puts it off.
+- While something waits, the table cannot be changed by `ALTER TABLE`, `TRUNCATE` or `DROP TABLE` (55006).
+- The table behind `FROM` is only for the eye. `CREATE OR REPLACE` does not take such a trigger.
+
+#### Triggers that do the work of a statement
+
+An `INSTEAD OF` trigger belongs to a view, and does what `INSERT`, `UPDATE` or `DELETE` of the view should do. It runs
+for each row, and the view can be any query:
+
+```sql
+CREATE VIEW members AS
+SELECT u.id, u.name, t.name AS team FROM users u JOIN teams t ON t.id = u.team_id;
+
+CREATE FUNCTION change_member() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE users SET name = NEW.name, team_id = (SELECT id FROM teams WHERE name = NEW.team)
+  WHERE id = OLD.id;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER members_changed
+INSTEAD OF UPDATE ON members
+FOR EACH ROW
+EXECUTE FUNCTION change_member();
+
+UPDATE members SET team = 'red' WHERE name = 'Ann' RETURNING *;
+```
+
+- What the function returns is the row that `RETURNING` shows. With NULL, the row does not count as changed.
+- `UPDATE ... FROM`, `DELETE ... USING` and `COPY FROM` take the view too. `MERGE` does not, and `ON CONFLICT` can only
+  be `DO NOTHING` without columns.
+- Such a trigger has no `WHEN` and no `UPDATE OF`. Who changes the view needs only the privilege for the view.
+
+#### Changing a trigger
 
 `ALTER TABLE table_name {ENABLE | DISABLE} TRIGGER {trigger_name | ALL}` turns triggers on and off, and so does
 `ALTER TRIGGER trigger_name {ENABLE | DISABLE}`. `ALTER TRIGGER trigger_name ON table_name RENAME TO new_name` gives one
@@ -3418,9 +3516,9 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, `pg_stat_statements`, and `plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no
-extension. DROP EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of
-its functions or operators, and with CASCADE it drops those too.
+`btree_gist`, `pg_stat_statements`, and `plpgsql`, which is always there. Any other one is an error (`0A000`).
+`gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a column, a default, an index, a view or a
+constraint uses its type or one of its functions or operators, and with CASCADE it drops those too.
 
 ### uuid-ossp
 

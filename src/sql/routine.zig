@@ -9,6 +9,7 @@ const ast = @import("ast.zig");
 const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const TypeModifier = @import("catalog.zig").TypeModifier;
+const constraint_mod = @import("constraint.zig");
 const default_privilege = @import("default_privilege.zig");
 const Dependents = @import("dependents.zig").Dependents;
 const engine = @import("engine.zig");
@@ -641,6 +642,13 @@ fn noTrigger(db: *Database, name: []const u8, table: ?[]const u8) EngineError {
     return db.refuse("42704", name, text, .{ name, schema.ownName(own) });
 }
 
+/// Refuses a name that is neither one of a table nor of a view.
+fn checkOwner(db: *Database, name: []const u8) EngineError!void {
+    if (try relation.kindOf(db, name) == .view) return;
+    const info = try db.openTable(name);
+    info.deinit(db.allocator);
+}
+
 fn dropTrigger(
     db: *Database,
     arena: Allocator,
@@ -650,10 +658,7 @@ fn dropTrigger(
         if (stmt.if_exists and try relation.kindOf(db, table) == null) {
             return schema.tellMissing(db, "relation", table);
         }
-        if (!stmt.if_exists) {
-            const info = try db.openTable(table);
-            info.deinit(db.allocator);
-        }
+        if (!stmt.if_exists) try checkOwner(db, table);
     }
     const found = try findTrigger(db, arena, stmt.name, stmt.table_name) orelse {
         if (stmt.table_name) |table| {
@@ -675,10 +680,7 @@ fn alterTrigger(
     arena: Allocator,
     stmt: *const ast.AlterTriggerStmt,
 ) EngineError!void {
-    if (stmt.table_name) |table| {
-        const info = try db.openTable(table);
-        info.deinit(db.allocator);
-    }
+    if (stmt.table_name) |table| try checkOwner(db, table);
     const found = try findTrigger(db, arena, stmt.name, stmt.table_name);
     if (stmt.change == .rename) {
         const own = found orelse {
@@ -706,6 +708,16 @@ fn renameTrigger(
         return partition_trigger.isTaken(db, table, name);
     }
     try partition_trigger.checkName(db, arena, table, name, own.level);
+    if (own.constraint != null) {
+        // The rows that wait know it by its name, which ROLLBACK TO could bring back.
+        if (try db.current_txn.?.deferred.withCall(db, table, own.name) != null) {
+            const text = "cannot ALTER TRIGGER \"{s}\" because it has pending trigger events";
+            return db.refuse("55006", own.name, text, .{own.name});
+        }
+        const info = try db.openTable(table);
+        defer info.deinit(db.allocator);
+        if (info.findConstraint(name) != null) return constraint_mod.exists(db, table, name);
+    }
     var renamed = own.*;
     renamed.name = name;
     db.catalog.changeTrigger(own, &renamed) catch |err| return Database.catalogError(err);

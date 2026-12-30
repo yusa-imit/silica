@@ -31,6 +31,7 @@ const Span = @import("stability.zig").Span;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const input_check = @import("input_check.zig");
+const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
@@ -916,9 +917,12 @@ pub const Call = struct {
             .updatable => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 if (found.kind == .table) return .{ .integer = 4 + 8 + 16 };
-                const columns = try self.writableColumns(found) orelse return .{ .integer = 0 };
-                const has_column = std.mem.findScalar(bool, columns, true) != null;
-                return .{ .integer = if (has_column) 4 + 8 + 16 else 16 };
+                var bits: i64 = if (self.flag(1)) try self.doneByTriggers(found) else 0;
+                if (try self.writableColumns(found)) |columns| {
+                    const has_column = std.mem.findScalar(bool, columns, true) != null;
+                    bits |= if (has_column) 4 + 8 + 16 else 16;
+                }
+                return .{ .integer = bits };
             },
             .column_updatable => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
@@ -937,6 +941,19 @@ pub const Call = struct {
             .plain => unreachable, // SAFETY: `run` has done it.
             .nothing => return .null_value,
         }
+    }
+
+    /// What INSTEAD OF triggers do with the rows of a view: 4 stands for UPDATE, 8 for INSERT and
+    /// 16 for DELETE.
+    fn doneByTriggers(self: *Call, found: *const Relation) EvalError!i64 {
+        var bits: i64 = 0;
+        const all = [_]ast.TriggerEvent{ .update, .insert, .delete };
+        for (all, [_]i64{ 4, 8, 16 }) |event, bit| {
+            const has = instead_of.has(&self.snapshot.catalog, found.name, event) catch |err|
+                return evalError(self.db, Database.catalogError(err));
+            if (has) bits |= bit;
+        }
+        return bits;
     }
 
     /// For each column of a view whether a statement can change it. Null if a statement cannot
@@ -1168,12 +1185,16 @@ pub const Call = struct {
                         return self.written();
                     }
                 }
+                for (try self.triggers()) |*trigger| {
+                    const constraint = &(trigger.trigger.constraint orelse continue);
+                    if (try numberOfTrigger(snapshot, trigger) != wanted) continue;
+                    try system_text.writeTriggerConstraint(out, constraint);
+                    return self.written();
+                }
                 return .null_value;
             },
             .trigger => {
-                const triggers = partition_system.triggers(snapshot, self.arena) catch |err|
-                    return evalError(self.db, Database.catalogError(err));
-                for (triggers) |*own| {
+                for (try self.triggers()) |*own| {
                     if (own.number != wanted) continue;
                     try self.writeTrigger(&own.trigger);
                     return self.written();
@@ -1200,6 +1221,19 @@ pub const Call = struct {
             else => unreachable, // `answer` calls it for these.
         }
         return self.written();
+    }
+
+    fn triggers(self: *Call) EvalError![]const partition_system.Trigger {
+        return partition_system.triggers(self.snapshot, self.arena) catch |err|
+            evalError(self.db, Database.catalogError(err));
+    }
+
+    fn numberOfTrigger(
+        snapshot: *Snapshot,
+        trigger: *const partition_system.Trigger,
+    ) Allocator.Error!u32 {
+        const own = &trigger.trigger;
+        return system_rows.constraintNumber(snapshot, own.table, own.name);
     }
 
     fn writeTrigger(

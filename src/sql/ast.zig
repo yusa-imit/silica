@@ -1900,13 +1900,39 @@ pub const CreateTriggerStmt = struct {
     events: std.EnumSet(TriggerEvent),
     /// Columns for UPDATE OF clause (empty for other events)
     update_columns: []const []const u8 = &.{},
+    /// Behind REFERENCING.
+    transition: TransitionNames = .{},
     level: TriggerLevel = .row,
+    /// Null without the word CONSTRAINT.
+    constraint: ?TriggerConstraint = null,
     /// WHEN (condition) clause
     when_condition: ?*const Expr = null,
     /// Source text of WHEN condition
     when_condition_sql: ?[]const u8 = null,
     action: TriggerAction,
     or_replace: bool = false,
+};
+
+/// `CREATE CONSTRAINT TRIGGER`
+pub const TriggerConstraint = struct {
+    flags: ConstraintFlags = .{},
+    /// The table behind FROM, which has no effect. Empty without one.
+    from: []const u8 = "",
+};
+
+/// What a trigger calls the tables with the rows of its statement, as they were and as they are.
+/// Empty for one that it does not have.
+pub const TransitionNames = struct {
+    old: []const u8 = "",
+    new: []const u8 = "",
+
+    pub fn isEmpty(self: TransitionNames) bool {
+        return self.old.len == 0 and self.new.len == 0;
+    }
+
+    pub fn eql(self: TransitionNames, other: TransitionNames) bool {
+        return std.mem.eql(u8, self.old, other.old) and std.mem.eql(u8, self.new, other.new);
+    }
 };
 
 /// What a trigger does.

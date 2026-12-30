@@ -24,6 +24,7 @@ const Parser = @import("parser.zig").Parser;
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const system_function = @import("system_function.zig");
+const transition = @import("transition.zig");
 const typing = @import("typing.zig");
 const Column = typing.Column;
 const Value = executor.Value;
@@ -406,6 +407,7 @@ const Tables = struct {
                 const alias = table.alias orelse table.name;
                 if (!self.isWanted(alias)) return;
                 if (!table.is_in_schema and self.isWithQuery(table.name)) return;
+                if (transition.isOne(table.name)) return;
                 const info = self.db.openTable(table.name) catch return;
                 defer info.deinit(self.db.allocator);
                 try self.list.append(self.arena, .{

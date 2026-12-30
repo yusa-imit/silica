@@ -71,6 +71,8 @@ pub const Finder = struct {
     /// How many of the first variables are parameters, which have a number too.
     parameter_count: usize,
     sql: *const tree.Sql,
+    /// The names of the trigger for the rows of its statement.
+    transition: ast.TransitionNames,
     items: std.ArrayList(typing.Variables.Variable) = .empty,
     /// For each of `items`.
     uses: std.ArrayList(Use) = .empty,
@@ -154,6 +156,7 @@ pub const Finder = struct {
             .uses_numbered_params = false,
             .catalog = &self.db.catalog,
             .path = self.db.catalog.path,
+            .transition = self.transition,
         };
         return self.parseCode(&parser) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

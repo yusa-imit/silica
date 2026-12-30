@@ -449,17 +449,9 @@ test "a view takes its triggers with it" {
         "CREATE VIEW v AS SELECT id FROM t",
     });
     defer session.deinit();
-    // Only older versions made one for a view.
-    try session.db.beginWriting();
-    try session.db.catalog.createTrigger(&.{
-        .name = "instead",
-        .table_name = "v",
-        .timing = .instead_of,
-        .events = .initOne(.insert),
-        .action = .{ .statements = "SELECT 1" },
-    });
-    try session.db.commitTransaction();
-    try session.expectError(error.ViewNotUpdatable, "INSERT INTO v VALUES (1)");
+    try session.run("CREATE TRIGGER i INSTEAD OF INSERT ON v FOR EACH ROW AS 'SELECT 1'");
+    try session.run("INSERT INTO v VALUES (1)");
+    try session.expect("SELECT count(*) FROM t", "0");
     try session.run("DROP VIEW v");
     try session.run("CREATE VIEW v AS SELECT id FROM t");
     try session.run("INSERT INTO v VALUES (1)");
