@@ -16,6 +16,8 @@ const Composite = composite_mod.Composite;
 const enumeration_mod = @import("enumeration.zig");
 const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
+const partition_mod = @import("partition.zig");
+const Partitioning = partition_mod.Partitioning;
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const sequence_view = @import("sequence_view.zig");
@@ -458,6 +460,8 @@ pub const IndexInfo = struct {
     state: IndexState = .valid,
     /// Native GIN storage strategy (`.none` for non-GIN or legacy B+Tree-fallback GIN indexes)
     gin_opclass: GinOpClass = .none,
+    /// The index of the partitioned table that it is a part of, or empty.
+    parent: []const u8 = "",
 
     /// What `column_index` and `other_columns` have for an expression.
     pub const expression_place = std.math.maxInt(u16);
@@ -592,6 +596,7 @@ pub const IndexInfo = struct {
         gpa.free(self.classes);
         for (self.included_columns) |name| gpa.free(name);
         gpa.free(self.included_columns);
+        gpa.free(self.parent);
     }
 };
 
@@ -642,6 +647,18 @@ pub const TableInfo = struct {
     is_filled: ?bool = null,
     /// Whether it is no table, but tells the columns of a view.
     stands_for_view: bool = false,
+    /// How it is divided. Then it has no pages, and neither have its indexes.
+    partitioning: ?Partitioning = null,
+    /// The table that it is a partition of, or empty.
+    parent: []const u8 = "",
+
+    pub fn isPartitioned(self: *const TableInfo) bool {
+        return self.partitioning != null;
+    }
+
+    pub fn isPartition(self: *const TableInfo) bool {
+        return self.parent.len > 0;
+    }
 
     pub fn isView(self: *const TableInfo) bool {
         return self.is_filled != null;
@@ -715,6 +732,8 @@ pub const TableInfo = struct {
             if (col.numbering.sequence.len > 0) allocator.free(col.numbering.sequence);
         }
         allocator.free(self.columns);
+        if (self.partitioning) |*partitioning| partitioning.deinit(allocator);
+        allocator.free(self.parent);
         allocator.free(self.name);
     }
 
@@ -888,8 +907,10 @@ pub const Catalog = struct {
         const planned = try tableFromAst(arena_state.allocator(), self, stmt);
         const indexes = try arena_state.allocator().dupe(IndexInfo, planned.indexes);
         var table = planned;
-        table.data_root_page_id = try BTree.create(self.pages);
-        for (indexes) |*index| index.root_page_id = try BTree.create(self.pages);
+        if (stmt.partition_by == null) {
+            table.data_root_page_id = try BTree.create(self.pages);
+            for (indexes) |*index| index.root_page_id = try BTree.create(self.pages);
+        }
         table.indexes = indexes;
         try self.addTable(&table);
     }
@@ -923,6 +944,8 @@ pub const Catalog = struct {
         try self.movePrivilegesOf(name, null);
         if (temporary_mod.isName(name)) try self.removeEntry(.on_commit, name);
         if (table == null or table.?.isView()) try self.removeEntry(.materialized_view, name);
+        if (table == null or table.?.isPartitioned()) try self.removeEntry(.partitions, name);
+        if (table) |*info| try partition_mod.forget(self, info);
         self.table_version += 1;
         try self.tree.delete(name);
         if (table) |*info| try self.freeUnused(info, null);
@@ -997,11 +1020,12 @@ pub const Catalog = struct {
             table.data_root_page_id == old.data_root_page_id
         else
             false;
-        if (!has_rows) {
+        if (!has_rows and old.data_root_page_id != 0) {
             var tree: BTree = .init(self.pages, old.data_root_page_id);
             try self.freePages(old.name, tree.listPages(self.allocator));
         }
         for (old.indexes) |index| {
+            if (index.root_page_id == 0) continue; // That of a partitioned table.
             const is_used = for (if (new) |table| table.indexes else &.{}) |other| {
                 if (other.root_page_id == index.root_page_id) break true;
             } else false;
@@ -1083,6 +1107,8 @@ pub const Catalog = struct {
         try self.movePrivilegesOf(old_name, new_name);
         if (temporary_mod.isName(old_name)) try self.moveEntry(.on_commit, old_name, new_name);
         if (table.isView()) try self.moveEntry(.materialized_view, old_name, new_name);
+        if (table.isPartitioned()) try self.moveEntry(.partitions, old_name, new_name);
+        try partition_mod.rename(self, &table, new_name);
         for (table.constraints) |*constraint| {
             const name = constraint.name;
             const from: Described = .{ .kind = .constraint, .owner = old_name, .name = name };
@@ -1551,6 +1577,8 @@ pub const Catalog = struct {
         on_commit,
         /// The query of a materialized view, which has an entry as a table too.
         materialized_view,
+        /// The list of a partitioned table.
+        partitions,
 
         /// What the key has before the name. The names of tables stand alone.
         fn prefix(kind: EntryKind) []const u8 {
@@ -1580,6 +1608,7 @@ pub const Catalog = struct {
                 .statistics => STATS_KEY_PREFIX,
                 .on_commit => "oncommit:",
                 .materialized_view => "matview:",
+                .partitions => "partitions:",
             };
         }
 
@@ -1621,6 +1650,13 @@ pub const Catalog = struct {
 
     /// List all table names. Caller must free each name and the returned slice.
     pub fn listTables(self: *Catalog, allocator: Allocator) ![][]const u8 {
+        return self.tablesNaming(allocator, "");
+    }
+
+    /// The names of the tables that can have an index with this name: those that have it somewhere
+    /// in their record. The names of keys in the records of Silica 2.0 are not written down. They
+    /// begin with that of the table. Caller must free each name and the returned slice.
+    pub fn tablesNaming(self: *Catalog, allocator: Allocator, index: []const u8) ![][]const u8 {
         var cursor = Cursor.init(allocator, &self.tree);
         defer cursor.deinit();
 
@@ -1637,6 +1673,9 @@ pub const Catalog = struct {
             defer allocator.free(entry.key);
 
             if (!isTableKey(entry.key)) continue;
+            const can_have = std.ascii.startsWithIgnoreCase(index, entry.key) or
+                std.ascii.findIgnoreCase(entry.value, index) != null;
+            if (!can_have) continue;
 
             const name_copy = try allocator.dupe(u8, entry.key);
             errdefer allocator.free(name_copy);

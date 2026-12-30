@@ -435,6 +435,8 @@ pub const Optimizer = struct {
             return self.createNode(.{ .scan = scan });
         };
         defer table_info.deinit(cat.allocator);
+        // Its partitions have the entries.
+        if (scan.is_partitioned) return self.createNode(.{ .scan = scan });
 
         for (table_info.indexes) |idx| {
             if (idx.state != .valid) continue;

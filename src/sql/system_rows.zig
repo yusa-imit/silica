@@ -24,6 +24,9 @@ const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
 const IndexInfo = catalog.IndexInfo;
 const Network = @import("network.zig").Network;
+const partition = @import("partition.zig");
+const partition_alter = @import("partition_alter.zig");
+const partition_system = @import("partition_system.zig");
 const path_text = @import("path_text.zig");
 const Shown = path_text.Shown;
 const policy = @import("policy.zig");
@@ -62,6 +65,7 @@ const Rows = struct {
     snapshot: *Snapshot,
     arena: Allocator,
     list: std.ArrayList([]const Value) = .empty,
+    bounds: partition_system.Bounds = .{},
 
     fn fill(self: *Rows, id: Id) !void {
         switch (id) {
@@ -82,7 +86,9 @@ const Rows = struct {
             .pg_extension => try self.addExtensions(),
             .pg_index => try self.addIndexes(),
             .pg_language => try self.addLanguages(),
+            .pg_inherits => try self.addParents(),
             .pg_locks => try self.addLocks(),
+            .pg_partitioned_table => try self.addPartitionedTables(),
             .pg_namespace => try self.addSchemas(),
             .pg_policy => try self.addPolicies(),
             .pg_cursors => try self.addCursors(),
@@ -122,11 +128,9 @@ const Rows = struct {
             .pg_foreign_data_wrapper,
             .pg_foreign_server,
             .pg_foreign_table,
-            .pg_inherits,
             .pg_largeobject,
             .pg_largeobject_metadata,
             .pg_operator,
-            .pg_partitioned_table,
             .pg_publication,
             .pg_publication_namespace,
             .pg_publication_rel,
@@ -235,7 +239,9 @@ const Rows = struct {
                 .relowner = try self.ownerOf(.table, index.table.name),
                 .relam = methodNumber(index.info),
                 .relfilenode = index.info.root_page_id,
-                .relkind = "i",
+                .relkind = if (index.table.isPartitioned()) "I" else "i",
+                .relispartition = index.info.parent.len > 0,
+                .relhassubclass = index.table.isPartitioned() and try self.isDivided(index.table),
                 .relpersistence = self.persistenceOf(relation),
                 .relreplident = "n",
                 .relnatts = index.info.columnCount() + index.info.included_columns.len,
@@ -342,11 +348,14 @@ const Rows = struct {
             .relnamespace = relation.schema,
             .reltype = relation.row_type,
             .relowner = try self.ownerOf(.table, table.name),
-            .relam = heap,
+            .relam = if (table.isPartitioned()) @as(u32, 0) else heap,
             .relfilenode = table.data_root_page_id,
             .reltuples = if (statistics) |found| @as(f64, @floatFromInt(found.row_count)) else -1,
             .relpages = if (statistics) |found| found.page_count else 0,
-            .relkind = if (table.isView()) "m" else "r",
+            .relkind = if (table.isView()) "m" else if (table.isPartitioned()) "p" else "r",
+            .relispartition = table.isPartition(),
+            .relhassubclass = try self.isDivided(table),
+            .relpartbound = try self.bounds.textOf(self.arena, self.snapshot, table),
             .relpersistence = self.persistenceOf(relation),
             .relreplident = "d",
             .relhasindex = table.indexes.len > 0,
@@ -359,6 +368,65 @@ const Rows = struct {
             .relispopulated = table.is_filled orelse true,
             .relacl = try self.privilegesOf(.table, "", table.name),
         });
+    }
+
+    /// Whether a table has partitions.
+    fn isDivided(self: *Rows, table: *const catalog.TableInfo) !bool {
+        if (!table.isPartitioned()) return false;
+        return (try partition.list(&self.snapshot.catalog, self.arena, table.name)).len > 0;
+    }
+
+    /// The parents of the partitions, and those of their indexes.
+    fn addParents(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            const name = switch (relation.kind) {
+                .table => |table| table.parent,
+                .index => |index| index.info.parent,
+                else => continue,
+            };
+            if (name.len == 0) continue;
+            const parent = self.snapshot.findRelation(name) orelse continue;
+            try self.add(.pg_inherits, .{
+                .inhrelid = relation.number,
+                .inhparent = parent.number,
+                .inhseqno = 1,
+            });
+        }
+    }
+
+    fn addPartitionedTables(self: *Rows) !void {
+        for (self.snapshot.relations.values()) |*relation| {
+            if (relation.kind != .table or !relation.kind.table.isPartitioned()) continue;
+            const table = relation.kind.table;
+            const partitioning = &table.partitioning.?;
+            const partitions = try partition.list(&self.snapshot.catalog, self.arena, table.name);
+            const has_default = partitions.len > 0 and
+                partitions[partitions.len - 1].bound == .default;
+            const number = if (has_default)
+                self.snapshot.findRelation(partitions[partitions.len - 1].name)
+            else
+                null;
+            const own: Relation.Index =
+                .{ .info = &partitioning.key, .table = table, .table_number = relation.number };
+            const parts = try self.partsOf(own);
+            try self.add(.pg_partitioned_table, .{
+                .partrelid = relation.number,
+                .partstrat = switch (partitioning.strategy) {
+                    .range => "r",
+                    .list => "l",
+                    .hash => "h",
+                },
+                .partnatts = partitioning.key.columnCount(),
+                .partdefid = if (number) |found| found.number else 0,
+                .partattrs = parts.places,
+                .partclass = parts.classes,
+                .partcollation = parts.collations,
+                .partexprs = if (partitioning.key.expressions.len > 0)
+                    try self.expressionsOf(&partitioning.key)
+                else
+                    null,
+            });
+        }
     }
 
     fn hasTriggers(self: *Rows, name: []const u8) !bool {
@@ -378,6 +446,7 @@ const Rows = struct {
                     } else "",
                     .generated = if (column.flags.is_generated) "s" else "",
                     .privileges = try self.privilegesOf(.column, table.name, column.name),
+                    .is_inherited = table.isPartition(),
                 });
             },
             .composite => |composite| for (composite.fields, 1..) |*field, number| {
@@ -430,6 +499,7 @@ const Rows = struct {
         identity: []const u8 = "",
         generated: []const u8 = "",
         privileges: ?[]const []const u8 = null,
+        is_inherited: bool = false,
     };
 
     fn addAttribute(
@@ -462,7 +532,8 @@ const Rows = struct {
             .atthasdef = flags.has_default,
             .attidentity = flags.identity,
             .attgenerated = flags.generated,
-            .attislocal = true,
+            .attislocal = !flags.is_inherited,
+            .attinhcount = @intFromBool(flags.is_inherited),
             .attstattarget = -1,
             .attcollation = shape.collation,
             .attacl = flags.privileges,
@@ -493,50 +564,25 @@ const Rows = struct {
             if (relation.kind != .index) continue;
             const table = relation.kind.index.table;
             const index = relation.kind.index.info;
-            const columns = try self.indexColumns(relation.kind.index);
-            const key_count = index.columnCount();
-            const count = key_count + index.included_columns.len;
-            const places = try self.arena.alloc(u32, count);
-            for (places[0..key_count], 0..) |*place, i| place.* = switch (index.partAt(i)) {
-                .column => |column| column + 1,
-                .expression => 0,
-            };
-            for (places[key_count..], index.included_columns) |*place, name| {
-                place.* = (table.columnIndex(name) orelse 0) + 1;
-            }
-            const collations = try self.arena.alloc(u32, key_count);
-            const classes = try self.arena.alloc(u32, key_count);
-            const options = try self.arena.alloc(u32, key_count);
-            for (collations, classes, options, 0..) |*collation, *class, *option, i| {
-                const type_number = self.snapshot.typeNumber(columns.types[i]);
-                collation.* = Shape.of(type_number).collation;
-                const method = index.index_type;
-                class.* = if (index.classAt(i)) |name|
-                    (system_operators.find(method, name) orelse continue).number
-                else
-                    system_operators.numberFor(method, type_number);
-                const order = index.orderAt(i);
-                option.* = @as(u32, @intFromBool(order.is_descending)) |
-                    @as(u32, @intFromBool(order.has_nulls_first)) << 1;
-            }
+            const parts = try self.partsOf(relation.kind.index);
             const constraint = table.constraintOf(index);
             const is_deferrable = if (constraint) |found| found.flags.is_deferrable else false;
             try self.add(.pg_index, .{
                 .indexrelid = relation.number,
                 .indrelid = relation.kind.index.table_number,
-                .indnatts = count,
-                .indnkeyatts = key_count,
+                .indnatts = parts.places.len,
+                .indnkeyatts = index.columnCount(),
                 .indisunique = index.is_unique,
                 .indisprimary = if (constraint) |found| found.rule == .primary_key else false,
                 .indisexclusion = if (constraint) |found| found.rule == .exclusion else false,
                 .indimmediate = !is_deferrable,
                 .indisvalid = index.state == .valid,
-                .indisready = index.state == .valid,
+                .indisready = index.state == .valid or index.root_page_id == 0,
                 .indislive = true,
-                .indkey = places,
-                .indcollation = collations,
-                .indclass = classes,
-                .indoption = options,
+                .indkey = parts.places,
+                .indcollation = parts.collations,
+                .indclass = parts.classes,
+                .indoption = parts.options,
                 .indexprs = if (index.expressions.len > 0)
                     try self.expressionsOf(index)
                 else
@@ -544,6 +590,49 @@ const Rows = struct {
                 .indpred = try self.conditionOf(index),
             });
         }
+    }
+
+    /// What an index has for its columns. Those in INCLUDE have only a place.
+    const Parts = struct {
+        places: []const u32,
+        collations: []const u32,
+        classes: []const u32,
+        options: []const u32,
+    };
+
+    fn partsOf(self: *Rows, own: Relation.Index) !Parts {
+        const index = own.info;
+        const columns = try self.indexColumns(own);
+        const key_count = index.columnCount();
+        const places = try self.arena.alloc(u32, key_count + index.included_columns.len);
+        for (places[0..key_count], 0..) |*place, i| place.* = switch (index.partAt(i)) {
+            .column => |column| column + 1,
+            .expression => 0,
+        };
+        for (places[key_count..], index.included_columns) |*place, name| {
+            place.* = (own.table.columnIndex(name) orelse 0) + 1;
+        }
+        const collations = try self.arena.alloc(u32, key_count);
+        const classes = try self.arena.alloc(u32, key_count);
+        const options = try self.arena.alloc(u32, key_count);
+        for (collations, classes, options, 0..) |*collation, *class, *option, i| {
+            const type_number = self.snapshot.typeNumber(columns.types[i]);
+            collation.* = Shape.of(type_number).collation;
+            const method = index.index_type;
+            class.* = if (index.classAt(i)) |name|
+                (system_operators.find(method, name) orelse continue).number
+            else
+                system_operators.numberFor(method, type_number);
+            const order = index.orderAt(i);
+            option.* = @as(u32, @intFromBool(order.is_descending)) |
+                @as(u32, @intFromBool(order.has_nulls_first)) << 1;
+        }
+        return .{
+            .places = places,
+            .collations = collations,
+            .classes = classes,
+            .options = options,
+        };
     }
 
     fn expressionsOf(self: *Rows, index: *const catalog.IndexInfo) Allocator.Error![]const u8 {
@@ -612,6 +701,8 @@ const Rows = struct {
         const table = relation.kind.table;
         const number = try constraintNumber(snapshot, table.name, constraint.name);
         const flags = constraint.flags;
+        const origin = try self.originOf(table, constraint);
+        const is_inherited = origin != 0;
         switch (constraint.rule) {
             .primary_key, .unique, .exclusion => {
                 const index = for (table.indexes) |*index| {
@@ -631,8 +722,10 @@ const Rows = struct {
                     .convalidated = true,
                     .conrelid = relation.number,
                     .conindid = snapshot.findRelation(index.index_name).?.number,
-                    .conislocal = true,
-                    .connoinherit = true,
+                    .conislocal = !is_inherited,
+                    .coninhcount = @intFromBool(is_inherited),
+                    .conparentid = origin,
+                    .connoinherit = !is_inherited,
                     .conkey = try self.placesIn(index),
                 });
             },
@@ -643,7 +736,9 @@ const Rows = struct {
                 .contype = "c",
                 .convalidated = !flags.is_not_valid,
                 .conrelid = relation.number,
-                .conislocal = true,
+                // PostgreSQL does not say from where, as for the others.
+                .conislocal = !is_inherited,
+                .coninhcount = @intFromBool(is_inherited),
                 .conkey = try system_text.columnsIn(self.arena, table, sql),
                 .conbin = sql,
             }),
@@ -665,13 +760,28 @@ const Rows = struct {
                     .confupdtype = actionLetter(key.on_update),
                     .confdeltype = actionLetter(key.on_delete),
                     .confmatchtype = "s",
-                    .conislocal = true,
-                    .connoinherit = true,
+                    .conislocal = !is_inherited,
+                    .coninhcount = @intFromBool(is_inherited),
+                    .conparentid = origin,
+                    .connoinherit = !is_inherited and !table.isPartitioned(),
                     .conkey = try self.placesOf(table, key.columns),
                     .confkey = places,
                 });
             },
         }
+    }
+
+    /// The constraint of the parent that a partition has one from, or 0.
+    fn originOf(
+        self: *Rows,
+        table: *const catalog.TableInfo,
+        constraint: *const Constraint,
+    ) !u32 {
+        if (!table.isPartition()) return 0;
+        const parent = self.snapshot.findRelation(table.parent) orelse return 0;
+        const origin = partition_alter.originOf(parent.kind.table, table, constraint);
+        const found = origin orelse return 0;
+        return constraintNumber(self.snapshot, parent.kind.table.name, found.name);
     }
 
     /// The numbers of columns, which begin at 1.
@@ -745,9 +855,58 @@ const Rows = struct {
         }
     }
 
+    /// What a partition has from its parent goes with either of the two.
+    fn addPartitionDependencies(self: *Rows) !void {
+        const class_table = numberOfTable(.pg_class);
+        for (self.snapshot.relations.values()) |*relation| switch (relation.kind) {
+            .table => |table| {
+                const parent = self.snapshot.findRelation(table.parent) orelse continue;
+                try self.add(.pg_depend, .{
+                    .classid = class_table,
+                    .objid = relation.number,
+                    .refclassid = class_table,
+                    .refobjid = parent.number,
+                    .deptype = "a",
+                });
+                for (table.constraints) |*constraint| {
+                    const origin = try self.originOf(table, constraint);
+                    if (origin == 0) continue;
+                    const number =
+                        try constraintNumber(self.snapshot, table.name, constraint.name);
+                    try self.addPart(.pg_constraint, number, origin, relation.number);
+                }
+            },
+            .index => |index| {
+                const parent = self.snapshot.findRelation(index.info.parent) orelse continue;
+                try self.addPart(.pg_class, relation.number, parent.number, index.table_number);
+            },
+            else => {},
+        };
+        for (try partition_system.triggers(self.snapshot, self.arena)) |*own| {
+            if (own.parent == 0) continue;
+            const table = self.snapshot.findRelation(own.trigger.table).?.number;
+            try self.addPart(.pg_trigger, own.number, own.parent, table);
+        }
+    }
+
+    fn addPart(self: *Rows, id: Id, number: u32, parent: u32, table: u32) !void {
+        for (
+            [_]Id{ id, .pg_class },
+            [_]u32{ parent, table },
+            [_][]const u8{ "P", "S" },
+        ) |class, needed, kind| try self.add(.pg_depend, .{
+            .classid = numberOfTable(id),
+            .objid = number,
+            .refclassid = numberOfTable(class),
+            .refobjid = needed,
+            .deptype = kind,
+        });
+    }
+
     /// Which sequence goes with which column, and which index with which constraint.
     fn addDependencies(self: *Rows) !void {
         const class_table = numberOfTable(.pg_class);
+        try self.addPartitionDependencies();
         for (self.snapshot.relations.values()) |*relation| switch (relation.kind) {
             .sequence => |counter| {
                 const owner = counter.sequence.owner orelse continue;
@@ -1277,7 +1436,8 @@ const Rows = struct {
     }
 
     fn addTriggers(self: *Rows) !void {
-        for (try self.snapshot.catalog.listTriggers(self.arena)) |trigger| {
+        for (try partition_system.triggers(self.snapshot, self.arena)) |*own| {
+            const trigger = &own.trigger;
             const relation = self.snapshot.findRelation(trigger.table) orelse continue;
             const call: @FieldType(ast.TriggerAction, "function") = switch (trigger.action) {
                 .statements => .{ .name = "", .arguments = &.{} },
@@ -1285,8 +1445,11 @@ const Rows = struct {
             };
             const has_condition = trigger.when_sql.len > 0;
             try self.add(.pg_trigger, .{
-                .oid = try self.snapshot.numberFor("trigger", trigger.table, trigger.name),
+                .oid = own.number,
                 .tgrelid = relation.number,
+                .tgparentid = own.parent,
+                // As in PostgreSQL 14, the version that the server names.
+                .tgisinternal = own.parent != 0,
                 .tgname = trigger.name,
                 .tgfoid = if (call.name.len > 0)
                     try self.snapshot.numberFor("function", call.name, "")

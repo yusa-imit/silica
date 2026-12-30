@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const partition_dump = @import("partition_dump.zig");
 const privilege_dump = @import("privilege_dump.zig");
 const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
@@ -115,6 +116,7 @@ pub const Dump = struct {
                     if (has_rows) try self.functions_left.put(arena, entry.name, {});
                 }
                 for (tables) |entry| try self.writeTableInOrder(entry.name);
+                try partition_dump.writeAll(self, tables);
                 for (tables) |entry| try self.writeLateConstraints(entry.name);
                 for (try self.domains()) |domain| try self.writeNotValidChecks(domain);
                 for (sequences) |*lone| try self.writeOwner(lone);
@@ -142,7 +144,10 @@ pub const Dump = struct {
             // Only after all rows, because they apply to INSERT.
             .policy => for (tables) |entry| try self.writePolicies(entry.name),
             .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
-            .trigger => try self.writeTriggers(),
+            .trigger => {
+                try self.writeTriggers();
+                try partition_dump.writeDisabled(self, tables);
+            },
             .comment => try self.writeComments(),
             // Only now, as a view can call a function that reads any of the tables.
             .materialized_view => for (views) |*view| {
@@ -156,6 +161,7 @@ pub const Dump = struct {
             .column_modifier,
             .column_sequence,
             .column_numbers,
+            .partitions,
             => {},
             // ANALYZE makes the first again, and nothing temporary is in a dump.
             .statistics, .on_commit => {},
@@ -173,7 +179,8 @@ pub const Dump = struct {
             try self.writeMaterializedView(name);
         } else {
             try self.writeDefinition(&table, table.constraints);
-            try self.writeIndexes(&table);
+            try self.writeIndexes(&table, .with_partitions);
+            try partition_dump.writeAttach(self, &table);
         }
         try self.writeCommentsOf(&table);
     }
@@ -277,7 +284,7 @@ pub const Dump = struct {
         early.columns = try self.withoutLateDefaults(&table);
         try self.writeDefinition(&early, try self.withoutLate(&table));
         try self.writeRows(&table);
-        try self.writeIndexes(&table);
+        if (!table.isPartitioned()) try self.writeIndexes(&table, .with_partitions);
         try self.writeSequences(&table);
     }
 
@@ -316,10 +323,13 @@ pub const Dump = struct {
     fn withoutLate(
         self: *Dump,
         table: *const TableInfo,
-    ) Allocator.Error![]const Constraint {
+    ) ![]const Constraint {
         var constraints: std.ArrayList(Constraint) = .empty;
         for (table.constraints) |constraint| {
-            if (!isLate(&constraint)) try constraints.append(self.arena.allocator(), constraint);
+            if (isLate(&constraint)) continue;
+            const is_key = constraint.hasIndex();
+            if (is_key and try partition_dump.makes(self, table, &constraint)) continue;
+            try constraints.append(self.arena.allocator(), constraint);
         }
         return constraints.items;
     }
@@ -335,6 +345,7 @@ pub const Dump = struct {
         }
         for (table.constraints) |*constraint| {
             if (!isLate(constraint)) continue;
+            if (try partition_dump.makes(self, &table, constraint)) continue;
             try self.out.writeAll("ALTER TABLE ");
             try self.writeFullName(table.name);
             try self.out.writeAll(" ADD");
@@ -383,7 +394,9 @@ pub const Dump = struct {
             try self.writeConstraint(table, constraint);
             try self.out.writeAll(if (number == rest.len) "\n" else ",\n");
         }
-        try self.out.writeAll(");\n");
+        try self.out.writeAll(")");
+        try partition_dump.writeKey(self, table);
+        try self.out.writeAll(";\n");
         for (table.columns) |*column| {
             if (column.flags.autoincrement and !column.flags.not_null) {
                 try self.writeAlterColumn(table, column);
@@ -394,7 +407,7 @@ pub const Dump = struct {
 
     /// With a blank before it. The name is there if it is not the one that a new database would
     /// give.
-    fn writeConstraint(
+    pub fn writeConstraint(
         self: *Dump,
         table: *const TableInfo,
         constraint: *const Constraint,
@@ -508,13 +521,18 @@ pub const Dump = struct {
         return rest;
     }
 
-    fn writeIndexes(self: *Dump, table: *const TableInfo) !void {
+    /// `scope` says whether an index of a partitioned table makes those of the partitions too.
+    pub fn writeIndexes(
+        self: *Dump,
+        table: *const TableInfo,
+        scope: enum { with_partitions, without_partitions },
+    ) !void {
         for (table.indexes) |index| {
             // PRIMARY KEY and UNIQUE make theirs.
             if (table.isOfConstraint(&index)) continue;
             try self.out.writeAll(if (index.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
             try self.writeName(schema_mod.ownName(index.index_name));
-            try self.out.writeAll(" ON ");
+            try self.out.writeAll(if (scope == .without_partitions) " ON ONLY " else " ON ");
             try self.writeFullName(table.name);
             if (index.index_type != .btree) {
                 try self.out.writeAll(" USING ");
@@ -528,7 +546,7 @@ pub const Dump = struct {
     }
 
     /// `signs` are the operators of an EXCLUDE.
-    fn writeIndexParts(
+    pub fn writeIndexParts(
         self: *Dump,
         table: *const TableInfo,
         index: *const catalog.IndexInfo,
@@ -1266,7 +1284,7 @@ pub const Dump = struct {
         try self.out.writeAll(try self.withQuotes(query orelse return error.InvalidSchemaData));
         // The query can end with a comment.
         try self.out.writeAll("\nWITH NO DATA;\n");
-        try self.writeIndexes(&table);
+        try self.writeIndexes(&table, .with_partitions);
     }
 
     fn writeRefresh(self: *Dump, name: []const u8) !void {
@@ -1323,21 +1341,25 @@ pub const Dump = struct {
             }
             try self.writeTriggerStatement(trigger, null);
             try self.out.writeAll(";\n");
-            if (trigger.is_enabled) continue;
-            try self.out.writeAll("ALTER TABLE ");
-            try self.writeFullName(trigger.table);
-            try self.out.writeAll(" DISABLE TRIGGER ");
-            try self.writeName(trigger.name);
-            try self.out.writeAll(";\n");
+            if (!trigger.is_enabled) try self.writeDisabled(trigger.table, trigger.name);
         }
     }
+
+    pub fn writeDisabled(self: *Dump, table: []const u8, trigger: []const u8) !void {
+        try self.out.writeAll("ALTER TABLE ");
+        try self.writeFullName(table);
+        try self.out.writeAll(" DISABLE TRIGGER ");
+        try self.writeName(trigger);
+        try self.out.writeAll(";\n");
+    }
+
+    /// How somebody with another `search_path` names what a trigger names.
+    pub const TriggerNames = struct { table: []const u8, function: []const u8 };
 
     pub fn writeTriggerStatement(
         self: *Dump,
         trigger: *const StoredTrigger,
-        /// For somebody with another `search_path`: how to name the function. The table has its
-        /// schema then, also `public`.
-        shown_function: ?[]const u8,
+        shown: ?TriggerNames,
     ) !void {
         try self.out.writeAll("CREATE TRIGGER ");
         try self.writeName(trigger.name);
@@ -1359,10 +1381,10 @@ pub const Dump = struct {
             };
         }
         try self.out.writeAll(" ON ");
-        if (shown_function == null)
-            try self.writeFullName(trigger.table)
+        if (shown) |names|
+            try self.out.writeAll(names.table)
         else
-            try self.out.print("{f}", .{schema_mod.split(trigger.table)});
+            try self.writeFullName(trigger.table);
         try self.out.writeAll(" FOR EACH ");
         try writeUpper(self.out, @tagName(trigger.level));
         try self.writeExpression(" WHEN (", trigger.when_sql, ")");
@@ -1373,8 +1395,8 @@ pub const Dump = struct {
             },
             .function => |*call| {
                 try self.out.writeAll(" EXECUTE FUNCTION ");
-                if (shown_function) |name|
-                    try self.out.writeAll(name)
+                if (shown) |names|
+                    try self.out.writeAll(names.function)
                 else
                     try self.writeFullName(call.name);
                 try self.out.writeAll("(");
@@ -2289,4 +2311,35 @@ test "a dump fails for a value that its column does not take" {
     try testing.expectError(error.TypeMismatch, dump.writeDatabase());
     try testing.expectEqualStrings("t.v", dump.object);
     try testing.expect(std.mem.find(u8, text.written(), "COMMIT") == null);
+}
+
+test "a dump of partitions gives them again" {
+    try expectRoundTrip(
+        \\CREATE TABLE city (id INTEGER PRIMARY KEY);
+        \\INSERT INTO city VALUES (1), (2);
+        \\CREATE TABLE m (id SERIAL, at DATE NOT NULL, name TEXT DEFAULT 'none', city INTEGER
+        \\  REFERENCES city, PRIMARY KEY (id, at), CONSTRAINT pos CHECK (id > 0)) PARTITION BY
+        \\  RANGE (at);
+        \\CREATE TABLE m1 PARTITION OF m FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+        \\CREATE TABLE m2 PARTITION OF m FOR VALUES FROM ('2025-01-01') TO (MAXVALUE) PARTITION
+        \\  BY LIST (id);
+        \\CREATE TABLE m2a PARTITION OF m2 FOR VALUES IN (2, 8);
+        \\CREATE TABLE m2b PARTITION OF m2 DEFAULT;
+        \\CREATE INDEX by_name ON m (name DESC);
+        \\CREATE INDEX lone ON ONLY m (city);
+        \\CREATE INDEX of_one ON m1 (city);
+        \\ALTER TABLE m1 ADD CHECK (length(name) < 100);
+        \\ALTER TABLE m1 ALTER COLUMN name SET DEFAULT 'it''s';
+        \\INSERT INTO m (at, name, city) VALUES ('2024-02-03', 'a', 1), ('2025-03-04', 'b', 2),
+        \\  ('2026-05-05', 'c', NULL);
+        \\CREATE TABLE h (id BIGINT, x TEXT) PARTITION BY HASH (id);
+        \\CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+        \\INSERT INTO h VALUES (1, 'x');
+        \\CREATE TABLE names_m (id INTEGER, at DATE, FOREIGN KEY (id, at) REFERENCES m);
+        \\INSERT INTO names_m VALUES (1, '2024-02-03');
+        \\CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+        \\CREATE TRIGGER t BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION f();
+        \\ALTER TABLE m2 DISABLE TRIGGER t;
+        \\CREATE VIEW only_m AS SELECT m.id FROM ONLY m;
+    );
 }

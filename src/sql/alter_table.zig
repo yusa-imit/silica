@@ -26,6 +26,11 @@ const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
 const materialized_view = @import("materialized_view.zig");
 const notice = @import("notice.zig");
+const partition = @import("partition.zig");
+const partition_alter = @import("partition_alter.zig");
+const partition_attach = @import("partition_attach.zig");
+const partition_bound = @import("partition_bound.zig");
+const partition_define = @import("partition_define.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
@@ -47,6 +52,24 @@ pub fn execute(
     db: *Database,
     arena: *ast.AstArena,
     stmt: *const ast.AlterTableStmt,
+) EngineError!void {
+    return executeAll(db, arena, stmt, false);
+}
+
+/// Does to a partition what the statement has done to its parent.
+pub fn followParent(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.AlterTableStmt,
+) EngineError!void {
+    return executeAll(db, arena, stmt, true);
+}
+
+fn executeAll(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.AlterTableStmt,
+    is_followed: bool,
 ) EngineError!void {
     const kind = try relation.kindOf(db, stmt.table_name);
     if (stmt.if_exists and kind == null) {
@@ -77,13 +100,21 @@ pub fn execute(
         }
         // The rows that the action before this one wrote are there too.
         try db.advanceStatement();
-        const count = countOfNewTypes(rest);
-        if (count > 0) {
-            try setTypes(db, arena, &table, rest[0..count]);
+        const type_count = countOfNewTypes(rest);
+        const done = rest[0..@max(type_count, 1)];
+        for (done) |*action| try partition_alter.check(db, stmt, &table, action, is_followed);
+        // The DEFAULT of a partition can need the sequence that goes with a column.
+        const partitions_first = rest[0] == .drop_column;
+        if (!stmt.is_only and partitions_first) try partition_alter.follow(db, arena, &table, done);
+        if (type_count > 0) {
+            try setTypes(db, arena, &table, done);
         } else {
-            try alterTable(db, arena, &table, &rest[0]);
+            try alterTable(db, arena, &table, &rest[0], stmt.is_only);
         }
-        rest = rest[@max(count, 1)..];
+        if (!stmt.is_only and !partitions_first) {
+            try partition_alter.follow(db, arena, &table, done);
+        }
+        rest = rest[done.len..];
     }
     for (stmt.actions) |*action| switch (action.*) {
         .add_column, .add_constraint, .alter_column => {
@@ -127,6 +158,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
         .no_change, .check_index, .set_check_option => .others,
         // Alone in their statement.
         .rename_column, .rename_constraint, .rename_to, .set_schema => .others,
+        .attach_partition, .detach_partition => .others,
     };
 }
 
@@ -163,11 +195,15 @@ fn alterTable(
     arena: *ast.AstArena,
     table: *const TableInfo,
     action: *const ast.AlterTableAction,
+    is_only: bool,
 ) EngineError!void {
     const gpa = arena.allocator();
     return switch (action.*) {
         .add_column => |*add| addColumn(db, arena, table, &add.col_def, add.if_not_exists),
-        .add_constraint => |*definition| constraint_mod.add(db, arena, table, definition),
+        .add_constraint => |*definition| if (is_only)
+            addToParent(db, arena, table, definition)
+        else
+            constraint_mod.add(db, arena, table, definition),
         .drop_constraint => |*dropped| constraint_mod.drop(db, gpa, table, dropped),
         .validate_constraint => |name| constraint_mod.validate(db, arena, table, name),
         .alter_constraint => |*alter| {
@@ -185,9 +221,27 @@ fn alterTable(
         },
         .add_key => |*key| constraint_mod.addToIndex(db, arena, table, key),
         .check_index => |own| try relation.checkIndexOf(db, table, own.name, own.is_unique),
+        .attach_partition => |*own| partition_attach.attach(db, arena, table, own),
+        .detach_partition => |*own| partition_attach.detach(db, arena, table, own),
         .set_check_option => {}, // See `view.alter`.
         .owner, .no_change => {},
     };
+}
+
+/// ADD CONSTRAINT for a table without its partitions. ALTER INDEX ... ATTACH PARTITION gives it
+/// their indexes, one after the other.
+fn addToParent(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    definition: *const ast.TableConstraint,
+) EngineError!void {
+    try constraint_mod.addAlone(db, arena, table, definition);
+    const altered = try db.openTable(table.name);
+    defer altered.deinit(db.allocator);
+    if (!altered.isPartitioned() or altered.indexes.len == table.indexes.len) return;
+    const index = &altered.indexes[table.indexes.len];
+    try partition_define.settleIndex(db, arena.allocator(), table.name, index.index_name);
 }
 
 /// The policies hold for the owner of a table too, so FORCE has nothing to say.
@@ -340,6 +394,9 @@ pub fn dropColumn(
     altered.columns = columns.items;
     altered.constraints = try constraintsWithout(gpa, table.constraints, name);
     altered.indexes = try indexesWithout(gpa, table.indexes, dropped, name);
+    if (altered.partitioning) |*partitioning| {
+        partitioning.key = try indexWithout(gpa, partitioning.key, dropped);
+    }
     try rewriteTable(db, arena, table, altered, .{ .sources = sources.items });
     db.catalog.deleteColumnEntries(table.name, table.columns[dropped].name) catch |err|
         return Database.catalogError(err);
@@ -379,14 +436,18 @@ fn indexesWithout(
             if (column_names.isIn(sql, column)) break true;
         } else column_names.isIn(index.condition, column);
         if (reads_it) continue;
-        const others = try gpa.dupe(u16, index.other_columns);
-        for (others) |*place| place.* = placeWithout(place.*, dropped);
-        var moved = index;
-        moved.column_index = placeWithout(moved.column_index, dropped);
-        moved.other_columns = others;
-        try rest.append(gpa, moved);
+        try rest.append(gpa, try indexWithout(gpa, index, dropped));
     }
     return rest.items;
+}
+
+fn indexWithout(gpa: Allocator, index: IndexInfo, dropped: u16) Allocator.Error!IndexInfo {
+    const others = try gpa.dupe(u16, index.other_columns);
+    for (others) |*place| place.* = placeWithout(place.*, dropped);
+    var moved = index;
+    moved.column_index = placeWithout(moved.column_index, dropped);
+    moved.other_columns = others;
+    return moved;
 }
 
 fn placeWithout(place: u16, dropped: u16) u16 {
@@ -420,6 +481,9 @@ pub fn changeOwnType(
     table: *const TableInfo,
     change: *const TypeChange,
 ) EngineError!void {
+    if (table.isPartitioned()) {
+        try partition_bound.changeType(db, arena.allocator(), table, change);
+    }
     const sources = try arena.allocator().alloc(?u16, table.columns.len);
     for (sources, 0..) |*source, i| source.* = @intCast(i);
     return rewriteTable(db, arena, table, table.*, .{
@@ -438,6 +502,12 @@ fn rewriteTable(
     change: RowChange,
 ) EngineError!void {
     assert(change.sources.len == altered.columns.len);
+    // What is known of the indexes is about the old columns.
+    db.index_rules.forget();
+    defer db.index_rules.forget();
+    if (altered.isPartitioned()) { // Its partitions have the rows.
+        return db.catalog.replaceTable(&altered) catch |err| Database.catalogError(err);
+    }
     const gpa = arena.allocator();
     var new = altered;
     new.data_root_page_id = BTree.create(db.pages) catch |err| return Database.catalogError(err);
@@ -451,9 +521,6 @@ fn rewriteTable(
     };
     try table_rewrite.copyRows();
 
-    // What is known of the indexes is about the old columns.
-    db.index_rules.forget();
-    defer db.index_rules.forget();
     const indexes = try gpa.dupe(IndexInfo, altered.indexes);
     for (indexes) |*index| {
         index.* = try db.emptyIndex(index.*);
@@ -566,6 +633,55 @@ const TableRewrite = struct {
         try domain_type.check(self.db, gpa, domain, values[place]);
     }
 };
+
+/// Gives the columns of a table, and of its partitions, the order of `wanted`, which has the same
+/// ones.
+pub fn orderColumns(
+    db: *Database,
+    arena: *ast.AstArena,
+    name: []const u8,
+    wanted: []const ColumnInfo,
+) EngineError!void {
+    const table = try db.openTable(name);
+    defer table.deinit(db.allocator);
+    const gpa = arena.allocator();
+    const sources = try gpa.alloc(?u16, wanted.len);
+    const columns = try gpa.alloc(ColumnInfo, wanted.len);
+    const places = try gpa.alloc(u16, wanted.len);
+    for (wanted, 0..) |*column, i| {
+        const place = table.columnIndex(column.name).?;
+        sources[i] = place;
+        columns[i] = table.columns[place];
+        places[place] = @intCast(i);
+    }
+    const is_ordered = for (places, 0..) |place, i| {
+        if (place != i) break false;
+    } else true;
+    if (is_ordered) return;
+
+    var altered = table;
+    altered.columns = columns;
+    const indexes = try gpa.dupe(IndexInfo, table.indexes);
+    for (indexes) |*index| try moveColumns(gpa, index, places);
+    altered.indexes = indexes;
+    if (altered.partitioning) |*partitioning| try moveColumns(gpa, &partitioning.key, places);
+    try rewriteTable(db, arena, &table, altered, .{ .sources = sources });
+    const partitions = partition.list(&db.catalog, gpa, name) catch |err|
+        return Database.catalogError(err);
+    for (partitions) |*own| try orderColumns(db, arena, own.name, wanted);
+}
+
+/// `places` has the new place of each column.
+fn moveColumns(gpa: Allocator, index: *IndexInfo, places: []const u16) Allocator.Error!void {
+    if (index.column_index != IndexInfo.expression_place) {
+        index.column_index = places[index.column_index];
+    }
+    const others = try gpa.dupe(u16, index.other_columns);
+    for (others) |*place| if (place.* != IndexInfo.expression_place) {
+        place.* = places[place.*];
+    };
+    index.other_columns = others;
+}
 
 // ── New types ──
 
@@ -783,6 +899,7 @@ fn checkIndex(
         table,
         &try index_rule.statementOf(db, arena, table, index),
         index.index_type,
+        .expression,
     )).types;
     if (knowsTypes(index, types)) return;
     const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
@@ -999,20 +1116,12 @@ fn renameColumn(
         .exclusion => {},
     };
     const indexes = try gpa.dupe(IndexInfo, table.indexes);
-    for (indexes) |*index| {
-        if (index.column_index == renamed) index.column_name = new_name;
-        index.included_columns =
-            try column_names.renamed(gpa, index.included_columns, old_name, new_name);
-        const expressions = try gpa.dupe([]const u8, index.expressions);
-        for (expressions) |*sql| {
-            sql.* = try column_names.renamedInSql(gpa, sql.*, old_name, new_name);
-        }
-        index.expressions = expressions;
-        index.condition =
-            try column_names.renamedInSql(gpa, index.condition, old_name, new_name);
-    }
+    for (indexes) |*index| try renameInIndex(gpa, index, renamed, names);
 
     var altered = table.*;
+    if (altered.partitioning) |*partitioning| {
+        try renameInIndex(gpa, &partitioning.key, renamed, names);
+    }
     altered.columns = columns;
     altered.constraints = constraints;
     altered.indexes = indexes;
@@ -1026,6 +1135,25 @@ fn renameColumn(
     );
     try foreign_key.renameColumn(db, gpa, table, old_name, new_name);
     try texts.finish();
+}
+
+fn renameInIndex(
+    gpa: Allocator,
+    index: *IndexInfo,
+    renamed: u16,
+    names: *const ast.NewName,
+) Allocator.Error!void {
+    const old_name = names.old_name;
+    const new_name = names.new_name;
+    if (index.column_index == renamed) index.column_name = new_name;
+    index.included_columns =
+        try column_names.renamed(gpa, index.included_columns, old_name, new_name);
+    const expressions = try gpa.dupe([]const u8, index.expressions);
+    for (expressions) |*sql| {
+        sql.* = try column_names.renamedInSql(gpa, sql.*, old_name, new_name);
+    }
+    index.expressions = expressions;
+    index.condition = try column_names.renamedInSql(gpa, index.condition, old_name, new_name);
 }
 
 /// PostgreSQL does not name the table here.
@@ -1072,6 +1200,7 @@ fn moveTable(
     for (table.indexes, indexes) |*old, *new| {
         db.catalog.moveComment(old.index_name, new.index_name) catch |err|
             return Database.catalogError(err);
+        try partition_define.renameIndex(db, gpa, new_name, old.index_name, new.index_name);
     }
     var altered = moved;
     altered.indexes = indexes;

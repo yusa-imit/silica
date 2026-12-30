@@ -19,7 +19,7 @@ const hidden_column = @import("hidden_column.zig");
 const Condition = @import("index_lookup.zig").Condition;
 const valueToFind = @import("index_lookup.zig").valueToFind;
 const Rule = @import("index_rule.zig").Rule;
-const Pages = @import("../storage/pages.zig").Pages;
+const partition = @import("partition.zig");
 const range_entries = @import("range_entries.zig");
 const range_search = @import("range_search.zig");
 const rewrite = @import("rewrite.zig");
@@ -71,13 +71,42 @@ pub fn find(condition: *const Condition) EngineError!?Search {
     return best;
 }
 
+/// The spans of the keys that a condition wants of the partitions of its table, as `Search.spans`.
+/// Null if it wants them all.
+pub fn spansOfKey(
+    condition: *const Condition,
+    partitioning: *const partition.Partitioning,
+) EngineError!?[]const Span {
+    const search = try searchIn(condition, &partitioning.key) orelse return null;
+    return search.spans;
+}
+
+/// The values that a condition wants in one of the columns that a table is divided by, or null if
+/// it does not name them.
+pub fn valuesOfKey(
+    condition: *const Condition,
+    partitioning: *const partition.Partitioning,
+    place: usize,
+) EngineError!?[]const Value {
+    const rule = try ruleOf(condition, &partitioning.key);
+    defer if (rule) |opened| opened.release();
+    const limits = try Indexed.of(condition, &partitioning.key, rule, place).limits(condition);
+    return limits.values;
+}
+
+/// How many bytes of a value the keys of an index have. Those that divide a table have all of them.
+fn wholeMaxOf(condition: *const Condition, index: *const IndexInfo) usize {
+    if (index.root_page_id == 0) return std.math.maxInt(usize);
+    return table_index.wholeMax(condition.db.pages, index.columnCount());
+}
+
 fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?Search {
     const rule = try ruleOf(condition, index);
     defer if (rule) |opened| opened.release();
     if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
 
     const arena = condition.arena.allocator();
-    const pages = condition.db.pages;
+    const whole_max = wholeMaxOf(condition, index);
     const column_count = index.columnCount();
     var groups: []const []const u8 = &.{""};
     var spans: std.ArrayList(Span) = .empty;
@@ -89,13 +118,13 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
         const values = limits.values orelse {
             if (limits.isNone()) break;
             for (groups) |group| {
-                try spans.append(arena, try limits.span(arena, pages, group, column_count));
+                try spans.append(arena, try limits.span(arena, whole_max, group));
             }
             break;
         };
         if (i > 0 and groups.len * values.len > group_count_max) break;
         is_one = is_one and values.len == 1 and values[0] != .null_value;
-        groups = try longerGroups(arena, pages, groups, values, column_count);
+        groups = try longerGroups(arena, whole_max, groups, values);
         listed_count += 1;
     }
     if (spans.items.len == 0) {
@@ -121,13 +150,14 @@ fn searchRanges(condition: *const Condition, index: *const IndexInfo) EngineErro
     const arena = condition.arena.allocator();
     const pages = condition.db.pages;
     const column_count = index.columnCount();
+    const whole_max = wholeMaxOf(condition, index);
     const layout: range_entries.Layout = try .of(condition.db, condition.table, index);
     var groups: []const []const u8 = &.{""};
     for (0..column_count) |i| if (layout.isInGroup(i)) {
         const limits = try Indexed.of(condition, index, rule, i).limits(condition);
         const values = limits.values orelse return null;
         if (groups.len * values.len > group_count_max) return null;
-        groups = try longerGroups(arena, pages, groups, values, column_count);
+        groups = try longerGroups(arena, whole_max, groups, values);
     };
     var best: ?Search = null;
     const indexed: Indexed = .of(condition, index, rule, layout.place);
@@ -176,14 +206,13 @@ fn findRange(
 /// Each group with each of the values behind it.
 fn longerGroups(
     arena: Allocator,
-    pages: *const Pages,
+    whole_max: usize,
     groups: []const []const u8,
     values: []const Value,
-    column_count: usize,
 ) EngineError![]const []const u8 {
     const longer = try arena.alloc([]const u8, groups.len * values.len);
     for (values, 0..) |value, value_index| {
-        const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
+        const key = table_index.keyWithin(arena, whole_max, &.{value}) catch
             return EngineError.OutOfMemory;
         for (groups, longer[value_index * groups.len ..][0..groups.len]) |group, *result| {
             result.* = try std.mem.concat(arena, u8, &.{ group, key });
@@ -248,7 +277,7 @@ pub fn findPlaces(gpa: Allocator, condition: *Condition) EngineError!?[]const Ro
     if (condition.table.columnIndex(name) != null) return null;
     for (condition.parts) |part| {
         // A wrong name is an error also if the table has no rows.
-        const place = try cursor.placeIn(condition.db, part) orelse continue;
+        const place = try cursor.placeIn(condition.db, part, condition.table.name) orelse continue;
         const key = if (hidden_column.Place.ofNumber(place)) |own| own.key() else null;
         const keys = try gpa.alloc(RowKey, @intFromBool(key != null));
         for (keys) |*to| std.mem.writeInt(u64, to, key.?, .big);
@@ -338,6 +367,19 @@ pub fn findOrdered(
     return result;
 }
 
+/// Whether an index of the table could have the order of `items`.
+pub fn hasOrder(
+    condition: *const Condition,
+    items: []const ast.OrderByItem,
+    wanted: Wanted,
+) EngineError!bool {
+    for (condition.table.indexes) |*index| {
+        if (index.state != .valid or !index.hasRowEntries()) continue;
+        if (try orderedIn(condition, items, wanted, index) != null) return true;
+    }
+    return false;
+}
+
 fn orderedIn(
     condition: *const Condition,
     items: []const ast.OrderByItem,
@@ -349,7 +391,7 @@ fn orderedIn(
     if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
 
     const arena = condition.arena.allocator();
-    const pages = condition.db.pages;
+    const whole_max = wholeMaxOf(condition, index);
     const column_count = index.columnCount();
     // The entries that are equal to one value in each of the first columns have the order of the
     // column behind them.
@@ -360,7 +402,7 @@ fn orderedIn(
         limits = try Indexed.of(condition, index, rule, place).limits(condition);
         const values = limits.values orelse break;
         if (values.len != 1) break;
-        const key = table_index.keyOf(arena, pages, values, column_count) catch
+        const key = table_index.keyWithin(arena, whole_max, values) catch
             return EngineError.OutOfMemory;
         group = try std.mem.concat(arena, u8, &.{ group, key });
         limits = .{};
@@ -393,14 +435,14 @@ fn orderedIn(
     return .{
         .search = .{
             .index = index,
-            .spans = try limits.allSpans(arena, pages, group, column_count),
+            .spans = try limits.allSpans(arena, whole_max, group),
             .listed_count = fixed_count,
             .finds_one = false,
             .is_exact = isExact(condition, index),
         },
         .direction = direction orelse .forward,
         .item_count = item_count,
-        .whole_max = table_index.wholeMax(pages, column_count),
+        .whole_max = whole_max,
         .read_count = 1,
     };
 }
@@ -698,20 +740,19 @@ const Limits = struct {
     fn allSpans(
         self: *const Limits,
         arena: Allocator,
-        pages: *const Pages,
+        whole_max: usize,
         group: []const u8,
-        column_count: usize,
     ) EngineError![]const Span {
         const values = self.values orelse {
             const own: Span = if (self.isNone())
                 try .ofPrefix(arena, group)
             else
-                try self.span(arena, pages, group, column_count);
+                try self.span(arena, whole_max, group);
             return arena.dupe(Span, &.{own});
         };
         const spans = try arena.alloc(Span, values.len);
         for (spans, values) |*own, value| {
-            const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
+            const key = table_index.keyWithin(arena, whole_max, &.{value}) catch
                 return EngineError.OutOfMemory;
             own.* = try .ofPrefix(arena, try std.mem.concat(arena, u8, &.{ group, key }));
         }
@@ -721,15 +762,14 @@ const Limits = struct {
     fn span(
         self: *const Limits,
         arena: Allocator,
-        pages: *const Pages,
+        whole_max: usize,
         group: []const u8,
-        column_count: usize,
     ) Allocator.Error!Span {
         assert(self.values == null);
         if (self.low == null and self.high == null) if (self.beginning) |beginning| {
-            return table_index.spanOfBeginning(arena, pages, group, beginning, column_count);
+            return table_index.spanOfBeginning(arena, whole_max, group, beginning);
         };
-        return table_index.spanBetween(arena, pages, group, self.low, self.high, column_count);
+        return table_index.spanBetween(arena, whole_max, group, self.low, self.high);
     }
 };
 

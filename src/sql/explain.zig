@@ -56,6 +56,7 @@ pub const Kind = enum {
     unique,
     limit,
     append,
+    merge_append,
     recursive_union,
     set_op,
     window_agg,
@@ -110,6 +111,8 @@ pub const Child = struct {
     }
 };
 
+pub const Target = struct { relation: []const u8, schema: []const u8, alias: []const u8 };
+
 pub const Node = struct {
     kind: Kind,
     /// "Insert", or the word behind `HashSetOp`.
@@ -117,6 +120,10 @@ pub const Node = struct {
     relation: ?[]const u8 = null,
     schema: []const u8 = "",
     alias: ?[]const u8 = null,
+    /// The alias of one of several partitions, as in `ev_2024 ev_1`.
+    shown_alias: ?[]const u8 = null,
+    /// The partitions that a statement changes, if it names the table that they belong to.
+    targets: []const Target = &.{},
     index: ?[]const u8 = null,
     is_backward: bool = false,
     join_type: ?ast.JoinType = null,
@@ -277,6 +284,8 @@ pub const Explanation = struct {
     /// Those that the last expressions had, and that the next node gets.
     mentioned: std.ArrayList(*SubPlan) = .empty,
     pending: std.ArrayList(Pending) = .empty,
+    /// Of the statement that is described next.
+    targets: std.ArrayList(Target) = .empty,
     /// What the policies ask of the rows of a scan. Each of their queries is one here, also if the
     /// scan is made again.
     policies: std.StringHashMapUnmanaged(*const Expr) = .empty,
@@ -328,7 +337,7 @@ pub const Explanation = struct {
         for (inputs, 0..) |input, i| try own.children.append(self.arena, .{
             .plan = .{ .node = input },
             .relationship = switch (node.kind) {
-                .append, .set_op, .bitmap_and, .bitmap_or => .member,
+                .append, .merge_append, .set_op, .bitmap_and, .bitmap_or => .member,
                 .subquery_scan => .subquery,
                 else => if (i == 0) .outer else .inner,
             },
@@ -488,7 +497,11 @@ pub const Explanation = struct {
     }
 
     fn columnsFor(self: *const Explanation, node: *const Node) Printer.Columns {
-        return .{ .table = node.alias, .shows = if (self.shows_tables) .all else .none };
+        return .{
+            .table = node.alias,
+            .shown = node.shown_alias,
+            .shows = if (self.shows_tables) .all else .none,
+        };
     }
 
     /// The columns of the rows of a node. Empty if they are not known.
@@ -741,7 +754,11 @@ pub const Explanation = struct {
             .values_scan,
             .cte_scan,
             .work_table_scan,
-            => .{ .table = node.alias, .shows = if (self.options.verbose) .all else .others },
+            => .{
+                .table = node.alias,
+                .shown = node.shown_alias,
+                .shows = if (self.options.verbose) .all else .others,
+            },
             .subquery_scan => .{ .table = node.alias, .shows = .all },
             else => self.columnsAbove(node.alias),
         };

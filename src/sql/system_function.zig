@@ -33,6 +33,8 @@ const system_tables = @import("system_tables.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
+const partition_condition = @import("partition_condition.zig");
+const partition_system = @import("partition_system.zig");
 const privilege_function = @import("privilege_function.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
@@ -301,8 +303,13 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_get_function_sqlbody", absent },
     .{ "pg_get_functiondef", definition(.function) },
     .{ "pg_get_indexdef", call(.index, &.{ number_oid, integer, boolean }, 1, plain_text) },
-    .{ "pg_get_partition_constraintdef", absent },
-    .{ "pg_get_partkeydef", absent },
+    .{ "pg_get_partition_constraintdef", stable(
+        partition_condition.textOf,
+        &.{number_oid},
+        1,
+        plain_text,
+    ) },
+    .{ "pg_get_partkeydef", stable(partition_system.keyText, &.{number_oid}, 1, plain_text) },
     .{ "pg_get_ruledef", absent },
     .{ "pg_get_statisticsobjdef", absent },
     .{ "pg_get_statisticsobjdef_columns", absent },
@@ -313,8 +320,8 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_indexes_size", sizeOf(.{ .size = .indexes }) },
     .{ cursor.place_function, stable(
         cursor.currentPlace,
-        &.{ plain_text, plain_text },
-        2,
+        &.{ plain_text, plain_text, number_oid },
+        3,
         objectTarget(.tid),
     ) },
     .{ "pg_notification_queue_usage", changing(channel.queueUsage, &.{}, 0, double) },
@@ -329,6 +336,12 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_opclass_is_visible", visible() },
     .{ "pg_operator_is_visible", visible() },
     .{ "pg_opfamily_is_visible", visible() },
+    .{ "pg_partition_root", stable(
+        partition_system.rootOf,
+        &.{relation},
+        1,
+        objectTarget(.regclass),
+    ) },
     .{ "pg_relation_is_publishable", call(.is_table, &.{relation}, 1, boolean) },
     .{ "pg_relation_is_updatable", call(.updatable, &.{ relation, boolean }, 2, integer) },
     .{ "pg_relation_size", sizeOf(.{ .size = .one }) },
@@ -491,11 +504,22 @@ fn runPlain(
     const arena = arena_state.allocator();
     var arguments: [arguments_max]Value = undefined;
     for (arguments[0..values.len], values, function.arguments[0..values.len]) |*to, value, wanted| {
-        const stays = wanted.column_type == .untyped;
-        to.* = if (stays) value else try cast.cast(arena, value, wanted, .assignment);
+        if (wanted.column_type == .untyped) {
+            to.* = value;
+        } else if (value == .text and wanted.objectType() == .regclass) {
+            to.* = try numberOfRelation(db, arena, value);
+        } else {
+            to.* = try cast.cast(arena, value, wanted, .assignment);
+        }
     }
     const result = try own(db, arena, arguments[0..values.len]);
     return result.dupe(gpa);
+}
+
+/// A text is the name of a table, an index, a view or a sequence.
+pub fn numberOfRelation(db: *Database, arena: Allocator, value: Value) EvalError!Value {
+    if (value != .text) return value;
+    return run(db, arena, find("regclassin").?, &.{value});
 }
 
 /// The place that a text means. One that is a `tid` already stays as it is.
@@ -1094,13 +1118,11 @@ pub const Call = struct {
                 return .null_value;
             },
             .trigger => {
-                const own_catalog = &self.snapshot.catalog;
-                const triggers = own_catalog.listTriggers(self.arena) catch |err|
+                const triggers = partition_system.triggers(snapshot, self.arena) catch |err|
                     return evalError(self.db, Database.catalogError(err));
-                for (triggers) |trigger| {
-                    const number = try snapshot.numberFor("trigger", trigger.table, trigger.name);
-                    if (number != wanted) continue;
-                    try self.writeTrigger(trigger);
+                for (triggers) |*own| {
+                    if (own.number != wanted) continue;
+                    try self.writeTrigger(&own.trigger);
                     return self.written();
                 }
                 return .null_value;
@@ -1131,7 +1153,8 @@ pub const Call = struct {
         self: *Call,
         trigger: *const StoredTrigger,
     ) (EvalError || Writer.Error)!void {
-        system_text.writeTrigger(self.snapshot, &self.out.writer, trigger) catch |err|
+        const is_pretty = self.flag(1);
+        system_text.writeTrigger(self.snapshot, &self.out.writer, trigger, is_pretty) catch |err|
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.WriteFailed => error.WriteFailed,

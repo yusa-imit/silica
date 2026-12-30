@@ -23,6 +23,7 @@ const inside = @import("inside.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
 const record_mod = @import("record.zig");
+const partition_trigger = @import("partition_trigger.zig");
 const rewrite = @import("rewrite.zig");
 const Row = executor.Row;
 const executor = @import("executor.zig");
@@ -30,6 +31,7 @@ const stored_trigger = @import("stored_trigger.zig");
 const EventSet = stored_trigger.Events;
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const StoredTrigger = stored_trigger.StoredTrigger;
+const TableInfo = @import("catalog.zig").TableInfo;
 const Value = executor.Value;
 
 /// A row before and after a statement. `old` is null for a new row, and `new` for a deleted one.
@@ -38,10 +40,21 @@ pub const ChangedRow = struct {
     new: ?[]const Value,
     /// Where the row is in its table. Empty until a new row has a place.
     key: []const u8 = "",
+    /// The partition that has it. Empty for the table of the statement.
+    partition: []const u8 = "",
+    /// The place among the rows of the statement, if it writes to partitions.
+    turn: u64 = 0,
+    /// What an UPDATE has made of the row, if it has deleted it here to put it into another
+    /// partition.
+    moved: ?[]const Value = null,
 
     fn event(self: ChangedRow) ast.TriggerEvent {
         if (self.old == null) return .insert;
         return if (self.new == null) .delete else .update;
+    }
+
+    pub fn comesBefore(_: void, a: ChangedRow, b: ChangedRow) bool {
+        return a.turn < b.turn;
     }
 };
 
@@ -98,6 +111,10 @@ pub const Trigger = struct {
     ) bool {
         return self.events.contains(event) and self.timing == timing and self.level == level;
     }
+
+    fn isBefore(_: void, a: Trigger, b: Trigger) bool {
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
 };
 
 /// The triggers of a table that a statement fires.
@@ -125,7 +142,85 @@ pub const Triggers = struct {
                 if (trigger.timing == .instead_of) return EngineError.ViewNotUpdatable;
             }
         }
-        return .loadFor(db, arena, target.table.name, target.names, events);
+        const table = &target.table;
+        var triggers: Triggers = try .loadFor(db, arena, table.name, target.names, events);
+        if (!table.isPartition()) return triggers;
+        const of_parents = try rowTriggersOf(db, arena, table, table.parent, target.names, events);
+        try triggers.add(arena.allocator(), of_parents);
+        return triggers;
+    }
+
+    /// Those for the rows of a partition that a statement writes to through its parent.
+    pub fn loadForPartition(
+        db: *Database,
+        arena: *ast.AstArena,
+        target: *const Database.WriteTarget,
+        events: Events,
+    ) EngineError!Triggers {
+        const table = &target.table;
+        const items = try rowTriggersOf(db, arena, table, table.name, target.names, events);
+        var triggers: Triggers =
+            .{ .db = db, .table = table.name, .names = target.names, .types = &.{}, .items = &.{} };
+        try triggers.add(arena.allocator(), items);
+        return triggers;
+    }
+
+    fn add(self: *Triggers, gpa: Allocator, more: []const Trigger) EngineError!void {
+        if (more.len == 0) return;
+        const items = try std.mem.concat(gpa, Trigger, &.{ self.items, more });
+        std.mem.sort(Trigger, items, {}, Trigger.isBefore);
+        self.items = items;
+        self.types = try typesOf(self.db, gpa, self.table, self.names);
+    }
+
+    /// The triggers for each row that `first` and the parents of it have.
+    fn rowTriggersOf(
+        db: *Database,
+        arena: *ast.AstArena,
+        table: *const TableInfo,
+        first: []const u8,
+        names: []const []const u8,
+        events: Events,
+    ) EngineError![]const Trigger {
+        const gpa = arena.allocator();
+        var items: std.ArrayList(Trigger) = .empty;
+        var path: std.ArrayList([]const u8) = .empty; // From the partition up.
+        var name: []const u8 = table.name;
+        while (name.len > 0) {
+            const is_asked = path.items.len > 0 or std.mem.eql(u8, first, table.name);
+            const own: ?Triggers =
+                if (is_asked) try .loadFor(db, arena, name, names, events) else null;
+            if (own) |found| for (found.items) |trigger| {
+                if (trigger.level != .row) continue;
+                if (!try isSilenced(db, gpa, path.items, name, trigger.name)) {
+                    try items.append(gpa, trigger);
+                }
+            };
+            try path.append(gpa, name);
+            if (std.mem.eql(u8, name, table.name)) {
+                name = table.parent;
+                continue;
+            }
+            const parent = try db.openTable(name);
+            defer parent.deinit(db.allocator);
+            name = try gpa.dupe(u8, parent.parent);
+        }
+        return items.items;
+    }
+
+    /// Whether the partition, or one that it is in, has switched off a trigger of `owner`.
+    fn isSilenced(
+        db: *Database,
+        gpa: Allocator,
+        path: []const []const u8,
+        owner: []const u8,
+        name: []const u8,
+    ) EngineError!bool {
+        return for (path, 1..) |own, i| {
+            const parent = if (i < path.len) path[i] else owner;
+            const silenced = try partition_trigger.silencedIn(db, gpa, parent, own);
+            if (partition_trigger.has(silenced, name)) break true;
+        } else false;
     }
 
     /// `load` for a table with the columns `names`.
@@ -250,16 +345,28 @@ pub const Triggers = struct {
         change: ChangedRow,
         given: []Value,
     ) EngineError!?[]Value {
-        var values = given;
+        const values = try self.proposed(arena, target, change, given) orelse return null;
+        try self.db.completeRow(arena, target, values);
+        return values;
+    }
+
+    /// The values that the BEFORE triggers make of those that the statement has `given`, or null.
+    /// The generated columns have none yet.
+    pub fn proposed(
+        self: *const Triggers,
+        arena: Allocator,
+        target: *const Database.WriteTarget,
+        change: ChangedRow,
+        given: []Value,
+    ) EngineError!?[]Value {
         if (self.hasBeforeRow()) {
             // The triggers see no value in them, as in PostgreSQL.
             for (target.generated) |column| given[column.index] = .null_value;
-            const proposed: ChangedRow = .{ .old = change.old, .new = given, .key = change.key };
-            const changed = try self.beforeRow(arena, proposed) orelse return null;
-            values = try arena.dupe(Value, changed.new.?);
+            const row: ChangedRow = .{ .old = change.old, .new = given, .key = change.key };
+            const changed = try self.beforeRow(arena, row) orelse return null;
+            return try arena.dupe(Value, changed.new.?);
         }
-        try self.db.completeRow(arena, target, values);
-        return values;
+        return given;
     }
 
     /// Runs the triggers before a row changes. The result has the values that they give to the row,

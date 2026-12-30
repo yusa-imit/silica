@@ -172,6 +172,8 @@ pub fn checkAction(
         .validate_constraint => "VALIDATE CONSTRAINT",
         .alter_constraint => "ALTER CONSTRAINT",
         .rename_constraint => "RENAME CONSTRAINT",
+        .attach_partition => "ATTACH PARTITION",
+        .detach_partition => "DETACH PARTITION",
         .trigger => "ENABLE TRIGGER",
         .row_security => |change| switch (change) {
             .enable => "ENABLE ROW SECURITY",

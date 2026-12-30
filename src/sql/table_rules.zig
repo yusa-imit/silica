@@ -231,6 +231,28 @@ fn checkReadsNothing(db: *Database, expr: *const ast.Expr) EngineError!void {
     }
 }
 
+/// A value in the bound of a partition, once its types are known.
+pub fn boundExpr(
+    db: *Database,
+    arena: *ast.AstArena,
+    expr: *const ast.Expr,
+) EngineError!TypedExpr {
+    if (rewrite.any(ReadsRow{ .of_query = false }, *const ast.Expr, expr)) {
+        const text = "cannot use column reference in partition bound expression";
+        return db.refuse("0A000", "", text, .{});
+    }
+    if (rewrite.any(ReadsRow{ .of_query = true }, *const ast.Expr, expr)) {
+        return db.refuse("0A000", "", "cannot use subquery in partition bound", .{});
+    }
+    const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
+    try analyze(db, &no_table, expr, .partition_bound);
+    const typed = typing.shareTypesIn(arena, db.typeSource(), expr, &.{}) catch |err|
+        return db.typingError(err);
+    const found = typing.typeIn(arena, db.typeSource(), typed, &no_table) catch |err|
+        return db.typingError(err);
+    return .{ .expr = typed, .type = found };
+}
+
 const ReadsRow = struct {
     /// Looks for a query, or for a column.
     of_query: bool,

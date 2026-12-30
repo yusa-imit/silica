@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const changed_rows = @import("changed_rows.zig");
+const TargetRows = changed_rows.TargetRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const explain = @import("explain.zig");
@@ -19,7 +20,6 @@ const trigger = @import("trigger.zig");
 
 const Database = engine.Database;
 const EngineError = engine.EngineError;
-const RowScan = Database.RowScan;
 const Row = executor.Row;
 const Value = executor.Value;
 const WriteTarget = Database.WriteTarget;
@@ -180,10 +180,9 @@ pub const Merge = struct {
     /// Decides what happens to the rows that ON is true for, and to those of the source without a
     /// partner.
     fn visitJoined(self: *Merge, join: *changed_rows.Join) EngineError!void {
-        const db = self.db;
-        var scan: RowScan = undefined;
-        try scan.init(db, &self.target.table);
-        defer scan.deinit();
+        var rows: TargetRows = undefined; // SAFETY: the next line sets it.
+        try rows.init(self.db, self.target, self.writer.leaves, &.{});
+        defer rows.deinit();
         while (try join.nextRow()) |row| {
             const place = join.key_place.?;
             if (row.values[place] == .null_value) {
@@ -192,12 +191,11 @@ pub const Merge = struct {
             }
             const key = row.values[place].blob;
             if (self.matched) |*matched| {
-                try matched.put(db.allocator, .of(&self.target.table, key), {});
+                try matched.put(self.db.allocator, try rows.placeOf(key), {});
             }
-            const stored = try scan.find(key) orelse continue;
-            const scratch = scan.scratch.allocator();
-            const action = try self.actionFor(scratch, .matched, row);
-            try self.change(scratch, stored, action, row);
+            const entry = try rows.find(key) orelse continue;
+            const action = try self.actionFor(entry.scratch, .matched, row);
+            try self.change(&entry, action, row);
         }
     }
 
@@ -229,16 +227,20 @@ pub const Merge = struct {
 
     /// Decides what happens to the rows of the target without a partner.
     fn visitRest(self: *Merge, outer: ?*const Row, watch: ?*explain.Watch) EngineError!void {
-        const target = self.target;
-        var scan: RowScan = undefined;
-        try scan.init(self.db, &target.table);
-        defer scan.deinit();
+        var rows: TargetRows = undefined; // SAFETY: the next line sets it.
+        try rows.init(self.db, self.target, self.writer.leaves, &.{});
+        defer rows.deinit();
         while (true) {
             if (watch) |own| own.begin();
-            const found = try scan.next();
+            const found = while (true) {
+                if (try rows.next()) |entry| break entry;
+                if (!try rows.nextPart()) break null;
+            };
             if (watch) |own| own.end(found != null);
-            const stored = found orelse return;
-            const scratch = scan.scratch.allocator();
+            const entry = found orelse return;
+            const scratch = entry.scratch;
+            const target = entry.targetOf(self.target);
+            const stored = &entry.stored;
             if (self.matched.?.contains(.of(&target.table, stored.key))) continue;
             const origin = stored.origin();
             var row = try self.db.namedRow(scratch, target, stored.values, &origin);
@@ -248,7 +250,7 @@ pub const Merge = struct {
             }
             row.outer = outer;
             const action = try self.actionFor(scratch, .not_matched_source, &row);
-            try self.change(scratch, stored, action, &row);
+            try self.change(&entry, action, &row);
         }
     }
 
@@ -270,31 +272,34 @@ pub const Merge = struct {
     /// Takes down the change of a row of the target. `row` is what the clause can read.
     fn change(
         self: *Merge,
-        scratch: Allocator,
-        stored: RowScan.StoredEntry,
+        entry: *const TargetRows.Entry,
         action: Action,
         row: *const Row,
     ) EngineError!void {
-        if (action != .nothing) try self.take(stored.key);
+        const scratch = entry.scratch;
+        const stored = &entry.stored;
+        const target = entry.targetOf(self.target);
+        const writer = entry.writerOf(self.writer);
+        if (action != .nothing) try self.take(.of(&target.table, stored.key));
         switch (action) {
             .nothing => {},
             .delete => {
                 const policies = self.delete_policies;
-                try self.db.checkPolicies(scratch, self.target, policies, stored.values);
-                _ = try self.writer.delete(stored);
+                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                _ = try writer.delete(stored.*);
             },
             .update => |update| {
-                const policies = self.target.conditions;
-                try self.db.checkPolicies(scratch, self.target, policies, stored.values);
-                const found = try self.writer.update(
-                    stored,
+                const policies = target.conditions;
+                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                const found = try writer.update(
+                    stored.*,
                     update.assignments,
                     update.columns,
                     row,
                 );
                 const values = found orelse return;
                 if (self.readable) |condition| {
-                    try self.db.checkPolicies(scratch, self.target, &.{condition}, values);
+                    try self.db.checkPolicies(scratch, target, &.{condition}, values);
                 }
             },
             .insert => unreachable, // The parser refuses it here.
@@ -302,8 +307,7 @@ pub const Merge = struct {
     }
 
     /// Takes down that the statement changes a row of the target.
-    fn take(self: *Merge, key: []const u8) EngineError!void {
-        const place: changed_rows.RowPlace = .of(&self.target.table, key);
+    fn take(self: *Merge, place: changed_rows.RowPlace) EngineError!void {
         if (!(try self.taken.getOrPut(self.db.allocator, place)).found_existing) return;
         // The result would depend on the order of the rows in the source.
         self.db.detail.suggest(

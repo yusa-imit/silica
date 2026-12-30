@@ -29,6 +29,14 @@ pub const TypeChange = union(enum) {
         };
     }
 
+    /// Whether the values differ only in their texts.
+    pub fn keepsPlaces(self: *const TypeChange) bool {
+        if (self.* != .labels) return false;
+        return for (self.labels.old.labels, self.labels.new) |old, new| {
+            if (old.place != new.place) break false;
+        } else true;
+    }
+
     /// Whether values of a type can have one of the changed type inside.
     pub fn changes(self: *const TypeChange, target: Target) bool {
         return composite_mod.hasInside(target, self.typeName());

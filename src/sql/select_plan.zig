@@ -288,7 +288,10 @@ pub fn planMerged(planner: *Planner, stmt: *const ast.MergeStmt) PlanError!*cons
     return planJoin(planner, try planTargetScan(planner, target, .select), .{
         .join_type = if (keeps_source) .right else .inner,
         .table = stmt.source,
-        .on_condition = stmt.on,
+        .on_condition = if (stmt.is_only)
+            try planner.withoutPartitions(stmt.target, stmt.on)
+        else
+            stmt.on,
     }, 0);
 }
 

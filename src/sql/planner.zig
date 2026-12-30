@@ -326,6 +326,17 @@ pub const PlanNode = union(enum) {
         shows_hidden: bool = false,
         /// Whether `table` is a view. `view_plan.zig` puts its query in the place of the scan.
         is_view: bool = false,
+        /// Whether its partitions have the rows. `partition_scan.zig` reads them in its place.
+        is_partitioned: bool = false,
+        /// For one of those partitions, the table that the statement names. Its policies hold.
+        root: ?[]const u8 = null,
+        /// For EXPLAIN, which of several partitions it is.
+        number: u32 = 0,
+
+        /// The table that the statement names.
+        pub fn named(scan: *const Scan) []const u8 {
+            return scan.root orelse scan.table;
+        }
 
         /// The name that stands before the columns of the table, as in `u.id`.
         pub fn name(scan: *const Scan) []const u8 {
@@ -1224,6 +1235,7 @@ pub const Planner = struct {
                 var columns: []const ColumnRef = &.{};
                 var shows_hidden = false;
                 var is_view = false;
+                var is_partitioned = false;
                 const alloc = self.arena.allocator();
 
                 // A WITH query comes before a table with the same name.
@@ -1252,6 +1264,7 @@ pub const Planner = struct {
                         }) catch return error.OutOfMemory;
                     }
                     is_view = info.stands_for_view;
+                    is_partitioned = info.isPartitioned();
                     shows_hidden = self.shows_hidden and hidden_column.areIn(&info);
                     if (shows_hidden) for (hidden_column.names) |name| {
                         try cols.append(alloc, .{
@@ -1264,14 +1277,18 @@ pub const Planner = struct {
                     columns = cols.toOwnedSlice(alloc) catch return error.OutOfMemory;
                 }
 
-                return self.createNode(.{ .scan = .{
+                const scan = try self.createNode(.{ .scan = .{
                     .table = tn.name,
                     .alias = tn.alias,
                     .columns = columns,
                     .tablesample = tn.tablesample,
                     .shows_hidden = shows_hidden,
                     .is_view = is_view,
+                    .is_partitioned = is_partitioned,
                 } });
+                if (!tn.is_only or !is_partitioned) return scan;
+                const nothing = try self.arena.create(ast.Expr, .{ .boolean_literal = false });
+                return self.createNode(.{ .filter = .{ .input = scan, .predicate = nothing } });
             },
             .subquery => |sq| {
                 const query = try self.planSelectWith(sq.select, null);
@@ -1394,7 +1411,11 @@ pub const Planner = struct {
             .alias = stmt.alias,
             .is_joined = stmt.from != null,
         };
-        var node = try self.planTarget(target, .update, stmt.from, stmt.where);
+        const where = if (stmt.is_only)
+            try self.withoutPartitions(stmt.table, stmt.where)
+        else
+            stmt.where;
+        var node = try self.planTarget(target, .update, stmt.from, where);
 
         // Wrap assignments as project columns
         const alloc = self.arena.allocator();
@@ -1436,6 +1457,22 @@ pub const Planner = struct {
         return node;
     }
 
+    /// The condition of a statement that changes only the rows that `table` has itself. A table
+    /// with partitions has none.
+    pub fn withoutPartitions(
+        self: *Planner,
+        table: []const u8,
+        condition: ?*const ast.Expr,
+    ) PlanError!?*const ast.Expr {
+        const info = self.schema.getTable(self.arena.allocator(), table) orelse return condition;
+        if (!info.isPartitioned()) return condition;
+        const nothing = try self.arena.create(ast.Expr, .{ .boolean_literal = false });
+        const own = condition orelse return nothing;
+        return try self.arena.create(ast.Expr, .{
+            .binary_op = .{ .op = .@"and", .left = nothing, .right = own },
+        });
+    }
+
     /// `*` in RETURNING has the columns of all tables. Without others, the writer knows them.
     fn planReturning(
         self: *Planner,
@@ -1464,7 +1501,11 @@ pub const Planner = struct {
             .alias = stmt.alias,
             .is_joined = stmt.using != null,
         };
-        const node = try self.planTarget(target, .delete, stmt.using, stmt.where);
+        const where = if (stmt.is_only)
+            try self.withoutPartitions(stmt.table, stmt.where)
+        else
+            stmt.where;
+        const node = try self.planTarget(target, .delete, stmt.using, where);
         return .{
             .root = node,
             .plan_type = .delete,

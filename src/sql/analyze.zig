@@ -18,6 +18,7 @@ const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
 const Value = executor.Value;
 const interrupt = @import("interrupt.zig");
+const partition_define = @import("partition_define.zig");
 const stats = @import("stats.zig");
 const system_types = @import("system_types.zig");
 const value_key = @import("value_key.zig");
@@ -37,7 +38,7 @@ pub fn analyze(db: *Database, name: []const u8) EngineError!void {
     defer table.deinit(db.allocator);
     var sample: Sample = .{ .gpa = db.allocator };
     defer sample.deinit();
-    try sample.take(db, &table);
+    try sample.take(db, name);
 
     var facts: stats.TableStats = .init(db.io, @intFromFloat(@round(sample.row_count)));
     facts.page_count = sample.leaf_count;
@@ -45,6 +46,7 @@ pub fn analyze(db: *Database, name: []const u8) EngineError!void {
     if (sample.rows.items.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena_state.deinit();
+    // The partitions of a table have its columns at the same places.
     for (table.columns, 0..) |*column, place| {
         _ = arena_state.reset(.retain_capacity);
         const found = try sample.describe(arena_state.allocator(), column, place);
@@ -86,10 +88,26 @@ const Sample = struct {
         self.rows.deinit(self.gpa);
     }
 
-    fn take(self: *Sample, db: *Database, table: *const TableInfo) EngineError!void {
-        var tree: btree.BTree = .init(db.pages, table.data_root_page_id);
-        const leaves = tree.listLeaves(self.gpa) catch |err| return storageError(err);
-        defer self.gpa.free(leaves);
+    /// A page with rows, and the table or partition that it belongs to.
+    const Leaf = struct { table: usize, page: u32 };
+
+    fn take(self: *Sample, db: *Database, name: []const u8) EngineError!void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const names = try partition_define.leavesOf(db, arena, name);
+        var tables: std.ArrayList(TableInfo) = .empty;
+        defer for (tables.items) |*table| table.deinit(db.allocator);
+        try tables.ensureTotalCapacity(arena, names.len);
+        var all: std.ArrayList(Leaf) = .empty;
+        for (names, 0..) |table_name, i| {
+            const table = try db.openTable(table_name);
+            tables.appendAssumeCapacity(table);
+            var tree: btree.BTree = .init(db.pages, table.data_root_page_id);
+            const pages = tree.listLeaves(arena) catch |err| return storageError(err);
+            for (pages) |page| try all.append(arena, .{ .table = i, .page = page });
+        }
+        const leaves = all.items;
         self.leaf_count = leaves.len;
 
         // The same table gives the same answer each time.
@@ -102,8 +120,11 @@ const Sample = struct {
             // So each choice of leaves is as likely as any other.
             if (random.uintLessThan(usize, leaves.len - i) >= wanted_count - chosen_count) continue;
             chosen_count += 1;
-            try self.readLeaf(table, &tree, leaf, random, &seen_count);
+            const table = &tables.items[leaf.table];
+            var tree: btree.BTree = .init(db.pages, table.data_root_page_id);
+            try self.readLeaf(table, &tree, leaf.page, random, &seen_count);
         }
+        if (chosen_count == 0) return; // A table without partitions.
         const share = @as(f64, @floatFromInt(leaves.len)) / @as(f64, @floatFromInt(chosen_count));
         self.row_count = @as(f64, @floatFromInt(seen_count)) * share;
         std.mem.sort(Row, self.rows.items, {}, isBefore);

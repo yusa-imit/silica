@@ -362,7 +362,7 @@ silica mydb.db < mydb.sql
 ```
 
 Functions, procedures and triggers in PL/pgSQL come along. What Silica does not have is an error, and the
-rest goes on: a table with partitions, for example. Look at the errors before you trust the copy.
+rest goes on: a rule or an operator of your own, for example. Look at the errors before you trust the copy.
 
 It goes the other way too: `pg_dump` reads a server of Silica, and PostgreSQL 16 loads the file.
 

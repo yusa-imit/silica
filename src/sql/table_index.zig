@@ -29,7 +29,11 @@ pub fn keyOf(
     column_count: usize,
 ) ![]u8 {
     assert(values.len > 0 and values.len <= column_count);
-    const whole_max = wholeMax(pages, column_count);
+    return keyWithin(gpa, wholeMax(pages, column_count), values);
+}
+
+/// As `keyOf`, with `whole_max` bytes for each value.
+pub fn keyWithin(gpa: Allocator, whole_max: usize, values: []const Value) ![]u8 {
     var key: std.ArrayList(u8) = .empty;
     errdefer key.deinit(gpa);
     for (values) |value| {
@@ -167,13 +171,11 @@ pub const Bound = struct {
 /// result.
 pub fn spanBetween(
     arena: Allocator,
-    pages: *const Pages,
+    whole_max: usize,
     prefix: []const u8,
     low: ?Bound,
     high: ?Bound,
-    column_count: usize,
 ) Allocator.Error!Span {
-    const whole_max = wholeMax(pages, column_count);
     const first: Edge = if (low) |bound|
         try .of(arena, prefix, bound, whole_max)
     else
@@ -216,14 +218,13 @@ const Edge = struct {
 /// more if that is too long for a key. `arena` owns the result.
 pub fn spanOfBeginning(
     arena: Allocator,
-    pages: *const Pages,
+    whole_max: usize,
     prefix: []const u8,
     beginning: []const u8,
-    column_count: usize,
 ) Allocator.Error!Span {
     const values = try valuesBehind(arena, prefix);
     // The mark of the value takes one byte.
-    const length_max = wholeMax(pages, column_count) - 1;
+    const length_max = whole_max - 1;
     // Another byte stands for a zero in a key.
     const length = std.mem.findScalar(u8, beginning, 0) orelse beginning.len;
     const start = beginning[0..@min(length, length_max)];

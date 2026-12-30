@@ -203,6 +203,8 @@ pub fn define(
     table: *const TableInfo,
     stmt: *const ast.CreateIndexStmt,
     method: IndexType,
+    /// What the expressions are for.
+    use: Use,
 ) EngineError!Definition {
     const gpa = arena.allocator();
     const places = try gpa.alloc(u16, stmt.columns.len);
@@ -228,7 +230,7 @@ pub fn define(
         } else expression: {
             place.* = IndexInfo.expression_place;
             try expressions.append(gpa, try settled(db, arena, table, item.sql));
-            break :expression (try checkedExpr(db, arena, table, item.sql, .expression)).type;
+            break :expression (try checkedExpr(db, arena, table, item.sql, use)).type;
         };
         types[i] = target.column_type;
         targets[i] = target;
@@ -359,7 +361,22 @@ fn checkCondition(
     return db.failAs("42804", error.TypeMismatch, "", text, .{name});
 }
 
-const Use = enum { expression, predicate };
+pub const Use = enum {
+    expression,
+    predicate,
+    partition_key,
+
+    /// As the errors call it.
+    fn name(self: Use) []const u8 {
+        return switch (self) {
+            .expression => "index expression",
+            .predicate => "index predicate",
+            .partition_key => "partition key expression",
+        };
+    }
+};
+
+const changing_text = "functions in {s} must be marked IMMUTABLE";
 
 /// An expression that has the same value whenever the index reads a row.
 fn checkedExpr(
@@ -372,16 +389,15 @@ fn checkedExpr(
     const typed = try table_rules.usingExpr(db, arena, table, sql, switch (use) {
         .expression => .index,
         .predicate => .index_condition,
+        .partition_key => .partition_key,
     });
     if (try stability.changing(db, typed.expr, .always)) |name| {
-        const text = "functions in index {t} must be marked IMMUTABLE";
-        const err = db.refuse("42P17", name, text, .{use});
+        const err = db.refuse("42P17", name, changing_text, .{use.name()});
         db.detail.explain("{s}() is not.", .{name});
         return err;
     }
     if (try stored_time.changesWithZone(db, arena, table, sql, typed.type)) {
-        const text = "functions in index {t} must be marked IMMUTABLE";
-        const err = db.refuse("42P17", "", text, .{use});
+        const err = db.refuse("42P17", "", changing_text, .{use.name()});
         db.detail.explain(stored_time.why_changing, .{});
         db.detail.suggest(stored_time.how_to_fix, .{});
         return err;

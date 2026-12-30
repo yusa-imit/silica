@@ -232,6 +232,72 @@ The rows are in the file of the database, as those of other tables. So a transac
 is the one writer that a database can have, and a READ ONLY transaction cannot write to it. In PostgreSQL, both is
 possible.
 
+### Partitions
+
+A large table can be divided into partitions, by the values of a column. A partition is a table of its own. The table
+that is divided has no rows itself: each row goes to the partition that takes its value, and a query reads only the
+partitions that can have what it looks for.
+
+```sql
+CREATE TABLE measurement (
+    id BIGSERIAL,
+    at DATE NOT NULL,
+    value INTEGER,
+    PRIMARY KEY (id, at)
+) PARTITION BY RANGE (at);
+
+CREATE TABLE measurement_2026 PARTITION OF measurement FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE measurement_2027 PARTITION OF measurement FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+CREATE TABLE measurement_rest PARTITION OF measurement DEFAULT;
+
+INSERT INTO measurement (at, value) VALUES ('2026-05-01', 7);  -- Goes to measurement_2026
+SELECT * FROM measurement WHERE at >= '2027-03-01';            -- Does not read measurement_2026
+DROP TABLE measurement_2026;                                   -- A year goes at once
+```
+
+| Key | A partition takes |
+|-----|-------------------|
+| `PARTITION BY RANGE (at)`, also of several columns | `FOR VALUES FROM (...) TO (...)`, with the first value and without the last. `MINVALUE` and `MAXVALUE` stand for no end. |
+| `PARTITION BY LIST (country)` | `FOR VALUES IN ('KR', 'JP', NULL)` |
+| `PARTITION BY HASH (id)`, also of several columns | `FOR VALUES WITH (MODULUS 4, REMAINDER 0)`. The rows spread evenly, and to the same partitions as in PostgreSQL, but for the types JSONB, arrays, ranges, enums and rows. |
+| RANGE or LIST | `DEFAULT`: what no other partition takes. |
+
+The key can be an expression in parentheses or the call of a function, such as `LIST (lower(country))`. A partition can
+be divided again: `CREATE TABLE ... PARTITION OF ... FOR VALUES ... PARTITION BY ...`. Without a partition for it, a row
+is an error (23514).
+
+**What the table has, its partitions have too**, those that come later as well: columns, NOT NULL, CHECK, keys, indexes,
+foreign keys and row triggers. A partition can have more of its own, and another DEFAULT. A PRIMARY KEY and a UNIQUE
+must have all columns of the partition key. A foreign key can name a partitioned table.
+
+- `UPDATE` moves a row to another partition if its key changes.
+- `INSERT INTO measurement_2026` works too, and takes only rows of that partition. So does `COPY`.
+- `ALTER TABLE measurement ...` changes the table and all partitions. `TRUNCATE`, `DROP TABLE`, `ANALYZE` and `REINDEX`
+  work on all of them too.
+- `FROM ONLY measurement` has no rows, as no row is in the table itself.
+- `tableoid::regclass` is the partition that has a row.
+
+A table can become a partition, and a partition a table of its own again:
+
+```sql
+ALTER TABLE measurement ATTACH PARTITION old_values FOR VALUES FROM ('2020-01-01') TO ('2021-01-01');
+ALTER TABLE measurement DETACH PARTITION measurement_2027;
+```
+
+`ATTACH PARTITION` looks at all rows of the table and of the DEFAULT partition. The table needs the same columns, and the
+constraints of the other one. It gets the indexes and foreign keys that it lacks.
+
+`\d+` of psql, `pg_partition_tree('measurement')`, `pg_partitioned_table`, `pg_inherits` and
+`pg_get_partkeydef('measurement'::regclass)` show the partitions. `pg_dump` and `.dump` write them.
+
+Differences to PostgreSQL:
+
+- The columns of a partition always have the order of the table. `ATTACH PARTITION` of a table with another order writes
+  its rows anew.
+- A foreign key of a partition has the name of the one of the table, and follows when that gets another name.
+- `DETACH PARTITION ... CONCURRENTLY` does the same as without the word. So nothing is left for `FINALIZE`.
+- There is no other inheritance: `INHERITS` is an error.
+
 ### ALTER TABLE
 
 ```text

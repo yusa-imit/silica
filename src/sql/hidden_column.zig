@@ -55,7 +55,8 @@ pub const names: [count][]const u8 = names: {
 
 /// Whether a relation has them. A view has none.
 pub fn areIn(relation: *const TableInfo) bool {
-    return relation.data_root_page_id != 0 or system_tables.find(relation.name) != null;
+    const is_table = relation.data_root_page_id != 0 or relation.isPartitioned();
+    return is_table or system_tables.find(relation.name) != null;
 }
 
 /// A row as it is in its table.

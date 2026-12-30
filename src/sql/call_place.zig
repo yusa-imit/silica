@@ -32,6 +32,8 @@ pub const Place = enum {
     limit,
     merge_when,
     offset,
+    partition_bound,
+    partition_key,
     returning,
     /// Another statement.
     statement,
@@ -67,6 +69,8 @@ pub const Place = enum {
             .limit => "LIMIT",
             .merge_when => "MERGE WHEN conditions",
             .offset => "OFFSET",
+            .partition_bound => "partition bound",
+            .partition_key => "partition key expressions",
             .returning => "RETURNING",
             .statement => "this statement",
             .transform => "transform expressions",

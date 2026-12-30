@@ -12,7 +12,13 @@
 //!
 //! From version 5 on, an index ends with its expressions, its condition, and the order and the
 //! operator class of each column. Version 6 is for materialized views alone, and ends with a byte
-//! that says whether it has the rows of its query.
+//! that says whether it has the rows of its query. Version 7 is for partitioned tables and their
+//! partitions, and ends with these:
+//!
+//!   strategy: u8, or 0 for a table that is not partitioned
+//!   the key, as an index of it, if there is a strategy
+//!   the name of its parent, or an empty one
+//!   for each index the name of the index of the parent that it is a part of, or an empty one
 //!
 //! Older records have the count of the indexes at once, and indexes of one column. Before version
 //! 3, PRIMARY KEY and UNIQUE behind a column are flags of the column, and the indexes of all keys
@@ -33,12 +39,14 @@ const GinOpClass = catalog.GinOpClass;
 const IndexInfo = catalog.IndexInfo;
 const IndexState = catalog.IndexState;
 const IndexType = catalog.IndexType;
+const Partitioning = @import("partition.zig").Partitioning;
 const TableInfo = catalog.TableInfo;
 const TypeModifier = catalog.TypeModifier;
 
 const versioned_mark = 0xffff;
 const version_now = 5;
 const version_of_view = 6;
+const version_of_partitions = 7;
 
 const ConstraintTag = enum(u8) {
     primary_key = 1,
@@ -101,7 +109,13 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
         },
     };
     try out.writeInt(u16, versioned_mark, .little);
-    try out.writeByte(if (table.isView()) version_of_view else version_now);
+    const has_partitions = table.isPartitioned() or table.isPartition();
+    try out.writeByte(if (table.isView())
+        version_of_view
+    else if (has_partitions)
+        version_of_partitions
+    else
+        version_now);
     try writeCount(out, table.indexes.len);
     for (table.indexes) |*index| try writeIndex(out, index);
     try writeNames(out, table.children);
@@ -109,6 +123,18 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
     for (table.constraints) |constraint| try writeText(out, constraint.name);
     for (table.constraints) |constraint| try out.writeByte(@bitCast(constraint.flags));
     if (table.is_filled) |is_filled| try out.writeByte(@intFromBool(is_filled));
+    if (has_partitions) try writePartitioning(out, table);
+}
+
+fn writePartitioning(out: *Writer, table: *const TableInfo) PartError!void {
+    if (table.partitioning) |*partitioning| {
+        try out.writeByte(@backingInt(partitioning.strategy));
+        var key = partitioning.key;
+        key.index_name = ""; // It has the name of the table, see `read`.
+        try writeIndex(out, &key);
+    } else try out.writeByte(0);
+    try writeText(out, table.parent);
+    for (table.indexes) |*index| try writeText(out, index.parent);
 }
 
 /// The bytes for the types that are a `ColumnType` and something more. The others are the number of
@@ -196,6 +222,14 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
     const children = record.children;
     record.children = &.{};
     errdefer record.freeNames(children);
+    // No index can have the name.
+    if (record.partitioning) |*own| own.key.index_name = try gpa.dupe(u8, name);
+    const partitioning = record.partitioning;
+    record.partitioning = null;
+    errdefer if (partitioning) |*own| own.deinit(gpa);
+    const parent = record.parent;
+    record.parent = "";
+    errdefer gpa.free(parent);
     return .{
         .name = own_name,
         .columns = columns,
@@ -204,6 +238,8 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
         .indexes = try record.indexes.toOwnedSlice(gpa),
         .children = children,
         .is_filled = record.is_filled,
+        .partitioning = partitioning,
+        .parent = parent,
     };
 }
 
@@ -223,6 +259,8 @@ const Record = struct {
     indexes: std.ArrayList(IndexInfo) = .empty,
     children: []const []const u8 = &.{},
     is_filled: ?bool = null,
+    partitioning: ?Partitioning = null,
+    parent: []const u8 = "",
 
     const Error = ReadError || Reader.Error;
 
@@ -234,6 +272,8 @@ const Record = struct {
         for (self.indexes.items) |*index| index.deinit(self.gpa);
         self.indexes.deinit(self.gpa);
         self.freeNames(self.children);
+        if (self.partitioning) |*partitioning| partitioning.deinit(self.gpa);
+        self.gpa.free(self.parent);
     }
 
     fn freeNames(self: *Record, list: []const []const u8) void {
@@ -282,7 +322,9 @@ const Record = struct {
             return;
         }
         self.version = try self.in.takeByte();
-        if (self.version == 0 or self.version > version_of_view) return error.InvalidSchemaData;
+        if (self.version == 0 or self.version > version_of_partitions) {
+            return error.InvalidSchemaData;
+        }
         for (0..try self.count()) |_| try self.readIndex(null);
         if (self.version > 1) self.children = try self.names();
         if (self.version > 2) {
@@ -300,6 +342,18 @@ const Record = struct {
             1 => true,
             else => return error.InvalidSchemaData,
         };
+        if (self.version == version_of_partitions) try self.readPartitioning();
+    }
+
+    fn readPartitioning(self: *Record) Error!void {
+        const strategy = try self.in.takeByte();
+        if (strategy != 0) {
+            const known = std.enums.fromInt(ast.PartitionStrategy, strategy) orelse
+                return error.InvalidSchemaData;
+            self.partitioning = .{ .strategy = known, .key = try self.takeIndex(null) };
+        }
+        self.parent = try self.text();
+        for (self.indexes.items) |*index| index.parent = try self.text();
     }
 
     /// The constraints as they are since version 3: also those behind a column, all with a name,
@@ -366,6 +420,10 @@ const Record = struct {
     /// `old` is null for a record of today.
     fn readIndex(self: *Record, old: ?OldFormat) Error!void {
         try self.indexes.ensureUnusedCapacity(self.gpa, 1);
+        self.indexes.appendAssumeCapacity(try self.takeIndex(old));
+    }
+
+    fn takeIndex(self: *Record, old: ?OldFormat) Error!IndexInfo {
         var index: IndexInfo = .{ .column_name = "", .column_index = 0, .root_page_id = 0 };
         errdefer index.deinit(self.gpa);
         index.index_name = try self.text();
@@ -384,7 +442,7 @@ const Record = struct {
         if (old != null and format.has(.covering_storage)) _ = try self.in.takeByte();
         if (old != null and format.has(.composite_key)) _ = try self.in.takeByte();
         if (old == null and self.version > 4) try self.readIndexRules(&index);
-        self.indexes.appendAssumeCapacity(index);
+        return index;
     }
 
     fn readIndexRules(self: *Record, index: *IndexInfo) Error!void {

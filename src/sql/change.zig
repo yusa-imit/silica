@@ -21,6 +21,7 @@ const ast = @import("ast.zig");
 const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
+const TargetRows = changed_rows.TargetRows;
 const engine = @import("engine.zig");
 const exclusion = @import("exclusion.zig");
 const executor = @import("executor.zig");
@@ -319,7 +320,9 @@ const Statement = struct {
         const scope = self.db.explainPart(null);
         defer self.db.leavePart(&scope);
         for (self.changes.items) |change| {
-            try cascade.finish(&change.target.table, &change.triggers, change.writer.done.items);
+            const writer = &change.writer;
+            const table = &change.target.table;
+            try cascade.finish(table, &change.triggers, writer.done.items, writer.leaves);
         }
     }
 
@@ -373,17 +376,23 @@ const Change = struct {
         self.triggers = try .load(db, statement.arena, &self.target, events);
         const calls_company = statement.callsCompany();
         self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
-        if (self.canForget()) self.writer.batch = .init(db.allocator);
+        if (self.target.table.isPartitioned()) {
+            const writer = &self.writer;
+            writer.leaves = try .create(db, statement.arena, &self.target, writer, events);
+        }
+        if (try self.canForget()) self.writer.batch = .init(db.allocator);
     }
 
     /// Whether nothing looks at a row of the query of an INSERT when it is written.
-    fn canForget(self: *const Change) bool {
+    fn canForget(self: *const Change) EngineError!bool {
         if (self.work != .insert or self.plan.returning != null) return false;
         if (self.writer.is_prompt) return false;
         const insert = &self.plan.root.values;
         if (insert.query == null or insert.on_conflict != null) return false;
         if (self.statement.taken != null or self.statement.db.explanation != null) return false;
-        return self.triggers.items.len == 0 and !cascade.checksNew(&self.target.table);
+        if (self.triggers.items.len > 0 or cascade.checksNew(&self.target.table)) return false;
+        const leaves = self.writer.leaves orelse return true;
+        return !try leaves.anyNeedsRows();
     }
 
     fn run(self: *Change) EngineError!void {
@@ -519,7 +528,8 @@ const Change = struct {
     fn takeInserted(self: *Change, row: ChangedRow) EngineError!void {
         const db = self.statement.db;
         if (row.old != null) if (self.statement.taken) |*taken| {
-            const entry = try taken.getOrPut(db.allocator, .of(&self.target.table, row.key));
+            const table = &(try self.targetOf(&row)).table;
+            const entry = try taken.getOrPut(db.allocator, .of(table, row.key));
             // `insertRows` refuses to change a row twice, also one that another change has written.
             assert(!entry.found_existing);
         };
@@ -535,8 +545,14 @@ const Change = struct {
             .header = try db.newRowHeader(),
             .is_conflict = row.old != null,
         };
-        const shown = try db.namedRow(gpa, &self.target, row.new.?, &origin);
+        const shown = try db.namedRow(gpa, try self.targetOf(&row), row.new.?, &origin);
         try self.returnRow(&shown);
+    }
+
+    /// The table that has a row that was written: the target, or a partition of it.
+    fn targetOf(self: *Change, row: *const ChangedRow) EngineError!*const WriteTarget {
+        const leaves = self.writer.leaves orelse return &self.target;
+        return &(try leaves.leafNamed(row.partition)).target;
     }
 
     /// The columns of the table that ON CONFLICT DO UPDATE sets, or null if it updates nothing.
@@ -594,10 +610,18 @@ const Change = struct {
             if (explanation.isDry()) return;
         }
         while (try rows.next()) |found| {
-            const values = try self.writer.update(found.stored, set.columns, columns, &found.row);
+            const stored = &found.entry.stored;
+            const writer = found.entry.writerOf(&self.writer);
+            if (self.writer.leaves) |leaves| leaves.moved_to = null;
+            const values = try writer.update(stored.*, set.columns, columns, &found.row) orelse
+                continue;
+            if (self.plan.returning == null) continue;
             const header = try self.statement.db.newRowHeader();
-            const origin: Origin = .{ .key = found.stored.key, .header = header };
-            try self.returnChanged(&rows, values orelse continue, &origin);
+            const origin: Origin = .{ .key = stored.key, .header = header };
+            const moved_to = if (self.writer.leaves) |leaves| leaves.moved_to else null;
+            const target =
+                if (moved_to) |leaf| &leaf.target else found.entry.targetOf(&self.target);
+            try self.returnChanged(&rows, target, values, &origin);
         }
         try self.writer.finish();
     }
@@ -605,11 +629,12 @@ const Change = struct {
     fn returnChanged(
         self: *Change,
         rows: *ChangedRows,
+        target: *const WriteTarget,
         values: []const Value,
         origin: *const Origin,
     ) EngineError!void {
         if (self.plan.returning == null) return;
-        const shown = try rows.after(self.statement.arena.allocator(), values, origin);
+        const shown = try rows.after(self.statement.arena.allocator(), target, values, origin);
         try self.returnRow(&shown);
     }
 
@@ -628,8 +653,11 @@ const Change = struct {
         defer rows.deinit();
         if (self.statement.db.isLooking()) return;
         while (try rows.next()) |found| {
-            const values = try self.writer.delete(found.stored);
-            try self.returnChanged(&rows, values orelse continue, &found.stored.origin());
+            const stored = &found.entry.stored;
+            const writer = found.entry.writerOf(&self.writer);
+            const values = try writer.delete(stored.*) orelse continue;
+            const target = found.entry.targetOf(&self.target);
+            try self.returnChanged(&rows, target, values, &stored.origin());
         }
         try self.writer.finish();
     }
@@ -647,7 +675,7 @@ const Change = struct {
     fn findRows(self: *Change, rows: *ChangedRows, plan: *const PlanNode) EngineError!void {
         const statement = self.statement;
         const taken = if (statement.taken) |*taken| taken else null;
-        try rows.init(statement.db, &self.target, .{
+        try rows.init(statement.db, &self.target, self.writer.leaves, .{
             .plan = plan,
             .is_joined = self.plan.target.?.is_joined,
             .ops = self.ops,

@@ -31,6 +31,8 @@ pub const Owner = union(enum) {
     generated: OfTable,
     check: OfTable,
     index: OfIndex,
+    /// An expression behind PARTITION BY.
+    partition_key: struct { table: []const u8, expression: usize },
     policy: OfTable,
     view: []const u8,
     materialized_view: []const u8,
@@ -54,6 +56,7 @@ pub const Owner = union(enum) {
         return switch (owner) {
             .default, .generated, .check, .policy => |of| of.table,
             .index => |of| of.table,
+            .partition_key => |of| of.table,
             .trigger => |trigger| trigger.table,
             .view, .materialized_view, .function, .domain_default, .domain_check => null,
         };
@@ -77,6 +80,7 @@ pub const Owner = union(enum) {
             .generated => |of| try writer.print("column {s} of table {s}", .{ of.name, of.table }),
             .check => |of| try writer.print("constraint {s} on table {s}", .{ of.name, of.table }),
             .index => |of| try writer.print("index {s}", .{of.name}),
+            .partition_key => |of| try writer.print("table {s}", .{of.table}),
             .policy => |of| try writer.print("policy {s} on table {s}", .{ of.name, of.table }),
             .domain_default => |name| try writer.print("type {s}", .{name}),
             .domain_check => |of| try writer.print("constraint {s}", .{of.name}),
@@ -210,6 +214,10 @@ fn addOfTable(
         const place: Owner.OfIndex = .{ .table = name, .name = own, .expression = null };
         try add(arena, texts, index.condition, .{ .index = place });
     }
+    if (table.partitioning) |*own| for (own.key.expressions, 0..) |sql, i| {
+        const owner: Owner = .{ .partition_key = .{ .table = name, .expression = i } };
+        try add(arena, texts, sql, owner);
+    };
     const policies = catalog.policiesOf(arena, name) catch |err|
         if (isDamage(err)) return else return err;
     for (policies) |*policy| {
@@ -282,6 +290,16 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             }
             var altered = table;
             altered.indexes = indexes;
+            try catalog.replaceTable(&altered);
+        },
+        .partition_key => |of| {
+            const table = try catalog.getTable(of.table);
+            defer table.deinit(catalog.allocator);
+            var altered = table;
+            const key = &altered.partitioning.?.key;
+            const expressions = try arena.dupe([]const u8, key.expressions);
+            expressions[of.expression] = sql;
+            key.expressions = expressions;
             try catalog.replaceTable(&altered);
         },
         .domain_default, .domain_check => {

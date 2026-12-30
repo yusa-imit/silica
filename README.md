@@ -27,8 +27,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
   generated columns.
 - **Schema**: schemas with a search path, views that can be written to, triggers and functions in SQL and
-  PL/pgSQL, row-level security policies, temporary tables, CREATE TABLE AS, and ALTER TABLE for
-  columns, their types, defaults and constraints.
+  PL/pgSQL, row-level security policies, partitions, temporary tables, CREATE TABLE AS, and ALTER TABLE
+  for columns, their types, defaults and constraints.
 - **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
   [What a Commit Promises](#what-a-commit-promises).
 - **Indexes** for `column = value`, and GIN indexes for `@>`, `@@` and `LIKE '%word%'`. PRIMARY KEY and UNIQUE have one.
@@ -51,7 +51,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **One writer at a time.** Reading never waits. But while a transaction that has changed something is
   open, the changes of all others wait up to five seconds and then fail.
 - **No recovery to a point in time**, and no way to send the changes of one database to another one.
-- **SQL that is an error**: partitions, inheritance, rules and arrays of a domain.
+- **SQL that is an error**: inheritance other than that of partitions, rules and arrays of a domain.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

@@ -607,3 +607,55 @@ test "INSERT writes the rows of a query in batches" {
 test "conditions go into views, queries in FROM and WITH" {
     try expectAnswers("inner_query");
 }
+
+test "rows go to the partitions of RANGE, LIST and HASH" {
+    try expectAnswers("partition");
+}
+
+test "queries of a table with partitions" {
+    try expectAnswers("partition_read");
+}
+
+test "UPDATE, DELETE and MERGE of a table with partitions" {
+    try expectAnswers("partition_change");
+}
+
+test "keys, checks, foreign keys and triggers of partitions" {
+    try expectAnswers("partition_rule");
+}
+
+test "ONLY, cursors and views of a table with partitions" {
+    try expectAnswers("partition_only");
+}
+
+test "ALTER TABLE of a table with partitions, and of one of them" {
+    try expectAnswers("partition_alter");
+}
+
+test "ATTACH and DETACH PARTITION" {
+    try expectAnswers("partition_attach");
+}
+
+test "statements for a table with all its partitions" {
+    try expectAnswers("partition_drop");
+}
+
+test "what the system tables say about partitions" {
+    try expectAnswers("partition_catalog");
+}
+
+test "the condition that the rows of a partition meet" {
+    try expectAnswers("partition_condition");
+}
+
+test "partitions by the values of a function and of an enum" {
+    try expectAnswers("partition_type");
+}
+
+test "partitions have the row triggers of their parents" {
+    try expectAnswers("partition_trigger");
+}
+
+test "privileges and policies of partitions" {
+    try expectAnswers("partition_access");
+}
