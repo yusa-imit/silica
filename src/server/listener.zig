@@ -81,6 +81,26 @@ pub fn listen(io: std.Io, address: net.IpAddress, backlog: u31) Error!net.Server
     return .{ .socket = .{ .handle = handle, .address = bound }, .options = {} };
 }
 
+/// Lets small answers go out at once. Otherwise each one waits until the client has confirmed the
+/// one before, and that can take the client 40 ms. Also finds out, some hours later, that a client
+/// is gone which never said so.
+///
+/// `std` has no way to do this on Windows, where the server is as slow as it was.
+pub fn setClientOptions(client: net.Stream) void {
+    if (builtin.os.tag == .windows) return;
+    const on = std.mem.toBytes(@as(c_int, 1));
+    const options = [_]struct { i32, u32 }{
+        .{ posix.IPPROTO.TCP, posix.TCP.NODELAY },
+        .{ posix.SOL.SOCKET, posix.SO.KEEPALIVE },
+    };
+    for (options) |option| {
+        // Fails if the client is gone by now. The first read tells that. `posix.setsockopt` would
+        // end the server then, because Darwin says that the arguments are wrong.
+        const level, const name = option;
+        _ = posix.system.setsockopt(client.socket.handle, level, name, &on, on.len);
+    }
+}
+
 /// A TCP socket that programs started by this one do not inherit.
 fn openSocket(family: posix.sa_family_t) Error!posix.socket_t {
     const flags: u32 = posix.SOCK.STREAM | if (has_cloexec) posix.SOCK.CLOEXEC else 0;
@@ -112,6 +132,25 @@ test "a port has one server, and is free again when that one is gone" {
         error.AddressUnavailable, error.SocketFailed => {},
         else => return err,
     };
+}
+
+test "small answers go out at once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var server = try listen(io, .{ .ip4 = .loopback(0) }, 8);
+    defer server.deinit(io);
+    const near = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer near.close(io);
+    const far = try server.accept(io);
+    defer far.close(io);
+
+    setClientOptions(far);
+    var value: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    const level, const name = .{ posix.IPPROTO.TCP, posix.TCP.NODELAY };
+    const bytes = std.mem.asBytes(&value);
+    try check(posix.system.getsockopt(far.socket.handle, level, name, bytes, &len));
+    try std.testing.expect(value != 0);
 }
 
 fn testPort(address_any: net.IpAddress) !void {

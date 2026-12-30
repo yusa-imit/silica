@@ -525,6 +525,7 @@ pub const Server = struct {
             client.close(self.io);
             _ = self.active_connections.fetchSub(1, .release);
         }
+        listener_mod.setClientOptions(client);
         var entry: Clients.Client = .{ .io = self.io, .stream = client };
         self.clients.enter(&entry);
         defer self.clients.leave(&entry);
@@ -623,22 +624,25 @@ pub const Server = struct {
     ) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
+        // All of it goes out together, because the client waits for the end of it.
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        try (wire.Authentication{ .kind = .ok }).write(&write_buf.writer);
         try session.useStoredSettings();
         const text = startup.params.get("options") orelse "";
         var options: options_mod.Iterator = .{ .arena = arena.allocator(), .rest = text };
         while (try options.next()) |setting| {
-            try self.useSetting(stream, session, setting.name, setting.value);
+            try self.useSetting(stream, session, setting.name, setting.value, &write_buf);
         }
         var wanted = startup.params.iterator();
         while (wanted.next()) |entry| {
             if (std.mem.eql(u8, entry.key_ptr.*, "options")) continue;
-            try self.useSetting(stream, session, entry.key_ptr.*, entry.value_ptr.*);
+            const name, const value = .{ entry.key_ptr.*, entry.value_ptr.* };
+            try self.useSetting(stream, session, name, value, &write_buf);
         }
         try session.noteStandby();
         session.noteRest(false);
         while (try session.config.takeReport()) |_| {} // They are all told now.
-        var write_buf: Io.Writer.Allocating = .init(self.allocator);
-        defer write_buf.deinit();
         for (session.config.settings.items) |*setting| {
             if (!setting.definition.is_reported) continue;
             try connection_mod.writeSetting(&write_buf.writer, setting);
@@ -654,25 +658,29 @@ pub const Server = struct {
         session: *Database,
         name: []const u8,
         value: []const u8,
+        write_buf: *Io.Writer.Allocating,
     ) !void {
         session.config.setInitial(name, value) catch |err| {
             if (err == error.OutOfMemory) return err;
             if (std.ascii.eqlIgnoreCase(name, "TimeZone")) {
-                try self.refuseTimeZone(stream, value);
+                try self.refuseTimeZone(stream, value, write_buf);
                 return error.UnknownTimeZone;
             }
             log.info("{s} stays as it is: {t}", .{ name, err });
         };
     }
 
-    fn refuseTimeZone(self: *Self, stream: net.Stream, name: []const u8) !void {
+    fn refuseTimeZone(
+        self: *Self,
+        stream: net.Stream,
+        name: []const u8,
+        write_buf: *Io.Writer.Allocating,
+    ) !void {
         const text = "invalid value for parameter \"TimeZone\": \"{s}\"";
         const message = try std.fmt.allocPrint(self.allocator, text, .{name});
         defer self.allocator.free(message);
-        var write_buf: Io.Writer.Allocating = .init(self.allocator);
-        defer write_buf.deinit();
         try connection_mod.writeFatal(&write_buf.writer, "22023", message);
-        try self.flushResponse(stream, &write_buf);
+        try self.flushResponse(stream, write_buf);
     }
 
     /// The startup message. Before it, most clients ask for an encrypted connection, and go on
@@ -710,7 +718,7 @@ pub const Server = struct {
         _ = self.database.advisory_locks.locks.ask(self.io, key.number, .stop);
     }
 
-    /// Asks the client for its password, if the server wants one.
+    /// Asks the client for its password, if the server wants one. `greet` says that all is well.
     fn authenticate(
         self: *Self,
         client: *Clients.Client,
@@ -748,7 +756,6 @@ pub const Server = struct {
             session.login = try session.keepUser(login);
             try session.config.setFixed("is_superuser", if (known.is_superuser) "on" else "off");
         }
-        try (wire.Authentication{ .kind = .ok }).write(out);
         try out.flush();
     }
 

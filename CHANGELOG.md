@@ -472,6 +472,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **A new connection takes 40 ms less.** The server sent its greeting in two parts, and the second one waited until the
+  client had confirmed the first. That was so for each client that asks for TLS first, as psql and most drivers do.
 - A computed column of a view, read through another view, was a text for the statement around it: `WHERE total > 20` was
   the error `operator does not exist: text > integer`.
 - `INSERT ... ON CONFLICT DO UPDATE` through a view is an error if the row that is there is none that the view shows, as
