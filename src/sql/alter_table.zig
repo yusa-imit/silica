@@ -1118,7 +1118,9 @@ fn renameColumn(
         },
         .check => |*sql| sql.* = try column_names.renamedInSql(gpa, sql.*, old_name, new_name),
         .foreign_key => |*key| {
-            key.columns = try column_names.renamed(gpa, key.columns, old_name, new_name);
+            for ([_]*[]const []const u8{ &key.columns, &key.cleared_columns }) |own| {
+                own.* = try column_names.renamed(gpa, own.*, old_name, new_name);
+            }
         },
         .exclusion => {},
     };

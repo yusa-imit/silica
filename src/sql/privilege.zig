@@ -155,6 +155,9 @@ pub const User = struct {
     /// Whose privileges count: the same one, unless SET ROLE or a function that runs with those of
     /// its owner says otherwise.
     current: []const u8 = own_name,
+    /// The way in which the client has shown who it is, and as whom: `scram-sha-256:ann`. Null if
+    /// nobody has asked.
+    login: ?[]const u8 = null,
 };
 
 pub const Item = struct {

@@ -119,6 +119,7 @@ const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const query_once = @import("query_once.zig");
 const grouped_query = @import("grouped_query.zig");
+const random_function = @import("random_function.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
@@ -1466,6 +1467,10 @@ pub const Database = struct {
     recursion_rows_max: usize = 1_000_000,
     /// How many conditions of policies are evaluated inside each other.
     policy_depth: u8 = 0,
+    /// What SYSTEM_USER says, one of `user_names`. Null if the client has not shown who it is.
+    login: ?[]const u8 = null,
+    /// What `random()` goes on with. Null before the first call.
+    random: ?random_function.Generator = null,
     /// How many triggers are running, each fired by a statement of the one before.
     trigger_depth: u32 = 0,
     /// How many statements are changing rows, each in a function or a trigger of the one before.
@@ -3898,15 +3903,15 @@ pub const Database = struct {
         return condition;
     }
 
-    /// generate_series(start, stop [, step]) with the values of a row for its arguments.
+    /// generate_series(start, stop [, step [, zone]]) with the values of a row for its arguments.
     fn buildSeries(
         self: *Database,
         tfs: PlanNode.TableFunctionScan,
         row: *const Row,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        if (tfs.args.len < 2 or tfs.args.len > 3) return EngineError.TypeMismatch;
-        var values = [_]Value{ .null_value, .null_value, .{ .integer = 1 } };
+        if (tfs.args.len < 2 or tfs.args.len > 4) return EngineError.TypeMismatch;
+        var values = [_]Value{ .null_value, .null_value, .{ .integer = 1 }, .null_value };
         defer for (values) |value| value.free(self.allocator);
         for (tfs.args, 0..) |arg, i| {
             const catalog = &self.catalog;
@@ -3914,9 +3919,10 @@ pub const Database = struct {
                 return evalError(err);
         }
         const step = if (tfs.args.len > 2) values[2] else null;
+        const zone = if (tfs.args.len > 3) values[3] else null;
         const reasons = reason.total();
         const gpa = self.allocator;
-        const series = series_mod.Series.init(gpa, values[0], values[1], step) catch |err| {
+        const series = series_mod.Series.init(gpa, values[0], values[1], step, zone) catch |err| {
             if (err != error.TypeError or reason.total() != reasons) return evalError(err);
             const given = values[0..tfs.args.len];
             const name = tfs.function_name;
@@ -8248,11 +8254,15 @@ pub const Database = struct {
         const chosen = self.config.get("role").?;
         const has_role = !std.mem.eql(u8, chosen, "none");
         self.chosen_user = if (has_role) try self.keepUser(chosen) else session;
-        self.catalog.user = .{ .session = session, .current = self.currentUser() };
+        self.catalog.user = .{
+            .session = session,
+            .current = self.currentUser(),
+            .login = self.login,
+        };
     }
 
     /// The names stay until the end of the session, whoever still knows one.
-    fn keepUser(self: *Database, name: []const u8) Allocator.Error![]const u8 {
+    pub fn keepUser(self: *Database, name: []const u8) Allocator.Error![]const u8 {
         if (std.mem.eql(u8, name, privilege.own_name)) return privilege.own_name;
         const entry = try self.user_names.getOrPut(self.allocator, name);
         if (!entry.found_existing) {
@@ -18471,7 +18481,7 @@ test "WITH CHECK OPTION catalog roundtrip" {
     // Verify check_option is stored
     const info = try db.catalog.getView("v1");
     defer info.deinit();
-    try testing.expectEqual(@as(u8, 1), info.check_option); // 1 = local
+    try testing.expectEqual(.local, info.options.check);
 }
 
 // ── Stabilization: LIKE edge case tests ──────────────────
@@ -35229,7 +35239,7 @@ test "num_nonnulls with mixed NULL and non-NULL" {
     }
 }
 
-test "setseed with valid seed returns NULL" {
+test "setseed gives a value of the type void" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -35241,7 +35251,7 @@ test "setseed with valid seed returns NULL" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .null_value);
+        try testing.expectEqualStrings("", row.values[0].text);
     } else {
         return error.TestUnexpectedResult;
     }
@@ -36425,7 +36435,7 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
     try testing.expectEqual(@as(usize, 2), count);
 }
 
-test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
+test "JSON_OBJECTAGG gives what json_object_agg gives" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -36434,7 +36444,7 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     _ = try db.exec("CREATE TABLE kv_std (k TEXT, v INTEGER)");
     _ = try db.exec("INSERT INTO kv_std VALUES ('foo', 42), ('bar', 99)");
 
-    var r = try db.exec("SELECT JSON_OBJECTAGG(k, v) AS result FROM kv_std");
+    var r = try db.exec("SELECT JSON_OBJECTAGG(k: v) AS result FROM kv_std");
     defer r.close(allocator);
 
     if (try r.rows.?.next()) |*row_ptr| {
@@ -36447,7 +36457,7 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     } else return error.TestUnexpectedResult;
 }
 
-test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
+test "JSON_ARRAYAGG gives what json_agg gives" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -41428,13 +41438,13 @@ test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
     }
 }
 
-test "IS JSON: non-string operand (integer) returns FALSE" {
+test "IS JSON: an integer has no documents" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
-    try expectBooleanResult(&db, "SELECT 42 IS JSON as result", false);
+    try testing.expectError(error.InvalidValue, db.execSQL("SELECT 42 IS JSON as result"));
 }
 
 test "IS JSON: filters rows in WHERE clause" {

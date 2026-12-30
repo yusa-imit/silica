@@ -508,10 +508,7 @@ fn toInteger(value: Value, context: Context) Error!i64 {
             return std.math.cast(i64, rounded) orelse Error.ValueOutOfRange;
         },
         .boolean => |v| return if (context == .explicit) @intFromBool(v) else Error.TypeError,
-        .text => |text| return std.fmt.parseInt(i64, trimmed(text), 0) catch |err| switch (err) {
-            error.Overflow => Error.ValueOutOfRange,
-            error.InvalidCharacter => Error.InvalidValue,
-        },
+        .text => |text| return parseWhole(i64, trimmed(text)),
         else => return Error.TypeError,
     }
 }
@@ -639,12 +636,14 @@ fn numericOf(decimal: Decimal, modifier: TypeModifier) Error!Value.Numeric {
     if (modifier.precision == 0) {
         const scale = @max(0, -decimal.exponent);
         if (scale > numeric_digits_max) return Error.ValueOutOfRange;
-        return .{ .value = try rescaled(decimal, @intCast(scale)), .scale = @intCast(scale) };
+        return .{ .value = try rescaled(decimal, scale), .scale = @intCast(scale) };
     }
     assert(modifier.precision <= numeric_digits_max);
     const value = try rescaled(decimal, modifier.scale);
     if (@abs(value) >= powerOfTen(modifier.precision)) return Error.ValueOutOfRange;
-    return .{ .value = value, .scale = modifier.scale };
+    if (modifier.scale >= 0) return .{ .value = value, .scale = @intCast(modifier.scale) };
+    const hundreds: Decimal = .{ .value = value, .exponent = -@as(i32, modifier.scale) };
+    return .{ .value = try rescaled(hundreds, 0), .scale = 0 };
 }
 
 /// The most digits that a NUMERIC can have.
@@ -656,7 +655,7 @@ fn powerOfTen(exponent: u32) u128 {
 }
 
 /// `decimal * 10 ^ scale`, rounded to the nearest integer. A half goes away from zero.
-fn rescaled(decimal: Decimal, scale: u8) Error!i128 {
+fn rescaled(decimal: Decimal, scale: i32) Error!i128 {
     if (decimal.value == 0) return 0;
     const shift = decimal.exponent + scale;
     if (shift > numeric_digits_max) return Error.ValueOutOfRange;
@@ -672,9 +671,49 @@ fn rescaled(decimal: Decimal, scale: u8) Error!i128 {
     return if (decimal.value < 0) quotient - 1 else quotient + 1;
 }
 
+/// A whole number as SQL has it: `1_000`, `0x3e8`, `0o1750` or `0b1111101000`, and a sign.
+pub fn parseWhole(comptime T: type, text: []const u8) Error!T {
+    var scanner: Scanner = .{ .text = text };
+    const is_negative = scanner.takeSign();
+    const base: u8 = if (baseOf(text[scanner.at..])) |base| base else 10;
+    if (base != 10) scanner.at += 2;
+    if (base != 10 and scanner.peek() == '_') scanner.at += 1;
+    if (scanner.isAtEnd()) return Error.InvalidValue;
+    var value: T = 0;
+    var is_small_enough = true;
+    while (scanner.peek()) |character| : (scanner.at += 1) {
+        const digit = std.fmt.charToDigit(character, base) catch {
+            if (scanner.isGap(base)) continue;
+            return Error.InvalidValue;
+        };
+        const moved, const is_far = @mulWithOverflow(value, base);
+        const next, const is_over = if (is_negative)
+            @subWithOverflow(moved, digit)
+        else
+            @addWithOverflow(moved, digit);
+        if (is_far | is_over != 0) is_small_enough = false;
+        value = next;
+    }
+    return if (is_small_enough) value else Error.ValueOutOfRange;
+}
+
+/// The base that the start of a number says, or null for a number of base 10.
+pub fn baseOf(number: []const u8) ?u8 {
+    if (number.len < 2 or number[0] != '0') return null;
+    return switch (number[1]) {
+        'x', 'X' => 16,
+        'o', 'O' => 8,
+        'b', 'B' => 2,
+        else => null,
+    };
+}
+
 fn parseDecimal(text: []const u8) Error!Decimal {
     var scanner: Scanner = .{ .text = text };
     const is_negative = scanner.takeSign();
+    if (baseOf(text[scanner.at..]) != null) {
+        return .{ .value = try parseWhole(i128, text), .exponent = 0 };
+    }
     var value: i128 = 0;
     var exponent: i32 = 0;
     var digits_count: usize = 0;
@@ -690,12 +729,12 @@ fn parseDecimal(text: []const u8) Error!Decimal {
             if (is_fraction) return Error.InvalidValue;
             is_fraction = true;
         },
-        else => break,
+        else => if (!scanner.isGap(10)) break,
     };
     if (digits_count == 0) return Error.InvalidValue;
     if (scanner.take('e') or scanner.take('E')) {
         const is_small = scanner.takeSign();
-        const power: i32 = @intCast(scanner.digits(1, 4) orelse return Error.InvalidValue);
+        const power = try scanner.power();
         exponent += if (is_small) -power else power;
     }
     if (!scanner.isAtEnd()) return Error.InvalidValue;
@@ -933,7 +972,7 @@ fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
 /// The microseconds with as many digits of the second as the type has. A half goes away from 0.
 fn roundedMicros(micros: i128, modifier: TypeModifier) i128 {
     if (modifier.precision == 0) return micros;
-    const unit: i128 = @intCast(powerOfTen(second_digits_max - modifier.scale));
+    const unit: i128 = @intCast(powerOfTen(@intCast(second_digits_max - modifier.scale)));
     const half = @divTrunc(unit, 2);
     const moved = if (micros < 0) micros - half else micros + half;
     return moved - @rem(moved, unit);
@@ -1294,6 +1333,29 @@ const Scanner = struct {
             number = number * 10 + (character - '0');
         }
         return if (scanner.at - start < count_min) null else number;
+    }
+
+    /// Whether a `_` between two digits is next, as in `1_000`.
+    fn isGap(scanner: *const Scanner, base: u8) bool {
+        const at = scanner.at;
+        if (at == 0 or at + 1 >= scanner.text.len or scanner.text[at] != '_') return false;
+        for ([_]u8{ scanner.text[at - 1], scanner.text[at + 1] }) |character| {
+            _ = std.fmt.charToDigit(character, base) catch return false;
+        }
+        return true;
+    }
+
+    /// The digits behind the `e` of a number.
+    fn power(scanner: *Scanner) Error!i32 {
+        const start = scanner.at;
+        var number: i32 = 0;
+        while (scanner.peek()) |character| : (scanner.at += 1) {
+            if (scanner.isGap(10)) continue;
+            if (!std.ascii.isDigit(character)) break;
+            number = number * 10 + (character - '0');
+            if (number > 9999) return Error.ValueOutOfRange;
+        }
+        return if (scanner.at == start) Error.InvalidValue else number;
     }
 
     /// The millionths of a decimal fraction, rounded, and 0 without a fraction. Null if there is a

@@ -30,12 +30,14 @@ const schema_mod = @import("schema.zig");
 const Span = @import("stability.zig").Span;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
+const input_check = @import("input_check.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
 const partition_condition = @import("partition_condition.zig");
 const partition_system = @import("partition_system.zig");
 const privilege_function = @import("privilege_function.zig");
+const random_function = @import("random_function.zig");
 const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
@@ -107,6 +109,8 @@ pub const Kind = union(enum) {
     /// Whether a role may do something.
     allowed: privilege_function.Question,
     has_role,
+    /// `has_parameter_privilege`
+    may_set,
     /// The list that an object has without a GRANT.
     initial_privileges,
     schema,
@@ -263,6 +267,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "has_database_privilege", privilege(.database) },
     .{ "has_function_privilege", privilege(.function) },
     .{ "has_language_privilege", privilege(.language) },
+    .{
+        "has_parameter_privilege",
+        call(.may_set, &.{ anything, anything, anything }, 2, boolean),
+    },
     .{ "has_schema_privilege", privilege(.schema) },
     .{ "has_sequence_privilege", privilege(.sequence) },
     .{ "has_table_privilege", privilege(.table) },
@@ -324,6 +332,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         3,
         objectTarget(.tid),
     ) },
+    .{ "pg_input_is_valid", stable(input_check.isValid, &.{ plain_text, plain_text }, 2, boolean) },
+    .{ "random", changing(random_function.random, &.{}, 0, double) },
+    .{ "random_normal", changing(random_function.randomNormal, &.{ double, double }, 0, double) },
+    .{ "setseed", changing(random_function.setSeed, &.{double}, 1, plain_text) },
     .{ "pg_notification_queue_usage", changing(channel.queueUsage, &.{}, 0, double) },
     // A NULL is an empty text for it.
     .{ "pg_notify", Function{
@@ -858,6 +870,7 @@ pub const Call = struct {
             .column_description => return self.columnComment(),
             .allowed => |question| return privilege_function.answer(self, question),
             .has_role => return privilege_function.hasRole(self),
+            .may_set => return privilege_function.maySet(self),
             .initial_privileges => return privilege_function.initial(self),
             .schema => {
                 const found = try schema_mod.reached(self.db, self.arena);

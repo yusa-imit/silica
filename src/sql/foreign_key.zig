@@ -126,13 +126,11 @@ fn resolveIn(
     const invalid = EngineError.InvalidForeignKey;
     const references = &definition.references;
     const parent_name = schema.ownName(parent.name);
-    const named = if (references.columns.len > 0)
-        references.columns
-    else
-        parent.primaryKey() orelse {
-            const text = "there is no primary key for referenced table \"{s}\"";
-            return db.failAs("42704", invalid, references.table, text, .{parent_name});
-        };
+    const own_key = if (references.columns.len > 0) references.columns else parent.primaryKey();
+    const named = own_key orelse {
+        const text = "there is no primary key for referenced table \"{s}\"";
+        return db.failAs("42704", invalid, references.table, text, .{parent_name});
+    };
     try checkNames(db, child, definition.columns, "referencing-columns");
     try checkNames(db, parent, named, "referenced-columns");
     const child_places = try placesOf(gpa, child, definition.columns);
@@ -173,6 +171,7 @@ fn resolveIn(
         .parent_columns = parent_columns,
         .on_delete = references.on_delete,
         .on_update = references.on_update,
+        .cleared_columns = try clearedColumns(db, gpa, child, columns, references),
     };
     for (child_places, parent_places) |from, to| {
         const column = &child.columns[from];
@@ -219,6 +218,32 @@ fn checkNames(
 }
 
 /// The places of columns in their table. None can be there twice.
+/// The columns of `ON DELETE SET NULL (column)`, each of them once.
+fn clearedColumns(
+    db: *Database,
+    gpa: Allocator,
+    child: *const TableInfo,
+    key: []const []const u8,
+    references: *const ast.References,
+) EngineError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (references.cleared_columns) |name| {
+        const place = child.columnIndex(name) orelse {
+            const text = "column \"{s}\" referenced in foreign key constraint does not exist";
+            return db.failAs("42703", EngineError.ColumnNotFound, name, text, .{name});
+        };
+        const own_name = child.columns[place].name;
+        if (!column_names.has(key, own_name)) {
+            const text = "column \"{s}\" referenced in ON DELETE SET action must be part of " ++
+                "foreign key";
+            return db.refuse("42P10", name, text, .{own_name});
+        }
+        if (column_names.has(names.items, own_name)) continue;
+        try names.append(gpa, try gpa.dupe(u8, own_name));
+    }
+    return names.toOwnedSlice(gpa);
+}
+
 fn placesOf(
     gpa: Allocator,
     table: *const TableInfo,
@@ -280,6 +305,8 @@ pub const Reference = struct {
     index: IndexInfo,
     /// The columns of the child, in the order in which `index` has those of the parent.
     places: []const u16,
+    /// The ones of `places` that ON DELETE SET NULL or SET DEFAULT changes.
+    cleared_places: []const u16,
     /// Finds the rows of the child with a key, if there is one.
     child_index: ?ChildIndex,
 
@@ -306,6 +333,7 @@ pub const Reference = struct {
                 return EngineError.StorageError;
             place.* = child_places[at];
         }
+        const cleared = key.cleared_columns;
         return .{
             .name = constraint.name,
             .flags = constraint.flags,
@@ -314,6 +342,7 @@ pub const Reference = struct {
             .parent = parent,
             .index = index,
             .places = places,
+            .cleared_places = if (cleared.len > 0) try placesOf(gpa, child, cleared) else places,
             .child_index = try findChildIndex(gpa, child, parent, child_places, parent_places),
         };
     }
@@ -1025,6 +1054,7 @@ pub fn areSame(a: *const Constraint, b: *const Constraint) bool {
     return std.mem.eql(u8, one.parent, other.parent) and
         one.on_delete == other.on_delete and one.on_update == other.on_update and
         haveSameNames(one.columns, other.columns) and
+        haveSameNames(one.cleared_columns, other.cleared_columns) and
         haveSameNames(one.parent_columns, other.parent_columns);
 }
 

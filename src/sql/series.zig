@@ -11,9 +11,11 @@ const executor = @import("executor.zig");
 const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
+const time_function = @import("time_function.zig");
 const Value = executor.Value;
+const Zone = @import("time_zone.zig").Zone;
 
-pub const Error = arithmetic.Error || error{InvalidArgument};
+pub const Error = @import("function.zig").Error;
 
 pub const Series = struct {
     stop: Value,
@@ -21,16 +23,28 @@ pub const Series = struct {
     is_down: bool,
     /// The value that comes next, if it is not beyond the stop.
     value: ?Value,
+    /// Where the days of the step are days. Null for the time zone of the session.
+    zone: ?Zone = null,
 
     /// Numbers have the step 1 if none is given. Dates are the start of a day and take intervals. A
     /// NULL makes an empty series.
-    pub fn init(gpa: Allocator, start: Value, stop: Value, step: ?Value) Error!Series {
+    pub fn init(
+        gpa: Allocator,
+        start: Value,
+        stop: Value,
+        step: ?Value,
+        zone_name: ?Value,
+    ) Error!Series {
         const by = step orelse Value{ .integer = 1 };
-        if (start == .null_value or stop == .null_value or by == .null_value) {
+        const has_null = start == .null_value or stop == .null_value or by == .null_value;
+        if (has_null or (zone_name != null and zone_name.? == .null_value)) {
             return .{ .stop = .null_value, .step = .null_value, .is_down = false, .value = null };
         }
         const is_time = isMoment(start) or isMoment(stop);
-        const type_of_values = if (is_time)
+        if (zone_name != null and !is_time) return error.TypeError;
+        const type_of_values = if (zone_name != null)
+            .timestamptz
+        else if (is_time)
             momentType(start, stop)
         else
             try numberType(&.{ start, stop, by });
@@ -45,7 +59,13 @@ pub const Series = struct {
         for ([_]Value{ first, last, distance }) |value| {
             if (value == .real and !std.math.isFinite(value.real)) return error.InvalidArgument;
         }
-        return .{ .value = first, .stop = last, .step = distance, .is_down = order == .lt };
+        return .{
+            .value = first,
+            .stop = last,
+            .step = distance,
+            .is_down = order == .lt,
+            .zone = if (zone_name) |name| try time_function.zoneOf(name, 0, .local) else null,
+        };
     }
 
     /// None of the values has memory of its own.
@@ -57,13 +77,21 @@ pub const Series = struct {
             return null;
         }
         // The series ends where the type does.
-        self.value = arithmetic.apply(.add, value, self.step) catch |err| switch (err) {
+        self.value = self.valueAfter(value) catch |err| switch (err) {
             error.ValueOutOfRange => null,
             else => return err,
         };
         const has_moved = self.value == null or self.value.?.compare(value) != .eq;
         if (!has_moved) return error.InvalidArgument; // The step is too small for the digits.
         return value;
+    }
+
+    fn valueAfter(self: *const Series, value: Value) Error!Value {
+        if (self.zone) |*zone| {
+            const moved = try arithmetic.movedIn(zone, value.timestamptz, self.step.interval);
+            return .{ .timestamptz = moved };
+        }
+        return arithmetic.apply(.add, value, self.step);
     }
 };
 

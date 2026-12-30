@@ -91,6 +91,9 @@ What happens to the rows that name a row, if it is deleted or gets another key:
 | `SET NULL` | Their columns get NULL |
 | `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
 
+`ON DELETE SET NULL (author_id)` and `ON DELETE SET DEFAULT (author_id)` change only the named ones of several columns.
+So `FOREIGN KEY (tenant_id, author_id) REFERENCES users ON DELETE SET NULL (author_id)` leaves a post with its tenant.
+
 All is checked at the end of a statement, so a row can name one that the same statement writes. A
 COPY is one too, however long its data is. An action fires the triggers of the other table, and row
 security does not hold it back. `MATCH FULL` is not supported.
@@ -921,7 +924,7 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 
 | Function | Rows |
 |----------|------|
-| `generate_series(first, last [, step])` | Numbers or times. For two times, the step is an INTERVAL |
+| `generate_series(first, last [, step [, zone]])` | Numbers or times. For two times, the step is an INTERVAL, whose days are those of the time zone |
 | `generate_subscripts(array, 1)` | The places in an array: 1, 2 and so on |
 | `unnest(array [, array ...])` | The elements, with a column for each array |
 | `string_to_table(text, sep [, null])` | The parts of a text |
@@ -1695,7 +1698,7 @@ number: `INTERVAL '3' DAY`.
 | `'it''s'` | A text. A backslash is a backslash. |
 | `E'one\ntwo'` | A text with escapes: `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'`, the bytes `\101` and `\x41`, and the characters `\u0041` and `\U0001F600` |
 | `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
-| `42`, `1_000_000`, `0x1F` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
+| `42`, `1_000_000`, `0x1F`, `0o17`, `0b101` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
 | `1.5`, `.5`, `1e3` | A NUMERIC |
 | `X'48656C'` | A BLOB. In PostgreSQL this is a bit string. |
 | `TRUE`, `FALSE`, `NULL` | |
@@ -1736,6 +1739,9 @@ CREATE TABLE products (
 A number with a point or an exponent, such as `1.50` or `1e3`, is a NUMERIC with all of its digits:
 `0.1 + 0.2` is `0.3`. A NUMERIC has 38 digits at most. A number that is too large or too small for
 that, such as `1e300`, is a DOUBLE PRECISION.
+
+A NUMERIC has 38 digits at most. `NUMERIC(3, 5)` has zeros behind its point, up to 0.00999, and `NUMERIC(3, -2)` is
+rounded to hundreds: 12345 becomes 12300.
 
 A REAL of PostgreSQL has 4 bytes, and so 6 digits. Here it keeps all digits of a DOUBLE PRECISION: only the name of
 the column is another one.
@@ -2304,6 +2310,7 @@ A TEXT column does not: `CAST(name AS INTEGER) + 1`.
 | Operator | Description |
 |----------|-------------|
 | `||` | Concatenation |
+| `^@` | Whether the text begins with the other one, as `starts_with` |
 
 One side has to be a text. The other can have any type but an array. Two BLOBs give a BLOB.
 
@@ -2472,7 +2479,10 @@ in `ln(0)` or `sqrt(-1)`, is an error.
 | `sinh(x)`, `cosh(x)`, `tanh(x)`, `asinh(x)`, `acosh(x)`, `atanh(x)` | Hyperbolic functions | `cosh(0)` → 1 |
 | `scale(x)`, `min_scale(x)` | How many decimals x has, and how many it needs | `scale(1.50)` → 2 |
 | `trim_scale(x)` | Without zeros at the end | `trim_scale(1.50)` → 1.5 |
+| `erf(x)`, `erfc(x)` | The error function, and 1 without it | `erf(1)` → 0.8427007929497149 |
 | `random()` | Random [0, 1) | `random()` → 0.73829... |
+| `random_normal(mean, stddev)` | Random, with a normal distribution. 0 and 1 if left out | `random_normal(170, 10)` → 163.2... |
+| `setseed(x)` | `random()` and `random_normal()` of this session go on from here. `x` is from -1 to 1 | `setseed(0.5)` |
 | `greatest(x, y, ...)` | Maximum | `greatest(1, 5, 3)` → 5 |
 | `least(x, y, ...)` | Minimum | `least(1, 5, 3)` → 1 |
 
@@ -2543,6 +2553,7 @@ A NULL array counts as an empty one in `array_append`, `array_prepend` and `arra
 | `array_position(array, value, start)` | Index of the first, or NULL | `array_position(ARRAY[5,6], 6)` → 2 |
 | `array_positions(array, value)` | All indexes | `array_positions(ARRAY[5,6,5], 5)` → {1,3} |
 | `array_remove(array, value)` | Without a value | `array_remove(ARRAY[5,6,5], 5)` → {6} |
+| `array_shuffle(array)`, `array_sample(array, n)` | All elements, or `n` of them, in a random order | `array_sample(ARRAY[5,6,7], 2)` → {7,5} |
 | `array_replace(array, from, to)` | With another value | `array_replace(ARRAY[5,6], 5, 7)` → {7,6} |
 | `enum_range(value)` | All values of the enum | `enum_range(NULL::status)` → {open,running,done} |
 | `enum_range(from, to)` | Those between two, NULL for no limit | `enum_range(NULL, 'running'::status)` → {open,running} |
@@ -2562,6 +2573,8 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `json_build_object(key, value, ...)` | An object | `jsonb_build_object('a', 1)` → `{"a": 1}` |
 | `json_build_array(value, ...)` | An array | `json_build_array(1, 'x')` → `[1, "x"]` |
 | `json_object(texts)`, `json_object(keys, values)` | An object of strings | `jsonb_object('{a,1}')` → `{"a": "1"}` |
+| `JSON_OBJECT(key: value, ...)` | An object, see below | `JSON_OBJECT('id': 1)` → `{"id" : 1}` |
+| `JSON_ARRAY(value, ...)`, `JSON_ARRAY(query)` | An array, see below | `JSON_ARRAY(1, 'x', NULL)` → `[1, "x"]` |
 | `row_to_json(row)` | A row as an object, as `to_json(row)` | `SELECT row_to_json(t) FROM t` |
 | `array_to_json(array)` | An array, as `to_json(array)` | `array_to_json(ARRAY[1,2])` → `[1,2]` |
 | `json_typeof(json)` | `object`, `array`, `string`, `number`, `boolean` or `null` | `jsonb_typeof('[1]')` → `array` |
@@ -2572,6 +2585,25 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `jsonb_insert(json, path, new, after)` | With a new element in an array, or a new key | `jsonb_insert('[1,3]', '{1}', '2')` → `[1, 2, 3]` |
 | `json_strip_nulls(json)` | Without the fields that are null | `jsonb_strip_nulls('{"a":null}')` → `{}` |
 | `jsonb_pretty(json)` | With one element in a line | |
+
+`JSON_OBJECT`, `JSON_ARRAY` and the aggregates `JSON_OBJECTAGG` and `JSON_ARRAYAGG` are those of the SQL standard, and
+take more than values:
+
+```sql
+CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, email TEXT);
+SELECT JSON_OBJECT('id': id, 'name' VALUE name, 'email': email ABSENT ON NULL RETURNING JSONB) FROM members;
+SELECT JSON_ARRAYAGG(name ORDER BY id), JSON_OBJECTAGG(id: name WITH UNIQUE KEYS) FROM members;
+SELECT JSON_ARRAY(SELECT name FROM members ORDER BY id);
+```
+
+- `ABSENT ON NULL` leaves values out that are NULL, as the arrays do without a word. `NULL ON NULL` keeps them, as the
+  objects do.
+- `WITH UNIQUE KEYS` makes it an error if an object has a key twice.
+- `RETURNING` says the type: JSON, JSONB or a text. Without it, the result is a JSON, or a JSONB if one of the values
+  is one.
+- `value FORMAT JSON` takes a text for a document, and not for a string.
+- `value IS JSON`, `IS JSON OBJECT`, `ARRAY` or `SCALAR` says whether a text is a document. `IS JSON WITH UNIQUE KEYS`
+  looks at the keys too.
 
 These functions give rows. They stand in `FROM`:
 
@@ -2718,8 +2750,9 @@ too many digits for the template is shown as `#`.
 | `max(expr)` | Maximum | `SELECT max(score) FROM games` |
 | `string_agg(expr, delim)` | Concat strings | `SELECT string_agg(name, ', ') FROM users` |
 | `array_agg(expr)` | Collect array | `SELECT array_agg(tag) FROM tags` |
-| `json_agg(expr)`, `jsonb_agg(expr)` | JSON array | `SELECT json_agg(tag) FROM tags` |
-| `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
+| `json_agg(expr)`, `jsonb_agg(expr)` | JSON array. `json_agg_strict` leaves NULL out | `SELECT json_agg(tag) FROM tags` |
+| `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object. With `_strict` behind the name, it leaves values out that are NULL, with `_unique` a key cannot be there twice, and `_unique_strict` does both | `SELECT json_object_agg(name, age) FROM users` |
+| `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key: value)` | The same in the words of the standard, see [JSON Functions](#json-functions) | `SELECT JSON_ARRAYAGG(tag) FROM tags` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 | `bit_and(expr)`, `bit_or(expr)`, `bit_xor(expr)` | Of the bits of whole numbers | `SELECT bit_or(flags) FROM users` |
@@ -3743,6 +3776,9 @@ and no error if there is no such thing.
 | `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | Whether the search path finds something without its schema |
 | `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
+| `pg_input_is_valid('2024-02-30', 'date')` | Whether a type takes a text, without an error if not |
+| `pg_input_error_info(text, type)`, in FROM | The `message`, `detail`, `hint` and `sql_error_code` of that error, or NULLs |
+| `SYSTEM_USER` | How the client has shown who it is, such as `scram-sha-256:ann`. NULL if nobody has asked |
 | `pg_size_bytes(text)` | A size such as `1.5 GB` as a number of bytes |
 
 The texts of these functions, the `pg_get_...`, name what the search path of the session does not find with its

@@ -371,6 +371,11 @@ pub fn writeConstraint(
             try out.writeAll(")");
             try writeAction(out, " ON UPDATE ", key.on_update);
             try writeAction(out, " ON DELETE ", key.on_delete);
+            if (key.cleared_columns.len > 0) {
+                try out.writeAll(" (");
+                try writeNames(out, key.cleared_columns);
+                try out.writeAll(")");
+            }
         },
         .exclusion => |signs| {
             try writeExclusion(out, snapshot, table.?, constraint.name, signs, is_pretty);

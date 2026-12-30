@@ -373,6 +373,11 @@ pub const Dump = struct {
                 .set_default => "SET DEFAULT",
             };
             try self.out.print(" ON {s} {s}", .{ event, text });
+            const has_columns = event[0] == 'D' and key.cleared_columns.len > 0;
+            if (has_columns) {
+                try self.out.writeAll(" ");
+                try self.writeNames(key.cleared_columns);
+            }
         }
     }
 
@@ -1922,6 +1927,16 @@ test "a dump makes enum types and their columns again" {
         \\  AS 'SELECT m::text FROM t WHERE id = n AND m = ''sad''';
         \\CREATE TRIGGER note AFTER INSERT ON t FOR EACH ROW WHEN (NEW.m = 'sad')
         \\  AS 'INSERT INTO t VALUES (NEW.id + 10, ''it''''s ok'')';
+    );
+}
+
+test "a dump says which columns a foreign key clears" {
+    try expectRoundTrip(
+        \\CREATE TABLE a (x INTEGER, y INTEGER, PRIMARY KEY (x, y));
+        \\CREATE TABLE b (
+        \\  x INTEGER, y INTEGER DEFAULT 1, FOREIGN KEY (x, y) REFERENCES a ON DELETE SET NULL (y),
+        \\  CONSTRAINT other FOREIGN KEY (x, y) REFERENCES a ON DELETE SET DEFAULT (y, x)
+        \\);
     );
 }
 

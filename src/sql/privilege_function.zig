@@ -332,6 +332,30 @@ const Asker = struct {
     }
 };
 
+/// `has_parameter_privilege`. As in PostgreSQL, it asks what somebody has given with GRANT, though
+/// everybody can SET most settings. There is no such GRANT here, so only superusers have it.
+pub fn maySet(call: *Call) EvalError!Value {
+    const values = call.arguments[0..call.count];
+    const asking = if (values.len > 2)
+        try roleOf(call, values[0])
+    else
+        call.db.catalog.user.current;
+    if (values[values.len - 1] != .text) return error.TypeError;
+    var parts = std.mem.splitScalar(u8, values[values.len - 1].text, ',');
+    while (parts.next()) |part| {
+        const word = std.mem.trim(u8, part, " \t\r\n");
+        const ending = " with grant option";
+        const is_option = std.ascii.endsWithIgnoreCase(word, ending);
+        const name = if (is_option) word[0 .. word.len - ending.len] else word;
+        const is_known = std.ascii.eqlIgnoreCase(name, "set") or
+            std.ascii.eqlIgnoreCase(name, "alter system");
+        if (is_known) continue;
+        return refuse(call.db, "22023", "unrecognized privilege type: \"{s}\"", .{word});
+    }
+    const asker: Asker = .{ .call = call, .role = asking, .reached = &.{} };
+    return .{ .boolean = try asker.isSuperuser() };
+}
+
 /// `pg_has_role`: whether a role belongs to another one.
 pub fn hasRole(call: *Call) EvalError!Value {
     const values = call.arguments[0..call.count];
@@ -368,17 +392,31 @@ pub fn hasRole(call: *Call) EvalError!Value {
     return .{ .boolean = is_allowed };
 }
 
+fn initialTexts(
+    db: *Database,
+    arena: Allocator,
+    letter: []const u8,
+    owner: []const u8,
+) EvalError![]const []const u8 {
+    // A setting: SET and ALTER SYSTEM, which GRANT does not know here.
+    if (std.mem.eql(u8, letter, "p")) {
+        const text = try std.fmt.allocPrint(arena, "{s}=sA/{s}", .{ owner, owner });
+        return arena.dupe([]const u8, &.{text});
+    }
+    const kind = if (letter.len == 1) Kind.ofLetter(letter[0]) else null;
+    const found = kind orelse
+        return refuse(db, "XX000", "unrecognized object type abbreviation: {s}", .{letter});
+    const list: List = try .initial(arena, found, owner);
+    return list.texts(arena);
+}
+
 /// `acldefault`: the list that an object of a kind has in the beginning.
 pub fn initial(call: *Call) EvalError!Value {
     const letter = call.arguments[0].text;
-    const kind = if (letter.len == 1) Kind.ofLetter(letter[0]) else null;
-    const found = kind orelse
-        return refuse(call.db, "XX000", "unrecognized object type abbreviation: {s}", .{letter});
     const number = call.numberAt(1);
     const owner = system_text.roleName(call.snapshot, number) orelse
         try std.fmt.allocPrint(call.arena, "{d}", .{number});
-    const list: List = try .initial(call.arena, found, owner);
-    const texts = try list.texts(call.arena);
+    const texts = try initialTexts(call.db, call.arena, letter, owner);
     const values = try call.arena.alloc(Value, texts.len);
     for (values, texts) |*value, text| value.* = .{ .text = text };
     return .{ .array = values };

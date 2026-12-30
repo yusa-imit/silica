@@ -126,6 +126,7 @@ const Rows = struct {
             .pg_cast,
             .pg_conversion,
             .pg_event_trigger,
+            .pg_parameter_acl,
             .pg_foreign_data_wrapper,
             .pg_foreign_server,
             .pg_foreign_table,
@@ -794,6 +795,10 @@ const Rows = struct {
                     .confupdtype = actionLetter(key.on_update),
                     .confdeltype = actionLetter(key.on_delete),
                     .confmatchtype = "s",
+                    .confdelsetcols = if (key.cleared_columns.len > 0)
+                        try self.placesOf(table, key.cleared_columns)
+                    else
+                        null,
                     .conislocal = !is_inherited,
                     .coninhcount = @intFromBool(is_inherited),
                     .conparentid = origin,
@@ -1482,8 +1487,7 @@ const Rows = struct {
                 .oid = own.number,
                 .tgrelid = relation.number,
                 .tgparentid = own.parent,
-                // As in PostgreSQL 14, the version that the server names.
-                .tgisinternal = own.parent != 0,
+                .tgisinternal = false,
                 .tgname = trigger.name,
                 .tgfoid = self.snapshot.triggerFunction(call.name),
                 .tgtype = triggerBits(trigger),
@@ -1653,7 +1657,13 @@ const Rows = struct {
         });
         try self.add(table, .{
             .rolname = system_catalog.database_owner_name,
+            .rolsuper = false,
             .rolinherit = true,
+            .rolcreaterole = false,
+            .rolcreatedb = false,
+            .rolcanlogin = false,
+            .rolreplication = false,
+            .rolbypassrls = false,
             .rolconnlimit = -1,
             .rolpassword = @as(?[]const u8, if (shows_passwords) null else "********"),
             .oid = system_catalog.database_owner,

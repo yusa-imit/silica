@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const cast = @import("cast.zig");
 const range_function = @import("range_function.zig");
 const trigram_function = @import("trigram_function.zig");
 const Allocator = std.mem.Allocator;
@@ -204,6 +205,8 @@ pub const TokenType = enum {
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
     network_operator, // <<= and >>=
+    /// `^@`
+    begins_with,
     /// One that `range_function.signAt` finds.
     range_operator, // -|-
     path_exists, // @?
@@ -656,7 +659,12 @@ pub const Tokenizer = struct {
                 self.pos += 2;
                 return .{ .type = .overlaps, .start = start, .len = 2 };
             },
-            '^' => return self.singleChar(.power),
+            '^' => {
+                const begins = std.mem.startsWith(u8, self.source[start..], "^@");
+                self.pos += if (begins) 2 else 1;
+                const found: TokenType = if (begins) .begins_with else .power;
+                return .{ .type = found, .start = start, .len = self.pos - start };
+            },
             '=' => {
                 self.pos += 1;
                 if (self.pos < self.source.len and self.source[self.pos] == '=') {
@@ -846,15 +854,9 @@ pub const Tokenizer = struct {
             else => {},
         }
 
-        // Numbers (including hex: 0x...)
         if (isDigit(ch)) {
-            if (ch == '0' and self.pos + 1 < self.source.len) {
-                const next_ch = self.source[self.pos + 1];
-                if (next_ch == 'x' or next_ch == 'X') {
-                    return self.scanHexNumber();
-                }
-            }
-            return self.scanNumber();
+            const base = cast.baseOf(self.source[self.pos..]) orelse return self.scanNumber();
+            return self.scanNumberOf(base);
         }
 
         // Blob literal: X'...' or x'...'
@@ -1089,15 +1091,17 @@ pub const Tokenizer = struct {
         return .{ .type = found, .start = start, .len = self.pos - start };
     }
 
-    fn scanHexNumber(self: *Tokenizer) Token {
+    /// `0x1f`, `0o17` or `0b11`.
+    fn scanNumberOf(self: *Tokenizer, base: u8) Token {
         const start = self.pos;
-        self.pos += 2; // skip 0x
+        self.pos += 2;
         const digits_start = self.pos;
-        self.skipDigits(16);
-        if (self.pos == digits_start) {
-            return .{ .type = .invalid, .start = start, .len = self.pos - start };
-        }
-        return self.endNumber(start, .integer_literal);
+        self.skipDigits(base);
+        const has_digits = self.pos > digits_start;
+        const is_whole = self.pos >= self.source.len or !isIdentCont(self.source[self.pos]);
+        if (!is_whole) _ = self.scanIdentifierOrKeyword();
+        const found: TokenType = if (has_digits and is_whole) .integer_literal else .invalid;
+        return .{ .type = found, .start = start, .len = self.pos - start };
     }
 
     fn scanBlobLiteral(self: *Tokenizer) Token {
@@ -1639,7 +1643,9 @@ test "names and numbers that end where the next one begins" {
     for ([_][]const u8{ "1a", "1_", "1__0", "1_000abc", "1.5x", "1._5", "1e5f" }) |text| {
         try expectSingleToken(text, .invalid, text);
     }
-    try expectTokens("0xg", &.{ .invalid, .identifier });
+    for ([_][]const u8{ "0xg", "0b2", "0o8", "0x" }) |text| {
+        try expectSingleToken(text, .invalid, text);
+    }
 }
 
 test "a comment without an end is not left out" {

@@ -53,12 +53,18 @@ pub const Accumulator = struct {
     points: Points = .{},
     elements: std.ArrayList(Value) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// The keys of the object, if there can be no two of the same.
+    keys: ?*json_function.Keys = null,
 
     pub fn deinit(self: *Accumulator) void {
         self.best.free(self.gpa);
         for (self.elements.items) |element| element.free(self.gpa);
         self.elements.deinit(self.gpa);
         self.text.deinit(self.gpa);
+        if (self.keys) |keys| {
+            keys.deinit(self.gpa);
+            self.gpa.destroy(keys);
+        }
     }
 
     /// Take the arguments for one more row. The caller keeps them.
@@ -75,8 +81,7 @@ pub const Accumulator = struct {
     fn take(self: *Accumulator, args: []const Value) Error!void {
         const takes_null = switch (self.func) {
             .array_agg, .string_agg => true,
-            .json_agg, .json_object_agg, .jsonb_agg, .jsonb_object_agg => true,
-            else => false,
+            else => self.func.jsonRules() != null,
         };
         if (!takes_null) for (args) |arg| if (arg == .null_value) return;
         switch (self.func) {
@@ -116,14 +121,6 @@ pub const Accumulator = struct {
                 self.elements.appendAssumeCapacity(try args[0].dupe(self.gpa));
             },
             .string_agg => return self.addText(args[0], args[1]),
-            .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg => {
-                var output: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &self.text);
-                defer self.text = output.toArrayList();
-                self.writeJson(&output.writer, args) catch |err| switch (err) {
-                    error.WriteFailed => return error.OutOfMemory,
-                    else => |other| return other,
-                };
-            },
             .var_pop, .var_samp, .variance, .stddev_pop, .stddev_samp, .stddev => {
                 self.points.add(0, try realOf(args[0]));
             },
@@ -142,6 +139,16 @@ pub const Accumulator = struct {
             => self.points.add(try realOf(args[0]), try realOf(args[1])),
             // `computeOrderedSet` and `AggregateOp` have these.
             .percentile_cont, .percentile_disc, .mode, .grouping => unreachable,
+            else => {
+                // SAFETY: the others make JSON documents.
+                const rules = self.func.jsonRules() orelse unreachable;
+                var output: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &self.text);
+                defer self.text = output.toArrayList();
+                self.writeJson(&output.writer, args, &rules) catch |err| switch (err) {
+                    error.WriteFailed => return error.OutOfMemory,
+                    else => |other| return other,
+                };
+            },
         }
         self.count += 1;
     }
@@ -169,29 +176,44 @@ pub const Accumulator = struct {
 
     /// The next element of an array, or the next member of an object.
     fn writeJson(
-        self: *const Accumulator,
+        self: *Accumulator,
         writer: *std.Io.Writer,
         args: []const Value,
+        rules: *const AggFunc.JsonRules,
     ) (std.Io.Writer.Error || json_function.Error)!void {
-        if (args.len == 2) {
-            if (args[0] == .null_value and self.func == .jsonb_object_agg) {
-                return json_function.refuse("field name must not be null", .{});
+        const start: []const u8 = if (rules.is_object) "{ " else "[";
+        if (self.count == 0) try writer.writeAll(start);
+        if (rules.is_object and args[0] == .null_value) {
+            if (!rules.is_binary) return json_function.noKey();
+            return json_function.refuse("field name must not be null", .{});
+        }
+        const is_left_out = rules.is_strict and args[args.len - 1] == .null_value;
+        if (is_left_out and !rules.has_unique_keys) return;
+        const is_first = writer.end == start.len;
+        if (rules.is_object) {
+            if (rules.has_unique_keys) {
+                if (self.keys == null) {
+                    const keys = try self.gpa.create(json_function.Keys);
+                    keys.* = .{};
+                    self.keys = keys;
+                }
+                try self.keys.?.add(self.gpa, args[0], rules.is_binary);
+                if (is_left_out) return;
             }
-            try writer.writeAll(if (self.count == 0) "{ " else ", ");
+            if (!is_first) try writer.writeAll(", ");
             return json_function.writeMember(self.gpa, writer, args[0], args[1]);
         }
-        try writer.writeAll(if (self.count == 0) "[" else ", ");
+        if (!is_first) try writer.writeAll(", ");
         // As in PostgreSQL, what has parts gets a line of its own.
         const has_parts = args[0] == .array or args[0] == .record;
-        if (self.count > 0 and has_parts) try writer.writeAll("\n ");
+        if (!is_first and has_parts) try writer.writeAll("\n ");
         return json_function.writeValue(self.gpa, writer, args[0]);
     }
 
-    fn jsonResult(self: *const Accumulator) Error!Value {
-        const is_object = self.func == .json_object_agg or self.func == .jsonb_object_agg;
-        const end = if (is_object) " }" else "]";
+    fn jsonResult(self: *const Accumulator, rules: *const AggFunc.JsonRules) Error!Value {
+        const end = if (rules.is_object) " }" else "]";
         const text = try std.mem.concat(self.gpa, u8, &.{ self.text.items, end });
-        if (self.func == .json_agg or self.func == .json_object_agg) return .{ .json = text };
+        if (!rules.is_binary) return .{ .json = text };
         defer self.gpa.free(text);
         return .{ .jsonb = try json.normalized(self.gpa, text) };
     }
@@ -218,8 +240,12 @@ pub const Accumulator = struct {
             .bit_and, .bit_or, .bit_xor => .{ .integer = self.bits.? },
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),
             .string_agg => .{ .text = try self.gpa.dupe(u8, self.text.items) },
-            .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg => try self.jsonResult(),
-            else => if (self.points.result(func)) |real| .{ .real = real } else .null_value,
+            else => if (func.jsonRules()) |*rules|
+                try self.jsonResult(rules)
+            else if (self.points.result(func)) |real|
+                .{ .real = real }
+            else
+                .null_value,
         };
     }
 };

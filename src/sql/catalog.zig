@@ -270,8 +270,8 @@ pub const TypeModifier = struct {
     /// For a text, 0 is a TEXT, and the others are below. A `real` is a DOUBLE PRECISION under
     /// another name.
     precision: u8 = 0,
-    /// For an array of INTEGERs, `vector` or 0.
-    scale: u8 = 0,
+    /// For an array of INTEGERs, `vector` or 0. For a NUMERIC less than 0 if it has only hundreds.
+    scale: i8 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
     enumeration: ?*const Enumeration = null,
@@ -346,7 +346,7 @@ pub const TypeModifier = struct {
         var bytes: [size]u8 = undefined;
         std.mem.writeInt(u32, bytes[0..4], modifier.length, .little);
         bytes[4] = modifier.precision;
-        bytes[5] = modifier.scale;
+        bytes[5] = @bitCast(modifier.scale);
         bytes[6] = @backingInt(modifier.element);
         return bytes;
     }
@@ -359,7 +359,7 @@ pub const TypeModifier = struct {
             .length = length,
             // Silica 2.0 had one text with a length, and no name for it.
             .precision = if (length > 0 and bytes[4] == 0) varchar else bytes[4],
-            .scale = bytes[5],
+            .scale = @bitCast(bytes[5]),
             .element = std.enums.fromInt(ColumnType, bytes[6]) orelse
                 return error.InvalidSchemaData,
         };
@@ -3238,7 +3238,7 @@ test "ConstraintFlags from AST constraints" {
 
     const flags2 = constraintFlagsFromAst(&.{
         .{ .rule = .not_null },
-        .{ .rule = .unique },
+        .{ .rule = .{ .unique = .{} } },
     });
     try std.testing.expectEqual(ConstraintFlags{ .not_null = true }, flags2);
 }
@@ -3988,7 +3988,7 @@ test "Catalog createTableFromAst" {
                 .name = "email",
                 .data_type = .type_varchar,
                 .constraints = &.{
-                    .{ .rule = .unique },
+                    .{ .rule = .{ .unique = .{} } },
                 },
             },
         },

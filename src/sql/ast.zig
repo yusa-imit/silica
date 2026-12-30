@@ -98,7 +98,7 @@ pub const TypeModifier = struct {
     element: ?DataType = null,
     length: u32 = 0,
     precision: u8 = 0,
-    scale: u8 = 0,
+    scale: i8 = 0,
     /// Null in a statement that the parser has read without a catalog.
     enumeration: ?*const Enumeration = null,
     /// The domain that is named. The rest is the type of its values.
@@ -166,6 +166,8 @@ pub const References = struct {
     columns: []const []const u8 = &.{},
     on_delete: ForeignKeyAction = .no_action,
     on_update: ForeignKeyAction = .no_action,
+    /// The columns that `ON DELETE SET NULL (column)` changes. Empty for all of the key.
+    cleared_columns: []const []const u8 = &.{},
 };
 
 /// What becomes of the rows that name a row when it goes or gets another key. The numbers are in
@@ -409,7 +411,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
             null
         else
             call.written orelse schema.ownName(call.name),
-        .window_function => |call| call.name,
+        .window_function => |call| call.written orelse call.name,
         .ordered_set_agg => |call| call.name,
         .cast => |conversion| conversion.function orelse ownName(conversion.expr),
         .array_subscript => |subscript| ownName(subscript.array),
@@ -469,6 +471,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
 pub const WindowFunctionExpr = struct {
     /// Function name (e.g., "row_number", "rank", "sum")
     name: []const u8,
+    /// The name in the statement, if it is not `name` that does what it says.
+    written: ?[]const u8 = null,
+    /// As in a call without OVER.
+    is_open_json: bool = false,
     /// Function arguments (empty for ROW_NUMBER, RANK, etc.)
     args: []const *const Expr = &.{},
     /// DISTINCT in function args (e.g., COUNT(DISTINCT x) OVER ...)
@@ -532,6 +538,8 @@ pub const Expr = union(enum) {
         is_set: bool = false,
         /// The name in the statement, if it is not `name` that does what it says.
         written: ?[]const u8 = null,
+        /// The function gives a JSONB if one of its arguments is one. See `json_constructor.zig`.
+        is_open_json: bool = false,
         /// The type of the row that a function of `json_fields.zig` makes.
         row_type: ?*const Composite = null,
         overload: Overload = .only,
@@ -566,6 +574,7 @@ pub const Expr = union(enum) {
         expr: *const Expr,
         negated: bool = false,
         json_type: JsonTypeCheck = .value,
+        has_unique_keys: bool = false,
     },
     /// expr LIKE pattern
     like: struct {

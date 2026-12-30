@@ -131,6 +131,21 @@ CREATE POLICY own ON posts TO reader, "Ann B" USING (author = 1);
 CREATE POLICY good ON posts AS RESTRICTIVE FOR UPDATE USING (id IN (SELECT u.id FROM users u)) WITH CHECK (is_short(body));
 ALTER TABLE posts ENABLE ROW LEVEL SECURITY;
 
+-- What PostgreSQL has since version 15 and 16.
+CREATE TABLE tenant_users (tenant integer, id integer DEFAULT 0, nick text, note text, PRIMARY KEY (tenant, id) INCLUDE (nick),
+    UNIQUE NULLS NOT DISTINCT (nick, note));
+CREATE UNIQUE INDEX one_note ON tenant_users (note) INCLUDE (nick) NULLS NOT DISTINCT WHERE id > 0;
+CREATE TABLE tenant_posts (tenant integer NOT NULL, author integer DEFAULT 0, editor integer, rounded numeric(5, -2), tiny numeric(2, 4),
+    FOREIGN KEY (tenant, author) REFERENCES tenant_users ON DELETE SET DEFAULT (author),
+    CONSTRAINT edits FOREIGN KEY (tenant, editor) REFERENCES tenant_users (tenant, id) ON UPDATE CASCADE ON DELETE SET NULL (editor));
+CREATE VIEW own_posts WITH (security_invoker = true) AS SELECT id, body FROM posts;
+CREATE VIEW barrier WITH (security_barrier, check_option = local) AS SELECT * FROM tenant_users WHERE id > 0;
+CREATE VIEW as_json AS SELECT tenant, JSON_OBJECT('id': id, 'nick' VALUE nick ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb) AS doc,
+    JSON_ARRAY(id, nick NULL ON NULL) AS list, note IS JSON OBJECT AS is_doc FROM tenant_users;
+CREATE VIEW all_json AS SELECT JSON_ARRAYAGG(nick ORDER BY id) AS nicks, JSON_OBJECTAGG(id: note ABSENT ON NULL) AS notes FROM tenant_users;
+INSERT INTO tenant_users VALUES (1, 0, 'x', NULL), (1, 1, NULL, '{}');
+INSERT INTO tenant_posts VALUES (1, 1, 1, 12345, 0.00126);
+
 -- Rows.
 INSERT INTO users (name, mail, tags, size, lucky) VALUES
     ('ann', 'Ann@x', '{a,"b c",NULL}', '(1,"It''s ok","{sad,""b\\""q""}")', 3), ('bob', NULL, NULL, NULL, NULL);

@@ -28,6 +28,7 @@ const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
+const json_constructor = @import("json_constructor.zig");
 const json_fields = @import("json_fields.zig");
 const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
@@ -366,6 +367,18 @@ pub const Parser = struct {
         return if (place < self.tokens.len) self.tokens[place] else last;
     }
 
+    /// What is wrong with a number. `0x` alone has no digits.
+    fn badNumber(near: []const u8) []const u8 {
+        const base = cast.baseOf(near);
+        const has_no_digits = near.len == 2 or (near.len == 3 and near[2] == '_');
+        if (base == null or !has_no_digits) return "trailing junk after numeric literal";
+        return switch (base.?) {
+            16 => "invalid hexadecimal integer",
+            8 => "invalid octal integer",
+            else => "invalid binary integer",
+        };
+    }
+
     pub fn match(self: *Parser, tt: TokenType) bool {
         if (self.check(tt)) {
             _ = self.advance();
@@ -460,7 +473,7 @@ pub const Parser = struct {
         else switch (near[0]) {
             '\'', 'e', 'E' => "quoted string without an end",
             '$' => if (last.token.len > 1) "quoted string without an end" else "syntax error",
-            '0'...'9', '.' => "trailing junk after numeric literal",
+            '0'...'9', '.' => badNumber(near),
             '"' => "quoted name without an end",
             '/' => "comment without an end",
             else => "syntax error",
@@ -1265,7 +1278,7 @@ pub const Parser = struct {
     }
 
     /// The items behind ORDER BY: `x DESC NULLS LAST, y`.
-    fn parseOrderByItems(self: *Parser) Error![]const ast.OrderByItem {
+    pub fn parseOrderByItems(self: *Parser) Error![]const ast.OrderByItem {
         const a = self.alloc();
         var items = std.ArrayListUnmanaged(ast.OrderByItem).empty;
         while (true) {
@@ -3621,7 +3634,7 @@ pub const Parser = struct {
         return try self.parseTypeName() orelse self.noType("expected a type");
     }
 
-    fn noType(self: *Parser, expected: []const u8) Error {
+    pub fn noType(self: *Parser, expected: []const u8) Error {
         const token = self.peek();
         if (token.type != .identifier and token.type != .quoted_identifier) {
             try self.addError(token, expected);
@@ -3860,7 +3873,11 @@ pub const Parser = struct {
         return std.fmt.allocPrint(self.alloc(), "{s} {s}", .{ number, unit });
     }
 
-    fn castTo(self: *Parser, expr: *const ast.Expr, target: ast.TypeName) Error!*const ast.Expr {
+    pub fn castTo(
+        self: *Parser,
+        expr: *const ast.Expr,
+        target: ast.TypeName,
+    ) Error!*const ast.Expr {
         return self.arena.create(ast.Expr, .{ .cast = .{
             .expr = expr,
             .target_type = target.data_type,
@@ -3900,6 +3917,9 @@ pub const Parser = struct {
     fn parseTypeModifier(self: *Parser, data_type: ast.DataType) Error!ast.TypeModifier {
         const start = self.advance();
         std.debug.assert(start.type == .left_paren);
+        if (data_type == .type_numeric or data_type == .type_decimal) {
+            return self.parseDecimalPlaces(start);
+        }
         const first = try self.parseTypeNumber();
         const second = if (self.match(.comma)) try self.parseTypeNumber() else null;
         _ = try self.expect(.right_paren);
@@ -3914,25 +3934,42 @@ pub const Parser = struct {
                 }
                 try self.addError(start, "expected one number, the length");
             },
-            .type_numeric, .type_decimal => {
-                const scale = second orelse 0;
-                const is_valid = first >= 1 and first <= cast.numeric_digits_max and scale <= first;
-                if (is_valid) return .{ .precision = @intCast(first), .scale = @intCast(scale) };
-                try self.addError(
-                    start,
-                    "expected NUMERIC(precision, scale) with a precision of 1 to 38 and a scale " ++
-                        "that is not greater",
-                );
-            },
             .type_time, .type_timestamp, .type_timestamptz, .type_interval => {
-                // PostgreSQL also takes more digits than there are.
-                const digits: u8 = @intCast(@min(first, cast.second_digits_max));
-                if (second == null) return .{ .precision = 2 + digits, .scale = digits };
+                if (second == null) return ofSeconds(first);
                 try self.addError(start, "expected the number of digits of the seconds");
             },
             else => try self.addError(start, "this type has no length or precision"),
         }
         return error.ParseFailed;
+    }
+
+    /// The rest of `NUMERIC(precision, scale)`.
+    fn parseDecimalPlaces(self: *Parser, start: Token) Error!ast.TypeModifier {
+        const precision = try self.parseTypeNumber();
+        const has_scale = self.match(.comma);
+        const is_negative = has_scale and self.match(.minus);
+        const digits: i64 = if (has_scale) try self.parseTypeNumber() else 0;
+        const scale = if (is_negative) -digits else digits;
+        _ = try self.expect(.right_paren);
+        if (precision < 1 or precision > 1000) {
+            const text = "NUMERIC precision {d} must be between 1 and 1000";
+            return self.refuse(start, "22023", text, .{precision});
+        }
+        if (digits > 1000) {
+            const text = "NUMERIC scale {d} must be between -1000 and 1000";
+            return self.refuse(start, "22023", text, .{scale});
+        }
+        if (@max(precision, digits) > cast.numeric_digits_max) {
+            const text = "a NUMERIC has at most 38 digits, and not {d}";
+            return self.refuse(start, "0A000", text, .{@max(precision, digits)});
+        }
+        return .{ .precision = @intCast(precision), .scale = @intCast(scale) };
+    }
+
+    /// `TIME(digits)` and its like. As in PostgreSQL, there can be more digits than a second has.
+    fn ofSeconds(digits: u32) ast.TypeModifier {
+        const kept: u8 = @intCast(@min(digits, cast.second_digits_max));
+        return .{ .precision = 2 + kept, .scale = @intCast(kept) };
     }
 
     /// What PostgreSQL allows for `VARCHAR(length)` and `CHAR(length)`.
@@ -3952,7 +3989,7 @@ pub const Parser = struct {
 
     pub fn parseTypeNumber(self: *Parser) Error!u32 {
         const token = try self.expect(.integer_literal);
-        return std.fmt.parseInt(u32, self.lexeme(token), 10) catch {
+        return cast.parseWhole(u32, self.lexeme(token)) catch {
             try self.addError(token, "number out of range");
             return error.ParseFailed;
         };
@@ -4045,9 +4082,21 @@ pub const Parser = struct {
             if (!has_on_delete and self.match(.kw_delete)) {
                 has_on_delete = true;
                 references.on_delete = try self.parseForeignKeyAction();
+                const clears =
+                    references.on_delete == .set_null or references.on_delete == .set_default;
+                if (clears) references.cleared_columns = try self.parseColumnNames() orelse &.{};
             } else if (!has_on_update and self.match(.kw_update)) {
                 has_on_update = true;
                 references.on_update = try self.parseForeignKeyAction();
+                const what: []const u8 = switch (references.on_update) {
+                    .set_null => "SET NULL",
+                    .set_default => "SET DEFAULT",
+                    else => continue,
+                };
+                if (self.check(.left_paren)) {
+                    const text = "a column list with {s} is only supported for ON DELETE actions";
+                    return self.refuse(self.peek(), not_supported, text, .{what});
+                }
             } else {
                 try self.addError(self.peek(), "expected DELETE or UPDATE after ON");
                 return error.ParseFailed;
@@ -4888,7 +4937,7 @@ pub const Parser = struct {
         const number = try self.expect(.integer_literal);
         const sign = if (is_negative) "-" else "";
         const digits = try std.mem.concat(self.alloc(), u8, &.{ sign, self.lexeme(number) });
-        return std.fmt.parseInt(i64, digits, 10) catch {
+        return cast.parseWhole(i64, digits) catch {
             const text = "value \"{s}\" is out of range for type bigint";
             return self.refuse(token, "22003", text, .{digits});
         };
@@ -6979,6 +7028,7 @@ pub const Parser = struct {
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
                 .range_operator => range_function.functionOf(self.lexeme(self.peek())),
                 .path_exists => json_path_function.exists_operator,
+                .begins_with => "starts_with",
                 else => null,
             };
             if (function) |name| {
@@ -7109,10 +7159,14 @@ pub const Parser = struct {
 
     /// A number is an INTEGER or a NUMERIC. One that is too large or too small for these, such as
     /// `1e300`, is a REAL if that keeps all of its digits.
-    fn numberLiteral(text: []const u8) ast.Expr {
-        if (std.fmt.parseInt(i64, text, 10)) |integer| {
+    fn numberLiteral(self: *Parser, written: []const u8) Error!ast.Expr {
+        if (cast.parseWhole(i64, written)) |integer| {
             return .{ .integer_literal = integer };
         } else |_| {}
+        const text = if (cast.parseWhole(i128, written)) |integer|
+            try std.fmt.allocPrint(self.alloc(), "{d}", .{integer})
+        else |_|
+            try self.withoutGaps(written);
         // If it is no NUMERIC either, the statement fails when it reads the literal.
         const decimal: ast.Expr = .{ .numeric_literal = text };
         if (cast.parseNumeric(text)) |_| return decimal else |_| {}
@@ -7166,7 +7220,7 @@ pub const Parser = struct {
         switch (t.type) {
             .integer_literal, .float_literal => {
                 _ = self.advance();
-                const literal = numberLiteral(try self.withoutGaps(self.lexeme(t)));
+                const literal = try self.numberLiteral(self.lexeme(t));
                 return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
             },
             .string_literal => {
@@ -7458,6 +7512,7 @@ pub const Parser = struct {
             .{ .name = "current_role", .function = "current_role" },
             .{ .name = "current_user", .function = "current_user" },
             .{ .name = "session_user", .function = "session_user" },
+            .{ .name = "system_user", .function = "system_user" },
             .{ .name = "current_schema", .function = "current_schema" },
             .{ .name = "current_catalog", .function = "current_catalog" },
         };
@@ -7485,7 +7540,7 @@ pub const Parser = struct {
         name: []const u8,
         data_type: ast.DataType,
     ) Error!*const ast.Expr {
-        const digits: u8 = @intCast(@min(try self.parseTypeNumber(), cast.second_digits_max));
+        const digits = try self.parseTypeNumber();
         _ = try self.expect(.right_paren);
         const call = try self.arena.create(ast.Expr, .{ .function_call = .{
             .name = functionWithoutParens(name).?,
@@ -7494,7 +7549,7 @@ pub const Parser = struct {
         return self.arena.create(ast.Expr, .{ .cast = .{
             .expr = call,
             .target_type = data_type,
-            .modifier = .{ .precision = 2 + digits, .scale = digits },
+            .modifier = ofSeconds(digits),
         } });
     }
 
@@ -7511,6 +7566,12 @@ pub const Parser = struct {
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
         const start = self.peek();
+        // Not a name but words of the language, so no schema has them.
+        if (json_constructor.Constructor.find(self.lexeme(start))) |constructor| {
+            _ = self.advance();
+            _ = try self.expect(.left_paren);
+            return json_constructor.parse(self, start, constructor);
+        }
         const name = try self.expectCalled();
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
@@ -7752,7 +7813,7 @@ pub const Parser = struct {
     }
 
     /// `FILTER (WHERE condition)` after a call of an aggregate, if it is there.
-    fn parseFilter(self: *Parser) Error!?*const ast.Expr {
+    pub fn parseFilter(self: *Parser) Error!?*const ast.Expr {
         if (!self.match(.kw_filter)) return null;
         _ = try self.expect(.left_paren);
         _ = try self.expect(.kw_where);
@@ -7837,7 +7898,7 @@ pub const Parser = struct {
     }
 
     /// Parse OVER (...) or OVER window_name after a function call.
-    fn parseWindowSpec(
+    pub fn parseWindowSpec(
         self: *Parser,
         base: ast.WindowFunctionExpr,
     ) Error!ast.WindowFunctionExpr {
@@ -8077,6 +8138,7 @@ pub const Parser = struct {
             const json_type = self.parseJsonTypeCheck();
             return self.arena.create(ast.Expr, .{ .is_json = .{
                 .expr = left,
+                .has_unique_keys = try json_constructor.parseUniqueKeys(self) orelse false,
                 .negated = negated,
                 .json_type = json_type,
             } }) catch return error.OutOfMemory;
@@ -8343,7 +8405,7 @@ pub const Parser = struct {
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
             .trigram_operator, .network_operator => precedence.other,
-            .range_operator, .path_exists => precedence.other,
+            .range_operator, .path_exists, .begins_with => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))
                 precedence.zone
@@ -8787,14 +8849,12 @@ test "parse CREATE INDEX with empty INCLUDE should fail" {
     try std.testing.expectError(error.ParseFailed, r);
 }
 
-test "parse CREATE INDEX with duplicate column in INCLUDE should fail" {
-    const r = testParseWithArena("CREATE INDEX idx_dup ON users (name) INCLUDE (name, email)");
-    try std.testing.expectError(error.ParseFailed, r);
-}
-
-test "parse CREATE INDEX with duplicate across index and INCLUDE should fail" {
-    const r = testParseWithArena("CREATE INDEX idx_dup ON users (name, email) INCLUDE (email)");
-    try std.testing.expectError(error.ParseFailed, r);
+test "a column of an index can stand in INCLUDE too" {
+    var r = try testParseWithArena("CREATE INDEX idx_dup ON users (name) INCLUDE (name, email)");
+    defer r.deinit();
+    const create = r.stmt.create_index;
+    try std.testing.expectEqual(1, create.columns.len);
+    try std.testing.expectEqual(2, create.included_columns.len);
 }
 
 // ── CREATE INDEX CONCURRENTLY tests ───────────────────

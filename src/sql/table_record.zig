@@ -58,6 +58,9 @@ const ConstraintTag = enum(u8) {
 
 pub const ReadError = error{ OutOfMemory, InvalidSchemaData };
 
+/// In the number of an ON DELETE action: the columns that it changes come behind the actions.
+const cleared_mark: u8 = 0x80;
+
 // ── Writing ──
 
 pub const WriteError = error{ OutOfMemory, DefinitionTooLarge };
@@ -104,8 +107,10 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
             try writeNames(out, key.columns);
             try writeText(out, key.parent);
             try writeNames(out, key.parent_columns);
-            try out.writeByte(@backingInt(key.on_delete));
+            const has_columns = key.cleared_columns.len > 0;
+            try out.writeByte(@backingInt(key.on_delete) | if (has_columns) cleared_mark else 0);
             try out.writeByte(@backingInt(key.on_update));
+            if (has_columns) try writeNames(out, key.cleared_columns);
         },
     };
     try out.writeInt(u16, versioned_mark, .little);
@@ -416,12 +421,17 @@ const Record = struct {
         errdefer self.gpa.free(parent);
         const parent_columns = try self.names();
         errdefer self.freeNames(parent_columns);
+        const action = try self.in.takeByte();
+        const on_delete = std.enums.fromInt(ast.ForeignKeyAction, action & ~cleared_mark) orelse
+            return error.InvalidSchemaData;
+        const on_update = try self.takeEnum(ast.ForeignKeyAction);
         return .{
             .columns = columns,
             .parent = parent,
             .parent_columns = parent_columns,
-            .on_delete = try self.takeEnum(ast.ForeignKeyAction),
-            .on_update = try self.takeEnum(ast.ForeignKeyAction),
+            .on_delete = on_delete,
+            .on_update = on_update,
+            .cleared_columns = if (action & cleared_mark != 0) try self.names() else &.{},
         };
     }
 

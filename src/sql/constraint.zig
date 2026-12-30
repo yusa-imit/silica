@@ -93,18 +93,23 @@ pub const ForeignKey = struct {
     parent_columns: []const []const u8,
     on_delete: ast.ForeignKeyAction,
     on_update: ast.ForeignKeyAction,
+    /// The ones of `columns` that `on_delete` sets to NULL or to their defaults. Empty for all.
+    cleared_columns: []const []const u8 = &.{},
 
     fn dupe(self: *const ForeignKey, gpa: Allocator) Allocator.Error!ForeignKey {
         const columns = try dupeNames(gpa, self.columns);
         errdefer freeNames(gpa, columns);
         const parent = try gpa.dupe(u8, self.parent);
         errdefer gpa.free(parent);
+        const parent_columns = try dupeNames(gpa, self.parent_columns);
+        errdefer freeNames(gpa, parent_columns);
         return .{
             .columns = columns,
             .parent = parent,
-            .parent_columns = try dupeNames(gpa, self.parent_columns),
+            .parent_columns = parent_columns,
             .on_delete = self.on_delete,
             .on_update = self.on_update,
+            .cleared_columns = try dupeNames(gpa, self.cleared_columns),
         };
     }
 
@@ -112,6 +117,7 @@ pub const ForeignKey = struct {
         freeNames(gpa, self.columns);
         gpa.free(self.parent);
         freeNames(gpa, self.parent_columns);
+        freeNames(gpa, self.cleared_columns);
     }
 };
 

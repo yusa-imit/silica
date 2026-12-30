@@ -11,6 +11,7 @@ const cast = @import("cast.zig");
 const function_mod = @import("function.zig");
 const joining = @import("joining.zig");
 const network_function = @import("network_function.zig");
+const random_function = @import("random_function.zig");
 const range_function = @import("range_function.zig");
 const reason = @import("reason.zig");
 const search_function = @import("search_function.zig");
@@ -33,6 +34,8 @@ pub const functions = [_]Entry{
     .{ "array_prepend", withNull(&.{ .element, .array }, 2, prepend) },
     .{ "array_remove", withNull(&.{ .array, .element }, 2, remove) },
     .{ "array_replace", withNull(&.{ .array, .element, .element }, 3, replace) },
+    .{ "array_sample", strict(&.{ .array, .integer }, 2, random_function.sample) },
+    .{ "array_shuffle", strict(&.{.array}, 1, random_function.shuffle) },
     .{ "array_upper", strict(&.{ .array, .integer }, 2, length) },
     .{
         "arrayoverlap",

@@ -370,6 +370,7 @@ const Change = struct {
                         .columns = key.parent_columns,
                         .on_delete = key.on_delete,
                         .on_update = key.on_update,
+                        .cleared_columns = key.cleared_columns,
                     },
                 } },
             } });

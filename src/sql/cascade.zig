@@ -92,6 +92,8 @@ const Child = struct {
     /// What an action needs to write its rows. Null until there is one.
     delete: ?*Statement = null,
     update: ?*Statement = null,
+    /// The UPDATE of `ON DELETE SET NULL (column)`, which changes only a part of the key.
+    clear: ?*Statement = null,
 };
 
 const Statement = struct {
@@ -351,23 +353,24 @@ const Cascade = struct {
         const scratch = self.scratch.allocator();
         const key = try reference.keyOfParent(self.db, scratch, old) orelse return;
         const actions = &reference.key;
+        const places = if (change.new == null) reference.cleared_places else reference.places;
         switch (if (change.new == null) actions.on_delete else actions.on_update) {
             .no_action => try self.refuse(reference, key, old, .if_gone_at_the_end),
             .restrict => try self.refuse(reference, key, old, .always),
             .cascade => {
                 const rows = try self.allRowsWith(reference, key, old);
                 if (change.new) |new|
-                    try self.updateRows(child, rows, .{ .of_parent = new })
+                    try self.updateRows(child, rows, .{ .of_parent = new }, places)
                 else
                     try self.deleteRows(child, rows);
             },
             .set_null => {
                 const rows = try self.allRowsWith(reference, key, old);
-                try self.updateRows(child, rows, .null);
+                try self.updateRows(child, rows, .null, places);
             },
             .set_default => {
                 const rows = try self.allRowsWith(reference, key, old);
-                try self.updateRows(child, rows, .default);
+                try self.updateRows(child, rows, .default, places);
                 // The default can be the key that is gone.
                 try self.refuse(reference, key, old, .if_gone);
             },
@@ -418,16 +421,23 @@ const Cascade = struct {
     // ── Actions ──
 
     /// The statement that an action is. Row security does not hold it back, as in PostgreSQL.
-    fn begin(self: *Cascade, child: *Child, event: ast.TriggerEvent) EngineError!*Statement {
+    fn begin(
+        self: *Cascade,
+        child: *Child,
+        event: ast.TriggerEvent,
+        /// Those of the columns that an UPDATE changes.
+        places: []const u16,
+    ) EngineError!*Statement {
+        const is_part = places.len < child.reference.places.len;
         const cached = switch (event) {
             .delete => &child.delete,
-            .update => &child.update,
+            .update => if (is_part) &child.clear else &child.update,
             .insert, .truncate => unreachable, // No action is one of them.
         };
         const statement = cached.* orelse if (try self.tableOfKey(child)) |table|
-            try self.dividedStatement(child, table, event)
+            try self.dividedStatement(table, event, places)
         else
-            try self.newStatement(child, child.table, event);
+            try self.newStatement(child.table, event, places);
         cached.* = statement;
         const table = if (statement.divided) |*divided| divided.table else child.table;
         if (!table.has_begun.get(event)) {
@@ -448,17 +458,16 @@ const Cascade = struct {
     /// The other partitions share the statement.
     fn dividedStatement(
         self: *Cascade,
-        child: *const Child,
         table: *Table,
         event: ast.TriggerEvent,
+        places: []const u16,
     ) EngineError!*Statement {
-        const places = child.reference.places;
         for (self.statements.items) |statement| {
             const divided = &(statement.divided orelse continue);
             if (divided.table != table or divided.event != event) continue;
             if (std.mem.eql(u16, divided.places, places)) return statement;
         }
-        const statement = try self.newStatement(child, table, event);
+        const statement = try self.newStatement(table, event, places);
         const target = &statement.target;
         statement.divided = .{
             .table = table,
@@ -488,9 +497,9 @@ const Cascade = struct {
 
     fn newStatement(
         self: *Cascade,
-        child: *const Child,
         target: *Table,
         event: ast.TriggerEvent,
+        places: []const u16,
     ) EngineError!*Statement {
         const gpa = self.arena.allocator();
         const table = &target.info;
@@ -503,14 +512,14 @@ const Cascade = struct {
         });
         self.statements.appendAssumeCapacity(statement);
         statement.target.row_policies = &.{};
-        const events = eventsOf(try self.namesOf(table, child.reference.places), event);
+        const events = eventsOf(try self.namesOf(table, places), event);
         statement.triggers = try .load(self.db, self.arena, &statement.target, events);
         return statement;
     }
 
     fn deleteRows(self: *Cascade, child: *Child, rows: []const StoredEntry) EngineError!void {
         const db = self.db;
-        const statement = try self.begin(child, .delete);
+        const statement = try self.begin(child, .delete, child.reference.places);
         if (statement.divided) |*divided| {
             const leaf = try divided.writer.leaves.?.leafNamed(child.table.info.name);
             for (rows) |row| _ = try leaf.writer.delete(row);
@@ -545,13 +554,13 @@ const Cascade = struct {
         child: *Child,
         rows: []const StoredEntry,
         new_key: NewKey,
+        places: []const u16,
     ) EngineError!void {
         const db = self.db;
         const gpa = self.arena.allocator();
-        const statement = try self.begin(child, .update);
+        const statement = try self.begin(child, .update, places);
         const triggers = &statement.triggers;
-        const places = child.reference.places;
-        const assignments = try self.assignmentsOf(&child.reference, new_key);
+        const assignments = try self.assignmentsOf(&child.reference, new_key, places.len);
         // The assignments read no column.
         const no_columns: executor.Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
         if (statement.divided) |*divided| {
@@ -573,9 +582,10 @@ const Cascade = struct {
         self: *Cascade,
         reference: *const Reference,
         new_key: NewKey,
+        count: usize,
     ) Allocator.Error![]const PlanNode.ProjectColumn {
         const gpa = self.arena.allocator();
-        const assignments = try gpa.alloc(PlanNode.ProjectColumn, reference.places.len);
+        const assignments = try gpa.alloc(PlanNode.ProjectColumn, count);
         for (assignments, 0..) |*assignment, i| {
             const expr = try gpa.create(ast.Expr);
             expr.* = switch (new_key) {
