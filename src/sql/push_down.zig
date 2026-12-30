@@ -216,6 +216,14 @@ const Product = struct {
     }
 };
 
+/// Whether an expression has a value for every row, so that it can be decided earlier than the
+/// conditions around it.
+pub fn isSafe(expr: *const Expr) bool {
+    const reader: Reader = .{ .arena = .failing, .columns = &.{} };
+    var inputs: BitSet = .{}; // Without columns, nothing sets a bit.
+    return reader.add(&inputs, expr);
+}
+
 /// Finds out which of several inputs an expression reads.
 const Reader = struct {
     arena: Allocator,
@@ -269,6 +277,7 @@ const Reader = struct {
                 return isConstant(cast.expr) or is_safe and self.add(inputs, cast.expr);
             },
             .function_call => |call| {
+                if (isConstant(expr)) return true;
                 return safe_functions.has(call.name) and self.addAll(inputs, call.args);
             },
             .unary_op => |unary| return switch (unary.op) {
@@ -277,20 +286,15 @@ const Reader = struct {
                 .bitwise_not => false,
             },
             .binary_op => |binary| {
-                const is_safe = switch (binary.op) {
-                    .equal,
-                    .not_equal,
-                    .less_than,
-                    .greater_than,
-                    .less_than_or_equal,
-                    .greater_than_or_equal,
-                    .@"and",
-                    .@"or",
-                    => true,
-                    else => false,
-                };
-                return is_safe and self.addAll(inputs, &.{ binary.left, binary.right });
+                const is_safe = isComparison(binary.op) or
+                    binary.op == .@"and" or binary.op == .@"or";
+                if (!is_safe) return isConstant(expr);
+                return self.addAll(inputs, &.{ binary.left, binary.right });
             },
+            inline .any, .all => |list| {
+                return isComparison(list.op) and self.addAll(inputs, &.{ list.expr, list.array });
+            },
+            .array_constructor => |items| return self.addAll(inputs, items),
             .between => |b| return self.addAll(inputs, &.{ b.expr, b.low, b.high }),
             .in_list => |in| return self.add(inputs, in.expr) and self.addAll(inputs, in.list),
             .is_null => |is| return self.add(inputs, is.expr),
@@ -329,7 +333,33 @@ const safe_functions = std.StaticStringMap(void).initComptime(.{
     .{"rtrim"}, .{"md5"},   .{"length"}, .{"concat"}, .{"coalesce"},
 });
 
-fn isConstant(expr: *const Expr) bool {
+/// Functions that have the same result for all rows of a statement if their arguments do.
+const steady_functions = std.StaticStringMapWithEql(
+    void,
+    std.static_string_map.eqlAsciiIgnoreCase,
+).initComptime(.{
+    .{"now"},              .{"current_timestamp"}, .{"localtimestamp"}, .{"transaction_timestamp"},
+    .{"current_date"},     .{"current_time"},      .{"localtime"},      .{"statement_timestamp"},
+    .{"date_trunc"},       .{"make_interval"},     .{"make_date"},      .{"current_setting"},
+    .{"current_user"},     .{"session_user"},      .{"current_schema"}, .{"to_timestamp"},
+    .{"make_timestamptz"}, .{"timezone"},
+});
+
+fn isComparison(op: ast.BinaryOp) bool {
+    return switch (op) {
+        .equal,
+        .not_equal,
+        .less_than,
+        .greater_than,
+        .less_than_or_equal,
+        .greater_than_or_equal,
+        => true,
+        else => false,
+    };
+}
+
+/// Whether an expression is the same for all rows. If it has no value, that is an error for each.
+pub fn isConstant(expr: *const Expr) bool {
     return switch (rewrite.bare(expr).*) {
         .integer_literal,
         .float_literal,
@@ -339,6 +369,13 @@ fn isConstant(expr: *const Expr) bool {
         .null_literal,
         .bind_parameter,
         => true,
+        .cast => |cast| isConstant(cast.expr),
+        .unary_op => |unary| isConstant(unary.operand),
+        .binary_op => |binary| isConstant(binary.left) and isConstant(binary.right),
+        .is_null => |is| isConstant(is.expr),
+        .function_call => |call| for (call.args) |arg| {
+            if (!isConstant(arg)) break false;
+        } else steady_functions.has(call.name),
         else => false,
     };
 }
@@ -351,7 +388,7 @@ fn isPlainPattern(expr: *const Expr) bool {
 }
 
 /// The expressions that all have to be true for `condition` to be true, in their order.
-fn splitParts(gpa: Allocator, condition: *const Expr, parts: *Parts) Allocator.Error!void {
+pub fn splitParts(gpa: Allocator, condition: *const Expr, parts: *Parts) Allocator.Error!void {
     // A list of thousands of parts is a tree that is as deep on its left side.
     var last: Parts = .empty;
     var next = rewrite.bare(condition);
@@ -368,7 +405,7 @@ fn splitParts(gpa: Allocator, condition: *const Expr, parts: *Parts) Allocator.E
     }
 }
 
-fn filter(
+pub fn filter(
     arena: *ast.AstArena,
     node: *const PlanNode,
     parts: []const *const Expr,

@@ -535,17 +535,18 @@ const Change = struct {
 
 /// Whether the one who runs a plan may read the tables in it.
 pub fn checkPlan(db: *Database, plan: *const planner.LogicalPlan) EngineError!void {
-    const asker = try Asker.of(db) orelse return;
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
-    const scans: Scans = .{ .db = db, .arena = arena.allocator(), .asker = &asker };
+    const asker = try Asker.of(db);
+    const scans: Scans = .{ .db = db, .arena = arena.allocator(), .asker = asker };
     try scans.checkAll(plan);
 }
 
 const Scans = struct {
     db: *Database,
     arena: Allocator,
-    asker: *const Asker,
+    /// Null for one who may do everything.
+    asker: ?Asker,
 
     fn checkAll(self: *const Scans, plan: *const planner.LogicalPlan) EngineError!void {
         try self.checkQueries(plan.ctes);
@@ -570,6 +571,19 @@ const Scans = struct {
                 try self.check(both.left);
                 try self.check(both.right);
             },
+            .subquery_scan => |*query| {
+                const view = query.view orelse {
+                    try self.checkQueries(query.ctes);
+                    return self.check(query.input);
+                };
+                try self.checkTable(view);
+                const reader = try self.db.enterView(view);
+                defer self.db.leaveView(reader);
+                const inside: Scans =
+                    .{ .db = self.db, .arena = self.arena, .asker = try Asker.of(self.db) };
+                try inside.checkQueries(query.ctes);
+                try inside.check(query.input);
+            },
             .table_function_scan, .values_table_scan, .values, .empty => {},
             inline else => |*own| try self.check(own.input),
         }
@@ -577,9 +591,10 @@ const Scans = struct {
 
     fn checkTable(self: *const Scans, table: []const u8) EngineError!void {
         const db = self.db;
-        if (db.access.isApproved(self.asker.name, table)) return;
+        const asker = if (self.asker) |*own| own else return;
+        if (db.access.isApproved(asker.name, table)) return;
         const place: Place = .{ .kind = .table, .name = table };
         if (try relation.kindOf(db, table) == null) return checkSystem(db, table);
-        if (!try self.asker.has(db, self.arena, &place, .select)) return denied(db, &place);
+        if (!try asker.has(db, self.arena, &place, .select)) return denied(db, &place);
     }
 };

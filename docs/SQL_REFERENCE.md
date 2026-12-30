@@ -1117,8 +1117,12 @@ WITH [RECURSIVE] cte_name [(column, ...)] AS [[NOT] MATERIALIZED] (
 ```
 
 All queries that come after it can read it, also those in an expression. Its rows are made once, as far
-as something reads them, and kept until the statement ends. MATERIALIZED and NOT MATERIALIZED change
-nothing about that. A query in parentheses can have a WITH of its own, which only that query can read.
+as something reads them, and kept until the statement ends. If one place alone reads it, in a FROM, it is
+the same as a subquery there, as in PostgreSQL: nothing is kept, and a condition on it can use an index.
+With MATERIALIZED, the rows are kept in any case. With NOT MATERIALIZED, it is a subquery in each place that
+reads it. Neither changes anything for a query that reads itself or changes rows, that calls a function such
+as `random()` or one of your own, or that an expression reads. A query in parentheses can have a WITH of its
+own, which only that query can read.
 
 **Examples:**
 ```sql
@@ -2708,6 +2712,19 @@ table has few rows that fit: `users u JOIN posts p ON p.user_id = u.id WHERE u.i
 through an index on `user_id`. Each table of a LEFT JOIN can be that one, but the first. ORDER BY with a LIMIT
 reads the first table of a join in the order of its index.
 
+All of this also finds rows inside a view, a subquery in FROM and a [WITH query](#common-table-expressions-ctes) that is
+read once, for a condition, a join or an ORDER BY outside of it:
+
+- What the column stands for is what the index has: a column of the table, or `upper(name)` for an index of this
+  expression.
+- A condition goes into both sides of a UNION, and only into the first one of an EXCEPT.
+- If the query has GROUP BY, DISTINCT ON or a window function, the column is one of GROUP BY, of DISTINCT ON or of every
+  PARTITION BY: `WHERE user_id = 5` for a view with the number of posts of each user.
+- The query has no LIMIT, OFFSET or FOR UPDATE.
+
+The condition of a [policy](#row-level-security) finds rows too, together with that of the query. For `tenant_id =
+current_setting('app.tenant_id')::int`, make an index with `tenant_id` first.
+
 A query that needs only the indexed columns and the included ones reads the index and not the table. The name of
 an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
 as `users_email_idx`.
@@ -2825,6 +2842,8 @@ ALTER VIEW active_users RENAME COLUMN username TO login;
 - A column that a view reads cannot get another type, and `DROP COLUMN` needs `CASCADE`, which drops the view too.
 - `CREATE OR REPLACE VIEW` can add columns behind the others. It cannot take one away or change its name or type.
 - A trigger, a policy and the body of a function do not follow. A view with a trigger keeps its name.
+- A view keeps no rows. Reading it costs what its query costs with the conditions of both, see
+  [Indexes](#create-index-1).
 
 ### DROP VIEW
 

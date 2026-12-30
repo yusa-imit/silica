@@ -3974,6 +3974,8 @@ pub const FilterOp = struct {
     input: RowIterator,
     predicate: *const ast.Expr,
     catalog: ?*Catalog = null,
+    /// Whether the condition is true for no row, whatever is in it.
+    is_never: bool = false,
 
     pub fn init(
         io: Io,
@@ -3999,6 +4001,7 @@ pub const FilterOp = struct {
     }
 
     fn nextOf(self: *FilterOp, comptime read: fn (RowIterator) ExecError!?Row) ExecError!?Row {
+        if (self.is_never) return null;
         while (true) {
             var row = try read(self.input) orelse return null;
             errdefer row.deinit();

@@ -896,6 +896,8 @@ pub const CteDefinition = struct {
     column_names: []const []const u8 = &.{},
     /// Optional CYCLE clause for cycle detection in recursive CTEs
     cycle: ?CycleClause = null,
+    /// What AS [NOT] MATERIALIZED says, or null without it.
+    is_materialized: ?bool = null,
 
     pub const Body = union(enum) {
         select: *const SelectStmt,

@@ -157,15 +157,18 @@ fn addSearch(self: *Explanation, node: *Node, found: *const Way.Lookup) EngineEr
     const uses = try index_search.usesOf(found.condition, found.search);
     var texts: std.ArrayList([]const u8) = .empty;
     var rest: std.ArrayList(*const Expr) = .empty;
-    for (found.condition.parts, uses.parts) |part, is_used| {
-        if (is_used) {
-            try texts.append(arena, try self.searchText(part, node));
-        } else try rest.append(arena, part);
+    for (found.condition.parts, uses.parts) |part, column| {
+        if (column == null) try rest.append(arena, part);
+    }
+    for (0..found.search.index.columnCount()) |i| {
+        for (found.condition.parts, uses.parts) |part, column| {
+            if (column == i) try texts.append(arena, try self.searchText(part, node));
+        }
     }
     for (uses.listed) |listed| {
         try texts.append(arena, try listedText(self, listed, node.alias.?));
     }
-    node.rest = rest.items;
+    try splitRest(self.arena, node, found.condition, rest.items);
     if (texts.items.len == 0) return;
     const text = try Explanation.joined(arena, texts.items);
     try node.properties.append(arena, .{ .label = "Index Cond", .value = .{ .text = text } });
@@ -228,7 +231,28 @@ fn addParts(
     }
     const text = if (used.items.len == 0) "" else try self.conjunction(used.items, node);
     try node.properties.append(arena, .{ .label = label, .value = .{ .text = text } });
-    node.rest = rest.items;
+    try splitRest(self.arena, node, condition, rest.items);
+}
+
+/// The rules of the table are asked before the condition of the statement. `rest` has the parts of
+/// both that no index needs, in their order.
+fn splitRest(
+    arena: Allocator,
+    node: *Node,
+    condition: *const index_lookup.Condition,
+    rest: []const *const Expr,
+) Allocator.Error!void {
+    const rules = condition.ruleParts();
+    const start = for (rest, 0..) |part, i| {
+        if (std.mem.findScalar(*const Expr, rules, part) != null) break i;
+    } else rest.len;
+    node.rest = rest[0..start];
+    if (rules.len == 0) return;
+    // The condition does not live as long as the node.
+    var unnamer: index_lookup.Unnamer = .{ .arena = arena };
+    const kept = try arena.alloc(*const Expr, rest.len - start);
+    for (kept, rest[start..]) |*to, part| to.* = try unnamer.expr(part);
+    node.rule_rest = kept;
 }
 
 fn listedText(
@@ -265,7 +289,7 @@ fn nodeOf(
     };
 }
 
-/// The rows of a WITH query, or those of a system table or a view.
+/// The rows of a WITH query, or those of a system table.
 pub fn scanOther(
     self: *Explanation,
     rows: RowIterator,
@@ -275,8 +299,6 @@ pub fn scanOther(
     if (!self.isNew()) return self.again(rows, kind);
     const alias = try self.arena.dupe(u8, schema.ownName(scan.name()));
     var node = try nodeOf(self, kind, scan.table, alias);
-    if (kind == .subquery_scan) node.relation = alias;
-    const has_input = kind == .subquery_scan and self.top() != null;
     if (kind == .cte_scan) {
         var place = self.common.items.len;
         while (place > 0) {
@@ -289,7 +311,7 @@ pub fn scanOther(
             break;
         }
     }
-    return self.add(rows, @intFromBool(has_input), node);
+    return self.add(rows, 0, node);
 }
 
 /// The rows that a statement changes, and those that it has to look at. As
@@ -530,7 +552,10 @@ fn addProperties(
         .table_function_scan => |*function| try describeFunction(self, node, function),
         .values_table_scan => |values| node.estimate = .ofValues(values.rows),
         .values => |values| node.estimate = .ofValues(values.rows),
-        .subquery_scan => |scan| node.alias = try arena.dupe(u8, scan.alias),
+        .subquery_scan => |scan| {
+            const alias = if (scan.view == null) scan.alias else schema.ownName(scan.alias);
+            node.alias = try arena.dupe(u8, alias);
+        },
         .limit => |limit| node.estimate.rows = countOf(limit.limit_expr),
         .sort => |sort| {
             const keys = try arena.alloc([]const u8, sort.order_by.len);

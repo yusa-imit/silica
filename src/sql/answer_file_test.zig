@@ -603,3 +603,7 @@ test "DISTINCT in the call of an aggregate" {
 test "INSERT writes the rows of a query in batches" {
     try expectAnswers("insert_batch");
 }
+
+test "conditions go into views, queries in FROM and WITH" {
+    try expectAnswers("inner_query");
+}

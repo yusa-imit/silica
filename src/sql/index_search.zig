@@ -194,8 +194,8 @@ fn longerGroups(
 
 /// What a search takes from a condition.
 pub const Uses = struct {
-    /// Whether it needs each of `Condition.parts`.
-    parts: []const bool,
+    /// The first column of the index that needs each of `Condition.parts`, or null.
+    parts: []const ?usize,
     listed: []const Listed,
 
     /// A column that has to have what the other side of a join has.
@@ -204,8 +204,8 @@ pub const Uses = struct {
 
 pub fn usesOf(condition: *const Condition, search: *const Search) EngineError!Uses {
     const arena = condition.arena.allocator();
-    const used = try arena.alloc(bool, condition.parts.len);
-    @memset(used, false);
+    const used = try arena.alloc(?usize, condition.parts.len);
+    @memset(used, null);
     var listed: std.ArrayList(Uses.Listed) = .empty;
     const rule = try ruleOf(condition, search.index);
     defer if (rule) |opened| opened.release();
@@ -217,16 +217,13 @@ pub fn usesOf(condition: *const Condition, search: *const Search) EngineError!Us
         @min(search.listed_count + 1, search.index.columnCount());
     for (0..count) |i| {
         const indexed: Indexed = .of(condition, search.index, rule, i);
-        if (is_of_ranges) for (condition.parts, used) |part, *is_used| {
-            if (try findRange(condition, &indexed, part) != null) is_used.* = true;
-        };
-        for (condition.parts, used) |part, *is_used| {
+        for (condition.parts, used) |part, *column| {
+            if (column.* != null) continue;
             var limits: Limits = .{};
             try indexed.addLimits(condition, part, &limits);
-            if (!limits.isNone()) is_used.* = true;
-            if (indexed.place) |place| if (try condition.gives(part, place)) {
-                is_used.* = true;
-            };
+            const is_given = if (indexed.place) |place| try condition.gives(part, place) else false;
+            const has_range = is_of_ranges and try findRange(condition, &indexed, part) != null;
+            if (!limits.isNone() or is_given or has_range) column.* = i;
         }
         for (condition.listed) |*own| if (own.place == indexed.place) try listed.append(arena, .{
             .name = condition.table.columns[own.place].name,

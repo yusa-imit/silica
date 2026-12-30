@@ -874,10 +874,14 @@ const Shared = struct {
     ) error{ OutOfMemory, TypesDiffer, EnumsDiffer }!void {
         if (left.len != right.len) return; // The analyzer refuses it.
         const types = try self.arena.alloc(?ast.TypeName, both.len);
-        for (types, left, right, both) |*to, a, b, column| {
-            _ = try differs(a.type, column.type);
-            _ = try differs(b.type, column.type);
-            to.* = withoutLength(column.type).toAst();
+        for (types, left, right, both, 0..) |*to, a, b, column, i| {
+            const left_differs = try differs(a.type, column.type) or !isTyped(a.type);
+            const right_differs = try differs(b.type, column.type) or !isTyped(b.type);
+            // The query on the right can be a set operation of its own.
+            const rest = if (operation.right.set_operation) |next| self.sets.get(next) else null;
+            const rest_differs = rest != null and i < rest.?.len and rest.?[i] != null;
+            const is_same = !left_differs and !right_differs and !rest_differs;
+            to.* = if (is_same) null else withoutLength(column.type).toAst();
         }
         try self.sets.put(self.arena, operation, types);
     }

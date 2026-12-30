@@ -521,6 +521,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of
+  them: `SELECT * FROM active_users WHERE id = 5`, or a view with GROUP BY for one group. They read the whole table, and
+  a view kept all of its rows in memory. A WITH query that one place reads is a subquery now, and `MATERIALIZED` and
+  `NOT MATERIALIZED` have a meaning.
+- **Tables with policies use indexes** for the conditions of the policies: `tenant_id =
+  current_setting('app.tenant_id')::int` read all rows of all tenants. An UPDATE or a DELETE of a view uses them too.
+- A condition that no row can fulfil, such as `'invoice' = 'order'` for one side of a UNION, reads nothing.
+- A policy that asks its own table says so, with the SQLSTATE 42P17.
 - A join holds the side with fewer rows in memory. It was always the right side, so
   `countries JOIN visits ON visits.country_id = countries.id` with 100 countries and 2,000,000 visits took 770 MB, and
   15 MB written the other way round. It finds out by reading both sides in turn until one ends.

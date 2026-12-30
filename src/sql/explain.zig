@@ -133,6 +133,8 @@ pub const Node = struct {
     stages: std.ArrayList(*Stage) = .empty,
     /// What the condition on this node has beside the one that finds its rows. Null for all of it.
     rest: ?[]const *const Expr = null,
+    /// The same for the policies of the table.
+    rule_rest: ?[]const *const Expr = null,
     /// The part of the plan that is made again for each row of the first child.
     part: ?*Part = null,
     /// How a join finds the rows of one of its sides by their values. It can still read the whole
@@ -275,6 +277,9 @@ pub const Explanation = struct {
     /// Those that the last expressions had, and that the next node gets.
     mentioned: std.ArrayList(*SubPlan) = .empty,
     pending: std.ArrayList(Pending) = .empty,
+    /// What the policies ask of the rows of a scan. Each of their queries is one here, also if the
+    /// scan is made again.
+    policies: std.StringHashMapUnmanaged(*const Expr) = .empty,
     /// Whether operators are only made to see what they are.
     is_looking: bool = false,
 
@@ -417,7 +422,10 @@ pub const Explanation = struct {
         rows: RowIterator,
         condition: *const Expr,
     ) Allocator.Error!RowIterator {
-        if (self.top()) |node| try self.addFilters(node, &.{condition});
+        if (self.top()) |node| {
+            try self.addFilters(node, node.rule_rest orelse &.{condition});
+            if (node.rule_rest != null) node.rule_rest = &.{};
+        }
         return self.stage(rows, true);
     }
 
