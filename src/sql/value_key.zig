@@ -3,6 +3,8 @@
 //!
 //! The bytes of one value end by themselves, so that those of the next one can follow. That is how
 //! an index has rows by several columns, and how a query tells rows apart.
+//!
+//! The bytes of many types tell the value again (`Kind`). Those of the others only have its place.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,6 +13,7 @@ const assert = std.debug.assert;
 const executor = @import("executor.zig");
 const json = @import("json.zig");
 const letters = @import("../util/letters.zig");
+const Enumeration = @import("enumeration.zig").Enumeration;
 const Network = @import("network.zig").Network;
 const numeric = @import("numeric.zig");
 const Range = @import("range.zig").Range;
@@ -148,6 +151,161 @@ fn appendBytes(gpa: Allocator, key: *std.ArrayList(u8), bytes: []const u8) Alloc
     try key.appendSlice(gpa, &.{ 0, 0 });
 }
 
+// ── Reading ──
+
+/// What the bytes of the values of a column are, for those who read them.
+pub const Kind = union(enum) {
+    integer,
+    /// All values have as many digits behind the point as this.
+    numeric: u8,
+    boolean,
+    date,
+    time,
+    timestamp,
+    timestamptz,
+    uuid,
+    text,
+    blob,
+    @"enum": *const Enumeration,
+    /// Values that are equal without being the same, such as 1.5 and 1.50, have the same bytes.
+    unknown: Form,
+
+    /// How to find the end of a value.
+    pub const Form = union(enum) { length: u8, number, bytes };
+};
+
+pub const Part = struct {
+    /// NULL also for a value of an unknown kind.
+    value: Value,
+    /// How many bytes it has.
+    length: usize,
+};
+
+/// The value that `bytes` begin with. Null if they do not tell it: they end before it does, or it
+/// is none of `kind`. The value has parts of `bytes`, and `arena` has what else it needs.
+pub fn read(arena: Allocator, kind: Kind, bytes: []const u8) Allocator.Error!?Part {
+    if (bytes.len == 0) return null;
+    if (bytes[0] == @backingInt(Mark.null)) return .{ .value = .null_value, .length = 1 };
+    if (bytes[0] != @backingInt(Mark.value)) return null;
+    var part = try readValue(arena, kind, bytes[1..]) orelse return null;
+    part.length += 1;
+    return part;
+}
+
+fn readValue(arena: Allocator, kind: Kind, bytes: []const u8) Allocator.Error!?Part {
+    switch (kind) {
+        .integer, .numeric => {
+            const scale = if (kind == .numeric) kind.numeric else 0;
+            const length = numberLength(bytes) orelse return null;
+            const digits = digitsOf(bytes[0..length], scale) orelse return null;
+            const value: Value = if (kind == .numeric)
+                .{ .numeric = .{ .value = digits, .scale = scale } }
+            else
+                .{ .integer = std.math.cast(i64, digits) orelse return null };
+            return .{ .value = value, .length = length };
+        },
+        .boolean => {
+            if (bytes.len == 0) return null;
+            return .{ .value = .{ .boolean = bytes[0] != 0 }, .length = 1 };
+        },
+        .date => {
+            const days = readInteger(i32, bytes) orelse return null;
+            return .{ .value = .{ .date = days }, .length = 4 };
+        },
+        inline .time, .timestamp, .timestamptz => |_, tag| {
+            const micros = readInteger(i64, bytes) orelse return null;
+            return .{ .value = @unionInit(Value, @tagName(tag), micros), .length = 8 };
+        },
+        .uuid => {
+            if (bytes.len < 16) return null;
+            return .{ .value = .{ .uuid = bytes[0..16].* }, .length = 16 };
+        },
+        inline .text, .blob => |_, tag| {
+            const length = bytesLength(bytes) orelse return null;
+            const own = try unescaped(arena, bytes[0 .. length - 2]);
+            return .{ .value = @unionInit(Value, @tagName(tag), own), .length = length };
+        },
+        .@"enum" => |enumeration| {
+            if (bytes.len < 8) return null;
+            const place = std.mem.readInt(u64, bytes[0..8], .big);
+            const label = for (enumeration.labels) |label| {
+                if (label.place == place) break label;
+            } else return null;
+            return .{ .value = .{ .@"enum" = label }, .length = 8 };
+        },
+        .unknown => |form| {
+            const length: usize = switch (form) {
+                .length => |length| length,
+                .number => numberLength(bytes) orelse return null,
+                .bytes => bytesLength(bytes) orelse return null,
+            };
+            return if (length > bytes.len) null else .{ .value = .null_value, .length = length };
+        },
+    }
+}
+
+fn readInteger(Number: type, bytes: []const u8) ?Number {
+    const Bits = @Int(.unsigned, @typeInfo(Number).int.bits);
+    const size = @sizeOf(Bits);
+    if (bytes.len < size) return null;
+    const flipped = std.mem.readInt(Bits, bytes[0..size], .big);
+    return @bitCast(flipped ^ (@as(Bits, 1) << (@bitSizeOf(Bits) - 1)));
+}
+
+/// The length of what `appendNumber` has written.
+fn numberLength(bytes: []const u8) ?usize {
+    if (bytes.len == 0) return null;
+    if (bytes[0] == 1) return 1;
+    const end: u8 = if (bytes[0] == 0) 0xff else 0;
+    const place = std.mem.findScalarPos(u8, bytes, 2, end) orelse return null;
+    return place + 1;
+}
+
+/// The number times ten to the power of `scale`. Null if this is no whole number, or too large.
+fn digitsOf(bytes: []const u8, scale: u8) ?i128 {
+    if (bytes[0] == 1) return 0;
+    const is_negative = bytes[0] == 0;
+    const mask: u8 = if (is_negative) 0xff else 0;
+    var digits: i128 = 0;
+    const pairs = bytes[2 .. bytes.len - 1];
+    for (pairs) |byte| {
+        const pair = (byte ^ mask) -% 1;
+        if (pair > 99) return null;
+        digits = std.math.mul(i128, digits, 100) catch return null;
+        digits = std.math.add(i128, digits, pair) catch return null;
+    }
+    // How many zeros are missing behind the digits.
+    var zeros = @as(i32, bytes[1] ^ mask) - 128 + scale - 2 * @as(i32, @intCast(pairs.len));
+    while (zeros > 0) : (zeros -= 1) digits = std.math.mul(i128, digits, 10) catch return null;
+    while (zeros < 0) : (zeros += 1) {
+        if (@rem(digits, 10) != 0) return null;
+        digits = @divExact(digits, 10);
+    }
+    return if (is_negative) -digits else digits;
+}
+
+/// The length of what `appendBytes` has written.
+fn bytesLength(bytes: []const u8) ?usize {
+    var start: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, start, 0)) |zero| {
+        if (zero + 1 == bytes.len) return null;
+        start = zero + 2;
+        if (bytes[zero + 1] == 0) return start;
+    }
+    return null;
+}
+
+fn unescaped(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, bytes, 0) == null) return bytes;
+    var result: std.ArrayList(u8) = try .initCapacity(arena, bytes.len);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        result.appendAssumeCapacity(bytes[i]);
+        if (bytes[i] == 0) i += 1;
+    }
+    return result.items;
+}
+
 fn number(value: i128, scale: u8) Value {
     return .{ .numeric = .{ .value = value, .scale = scale } };
 }
@@ -260,4 +418,95 @@ test "keys of one row do not mix with those of another" {
         defer gpa.free(key_b);
         try std.testing.expectEqual(i == j, std.mem.eql(u8, key_a, key_b));
     };
+}
+
+test "a key tells the values of a row again" {
+    const gpa = std.testing.allocator;
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const moods: Enumeration = .{ .name = "mood", .labels = &.{
+        .{ .text = "good", .place = 1 << 32 },
+        .{ .text = "bad", .place = 2 << 32 },
+    } };
+    const nines = std.math.pow(i128, 10, 38) - 1;
+    const cases = [_]struct { Kind, []const Value }{
+        .{ .integer, &.{
+            .{ .integer = 0 },   .{ .integer = 7 },     .{ .integer = -7 },
+            .{ .integer = 10 },  .{ .integer = -100 },  .{ .integer = 1_000_001 },
+            .{ .integer = max }, .{ .integer = min },   .{ .integer = -max },
+            .{ .integer = 255 }, .{ .integer = 9_999 }, .null_value,
+        } },
+        .{ .{ .numeric = 2 }, &.{
+            number(0, 2),   number(1, 2),      number(-1, 2),      number(100, 2),
+            number(150, 2), number(-9_995, 2), number(1 << 80, 2), .null_value,
+        } },
+        .{ .{ .numeric = 0 }, &.{ number(nines, 0), number(-nines, 0), number(20, 0) } },
+        .{ .{ .numeric = 38 }, &.{ number(nines, 38), number(1, 38), number(-1, 38) } },
+        .{ .boolean, &.{ .{ .boolean = false }, .{ .boolean = true }, .null_value } },
+        .{ .date, &.{ .{ .date = -5 }, .{ .date = 0 }, .{ .date = std.math.maxInt(i32) } } },
+        .{ .time, &.{ .{ .time = 0 }, .{ .time = 86_399_999_999 } } },
+        .{ .timestamp, &.{ .{ .timestamp = min }, .{ .timestamp = -1 }, .{ .timestamp = max } } },
+        .{ .timestamptz, &.{ .{ .timestamptz = 1 }, .null_value } },
+        .{ .uuid, &.{ .{ .uuid = @splat(0) }, .{ .uuid = @splat(0xff) } } },
+        .{ .text, &.{
+            .{ .text = "" },         .{ .text = "a text" }, .{ .text = "\x00" },
+            .{ .text = "\x00\xff" }, .{ .text = "a\x00" },  .null_value,
+        } },
+        .{ .blob, &.{ .{ .blob = "\x00\x00\xff\x00" }, .{ .blob = "\xff" } } },
+        .{ .{ .@"enum" = &moods }, &.{
+            .{ .@"enum" = moods.labels[1] }, .{ .@"enum" = moods.labels[0] }, .null_value,
+        } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (cases) |case| for (case[1]) |value| {
+        const key = try ofRow(gpa, &.{ value, .{ .integer = 1 } });
+        defer gpa.free(key);
+        const part = (try read(arena.allocator(), case[0], key)).?;
+        try std.testing.expectEqualDeep(value, part.value);
+        const next = (try read(arena.allocator(), .integer, key[part.length..])).?;
+        try std.testing.expectEqual(1, next.value.integer);
+        try std.testing.expectEqual(key.len, part.length + next.length);
+        // None of its beginnings is a value.
+        for (0..part.length) |length| {
+            const cut = try read(arena.allocator(), case[0], key[0..length]);
+            try std.testing.expectEqual(null, cut);
+        }
+    };
+}
+
+test "the end of a value can be found without the value" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { Value, Kind.Form }{
+        .{ .{ .real = -1.5 }, .{ .length = 8 } },
+        .{ number(15, 1), .number },
+        .{ number(-15, 1), .number },
+        .{ interval(1, 2, 3), .{ .length = 16 } },
+        .{ .{ .citext = "A\x00b" }, .bytes },
+        .{ .{ .inet = try .parseInet("10.0.0.1") }, .{ .length = Network.key_length } },
+        .{ .null_value, .bytes },
+    };
+    for (cases) |case| {
+        const key = try ofRow(gpa, &.{ case[0], .{ .integer = 1 } });
+        defer gpa.free(key);
+        const part = (try read(gpa, .{ .unknown = case[1] }, key)).?;
+        try std.testing.expectEqual(.null_value, part.value);
+        const next = (try read(gpa, .integer, key[part.length..])).?;
+        try std.testing.expectEqual(1, next.value.integer);
+    }
+}
+
+test "a number that a column cannot have is no value" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { Value, Kind }{
+        .{ number(15, 1), .integer },
+        .{ number(std.math.maxInt(i64) + 1, 0), .integer },
+        .{ number(1_234, 3), .{ .numeric = 2 } },
+        .{ number(std.math.pow(i128, 10, 38) - 1, 0), .{ .numeric = 5 } },
+    };
+    for (cases) |case| {
+        const key = try ofRow(gpa, &.{case[0]});
+        defer gpa.free(key);
+        try std.testing.expectEqual(null, try read(gpa, case[1], key));
+    }
 }

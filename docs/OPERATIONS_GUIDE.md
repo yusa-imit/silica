@@ -35,6 +35,9 @@ silica --version
 `ReleaseSafe` ends the program where it has a mistake, and `ReleaseFast` would go on with wrong data. The releases are
 built that way too.
 
+Such a build takes more than 6 GB of memory for each program, and builds as many of them at a time as there is memory
+for. With less than 7 GB, it says so and stops. `--maxrss 7GiB` lets it go on, into the swap space.
+
 It is tested on Linux. On macOS and Windows, CI only checks that it builds.
 
 ## A Server That Starts by Itself
@@ -387,8 +390,9 @@ SET maintenance_work_mem = '512MB';
 ```
 
 **Statements** have no limit of their own: `work_mem` can be set, as programs do that, and has no effect. ORDER BY
-without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the statement
-runs.
+without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the
+statement runs. Of each row, this is what the query reads, so `SELECT id, title` needs less than `SELECT *`. The
+server keeps up to 64 MB of what a statement has given back, for the next one.
 
 ### Very Large Tables
 

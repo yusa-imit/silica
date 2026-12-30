@@ -379,8 +379,6 @@ fn hasIndexOf(
         },
         .scan => {
             const scan = Database.joinableScan(node) orelse return false;
-            // It has fewer columns than the rows that are found.
-            if (scan.index_only) return false;
             const column = inner.column_ref;
             if (!std.mem.eql(u8, column.prefix orelse return false, scan.name())) return false;
             const table = db.catalog.getTable(scan.table) catch return false;

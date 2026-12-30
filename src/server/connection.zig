@@ -820,7 +820,7 @@ pub const Connection = struct {
         const formats = try arena.alloc(Format, columns.len);
         @memset(formats, .binary);
         try writeRowDescription(arena, writer, columns, formats);
-        while (try rows.next()) |next_row| {
+        while (try rows.lend()) |next_row| {
             var row = next_row;
             defer row.deinit();
             try writeRow(arena, writer, row.values, columns, formats);
@@ -845,7 +845,7 @@ pub const Connection = struct {
         defer row_arena.deinit();
         var row_count: u64 = 0;
         const rows = result.rows.?;
-        while (try rows.next()) |next_row| : (row_count += 1) {
+        while (try rows.lend()) |next_row| : (row_count += 1) {
             var row = next_row;
             defer row.deinit();
             if (row.values.len != columns.len) return error.UnexpectedRows;
@@ -1321,7 +1321,7 @@ pub const Connection = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const rows = result.rows.?;
-        while (try rows.next()) |next_row| {
+        while (try rows.lend()) |next_row| {
             var row = next_row;
             defer row.deinit();
             // The table can have changed since the client was told about the columns.

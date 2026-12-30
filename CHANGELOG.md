@@ -375,6 +375,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **With three servers, one that lost the lead and got it back within ten seconds could take no more changes.** The
+  servers between which the lead had gone had lost one of its commits, and nothing had been written since, so this one
+  waited for that commit for as long as it led. All other sessions waited behind it, until no connection was free. The
+  client of the lost commit hears now that nothing of it was saved.
+- **A statement that writes many rows stops while it writes them**, and not only while it reads them: Ctrl-C and
+  `statement_timeout` had no effect on an `UPDATE` or a `DELETE` once it had found its rows. An `UPDATE` of 200,000 rows
+  went on for up to a second, and one of more rows for longer.
 - **DROP TABLE, DROP VIEW and DROP COLUMN took what the policy of another table reads**, and every query of that table
   was an error from then on. Now they need `CASCADE`, which drops the policy, and tell what needs the object.
 - **A new column could change what a policy means.** In `EXISTS (SELECT 1 FROM members WHERE team = owner_team)`, the
@@ -567,6 +574,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
+  of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
+  joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.
+- **A subquery for each row runs once for all of them if that is faster**: `WHERE (SELECT count(*) FROM comments c
+  WHERE c.post_id = p.id) > 5` for 100,000 posts takes 0.23 s and not 1.9. This also holds for EXISTS and NOT EXISTS.
+- **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
+  and no more than one copy of it. A join of 200,000 rows with 20,000 takes a third of the time, `ORDER BY ... LIMIT`
+  without an index two thirds.
+- `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
+  begins with `user_id`. It read and sorted the whole table.
+- `LIKE '%text%'` takes half the time.
+- The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
+- The server keeps up to 64 MB of the memory that a statement has given back, for the next one.
 - **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of
   them: `SELECT * FROM active_users WHERE id = 5`, or a view with GROUP BY for one group. They read the whole table, and
   a view kept all of its rows in memory. A WITH query that one place reads is a subquery now, and `MATERIALIZED` and

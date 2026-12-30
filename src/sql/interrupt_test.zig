@@ -185,6 +185,29 @@ test "a query can stop at each row" {
     try expectSame(&session, "a query", before);
 }
 
+test "a statement can stop while it writes its rows, and not only while it reads them" {
+    var session = try Session.init(&.{
+        "CREATE TABLE owner (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE thing (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES owner)",
+        "INSERT INTO owner VALUES (1)",
+    });
+    defer session.deinit();
+    const Case = struct { sql: []const u8, looks: u32 };
+    for ([_]Case{
+        // Once for each of 100 rows when it is read, when it is written, and for the foreign key.
+        .{ .sql = "INSERT INTO thing SELECT g, 1 FROM generate_series(1, 100) g", .looks = 300 },
+        // An index gets its new entries when all rows are written.
+        .{ .sql = "UPDATE thing SET id = id + 1000", .looks = 400 },
+        .{ .sql = "DELETE FROM thing", .looks = 300 },
+    }) |case| {
+        interrupt.rows_until_stop = 10_000;
+        defer interrupt.rows_until_stop = null;
+        try session.run(case.sql);
+        const looks = 10_000 - interrupt.rows_until_stop.?;
+        try testing.expect(looks >= case.looks);
+    }
+}
+
 test "a block that asks for query_canceled goes on" {
     var session = try Session.init(&schema);
     defer session.deinit();

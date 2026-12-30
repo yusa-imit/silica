@@ -1387,7 +1387,8 @@ const one_column = [_]ast.ResultColumn{.{ .expr = .{ .value = &one } }};
 /// that says nothing about it, so an error in the list is no error of EXISTS.
 pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
     if (stmt.set_operation != null or stmt.group_by_spec != null or stmt.having != null or
-        stmt.limit != null or stmt.offset != null) return stmt;
+        stmt.offset != null) return stmt;
+    if (stmt.limit) |limit| if (!isOneOrMore(limit)) return stmt;
     for (stmt.columns) |column| {
         if (column != .expr) continue;
         const value = column.expr.value;
@@ -1399,7 +1400,23 @@ pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
     query.distinct = false;
     query.distinct_on = &.{};
     query.order_by = &.{};
+    query.limit = null;
     return query;
+}
+
+/// Whether a LIMIT leaves a row if there is one.
+pub fn isOneOrMore(limit: *const Expr) bool {
+    const expr = rewrite.bare(limit);
+    return expr.* == .integer_literal and expr.integer_literal > 0;
+}
+
+/// The columns that FROM and JOIN of a query give.
+pub fn columnsOfFrom(planner: *Planner, stmt: *const ast.SelectStmt) PlanError![]const ColumnRef {
+    const from: ast.SelectStmt = .{ .from = stmt.from, .joins = stmt.joins };
+    return planner_mod.planColumns(
+        planner.arena.allocator(),
+        try SelectPlan.planFrom(planner, &from),
+    );
 }
 
 pub const Call = call_place.Call;

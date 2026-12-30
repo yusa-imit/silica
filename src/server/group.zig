@@ -531,7 +531,11 @@ pub const Group = struct {
             defer self.mutex.unlock(io);
             if (pending.outcome) |outcome| return outcome;
             assert(self.pending == pending);
-            if (self.leads()) continue;
+            if (self.leads()) {
+                // See `followLeader`.
+                assert(pending.position.term == self.term);
+                continue;
+            }
             self.settle(.unknown);
             return .unknown;
         }
@@ -560,14 +564,26 @@ pub const Group = struct {
             };
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            const is_leading = self.is_leading.load(.acquire);
-            if (is_leading and seen.ready and seen.term == self.term) continue;
-            self.stopLeading();
-            if (!seen.ready or seen.term.order(self.term_over) != .gt) continue;
-            self.term = seen.term;
-            self.is_leading.store(true, .release);
-            log.info("this server leads the group now, term {d}", .{@backingInt(seen.term)});
+            self.followLeader(seen);
         }
+    }
+
+    /// Precondition: `mutex` held.
+    fn followLeader(self: *Group, now: Leadership) void {
+        const is_leading = self.is_leading.load(.acquire);
+        if (is_leading and now.ready and now.term == self.term) return;
+        self.stopLeading();
+        if (!now.ready) return;
+        // This server has everything now that is in the log of older terms. A commit that is still
+        // on its way is not there, so another server has led since. If that one had nothing to
+        // write, only this tells of it, and the commit would keep all others from writing.
+        if (self.pending) |pending| {
+            if (now.term.order(pending.position.term) == .gt) self.settle(.lost);
+        }
+        if (now.term.order(self.term_over) != .gt) return;
+        self.term = now.term;
+        self.is_leading.store(true, .release);
+        log.info("this server leads the group now, term {d}", .{@backingInt(now.term)});
     }
 
     /// Precondition: `mutex` held.
@@ -915,7 +931,7 @@ test "what becomes of a commit when another server leads" {
         try snapshot.write_to(io, &database.writer);
     }
 
-    // Only what `apply` and `restore` use.
+    // Only what `apply`, `restore` and `followLeader` use.
     var group: Group = undefined;
     group.gpa = gpa;
     group.io = io;
@@ -942,4 +958,19 @@ test "what becomes of a commit when another server leads" {
         try std.testing.expectEqual(expected, pending.outcome);
         try std.testing.expect(group.pending == null);
     }
+
+    // The server that led in between has written nothing before this one leads again.
+    try own.storage.store.begin_write(&transaction, io, .none);
+    var pending: Group.Pending = .{ .transaction = &transaction, .position = before };
+    group.pending = &pending;
+    group.followLeader(.{ .term = after.term, .leader = .none, .ready = false });
+    try std.testing.expectEqual(null, pending.outcome);
+    group.term_over = before.term;
+    group.followLeader(.{ .term = after.term, .leader = @fromBackingInt(1), .ready = true });
+    try std.testing.expectEqual(.lost, pending.outcome);
+    try std.testing.expect(group.pending == null);
+    try std.testing.expect(group.is_leading.load(.acquire));
+    // The others can write again
+    try own.storage.store.begin_write(&transaction, io, .none);
+    transaction.rollback(io);
 }

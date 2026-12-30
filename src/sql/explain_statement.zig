@@ -402,6 +402,13 @@ const Tree = struct {
             try report.text(if (node.kind == .result) "One-Time Filter" else "Filter", text);
         }
         if (!self.own.options.analyze or node.stages.items.len == 0 or node.kind == .result) return;
+        try self.writeRemoved(node);
+        if (node.kind != .index_only_scan) return;
+        try report.decimal("Heap Fetches", @floatFromInt(node.fetch_count), 0, "");
+    }
+
+    fn writeRemoved(self: *const Tree, node: *const Node) Writer.Error!void {
+        const has_filter = node.filters.items.len > 0;
         const loops = @max(1, node.stages.items[0].counts.loops);
         const count: f64 = @floatFromInt(node.removedCount());
         const removed = count / @as(f64, @floatFromInt(loops));
@@ -410,7 +417,7 @@ const Tree = struct {
         var buffer: [64]u8 = undefined;
         // SAFETY: there is room for both.
         const label = std.fmt.bufPrint(&buffer, "Rows Removed by {s}", .{words}) catch unreachable;
-        try report.decimal(label, removed, 0, "");
+        try self.report.decimal(label, removed, 0, "");
     }
 
     /// First come the queries that run once, then what the rows are from, and at last the queries

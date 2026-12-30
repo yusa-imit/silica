@@ -1,0 +1,484 @@
+//! Answers a query inside an expression for many rows at once.
+//!
+//! `(SELECT count(*) FROM comments WHERE post_id = posts.id)` runs for each post. After some posts,
+//! it is faster to count the comments of all of them in one go, and then to look up each post. The
+//! same holds for EXISTS and for a query that takes a value out of a row.
+//!
+//! Nobody knows how many rows there will be. So a query runs row by row until this has taken about
+//! as long as to read its tables once: what comes then never takes much more than twice the time
+//! that the better way would have taken from the start.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
+const CommonTable = @import("with_query.zig").CommonTable;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const executor = @import("executor.zig");
+const EvalError = executor.EvalError;
+const planner = @import("planner.zig");
+const push_down = @import("push_down.zig");
+const query_once = @import("query_once.zig");
+const rewrite = @import("rewrite.zig");
+const Row = executor.Row;
+const select_plan = @import("select_plan.zig");
+const Value = executor.Value;
+const with_inline = @import("with_inline.zig");
+
+/// What the expression around the query wants of it.
+pub const Kind = enum { exists, value };
+
+/// How many rows of a scan one run costs that finds its rows through an index.
+const indexed_cost = 50;
+/// What the runs have to cost before anybody thinks about another way.
+const cost_min = 1000;
+/// With more memory than this for the answers, the rows go on one by one.
+const memory_max = 64 << 20;
+
+/// What is known of a query, from one row to the next.
+pub const State = struct {
+    /// What its runs have cost so far, in rows of a scan.
+    cost: f64 = 0,
+    /// How many of them have read a whole table.
+    scan_count: f64 = 0,
+    /// `Database.index_scan_count` before the last run.
+    index_scan_count: u64 = 0,
+    way: union(enum) { open, row_by_row, planned: *Groups, ready: *Groups } = .open,
+
+    pub fn deinit(self: *State) void {
+        switch (self.way) {
+            .open, .row_by_row => {},
+            .planned, .ready => |groups| groups.destroy(),
+        }
+        self.* = undefined;
+    }
+
+    fn giveUp(self: *State) void {
+        self.deinit();
+        self.* = .{ .way = .row_by_row };
+    }
+};
+
+/// The answer of `query` for `row`, or null if it has to run. `entry` owns it.
+pub fn find(
+    db: *Database,
+    entry: *query_once.Entry,
+    query: *const ast.SelectStmt,
+    kind: Kind,
+    row: *const Row,
+) EvalError!?Value {
+    const state = &entry.grouped;
+    if (state.way == .row_by_row) return null;
+    if (state.way != .ready and !try prepare(db, entry, query, kind, row)) {
+        state.index_scan_count = db.index_scan_count;
+        return null;
+    }
+    const groups = state.way.ready;
+    const found = try groups.find(db, row);
+    return switch (found) {
+        .value => |value| value,
+        .none => groups.without_rows,
+        // Another comparison than the usual one, or an error that belongs to the row.
+        .unknown => unknown: {
+            state.giveUp();
+            break :unknown null;
+        },
+    };
+}
+
+/// Takes down what the run for a row has cost, and its answer.
+pub fn note(db: *const Database, state: *State, value: Value) Allocator.Error!void {
+    switch (state.way) {
+        .row_by_row => {},
+        .open, .planned => if (db.index_scan_count > state.index_scan_count) {
+            state.cost += indexed_cost;
+        } else {
+            state.scan_count += 1;
+        },
+        // `find` had none, so the row has no others in its group.
+        .ready => |groups| if (groups.without_rows == null) {
+            groups.without_rows = try value.dupe(groups.arena.allocator());
+        },
+    }
+}
+
+/// Whether the answers are ready.
+fn prepare(
+    db: *Database,
+    entry: *query_once.Entry,
+    query: *const ast.SelectStmt,
+    kind: Kind,
+    row: *const Row,
+) EvalError!bool {
+    const state = &entry.grouped;
+    if (state.cost < cost_min and state.scan_count == 0) return false;
+    // EXPLAIN shows the query as it runs for one row.
+    const scope = db.explainPart(null);
+    defer db.leavePart(&scope);
+    const detail = db.detail;
+    if (state.way == .open) {
+        state.way = .row_by_row;
+        const groups = if (entry.plan) |plan|
+            Groups.create(db, query, plan, kind, row) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }
+        else
+            null;
+        db.detail = detail;
+        const own = groups orelse return false;
+        state.way = .{ .planned = own };
+    }
+    const groups = state.way.planned;
+    if (state.cost < groups.row_count * (1 - state.scan_count)) return false;
+    const is_ready = groups.fill(db, row) catch |err| switch (err) {
+        error.OutOfMemory, error.Stopped => return err,
+        else => false,
+    };
+    db.detail = detail;
+    if (is_ready) state.way = .{ .ready = groups } else state.giveUp();
+    return is_ready;
+}
+
+/// The answers of a query for all rows that can come, by what these have in the conditions
+/// `inner = outer`.
+const Groups = struct {
+    gpa: Allocator,
+    arena: ast.AstArena,
+    /// The values of the row that the query compares with.
+    outer: []const *const Expr,
+    /// Gives the values that they are compared with, and then the answer.
+    query: ast.SelectStmt,
+    kind: Kind,
+    /// How many rows the tables of the query have.
+    row_count: f64,
+    /// By the hashes of their keys.
+    places: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+    /// The answer for a row whose values are nowhere in the tables, once it is known.
+    without_rows: ?Value = null,
+
+    const Group = struct {
+        key: []const Value,
+        /// Null if there are several, which is an error for a row that asks for them.
+        value: ?Value,
+    };
+
+    const Found = union(enum) { value: Value, none, unknown };
+
+    /// Null if the query is none that this is for.
+    fn create(
+        db: *Database,
+        query: *const ast.SelectStmt,
+        plan: *const query_once.Plan,
+        kind: Kind,
+        row: *const Row,
+    ) !?*Groups {
+        const row_count = try rowsOf(db, plan.logical.root);
+        const self = try db.allocator.create(Groups);
+        self.* = .{
+            .gpa = db.allocator,
+            .arena = .init(db.allocator),
+            .outer = &.{},
+            .query = query.*,
+            .kind = kind,
+            .row_count = row_count,
+        };
+        errdefer self.destroy();
+        const is_grouped = try self.regroup(db, row.commonTables());
+        // A name that the query has and nobody here knows is an error now.
+        const key = if (is_grouped) try self.keyOf(db, row) else null;
+        if (key) |values| {
+            freeAll(self.gpa, values);
+            return self;
+        }
+        self.destroy();
+        return null;
+    }
+
+    fn destroy(self: *Groups) void {
+        self.places.deinit(self.gpa);
+        self.groups.deinit(self.gpa);
+        self.arena.deinit();
+        self.gpa.destroy(self);
+    }
+
+    /// Makes the query for all rows out of the one for a row. False if there is none.
+    fn regroup(self: *Groups, db: *Database, common: ?*const CommonTable) !bool {
+        const query = &self.query;
+        if (query.with.queries.len > 0 or query.set_operation != null or
+            query.locking_clauses.len > 0 or query.group_by_spec != null or
+            query.group_by.len > 0 or query.having != null or query.offset != null or
+            query.distinct or query.with_ties or query.from == null) return false;
+        if (with_inline.canChange(query)) return false;
+        const inner = try self.cutWhere(db, common) orelse return false;
+
+        const arena = self.arena.allocator();
+        var columns: std.ArrayList(ast.ResultColumn) = .empty;
+        for (inner) |expr| try columns.append(arena, .{ .expr = .{ .value = expr } });
+        if (self.kind == .exists) {
+            for (query.columns) |column| if (column == .expr) {
+                // Such a query has another number of rows than its tables.
+                if (select_plan.contains(.aggregate, column.expr.value)) return false;
+                if (select_plan.contains(.set, column.expr.value)) return false;
+            };
+            if (query.limit) |limit| if (!select_plan.isOneOrMore(limit)) return false;
+            query.order_by = &.{};
+            query.limit = null;
+            self.without_rows = .{ .boolean = false };
+        } else {
+            if (query.columns.len != 1 or query.columns[0] != .expr) return false;
+            const output = query.columns[0].expr.value;
+            if (select_plan.contains(.window, output)) return false;
+            if (select_plan.contains(.set, output)) return false;
+            try columns.append(arena, .{ .expr = .{ .value = output } });
+            if (select_plan.contains(.aggregate, output)) {
+                if (query.limit != null) return false;
+                query.group_by = inner;
+                query.order_by = &.{};
+            } else {
+                self.without_rows = .null_value;
+                if (!try self.takeFirst(inner)) return false;
+            }
+        }
+        query.columns = columns.items;
+        return true;
+    }
+
+    /// Lets `ORDER BY ... LIMIT 1` hold for each group. False if the query has another LIMIT.
+    fn takeFirst(self: *Groups, inner: []const *const Expr) Allocator.Error!bool {
+        const query = &self.query;
+        const limit = query.limit orelse {
+            query.order_by = &.{};
+            return true;
+        };
+        if (rewrite.bare(limit).* != .integer_literal) return false;
+        if (rewrite.bare(limit).integer_literal != 1) return false;
+        const arena = self.arena.allocator();
+        for (query.order_by) |*item| {
+            // The number of an output, or its name.
+            const expr = rewrite.bare(item.expr);
+            if (expr.* == .integer_literal) return false;
+            if (expr.* == .column_ref and expr.column_ref.prefix == null) return false;
+        }
+        const items = try arena.alloc(ast.OrderByItem, inner.len + query.order_by.len);
+        for (items[0..inner.len], inner) |*item, expr| item.* = .{ .expr = expr };
+        @memcpy(items[inner.len..], query.order_by);
+        query.order_by = items;
+        query.distinct = true;
+        query.distinct_on = inner;
+        query.limit = null;
+        return true;
+    }
+
+    /// Takes the conditions `inner = outer` out of WHERE. Null if there are none, or if another
+    /// condition reads the row around the query.
+    fn cutWhere(
+        self: *Groups,
+        db: *Database,
+        common: ?*const CommonTable,
+    ) !?[]const *const Expr {
+        const arena = self.arena.allocator();
+        const columns = try db.columnsOfFrom(&self.arena, &self.query, common);
+        var parts: push_down.Parts = .empty;
+        try push_down.splitParts(arena, self.query.where orelse return null, &parts);
+        var inner: std.ArrayList(*const Expr) = .empty;
+        var outer: std.ArrayList(*const Expr) = .empty;
+        var rest: ?*const Expr = null;
+        for (parts.items) |part| {
+            if (tieOf(columns, part)) |tie| {
+                try inner.append(arena, tie[0]);
+                try outer.append(arena, tie[1]);
+                continue;
+            }
+            if (Reads.of(columns, part).outer) return null;
+            rest = if (rest) |before| try self.arena.create(Expr, .{ .binary_op = .{
+                .left = before,
+                .op = .@"and",
+                .right = part,
+            } }) else part;
+        }
+        if (inner.items.len == 0) return null;
+        self.query.where = rest;
+        self.outer = outer.items;
+        return inner.items;
+    }
+
+    /// The values that the query compares its own with for `row`. The caller frees them.
+    fn keyOf(self: *const Groups, db: *Database, row: *const Row) EvalError![]Value {
+        const values = try self.gpa.alloc(Value, self.outer.len);
+        var count: usize = 0;
+        errdefer {
+            for (values[0..count]) |value| value.free(self.gpa);
+            self.gpa.free(values);
+        }
+        for (values, self.outer) |*value, expr| {
+            value.* = try executor.evalExpr(db.io, self.gpa, expr, row, &db.catalog);
+            count += 1;
+        }
+        return values;
+    }
+
+    /// Runs the query for all rows. False if the answers cannot be looked up.
+    fn fill(self: *Groups, db: *Database, row: *const Row) !bool {
+        var reads_row = false;
+        const around: Row = .{
+            .columns = &.{},
+            .values = &.{},
+            .allocator = Allocator.failing,
+            .outer = row,
+            .is_read = &reads_row,
+        };
+        var rows: Database.Subquery = try .open(db, &self.query, self.query, &around, null);
+        defer rows.close();
+        while (try rows.next()) |next_row| {
+            var own = next_row;
+            defer own.deinit();
+            if (reads_row or !try self.add(own.values)) return false;
+            if (self.arena.arena.queryCapacity() > memory_max) return false;
+        }
+        return !reads_row;
+    }
+
+    /// False if the values of a key cannot be told apart by their hashes.
+    fn add(self: *Groups, values: []const Value) Allocator.Error!bool {
+        const key = values[0..self.outer.len];
+        // Nothing is equal to a NULL.
+        for (key) |value| if (value == .null_value) return true;
+        for (key) |value| if (!query_once.isSimple(value)) return false;
+        const answer: Value = switch (self.kind) {
+            .exists => .{ .boolean = true },
+            .value => values[self.outer.len],
+        };
+        const found = try self.places.getOrPut(self.gpa, hashOf(key));
+        if (found.found_existing) {
+            const group = &self.groups.items[found.value_ptr.*];
+            for (group.key, key) |own, other| if (!own.eql(other)) return false;
+            if (self.kind == .value) group.value = null;
+            return true;
+        }
+        found.value_ptr.* = @intCast(self.groups.items.len);
+        const arena = self.arena.allocator();
+        const own_key = try arena.alloc(Value, key.len);
+        for (own_key, key) |*to, from| to.* = try from.dupe(arena);
+        try self.groups.append(self.gpa, .{ .key = own_key, .value = try answer.dupe(arena) });
+        return true;
+    }
+
+    fn find(self: *const Groups, db: *Database, row: *const Row) EvalError!Found {
+        const key = try self.keyOf(db, row);
+        defer freeAll(self.gpa, key);
+        for (key) |value| if (value == .null_value) return .none;
+        if (self.groups.items.len == 0) return .none;
+        const first = self.groups.items[0].key;
+        for (key, first, self.outer) |*value, other, expr| {
+            const operand: executor.Operand = .{ .value = value.*, .expr = expr };
+            // It has the error for a value of another type.
+            _ = executor.compareOperands(self.gpa, .equal, .{ .value = other }, operand) catch
+                return .unknown;
+            const own = try operand.valueBeside(self.gpa, other);
+            value.free(self.gpa);
+            value.* = own;
+            if (!query_once.isSimple(own)) return .unknown;
+        }
+        const place = self.places.get(hashOf(key)) orelse return .none;
+        const group = &self.groups.items[place];
+        for (group.key, key) |own, other| {
+            const is_equal = try executor.compareOperands(
+                self.gpa,
+                .equal,
+                .{ .value = own },
+                .{ .value = other },
+            );
+            if (is_equal != true) return .none;
+        }
+        return if (group.value) |value| .{ .value = value } else error.CardinalityViolation;
+    }
+
+    fn hashOf(key: []const Value) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        for (key) |value| executor.hashValue(&hasher, value);
+        return hasher.final();
+    }
+
+    fn freeAll(gpa: Allocator, values: []Value) void {
+        for (values) |value| value.free(gpa);
+        gpa.free(values);
+    }
+};
+
+/// How many rows the tables have that a query reads.
+fn rowsOf(db: *Database, node: *const planner.PlanNode) EngineError!f64 {
+    switch (node.*) {
+        .scan => |scan| {
+            if (scan.is_cte) return 0; // Its rows are in memory.
+            const table = try db.openTable(scan.table);
+            defer table.deinit(db.allocator);
+            return db.guessRowCount(&table);
+        },
+        inline .join, .set_op => |pair| {
+            return try rowsOf(db, pair.left) + try rowsOf(db, pair.right);
+        },
+        inline else => |above| {
+            return if (@hasField(@TypeOf(above), "input")) rowsOf(db, above.input) else 0;
+        },
+    }
+}
+
+/// The two sides of `inner = outer`, in this order. Null for another condition.
+fn tieOf(columns: []const planner.ColumnRef, part: *const Expr) ?[2]*const Expr {
+    if (part.* != .binary_op or part.binary_op.op != .equal) return null;
+    const left = part.binary_op.left;
+    const right = part.binary_op.right;
+    const of_left: Reads = .of(columns, left);
+    const of_right: Reads = .of(columns, right);
+    if (of_left.isOnly(.inner) and of_right.isOnly(.outer)) return .{ left, right };
+    if (of_left.isOnly(.outer) and of_right.isOnly(.inner)) return .{ right, left };
+    return null;
+}
+
+/// Whose columns an expression names. It does not look into the queries inside it.
+const Reads = struct {
+    inner: bool = false,
+    outer: bool = false,
+    has_query: bool = false,
+
+    fn of(columns: []const planner.ColumnRef, expr: *const Expr) Reads {
+        var result: Reads = .{};
+        const reader: Reader = .{ .columns = columns, .result = &result };
+        _ = rewrite.any(reader, *const Expr, expr);
+        return result;
+    }
+
+    fn isOnly(self: Reads, side: enum { inner, outer }) bool {
+        if (self.has_query) return false;
+        return self.inner == (side == .inner) and self.outer == (side == .outer);
+    }
+
+    const Reader = struct {
+        columns: []const planner.ColumnRef,
+        result: *Reads,
+
+        pub const enters_queries = true;
+
+        pub fn holds(self: Reader, expr: *const Expr) ?bool {
+            if (expr.* != .column_ref) return null;
+            const name = expr.column_ref;
+            const is_inner = for (self.columns) |column| {
+                if (!std.ascii.eqlIgnoreCase(column.column, name.name)) continue;
+                if (std.mem.eql(u8, name.prefix orelse break true, column.table)) break true;
+            } else false;
+            if (is_inner) self.result.inner = true else self.result.outer = true;
+            return false;
+        }
+
+        pub fn holdsForQuery(self: Reader, _: *const ast.SelectStmt) bool {
+            self.result.has_query = true;
+            return false;
+        }
+    };
+};

@@ -64,7 +64,9 @@ const queries = [_]struct { []const u8, u32 }{
     .{ "SELECT count(*), count(f.n) FROM users u LEFT JOIN few f ON u.id = f.n", 0 },
     // Both have many. The first rows of the left side are looked for in vain.
     .{ "SELECT count(*), sum(p.id) FROM posts p JOIN users u ON u.id = p.user_id", 0 },
-    .{ "SELECT count(*), sum(u.id) FROM posts p LEFT JOIN users u ON u.id = p.user_id", 4 },
+    .{ "SELECT count(*), sum(p.id) FROM posts p LEFT JOIN users u ON u.id = p.user_id", 4 },
+    // An index has all that is read of the posts, in the order of the users.
+    .{ "SELECT count(*), sum(u.id) FROM posts p LEFT JOIN users u ON u.id = p.user_id", 7 },
     // More than two.
     .{ "SELECT f.n, p.id, c.name FROM few f JOIN users u ON u.id = f.n JOIN posts p " ++
         "ON p.user_id = u.id JOIN cities c ON c.id = u.city_id ORDER BY 1, 2, 3", 3 },

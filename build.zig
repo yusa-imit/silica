@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // How much memory it takes to compile the engine once. `zig build` does not begin more of these
+    // programs at a time than there is memory for. Four at once end a machine with 16 GB.
+    const engine_rss: usize = if (optimize == .debug) 0 else 7 << 30;
 
     // Sailor dependency
     const sailor_dep = b.dependency("sailor", .{
@@ -45,6 +48,7 @@ pub fn build(b: *std.Build) void {
 
     // Static library artifact for consumers
     const lib = b.addLibrary(.{
+        .max_rss = engine_rss,
         .name = "silica",
         .root_module = mod,
         .linkage = .static,
@@ -64,6 +68,7 @@ pub fn build(b: *std.Build) void {
     cli_mod.addImport("synod_strata", synod_strata_mod);
 
     const cli_exe = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "silica",
         .root_module = cli_mod,
     });
@@ -145,6 +150,7 @@ pub fn build(b: *std.Build) void {
 
     // What a database contains after a reopen, with every session in a process of its own.
     const session_exe = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "silica-test-session",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/reopen/session.zig"),
@@ -264,6 +270,7 @@ pub fn build(b: *std.Build) void {
     });
     // And one on a disk whose power can go off
     const power_server = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "power-server",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/group/power_server.zig"),
@@ -329,6 +336,7 @@ pub fn build(b: *std.Build) void {
     bench_mod.addImport("silica", mod);
 
     const bench_exe = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "silica-bench",
         .root_module = bench_mod,
     });
@@ -354,6 +362,7 @@ pub fn build(b: *std.Build) void {
     }));
 
     const tpcc_exe = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "tpcc-bench",
         .root_module = tpcc_mod,
     });
@@ -379,6 +388,7 @@ pub fn build(b: *std.Build) void {
     }));
 
     const tpch_exe = b.addExecutable(.{
+        .max_rss = engine_rss,
         .name = "tpch-bench",
         .root_module = tpch_mod,
     });

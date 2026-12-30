@@ -313,8 +313,11 @@ pub const BTree = struct {
     pub const Place = struct {
         /// The part of the entries that come before it, from 0 to 1.
         fraction: f64,
-        /// About how many entries the tree has.
+        /// About how many entries the tree has, and how many pages with them.
         entry_count: f64,
+        page_count: f64 = 1,
+        /// The page that would have the key.
+        leaf: u32 = 0,
     };
 
     /// Guesses the place of a key from the pages on the way to it. It is exact among the entries of
@@ -326,6 +329,15 @@ pub const BTree = struct {
     /// About how many entries the tree has.
     pub fn guessEntryCount(self: *BTree) !f64 {
         return (try self.guess(.middle)).entry_count;
+    }
+
+    /// About how many pages the entries of the tree have, with those for the rest of long values.
+    pub fn guessPageCount(self: *BTree) !f64 {
+        const place = try self.guess(.middle);
+        const page = try self.pages.view(place.leaf);
+        defer self.pages.release(page);
+        const cell_count = (try page.header()).cell_count;
+        return place.page_count * pagesOfLeaf(page.data, self.pages.page_size, cell_count);
     }
 
     /// Reads one page of each level.
@@ -353,6 +365,8 @@ pub const BTree = struct {
             const is_leaf = header.page_type == .leaf;
             const part_count: f64 = @floatFromInt(if (is_leaf) cell_count else cell_count + 1);
             place.entry_count *= part_count;
+            if (!is_leaf) place.page_count *= part_count;
+            place.leaf = page_id;
             if (place.entry_count > 0) {
                 place.fraction += @as(f64, @floatFromInt(index)) / place.entry_count;
             }
@@ -360,6 +374,19 @@ pub const BTree = struct {
             page_id = getChildAtIndex(page.data, page_size, cell_count, index);
         }
         return BTreeError.PageCorrupt;
+    }
+
+    /// How many pages the entries of a leaf have.
+    fn pagesOfLeaf(data: []const u8, page_size: u32, cell_count: u16) f64 {
+        var count: f64 = 1;
+        for (0..cell_count) |i| {
+            const value = readLeafCell(data, page_size, @intCast(i)).value;
+            if (!isOverflowValue(value) or value.len < OVERFLOW_ENCODING_OVERHEAD) continue;
+            const length = std.mem.readInt(u32, value[1..5], .little);
+            const rest = length -| (value.len - OVERFLOW_ENCODING_OVERHEAD);
+            count += @floatFromInt(overflow_mod.overflowPageCount(page_size, rest));
+        }
+        return count;
     }
 
     // ── Insert ──────────────────────────

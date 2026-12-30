@@ -16,7 +16,7 @@ const interrupt = @import("interrupt.zig");
 const Value = @import("executor.zig").Value;
 
 /// Tables number their rows with a u64.
-const row_key_length = 8;
+pub const row_key_length = 8;
 pub const RowKey = [row_key_length]u8;
 
 /// The part of a key that stands for the values of the first columns of an index with
@@ -332,6 +332,8 @@ pub const SpanReader = struct {
     span_index: usize = 0,
     /// Points to `tree`, so there is none until the reader has its place.
     cursor: ?btree.Cursor = null,
+    /// The last entry, if the cursor does not own it.
+    held: ?btree.Cursor.Entry = null,
 
     pub fn init(
         gpa: Allocator,
@@ -343,12 +345,22 @@ pub const SpanReader = struct {
     }
 
     pub fn deinit(self: *SpanReader) void {
-        if (self.cursor) |*cursor| cursor.deinit();
+        if (self.cursor) |*cursor| {
+            if (self.held) |entry| cursor.freeEntry(entry);
+            cursor.deinit();
+        }
+        self.held = null;
         self.cursor = null;
     }
 
     /// The key of the next row.
     pub fn next(self: *SpanReader) !?RowKey {
+        const entry = try self.nextEntry() orelse return null;
+        return rowKeyOf(entry.key);
+    }
+
+    /// The next entry. It is valid up to the next call.
+    pub fn nextEntry(self: *SpanReader) !?btree.Cursor.LentEntry {
         while (self.span_index < self.spans.len) {
             const span = switch (self.direction) {
                 .forward => self.spans[self.span_index],
@@ -359,20 +371,25 @@ pub const SpanReader = struct {
                 try self.start(span);
             }
             const entry_or_end = switch (self.direction) {
-                .forward => try self.cursor.?.next(),
-                .backward => try self.cursor.?.prev(),
+                .forward => try self.cursor.?.read(),
+                .backward => try self.readBackward(),
             };
-            if (entry_or_end) |entry| {
-                defer self.cursor.?.freeEntry(entry);
-                if (span.has(entry.key)) {
-                    if (entry.key.len < row_key_length) return error.InvalidIndexEntry;
-                    return entry.key[entry.key.len - row_key_length ..][0..row_key_length].*;
-                }
-            }
+            if (entry_or_end) |entry| if (span.has(entry.key)) {
+                if (entry.key.len < row_key_length) return error.InvalidIndexEntry;
+                return entry;
+            };
             self.deinit();
             self.span_index += 1;
         }
         return null;
+    }
+
+    fn readBackward(self: *SpanReader) !?btree.Cursor.LentEntry {
+        if (self.held) |entry| self.cursor.?.freeEntry(entry);
+        self.held = null;
+        self.held = try self.cursor.?.prev();
+        const entry = self.held orelse return null;
+        return .{ .key = entry.key, .value = entry.value };
     }
 
     fn start(self: *SpanReader, span: Span) !void {
@@ -386,6 +403,11 @@ pub const SpanReader = struct {
         }
     }
 };
+
+/// The key of the row that an entry is for.
+pub fn rowKeyOf(key: []const u8) RowKey {
+    return key[key.len - row_key_length ..][0..row_key_length].*;
+}
 
 /// The keys of all rows that spans have. Each is owned by the caller.
 pub fn readRowKeys(
