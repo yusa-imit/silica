@@ -61,8 +61,8 @@ nearly nothing:
 
 | | Three servers | One alone |
 |---|---|---|
-| INSERT of one row and commit, 1 client | 2,200 | 3,600 |
-| The same, 32 clients | 2,200 | 13,000 |
+| INSERT of one row and commit, 1 client | 2,200 | 5,000 |
+| The same, 32 clients | 2,200 | 9,600 |
 | SELECT of one row by its key, 1 client | 5,900 | 21,000 |
 | The same, 32 clients | 65,000 | 113,000 |
 

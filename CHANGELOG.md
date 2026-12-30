@@ -727,9 +727,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Connections that commit at the same time share one sync of the disk.** A commit lets the next session begin its
   transaction once it is in the log, and waits for the disk after that. 8 connections with one INSERT for each commit
-  get 11,000 per second instead of 3,000 on a machine with 4 cores, and 32 get 13,000 instead of 3,300. As before, no
+  get 9,200 per second instead of 2,600 on a machine with 4 cores, and 32 get 9,600 instead of 2,700. As before, no
   client is told of anything that a power cut can still take. See [What It Costs](README.md#what-it-costs).
-- Three servers sync once for all messages that have come together, which makes a commit 15 % faster.
+- **A small commit waits for the disk half as long.** The log has up to 1 MiB of zeros behind its end, so that an
+  `fsync` has the pages to write and not the length of the file as well. One connection with one INSERT for each
+  commit gets 5,000 per second instead of 3,100.
 - **`2147483647 + 1` is an error**, as in PostgreSQL: `integer out of range`. So is each other result of `+`, `-`, `*`,
   `/`, `abs`, `gcd` and `lcm` without room in the type of its arguments. It was a larger number, which the server could
   not send as the INTEGER that it had announced. Write `price::BIGINT * quantity` where the result can be large. In a
