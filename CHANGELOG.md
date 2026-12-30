@@ -375,6 +375,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **With three servers, one that lost the lead and got it back within ten seconds could take no more changes.** The
+  servers between which the lead had gone had lost one of its commits, and nothing had been written since, so this one
+  waited for that commit for as long as it led. All other sessions waited behind it, until no connection was free. The
+  client of the lost commit hears now that nothing of it was saved.
 - **A statement that writes many rows stops while it writes them**, and not only while it reads them: Ctrl-C and
   `statement_timeout` had no effect on an `UPDATE` or a `DELETE` once it had found its rows. An `UPDATE` of 200,000 rows
   went on for up to a second, and one of more rows for longer.

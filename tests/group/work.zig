@@ -106,6 +106,8 @@ pub const Worker = struct {
         const reply = try client.ask(self.arena_state.allocator(), sql);
         const failure = reply.failure orelse {
             _ = self.cluster.done_count.fetchAdd(1, .monotonic);
+            const is_change = !std.mem.startsWith(u8, sql, "SELECT");
+            if (is_change) _ = self.cluster.changes_count.fetchAdd(1, .monotonic);
             return .{ .done = reply };
         };
         // It has waited too long for the transaction of another client.

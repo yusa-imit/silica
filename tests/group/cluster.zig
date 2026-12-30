@@ -38,6 +38,8 @@ pub const Cluster = struct {
     avoided: std.atomic.Value(u32) = .init(0),
     /// How often a client was told that something is done.
     done_count: std.atomic.Value(u64) = .init(0),
+    /// How many of them were more than a SELECT.
+    changes_count: std.atomic.Value(u64) = .init(0),
     /// How long a client waits for a reply before it tries another server.
     reply_timeout_ms: u32 = 300,
 
@@ -136,8 +138,12 @@ pub const Cluster = struct {
 
     pub fn awaitDone(self: *Cluster, more: u64) !void {
         const until = self.done_count.load(.monotonic) + more;
+        // Servers that can only read answer for a long time
+        const changes_until = self.changes_count.load(.monotonic) + @min(1, more);
         const start_ms = nowMs(self.io);
-        while (self.done_count.load(.monotonic) < until) {
+        while (self.done_count.load(.monotonic) < until or
+            self.changes_count.load(.monotonic) < changes_until)
+        {
             if (nowMs(self.io) - start_ms > patience_ms) return error.NoProgress;
             // A client has found something wrong
             if (self.stopping.load(.monotonic)) return error.Stopped;

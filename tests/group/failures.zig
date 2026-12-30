@@ -125,7 +125,9 @@ fn runCluster(
 fn runTurns(cluster: *Cluster, random: std.Random, failure: Failure, count: u32) !void {
     for (0..count) |turn| {
         if (cluster.stopping.load(.monotonic)) return;
-        try cluster.awaitDone(random.uintLessThan(u64, 300));
+        // Now and then the next leader is gone before it has done anything
+        const is_hasty = failure == .cut and random.uintLessThan(u32, 3) == 0;
+        try cluster.awaitDone(if (is_hasty) 0 else random.uintLessThan(u64, 300));
         const leader = try cluster.awaitLeader(null);
         switch (failure) {
             .kill, .slow => try runKill(cluster, random, leader, turn),
@@ -201,7 +203,8 @@ fn runCut(cluster: *Cluster, random: std.Random, leader: *Node) !void {
     cutOff(cluster, leader, which != 1, which != 2);
     defer cutOff(cluster, leader, false, false);
     _ = try cluster.awaitLeader(leader);
-    try cluster.awaitDone(random.uintLessThan(u64, 200));
+    const is_hasty = random.uintLessThan(u32, 3) == 0;
+    try cluster.awaitDone(if (is_hasty) 0 else random.uintLessThan(u64, 200));
 }
 
 /// Whether nothing goes from `node` to the others, and nothing from them to it.
