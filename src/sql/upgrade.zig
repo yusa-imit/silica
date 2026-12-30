@@ -80,6 +80,7 @@ pub fn run(io: Io, gpa: Allocator, name: []const u8, options: engine.OpenOptions
         var db = try Database.openCurrent(io, gpa, new_path, .{
             .page_size = old.pager.page_size,
             .cache_size = options.cache_size,
+            .full_fsync = options.full_fsync,
         });
         defer db.close();
         try old.copyTo(&db);

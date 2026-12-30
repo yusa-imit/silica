@@ -306,6 +306,8 @@ pub const Server = struct {
         database_path: []const u8,
         /// Pages of the database that stay in memory, for all clients together.
         cache_pages: u32 = 2000,
+        /// See `OpenOptions.full_fsync`.
+        full_fsync: bool = false,
         login: login_mod.Method = .trust,
         /// To find the per-user config file. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
@@ -323,6 +325,7 @@ pub const Server = struct {
         errdefer allocator.destroy(database);
         database.* = try Database.open(io, allocator, config.database_path, .{
             .cache_size = config.cache_pages,
+            .full_fsync = config.full_fsync,
             .environ_map = config.environ_map,
             .is_of_group = config.group != null,
         });

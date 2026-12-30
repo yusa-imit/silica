@@ -407,7 +407,12 @@ fn addExamples(
             .imports = &.{.{ .name = "silica", .module = silica }},
         }),
     });
-    for ([_][]const u8{ "README.md", "docs/GETTING_STARTED.md", "docs/SQL_REFERENCE.md" }) |path| {
+    for ([_][]const u8{
+        "README.md",
+        "docs/API_REFERENCE.md",
+        "docs/GETTING_STARTED.md",
+        "docs/SQL_REFERENCE.md",
+    }) |path| {
         docs_test.root_module.addAnonymousImport(std.fs.path.basename(path), .{
             .root_source_file = b.path(path),
         });

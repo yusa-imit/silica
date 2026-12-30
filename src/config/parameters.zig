@@ -97,6 +97,13 @@ pub const all = [_]Definition{
         .is_in_blocks = true,
     },
     .{
+        .name = "wal_sync_method",
+        .kind = .{ .choice = &.{ &.{"fsync"}, &.{"fsync_writethrough"} } },
+        .default = "fsync",
+        .description = "How a commit waits for the disk, as the database was opened",
+        .is_fixed = true,
+    },
+    .{
         .name = "statement_timeout",
         .kind = milliseconds,
         .default = "0",

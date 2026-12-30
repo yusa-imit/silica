@@ -158,12 +158,14 @@ the default settings:
 |---|---|---|
 | The process crashes or is killed (`kill -9`) | all are there | is there as a whole or not at all |
 | The system crashes or loses power, on Linux | all are there | is there as a whole or not at all |
-| The same on macOS | the last ones can be missing, see below | |
+| The same on macOS | the last ones can be missing without `--full-fsync`, see below | |
 | The disk is full or has an error | all are there | fails with an error, changes nothing |
 
 - On macOS, `fsync` hands the data to the drive and does not wait until the drive has written it from
   its cache. A power cut can take the last commits and, if the drive has changed the order, damage the
-  file. SQLite has the same default there.
+  file. SQLite and PostgreSQL have the same default there. With `--full-fsync`, or
+  `OpenOptions.full_fsync` in a program, each commit waits for the drive too and takes many times as long.
+  [Three servers](docs/THREE_SERVERS.md) always do.
 - A disk with errors can also refuse to take a failed statement back out of the log. If the process ends
   before that has worked, the statement can be there after the next `open`.
 - No database can keep more than the disk does. Some disks report data as written that is still in a
@@ -224,11 +226,13 @@ write.
 - [Changelog](CHANGELOG.md)
 - [Getting Started](docs/GETTING_STARTED.md), [SQL Reference](docs/SQL_REFERENCE.md),
   [settings](docs/CONFIGURATION.md) and [Three Servers](docs/THREE_SERVERS.md)
+- [Coming from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database)
+- [API Reference](docs/API_REFERENCE.md) for programs in Zig
+- [Operations Guide](docs/OPERATIONS_GUIDE.md): a server that starts by itself, backups, monitoring, security
 - [Architecture](docs/ARCHITECTURE_GUIDE.md)
 
-The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
-[product document](docs/PRD.md) tell a lot of what is planned as if it were there. This page is the one
-to trust.
+The [product document](docs/PRD.md) and the [packaging guide](docs/PACKAGING.md) tell what was planned, as if it were
+there.
 
 ## License
 

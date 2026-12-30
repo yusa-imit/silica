@@ -1,866 +1,315 @@
 # Silica API Reference
 
-> **Much of this page is a plan.** It was written before the features were there, and names programs,
-> settings and functions that do not exist. [Getting Started](GETTING_STARTED.md) has what works today,
-> and [the README](../README.md#what-is-not-there) what does not.
-
-Comprehensive reference for the Silica Zig embedded API.
-
----
+A program in Zig can have a database in itself, without a server.
+[Getting Started](GETTING_STARTED.md#in-a-program) shows how to begin, and this page has the functions. The code here
+is a part of [`examples/api.zig`](../examples/api.zig), which the tests run. Other languages use the
+[server](GETTING_STARTED.md#the-server).
 
 ## Table of Contents
 
-- [Database](#database)
-  - [Database.open()](#databaseopen)
-  - [Database.close()](#databaseclose)
-  - [Database.awaitNotification()](#databaseawaitnotification)
-  - [Database.exec()](#databaseexec)
-  - [Database.prepare()](#databaseprepare)
-  - [Database.begin()](#databasebegin)
-  - [Database.commit()](#databasecommit)
-  - [Database.rollback()](#databaserollback)
-  - [Database.savepoint()](#databasesavepoint)
-  - [Database.releaseSavepoint()](#databasereleasesavepoint)
-  - [Database.rollbackToSavepoint()](#databaserollbacktosavepoint)
-- [PreparedStatement](#preparedstatement)
-  - [PreparedStatement.bind()](#preparedstatementbind)
-  - [PreparedStatement.execute()](#preparedstatementexecute)
-  - [PreparedStatement.close()](#preparedstatementclose)
-- [QueryResult](#queryresult)
-  - [QueryResult.deinit()](#queryresultdeinit)
-- [RowIterator](#rowiterator)
-  - [RowIterator.next()](#rowiteratornext)
-- [Row](#row)
-  - [Row.deinit()](#rowdeinit)
-- [Value](#value)
-- [Isolation Levels](#isolation-levels)
-- [Error Types](#error-types)
-- [Configuration](#configuration)
-- [C FFI API](#c-ffi-api)
+- [Opening a Database](#opening-a-database)
+- [Statements](#statements)
+- [Values](#values)
+- [Prepared Statements](#prepared-statements)
+- [Transactions](#transactions)
+- [Threads and Sessions](#threads-and-sessions)
+- [Copies and COPY](#copies-and-copy)
+- [Notifications](#notifications)
+- [Errors](#errors)
+
+What the module has besides `Database`, `OpenOptions`, `PreparedStatement`, `QueryResult`, `Row`, `Value` and
+`version` are its own parts, which change from one version to the next.
 
 ---
 
-## Database
+## Opening a Database
 
-The `Database` struct is the main entry point for embedded database access. It manages connections, transactions, and query execution.
-
-### Database.open()
-
-Opens or creates a database file.
-
-```zig
-pub fn open(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    options: OpenOptions,
-) !Database
-```
-
-**Parameters:**
-- `io`: The `std.Io` used for files, clocks, locks and randomness; kept until `close()`, so it must
-  outlive the database. A program gets one from `main(init: std.process.Init)` as `init.io`; silica
-  never creates its own
-- `allocator`: Memory allocator for database operations
-- `path`: Database file path (use `":memory:"` for in-memory database)
-- `options`: Configuration options
-
-**OpenOptions:**
-```zig
-pub const OpenOptions = struct {
-    page_size: u32 = 4096,           // Page size in bytes (512-65536)
-    cache_size: u32 = 2000,          // Pages kept in memory, and changed ones of a transaction
-    wal_mode: bool = true,           // Commits wait for the disk: see "What a Commit Promises"
-                                     // in the README
-    exclusive: bool = true,          // Fail if the file is open already. If all say `false`, each
-                                     // Database of the process is a session of its own
-    write_back_pages: u32 = 1000,    // Pages in the log until a commit copies them to the file
-    lock_timeout_ms: ?u32 = null,    // How long to wait for the transaction of another session: 5 seconds
-    // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
-    environ_map: ?*const std.process.Environ.Map = null,
-};
-```
-
-**Returns:** `Database` instance
-
-**Cancelation:** calls on a `Database` do not return `error.Canceled`. When the calling task is
-canceled, the running statement, commit or checkpoint finishes first and the request is seen at the
-task's next cancelation point.
-
-**Errors:**
-- `error.FileNotFound` — Database file doesn't exist and creation failed
-- `error.InvalidPageSize` — Page size not power of 2 or out of range
-- `error.CorruptDatabase` — Database file header invalid
-- `error.FileLocked` — The file is open already, in this or another process
-- `error.OutOfMemory` — Allocation failed
-
-**Example:**
-```zig
-var db = try Database.open(io, allocator, "myapp.db", .{
-    .page_size = 8192,
-    .cache_size = 5000,
-});
-defer db.close();
-```
-
----
-
-### Database.openSession()
-
-Opens one more session on the same database, for example for another thread.
-
-```zig
-pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database
-```
-
-The new `Database` has transactions and settings of its own. It sees what the others have committed, and
-none of them waits to read. This also works for `:memory:` and with `exclusive = true`. Of the options,
-only `lock_timeout_ms` and `environ_map` have an effect. Each session has to be closed, in any order.
-
-The allocator of the first session has to be safe for all threads that have one.
-
-**Example:**
-```zig
-var other = try db.openSession(allocator, .{});
-defer other.close();
-```
-
----
-
-### Database.close()
-
-Closes the database, flushing pending writes and releasing resources.
-
-```zig
+```zig signature
+pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, options: OpenOptions) !Database
 pub fn close(self: *Database) void
 ```
 
-**Notes:**
-- Rolls back a transaction that is still open
-- The last session copies the log to the file and deletes it. If that fails, for example because the
-  disk is full, the log stays, and the next `open` does it
-- Must be called once
+`open` makes the file if there is none. The path `:memory:` gives a database that ends with `close`. The program gets an
+`io` from `main(init: std.process.Init)` as `init.io`; it has to stay until `close`, and so has the allocator.
 
-**Example:**
-```zig
-db.close();
+| Option | Default | Meaning |
+|---|---|---|
+| `page_size` | 4096 | Bytes of a page of a new file, a power of two from 512 to 65536. An entry of an index has room in half of one |
+| `cache_size` | 2000 | How many pages stay in memory, 8 MB. A transaction keeps as many changed ones there |
+| `wal_mode` | `true` | Whether a commit waits for the disk: see [What a Commit Promises](../README.md#what-a-commit-promises) |
+| `full_fsync` | `false` | Whether it waits for the cache of the drive too, on macOS |
+| `exclusive` | `true` | Whether `open` fails if the file is open already. If all of a process say `false`, they share it |
+| `write_back_pages` | 1000 | How many changed pages can be in the log until a commit copies them to the file |
+| `lock_timeout_ms` | `null` | How long a change waits for the transaction of another session: what `silica.conf` says, or 5 seconds |
+| `environ_map` | `null` | Finds `~/.config/silica/silica.conf`. Pass `init.environ_map` if the program wants it |
+
+It fails with `error.FileLocked` if the file is open already, with `error.InvalidMagic` or `error.Corrupted` if it is no
+database or a damaged one, with `error.UnsupportedVersion` if a newer Silica has written it, and with the errors of the
+file system.
+
+`close` takes back a transaction that is open. The last session copies the log to the file and deletes it. If that
+fails, for example because the disk is full, the log stays, and the next `open` does it.
+
+Calls on a `Database` do not return `error.Canceled`. When the task that calls is canceled, the statement or the commit
+finishes first, and the task sees the request at its next point of cancelation.
+
+## Statements
+
+```zig signature
+pub fn exec(self: *Database, sql: []const u8) EngineError!QueryResult
+
+pub const QueryResult = struct {
+    rows: ?RowIterator, // of a statement that gives rows
+    rows_affected: u64, // of one that changes some
+    message: []const u8, // such as "CREATE TABLE"
+    pub fn close(self: *QueryResult, allocator: Allocator) void
+};
+pub const Row = struct { columns: []const []const u8, values: []Value };
 ```
 
----
-
-### Database.backup()
-
-Writes a copy of everything that is committed to a new file, while the database stays open.
+`exec` runs one statement. `close` its result with the allocator of the database, also if it has no rows. Values belong
+into [parameters](#prepared-statements) and never into the text of the statement.
 
 ```zig
-pub fn backup(self: *Database, path: []const u8) !void
-```
-
-When it returns, the copy is on the disk. Copying the file by other means misses changes that are only
-in the log.
-
-**Errors:**
-- `error.TransactionInProgress` — Run COMMIT or ROLLBACK first
-- `error.PathAlreadyExists` — There is a file at `path`, or a log for it
-
----
-
-### Database.awaitNotification()
-
-Waits for what another session tells this one with [NOTIFY](SQL_REFERENCE.md#listen-and-notify).
-
-```zig
-pub fn awaitNotification(self: *Database, arena: Allocator, timeout: Io.Timeout) !?Received
-```
-
-The session hears only of the channels that it has named in LISTEN. The result has the `channel`, the `payload` and
-the number of the `session` that has sent it, and `arena` owns the texts. It is null when `timeout` is over.
-`takeNotification(arena)` gives what is there without waiting.
-
-**Example:**
-```zig
-_ = try db.exec("LISTEN jobs");
-while (try db.awaitNotification(arena, .none)) |received| {
-    std.debug.print("{s}\n", .{received.payload});
-}
-```
-
-**Errors:**
-- `error.TransactionInProgress` — Nothing comes before COMMIT or ROLLBACK
-
----
-
-### Database.exec()
-
-Executes a SQL statement and returns results.
-
-```zig
-pub fn exec(
-    self: *Database,
-    sql: []const u8,
-    params: anytype,
-) !QueryResult
-```
-
-**Parameters:**
-- `sql`: SQL statement (supports `?` placeholders)
-- `params`: Tuple of parameter values (must match placeholder count)
-
-**Returns:** `QueryResult` containing rows (for SELECT) or affected row count (for DML)
-
-**Errors:**
-- `error.SyntaxError` — SQL parsing failed
-- `error.UnknownTable` — Table doesn't exist
-- `error.UnknownColumn` — Column doesn't exist
-- `error.TypeMismatch` — Parameter type doesn't match expected type
-- `error.UniqueViolation` — Unique constraint violated
-- `error.ForeignKeyViolation` — Foreign key constraint violated
-- `error.LockConflict` — Row locked by another transaction
-- `error.SerializationFailure` — Transaction conflict (retry required)
-
-**Example:**
-```zig
-// DDL
-_ = try db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", .{});
-
-// INSERT
-_ = try db.exec("INSERT INTO users VALUES (?, ?)", .{ 1, "Alice" });
-
-// SELECT
-var result = try db.exec("SELECT id, name FROM users WHERE id = ?", .{1});
-defer result.deinit();
-
-if (result.rows) |*rows| {
-    while (try rows.next()) |row| {
+/// Prints each row of a query with the names of its columns.
+fn printRows(gpa: std.mem.Allocator, db: *silica.Database, sql: []const u8, out: *std.Io.Writer) !void {
+    var result = try db.exec(sql);
+    defer result.close(gpa);
+    const rows = result.rows orelse return out.print("{d} rows changed\n", .{result.rows_affected});
+    while (try rows.next()) |next| {
+        var row = next;
         defer row.deinit();
-        const id = row.values[0].integer;
-        const name = row.values[1].text;
-        std.debug.print("User: {}, {s}\n", .{ id, name });
+        for (row.columns, row.values) |name, value| {
+            try out.print("{s} = ", .{name});
+            try printValue(value, out);
+            try out.writeAll("\n");
+        }
     }
 }
-
-// UPDATE
-const update_result = try db.exec("UPDATE users SET name = ? WHERE id = ?", .{ "Bob", 1 });
-defer update_result.deinit();
-std.debug.print("Updated {} rows\n", .{update_result.rows_affected});
 ```
 
----
+The rows are read from the file one after the other, so a large result does not have to fit into memory. `next` can
+fail too, for example at a division by zero in the hundredth row. A row and its values are gone after `deinit` and
+after the next `next`: copy what has to stay.
 
-### Database.prepare()
+`db.notices.items` has what the statement has told on the way, such as `relation "users" already exists, skipping`.
 
-Prepares a SQL statement for repeated execution with different parameters (46x-52x faster than `exec()`).
+## Values
 
-```zig
-pub fn prepare(
-    self: *Database,
-    sql: []const u8,
-) !PreparedStatement
-```
+`Value` is a union with a field for each kind of type:
 
-**Parameters:**
-- `sql`: SQL statement with `?` placeholders
-
-**Returns:** `PreparedStatement` handle
-
-**Errors:** Same as `exec()` (syntax errors detected at prepare time)
-
-**Example:**
-```zig
-var stmt = try db.prepare("INSERT INTO users VALUES (?, ?)");
-defer stmt.close();
-
-try stmt.bind(0, .{ .integer = 1 });
-try stmt.bind(1, .{ .text = "Alice" });
-_ = try stmt.execute();
-
-try stmt.bind(0, .{ .integer = 2 });
-try stmt.bind(1, .{ .text = "Bob" });
-_ = try stmt.execute();
-```
-
----
-
-### Database.begin()
-
-Starts a new transaction.
+| Field | Of | What it is |
+|---|---|---|
+| `.null_value` | all types | NULL |
+| `.integer` | SMALLINT, INTEGER, BIGINT | An `i64` |
+| `.real` | REAL, DOUBLE PRECISION | An `f64` |
+| `.numeric` | NUMERIC | `value`, an `i128`, and `scale`: 123.45 is 12345 with the scale 2 |
+| `.text` | TEXT, VARCHAR, CHAR | UTF-8. `.citext` for CITEXT |
+| `.blob` | BLOB, BYTEA | Bytes |
+| `.boolean` | BOOLEAN | A `bool` |
+| `.date` | DATE | Days since 1970-01-01 |
+| `.time` | TIME | Microseconds since midnight |
+| `.timestamp`, `.timestamptz` | TIMESTAMP, TIMESTAMPTZ | Microseconds since 1970-01-01, for the second one in UTC |
+| `.interval` | INTERVAL | `months`, `days` and `micros` |
+| `.uuid` | UUID | 16 bytes |
+| `.json`, `.jsonb`, `.jsonpath` | JSON, JSONB, JSONPATH | The text |
+| `.array` | arrays | A slice of values |
+| `.range`, `.multirange` | INT4RANGE and the others | The ends |
+| `.@"enum"` | what CREATE TYPE ... AS ENUM has made | `text` |
+| `.record` | rows as one value | The values |
+| `.inet`, `.cidr`, `.tsvector`, `.tsquery` | the types of that name | Read them as texts with `column::TEXT` |
 
 ```zig
-pub fn begin(self: *Database, isolation_level: ?IsolationLevel) !void
-```
-
-**Parameters:**
-- `isolation_level`: Override default isolation level for this transaction (optional)
-
-**Errors:**
-- `error.TransactionAlreadyActive` — Cannot nest transactions (use savepoints instead)
-
-**Example:**
-```zig
-try db.begin(.serializable);
-defer db.rollback() catch {};  // Ensure cleanup on error
-
-try db.exec("INSERT INTO accounts VALUES (1, 100)", .{});
-try db.exec("INSERT INTO accounts VALUES (2, 200)", .{});
-
-try db.commit();
-```
-
----
-
-### Database.commit()
-
-Commits the active transaction, making changes durable.
-
-```zig
-pub fn commit(self: *Database) !void
-```
-
-**Errors:**
-- `error.NoActiveTransaction` — No transaction to commit
-- `error.SerializationFailure` — Conflict detected (SERIALIZABLE only)
-
-**Example:**
-```zig
-try db.begin(null);
-_ = try db.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 1", .{});
-try db.commit();
-```
-
----
-
-### Database.rollback()
-
-Aborts the active transaction, discarding all changes.
-
-```zig
-pub fn rollback(self: *Database) !void
-```
-
-**Errors:**
-- `error.NoActiveTransaction` — No transaction to rollback
-
-**Example:**
-```zig
-try db.begin(null);
-_ = try db.exec("DELETE FROM users", .{});
-try db.rollback();  // No changes persisted
-```
-
----
-
-### Database.savepoint()
-
-Creates a savepoint within a transaction (allows partial rollback).
-
-```zig
-pub fn savepoint(self: *Database, name: []const u8) !void
-```
-
-**Parameters:**
-- `name`: Savepoint identifier
-
-**Errors:**
-- `error.NoActiveTransaction` — Must be called within a transaction
-
-**Example:**
-```zig
-try db.begin(null);
-_ = try db.exec("INSERT INTO users VALUES (1, 'Alice')", .{});
-
-try db.savepoint("sp1");
-_ = try db.exec("INSERT INTO users VALUES (2, 'Bob')", .{});
-
-try db.rollbackToSavepoint("sp1");  // Bob not inserted
-try db.commit();  // Only Alice committed
-```
-
----
-
-### Database.releaseSavepoint()
-
-Releases a savepoint, keeping its changes but freeing resources.
-
-```zig
-pub fn releaseSavepoint(self: *Database, name: []const u8) !void
-```
-
-**Parameters:**
-- `name`: Savepoint identifier
-
-**Errors:**
-- `error.UnknownSavepoint` — Savepoint doesn't exist
-
----
-
-### Database.rollbackToSavepoint()
-
-Rolls back to a savepoint, discarding changes made after it.
-
-```zig
-pub fn rollbackToSavepoint(self: *Database, name: []const u8) !void
-```
-
-**Parameters:**
-- `name`: Savepoint identifier
-
-**Errors:**
-- `error.UnknownSavepoint` — Savepoint doesn't exist
-
----
-
-## PreparedStatement
-
-Represents a pre-compiled SQL statement with parameter placeholders.
-
-### PreparedStatement.bind()
-
-Binds a parameter value to a placeholder position.
-
-```zig
-pub fn bind(self: *PreparedStatement, index: u32, value: Value) !void
-```
-
-**Parameters:**
-- `index`: Zero-based placeholder index
-- `value`: Parameter value (tagged union)
-
-**Errors:**
-- `error.IndexOutOfBounds` — Invalid parameter index
-- `error.TypeMismatch` — Value type doesn't match expected type
-
-**Example:**
-```zig
-var stmt = try db.prepare("SELECT * FROM users WHERE id = ? AND name = ?");
-defer stmt.close();
-
-try stmt.bind(0, .{ .integer = 42 });
-try stmt.bind(1, .{ .text = "Alice" });
-
-var result = try stmt.execute();
-defer result.deinit();
-```
-
----
-
-### PreparedStatement.execute()
-
-Executes the prepared statement with bound parameters.
-
-```zig
-pub fn execute(self: *PreparedStatement) !QueryResult
-```
-
-**Returns:** `QueryResult` (same as `Database.exec()`)
-
-**Errors:** Same as `Database.exec()` (runtime errors)
-
-**Example:**
-```zig
-var stmt = try db.prepare("INSERT INTO logs (timestamp, message) VALUES (?, ?)");
-defer stmt.close();
-
-for (events) |event| {
-    try stmt.bind(0, .{ .integer = event.timestamp });
-    try stmt.bind(1, .{ .text = event.message });
-    _ = try stmt.execute();
+fn printValue(value: silica.Value, out: *std.Io.Writer) !void {
+    switch (value) {
+        .null_value => try out.writeAll("NULL"),
+        .integer => |number| try out.print("{d}", .{number}),
+        .real => |number| try out.print("{d}", .{number}),
+        .text => |text| try out.writeAll(text),
+        .boolean => |is_true| try out.print("{}", .{is_true}),
+        .date => |days| try out.print("{d} days since 1970", .{days}),
+        else => try out.print("a {t}", .{value}),
+    }
 }
 ```
 
----
+A cast in the statement is the simplest way to get a text of anything: `SELECT total::TEXT`.
 
-### PreparedStatement.close()
+## Prepared Statements
 
-Frees resources associated with the prepared statement.
+```zig signature
+pub fn prepare(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement
 
-```zig
+pub fn bind(self: *PreparedStatement, index: usize, value: Value) !void
+pub fn execute(self: *PreparedStatement) !QueryResult
 pub fn close(self: *PreparedStatement) void
 ```
 
-**Notes:**
-- Must be called to avoid memory leaks
-- Safe to call multiple times (idempotent)
-
----
-
-## QueryResult
-
-Represents the result of a SQL query (rows or affected row count).
+`$1`, `$2` and so on, or `?` for the next one, stand for values that `bind` gives. **The first index is 0.** `bind`
+keeps a copy, and the value stays for the next `execute`. All have to be bound, or it is `error.UnboundParameter`.
 
 ```zig
-pub const QueryResult = struct {
-    rows: ?RowIterator,      // SELECT results (null for DML)
-    rows_affected: u64,       // DML affected row count (0 for SELECT)
-    columns: []const []const u8,  // Column names (SELECT only)
-};
-```
-
-### QueryResult.deinit()
-
-Frees memory associated with the query result.
-
-```zig
-pub fn deinit(self: *QueryResult) void
-```
-
-**Example:**
-```zig
-var result = try db.exec("SELECT * FROM users", .{});
-defer result.deinit();
-```
-
----
-
-## RowIterator
-
-Iterator for result rows (cursor).
-
-### RowIterator.next()
-
-Fetches the next row from the result set.
-
-```zig
-pub fn next(self: *RowIterator) !?Row
-```
-
-**Returns:**
-- `Row` if more rows available
-- `null` if end of result set
-
-**Errors:**
-- `error.IoError` — Disk read failed
-
-**Example:**
-```zig
-var result = try db.exec("SELECT id, name FROM users", .{});
-defer result.deinit();
-
-if (result.rows) |*rows| {
-    while (try rows.next()) |row| {
-        defer row.deinit();
-        std.debug.print("id={}, name={s}\n", .{ row.values[0].integer, row.values[1].text });
+/// Adds rows with one statement that is read once, all of them or none.
+fn addLines(gpa: std.mem.Allocator, db: *silica.Database, lines: []const []const u8) !void {
+    try db.beginTransaction(.read_committed);
+    errdefer db.rollbackTransaction() catch {};
+    var insert = try db.prepare(gpa, "INSERT INTO log (line, length) VALUES ($1, $2)");
+    defer insert.close();
+    for (lines) |line| {
+        try insert.bind(0, .{ .text = line });
+        try insert.bind(1, .{ .integer = @intCast(line.len) });
+        var result = try insert.execute();
+        result.close(gpa);
     }
+    try db.commitTransaction();
 }
 ```
 
----
+The statement is read and planned once, so many calls are faster than with `exec`. After an ALTER TABLE, prepare it
+again.
 
-## Row
+## Transactions
 
-Represents a single result row.
+A statement alone is a transaction of its own. BEGIN, COMMIT, ROLLBACK and SAVEPOINT work through `exec`, and there are
+functions:
 
-```zig
-pub const Row = struct {
-    values: []Value,  // Column values (array length = column count)
-};
+```zig signature
+pub fn beginTransaction(self: *Database, isolation: IsolationLevel) EngineError!void
+pub fn commitTransaction(self: *Database) EngineError!void
+pub fn rollbackTransaction(self: *Database) EngineError!void
+pub fn createSavepoint(self: *Database, name: []const u8) EngineError!void
+pub fn releaseSavepoint(self: *Database, name: []const u8) EngineError!void
+pub fn rollbackToSavepoint(self: *Database, name: []const u8) EngineError!void
 ```
 
-### Row.deinit()
+**A statement that fails does not end the transaction** in a program, other than on the server: COMMIT keeps what the
+others did. So roll it back with `errdefer`. After an error of `commitTransaction`, it has ended and nothing of it is
+left.
 
-Frees memory for the row (required for TEXT/BLOB values).
-
-```zig
-pub fn deinit(self: *Row) void
-```
-
-**Example:**
-```zig
-while (try rows.next()) |row| {
-    defer row.deinit();  // MUST call to avoid leaks
-    // ... use row
-}
-```
-
----
-
-## Value
-
-Tagged union representing a SQL value.
-
-```zig
-pub const Value = union(enum) {
-    null,
-    integer: i64,
-    real: f64,
-    text: []const u8,
-    blob: []const u8,
-    boolean: bool,
-};
-```
-
-**Access Pattern:**
-```zig
-switch (value) {
-    .null => std.debug.print("NULL\n", .{}),
-    .integer => |n| std.debug.print("{}\n", .{n}),
-    .real => |f| std.debug.print("{d}\n", .{f}),
-    .text => |s| std.debug.print("{s}\n", .{s}),
-    .blob => |b| std.debug.print("BLOB({} bytes)\n", .{b.len}),
-    .boolean => |b| std.debug.print("{}\n", .{b}),
-}
-```
-
----
-
-## Isolation Levels
-
-```zig
-pub const IsolationLevel = enum {
-    read_committed,    // Each statement reads the last commit
-    repeatable_read,   // All statements read the commit that was the last one at BEGIN
-    serializable,      // The same as repeatable_read
-};
-```
-
-**What each level does:**
-
-| | READ COMMITTED | REPEATABLE READ, SERIALIZABLE |
+| | `.read_committed` | `.repeatable_read`, `.serializable` |
 |---|---|---|
 | Sees changes that are not committed | Never | Never |
 | Two SELECTs can see different commits | Yes, until the transaction changes something | No |
 | `UPDATE t SET n = n + 1` can lose the change of another session | No | No |
 | A number that the program reads, changes and writes back can lose one | Yes, without SELECT ... FOR UPDATE | No |
-| Fails with `SerializationFailure` | Never | At its first change, if anybody has committed a change since BEGIN |
+| Fails with `error.SerializationFailure` | Never | At its first change, if anybody has committed a change since BEGIN |
 
-From its first change or SELECT ... FOR UPDATE on, a transaction is the only one that can change
-something, and it reads the newest state. The others go on reading what is committed.
-
----
-
-## Error Types
+From its first change or SELECT ... FOR UPDATE on, a transaction is the only one that can change something, and it reads
+the newest state. The others go on reading what is committed. Theirs wait to change something, and fail with
+`error.LockConflict` after `lock_timeout_ms`.
 
 ```zig
-pub const DatabaseError = error{
-    // File I/O
-    FileNotFound,
-    PermissionDenied,
-    IoError,
+/// Adds one to a counter. Runs again if somebody else was faster.
+fn addOne(gpa: std.mem.Allocator, db: *silica.Database) !void {
+    while (true) {
+        addOneOnce(gpa, db) catch |err| switch (err) {
+            error.SerializationFailure => continue,
+            else => return err,
+        };
+        return;
+    }
+}
 
-    // Database format
-    CorruptDatabase,
-    InvalidPageSize,
-    IncompatibleVersion,
-
-    // SQL parsing
-    SyntaxError,
-    UnknownTable,
-    UnknownColumn,
-    UnknownFunction,
-
-    // Type system
-    TypeMismatch,
-    InvalidCast,
-
-    // Constraints
-    UniqueViolation,
-    ForeignKeyViolation,
-    NotNullViolation,
-    CheckViolation,
-
-    // Transactions
-    NoActiveTransaction,
-    TransactionAlreadyActive,
-    LockConflict,
-    DeadlockDetected,
-    SerializationFailure,
-    UnknownSavepoint,
-
-    // Prepared statements
-    IndexOutOfBounds,
-    ParameterNotBound,
-
-    // System
-    OutOfMemory,
-    Overflow,
-};
-```
-
-**Retry Logic (Serialization Failures):**
-```zig
-const max_retries = 3;
-var attempt: u32 = 0;
-
-while (attempt < max_retries) : (attempt += 1) {
-    try db.begin(.serializable);
-
-    db.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 1", .{}) catch |err| {
-        try db.rollback();
-        if (err == error.SerializationFailure and attempt < max_retries - 1) {
-            try io.sleep(.fromMilliseconds(100), .awake);  // Backoff
-            continue;
-        }
-        return err;
-    };
-
-    try db.commit();
-    break;
+fn addOneOnce(gpa: std.mem.Allocator, db: *silica.Database) !void {
+    try db.beginTransaction(.repeatable_read);
+    errdefer db.rollbackTransaction() catch {};
+    var result = try db.exec("UPDATE counter SET n = n + 1");
+    result.close(gpa);
+    try db.commitTransaction();
 }
 ```
 
----
+## Threads and Sessions
 
-## Configuration
+```zig signature
+pub fn openSession(self: *Database, allocator: Allocator, options: OpenOptions) !Database
 
-Runtime configuration via SQL:
-
-```zig
-// Set parameter
-_ = try db.exec("SET work_mem = '64MB'", .{});
-
-// Show current value
-var result = try db.exec("SHOW work_mem", .{});
-defer result.deinit();
-
-// Reset to default
-_ = try db.exec("RESET work_mem", .{});
-
-// Show all parameters
-var all = try db.exec("SHOW ALL", .{});
-defer all.deinit();
+pub fn acquire(self: *Database) Exclusive
+pub fn release(self: Exclusive) void
 ```
 
-See [Settings](CONFIGURATION.md) for all of them.
+**Give each thread a session of its own** with `openSession`. It has transactions and settings of its own, sees what the
+others have committed, and never waits to read. That also works for `:memory:` and with `exclusive = true`. Of the
+options, only `lock_timeout_ms` and `environ_map` have an effect. Close each session, in any order. The allocator of the
+first session has to be safe for all threads.
 
----
+Threads can share one `Database` too. Then `acquire` holds it from a statement until its rows are read, as
+[Getting Started](GETTING_STARTED.md#in-a-program) shows. While it is held, use the functions `execSQL`, `prepare` and
+`execute` of what `acquire` gives, because those of `Database` would wait for ever.
 
-## C FFI API
+## Copies and COPY
 
-Silica provides a C-compatible API for interoperability.
+```zig signature
+pub fn backup(self: *Database, path: []const u8) !void
+pub fn copyFrom(self: *Database, sql: []const u8, reader: *std.Io.Reader) EngineError!u64
+pub fn copyTo(self: *Database, sql: []const u8, out: *std.Io.Writer) EngineError!u64
+```
 
-### Example (C)
+`backup` writes all that is committed to a new file while the program goes on, and waits until the copy is on the disk.
+It fails with `error.PathAlreadyExists` if there is a file at `path` or a log for it, and with
+`error.TransactionInProgress` in a transaction.
 
-```c
-#include "silica.h"
+`copyFrom` is the fastest way to bring many rows in, and `copyTo` writes the rows of a table or a query. Both give the
+number of rows. The formats are those of [COPY](SQL_REFERENCE.md#copy).
 
-int main(void) {
-    // Open database
-    silica_db_t *db = silica_open("mydb.db", NULL);
-    if (!db) {
-        fprintf(stderr, "Failed to open database\n");
-        return 1;
-    }
-
-    // Execute SQL
-    char *errmsg = NULL;
-    int rc = silica_exec(db, "CREATE TABLE users (id INTEGER, name TEXT)", &errmsg);
-    if (rc != SILICA_OK) {
-        fprintf(stderr, "Error: %s\n", errmsg);
-        silica_free(errmsg);
-        silica_close(db);
-        return 1;
-    }
-
-    // Prepared statement
-    silica_stmt_t *stmt = silica_prepare(db, "INSERT INTO users VALUES (?, ?)", &errmsg);
-    if (!stmt) {
-        fprintf(stderr, "Prepare error: %s\n", errmsg);
-        silica_free(errmsg);
-        silica_close(db);
-        return 1;
-    }
-
-    silica_bind_int(stmt, 0, 1);
-    silica_bind_text(stmt, 1, "Alice", -1);
-    silica_execute(stmt);
-
-    silica_finalize(stmt);
-    silica_close(db);
-    return 0;
+```zig
+/// Reads a CSV file into a table, and gives the number of its rows.
+fn load(db: *silica.Database, file: *std.Io.Reader) !u64 {
+    return db.copyFrom("COPY log (line, length) FROM STDIN WITH (FORMAT csv, HEADER)", file);
 }
 ```
 
-### C API Functions
+## Notifications
 
-```c
-// Database management
-silica_db_t* silica_open(const char *path, const char *options);
-void silica_close(silica_db_t *db);
-
-// Direct execution
-int silica_exec(silica_db_t *db, const char *sql, char **errmsg);
-
-// Prepared statements
-silica_stmt_t* silica_prepare(silica_db_t *db, const char *sql, char **errmsg);
-int silica_bind_int(silica_stmt_t *stmt, int index, int64_t value);
-int silica_bind_double(silica_stmt_t *stmt, int index, double value);
-int silica_bind_text(silica_stmt_t *stmt, int index, const char *value, int len);
-int silica_bind_blob(silica_stmt_t *stmt, int index, const void *value, int len);
-int silica_bind_null(silica_stmt_t *stmt, int index);
-
-int silica_execute(silica_stmt_t *stmt);
-int silica_step(silica_stmt_t *stmt);  // SILICA_ROW, SILICA_DONE, or error
-int silica_finalize(silica_stmt_t *stmt);
-
-// Column access
-int silica_column_count(silica_stmt_t *stmt);
-const char* silica_column_name(silica_stmt_t *stmt, int index);
-int silica_column_type(silica_stmt_t *stmt, int index);
-int64_t silica_column_int(silica_stmt_t *stmt, int index);
-double silica_column_double(silica_stmt_t *stmt, int index);
-const char* silica_column_text(silica_stmt_t *stmt, int index);
-const void* silica_column_blob(silica_stmt_t *stmt, int index);
-int silica_column_bytes(silica_stmt_t *stmt, int index);
-
-// Transactions
-int silica_begin(silica_db_t *db);
-int silica_commit(silica_db_t *db);
-int silica_rollback(silica_db_t *db);
-
-// Memory management
-void silica_free(void *ptr);
-
-// Return codes
-#define SILICA_OK 0
-#define SILICA_ERROR 1
-#define SILICA_ROW 100
-#define SILICA_DONE 101
-
-// Type codes
-#define SILICA_INTEGER 1
-#define SILICA_REAL 2
-#define SILICA_TEXT 3
-#define SILICA_BLOB 4
-#define SILICA_NULL 5
+```zig signature
+pub fn awaitNotification(self: *Database, arena: Allocator, timeout: std.Io.Timeout) !?Received
+pub fn takeNotification(self: *Database, arena: Allocator) !?Received
 ```
 
-**Build C FFI:**
-```bash
-zig build-lib src/ffi.zig -dynamic -OReleaseSafe -femit-h=silica.h
-```
+A session that has said LISTEN hears what others send with [NOTIFY](SQL_REFERENCE.md#listen-and-notify).
+`awaitNotification` waits for it, and gives null when `timeout` is over. `takeNotification` gives what is there without
+waiting. The result has the `channel`, the `payload` and the number of the `session` that has sent it, and `arena` owns
+the texts. Nothing comes while the session has a transaction.
 
----
-
-## Performance Tips
-
-1. **Use Prepared Statements**: 46x-52x faster than `exec()` for repeated queries
-2. **Batch Inserts in Transactions**: Wrap multiple INSERTs in a single transaction
-3. **Index Hot Columns**: Create indexes on columns used in WHERE/JOIN clauses
-4. **Tune work_mem**: Increase for complex sorts/aggregates (default 4MB)
-5. **Use COPY for Bulk Loads**: Faster than individual INSERTs (server mode)
-6. **No VACUUM**: The pages of deleted rows and dropped tables are free for new ones at once. The file does
-   not get smaller. VACUUM only checks a table
-
-**Batch Insert Example:**
 ```zig
-try db.begin(null);
-defer db.rollback() catch {};
-
-var stmt = try db.prepare("INSERT INTO logs VALUES (?, ?)");
-defer stmt.close();
-
-for (0..10000) |i| {
-    try stmt.bind(0, .{ .integer = @intCast(i) });
-    try stmt.bind(1, .{ .text = "log entry" });
-    _ = try stmt.execute();
+/// Does each job as soon as somebody says that there is one.
+fn work(arena: std.mem.Allocator, db: *silica.Database, out: *std.Io.Writer) !void {
+    var result = try db.exec("LISTEN jobs");
+    result.close(db.allocator);
+    while (try db.awaitNotification(arena, .none)) |received| {
+        if (std.mem.eql(u8, received.payload, "stop")) return;
+        try out.print("{s}\n", .{received.payload});
+    }
 }
-
-try db.commit();  // 10K inserts in one transaction
 ```
 
----
+## Errors
 
-## Next Steps
+```zig signature
+pub fn failure(self: *const Database, err: anyerror) Failure
+```
 
-- **[Getting Started Guide](GETTING_STARTED.md)** — Comprehensive tutorial
-- **[SQL Reference](SQL_REFERENCE.md)** — Supported SQL syntax
-- **[Operations Guide](OPERATIONS_GUIDE.md)** — Backup, restore, monitoring
+The error itself is one of `EngineError`, and `failure` says the rest, until the next statement, ROLLBACK included:
+
+| Field | |
+|---|---|
+| `sqlstate` | The code of PostgreSQL, such as `23505` |
+| `message` | `duplicate key value violates unique constraint "users_pkey"` |
+| `detail`, `hint` | `Key (id)=(1) already exists.`, and what to do about it. Empty if there is none |
+| `position` | The byte of the statement where the mistake is, or null |
+| `context` | The lines of the functions where it happened |
+| `object` | The names of the `table`, the `column` and the `constraint` |
+
+These are the errors that programs handle most:
+
+| Error | When |
+|---|---|
+| `UniqueConstraintViolation` | The key is there already |
+| `ForeignKeyViolation`, `CheckConstraintViolation`, `ConstraintViolation` | A foreign key, a CHECK or a NOT NULL does not hold |
+| `LockConflict` | Another session has changed something and not ended its transaction. Try again |
+| `SerializationFailure` | Somebody was faster. Run the transaction again from its beginning |
+| `ParseError`, `AnalysisError`, `TableNotFound`, `ColumnNotFound` | The statement is wrong |
+| `InvalidValue`, `ValueOutOfRange`, `TypeMismatch`, `DivisionByZero` | A value is |
+| `StorageError` | The disk is full or has failed. Nothing of the statement is left |
+
+[`src/sql/engine.zig`](../src/sql/engine.zig) has all of them.

@@ -1,122 +1,52 @@
 # Silica Operations Guide
 
-> **Much of this page is a plan.** It was written before the features were there, and names programs,
-> settings and functions that do not exist. [Getting Started](GETTING_STARTED.md) has what works today,
-> and [the README](../README.md#what-is-not-there) what does not.
-
-**Production deployment, monitoring, tuning, and maintenance for Silica database**
-
-> **Version**: v0.12 (Phase 12: Production Readiness)
-> **Last Updated**: 2026-03-25
-
----
+How to run a server of Silica, look at what it does, make backups and find out what is wrong.
+[Getting Started](GETTING_STARTED.md) has the first steps, and [the README](../README.md#what-is-not-there) what
+is missing.
 
 ## Table of Contents
 
-1. [Installation & Deployment](#installation--deployment)
-2. [Backup & Restore](#backup--restore)
-3. [Monitoring](#monitoring)
-4. [Performance Tuning](#performance-tuning)
-5. [Maintenance Operations](#maintenance-operations)
-6. [Replication Setup](#replication-setup)
-7. [Troubleshooting](#troubleshooting)
-8. [Security Best Practices](#security-best-practices)
+1. [Installation](#installation)
+2. [A Server That Starts by Itself](#a-server-that-starts-by-itself)
+3. [Backup & Restore](#backup--restore)
+4. [Monitoring](#monitoring)
+5. [Making It Faster](#making-it-faster)
+6. [Upkeep](#upkeep)
+7. [When Something Is Wrong](#when-something-is-wrong)
+8. [Security](#security)
 
 ---
 
-## Installation & Deployment
+## Installation
 
-### System Requirements
+Each [release](https://github.com/yusa-imit/silica/releases) has programs for Linux, macOS and Windows. There are no
+packages for Homebrew, apt or dnf.
 
-**Minimum:**
-- OS: Linux, macOS, or Windows
-- CPU: 1 core
-- RAM: 512 MB
-- Disk: 100 MB for binary + database size
-
-**Recommended (Production):**
-- OS: Linux (Ubuntu 20.04+, Debian 11+, RHEL 8+)
-- CPU: 4+ cores
-- RAM: 4+ GB
-- Disk: SSD with sufficient IOPS (1000+ IOPS recommended)
-- Network: Low latency for replication (< 10ms RTT)
-
-### Installation Methods
-
-#### From Source
+From the source, with Zig 0.17.1 or a later 0.17:
 
 ```bash
-# Clone repository
-git clone --branch v2.0.0 https://github.com/yusa-imit/silica
+git clone https://github.com/yusa-imit/silica
 cd silica
-
-# Build release binary
-zig build -Doptimize=ReleaseFast
-
-# Install to system path
+zig build -Doptimize=ReleaseSafe
 sudo cp zig-out/bin/silica /usr/local/bin/
-
-# Verify installation
 silica --version
 ```
 
-#### From Package Managers
+`ReleaseSafe` ends the program where it has a mistake, and `ReleaseFast` would go on with wrong data. The releases are
+built that way too.
+
+It is tested on Linux. On macOS and Windows, CI only checks that it builds.
+
+## A Server That Starts by Itself
+
+On Linux with systemd, give the server a user and a directory of its own:
 
 ```bash
-# Homebrew (macOS/Linux)
-brew install silica
-
-# APT (Debian/Ubuntu)
-sudo apt install silica
-
-# DNF (Fedora/RHEL)
-sudo dnf install silica
+sudo useradd --system --home-dir /var/lib/silica --create-home --shell /usr/sbin/nologin silica
+sudo chmod 700 /var/lib/silica
 ```
 
-### Deployment Modes
-
-#### 1. Embedded Mode
-
-For single-process applications, use Silica as an embedded library:
-
-```zig
-const silica = @import("silica");
-
-pub fn main(init: std.process.Init) !void {
-    var db = try silica.Database.open(init.io, init.gpa, "myapp.db", .{
-        .environ_map = init.environ_map, // Finds ~/.config/silica/silica.conf
-    });
-    defer db.close();
-
-    // Your application logic
-}
-```
-
-#### 2. Server Mode (Client-Server)
-
-For multi-client applications, run Silica as a standalone server:
-
-**Configuration file** (`/etc/silica/silica.conf`):
-
-```ini
-# Network
-listen_addresses = '*'
-port = 5433
-max_connections = 100
-
-# Memory
-shared_buffers = 256MB
-work_mem = 4MB
-maintenance_work_mem = 64MB
-
-# WAL
-wal_level = replica
-fsync = on
-synchronous_commit = on
-wal_buffers = 16MB
-```
-
-**Systemd service** (`/etc/systemd/system/silica.service`):
+And `/etc/systemd/system/silica.service`:
 
 ```ini
 [Unit]
@@ -127,11 +57,11 @@ After=network.target
 Type=simple
 User=silica
 Group=silica
-ExecStart=/usr/local/bin/silica server --port 5433 /var/lib/silica/mydb.db
+WorkingDirectory=/var/lib/silica
+ExecStart=/usr/local/bin/silica server --port 5433 /var/lib/silica/silica.db
 Restart=on-failure
 RestartSec=5s
 
-# Security hardening
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -142,35 +72,30 @@ ReadWritePaths=/var/lib/silica
 WantedBy=multi-user.target
 ```
 
-**Start server:**
-
 ```bash
-# Enable and start service
-sudo systemctl enable silica
-sudo systemctl start silica
-
-# Check status
-sudo systemctl status silica
+sudo systemctl enable --now silica
+systemctl status silica
 ```
 
-**Stop server:** `systemctl stop`, Ctrl+C or a `SIGTERM`. The clients get the error 57P01, "terminating connection due
+**What is where:**
+
+| | |
+|---|---|
+| `/var/lib/silica/silica.db` | The database |
+| `/var/lib/silica/silica.db-wal/` | The log with the last commits. It belongs to the database: never delete or move one of them alone |
+| `/etc/silica/silica.conf` | The [settings](CONFIGURATION.md) of a session at its beginning, if you want others |
+| `journalctl -u silica` | What the server says. It writes to stderr and has no log file of its own |
+
+`silica --help` lists the options of the server: the port, the address, how many clients there can be, the memory
+for pages and the way to log in. They are options and not settings of the file.
+
+**It stops** with `systemctl stop`, Ctrl+C or a `SIGTERM`. The clients get the error 57P01, "terminating connection due
 to administrator command", what they have not committed is taken back, and the database is closed. This takes a moment,
 or up to 10 seconds if a client does not read its answers. A second signal ends the process at once, and so does
 `SIGKILL`. No commit is lost then either, but the next start has to read the log.
 
-### Directory Structure
-
-```
-/var/lib/silica/           # Data directory
-├── silica.db              # Main database file
-└── silica.db-wal/         # Write-Ahead Log: belongs to silica.db, never delete it alone
-
-/etc/silica/
-└── silica.conf            # Configuration file
-
-/var/log/silica/
-└── silica.log             # Server logs
-```
+**Several servers** with the same database, which go on when one of them is gone: see
+[Three Servers](THREE_SERVERS.md).
 
 ---
 
@@ -298,11 +223,7 @@ With a password, put it into `~/.pgpass` of the user who runs the script and not
 
 ## Monitoring
 
-### System Monitoring Views
-
-#### 1. Connection Monitoring (`pg_stat_activity`)
-
-**View active connections and queries:**
+### 1. Connection Monitoring (`pg_stat_activity`)
 
 ```sql
 SELECT pid, usename, application_name, client_addr, state, query
@@ -357,13 +278,11 @@ WHERE state LIKE 'idle in transaction%'
 ORDER BY xact_start;
 
 -- Stop the query of a session, or end the session
-SELECT pg_cancel_backend(12345);  -- Replace with actual PID
+SELECT pg_cancel_backend(12345);
 SELECT pg_terminate_backend(12345);
 ```
 
-#### 2. Lock Monitoring (`pg_locks`)
-
-**View current locks:**
+### 2. Lock Monitoring (`pg_locks`)
 
 ```sql
 SELECT locktype, mode, pid, classid, objid, relation::regclass, granted
@@ -393,59 +312,38 @@ JOIN pg_locks holder USING (locktype, classid, objid, objsubid)
 WHERE holder.granted AND NOT waiting.granted;
 ```
 
-#### 3. Replication Monitoring
-
-`RAFT STATUS` on the server that leads, see [Three Servers](THREE_SERVERS.md#servers-that-come-and-go).
-
-### System Catalog Queries
-
-**List all tables:**
+### 3. What Takes Space
 
 ```sql
-SELECT table_name
+SELECT table_name,
+       pg_size_pretty(pg_relation_size(table_name::regclass)) AS rows,
+       pg_size_pretty(pg_indexes_size(table_name::regclass)) AS indexes
 FROM information_schema.tables
-WHERE table_schema = 'public';
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+ORDER BY pg_total_relation_size(table_name::regclass) DESC;
 ```
 
-**Table size:**
+### 4. What to Watch
 
-```sql
-SELECT
-    table_name,
-    pg_size_pretty(pg_total_relation_size(table_name::regclass)) AS total_size,
-    pg_size_pretty(pg_relation_size(table_name::regclass)) AS table_size,
-    pg_size_pretty(pg_indexes_size(table_name::regclass)) AS indexes_size
-FROM information_schema.tables
-WHERE table_schema = 'public';
-```
+There is no exporter for Prometheus. A program that asks for these every minute finds most trouble early:
 
-**Index usage:**
+| What | How | What it tells |
+|---|---|---|
+| An answer at all | `SELECT 1` | The server is there |
+| Sessions | `SELECT count(*) FROM pg_stat_activity` | Close to `--max-connections`: a program does not give its connections back |
+| The oldest open transaction | `SELECT max(now() - xact_start) FROM pg_stat_activity` | While it has changed something, nobody else can |
+| Space on the disk | `df`, `SELECT pg_database_size(current_database())` | A commit without space fails, and changes nothing |
+| The last good backup | The age of its file | |
 
-```sql
-SELECT
-    indexname,
-    idx_scan AS scans,
-    idx_tup_read AS tuples_read,
-    idx_tup_fetch AS tuples_fetched
-FROM pg_stat_user_indexes
-ORDER BY idx_scan DESC;
-```
+Nothing writes slow statements into a log. `pg_stat_activity` has those that run, and a client can measure its own.
 
-### Query Performance Analysis
+---
 
-#### EXPLAIN
+## Making It Faster
 
-**Analyze query execution plan:**
+### A Statement That Is Slow
 
-```sql
--- Which indexes the statement would use
-EXPLAIN SELECT * FROM users WHERE age > 25;
-
--- Run it, and show the rows and the time of each step
-EXPLAIN ANALYZE SELECT * FROM users WHERE age > 25;
-```
-
-**Output:**
+`EXPLAIN ANALYZE` runs it and shows the rows and the time of each step:
 
 ```text
 Seq Scan on users  (cost=0.00..28.50 rows=333 width=40) (actual time=0.012..0.301 rows=480 loops=1)
@@ -455,62 +353,22 @@ Planning Time: 0.055 ms
 Execution Time: 0.330 ms
 ```
 
-**Key metrics:**
+Many `Rows Removed by Filter` are rows that were read for nothing: an index on the column helps. The
+[SQL Reference](SQL_REFERENCE.md#explain) has all of it, and what [indexes](SQL_REFERENCE.md#indexes) there are.
 
-- **cost**: Estimated execution cost (startup..total)
-- **rows**: Estimated row count
-- **actual time**: Real time in milliseconds until the first and the last row (ANALYZE only)
-- **actual rows**: Actual row count (ANALYZE only)
-- **Rows Removed by Filter**: Rows that were read for nothing. If there are many, an index on the column helps
+- A PRIMARY KEY and UNIQUE have an index. The columns of a **foreign key** have none by themselves, and without one each
+  DELETE in the other table reads the whole table.
+- An index over several columns, as `orders (user_id, order_date)`, serves a condition on the first one, or on both.
+- `ORDER BY` with `LIMIT` is fast with an index in that order.
+- An index makes each INSERT slower. Drop those that no query needs.
 
-The [SQL Reference](SQL_REFERENCE.md#explain) has all options, such as `FORMAT json` for tools.
+### Many Small Writes
 
-#### Slow Query Log
+A commit waits for the disk once, so rows in one transaction are much faster than a transaction for each:
+[the README](../README.md#what-it-costs) has numbers. `COPY` is the fastest way to bring many rows in. One
+transaction at a time can write, so keep those that write short.
 
-**Enable slow query logging** (`silica.conf`):
-
-```ini
-log_min_duration_statement = 1000  # Log queries > 1 second
-log_statement = 'all'              # Log all statements
-```
-
-**Analyze slow queries:**
-
-```bash
-# Parse slow query log
-grep "duration:" /var/log/silica/silica.log | \
-  awk '{print $3, $NF}' | \
-  sort -rn | \
-  head -20
-```
-
-### Metrics & Alerting
-
-**Key metrics to monitor:**
-
-| Metric | Warning Threshold | Critical Threshold | Action |
-|--------|------------------|-------------------|--------|
-| Connection count | > 80% of max | > 95% of max | Investigate connection leaks |
-| Active query duration | > 1 minute | > 5 minutes | Analyze slow queries |
-| Disk usage | > 80% | > 90% | Run VACUUM, expand disk |
-| Lock wait time | > 10 seconds | > 30 seconds | Investigate blocking locks |
-
-**Prometheus exporter (future):**
-
-```bash
-# Start metrics exporter
-silica-exporter --port 9187 --db-host localhost --db-port 5433
-```
-
-**Grafana dashboard:**
-
-Import pre-built Silica dashboard from [grafana.com/dashboards](https://grafana.com/grafana/dashboards).
-
----
-
-## Performance Tuning
-
-### Memory Configuration
+### Memory
 
 **Pages of the database**, for all clients together:
 
@@ -532,96 +390,11 @@ SET maintenance_work_mem = '512MB';
 without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the statement
 runs.
 
-### Query Optimization
+### Very Large Tables
 
-#### 1. Indexing Strategy
-
-**Create indexes on:**
-
-- Primary keys (automatic)
-- Foreign keys (manual)
-- Columns in WHERE clauses
-- Columns in JOIN conditions
-- Columns in ORDER BY clauses
-
-**Index types:**
-
-```sql
--- B+Tree index (default, sorted data)
-CREATE INDEX idx_users_age ON users(age);
-
--- GIN index (full-text search, JSONB)
-CREATE INDEX idx_articles_content ON articles USING GIN (to_tsvector('english', content));
-
--- Composite index (multi-column queries)
-CREATE INDEX idx_orders_user_date ON orders(user_id, order_date);
-```
-
-**Unused index detection:**
-
-```sql
--- Find indexes with zero scans
-SELECT schemaname, tablename, indexname, idx_scan
-FROM pg_stat_user_indexes
-WHERE idx_scan = 0
-ORDER BY pg_relation_size(indexrelid) DESC;
-```
-
-#### 2. Query Rewriting
-
-**Avoid SELECT *:**
-
-```sql
--- Bad: Fetches all columns (wasted I/O)
-SELECT * FROM users WHERE age > 25;
-
--- Good: Fetch only needed columns
-SELECT id, name, email FROM users WHERE age > 25;
-```
-
-**Use LIMIT:**
-
-```sql
--- Bad: Fetches all matching rows
-SELECT * FROM orders WHERE status = 'pending';
-
--- Good: Limit result set
-SELECT * FROM orders WHERE status = 'pending' LIMIT 100;
-```
-
-**Use prepared statements:**
-
-```zig
-// Prepare once, execute multiple times (46x faster)
-var stmt = try db.prepare("SELECT * FROM users WHERE id = ?");
-defer stmt.close();
-
-for (user_ids) |id| {
-    try stmt.bind(0, .{ .integer = id });
-    var result = try stmt.execute();
-    defer result.deinit();
-    // Process result
-}
-```
-
-#### 3. Table Design
-
-**Normalize data:**
-
-- Eliminate redundant data (reduce storage, update anomalies)
-- Use foreign keys for referential integrity
-- Split large tables into related smaller tables
-
-**Denormalize for read-heavy workloads:**
-
-- Pre-join frequently accessed data
-- Use materialized views for complex aggregates
-- Trade storage space for query speed
-
-**Divide very large tables into [partitions](SQL_REFERENCE.md#partitions):**
-
-A query with a condition on the date reads only the partitions that it needs, and an old quarter goes at once
-with `DROP TABLE orders_2026_q1`, where DELETE would have to look for each row.
+[Partitions](SQL_REFERENCE.md#partitions) divide a table, for example by date. A query with a condition on the date
+reads only the partitions that it needs, and an old quarter goes at once with `DROP TABLE orders_2026_q1`, where DELETE
+would have to look for each row.
 
 ```sql
 CREATE TABLE orders (
@@ -635,87 +408,9 @@ CREATE TABLE orders_2026_q1 PARTITION OF orders
     FOR VALUES FROM ('2026-01-01') TO ('2026-04-01');
 ```
 
-### I/O Optimization
-
-**WAL configuration:**
-
-```ini
-# WAL mode (minimal, replica, logical)
-wal_level = replica
-
-# Force fsync after each commit (safety vs speed)
-fsync = on
-synchronous_commit = on  # Safe, slower
-# synchronous_commit = off  # Faster, risk of data loss on crash
-
-# WAL buffer size (reduce disk writes)
-wal_buffers = 16MB
-```
-
-**Checkpoint tuning:**
-
-```ini
-# Checkpoint frequency (balance between recovery time and I/O)
-checkpoint_timeout = 5min
-max_wal_size = 1GB
-min_wal_size = 80MB
-
-# Spread checkpoint I/O over time (reduce spikes)
-checkpoint_completion_target = 0.9
-```
-
-**SSD optimization:**
-
-```ini
-# Increase random_page_cost for SSDs (default: 4.0)
-random_page_cost = 1.1
-
-# Enable parallel queries (multi-core CPUs)
-max_parallel_workers = 8
-max_parallel_workers_per_gather = 4
-```
-
-### Benchmarking
-
-**TPC-C (OLTP):**
-
-```bash
-# Run TPC-C benchmark
-zig build tpcc
-
-# Sample output:
-# TPC-C Results:
-#   Transactions: 5000
-#   Duration: 60s
-#   tpmC: 5000
-#   Avg Latency: 12ms
-```
-
-**TPC-H (OLAP):**
-
-```bash
-# Run TPC-H benchmark
-zig build tpch
-
-# Sample output:
-# TPC-H Results:
-#   Q1 (Pricing Summary): 250ms
-#   Q3 (Shipping Priority): 180ms
-#   Q6 (Forecasting): 45ms
-```
-
-**Custom benchmarks:**
-
-```bash
-# Simple point lookup benchmark
-for i in {1..10000}; do
-    psql -h localhost -p 5433 -c "SELECT * FROM users WHERE id = $i" > /dev/null
-done
-```
-
 ---
 
-## Maintenance Operations
+## Upkeep
 
 ### VACUUM
 
@@ -771,153 +466,66 @@ ORDER BY pg_relation_size(indexrelid) DESC;
 
 ---
 
-## Replication Setup
+## When Something Is Wrong
 
-This exists: see [Three Servers](THREE_SERVERS.md).
+### The Server Does Not Start
 
----
+It says why, on stderr or in `journalctl -u silica`:
 
-## Troubleshooting
+| It says | What to do |
+|---|---|
+| `Another process has the database open` | A shell or another server has the file. One process at a time can have it |
+| `Another server listens on this port` | Take another `--port`, or stop the other one |
+| `Access to the port or to the database is denied` | The user of the server needs the file, its directory, and the directory `-wal`. Ports below 1024 are for root |
+| `The file is not a Silica database, or is damaged` | Do not delete the `-wal` directory. Copy both somewhere else first, then load the last [backup](#backup--restore) into a new file |
 
-### Common Issues
+### Changes Fail with 55P03
 
-#### 1. Database Won't Start
-
-**Symptoms:**
-- `silica server` exits immediately
-- Error: "could not open database file"
-
-**Diagnosis:**
-
-```bash
-# Check permissions
-ls -la /var/lib/silica/
-
-# Check disk space
-df -h
-
-# Check error logs
-tail -f /var/log/silica/silica.log
-```
-
-**Solutions:**
-
-```bash
-# Fix permissions
-sudo chown -R silica:silica /var/lib/silica
-
-# Free disk space
-sudo silica VACUUM;  # If database is accessible
-
-# A damaged file: load the last backup into a new one
-```
-
-See [Backup & Restore](#backup--restore).
-
-#### 2. High CPU Usage
-
-**Symptoms:**
-- Server process consuming 100% CPU
-- Slow query responses
-
-**Diagnosis:**
+`could not obtain lock` after five seconds: another transaction has changed something and is still open. Find it:
 
 ```sql
--- Find expensive queries
-SELECT pid, query, state,
-       EXTRACT(EPOCH FROM (NOW() - query_start)) AS duration
+SELECT pid, usename, application_name, now() - xact_start AS age, query
 FROM pg_stat_activity
-WHERE state = 'active'
-ORDER BY duration DESC;
+WHERE state LIKE 'idle in transaction%'
+ORDER BY xact_start;
 ```
 
-**Solutions:**
+`pg_terminate_backend(pid)` ends that session. Against the next time, `idle_in_transaction_session_timeout` ends those
+that forget a transaction, and `lock_timeout` says how long a statement waits. Both are [settings](CONFIGURATION.md) of
+a session, or of all in `silica.conf`.
+
+### Transactions Fail with 40001
+
+At REPEATABLE READ and SERIALIZABLE, a transaction whose first change comes after a commit of somebody else fails. That
+is right: run it again from BEGIN on. READ COMMITTED, the default, does not have that.
+
+### The Server Takes All of a Processor
+
+Look for the statement that runs the longest, stop it with `pg_cancel_backend(pid)`, and see with EXPLAIN what it does:
 
 ```sql
--- Kill expensive query
-SELECT pg_terminate_backend(12345);
-
--- Add missing index
-CREATE INDEX idx_orders_user ON orders(user_id);
-
--- Increase work_mem for sorts
-SET work_mem = '64MB';
+SELECT pid, now() - query_start AS runs, query
+FROM pg_stat_activity
+WHERE state = 'active' AND pid <> pg_backend_pid()
+ORDER BY query_start;
 ```
 
-#### 3. Out of Memory (OOM)
+`statement_timeout` ends statements that take too long by itself.
 
-**Symptoms:**
-- Database killed by OOM killer
-- Error: "out of memory"
-
-**Diagnosis:**
-
-```bash
-# Check kernel logs
-dmesg | grep -i "out of memory"
-
-# Check memory usage
-free -h
-ps aux | grep silica
-```
-
-**Solutions:**
+### The Server Takes Too Much Memory
 
 - Give the server a smaller `--cache-size`, and fewer clients with `--max-connections`.
-- Look in `pg_stat_activity` for a statement that keeps many rows, as [Memory Configuration](#memory-configuration)
-  says. An index for its ORDER BY, or a cursor for a large result, helps most.
+- Look in `pg_stat_activity` for a statement that keeps many rows, as [Memory](#memory) says. An index for its ORDER BY,
+  or a cursor for a large result, helps most.
 
-#### 4. Deadlocks
+### An Answer Is Wrong
 
-**Symptoms:**
-- Error: "deadlock detected"
-- Transactions timing out
-
-**Diagnosis:**
-
-```sql
--- Monitor locks
-SELECT * FROM pg_locks WHERE NOT granted;
-
--- Enable deadlock logging
-SET log_lock_waits = on;
-SET deadlock_timeout = 1s;
-```
-
-**Solutions:**
-
-- **Acquire locks in consistent order**: Always lock tables/rows in same order
-- **Use shorter transactions**: Reduce lock hold time
-- **Retry logic**: Handle deadlock errors gracefully in application
-
-```zig
-// Deadlock retry pattern
-const max_retries = 3;
-var retries: usize = 0;
-
-while (retries < max_retries) : (retries += 1) {
-    db.begin(.repeatable_read) catch |err| {
-        if (err == error.DeadlockDetected) continue;
-        return err;
-    };
-
-    // Your transaction logic
-
-    db.commit() catch |err| {
-        if (err == error.DeadlockDetected) {
-            try db.rollback();
-            continue;
-        }
-        return err;
-    };
-
-    break;  // Success
-}
-```
+That is a bug. [Known Issues](KNOWN_ISSUES.md) has those of the released versions. Please
+[report](https://github.com/yusa-imit/silica/issues) others with the statements that show it.
 
 ---
 
-## Security Best Practices
+## Security
 
 The server has no TLS, and asks for passwords only if you want it. **Without passwords, whoever reaches the port
 can read and change everything.**
@@ -1010,35 +618,3 @@ echo .dump | silica mydb.db | gzip | gpg -e -r admin@example.com > backup.sql.gz
 ```
 
 Try from time to time whether you can restore one.
-
----
-
-## Appendix
-
-### Configuration Parameter Reference
-
-See [CONFIGURATION.md](CONFIGURATION.md) for full parameter reference.
-
-### SQL Command Reference
-
-See [SQL_REFERENCE.md](SQL_REFERENCE.md) for complete SQL syntax.
-
-### API Reference
-
-See [API_REFERENCE.md](API_REFERENCE.md) for Zig embedded API and C FFI.
-
-### Further Reading
-
-- **PostgreSQL Documentation**: [postgresql.org/docs](https://www.postgresql.org/docs/)
-- **SQLite Internals**: [sqlite.org/arch.html](https://www.sqlite.org/arch.html)
-- **Database Reliability Engineering**: O'Reilly Media
-
----
-
-**Questions or Issues?**
-
-- GitHub: [github.com/yusa-imit/silica/issues](https://github.com/yusa-imit/silica/issues)
-- Email: yusa@example.com
-
-**Last Updated**: 2026-03-25
-**Version**: v0.12 (Phase 12: Production Readiness)

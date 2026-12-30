@@ -75,6 +75,7 @@ how values are written.
 | `IntervalStyle` | `postgres` |
 | `server_version`, `server_version_num` | `14.0`, `140000`: the PostgreSQL that the server is most like |
 | `standard_conforming_strings` | `on` |
+| `wal_sync_method` | `fsync`, or `fsync_writethrough` if the database was opened with `--full-fsync` |
 
 ## Settings Without an Effect
 
