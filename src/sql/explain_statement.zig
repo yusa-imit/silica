@@ -45,6 +45,7 @@ pub fn execute(
         else => return db.refuse("42601", "", "the statement has no plan", .{}),
     }
     const plan = try db.planOf(arena, inner, &.{}, .all);
+    if (stmt.options.analyze and plan.needsWriting()) try db.checkHasWriting();
     const own: *Explanation = try .create(db, gpa, stmt.options);
     own.shows_tables = countTables(&inner) > 1;
     var times: Times = .{ .planning_ns = nanosecondsSince(db, start) };

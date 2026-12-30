@@ -23,7 +23,7 @@ pub const Kind = union(enum) {
     boolean,
     integer: Range,
     real: struct { min: f64, max: f64 },
-    /// An amount of memory. A number without a unit counts kilobytes.
+    /// An amount of memory. A number without a unit counts kilobytes, see also `is_in_blocks`.
     kilobytes: Range,
     /// A length of time. A number without a unit counts milliseconds.
     milliseconds: Range,
@@ -194,7 +194,7 @@ pub const ConfigManager = struct {
         const setting = self.find(name).?;
         assert(setting.definition.kind == .milliseconds);
         // SAFETY: `canonical` has written the value with one of the units.
-        return parseAmount(setting.value(), &time_units) catch unreachable;
+        return parseAmount(setting.value(), &time_units, time_units[4]) catch unreachable;
     }
 
     pub fn real(self: *const ConfigManager, name: []const u8) f64 {
@@ -208,7 +208,7 @@ pub const ConfigManager = struct {
         const setting = self.find(name).?;
         assert(setting.definition.kind == .kilobytes);
         // SAFETY: `canonical` has written the value.
-        return parseAmount(setting.value(), &memory_units) catch unreachable;
+        return parseAmount(setting.value(), &memory_units, memory_units[3]) catch unreachable;
     }
 
     /// How the session writes dates, intervals and bytes.
@@ -431,6 +431,9 @@ const memory_units = [_]Unit{
     .{ .name = "kB", .size = 1 },
 };
 
+/// What a number without a unit counts for `is_in_blocks`.
+const block: Unit = .{ .name = "8kB", .size = 8 };
+
 /// A value as SHOW prints it. Caller owns the result.
 pub fn canonical(
     gpa: Allocator,
@@ -461,8 +464,13 @@ pub fn canonical(
             if (!(number >= range.min and number <= range.max)) return error.InvalidParameterValue;
             return std.fmt.allocPrint(gpa, "{d}", .{number});
         },
-        .kilobytes => |range| formatAmount(gpa, text, &memory_units, range),
-        .milliseconds => |range| formatAmount(gpa, text, &time_units, range),
+        .kilobytes => |range| {
+            const last: Unit = if (definition.is_in_blocks) block else memory_units[3];
+            return formatAmount(gpa, text, &memory_units, last, range);
+        },
+        .milliseconds => |range| {
+            return formatAmount(gpa, text, &time_units, time_units[time_units.len - 1], range);
+        },
         .choice => |groups| for (groups) |group| {
             const is_named = for (group) |word| {
                 if (std.ascii.eqlIgnoreCase(word, text)) break true;
@@ -496,7 +504,7 @@ fn unitsOf(definition: *const Definition) ?[]const Unit {
 /// An amount that `canonical` has made, as a number of `unitOf`. Anything else is as it was.
 pub fn withoutUnit(arena: Allocator, definition: *const Definition, text: []const u8) ![]const u8 {
     const units = unitsOf(definition) orelse return arena.dupe(u8, text);
-    const amount = try parseAmount(text, units);
+    const amount = try parseAmount(text, units, units[units.len - 1]);
     const number = if (definition.is_in_blocks) @divFloor(amount, 8) else amount;
     return std.fmt.allocPrint(arena, "{d}", .{number});
 }
@@ -511,8 +519,8 @@ fn parseBoolean(text: []const u8) ConfigError!bool {
     return error.InvalidParameterValue;
 }
 
-/// Reads a number with one of the units, or without for the last one of them.
-fn parseAmount(text: []const u8, units: []const Unit) ConfigError!i64 {
+/// Reads a number with one of the units, or without for `alone`.
+fn parseAmount(text: []const u8, units: []const Unit, alone: Unit) ConfigError!i64 {
     const trimmed = std.mem.trim(u8, text, " ");
     const digits = std.mem.findNone(u8, trimmed, "0123456789.-") orelse trimmed.len;
     const number = std.fmt.parseFloat(f64, trimmed[0..digits]) catch
@@ -520,7 +528,7 @@ fn parseAmount(text: []const u8, units: []const Unit) ConfigError!i64 {
     const name = std.mem.trimStart(u8, trimmed[digits..], " ");
     const size = for (units) |unit| {
         if (std.ascii.eqlIgnoreCase(unit.name, name)) break unit.size;
-    } else if (name.len == 0) units[units.len - 1].size else return error.InvalidParameterValue;
+    } else if (name.len == 0) alone.size else return error.InvalidParameterValue;
     const amount = @round(number * @as(f64, @floatFromInt(size)));
     if (!(@abs(amount) < 1 << 53)) return error.InvalidParameterValue;
     return @trunc(amount);
@@ -530,9 +538,10 @@ fn formatAmount(
     gpa: Allocator,
     text: []const u8,
     units: []const Unit,
+    alone: Unit,
     range: Range,
 ) ConfigError![]u8 {
-    const amount = try parseAmount(text, units);
+    const amount = try parseAmount(text, units, alone);
     if (amount < range.min or amount > range.max) return error.InvalidParameterValue;
     if (amount == 0) return gpa.dupe(u8, "0");
     for (units) |unit| {

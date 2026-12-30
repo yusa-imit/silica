@@ -8,6 +8,16 @@ const Allocator = std.mem.Allocator;
 const Definition = manager.Definition;
 const testing = std.testing;
 
+/// The lowest or the highest value of a setting, as PostgreSQL shows it.
+pub const Limit = struct {
+    number: f64,
+
+    pub fn format(limit: Limit, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (limit.number == std.math.floatMax(f64)) return writer.writeAll("1.79769e+308");
+        return writer.print("{d}", .{limit.number});
+    }
+};
+
 pub const Shown = struct {
     setting: []const u8,
     /// What the numbers count.
@@ -48,8 +58,8 @@ pub const Shown = struct {
                 shown.max_val = try print(arena, @divFloor(range.max, size));
             },
             .real => |range| {
-                shown.min_val = try print(arena, range.min);
-                shown.max_val = try print(arena, range.max);
+                shown.min_val = try print(arena, Limit{ .number = range.min });
+                shown.max_val = try print(arena, Limit{ .number = range.max });
             },
             .choice => |groups| {
                 const words = try arena.alloc([]const u8, groups.len);
@@ -62,7 +72,8 @@ pub const Shown = struct {
     }
 
     fn print(arena: Allocator, number: anytype) ![]const u8 {
-        return std.fmt.allocPrint(arena, "{d}", .{number});
+        const format = if (@TypeOf(number) == Limit) "{f}" else "{d}";
+        return std.fmt.allocPrint(arena, format, .{number});
     }
 
     fn contextOf(definition: *const Definition) []const u8 {

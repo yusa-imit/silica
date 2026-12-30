@@ -8,6 +8,7 @@ const std = @import("std");
 const manager = @import("manager.zig");
 const Definition = manager.Definition;
 const Kind = manager.Kind;
+const planner_settings = @import("planner_settings.zig");
 
 /// The version of PostgreSQL that the server says it is. Drivers choose by it what they send.
 pub const server_version = "16.0";
@@ -61,7 +62,9 @@ fn findIn(definitions: []const Definition, name: []const u8) ?*const Definition 
     return null;
 }
 
-pub const all = [_]Definition{
+pub const all = own ++ planner_settings.all;
+
+const own = [_]Definition{
     // With an effect.
     .{
         .name = "bytea_output",

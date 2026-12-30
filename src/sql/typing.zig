@@ -55,6 +55,7 @@ const StoredFunction = @import("stored_function.zig").StoredFunction;
 const explain_statement = @import("explain_statement.zig");
 const extension = @import("extension.zig");
 const object_names = @import("object_names.zig");
+const spread_function = @import("spread_function.zig");
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
@@ -786,11 +787,16 @@ const SharedPlaces = struct {
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift, .modulo => return true,
+                .add, .subtract, .multiply, .divide => return true, // See `noteSize`.
                 else => {},
+            },
+            .unary_op => |unary| {
+                if (unary.op == .negate and unary.operand.* != .integer_literal) return true;
             },
             .function_call => |call| {
                 if (call.overload == .open or call.is_open_json) return true;
                 if (isShared(call.name) or isNullIf(call.name)) return true;
+                if (hasSize(call.name)) return true;
                 if (enum_functions.has(call.name) or isSum(call.name)) return true;
                 if (json_fields.Function.find(call.name) != null) return true;
                 if (range_mod.Kind.find(call.name) != null) return true;
@@ -819,6 +825,14 @@ const SharedPlaces = struct {
     fn isShared(name: []const u8) bool {
         for ([_][]const u8{ "coalesce", "greatest", "least" }) |shared| {
             if (std.ascii.eqlIgnoreCase(name, shared)) return true;
+        }
+        return false;
+    }
+
+    /// The functions whose result can be larger than the type of their arguments.
+    fn hasSize(name: []const u8) bool {
+        for ([_][]const u8{ "abs", "gcd", "lcm" }) |own| {
+            if (std.ascii.eqlIgnoreCase(name, own)) return true;
         }
         return false;
     }
@@ -865,6 +879,8 @@ const Shared = struct {
     type_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The elements of an `int2vector` and an `oidvector`, which begin at 0.
     subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The operators and functions that give a SMALLINT or an INTEGER.
+    sizes: std.AutoHashMapUnmanaged(*const Expr, ast.IntegerSize) = .empty,
     /// Those of a NAME, see `isLetter`.
     letters: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// What the changes in a part of a value have to know of its type, for each step.
@@ -1161,6 +1177,17 @@ const Shared = struct {
         }
         if (self.subscripts.contains(from)) return self.fromOne(copy);
         if (self.letters.contains(from)) return self.letterOf(copy);
+        if (self.sizes.get(from)) |size| {
+            const own = try self.arena.create(Expr);
+            own.* = copy.*;
+            switch (own.*) {
+                .unary_op => |*unary| unary.size = size,
+                .binary_op => |*binary| binary.size = size,
+                .function_call => |*call| call.size = size,
+                else => unreachable, // SAFETY: `noteSize` is for these.
+            }
+            return own;
+        }
         if (self.part_changes.get(from)) |kinds| {
             const steps = try self.arena.dupe(ast.PartStep, copy.part_change.steps);
             for (steps, kinds) |*step, kind| switch (kind) {
@@ -1920,12 +1947,9 @@ const Typing = struct {
             if (!try self.noteOutput(key, stmt.columns)) _ = try self.typeOf(key, &scope);
         }
         try self.keyTypes(stmt.group_by, stmt.columns, &scope);
-        if (stmt.group_by_spec) |spec| switch (spec.*) {
-            .regular, .rollup, .cube => |keys| _ = try self.typesOf(keys, &scope),
-            .grouping_sets => |sets| for (sets) |keys| {
-                _ = try self.typesOf(keys, &scope);
-            },
-        };
+        for (stmt.grouping_sets orelse &.{}) |keys| {
+            try self.keyTypes(keys, stmt.columns, &scope);
+        }
         for (stmt.window_defs, 0..) |window, i| {
             _ = try self.typesOf(window.partition_by, &scope);
             for (window.order_by) |item| _ = try self.typeOf(item.expr, &scope);
@@ -3649,7 +3673,7 @@ const Typing = struct {
                 .negate => {
                     const operand = try self.typeOf(unary.operand, scope);
                     // The lowest INTEGER is a number that has no positive one beside it.
-                    if (unary.operand.* != .integer_literal) return operand;
+                    if (unary.operand.* != .integer_literal) return self.noteSize(expr, operand);
                     return typeOfNumber(-unary.operand.integer_literal);
                 },
                 .not => {
@@ -4187,7 +4211,7 @@ const Typing = struct {
                 if (besideParameter(op, b)) |target| self.giveParameter(left, target);
                 if (besideParameter(op, a)) |target| self.giveParameter(right, target);
                 self.noteMoved(op, a, b);
-                return arithmeticType(op, a, b);
+                return self.noteSize(expr, arithmeticType(op, a, b));
             },
             .equal,
             .not_equal,
@@ -4521,6 +4545,20 @@ const Typing = struct {
             if (!(try self.typeOf(args[0], scope)).beginsAtZero()) continue;
             try shared.places.put(shared.arena, call, {});
         }
+        const has_size = call.* == .function_call and SharedPlaces.hasSize(name);
+        return if (has_size) self.noteSize(call, target) else target;
+    }
+
+    /// Notes what a whole number must have room in, if an expression gives one.
+    fn noteSize(self: *Typing, expr: *const Expr, target: Target) Allocator.Error!Target {
+        const shared = self.shared orelse return target;
+        if (target.column_type != .integer or target.objectType() != null) return target;
+        const size: ast.IntegerSize = switch (target.modifier.precision) {
+            2 => .two,
+            4 => .four,
+            else => return target,
+        };
+        try shared.sizes.put(shared.arena, expr, size);
         return target;
     }
 
@@ -4606,6 +4644,13 @@ const Typing = struct {
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
         const types = try self.typesOf(args, scope);
+        if (spread_function.isOne(lower)) {
+            const last = types[types.len - 1];
+            if (isTyped(last) and last.column_type != .array) {
+                const text = "VARIADIC argument must be an array";
+                return reason.give(error.InvalidValue, "42804", text, .{});
+            }
+        }
         try self.noteCaseless(call, lower, args, types);
         const own_type = try self.resultType(lower, result, args, types);
         if (takesTexts(lower)) for (args, types) |arg, own| try self.showNames(arg, own, scope);
@@ -5131,7 +5176,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "stddev", .variance },
     .{ "stddev_pop", .variance },
     .{ "stddev_samp", .variance },
-    .{ "string_agg", gives(.text) },
+    .{ "string_agg", .text_or_bytes },
     .{ "sum", .sum },
     .{ "var_pop", .variance },
     .{ "var_samp", .variance },

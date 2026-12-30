@@ -220,13 +220,18 @@ pub fn parseReindex(parser: *Parser) Error!ast.ReindexStmt {
         _ = parser.matchWord("concurrently");
         return .{ .table = try parser.expectRelation() };
     }
+    if (parser.matchWord("schema")) {
+        _ = parser.matchWord("concurrently");
+        return .{ .schema = try parser.expectIdentifier() };
+    }
     if (parser.match(.kw_database) or parser.matchWord("system")) {
         _ = parser.matchWord("concurrently");
         // There is one database here, whatever a client calls it.
         if (Parser.isName(parser.peek())) _ = try parser.expectIdentifier();
         return .database;
     }
-    return parser.refuse(first, "42601", "expected INDEX, TABLE or DATABASE after REINDEX", .{});
+    const text = "expected INDEX, TABLE, SCHEMA or DATABASE after REINDEX";
+    return parser.refuse(first, "42601", text, .{});
 }
 
 // ── EXPLAIN ──

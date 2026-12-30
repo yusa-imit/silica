@@ -11,6 +11,8 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const deferred = @import("deferred.zig");
 const engine = @import("engine.zig");
+const executor = @import("executor.zig");
+const explain_statement = @import("explain_statement.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Listener = @import("../tx/notification.zig").Listener;
@@ -18,7 +20,7 @@ const Pages = @import("../storage/pages.zig").Pages;
 const parser_mod = @import("parser.zig");
 const Parser = parser_mod.Parser;
 const typing = @import("typing.zig");
-const Value = @import("executor.zig").Value;
+const Value = executor.Value;
 
 pub const Rows = struct {
     /// Only if the caller wants them.
@@ -46,6 +48,7 @@ pub fn read(
     // EXPLAIN tells nothing of what functions and triggers do.
     const scope = db.explainPart(null);
     defer db.leavePart(&scope);
+    if (stmt == .explain or stmt == .show) return readAnswer(db, gpa, stmt, wanted);
     if (stmt != .select) try checkCanChange(db);
 
     const arena = try db.allocator.create(ast.AstArena);
@@ -72,9 +75,41 @@ pub fn read(
     if (stmt != .select) try db.advanceStatement();
     rows.count = result.rows_affected;
     const iterator = result.rows orelse return rows;
+    rows.rows = try takeRows(gpa, iterator, wanted.rows_max);
+    if (stmt == .select) rows.count = rows.rows.len;
+    return rows;
+}
 
+/// The rows of EXPLAIN or SHOW, which have no plan.
+fn readAnswer(db: *Database, gpa: Allocator, stmt: ast.Stmt, wanted: Wanted) EngineError!Rows {
+    var arena: ast.AstArena = .init(db.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    if (wanted.has_columns) rows.columns = try columnsOf(db, gpa, &arena, stmt, wanted.shown);
+    var result = switch (stmt) {
+        .explain => |*own| explained: {
+            const changes = own.options.analyze and own.stmt.* != .select;
+            if (changes) try checkCanChange(db);
+            const answer = try explain_statement.execute(db, &arena, own);
+            if (changes) try db.advanceStatement();
+            break :explained answer;
+        },
+        .show => |own| try db.showSettings(own.parameter),
+        else => unreachable, // SAFETY: the caller has looked.
+    };
+    defer result.close(db.allocator);
+    rows.rows = try takeRows(gpa, result.rows.?, wanted.rows_max);
+    rows.count = rows.rows.len;
+    return rows;
+}
+
+fn takeRows(
+    gpa: Allocator,
+    iterator: executor.RowIterator,
+    limit: ?usize,
+) EngineError![]const []const Value {
     var list: std.ArrayList([]const Value) = .empty;
-    const rows_max = wanted.rows_max orelse std.math.maxInt(usize);
+    const rows_max = limit orelse std.math.maxInt(usize);
     while (list.items.len < rows_max) {
         const next = iterator.next() catch |err| return engine.rowError(err);
         var row = next orelse break;
@@ -83,9 +118,7 @@ pub fn read(
         for (values, row.values) |*to, from| to.* = try from.dupe(gpa);
         try list.append(gpa, values);
     }
-    rows.rows = list.items;
-    if (stmt == .select) rows.count = list.items.len;
-    return rows;
+    return list.items;
 }
 
 pub fn checkCanChange(db: *Database) EngineError!void {

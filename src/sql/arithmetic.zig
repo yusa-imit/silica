@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const infinity = @import("infinity.zig");
@@ -50,10 +51,24 @@ pub fn apply(gpa: Allocator, operator: Operator, left: Value, right: Value) Erro
     };
 }
 
+/// A whole number if it has room in so many bytes, and any other value.
+pub fn sized(value: Value, size: ast.IntegerSize) Error!Value {
+    if (size == .eight or value != .integer) return value;
+    const name, const max: i64 = switch (size) {
+        .eight => unreachable, // SAFETY: see above.
+        .four => .{ "integer", std.math.maxInt(i32) },
+        .two => .{ "smallint", std.math.maxInt(i16) },
+    };
+    if (value.integer <= max and value.integer >= -max - 1) return value;
+    return reason.give(error.ValueOutOfRange, "22003", "{s} out of range", .{name});
+}
+
+pub fn beyondBigint() error{ValueOutOfRange} {
+    return reason.give(error.ValueOutOfRange, "22003", "bigint out of range", .{});
+}
+
 fn tooLarge(err: Error, left: Value, right: Value) Error {
-    if (left == .integer and right == .integer) {
-        return reason.give(err, "22003", "bigint out of range", .{});
-    }
+    if (left == .integer and right == .integer) return beyondBigint();
     if (isNumber(left) and isNumber(right)) {
         const is_real = left == .real or right == .real;
         const text: []const u8 = if (is_real)

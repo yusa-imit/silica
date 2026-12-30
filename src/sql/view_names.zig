@@ -61,7 +61,7 @@ fn hasNames(select: *const ast.SelectStmt, names: []const []const u8) bool {
 /// Whether nothing in the query can mean one of its columns by the name.
 fn canChange(select: *const ast.SelectStmt) bool {
     return select.order_by.len == 0 and select.group_by.len == 0 and
-        select.group_by_spec == null and select.distinct_on.len == 0;
+        select.grouping_sets == null and select.distinct_on.len == 0;
 }
 
 /// The query with the names behind its columns. Null if the text is not as expected.

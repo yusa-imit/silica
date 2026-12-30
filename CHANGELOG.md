@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **EXPLAIN and SHOW in PL/pgSQL**: `EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan`, `FOR line IN EXPLAIN ...`,
+  `RETURN QUERY EXPLAIN ...` and `SHOW work_mem INTO text`. Functions that estimate the number of rows of a query from
+  its plan need the first one.
+- **The settings of the planner**, such as `enable_seqscan`, `random_page_cost`, `effective_cache_size`, `jit` and
+  `max_parallel_workers_per_gather`. They were errors, and many programs and dumps set them. They keep their values,
+  and change nothing: silica plans in its own way.
+- `GROUP BY` with any mix of keys, ROLLUP, CUBE and GROUPING SETS, also inside of each other: `a, ROLLUP (b, (c, d))`.
+  `GROUP BY DISTINCT` leaves out the sets that come again, and `GROUP BY ()` is one group of all rows.
+- Joins with all conditions behind them, as Hibernate writes them: `a LEFT JOIN b JOIN c ON ... ON ...`.
+- `VARIADIC` for the functions of silica that take any number of arguments: `concat`, `concat_ws`, `format`,
+  `json_build_object`, `json_build_array`, `json_extract_path` and the like.
+- A text can go on in the next line, `'first '` and `'second'`, as in the SQL standard.
+- `ORDER BY x USING >`, `x ISNULL`, `x NOTNULL`, `REINDEX SCHEMA`, and `FOREACH id, name IN ARRAY` over an array of
+  rows.
 - **`DateStyle`, `IntervalStyle` and `bytea_output` do what they say.** `SET intervalstyle = iso_8601` was an error, and
   Rails sends it with each connection, so it could not connect. See
   [Date and interval styles](docs/SQL_REFERENCE.md#date-and-interval-styles).
@@ -425,6 +439,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ON CONFLICT DO NOTHING`.
 
 ### Fixed
+- **EXPLAIN ANALYZE of a query with a function that writes** ended the whole server.
+- `string_agg` of a BYTEA gave the text `\xff\xaa` and not the bytes `\xffaa`.
+- The errors of `format` say what is wrong: `too few arguments for format()` and not
+  `the function has no value for this argument`.
 - **Several statements in one message with a COMMIT among them.** `INSERT ...; COMMIT; INSERT ...; SELECT 1 / 0` kept
   the second INSERT too, though the message ended with an error. What stands behind the COMMIT is one transaction now,
   as in PostgreSQL.
@@ -659,6 +677,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **`2147483647 + 1` is an error**, as in PostgreSQL: `integer out of range`. So is each other result of `+`, `-`, `*`,
+  `/`, `abs`, `gcd` and `lcm` without room in the type of its arguments. It was a larger number, which the server could
+  not send as the INTEGER that it had announced. Write `price::BIGINT * quantity` where the result can be large. In a
+  file of 2.0 the INTEGER columns are BIGINT, so nothing changes for them.
 - A text such as `day::text` depends on DateStyle now, so a new index or generated column cannot have it. Use
   `to_char(day, 'YYYY-MM-DD')`. An index of an older version with such an expression goes on working, but not for a
   session with another DateStyle: make it again with `to_char`.

@@ -280,7 +280,8 @@ pub const Loop = struct {
         /// `FOR record IN cursor(values)`
         cursor: struct { variable: u32, arguments: []const *Sql, record: u32 },
         elements: struct {
-            place: Place,
+            /// More than one get the fields of each element, which is a row then.
+            places: []const Place,
             array: *Sql,
             /// How many dimensions the parts have that the place gets. 0 is for the elements.
             slice: u32,

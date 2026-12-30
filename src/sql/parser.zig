@@ -26,6 +26,7 @@ const privilege = @import("privilege.zig");
 const extension = @import("extension.zig");
 const trigram_function = @import("trigram_function.zig");
 const grant = @import("grant.zig");
+const group_parser = @import("group_parser.zig");
 const keyword = @import("keyword.zig");
 const maintenance = @import("maintenance.zig");
 const json_constructor = @import("json_constructor.zig");
@@ -36,6 +37,7 @@ const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_function = @import("own_function.zig");
+const spread_function = @import("spread_function.zig");
 const polymorphic = @import("polymorphic.zig");
 const plpgsql = @import("plpgsql.zig");
 const policy_mod = @import("policy.zig");
@@ -327,7 +329,7 @@ pub const Parser = struct {
     }
 
     /// Begin a part of the statement one level below. The caller takes that back from `depth`.
-    fn enter(self: *Parser) Error!void {
+    pub fn enter(self: *Parser) Error!void {
         self.depth += 1;
         try self.checkDepth();
     }
@@ -1312,7 +1314,9 @@ pub const Parser = struct {
         var items = std.ArrayListUnmanaged(ast.OrderByItem).empty;
         while (true) {
             var item: ast.OrderByItem = .{ .expr = try self.parseExpr(0) };
-            if (self.match(.kw_desc)) {
+            if (self.match(.kw_using)) {
+                item.direction = try self.parseOrderOperator();
+            } else if (self.match(.kw_desc)) {
                 item.direction = .desc;
             } else {
                 _ = self.match(.kw_asc);
@@ -1321,6 +1325,18 @@ pub const Parser = struct {
             try items.append(a, item);
             if (!self.match(.comma)) return items.toOwnedSlice(a);
         }
+    }
+
+    /// `<` or `>`, behind USING.
+    fn parseOrderOperator(self: *Parser) Error!ast.OrderDirection {
+        const operator = self.advance();
+        if (operator.type == .less_than) return .asc;
+        if (operator.type == .greater_than) return .desc;
+        const text = "operator {s} is not a valid ordering operator";
+        const err = self.refuse(operator, "42809", text, .{self.lexeme(operator)});
+        self.errors.items[self.errors.items.len - 1].hint =
+            "Ordering operators must be \"<\" or \">\" members of btree operator families.";
+        return err;
     }
 
     fn parseNullsOrder(self: *Parser) Error!?ast.NullsOrder {
@@ -1436,78 +1452,9 @@ pub const Parser = struct {
         if (self.match(.kw_group)) {
             _ = try self.expect(.kw_by);
 
-            // Check for ROLLUP, CUBE, or GROUPING SETS
-            if (self.check(.kw_rollup)) {
-                _ = self.advance();
-                _ = try self.expect(.left_paren);
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                while (true) {
-                    exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-                _ = try self.expect(.right_paren);
-
-                const spec = try a.create(ast.GroupBySpec);
-                const cols = exprs.toOwnedSlice(a) catch return error.OutOfMemory;
-                spec.* = .{ .rollup = cols };
-                stmt.group_by_spec = spec;
-            } else if (self.check(.kw_cube)) {
-                _ = self.advance();
-                _ = try self.expect(.left_paren);
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                while (true) {
-                    exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-                _ = try self.expect(.right_paren);
-
-                const spec = try a.create(ast.GroupBySpec);
-                spec.* = .{ .cube = exprs.toOwnedSlice(a) catch return error.OutOfMemory };
-                stmt.group_by_spec = spec;
-            } else if (self.check(.kw_grouping)) {
-                _ = self.advance();
-                _ = try self.expect(.kw_sets);
-                _ = try self.expect(.left_paren);
-                var grouping_sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-                while (true) {
-                    var set = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                    // Each grouping set can be (expr, expr, ...), (), or just expr
-                    if (self.check(.left_paren)) {
-                        _ = self.advance();
-                        // Handle empty grouping set ()
-                        if (!self.check(.right_paren)) {
-                            while (true) {
-                                set.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                                if (!self.match(.comma)) break;
-                            }
-                        }
-                        _ = try self.expect(.right_paren);
-                    } else {
-                        // Single expression without parentheses
-                        set.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                    }
-                    grouping_sets.append(
-                        a,
-                        set.toOwnedSlice(a) catch return error.OutOfMemory,
-                    ) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-                _ = try self.expect(.right_paren);
-
-                const spec = try a.create(ast.GroupBySpec);
-                spec.* = .{
-                    .grouping_sets = grouping_sets.toOwnedSlice(a) catch return error.OutOfMemory,
-                };
-                stmt.group_by_spec = spec;
-            } else {
-                // Regular GROUP BY
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                while (true) {
-                    exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
-                stmt.group_by = exprs.toOwnedSlice(a) catch return error.OutOfMemory;
-            }
+            const groups = try group_parser.parse(self);
+            stmt.group_by = groups.keys;
+            stmt.grouping_sets = groups.sets;
         }
 
         // HAVING without GROUP BY is about the one group of all rows.
@@ -1791,7 +1738,7 @@ pub const Parser = struct {
     fn parseJoinedTables(self: *Parser) Error!ast.JoinedTables {
         const first = try self.parseTableRef();
         var joins: std.ArrayList(ast.JoinClause) = .empty;
-        while (self.peekIsJoinKeyword()) try joins.append(self.alloc(), try self.parseJoin());
+        while (self.peekIsJoinKeyword()) try joins.append(self.alloc(), try self.parseJoin(false));
         return .{ .first = first, .joins = joins.items };
     }
 
@@ -1841,7 +1788,7 @@ pub const Parser = struct {
         const from = stmt.from orelse return null;
         if (from.* != .values_table or stmt.columns[0] != .all_columns) return null;
         const has_more = stmt.columns.len > 1 or stmt.joins.len > 0 or stmt.where != null or
-            stmt.distinct or stmt.group_by.len > 0 or stmt.group_by_spec != null or
+            stmt.distinct or stmt.group_by.len > 0 or stmt.grouping_sets != null or
             stmt.having != null or stmt.order_by.len > 0 or stmt.limit != null or
             stmt.offset != null or stmt.with.queries.len > 0 or stmt.set_operation != null or
             stmt.window_defs.len > 0;
@@ -2453,7 +2400,8 @@ pub const Parser = struct {
             t == .kw_right or t == .kw_full or t == .kw_cross or t == .kw_natural;
     }
 
-    fn parseJoin(self: *Parser) Error!ast.JoinClause {
+    /// In a join that is inside of another one, ON behind CROSS JOIN belongs to the outer one.
+    fn parseJoin(self: *Parser, is_inner: bool) Error!ast.JoinClause {
         var join_type: ast.JoinType = .inner;
         var word = self.peek();
         const is_natural = self.match(.kw_natural);
@@ -2476,7 +2424,8 @@ pub const Parser = struct {
 
         _ = try self.expect(.kw_join);
 
-        const table = try self.parseTableRef();
+        const has_condition = !is_natural and join_type != .cross;
+        const table = if (has_condition) try self.parseJoined() else try self.parseTableRef();
         var on_condition: ?*const ast.Expr = null;
         var using: ?ast.Using = null;
         if (is_natural) {
@@ -2485,9 +2434,9 @@ pub const Parser = struct {
                 const end = self.tokens[self.pos - 1];
                 try parts.naturals.append(parts.gpa, .{ .table = table, .end = end, .word = word });
             }
-        } else if (self.match(.kw_on)) {
+        } else if ((has_condition or !is_inner) and self.match(.kw_on)) {
             on_condition = try self.parseExpr(0);
-        } else if (join_type != .cross) {
+        } else if (has_condition) {
             if (!self.match(.kw_using)) {
                 const text = "expected 'ON' and a condition, or 'USING', after the table of a JOIN";
                 try self.addError(self.peek(), text);
@@ -2502,6 +2451,19 @@ pub const Parser = struct {
             .on_condition = on_condition,
             .using = using,
         };
+    }
+
+    /// The right side of a join with a condition. Joins before that condition belong to the right
+    /// side: `a JOIN b JOIN c ON x ON y` is `a JOIN (b JOIN c ON x) ON y`.
+    fn parseJoined(self: *Parser) Error!*const ast.TableRef {
+        const first = try self.parseTableRef();
+        if (!self.peekIsJoinKeyword()) return first;
+        try self.enter();
+        defer self.depth -= 1;
+        var joins: std.ArrayList(ast.JoinClause) = .empty;
+        while (self.peekIsJoinKeyword()) try joins.append(self.alloc(), try self.parseJoin(true));
+        const joined: ast.JoinedTables = .{ .first = first, .joins = joins.items };
+        return self.arena.create(ast.TableRef, .{ .joined = joined });
     }
 
     /// `(column, ...) [AS alias]`
@@ -6484,6 +6446,8 @@ pub const Parser = struct {
             },
             else => {},
         }
+        // The end of the statement inside is the end of this one.
+        if (self.tokens[self.pos - 1].type == .semicolon) self.pos -= 1;
         const stmt_ptr = self.arena.create(ast.Stmt, inner) catch return error.OutOfMemory;
         return .{ .stmt = stmt_ptr, .options = options };
     }
@@ -7156,6 +7120,12 @@ pub const Parser = struct {
 
             if (self.check(.kw_is)) {
                 left = try self.parseIsExpr(left);
+                continue;
+            }
+            if (self.peekNullTest()) |negated| {
+                _ = self.advance();
+                const is_null: ast.Expr = .{ .is_null = .{ .expr = left, .negated = negated } };
+                left = try self.arena.create(ast.Expr, is_null);
                 continue;
             }
             if (self.check(.kw_not) and self.peekNot()) {
@@ -7831,9 +7801,16 @@ pub const Parser = struct {
         _ = try self.expect(.right_paren);
         const own = try own_function.findCalled(self, start, name, &args, is_spread);
         if (own.function == null and is_spread and self.catalog != null) {
-            const text = "function {s} does not take VARIADIC";
-            return self.refuse(start, "42883", text, .{name});
+            const spread = spread_function.nameOf(name) orelse {
+                const text = "function {s} does not take VARIADIC";
+                return self.refuse(start, "42883", text, .{name});
+            };
+            return self.arena.create(ast.Expr, .{
+                .function_call = .{ .name = spread, .args = args.items, .written = name },
+            });
         }
+        // Only the catalog has the functions of the user. The statement is read again with it.
+        if (is_spread and self.catalog == null) self.names_own_type = true;
 
         // Check for WITHIN GROUP clause — converts to ordered-set aggregate
         if (self.match(.kw_within)) {
@@ -8664,9 +8641,18 @@ pub const Parser = struct {
                 precedence.zone
             else if (self.peekOverlaps())
                 precedence.membership
+            else if (self.peekNullTest() != null)
+                precedence.is
             else
                 0,
         };
+    }
+
+    /// `ISNULL` and `NOTNULL`, which PostgreSQL has for `IS NULL` and `IS NOT NULL`. Gives whether
+    /// it is the one with NOT.
+    fn peekNullTest(self: *const Parser) ?bool {
+        if (self.checkWord("isnull")) return false;
+        return if (self.checkWord("notnull")) true else null;
     }
 
     const at_time_zone = [_][]const u8{ "at", "time", "zone" };

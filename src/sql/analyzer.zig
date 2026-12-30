@@ -78,6 +78,8 @@ pub const ErrorKind = enum {
     wrong_function,
     type_mismatch,
     column_count_mismatch,
+    /// The names in `AS q (a, b)`, if the query has not so many columns.
+    too_many_names,
     invalid_expression,
     star_not_allowed,
     not_supported,
@@ -99,6 +101,7 @@ pub const ErrorKind = enum {
             .wrong_function => "42809",
             .type_mismatch => "42804",
             .column_count_mismatch, .invalid_expression, .star_not_allowed => "42601",
+            .too_many_names => "42P10",
             .not_supported => "0A000",
             .system_table => "42501",
             .no_rows => "42809",
@@ -1083,10 +1086,7 @@ pub const Analyzer = struct {
 
         // GROUP BY
         self.analyzeGroupKeys(columns, stmt.group_by);
-        if (stmt.group_by_spec) |spec| switch (spec.*) {
-            .regular, .rollup, .cube => |items| self.analyzeGroupKeys(columns, items),
-            .grouping_sets => |sets| for (sets) |items| self.analyzeGroupKeys(columns, items),
-        };
+        for (stmt.grouping_sets orelse &.{}) |keys| self.analyzeGroupKeys(columns, keys);
 
         // HAVING
         self.set_place = .having;
@@ -1997,9 +1997,9 @@ pub const Analyzer = struct {
     ) void {
         const arena = self.arena.allocator();
         if (cte.column_names.len > columns.len and columns.len > 0) {
-            const text = "WITH query \"{s}\" has {d} columns, not {d}";
+            const text = "WITH query \"{s}\" has {d} columns available but {d} columns specified";
             const args = .{ cte.name, columns.len, cte.column_names.len };
-            self.addErrorAt(cte.name, .column_count_mismatch, text, args);
+            self.addErrorAt(cte.name, .too_many_names, text, args);
         }
         const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
         const has_rows = cte.body != .change or cte.body.change.returning() != null;
@@ -2058,9 +2058,9 @@ pub const Analyzer = struct {
     ) []const ColumnInfo {
         if (names.len == 0 or columns.len == 0) return columns;
         if (names.len > columns.len) {
-            const text = "table \"{s}\" has {d} columns, not {d}";
+            const text = "table \"{s}\" has {d} columns available but {d} columns specified";
             const args = .{ table, columns.len, names.len };
-            self.addErrorAt(table, .column_count_mismatch, text, args);
+            self.addErrorAt(table, .too_many_names, text, args);
         }
         const result = self.arena.allocator().dupe(ColumnInfo, columns) catch {
             self.noteOutOfMemory();

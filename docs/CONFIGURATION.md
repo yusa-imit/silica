@@ -57,7 +57,8 @@ it, and an empty text once it was set and taken back. `SHOW ALL` leaves these se
 [Row level security](SQL_REFERENCE.md#row-level-security) reads them to know for whom a connection works.
 
 An amount of time has a unit: `ms`, `s`, `min`, `h` or `d`. Without one it is in milliseconds. An amount of
-memory has `kB`, `MB`, `GB` or `TB`, and is in kilobytes without one.
+memory has `kB`, `MB`, `GB` or `TB`. Without one it is in kilobytes, and in blocks of 8 kB for `shared_buffers`,
+`effective_cache_size` and the like, as in PostgreSQL.
 
 ## Settings With an Effect
 
@@ -107,6 +108,13 @@ These are kept and shown, so that programs that set them can go on:
 
 `application_name`, `default_table_access_method`, `default_tablespace`, `extra_float_digits`, `jit`,
 `max_connections`, `synchronize_seqscans`, `synchronous_commit`, `work_mem`, `xmloption`
+
+So are those for the planner of PostgreSQL: the ones that begin with `enable_`, `geqo` and `jit_`, all costs such as
+`random_page_cost`, all numbers of parallel workers, `constraint_exclusion`, `cursor_tuple_fraction`,
+`default_statistics_target`, `effective_cache_size`, `effective_io_concurrency`, `from_collapse_limit`,
+`hash_mem_multiplier`, `join_collapse_limit`, `maintenance_io_concurrency`, `plan_cache_mode`,
+`recursive_worktable_factor` and `temp_buffers`. Silica finds its plans without them, so `SET enable_seqscan = off` does
+not make it use an index. [EXPLAIN](SQL_REFERENCE.md#explain) shows what it does.
 
 A commit waits for the disk whatever `synchronous_commit` says.
 

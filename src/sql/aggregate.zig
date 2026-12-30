@@ -56,6 +56,8 @@ pub const Accumulator = struct {
     squares: ?*numeric.Total = null,
     elements: std.ArrayList(Value) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// `text` has the bytes of a BYTEA.
+    is_blob: bool = false,
     /// The keys of the object, if there can be no two of the same.
     keys: ?*json_function.Keys = null,
 
@@ -173,6 +175,7 @@ pub const Accumulator = struct {
 
     fn addText(self: *Accumulator, value: Value, separator: Value) Error!void {
         if (value == .null_value) return;
+        self.is_blob = value == .blob;
         if (self.count > 0) try self.appendText(separator);
         try self.appendText(value);
         self.count += 1;
@@ -180,6 +183,11 @@ pub const Accumulator = struct {
 
     fn appendText(self: *Accumulator, value: Value) Error!void {
         if (value == .null_value) return;
+        if (self.is_blob) {
+            const blob = try cast.cast(self.gpa, value, .{ .column_type = .blob }, .explicit);
+            defer blob.free(self.gpa);
+            return self.text.appendSlice(self.gpa, blob.blob);
+        }
         const text = try cast.format(self.gpa, value);
         defer self.gpa.free(text);
         try self.text.appendSlice(self.gpa, text);
@@ -250,7 +258,10 @@ pub const Accumulator = struct {
             .bool_and, .bool_or, .every => .{ .boolean = self.truth.? },
             .bit_and, .bit_or, .bit_xor => .{ .integer = self.bits.? },
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),
-            .string_agg => .{ .text = try self.gpa.dupe(u8, self.text.items) },
+            .string_agg => {
+                const text = try self.gpa.dupe(u8, self.text.items);
+                return if (self.is_blob) .{ .blob = text } else .{ .text = text };
+            },
             else => if (func.jsonRules()) |*rules|
                 try self.jsonResult(rules)
             else if (self.squares) |squares|

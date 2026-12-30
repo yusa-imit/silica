@@ -1426,6 +1426,7 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
             switch (r) {
                 .index => |idx| writer.print("Parsed: REINDEX INDEX {s}\n", .{idx}) catch {},
                 .table => |tbl| writer.print("Parsed: REINDEX TABLE {s}\n", .{tbl}) catch {},
+                .schema => |name| writer.print("Parsed: REINDEX SCHEMA {s}\n", .{name}) catch {},
                 .database => writer.writeAll("Parsed: REINDEX DATABASE\n") catch {},
             }
         },
