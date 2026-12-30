@@ -626,7 +626,7 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
     const found = (try db.findNamedIndex(name)).?;
     const table = &found.table;
     defer table.deinit(db.allocator);
-    const index = &table.indexes[found.place];
+    const index = found.index;
     if (table.constraintOf(index)) |constraint| {
         const text = "cannot drop index {s} because constraint {s} on table {s} requires it";
         const err = db.refuse("2BP01", name, text, .{ name, constraint.name, table.name });
@@ -643,10 +643,8 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
         return err;
     }
     var altered = table.*;
-    altered.indexes = try std.mem.concat(arena, catalog.IndexInfo, &.{
-        table.indexes[0..found.place],
-        table.indexes[found.place + 1 ..],
-    });
+    altered.indexes = try indexesBeside(arena, table.indexes, index);
+    altered.idle_indexes = try indexesBeside(arena, table.idle_indexes, index);
     const needing = try foreign_key.needing(db, arena, &altered);
     if (needing.len > 0) {
         const what = try std.fmt.allocPrint(arena, "index {s}", .{name});
@@ -662,6 +660,16 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
         try partition_define.setIndexParent(db, arena, part.table, part.index, "");
         try dropIndex(db, arena, part.index, cascade);
     }
+}
+
+fn indexesBeside(
+    arena: Allocator,
+    indexes: []const catalog.IndexInfo,
+    gone: *const catalog.IndexInfo,
+) Allocator.Error![]const catalog.IndexInfo {
+    var rest: std.ArrayList(catalog.IndexInfo) = .empty;
+    for (indexes) |*index| if (index != gone) try rest.append(arena, index.*);
+    return rest.items;
 }
 
 /// The name of an index that has none in its statement.
@@ -750,9 +758,9 @@ pub fn renameIndex(
     const table = &found.table;
     defer table.deinit(db.allocator);
     // The one in the statement can have other letters.
-    const old_name = table.indexes[found.place].index_name;
+    const old_name = found.index.index_name;
     // A constraint has the name of its index.
-    if (table.constraintOf(&table.indexes[found.place])) |constraint| {
+    if (table.constraintOf(found.index)) |constraint| {
         const names: ast.NewName = .{
             .old_name = constraint.name,
             .new_name = schema.ownName(new_name),
@@ -763,10 +771,14 @@ pub fn renameIndex(
     db.catalog.moveComment(old_name, new_name) catch |err|
         return Database.catalogError(err);
     try partition_define.renameIndex(db, arena, table.name, old_name, new_name);
-    const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
-    indexes[found.place].index_name = new_name;
     var altered = table.*;
-    altered.indexes = indexes;
+    for ([_]*[]const catalog.IndexInfo{ &altered.indexes, &altered.idle_indexes }) |list| {
+        const indexes = try arena.dupe(catalog.IndexInfo, list.*);
+        for (indexes, list.*) |*index, *old| {
+            if (old == found.index) index.index_name = new_name;
+        }
+        list.* = indexes;
+    }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
 }
 
@@ -806,7 +818,7 @@ pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {
     try checkNamed(db, name, wanted);
     const index = if (wanted == .index) try db.findNamedIndex(name) else null;
     defer if (index) |found| found.table.deinit(db.allocator);
-    const own_name = if (index) |found| found.table.indexes[found.place].index_name else name;
+    const own_name = if (index) |found| found.index.index_name else name;
     db.catalog.setComment(own_name, "", text) catch |err| return Database.catalogError(err);
 }
 

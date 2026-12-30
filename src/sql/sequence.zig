@@ -228,7 +228,7 @@ fn isTaken(catalog: *Catalog, arena: Allocator, name: []const u8) !bool {
     for (try catalog.listTables(arena)) |table_name| {
         const table = catalog.getTable(table_name) catch continue;
         defer table.deinit(catalog.allocator);
-        for (table.indexes) |*index| if (std.mem.eql(u8, index.index_name, name)) return true;
+        if (table.hasIndex(name)) return true;
     }
     return false;
 }

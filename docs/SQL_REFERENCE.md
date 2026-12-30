@@ -2953,7 +2953,8 @@ the query says about the column: `n = 5`, `n > 5` and `n IN (4, 5)` are enough f
 A UNIQUE index lets any number of rows with NULL in, because a NULL is not equal to another one. With `NULLS NOT
 DISTINCT` it is.
 
-ASC, DESC, NULLS FIRST and LAST, a COLLATE, an operator class and `WITH (...)` are kept, and change nothing.
+ASC, DESC, NULLS FIRST and LAST, a COLLATE and an operator class are kept, and change nothing. `WITH (...)` is read and
+forgotten.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
@@ -2968,6 +2969,9 @@ ASC, DESC, NULLS FIRST and LAST, a COLLATE, an operator class and `WITH (...)` a
   gin_trgm_ops, last gin_trgm_ops)`. It can have columns such as an INTEGER beside those, which it finds by one value or
   a list: `USING gin (tenant_id, tags)` for `tenant_id = 5 AND tags @> '{new}'`. PostgreSQL needs `CREATE EXTENSION
   btree_gin` for that
+- `BRIN` — Only a name. PostgreSQL has it for tables that are larger than the memory and come in the order of a column,
+  such as logs. Silica takes the statement, so that the schemas that have one load, and says in a notice that the index
+  has no entries. A `BTREE` index of the same column finds the rows
 
 **Examples:**
 ```sql
@@ -3641,7 +3645,8 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, `pg_stat_statements`, and `plpgsql`, which is always there. Any other one is an error (`0A000`).
+`btree_gist`, `pg_stat_statements`, `vector`, and `plpgsql`, which is always there. Any other one is an error
+(`0A000`).
 `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a column, a default, an index, a view or a
 constraint uses its type or one of its functions or operators, and with CASCADE it drops those too.
 
@@ -3740,6 +3745,49 @@ table above, also behind AND and OR and with `ANY (list)`. Both make the same in
 - `ORDER BY name <-> 'x' LIMIT 5` alone sorts all rows. With `name % 'x'` beside it, the index finds them first.
 - With the extension in another schema (`SCHEMA ext`), only the functions need that schema in `search_path`. In
   PostgreSQL the operators and `gin_trgm_ops` do too.
+
+### vector
+
+The types and operators of [pgvector](https://github.com/pgvector/pgvector) 0.8, for the embeddings that a language
+model makes of texts and pictures. What means something similar has numbers that are close to each other:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE documents (id BIGSERIAL PRIMARY KEY, title TEXT, embedding VECTOR(3));
+INSERT INTO documents (title, embedding) VALUES ('Cats', '[1,2,3]'), ('Dogs', '[1,2,4]'), ('Taxes', '[9,0,1]');
+
+SELECT title FROM documents ORDER BY embedding <=> '[1,2,3]' LIMIT 2;                         -- Cats, Dogs
+SELECT title, 1 - (embedding <=> '[1,2,3]') AS similarity FROM documents ORDER BY similarity DESC;
+SELECT avg(embedding) FROM documents;
+```
+
+| Type | Description |
+|------|-------------|
+| `VECTOR(n)`, `VECTOR` | `n` numbers with the precision of a REAL, up to 16000. Without `n`, each row can have another number of them |
+| `HALFVEC(n)`, `HALFVEC` | The same with 2 bytes for each number, which is enough for most embeddings and half as large |
+
+A vector comes from a text such as `'[1,2,3]'` or from an array: `ARRAY[1,2,3]::vector`. `embedding::real[]` is the way
+back. NaN and Infinity are errors.
+
+| Operator | Function | Distance |
+|----------|----------|----------|
+| `a <-> b` | `l2_distance(a, b)` | Of two points: `sqrt((a1 - b1)^2 + ...)` |
+| `a <=> b` | `cosine_distance(a, b)` | 1 minus the cosine of the angle, from 0 to 2. NaN if one of them is only 0 |
+| `a <#> b` | `-inner_product(a, b)` | The negative of `a1 * b1 + ...`, so that the smallest is the best here too |
+| `a <+> b` | `l1_distance(a, b)` | `abs(a1 - b1) + ...` |
+
+`+`, `-` and `*` work on each number, and `||` puts one vector behind another. `vector_dims(a)` is how many numbers
+there are, `vector_norm(a)` or `l2_norm(a)` the length, `l2_normalize(a)` the same direction with the length 1, and
+`subvector(a, start, count)` a part. `sum` and `avg` are there too.
+
+**Indexes.** `CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)` and `USING ivfflat` are taken, and dumps have
+them, but Silica does not make such indexes yet. It reads all rows and gives the exact answer, where those of pgvector
+miss some. A notice says so. Their options in `WITH (...)` are read and forgotten. That takes about 35 ms for 100,000
+vectors with 128 numbers, so it is fine for thousands of rows, or behind a condition that has an index of its own:
+`WHERE user_id = 5 ORDER BY embedding <=> $1 LIMIT 10`. The settings `hnsw.ef_search` and the like can be set, and
+change nothing.
+
+The types `sparsevec` and `bit`, `binary_quantize` and the distances of bits are missing.
 
 ### citext
 

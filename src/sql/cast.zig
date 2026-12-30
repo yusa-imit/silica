@@ -12,6 +12,7 @@ const calendar = @import("calendar.zig");
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
+const extended = @import("extended.zig");
 const Label = @import("enumeration.zig").Label;
 const halfToEven = @import("arithmetic.zig").halfToEven;
 const infinity = @import("infinity.zig");
@@ -99,7 +100,8 @@ pub const Target = struct {
 
     /// Whether the name of the type in a statement stands for the precision.
     fn saysAll(target: Target) bool {
-        const has_number = target.objectType() != null or target.rangeKind() != null;
+        const has_number = target.objectType() != null or target.rangeKind() != null or
+            target.innerType() == .extended;
         return target.hasNamedPrecision() and !has_number;
     }
 
@@ -129,6 +131,7 @@ pub const Target = struct {
     /// As `isOtherEnum`, also for the types of rows. These can be compared all the same.
     pub fn isOtherOwn(a: Target, b: Target) bool {
         if (a.rangeKind()) |kind| if (b.rangeKind()) |other| return kind != other;
+        if (a.extendedKind()) |kind| if (b.extendedKind()) |other| return !kind.becomes(other);
         const left = a.modifier.composite orelse return a.isOtherEnum(b);
         const right = b.modifier.composite orelse return false;
         return !std.mem.eql(u8, left.name, right.name);
@@ -143,7 +146,7 @@ pub const Target = struct {
     pub fn hasNamedPrecision(target: Target) bool {
         const inner = target.innerType();
         return inner == .integer or inner == .text or inner == .real or
-            inner == .range or inner == .multirange;
+            inner == .range or inner == .multirange or inner == .extended;
     }
 
     fn innerType(target: Target) ColumnType {
@@ -166,8 +169,20 @@ pub const Target = struct {
 
     /// Whether it is a CITEXT or an array of them.
     pub fn isCaseless(target: Target) bool {
-        return target.column_type == .citext or
-            (target.column_type == .array and target.modifier.element == .citext);
+        return target.innerType() == .citext;
+    }
+
+    /// Which type of an extension it is, or an array of them. Null for CITEXT and all others.
+    pub fn extendedKind(target: Target) ?extended.Kind {
+        if (target.innerType() != .extended) return null;
+        return .of(target.modifier.precision);
+    }
+
+    /// The name of the type if an extension has brought it, or if it is an array of one. Null for
+    /// other types.
+    pub fn nameInExtension(target: Target) ?[]const u8 {
+        if (target.isCaseless()) return "citext";
+        return if (target.extendedKind()) |kind| kind.name() else null;
     }
 
     /// If it is one of these, or an array of them.
@@ -270,6 +285,12 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
         .real => .{ .real = try toReal(value) },
         .text => .{ .text = try toText(gpa, value, target.modifier, context) },
         .citext => .{ .citext = try toText(gpa, value, .{}, context) },
+        .extended => .{ .extended = try extended.convert(
+            gpa,
+            value,
+            target.extendedKind() orelse return Error.TypeError,
+            target.modifier.length,
+        ) },
         .blob => .{ .blob = try toBlob(gpa, value) },
         .boolean => .{ .boolean = try toBoolean(value, context) },
         .date => .{ .date = try toDate(value) },
@@ -329,6 +350,12 @@ pub fn isAssignable(from: Target, to: Target) bool {
         return isAssignable(from.element(), to.element());
     }
     if (old == to.column_type) return !from.isOtherOwn(to);
+    // PostgreSQL has these for an array of numbers and a vector.
+    if (old == .array and to.column_type == .extended) return switch (from.modifier.element) {
+        .integer, .real, .numeric, .untyped => true,
+        else => false,
+    };
+    if (old == .extended and to.column_type == .array) return to.modifier.element == .real;
     return switch (to.column_type) {
         .text, .citext => true,
         .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
@@ -458,6 +485,7 @@ pub fn typeOf(value: Value) ColumnType {
         .range => .range,
         .multirange => .multirange,
         .citext => .citext,
+        .extended => .extended,
         .array => .array,
         .tsvector => .tsvector,
         .tsquery => .tsquery,
@@ -1200,6 +1228,11 @@ fn toArray(gpa: Allocator, value: Value, element: Target, context: Context) Erro
     return switch (value) {
         .array => |elements| try castElements(gpa, elements, element, context),
         .text => |text| try parseArray(gpa, text, element),
+        .extended => |bytes| {
+            const numbers = try extended.toNumbers(gpa, bytes);
+            defer gpa.free(numbers);
+            return castElements(gpa, numbers, element, context);
+        },
         else => Error.TypeError,
     };
 }
@@ -1326,6 +1359,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
             return gpa.dupe(u8, text);
         },
         .@"enum" => |label| gpa.dupe(u8, label.text),
+        .extended => |bytes| extended.format(gpa, bytes),
         .blob => |bytes| formatBytes(gpa, bytes),
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
@@ -1533,6 +1567,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         },
         .@"enum" => |label| return .{ .string_literal = label.text },
         .range, .multirange => return .{ .string_literal = try format(arena, value) },
+        .extended => |bytes| return .{ .extended_literal = bytes },
         .text => .type_text,
         .json => .type_json,
         .jsonpath => .type_jsonpath,

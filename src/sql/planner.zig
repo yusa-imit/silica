@@ -52,6 +52,7 @@ pub const ValueType = enum {
     range,
     multirange,
     citext,
+    extended,
     array,
     json,
     jsonb,
@@ -81,6 +82,7 @@ pub const ValueType = enum {
             .range => .range,
             .multirange => .multirange,
             .citext => .citext,
+            .extended => .extended,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -112,6 +114,7 @@ pub const ValueType = enum {
             .range => .range,
             .multirange => .multirange,
             .citext => .citext,
+            .extended => .extended,
             .array => .array,
             .json => .json,
             .jsonb => .jsonb,
@@ -666,7 +669,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .jsonpath => 4072,
         .tsvector => 3614, // TSVECTOR
         .tsquery => 3615, // TSQUERY
-        .@"enum", .citext, .range, .multirange => 25, // A client sees a text.
+        .@"enum", .citext, .extended, .range, .multirange => 25, // A client sees a text.
         .untyped => 25, // default to TEXT
     };
 }

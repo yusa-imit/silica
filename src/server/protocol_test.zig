@@ -1976,6 +1976,32 @@ test "a driver describes a cursor that it has declared with parameters" {
     );
 }
 
+test "vectors in the binary format" {
+    try expectTranscript(
+        \\Q CREATE EXTENSION vector; CREATE TABLE t (v vector(2), h halfvec(2))
+        \\=> C CREATE EXTENSION ; C CREATE TABLE ; Z I
+        \\P s~INSERT INTO t VALUES ($1, $2) RETURNING *~
+        \\B ~s~1~#000200003f800000c0200000§#000200003c00c100~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T v:16386:b h:16388:b
+        \\.. ; D x000200003f800000c0200000|x000200003c00c100 ; C INSERT 0 1 ; Z I
+        \\Q SELECT v, h, v <-> h FROM t
+        \\=> T v:16386 h:16388 ?column?:701 ; D [1,-2.5]|[1,-2.5]|0 ; C SELECT 1 ; Z I
+        \\B ~s~1~#000100003f800000§#000200003c00c100~1
+        \\E
+        \\S
+        \\=> 2 ; E 22000 ; Z I
+        \\B ~s~1~#000200003f8000§#000200003c00c100~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+        \\B ~s~1~#000200007fc00000c0200000§#000200003c00c100~1
+        \\S
+        \\=> E 22000 in unnamed portal parameter $1 ; Z I
+    );
+}
+
 test "an array of nothing but NULL has a type" {
     try expectTranscript(
         \\Q SELECT ARRAY[NULL], ARRAY[NULL, 1]

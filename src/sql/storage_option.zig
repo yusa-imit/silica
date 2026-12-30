@@ -20,14 +20,17 @@ pub const Kind = enum {
     hash,
     gin,
     gist,
-    /// One of these four.
+    brin,
+    hnsw,
+    ivfflat,
+    /// One of these.
     index,
 
     /// PostgreSQL knows some more kinds of indexes, which are none here.
     pub fn ofIndex(method: ?[]const u8) Kind {
         const kind = std.meta.stringToEnum(Kind, method orelse "btree") orelse return .btree;
         return switch (kind) {
-            .btree, .hash, .gin, .gist => kind,
+            .btree, .hash, .gin, .gist, .brin, .hnsw, .ivfflat => kind,
             .table, .toast, .column, .view, .index => .btree,
         };
     }
@@ -71,6 +74,15 @@ const of_gin = .{
     .{ "gin_pending_list_limit", Range{ .integer = .{ 64, int_max } } },
 };
 const of_gist = .{.{ "buffering", Range{ .one_of = &.{ "on", "off", "auto" } } }};
+const of_brin = .{
+    .{ "autosummarize", Range.boolean },
+    .{ "pages_per_range", Range{ .integer = .{ 1, 131_072 } } },
+};
+const of_hnsw = .{
+    .{ "ef_construction", Range{ .integer = .{ 4, 1000 } } },
+    .{ "m", Range{ .integer = .{ 2, 100 } } },
+};
+const of_ivfflat = .{.{ "lists", Range{ .integer = .{ 1, 32_768 } } }};
 const fill_factor = .{ "fillfactor", Range{ .integer = .{ 10, 100 } } };
 
 const of_table: Options = .initComptime(of_autovacuum ++ .{
@@ -99,7 +111,14 @@ fn optionsOf(kind: Kind) *const Options {
         .hash => comptime &.initComptime(.{fill_factor}),
         .gin => comptime &.initComptime(of_gin),
         .gist => comptime &.initComptime(.{fill_factor} ++ of_gist),
-        .index => comptime &.initComptime(.{fill_factor} ++ of_btree ++ of_gin ++ of_gist),
+        .brin => comptime &.initComptime(of_brin),
+        .hnsw => comptime &.initComptime(of_hnsw),
+        .ivfflat => comptime &.initComptime(of_ivfflat),
+        .index => comptime options: {
+            @setEvalBranchQuota(10_000);
+            break :options &.initComptime(.{fill_factor} ++ of_btree ++ of_gin ++ of_gist ++
+                of_brin ++ of_hnsw ++ of_ivfflat);
+        },
     };
 }
 
@@ -238,15 +257,19 @@ fn checkValue(
             const low: f64 = @floatFromInt(ends[0]);
             const high: f64 = @floatFromInt(ends[1]);
             if (@round(number) >= low and @round(number) <= high) return;
-            return parser.refuse(token, invalid_value, "value {s} out of bounds for option " ++
-                "\"{s}\": it can be {d} to {d}", .{ value, name, ends[0], ends[1] });
+            const err = parser.refuse(token, invalid_value, out_of_bounds, .{ value, name });
+            const text = "Valid values are between \"{d}\" and \"{d}\".";
+            try parser.explain(text, .{ ends[0], ends[1] });
+            return err;
         },
         .real => |ends| is_right: {
             const number = std.fmt.parseFloat(f64, value) catch break :is_right false;
             if (!std.math.isFinite(number)) break :is_right false;
             if (number >= ends[0] and number <= ends[1]) return;
-            return parser.refuse(token, invalid_value, "value {s} out of bounds for option " ++
-                "\"{s}\": it can be {d} to {d}", .{ value, name, ends[0], ends[1] });
+            const err = parser.refuse(token, invalid_value, out_of_bounds, .{ value, name });
+            const text = "Valid values are between \"{d:.6}\" and \"{d:.6}\".";
+            try parser.explain(text, .{ ends[0], ends[1] });
+            return err;
         },
     };
     if (is_right) return;
@@ -257,7 +280,24 @@ fn checkValue(
         .one_of => "enum",
     };
     const text = "invalid value for {s} option \"{s}\": {s}";
-    return parser.refuse(token, invalid_value, text, .{ kind, name, value });
+    const err = parser.refuse(token, invalid_value, text, .{ kind, name, value });
+    if (range.* == .one_of) try explainNames(parser, range.one_of);
+    return err;
+}
+
+const out_of_bounds = "value {s} out of bounds for option \"{s}\"";
+
+/// `"on", "off", and "auto"`
+fn explainNames(parser: *Parser, names: []const []const u8) Error!void {
+    var list: std.ArrayList(u8) = .empty;
+    const gpa = parser.arena.allocator();
+    for (names, 1..) |name, count| {
+        if (count > 1 and names.len > 2) try list.append(gpa, ',');
+        if (count > 1) try list.append(gpa, ' ');
+        if (count == names.len and count > 1) try list.appendSlice(gpa, "and ");
+        try list.print(gpa, "\"{s}\"", .{name});
+    }
+    try parser.explain("Valid values are {s}.", .{list.items});
 }
 
 /// What can come between the columns of a table and ON COMMIT.
@@ -421,12 +461,11 @@ test "the message says what an option can be" {
     const wrong = [_][2][]const u8{
         .{
             "ALTER TABLE a SET (fillfactor = 5)",
-            "value 5 out of bounds for option \"fillfactor\": it can be 10 to 100",
+            "value 5 out of bounds for option \"fillfactor\"",
         },
         .{
             "ALTER TABLE a SET (autovacuum_vacuum_scale_factor = -0.5)",
-            "value -0.5 out of bounds for option \"autovacuum_vacuum_scale_factor\": " ++
-                "it can be 0 to 100",
+            "value -0.5 out of bounds for option \"autovacuum_vacuum_scale_factor\"",
         },
     };
     for (wrong) |pair| {

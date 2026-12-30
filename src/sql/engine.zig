@@ -8599,6 +8599,7 @@ pub const Database = struct {
             const why = try parser.failure(parser.arena.allocator());
             const code = EngineError.ParseError;
             self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
+            if (why.detail.len > 0) self.detail.explain("{s}", .{why.detail});
             if (why.hint.len > 0) self.detail.suggest("{s}", .{why.hint});
             return code;
         };
@@ -9797,6 +9798,11 @@ pub const Database = struct {
         index.is_unique = stmt.unique;
         index.are_nulls_equal = stmt.are_nulls_equal;
         index.gin_opclass = gin_opclass;
+        if (!index_type.hasEntries()) {
+            try index_rule.checkIdle(self, stmt, &definition, index_type);
+            try self.addIndexToTable(&table_info, index);
+            return .{ .message = message };
+        }
         if (table_info.isPartitioned()) {
             if (stmt.concurrently) {
                 const text = "cannot create index on partitioned table \"{s}\" concurrently";
@@ -9827,7 +9833,8 @@ pub const Database = struct {
         return self.refuse("54011", "", text, .{ max, column_count });
     }
 
-    const NamedIndex = struct { table: catalog_mod.TableInfo, place: usize };
+    /// `index` is one of the table.
+    const NamedIndex = struct { table: catalog_mod.TableInfo, index: *const catalog_mod.IndexInfo };
 
     /// The index with this name, and its table, which the caller frees.
     pub fn findNamedIndex(self: *Database, name: []const u8) EngineError!?NamedIndex {
@@ -9839,9 +9846,8 @@ pub const Database = struct {
         }
         for (table_names) |table_name| {
             const table = self.catalog.getTable(table_name) catch |err| return catalogError(err);
-            for (table.indexes, 0..) |index, place| {
-                if (!std.ascii.eqlIgnoreCase(index.index_name, name)) continue;
-                return .{ .table = table, .place = place };
+            if (table.indexNamed(name)) |index| {
+                return .{ .table = table, .index = index };
             }
             table.deinit(self.allocator);
         }
@@ -9854,15 +9860,16 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         index: catalog_mod.IndexInfo,
     ) EngineError!void {
+        var altered = table_info.*;
+        const has_entries = index.index_type.hasEntries();
+        const list = if (has_entries) &altered.indexes else &altered.idle_indexes;
         const indexes = try std.mem.concat(
             self.allocator,
             catalog_mod.IndexInfo,
-            &.{ table_info.indexes, &.{index} },
+            &.{ list.*, &.{index} },
         );
         defer self.allocator.free(indexes);
-
-        var altered = table_info.*;
-        altered.indexes = indexes;
+        list.* = indexes;
         self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
     }
 
@@ -9903,6 +9910,9 @@ pub const Database = struct {
             // `idx` borrows from `table_info`, so the rebuild has to finish before this runs.
             defer table_info.deinit(self.allocator);
 
+            for (table_info.idle_indexes) |*index| {
+                if (std.mem.eql(u8, index.index_name, index_name)) return;
+            }
             for (table_info.indexes) |idx| {
                 if (!std.mem.eql(u8, idx.index_name, index_name)) continue;
                 if (!table_info.isPartitioned()) return self.rebuildIndex(&table_info, idx);

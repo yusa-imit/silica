@@ -125,8 +125,8 @@ fn writeTable(out: *Writer, table: *const TableInfo) PartError!void {
         version_of_partitions
     else
         version_now);
-    try writeCount(out, table.indexes.len);
-    for (table.indexes) |*index| try writeIndex(out, index);
+    try writeCount(out, table.indexes.len + table.idle_indexes.len);
+    for (table.indexLists()) |indexes| for (indexes) |*index| try writeIndex(out, index);
     try writeNames(out, table.children);
     try writeCount(out, table.constraints.len);
     for (table.constraints) |constraint| try writeText(out, constraint.name);
@@ -143,7 +143,9 @@ fn writePartitioning(out: *Writer, table: *const TableInfo) PartError!void {
         try writeIndex(out, &key);
     } else try out.writeByte(0);
     try writeText(out, table.parent);
-    for (table.indexes) |*index| try writeText(out, index.parent);
+    for (table.indexLists()) |indexes| {
+        for (indexes) |*index| try writeText(out, index.parent);
+    }
 }
 
 /// The bytes for the types that are a `ColumnType` and something more. The others are the number of
@@ -247,12 +249,18 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
     const parent = record.parent;
     record.parent = "";
     errdefer gpa.free(parent);
+    const idle_indexes = try record.takeIdleIndexes();
+    errdefer {
+        for (idle_indexes) |*index| index.deinit(gpa);
+        gpa.free(idle_indexes);
+    }
     return .{
         .name = own_name,
         .columns = columns,
         .constraints = constraints,
         .data_root_page_id = root_page_id,
         .indexes = try record.indexes.toOwnedSlice(gpa),
+        .idle_indexes = idle_indexes,
         .children = children,
         .is_filled = record.is_filled,
         .partitioning = partitioning,
@@ -360,6 +368,23 @@ const Record = struct {
             else => return error.InvalidSchemaData,
         };
         if (self.version == version_of_partitions) try self.readPartitioning();
+        var has_idle = false;
+        for (self.indexes.items) |*index| {
+            if (index.index_type.hasEntries()) {
+                if (has_idle) return error.InvalidSchemaData;
+            } else has_idle = true;
+        }
+    }
+
+    /// The record has them behind the others.
+    fn takeIdleIndexes(self: *Record) Allocator.Error![]const IndexInfo {
+        const indexes = &self.indexes;
+        const first = for (indexes.items, 0..) |*index, i| {
+            if (!index.index_type.hasEntries()) break i;
+        } else return &.{};
+        const idle = try self.gpa.dupe(IndexInfo, indexes.items[first..]);
+        indexes.shrinkRetainingCapacity(first);
+        return idle;
     }
 
     fn readPartitioning(self: *Record) Error!void {

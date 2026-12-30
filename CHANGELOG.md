@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`CREATE EXTENSION vector`**: the types `VECTOR` and `HALFVEC` of pgvector 0.8 for embeddings, with `<->`, `<=>`,
+  `<#>`, `<+>`, their functions, `+`, `-`, `*`, `||`, `sum`, `avg` and the binary format, so that
+  `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` and `ivfflat` are
+  taken and say in a notice that they do not make it faster yet: silica reads all rows and gives the exact answer. See
+  [vector](docs/SQL_REFERENCE.md#vector).
+- `CREATE INDEX ... USING brin`, which was an error and stopped the schemas that have one. It is only a name, and a
+  notice says so.
 - **Writing through a view on top of a view.** `INSERT`, `UPDATE` and `DELETE` go down to the table, with the
   conditions, the check options and the owner of each view on the way. They were errors.
 - `UPDATE view SET ... FROM ...` and `DELETE FROM view USING ...`.

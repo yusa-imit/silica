@@ -64,6 +64,26 @@ pub const IndexType = enum(u8) {
     hash = 1,
     gist = 2,
     gin = 3,
+    brin = 4,
+    hnsw = 5,
+    ivfflat = 6,
+
+    /// Whether an index of this kind has entries. The others are only kept by name, so that the
+    /// statements of a program work: silica reads all rows where they would help.
+    pub fn hasEntries(self: IndexType) bool {
+        return switch (self) {
+            .btree, .hash, .gist, .gin => true,
+            .brin, .hnsw, .ivfflat => false,
+        };
+    }
+
+    /// The extension that brings it, or null.
+    pub fn extension(self: IndexType) ?[]const u8 {
+        return switch (self) {
+            .hnsw, .ivfflat => "vector",
+            else => null,
+        };
+    }
 };
 
 /// GIN operator class — identifies which native GIN storage strategy an
@@ -162,6 +182,8 @@ pub const ColumnType = enum(u8) {
     /// The precision of the modifier is a `range.Kind`, which says what is between the ends.
     range = 0x1B, // In the records of tables, 0x1A is a `record`.
     multirange = 0x1C,
+    /// Another type of an extension. The precision of the modifier is an `extended.Kind`.
+    extended = 0x1D,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -209,6 +231,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_inet => .inet,
         .type_cidr => .cidr,
         .type_citext => .citext,
+        .type_extended => .extended,
         .type_smallserial, .type_serial, .type_bigserial, .type_object => .integer,
         .type_name, .type_code, .type_refcursor => .text,
         .type_array => .array,
@@ -709,6 +732,9 @@ pub const TableInfo = struct {
     data_root_page_id: u32 = 0,
     /// Secondary indexes on this table.
     indexes: []const IndexInfo = &.{},
+    /// Those without entries, see `IndexType.hasEntries`. Only who looks for the name of an index
+    /// or shows all of them has to know these.
+    idle_indexes: []const IndexInfo = &.{},
     /// The names of the tables with a foreign key to this one. It can be one of them itself.
     children: []const []const u8 = &.{},
     /// Of a materialized view, whether it has the rows of its query. Null for a table.
@@ -767,6 +793,25 @@ pub const TableInfo = struct {
         return self.constraintOf(index) != null;
     }
 
+    pub fn indexLists(self: *const TableInfo) [2][]const IndexInfo {
+        return .{ self.indexes, self.idle_indexes };
+    }
+
+    /// The index with this name in the catalog.
+    pub fn indexNamed(self: *const TableInfo, name: []const u8) ?*const IndexInfo {
+        for (self.indexLists()) |indexes| for (indexes) |*index| {
+            if (std.ascii.eqlIgnoreCase(index.index_name, name)) return index;
+        };
+        return null;
+    }
+
+    /// Whether an index has exactly this name.
+    pub fn hasIndex(self: *const TableInfo, name: []const u8) bool {
+        return for (self.indexLists()) |indexes| {
+            for (indexes) |*index| if (std.mem.eql(u8, index.index_name, name)) return true;
+        } else false;
+    }
+
     /// The PRIMARY KEY, UNIQUE or EXCLUDE that an index belongs to.
     pub fn constraintOf(self: *const TableInfo, index: *const IndexInfo) ?*const Constraint {
         for (self.constraints) |*constraint| {
@@ -805,8 +850,10 @@ pub const TableInfo = struct {
 
     /// Free all heap-allocated memory owned by this TableInfo.
     pub fn deinit(self: *const TableInfo, allocator: Allocator) void {
-        for (self.indexes) |*index| index.deinit(allocator);
-        allocator.free(self.indexes);
+        for (self.indexLists()) |indexes| {
+            for (indexes) |*index| index.deinit(allocator);
+            allocator.free(indexes);
+        }
         for (self.constraints) |*constraint| constraint.deinit(allocator);
         allocator.free(self.constraints);
         constraint_mod.freeNames(allocator, self.children);
@@ -1018,9 +1065,9 @@ pub const Catalog = struct {
         for (if (table) |info| info.columns else &.{}) |column| {
             try self.deleteColumnEntries(name, column.name);
         }
-        for (if (table) |info| info.indexes else &.{}) |index| {
+        if (table) |info| for (info.indexLists()) |indexes| for (indexes) |*index| {
             try self.setComment(index.index_name, "", "");
-        }
+        };
         for (if (table) |info| info.constraints else &.{}) |*constraint| {
             const own = constraint.name;
             try self.describe(&.{ .kind = .constraint, .owner = name, .name = own }, "");
@@ -1071,12 +1118,15 @@ pub const Catalog = struct {
         const old = table_record.read(self.allocator, table.name, old_value) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory;
         defer old.deinit(self.allocator);
-        for (old.indexes) |old_index| {
-            const is_there = for (table.indexes) |index| {
-                if (std.mem.eql(u8, index.index_name, old_index.index_name)) break true;
+        for (old.indexLists()) |indexes| for (indexes) |*old_index| {
+            const is_there = for (table.indexLists()) |others| {
+                const is_here = for (others) |*index| {
+                    if (std.mem.eql(u8, index.index_name, old_index.index_name)) break true;
+                } else false;
+                if (is_here) break true;
             } else false;
             if (!is_there) try self.setComment(old_index.index_name, "", "");
-        }
+        };
         for (old.constraints) |*constraint| {
             if (table.findConstraint(constraint.name) != null) continue;
             const gone: Described = .{

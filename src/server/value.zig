@@ -17,6 +17,7 @@ const TypeModifier = silica.catalog.TypeModifier;
 const Target = cast.Target;
 const Network = silica.network.Network;
 const numeric_mod = silica.numeric;
+const extended = silica.extended;
 const range_mod = silica.range;
 const Range = range_mod.Range;
 const Value = silica.executor.Value;
@@ -72,7 +73,7 @@ pub const oid = struct {
 };
 
 /// The arrays that a client can send or get, with the types of their elements.
-const arrays = base_arrays ++ arraysOfRanges();
+const arrays = base_arrays ++ arraysOfRanges() ++ arraysOfExtended();
 
 const ArrayType = struct { array: i32, element: i32 };
 
@@ -82,6 +83,15 @@ fn arraysOfRanges() [2 * std.enums.values(range_mod.Kind).len]ArrayType {
         const numbers = kind.numbers();
         result[2 * i] = .{ .array = numbers.ranges, .element = numbers.range };
         result[2 * i + 1] = .{ .array = numbers.multiranges, .element = numbers.multirange };
+    }
+    return result;
+}
+
+fn arraysOfExtended() [std.enums.values(extended.Kind).len]ArrayType {
+    var result: [std.enums.values(extended.Kind).len]ArrayType = undefined;
+    for (&result, std.enums.values(extended.Kind)) |*to, kind| {
+        const numbers = kind.numbers();
+        to.* = .{ .array = numbers.array, .element = numbers.type };
     }
     return result;
 }
@@ -143,6 +153,11 @@ pub fn oidOf(target: Target) i32 {
         },
         // The number of an enum is one that no client knows, and most read it as a text.
         .untyped, .@"enum", .citext => oid.text,
+        // Clients that know a type of an extension ask for its number.
+        .extended => if (target.extendedKind()) |kind|
+            @intCast(kind.numbers().type)
+        else
+            oid.text,
         .blob => oid.bytea,
         .boolean => oid.boolean,
         .date => oid.date,
@@ -179,6 +194,7 @@ pub fn typeOf(type_oid: i32) Target {
         return array;
     };
     if (rangeOf(type_oid)) |target| return target;
+    if (extended.Kind.ofNumber(@bitCast(type_oid))) |kind| return kind.target(0);
     switch (type_oid) {
         oid.int2 => return .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
         oid.int4 => return .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
@@ -339,13 +355,13 @@ fn writeBinary(
             try writer.writeInt(u32, place.block, .big);
             try writer.writeInt(u16, place.offset, .big);
         },
-        .citext, .json => |text| try writer.writeAll(text),
+        .citext, .json, .blob => |bytes| try writer.writeAll(bytes),
+        .extended => |bytes| try extended.writeBinary(writer, bytes),
         .@"enum" => |label| try writer.writeAll(label.text),
         .jsonb, .jsonpath => |text| {
             try writer.writeByte(json_version);
             try writer.writeAll(text);
         },
-        .blob => |bytes| try writer.writeAll(bytes),
         .date => |days| {
             const since_2000 = if (infinity.is(days))
                 days
@@ -571,12 +587,17 @@ pub fn decode(arena: Allocator, bytes: []const u8, type_oid: i32, format: Format
     return silica.hidden_column.placesAsTexts(arena, value, target);
 }
 
+fn readRangeOrMore(arena: Allocator, bytes: []const u8, target: Target) Error!Value {
+    if (target.column_type == .multirange) return readRanges(arena, bytes, target);
+    const range = try readRange(arena, bytes, target);
+    return .{ .range = try range.dupe(arena) };
+}
+
 fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
     for (arrays) |pair| if (pair.array == type_oid) return readArray(arena, bytes, pair.element);
-    if (rangeOf(type_oid)) |target| {
-        if (target.column_type == .multirange) return readRanges(arena, bytes, target);
-        const range = try readRange(arena, bytes, target);
-        return .{ .range = try range.dupe(arena) };
+    if (rangeOf(type_oid)) |target| return readRangeOrMore(arena, bytes, target);
+    if (extended.Kind.ofNumber(@bitCast(type_oid))) |kind| {
+        return .{ .extended = try extended.readBinary(arena, bytes, kind, 0) };
     }
     return switch (type_oid) {
         oid.int2 => .{ .integer = try readInt(i16, bytes) },

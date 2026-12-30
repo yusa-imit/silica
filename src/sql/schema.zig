@@ -279,7 +279,7 @@ fn hasIndex(catalog: *Catalog, name: []const u8) !bool {
         const table = catalog.getTable(table_name) catch |err|
             if (err == error.InvalidSchemaData) continue else return err;
         defer table.deinit(catalog.allocator);
-        for (table.indexes) |*index| if (std.mem.eql(u8, index.index_name, name)) return true;
+        if (table.hasIndex(name)) return true;
     }
     return false;
 }

@@ -16,6 +16,8 @@ const IndexType = catalog.IndexType;
 const TableInfo = catalog.TableInfo;
 const engine = @import("engine.zig");
 const hidden_column = @import("hidden_column.zig");
+const notice = @import("notice.zig");
+const schema = @import("schema.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const Value = @import("executor.zig").Value;
@@ -261,7 +263,11 @@ pub fn define(
 /// The kind of index with a name such as `gist`.
 pub fn methodNamed(db: *Database, name: []const u8) EngineError!IndexType {
     for (std.enums.values(IndexType)) |method| {
-        if (std.ascii.eqlIgnoreCase(name, @tagName(method))) return method;
+        if (!std.ascii.eqlIgnoreCase(name, @tagName(method))) continue;
+        const extension = extension_mod.find(method.extension() orelse return method).?;
+        const is_there = extension_mod.isThere(&db.catalog, extension) catch |err|
+            return Database.catalogError(err);
+        if (is_there) return method;
     }
     return db.refuse("42704", name, "access method \"{s}\" does not exist", .{name});
 }
@@ -328,12 +334,53 @@ fn className(
         const text = "operator class \"{s}\" does not exist for access method \"{t}\"";
         return db.refuse("42704", name, text, .{ name, method });
     };
-    const number = system_types.numberOf(target) orelse 0;
-    if (!class.takes(number)) {
+    if (!class.takes(numberOf(target))) {
         const text = "operator class \"{s}\" does not accept data type {f}";
         return db.refuse("42804", name, text, .{ name, cast_failure.TypeName{ .target = target } });
     }
     return if (class.isDefault()) "" else class.name;
+}
+
+/// The number of a type for the operator classes.
+fn numberOf(target: cast.Target) u32 {
+    if (target.column_type == .extended) if (target.extendedKind()) |kind| {
+        return kind.numbers().type;
+    };
+    return system_types.numberOf(target) orelse 0;
+}
+
+/// An index without entries has the rules of its kind all the same, and the user hears that it
+/// makes nothing faster.
+pub fn checkIdle(
+    db: *Database,
+    stmt: *const ast.CreateIndexStmt,
+    definition: *const Definition,
+    method: IndexType,
+) EngineError!void {
+    try checkForParts(db, stmt, method, .none);
+    if (method != .brin and stmt.columns.len > 1) {
+        const text = "access method \"{t}\" does not support multicolumn indexes";
+        return db.refuse("0A000", "", text, .{method});
+    }
+    for (definition.targets, stmt.columns) |*target, *item| {
+        const name: cast_failure.TypeName = .{ .target = target.* };
+        if (item.class == null and system_operators.numberFor(method, numberOf(target.*)) == 0) {
+            const text = "data type {f} has no default operator class for access method \"{t}\"";
+            const err = db.refuse("42704", "", text, .{ name, method });
+            db.detail.suggest("You must specify an operator class for the index or define a " ++
+                "default operator class for the data type.", .{});
+            return err;
+        }
+        if (method == .brin) continue;
+        const dimensions = target.modifier.length;
+        if (dimensions == 0) return db.refuse("22023", "", "column does not have dimensions", .{});
+        const max: u32 = if (target.extendedKind() == .halfvec) 4000 else 2000;
+        if (dimensions <= max) continue;
+        const text = "column cannot have more than {d} dimensions for {t} index";
+        return db.refuse("54000", "", text, .{ max, method });
+    }
+    const text = "index \"{s}\" is only a name: silica has no {t} indexes, and reads every row";
+    try notice.tell(db, text, .{ schema.ownName(stmt.name), method });
 }
 
 fn findClass(

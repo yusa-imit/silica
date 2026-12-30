@@ -23,8 +23,10 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const cursor = @import("cursor.zig");
 const default_privilege = @import("default_privilege.zig");
 const privilege = @import("privilege.zig");
+const extended = @import("extended.zig");
 const extension = @import("extension.zig");
 const trigram_function = @import("trigram_function.zig");
+const vector_function = @import("vector_function.zig");
 const grant = @import("grant.zig");
 const group_parser = @import("group_parser.zig");
 const keyword = @import("keyword.zig");
@@ -66,6 +68,7 @@ pub const ParseError = struct {
     token: Token,
     sqlstate: *const [5:0]u8 = syntax_error,
     hint: []const u8 = "",
+    detail: []const u8 = "",
 };
 
 const syntax_error = "42601";
@@ -453,6 +456,16 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
+    /// Says more about the mistake that `refuse` has just noted.
+    pub fn explain(
+        self: *Parser,
+        comptime format: []const u8,
+        args: anytype,
+    ) Allocator.Error!void {
+        const last = &self.errors.items[self.errors.items.len - 1];
+        last.detail = try std.fmt.allocPrint(self.alloc(), format, args);
+    }
+
     /// What to tell the user after `ParseFailed`. `gpa` owns the message.
     pub fn failure(self: *const Parser, gpa: Allocator) Allocator.Error!Failure {
         // The errors before the last one are from readings of the text that were given up.
@@ -466,6 +479,7 @@ pub const Parser = struct {
             .message = try gpa.dupe(u8, last.message),
             .position = position,
             .hint = last.hint,
+            .detail = last.detail,
         };
 
         if (last.token.type == .eof) return .{
@@ -3466,7 +3480,11 @@ pub const Parser = struct {
         const is_domain = modifier.domain != null;
         if (data_type == .type_array and !is_domain) return .{ .data_type = .type_array };
 
-        if (self.check(.left_paren)) {
+        const is_unknown = data_type == .type_enum and self.catalog == null;
+        if (self.check(.left_paren) and (is_unknown or data_type == .type_extended)) {
+            const length = try self.parseExtendedLength(modifier.precision);
+            modifier.length = length;
+        } else if (self.check(.left_paren)) {
             if (data_type == .type_enum or data_type == .type_composite or is_domain) {
                 const text = "type modifier is not allowed for type \"{s}\"";
                 return self.refuse(start, syntax_error, text, .{self.nameOf(start)});
@@ -3743,8 +3761,8 @@ pub const Parser = struct {
             var whole = token;
             if (schema != null) whole.start = self.tokens[self.pos - 2].start;
             whole.len = token.start + token.len - whole.start;
-            const is_of_extension = data_type == .type_citext;
-            const text = if (is_of_extension) extension.caseless_name else name;
+            const is_of_extension = data_type == .type_citext or data_type == .type_extended;
+            const text = if (is_of_extension) own else name;
             try parts.types.append(parts.gpa, .{ .text = text, .token = whole });
         }
         _ = self.advance();
@@ -3764,9 +3782,7 @@ pub const Parser = struct {
         }
         const own = catalog.findDomain(name) catch |err| return ownTypeError(err);
         const domain = own orelse {
-            const found_type = extension.findType(catalog, name) catch |err|
-                return ownTypeError(err);
-            return .{ .data_type = found_type orelse return null };
+            return extension.findType(catalog, name) catch |err| ownTypeError(err);
         };
         // Of a type of the catalog, only one of a damaged record has no name in SQL.
         var type_name = domain.base.toAst() orelse return error.InvalidSchemaData;
@@ -3955,6 +3971,45 @@ pub const Parser = struct {
             else => try self.addError(start, "this type has no length or precision"),
         }
         return error.ParseFailed;
+    }
+
+    /// `(3)` behind a type of an extension. Without a catalog, `precision` does not say which it
+    /// is, and whether it can have this is found out later.
+    fn parseExtendedLength(self: *Parser, precision: u16) Error!u32 {
+        const start = try self.expect(.left_paren);
+        var length: ?u32 = null;
+        var count: usize = 0;
+        while (true) : (count += 1) {
+            const token = self.advance();
+            const is_number = token.type == .integer_literal;
+            if (!is_number and token.type != .string_literal and !isName(token)) {
+                self.pos -= 1;
+                _ = try self.expect(.integer_literal);
+            }
+            length = if (is_number) cast.parseWhole(u32, self.lexeme(token)) catch null else null;
+            if (!is_number and self.catalog != null) {
+                const text = "invalid input syntax for type integer: \"{s}\"";
+                const written = if (token.type == .string_literal)
+                    try self.stringText(token)
+                else
+                    self.nameOf(token);
+                return self.refuse(token, "22P02", text, .{written});
+            }
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        const kind = extended.Kind.of(precision) orelse return 0;
+        if (count > 0) return self.refuse(start, "22023", "invalid type modifier", .{});
+        const found = length orelse std.math.maxInt(u32);
+        if (found == 0) {
+            const text = "dimensions for type {t} must be at least 1";
+            return self.refuse(start, "22023", text, .{kind});
+        }
+        if (found > kind.lengthMax()) {
+            const text = "dimensions for type {t} cannot exceed {d}";
+            return self.refuse(start, "22023", text, .{ kind, kind.lengthMax() });
+        }
+        return found;
     }
 
     /// The rest of `NUMERIC(precision, scale)`.
@@ -7163,6 +7218,7 @@ pub const Parser = struct {
                 .overlaps => "arrayoverlap",
                 .followed_by => "tsquery_phrase",
                 .trigram_operator => trigram_function.functionOf(self.lexeme(self.peek())),
+                .vector_operator => vector_function.functionOf(self.lexeme(self.peek())),
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
                 .range_operator => range_function.functionOf(self.lexeme(self.peek())),
                 .path_exists => json_path_function.exists_operator,
@@ -8634,7 +8690,7 @@ pub const Parser = struct {
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
-            .trigram_operator, .network_operator => precedence.other,
+            .trigram_operator, .network_operator, .vector_operator => precedence.other,
             .range_operator, .path_exists, .begins_with => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))

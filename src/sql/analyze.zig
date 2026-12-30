@@ -413,6 +413,7 @@ fn widthOf(column: *const ColumnInfo, value: Value) usize {
         .null_value => 0,
         .@"enum" => 4,
         .text, .citext, .blob, .json, .jsonb, .jsonpath => |bytes| withLength(bytes.len),
+        .extended => |bytes| withLength(bytes.len - 1),
         .numeric => |number| withLength(2 + 2 * decimalGroups(number)),
         .inet, .cidr => |network| withLength(if (network.is_v6) 18 else 6),
         else => withLength(executor.serializedValueSize(value)),

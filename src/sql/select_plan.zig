@@ -602,6 +602,7 @@ const SelectPlan = struct {
             .numeric_literal,
             .string_literal,
             .blob_literal,
+            .extended_literal,
             .boolean_literal,
             .null_literal,
             => return self.refuseConstant(clause),

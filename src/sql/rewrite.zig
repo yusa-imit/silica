@@ -8,10 +8,12 @@ const Composite = @import("composite.zig").Composite;
 const Domain = @import("domain.zig").Domain;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const Expr = ast.Expr;
+const Function = @import("system_function.zig").Function;
 
 /// Types that somebody has made have no expressions of the statement.
 fn isOwnType(comptime T: type) bool {
-    return T == *const Enumeration or T == *const Domain or T == *const Composite;
+    return T == *const Enumeration or T == *const Domain or T == *const Composite or
+        T == *const Function;
 }
 
 /// A copy of `value` in `arena` with the answer of `mapper` in the place of every expression.
@@ -32,7 +34,7 @@ pub fn map(
     if (T == *const Expr) return mapper.expr(value);
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
-            if (isOwnType(T)) return value;
+            if (comptime isOwnType(T)) return value;
             if (T == []const u8) {
                 if (@hasDecl(@TypeOf(mapper.*), "text")) return mapper.text(value);
                 return value;
@@ -142,7 +144,7 @@ pub fn any(context: anytype, comptime T: type, value: T) bool {
     }
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
-            if (T == []const u8 or isOwnType(T)) return false;
+            if (comptime (T == []const u8 or isOwnType(T))) return false;
             if (pointer.size == .one) return any(context, pointer.child, value.*);
             for (value) |item| if (any(context, pointer.child, item)) return true;
             return false;

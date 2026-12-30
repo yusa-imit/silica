@@ -149,6 +149,7 @@ fn kindOf(column: *const ColumnInfo) ?value_key.Kind {
         .text => .text,
         .blob => .blob,
         .citext => .{ .unknown = .bytes },
+        .extended => null, // An index of vectors helps with nothing that reads only itself.
         .@"enum" => if (modifier.enumeration) |enumeration|
             .{ .@"enum" = enumeration }
         else

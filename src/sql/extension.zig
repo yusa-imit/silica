@@ -17,6 +17,7 @@ const Dependents = @import("dependents.zig").Dependents;
 const dump = @import("dump.zig");
 const enum_type = @import("enum_type.zig");
 const EngineError = @import("engine.zig").EngineError;
+const extended = @import("extended.zig");
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
 const privilege = @import("privilege.zig");
@@ -34,6 +35,7 @@ const tokenizer = @import("tokenizer.zig");
 const trigram = @import("trigram_function.zig");
 const unaccent = @import("unaccent.zig");
 const uuid = @import("uuid_function.zig");
+const vector = @import("vector_function.zig");
 
 pub const Extension = struct {
     name: []const u8,
@@ -43,17 +45,23 @@ pub const Extension = struct {
     is_given: bool = false,
     functions: []const Entry = &.{},
     views: []const View = &.{},
-    /// The type that it brings, which has its name.
-    type: ?ast.DataType = null,
+    types: []const Type = &.{},
+};
+
+/// One that an extension brings.
+pub const Type = struct {
+    name: []const u8,
+    type: ast.TypeName,
+
+    fn of(comptime kind: extended.Kind) Type {
+        return .{ .name = kind.name(), .type = kind.target(0).toAst().? };
+    }
 };
 
 /// CREATE EXTENSION makes it. All may read it.
 const View = struct { name: []const u8, query: []const u8 };
 
-/// The name of an extension and of its type.
-pub const caseless_name = "citext";
-
-const Entry = struct { []const u8, Function };
+pub const Entry = struct { []const u8, Function };
 
 /// In the order of their names.
 pub const all = [_]Extension{
@@ -71,10 +79,10 @@ pub const all = [_]Extension{
         .description = "support for indexing common datatypes in GiST",
     },
     .{
-        .name = caseless_name,
+        .name = "citext",
         .version = "1.6",
         .description = "data type for case-insensitive character strings",
-        .type = .type_citext,
+        .types = &.{.{ .name = "citext", .type = .{ .data_type = .type_citext } }},
     },
     .{
         .name = "pgcrypto",
@@ -211,6 +219,13 @@ pub const all = [_]Extension{
             .{ "uuid_ns_x500", fixed(uuid.namespace(.x500), &.{}, uuid_target) },
         },
     },
+    .{
+        .name = vector.name,
+        .version = "0.8.1",
+        .description = "vector data type and ivfflat and hnsw access methods",
+        .functions = &vector.functions,
+        .types = &.{ .of(.vector), .of(.halfvec) },
+    },
 };
 
 const text: Target = .{ .column_type = .text };
@@ -271,6 +286,11 @@ pub fn findFunction(catalog: *Catalog, full: []const u8) !?*const Function {
     return if (name.isIn(schemaIn(entry))) place.function else null;
 }
 
+/// The function with this name in the catalog of a database that has its extension.
+pub fn functionNamed(full: []const u8) ?*const Function {
+    return (places.get(schema.split(full).own) orelse return null).function;
+}
+
 /// The schema of an extension that the database has, or null. The caller owns it.
 pub fn schemaNamed(catalog: *Catalog, gpa: Allocator, name: []const u8) !?[]const u8 {
     const entry = try catalog.getEntry(catalog.allocator, .extension, name) orelse return null;
@@ -283,17 +303,25 @@ pub fn ofFunction(name: []const u8) ?*const Extension {
     return (places.get(name) orelse return null).extension;
 }
 
+/// The extension that has a type with this name.
+pub fn ofType(name: []const u8) ?*const Extension {
+    return for (&all) |*extension| {
+        for (extension.types) |*own| if (std.mem.eql(u8, own.name, name)) return extension;
+    } else null;
+}
+
 /// The type with this name in the catalog, if the database has its extension. A name without a
 /// schema finds it wherever it is, as an operator of an extension.
-pub fn findType(catalog: *Catalog, full: []const u8) !?ast.DataType {
+pub fn findType(catalog: *Catalog, full: []const u8) !?ast.TypeName {
     const name = schema.split(full);
-    const extension = find(name.own) orelse return null;
-    if (extension.type == null) return null;
+    const extension = ofType(name.own) orelse return null;
     const gpa = catalog.allocator;
-    const entry = try catalog.getEntry(gpa, .extension, name.own) orelse return null;
+    const entry = try catalog.getEntry(gpa, .extension, extension.name) orelse return null;
     defer gpa.free(entry);
-    const is_meant = name.isIn(schema.public) or name.isIn(schemaIn(entry));
-    return if (is_meant) extension.type else null;
+    if (!name.isIn(schema.public) and !name.isIn(schemaIn(entry))) return null;
+    return for (extension.types) |*own| {
+        if (std.mem.eql(u8, own.name, name.own)) break own.type;
+    } else null;
 }
 
 // ── Statements ───────────────────────
@@ -447,11 +475,11 @@ fn checkNames(
         const why = "function \"{s}\" already exists with same argument types";
         return db.refuse("42723", entry[0], why, .{entry[0]});
     }
-    if (extension.type == null) return;
-    const name = try schema.join(arena, wanted, extension.name);
-    if (!try enum_type.exists(db, name)) return;
-    const why = "type \"{s}\" already exists";
-    return db.refuse("42710", extension.name, why, .{extension.name});
+    for (extension.types) |*own| {
+        const name = try schema.join(arena, wanted, own.name);
+        if (!try enum_type.exists(db, name)) continue;
+        return db.refuse("42710", own.name, "type \"{s}\" already exists", .{own.name});
+    }
 }
 
 fn create(
@@ -463,7 +491,7 @@ fn create(
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
         const others = "Silica has btree_gin, btree_gist, citext, pg_stat_statements, pg_trgm, " ++
-            "pgcrypto, unaccent and uuid-ossp, and PL/pgSQL without one.";
+            "pgcrypto, unaccent, uuid-ossp and vector, and PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };
@@ -561,7 +589,7 @@ fn addDependents(
         const name = try schema.join(gpa, own_schema, entry[0]);
         try others.addCallsOf(name, try signOf(gpa, entry));
     }
-    if (extension.type != null) try others.addOfType(extension.name);
+    for (extension.types) |*own| try others.addOfType(own.name);
 }
 
 pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
@@ -615,7 +643,12 @@ fn signOf(gpa: Allocator, entry: *const Entry) Allocator.Error![]const u8 {
     var sign: std.ArrayList(u8) = .empty;
     try sign.print(gpa, "{s}(", .{name});
     for (function.arguments, 0..) |argument, i| {
-        const own = if (argument.column_type == .untyped) text else argument;
+        const own = if (argument.column_type == .untyped)
+            text
+        else if (argument.column_type == .extended and argument.extendedKind() == null)
+            extended.Kind.vector.target(0)
+        else
+            argument;
         const shown = try std.ascii.allocLowerString(gpa, try dump.typeText(gpa, own));
         try sign.print(gpa, "{s}{s}", .{ if (i > 0) "," else "", shown });
     }

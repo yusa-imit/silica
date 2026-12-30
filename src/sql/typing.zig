@@ -47,6 +47,7 @@ const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
 const polymorphic = @import("polymorphic.zig");
 const reason = @import("reason.zig");
+const extended = @import("extended.zig");
 const Value = @import("executor.zig").Value;
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
@@ -60,6 +61,7 @@ const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
 const trigram_function = @import("trigram_function.zig");
+const vector_function = @import("vector_function.zig");
 const system_types = @import("system_types.zig");
 const text_style = @import("text_style.zig");
 const Target = cast.Target;
@@ -784,6 +786,9 @@ const SharedPlaces = struct {
                 // See `readAsText`.
                 if (conversion.target_type == .type_citext) return true;
                 if (conversion.modifier.element == .type_citext) return true;
+                // See `readOnce`.
+                if (conversion.target_type == .type_extended) return true;
+                if (conversion.modifier.element == .type_extended) return true;
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift, .modulo => return true,
@@ -804,6 +809,7 @@ const SharedPlaces = struct {
                 if (system_function.find(call.name) != null) return true;
                 if (set_function.find(call.name)) |own| if (own.types.len > 0) return true;
                 if (call.is_operator and trigramFunction(call.name) != null) return true;
+                if (vector_function.isFunction(call.name)) return true;
             },
             .window_function => |call| {
                 if (takesDefault(call.name) or isSum(call.name) or call.is_open_json) return true;
@@ -899,6 +905,8 @@ const Shared = struct {
     chosen: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
     /// Such calls in FROM, with the function and its columns.
     settled: std.AutoHashMapUnmanaged(*const ast.TableRef, CallInFrom) = .empty,
+    /// The calls of functions of extensions.
+    of_extensions: std.AutoHashMapUnmanaged(*const Expr, *const system_function.Function) = .empty,
     /// The `IN` whose query has a CITEXT in some columns, where a text is compared with it.
     text_lists: std.AutoHashMapUnmanaged(*const Expr, []const bool) = .empty,
     /// The fields for the stars behind rows, by their items in the list of a query.
@@ -1020,7 +1028,8 @@ const Shared = struct {
             return;
         };
         const has_rules = target.modifier.enumeration != null or target.hasCharacters() or
-            target.isCaseless() or target.rangeKind() != null or is_place;
+            target.isCaseless() or target.rangeKind() != null or is_place or
+            target.extendedKind() != null;
         if (!has_rules) return;
         switch (rewrite.bare(value).*) {
             .string_literal, .bind_parameter => {},
@@ -1057,6 +1066,7 @@ const Shared = struct {
     fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
         if (from.isOtherOwn(target)) return cannotBecome(from, target);
+        if (from.extendedKind() != target.extendedKind()) return true;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             return differs(from.element(), target.element());
@@ -1158,6 +1168,7 @@ const Shared = struct {
                 .name = name,
                 .args = arguments,
                 .is_operator = true,
+                .of_extension = extension.functionNamed(name),
             } };
             return call;
         }
@@ -1219,8 +1230,14 @@ const Shared = struct {
             call.function_call.overload = .{ .one = name };
             return call;
         }
+        if (self.of_extensions.get(from)) |function| {
+            const call = try self.arena.create(Expr);
+            call.* = copy.*;
+            call.function_call.of_extension = function;
+            return call;
+        }
         if (self.text_lists.get(from)) |columns| return self.withTextList(copy, columns);
-        return copy;
+        return try self.readOnce(copy) orelse copy;
     }
 
     /// `x IN (SELECT ...)` with some columns of the query as texts.
@@ -1268,7 +1285,27 @@ const Shared = struct {
             .target_type = target.data_type,
             .modifier = target.modifier,
         } };
-        return conversion;
+        return try self.readOnce(conversion) orelse conversion;
+    }
+
+    /// The value of a CAST that makes a vector or its like of a text of the statement. Null for any
+    /// other expression. A text of a thousand numbers takes longer to read than to compare.
+    fn readOnce(self: *Shared, conversion: *const Expr) Allocator.Error!?*const Expr {
+        if (conversion.* != .cast or conversion.cast.target_type != .type_extended) return null;
+        const literal = rewrite.bare(conversion.cast.expr);
+        const target: Target = .fromAst(.type_extended, conversion.cast.modifier);
+        const kind = target.extendedKind() orelse return null;
+        if (target.modifier.domain != null) return null;
+        const value: Value = switch (literal.*) {
+            .string_literal => |text| .{ .text = text },
+            .extended_literal => |bytes| .{ .extended = bytes }, // One that a client has sent.
+            else => return null,
+        };
+        const bytes = extended.convert(self.arena, value, kind, target.modifier.length) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null; // A row says it.
+        const result = try self.arena.create(Expr);
+        result.* = .{ .extended_literal = bytes };
+        return result;
     }
 
     /// The subscript for an array whose first element has the number 1.
@@ -3662,6 +3699,7 @@ const Typing = struct {
             .float_literal => return plain(.real),
             .numeric_literal => return plain(.numeric),
             .blob_literal => return plain(.blob),
+            .extended_literal => |bytes| return extended.Kind.ofValue(bytes).target(0),
             .boolean_literal => return plain(.boolean),
             .string_literal, .null_literal, .column_default => return untyped,
             .column_ref => |name| return self.nameType(expr, name, scope),
@@ -3992,6 +4030,8 @@ const Typing = struct {
         if (range_function.isRange(a) and range_function.isRange(b)) {
             return self.missingOperator(a, "||", b);
         }
+        const sides: Sides = .{ .left = left, .right = right, .a = a, .b = b };
+        if (try self.vectorBeside(&sides)) |kind| return kind.target(0);
         self.noteMix(&.{ a, b, plain(.text) });
         const is_text = a.column_type != .blob and b.column_type != .blob;
         if (is_text) for ([_]Target{ a, b }) |own| self.noteStyle(own, plain(.text));
@@ -4036,8 +4076,15 @@ const Typing = struct {
         const trigram = trigramFunction(call.name);
         const network = network_function.signOfFunction(call.name);
         const of_range = range_function.signOfFunction(call.name);
-        if (trigram == null and network == null and of_range == null) return null;
+        const of_vector = vector_function.signOfFunction(call.name);
+        const has_function = trigram == null and network == null and of_range == null;
+        if (has_function and of_vector == null) return null;
         const sides = try self.sidesOf(call.args[0], call.args[1], scope);
+        if (of_vector) |sign| return try self.vectorDistance(expr, sign, &sides) orelse
+            self.missingOperator(sides.a, sign, sides.b);
+        if (std.mem.eql(u8, call.name, "tsquery_phrase")) {
+            if (try self.vectorDistance(expr, "<->", &sides)) |target| return target;
+        }
         if (of_range) |sign| if (try self.rangeSignType(sign, &sides)) |target| return target;
         const own = if (network) |sign|
             try self.networkType(sign, &sides)
@@ -4048,8 +4095,76 @@ const Typing = struct {
             break :own try self.trigramType(expr, trigram.?, &sides, has_other_meaning);
         };
         if (own) |target| return target;
+        if (network == null and call.args.len == 2) {
+            const fits = (!isTyped(sides.a) or sides.a.column_type == .tsquery) and
+                (!isTyped(sides.b) or sides.b.column_type == .tsquery);
+            if (!fits) return self.missingOperator(sides.a, "<->", sides.b);
+        }
         const result = function_results.get(call.name).?;
         return try self.resultType(call.name, result, call.args, &.{ sides.a, sides.b });
+    }
+
+    /// The type of the vectors at the sides of an operator, which both get. Null if there is none.
+    fn vectorBeside(self: *Typing, sides: *const Sides) Error!?extended.Kind {
+        var kind: ?extended.Kind = null;
+        for ([_]Target{ sides.a, sides.b }) |side| {
+            if (!isTyped(side)) continue;
+            if (side.column_type != .extended) return null;
+            const own = side.extendedKind() orelse return null;
+            kind = if (kind) |other| own.beside(other) else own;
+        }
+        const own = kind orelse return null;
+        for ([_]*const Expr{ sides.left, sides.right }) |side| try self.give(side, own.target(0));
+        return own;
+    }
+
+    /// The type of `a + b` and its like for vectors. Null for a comparison, and for other types.
+    fn vectorSignType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
+        if (sides.a.column_type != .extended and sides.b.column_type != .extended) return null;
+        switch (op) {
+            .add, .subtract, .multiply => {
+                if (try self.vectorBeside(sides)) |kind| return kind.target(0);
+            },
+            .equal,
+            .not_equal,
+            .less_than,
+            .greater_than,
+            .less_than_or_equal,
+            .greater_than_or_equal,
+            => {
+                const left = sides.a.extendedKind() orelse return null;
+                const right = sides.b.extendedKind() orelse return null;
+                const shared = self.shared orelse return null;
+                const target = left.beside(right).target(0).toAst().?;
+                if (left == right) return null;
+                for ([_]*const Expr{ sides.left, sides.right }) |side| {
+                    try shared.exprs.put(shared.arena, side, target);
+                }
+                return null;
+            },
+            else => {},
+        }
+        return self.missingOperator(sides.a, op.sign(), sides.b);
+    }
+
+    /// The type of `a <-> b` and its like, or null if none of the two is a vector.
+    fn vectorDistance(
+        self: *Typing,
+        expr: *const Expr,
+        sign: []const u8,
+        sides: *const Sides,
+    ) Error!?Target {
+        const kind = try self.vectorBeside(sides) orelse return null;
+        const name = vector_function.distanceOf(sign, kind);
+        const arena = self.arena.allocator();
+        const own = extension.operatorFunction(self.source.catalog, arena, name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (self.source.operators) |list| try list.append(arena, name);
+        if (self.shared) |shared| {
+            const kept = try shared.arena.dupe(u8, own orelse return null);
+            try shared.operators.put(shared.arena, expr, kept);
+        }
+        return plain(.real);
     }
 
     /// The type of an operator of `pg_trgm`, or null if `expr` is none. `%` and `<->` are such ones
@@ -4205,6 +4320,7 @@ const Typing = struct {
             const own = try self.trigramType(expr, "similarity_op", &sides, true);
             if (own) |target| return target;
         }
+        if (try self.vectorSignType(op, &sides)) |target| return target;
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
@@ -4600,16 +4716,32 @@ const Typing = struct {
         args: []const *const Expr,
         scope: *const Scope,
     ) Error!Target {
+        // Null if they do not say it, or if there is none.
+        var kind: ?extended.Kind = null;
+        for (args, 0..) |arg, i| {
+            const own = try self.typeOf(arg, scope);
+            if (i == function.arguments.len) break;
+            if (own.column_type != .extended) continue;
+            const found = own.extendedKind() orelse continue;
+            kind = if (kind) |other| found.beside(other) else found;
+        }
+        const either = (kind orelse extended.Kind.vector).target(0);
         for (args, 0..) |arg, i| {
             const own = try self.typeOf(arg, scope);
             if (i == function.arguments.len) break;
             const wanted = function.arguments[i];
+            if (wanted.column_type == .extended) {
+                try self.give(arg, if (wanted.extendedKind() == null) either else wanted);
+                continue;
+            }
             const is_name = system_function.inputFunction(wanted) != null;
             self.giveParameter(arg, if (is_name) plain(.text) else wanted);
             if (wanted.column_type != .text) continue;
             if (self.shared) |shared| try shared.addName(arg, own);
         }
-        return function.result;
+        const is_open = function.result.column_type == .extended and
+            function.result.extendedKind() == null;
+        return if (is_open) either else function.result;
     }
 
     fn functionType(
@@ -4630,7 +4762,12 @@ const Typing = struct {
         if (system_function.find(lower)) |function| return self.catalogType(function, args, scope);
         const of_extension = extension.findFunction(self.source.catalog, name) catch |err|
             if (err == error.OutOfMemory) return error.OutOfMemory else null; // A call says it.
-        if (of_extension) |function| return self.catalogType(function, args, scope);
+        if (of_extension) |function| {
+            if (call.* == .function_call) if (self.shared) |shared| {
+                try shared.of_extensions.put(shared.arena, call, function);
+            };
+            return self.catalogType(function, args, scope);
+        }
         if (range_mod.Kind.find(lower) != null) return self.newRange(lower, args, scope);
         const own_name = std.mem.sliceTo(lower, ' '); // Behind it stands a rule for the function.
         const result = function_results.get(lower) orelse function_results.get(own_name) orelse {
@@ -4708,7 +4845,9 @@ const Typing = struct {
         types: []const Target,
     ) Error!Target {
         const has_order = std.mem.eql(u8, lower, "min") or std.mem.eql(u8, lower, "max");
-        if (has_order and types.len == 1 and range_function.isRange(types[0])) {
+        const lacks_order = types.len == 1 and
+            (types[0].column_type == .extended or range_function.isRange(types[0]));
+        if (has_order and lacks_order) {
             return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
         }
         if (range_function.resultOf(lower, types)) |target| {
@@ -4735,6 +4874,7 @@ const Typing = struct {
                 first,
             .average => switch (first.column_type) {
                 .real, .interval, .untyped => plain(first.column_type),
+                .extended => withoutLength(first),
                 else => plain(.numeric),
             },
             .exact_or_real => exactOrReal(types),
@@ -4748,6 +4888,7 @@ const Typing = struct {
             .element_of_first => elementOf(first),
             .sum => switch (first.column_type) {
                 .integer => if (first.modifier.precision == 0) plain(.numeric) else bigint,
+                .extended => withoutLength(first),
                 else => first,
             },
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),

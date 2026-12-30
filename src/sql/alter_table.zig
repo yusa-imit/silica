@@ -395,6 +395,7 @@ pub fn dropColumn(
     altered.columns = columns.items;
     altered.constraints = try constraintsWithout(gpa, table.constraints, name);
     altered.indexes = try indexesWithout(gpa, table.indexes, dropped, name);
+    altered.idle_indexes = try indexesWithout(gpa, table.idle_indexes, dropped, name);
     if (altered.partitioning) |*partitioning| {
         partitioning.key = try indexWithout(gpa, partitioning.key, dropped);
     }
@@ -662,9 +663,11 @@ pub fn orderColumns(
 
     var altered = table;
     altered.columns = columns;
-    const indexes = try gpa.dupe(IndexInfo, table.indexes);
-    for (indexes) |*index| try moveColumns(gpa, index, places);
-    altered.indexes = indexes;
+    for ([_]*[]const IndexInfo{ &altered.indexes, &altered.idle_indexes }) |list| {
+        const indexes = try gpa.dupe(IndexInfo, list.*);
+        for (indexes) |*index| try moveColumns(gpa, index, places);
+        list.* = indexes;
+    }
     if (altered.partitioning) |*partitioning| try moveColumns(gpa, &partitioning.key, places);
     try rewriteTable(db, arena, &table, altered, .{ .sources = sources });
     const partitions = partition.list(&db.catalog, gpa, name) catch |err|
@@ -716,7 +719,9 @@ fn setTypes(
         try converted.append(gpa, .{ .place = place, .using = using });
         if (column.flags.not_null) try not_null.append(gpa, place);
     }
-    for (altered.indexes) |*index| try checkIndex(db, arena, &altered, index, names);
+    for (altered.indexLists()) |indexes| {
+        for (indexes) |*index| try checkIndex(db, arena, &altered, index, names);
+    }
 
     var checked: std.ArrayList(Constraint) = .empty;
     for (table.constraints) |constraint| {
@@ -1131,16 +1136,17 @@ fn renameColumn(
         },
         .exclusion => {},
     };
-    const indexes = try gpa.dupe(IndexInfo, table.indexes);
-    for (indexes) |*index| try renameInIndex(gpa, index, renamed, names);
-
     var altered = table.*;
+    for ([_]*[]const IndexInfo{ &altered.indexes, &altered.idle_indexes }) |list| {
+        const indexes = try gpa.dupe(IndexInfo, list.*);
+        for (indexes) |*index| try renameInIndex(gpa, index, renamed, names);
+        list.* = indexes;
+    }
     if (altered.partitioning) |*partitioning| {
         try renameInIndex(gpa, &partitioning.key, renamed, names);
     }
     altered.columns = columns;
     altered.constraints = constraints;
-    altered.indexes = indexes;
     storeRenamedColumn(db, &altered, table.columns[renamed].name, new_name) catch |err|
         return Database.catalogError(err);
     try sequence.renameOwner(
@@ -1200,7 +1206,7 @@ fn moveTable(
     if (std.mem.eql(u8, table.name, new_name)) return;
     const gpa = arena.allocator();
     if (try constraint_mod.isRelation(db, new_name)) return schema.isTaken(db, new_name);
-    const indexes = try gpa.dupe(catalog.IndexInfo, table.indexes);
+    const indexes = try std.mem.concat(gpa, IndexInfo, &table.indexLists());
     for (indexes) |*index| {
         const own = schema.ownName(index.index_name);
         const name = try schema.beside(gpa, new_name, own);
@@ -1214,13 +1220,15 @@ fn moveTable(
     try renameTable(db, arena, table, new_name);
     var moved = try db.openTable(new_name);
     defer moved.deinit(db.allocator);
-    for (table.indexes, indexes) |*old, *new| {
+    const old_indexes = try std.mem.concat(gpa, IndexInfo, &table.indexLists());
+    for (old_indexes, indexes) |*old, *new| {
         db.catalog.moveComment(old.index_name, new.index_name) catch |err|
             return Database.catalogError(err);
         try partition_define.renameIndex(db, gpa, new_name, old.index_name, new.index_name);
     }
     var altered = moved;
-    altered.indexes = indexes;
+    altered.indexes = indexes[0..table.indexes.len];
+    altered.idle_indexes = indexes[table.indexes.len..];
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
     try sequence.moveOf(db, gpa, new_name);
 }

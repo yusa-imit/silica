@@ -103,7 +103,7 @@ fn readersOf(
 /// The name of a type that a DROP can remove, or an empty text.
 fn typeNameOf(target: Target) []const u8 {
     const name = target.modifier.typeName();
-    return if (name.len == 0 and target.isCaseless()) extension.caseless_name else name;
+    return if (name.len == 0) target.nameInExtension() orelse name else name;
 }
 
 /// The domains whose base is the type with the name.
@@ -526,7 +526,8 @@ pub const Dependents = struct {
         for (tables) |table_name| {
             const table = try db.openTable(table_name);
             defer table.deinit(db.allocator);
-            for (table.indexes) |*index| for (index.classes) |name| {
+            for (table.indexLists()) |indexes| for (indexes) |*index| for (index.classes) |name| {
+                if (self.hasIndex(index.index_name)) break;
                 const class = system_operators.find(index.index_type, name) orelse continue;
                 if (!std.mem.eql(u8, class.extension orelse continue, wanted)) continue;
                 const owner: stored_text.Owner = .{ .index = .{
@@ -541,6 +542,12 @@ pub const Dependents = struct {
                 break;
             };
         }
+    }
+
+    fn hasIndex(self: *const Dependents, name: []const u8) bool {
+        return for (self.texts.items) |owner| {
+            if (owner == .index and std.mem.eql(u8, owner.index.name, name)) break true;
+        } else false;
     }
 
     /// `kind` and `names` are what the statement names.

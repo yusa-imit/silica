@@ -719,7 +719,12 @@ fn typeName(gpa: Allocator, target: Target) Allocator.Error![]const u8 {
         const end = if (is_array) "[]" else "";
         return std.fmt.allocPrint(gpa, "{f}{s}", .{ schema.shown(own_name), end });
     }
-    if (target.isCaseless()) return if (target.column_type == .array) "citext[]" else "citext";
+    if (target.nameInExtension()) |name| {
+        const length = target.modifier.length;
+        const limit = if (length > 0) try std.fmt.allocPrint(gpa, "({d})", .{length}) else "";
+        const end = if (target.column_type == .array) "[]" else "";
+        return std.mem.concat(gpa, u8, &.{ name, limit, end });
+    }
     const number = system_types.numberOf(target) orelse return "text";
     const limits: ?i32 = if (target.column_type == .text) system_types.limitsOf(target) else null;
     var output: std.Io.Writer.Allocating = .init(gpa);

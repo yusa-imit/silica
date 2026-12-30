@@ -77,6 +77,7 @@ pub const merge = @import("sql/merge.zig");
 pub const network = @import("sql/network.zig");
 pub const network_function = @import("sql/network_function.zig");
 pub const range = @import("sql/range.zig");
+pub const extended = @import("sql/extended.zig");
 pub const range_function = @import("sql/range_function.zig");
 pub const notice = @import("sql/notice.zig");
 pub const condition_names = @import("sql/condition_names.zig");

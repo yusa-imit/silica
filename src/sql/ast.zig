@@ -7,6 +7,7 @@ const catalog = @import("catalog.zig");
 const Domain = @import("domain.zig").Domain;
 const Composite = @import("composite.zig").Composite;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const extended = @import("extended.zig");
 const range_mod = @import("range.zig");
 const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -47,6 +48,8 @@ pub const DataType = enum {
     type_cidr,
     /// A text whose letters have no case when it is compared. It is one of `extension.zig`.
     type_citext,
+    /// Another one of an extension. The precision is an `extended.Kind`.
+    type_extended,
     type_serial,
     type_bigserial,
     type_array,
@@ -467,6 +470,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
             schema.ownName(found.name)
         else
             "record",
+        .type_extended => if (extended.Kind.of(conversion.modifier.precision)) |kind|
+            kind.name()
+        else
+            "extended",
         else => |other| @tagName(other)["type_".len..],
     };
 }
@@ -509,6 +516,9 @@ pub const Expr = union(enum) {
     string_literal: []const u8,
     /// Blob literal
     blob_literal: []const u8,
+    /// A value of `extended.zig` that the parser does not make. A text of the statement becomes one
+    /// as soon as its type is known, so that no row has to read it again.
+    extended_literal: []const u8,
     /// Boolean literal
     boolean_literal: bool,
     /// NULL literal
@@ -548,6 +558,8 @@ pub const Expr = union(enum) {
         is_open_json: bool = false,
         /// The type of the row that a function of `json_fields.zig` makes.
         row_type: ?*const Composite = null,
+        /// The function of an extension that `typing.zig` has found, so that not each row has to.
+        of_extension: ?*const ExtensionFunction = null,
         overload: Overload = .only,
         size: IntegerSize = .eight,
     },
@@ -1829,6 +1841,8 @@ pub const CallStmt = struct {
     args: []const *const Expr,
     overload: Overload = .only,
 };
+
+const ExtensionFunction = @import("system_function.zig").Function;
 
 /// Which one of the functions of a user with a name a call means, see `overload.zig`.
 pub const Overload = union(enum) {

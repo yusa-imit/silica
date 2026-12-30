@@ -173,6 +173,50 @@ const own = [_]Definition{
         .description = "The same for the operators <% and %>",
     },
 
+    // Of the extension `vector`. All rows are read, so that none of them has an effect.
+    .{
+        .name = "hnsw.ef_search",
+        .kind = .{ .integer = .{ .min = 1, .max = 1000 } },
+        .default = "40",
+        .description = "No effect",
+    },
+    .{
+        .name = "hnsw.iterative_scan",
+        .kind = .{ .choice = &.{ &.{"off"}, &.{"relaxed_order"}, &.{"strict_order"} } },
+        .default = "off",
+        .description = "No effect",
+    },
+    .{
+        .name = "hnsw.max_scan_tuples",
+        .kind = .{ .integer = .{ .min = 1, .max = std.math.maxInt(i32) } },
+        .default = "20000",
+        .description = "No effect",
+    },
+    .{
+        .name = "hnsw.scan_mem_multiplier",
+        .kind = .{ .real = .{ .min = 1, .max = 1000 } },
+        .default = "1",
+        .description = "No effect",
+    },
+    .{
+        .name = "ivfflat.iterative_scan",
+        .kind = .{ .choice = &.{ &.{"off"}, &.{"relaxed_order"} } },
+        .default = "off",
+        .description = "No effect",
+    },
+    .{
+        .name = "ivfflat.max_probes",
+        .kind = .{ .integer = .{ .min = 1, .max = 32_768 } },
+        .default = "32768",
+        .description = "No effect",
+    },
+    .{
+        .name = "ivfflat.probes",
+        .kind = .{ .integer = .{ .min = 1, .max = 32_768 } },
+        .default = "1",
+        .description = "No effect",
+    },
+
     // What silica does anyway.
     .{
         .name = "client_encoding",

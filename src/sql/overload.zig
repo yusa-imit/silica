@@ -233,6 +233,7 @@ fn keepLikeOthers(left: *std.ArrayList(*const StoredFunction), types: []const Ta
 pub fn isSame(a: Target, b: Target) bool {
     if (a.column_type != b.column_type) return false;
     if (a.isOtherOwn(b) or hasOwnType(a) != hasOwnType(b)) return false;
+    if (a.extendedKind() != b.extendedKind()) return false;
     if (a.column_type == .array) return isSame(a.element(), b.element());
     return system_types.numberOf(a) == system_types.numberOf(b);
 }
@@ -266,6 +267,12 @@ pub fn becomes(from: Target, to: Target) bool {
     if (hasOwnType(from) or hasOwnType(to)) {
         // A row of any type is a `record`.
         return from.column_type == .record and to.column_type == .record and !hasOwnType(to);
+    }
+    if (from.column_type == .extended) {
+        // A `vector` becomes a `halfvec` and an array of REAL, but not the other way round.
+        const kind = from.extendedKind() orelse return false;
+        if (kind != .vector) return false;
+        return to.modifier.element == .real or to.extendedKind() == .halfvec;
     }
     if (from.column_type == .array or to.column_type == .array) return false;
     if (from.column_type == .citext) return categoryOf(to) == 'S';

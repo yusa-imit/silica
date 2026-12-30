@@ -276,7 +276,7 @@ fn arrayOf(element: u32) u32 {
 pub fn numberOf(target: Target) ?u32 {
     const modifier = target.modifier;
     return switch (target.column_type) {
-        .@"enum", .citext => null,
+        .@"enum", .citext, .extended => null,
         .untyped => if (polymorphic.Kind.of(target)) |kind| kind.number() else null,
         .integer => if (target.objectType()) |object| switch (object) {
             .oid => oid,
@@ -349,6 +349,7 @@ pub fn limitsOf(target: Target) i32 {
             const digits: i32 = if (modifier.hasDigits()) modifier.scale else 0xffff;
             break :limits units << 16 | digits;
         } else -1,
+        .extended => if (modifier.length > 0) @intCast(modifier.length) else -1,
         else => -1,
     };
 }

@@ -23,7 +23,7 @@ test "the functions of an extension are there as long as the extension" {
     try session.expect(
         "SELECT name, installed_version FROM pg_available_extensions ORDER BY 1",
         "btree_gin|NULL;btree_gist|NULL;citext|NULL;pg_stat_statements|NULL;pg_trgm|NULL;" ++
-            "pgcrypto|NULL;plpgsql|1.0;unaccent|NULL;uuid-ossp|1.1",
+            "pgcrypto|NULL;plpgsql|1.0;unaccent|NULL;uuid-ossp|1.1;vector|NULL",
     );
     try session.expect(
         "SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname LIKE 'uuid%'",
