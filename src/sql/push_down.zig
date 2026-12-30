@@ -11,6 +11,8 @@
 //!
 //! Only parts that cannot fail move. `x <> 0 AND 1 / x > 2` must not divide by the zeros that the
 //! part before it leaves out, and a part that moves is decided for rows that the others leave out.
+//! The exception is an equality that ties two inputs, such as `a.id = b.id + 1`, if a join has no
+//! other condition and all parts before this one have been decided for its rows already.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -116,7 +118,12 @@ const Product = struct {
         needs: BitSet,
         /// The two inputs, if it is an equality of a value of one and a value of another one.
         tie: ?[2]usize,
+        /// Its place in WHERE, counted from 1. That of a part of ON is 0.
+        place_in_where: usize,
     };
+
+    /// A part of WHERE that is decided behind the joins, unless a join needs its equality.
+    const Late = struct { part: *const Expr, tie: ?[2]usize, place_in_where: usize };
 
     fn read(self: *Product, node: *const PlanNode) Allocator.Error!void {
         const gpa = self.arena.allocator();
@@ -139,7 +146,7 @@ const Product = struct {
         const reader: Reader = try .init(gpa, inputs);
         const below = try gpa.alloc(Parts, inputs.len);
         @memset(below, .empty);
-        var above: Parts = .empty;
+        var late: std.ArrayList(Late) = .empty;
         var waiting: std.ArrayList(Waiting) = .empty;
         for (self.conditions.items) |condition| {
             const part = condition.part;
@@ -152,19 +159,34 @@ const Product = struct {
             const all: std.bit_set.Range = .{ .start = condition.first, .end = condition.end };
             if (needs.count() == 0) needs.setRangeValue(all, true);
             const tie = try reader.tieOf(part);
-            try waiting.append(gpa, .{ .part = part, .needs = needs, .tie = tie });
+            try waiting.append(gpa, .{
+                .part = part,
+                .needs = needs,
+                .tie = tie,
+                .place_in_where = 0,
+            });
         }
-        for (parts) |part| {
+        for (parts, 1..) |part, place_in_where| {
             const needs = try reader.inputsOf(part) orelse try BitSet.initEmpty(gpa, inputs.len);
-            const tie = try reader.tieOf(part);
             switch (needs.count()) {
-                0 => try above.append(gpa, part),
+                0 => try late.append(gpa, .{
+                    .part = part,
+                    .tie = try reader.withFailing().tieOf(part),
+                    .place_in_where = place_in_where,
+                }),
                 1 => try below[needs.findFirstSet().?].append(gpa, part),
-                else => try waiting.append(gpa, .{ .part = part, .needs = needs, .tie = tie }),
+                else => try waiting.append(gpa, .{
+                    .part = part,
+                    .needs = needs,
+                    .tie = try reader.tieOf(part),
+                    .place_in_where = place_in_where,
+                }),
             }
         }
-        const node = try self.joinInputs(below, &waiting);
+        const node = try self.joinInputs(below, &waiting, &late);
         assert(waiting.items.len == 0);
+        var above: Parts = .empty;
+        for (late.items) |*own| try above.append(gpa, own.part);
         return filter(self.arena, node, above.items);
     }
 
@@ -172,6 +194,7 @@ const Product = struct {
         self: *Product,
         below: []const Parts,
         waiting: *std.ArrayList(Waiting),
+        late: *std.ArrayList(Late),
     ) Allocator.Error!*const PlanNode {
         const inputs = self.inputs.items;
         var joined: BitSet = try .initEmpty(self.arena.allocator(), inputs.len);
@@ -180,10 +203,14 @@ const Product = struct {
         order[0] = 0;
         var node = try place(self.arena, inputs[0], below[0].items);
         for (order[1..]) |*place_in_from| {
-            const next = nextInput(&joined, waiting.items);
+            var on: ?*const Expr = null;
+            const next = tiedInput(&joined, waiting.items) orelse
+                if (lateInput(&joined, waiting.items, late.items)) |input| tied: {
+                    on = late.orderedRemove(0).part;
+                    break :tied input;
+                } else firstLeft(&joined);
             joined.set(next);
             place_in_from.* = next;
-            var on: ?*const Expr = null;
             var i: usize = 0;
             while (i < waiting.items.len) {
                 if (waiting.items[i].needs.subsetOf(joined)) {
@@ -201,16 +228,32 @@ const Product = struct {
         return self.arena.create(PlanNode, .{ .arrange = .{ .input = node, .order = order } });
     }
 
-    /// The first input that an equality ties to those that are joined, or else the first one left.
-    fn nextInput(joined: *const BitSet, waiting: []const Waiting) usize {
+    /// The first input that an equality ties to those that are joined.
+    fn tiedInput(joined: *const BitSet, waiting: []const Waiting) ?usize {
         var found: ?usize = null;
         for (waiting) |*part| {
-            const tie = part.tie orelse continue;
-            if (joined.isSet(tie[0]) == joined.isSet(tie[1])) continue;
-            const input = if (joined.isSet(tie[0])) tie[1] else tie[0];
+            const input = newInput(joined, part.tie) orelse continue;
             found = @min(found orelse input, input);
         }
-        return found orelse for (0..joined.capacity()) |input| {
+        return found;
+    }
+
+    /// The input that the first of the late parts ties to those that are joined, if all parts
+    /// before it are decided.
+    fn lateInput(joined: *const BitSet, waiting: []const Waiting, late: []const Late) ?usize {
+        if (late.len == 0) return null;
+        for (waiting) |*part| if (part.place_in_where < late[0].place_in_where) return null;
+        return newInput(joined, late[0].tie);
+    }
+
+    fn newInput(joined: *const BitSet, tie: ?[2]usize) ?usize {
+        const inputs = tie orelse return null;
+        if (joined.isSet(inputs[0]) == joined.isSet(inputs[1])) return null;
+        return if (joined.isSet(inputs[0])) inputs[1] else inputs[0];
+    }
+
+    fn firstLeft(joined: *const BitSet) usize {
+        return for (0..joined.capacity()) |input| {
             if (!joined.isSet(input)) break input;
         } else unreachable; // SAFETY: the caller asks once for each input after the first.
     }
@@ -229,6 +272,8 @@ const Reader = struct {
     arena: Allocator,
     /// The columns of each input.
     columns: []const []const ColumnRef,
+    /// Whether an expression may fail for some rows, if it is the same each time.
+    takes_failing: bool = false,
 
     fn init(arena: Allocator, inputs: []const *const PlanNode) Allocator.Error!Reader {
         const columns = try arena.alloc([]const ColumnRef, inputs.len);
@@ -236,6 +281,10 @@ const Reader = struct {
             of_input.* = try planner.planColumns(arena, input);
         }
         return .{ .arena = arena, .columns = columns };
+    }
+
+    fn withFailing(self: Reader) Reader {
+        return .{ .arena = self.arena, .columns = self.columns, .takes_failing = true };
     }
 
     /// Null if the part reads several, or none, or must not move.
@@ -272,22 +321,24 @@ const Reader = struct {
             .cast => |cast| {
                 const is_safe = switch (cast.target_type) {
                     .type_text, .type_varchar, .type_citext => cast.modifier.domain == null,
-                    else => false,
+                    else => self.takes_failing,
                 };
                 return isConstant(cast.expr) or is_safe and self.add(inputs, cast.expr);
             },
             .function_call => |call| {
                 if (isConstant(expr)) return true;
-                return safe_functions.has(call.name) and self.addAll(inputs, call.args);
+                const is_taken = safe_functions.has(call.name) or
+                    self.takes_failing and failing_functions.has(call.name);
+                return is_taken and self.addAll(inputs, call.args);
             },
             .unary_op => |unary| return switch (unary.op) {
                 .not => self.add(inputs, unary.operand),
-                .negate => isConstant(unary.operand),
-                .bitwise_not => false,
+                .negate, .bitwise_not => isConstant(unary.operand) or
+                    self.takes_failing and self.add(inputs, unary.operand),
             },
             .binary_op => |binary| {
                 const is_safe = isComparison(binary.op) or
-                    binary.op == .@"and" or binary.op == .@"or";
+                    binary.op == .@"and" or binary.op == .@"or" or self.takes_failing;
                 if (!is_safe) return isConstant(expr);
                 return self.addAll(inputs, &.{ binary.left, binary.right });
             },
@@ -331,6 +382,13 @@ const Reader = struct {
 const safe_functions = std.StaticStringMap(void).initComptime(.{
     .{"lower"}, .{"upper"}, .{"trim"},   .{"btrim"},  .{"ltrim"},
     .{"rtrim"}, .{"md5"},   .{"length"}, .{"concat"}, .{"coalesce"},
+});
+
+/// Functions that have the same result each time for the same arguments, if they have one.
+const failing_functions = std.StaticStringMap(void).initComptime(.{
+    .{"abs"},        .{"date"},   .{"date_trunc"}, .{"date_part"}, .{"left"}, .{"right"},
+    .{"split_part"}, .{"substr"}, .{"substring"},  .{"replace"},   .{"mod"},  .{"div"},
+    .{"floor"},      .{"ceil"},   .{"round"},
 });
 
 /// Functions that have the same result for all rows of a statement if their arguments do.
@@ -523,6 +581,9 @@ fn writeExpr(writer: *std.Io.Writer, expr: *const Expr) !void {
             try writer.writeAll(switch (binary.op) {
                 .equal => " = ",
                 .greater_than => " > ",
+                .less_than => " < ",
+                .add => " + ",
+                .subtract => " - ",
                 .divide => " / ",
                 .@"and" => " and ",
                 .@"or" => " or ",
@@ -608,6 +669,34 @@ test "a part that can fail is decided last" {
     try expectJoins(
         "users u JOIN orders o ON abs(u.id) = o.user_id JOIN items i ON o.item_code = i.code",
         "((u + o on abs() = o.user_id) + i on o.item_code = i.code)",
+    );
+}
+
+test "an equality that can fail ties two inputs if nothing before it is left" {
+    try expectJoins(
+        "users u, orders o WHERE u.age = 3 AND o.user_id = u.id + 1 AND o.amount < u.age",
+        "(u[u.age = 3] + o on o.user_id = u.id + 1 and o.amount < u.age)",
+    );
+    try expectJoins(
+        "users u, orders o, items i WHERE o.user_id = u.id + 1 AND i.code = o.number / 2",
+        "((u + o on o.user_id = u.id + 1) + i on i.code = o.number / 2)",
+    );
+    // The join has an equality already, or a part before it can leave out a row that fails.
+    try expectJoins(
+        "users u, orders o WHERE u.id = o.user_id AND o.number = 10 / u.age",
+        "(u + o on u.id = o.user_id)[o.number = 10 / u.age]",
+    );
+    try expectJoins(
+        "users u, orders o WHERE u.age < o.amount AND o.number = 10 / u.age",
+        "(u + o on u.age < o.amount)[o.number = 10 / u.age]",
+    );
+    try expectJoins(
+        "users u, orders o WHERE 1 / u.age > 0 AND o.user_id = u.id + 1",
+        "(u * o)[1 / u.age > 0 and o.user_id = u.id + 1]",
+    );
+    try expectJoins(
+        "users u, orders o WHERE o.user_id = u.id + u.age - o.number AND o.user_id = random()",
+        "(u * o)[o.user_id = u.id + u.age - o.number and o.user_id = random()]",
     );
 }
 

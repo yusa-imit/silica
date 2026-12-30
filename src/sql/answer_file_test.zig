@@ -232,6 +232,22 @@ test "views follow new names that clash" {
     try expectAnswers("view_clash");
 }
 
+test "changes through a view on a view" {
+    try expectAnswers("view_on_view");
+}
+
+test "changes through a view with other tables beside it" {
+    try expectAnswers("view_beside");
+}
+
+test "the columns and the rows of a view that a statement can change" {
+    try expectAnswers("view_write");
+}
+
+test "defaults of the columns of a view" {
+    try expectAnswers("view_default");
+}
+
 test "how something is stored" {
     try expectAnswers("storage_option");
 }
@@ -574,6 +590,10 @@ test "which roles a role can make, change, drop and hand on" {
 
 test "a view, a function and a trigger, and whose privileges count in them" {
     try expectAnswers("access_view");
+}
+
+test "privileges of the owners of views on views" {
+    try expectAnswers("access_nested_view");
 }
 
 test "privileges for the tables of a policy, of subqueries and of other statements" {

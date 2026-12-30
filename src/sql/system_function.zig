@@ -48,6 +48,7 @@ const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
 const temporary = @import("temporary.zig");
+const uuid_function = @import("uuid_function.zig");
 const Target = cast.Target;
 
 const number_oid: Target = objectTarget(.oid);
@@ -66,6 +67,7 @@ const double: Target = .{ .column_type = .real };
 const interval: Target = .{ .column_type = .interval };
 const blob: Target = .{ .column_type = .blob };
 const moment: Target = .{ .column_type = .timestamptz };
+const uuid: Target = .{ .column_type = .uuid };
 /// Whatever comes.
 const anything: Target = .{ .column_type = .untyped };
 
@@ -338,6 +340,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "random", changing(random_function.random, &.{}, 0, double) },
     .{ "random_normal", changing(random_function.randomNormal, &.{ double, double }, 0, double) },
     .{ "setseed", changing(random_function.setSeed, &.{double}, 1, plain_text) },
+    .{ "uuid_extract_timestamp", fixed(uuid_function.timeOf, &.{uuid}, moment) },
+    .{ "uuid_extract_version", fixed(uuid_function.versionNumber, &.{uuid}, smallint) },
+    .{ "uuidv4", changing(uuid_function.random, &.{}, 0, uuid) },
+    .{ "uuidv7", changing(uuid_function.inOrder, &.{interval}, 0, uuid) },
     .{ "pg_notification_queue_usage", changing(channel.queueUsage, &.{}, 0, double) },
     // A NULL is an empty text for it.
     .{ "pg_notify", Function{

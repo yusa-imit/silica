@@ -35,6 +35,8 @@ pub const Owner = union(enum) {
     partition_key: struct { table: []const u8, expression: usize },
     policy: OfTable,
     view: []const u8,
+    /// The DEFAULT of a column of a view.
+    view_default: OfTable,
     materialized_view: []const u8,
     trigger: *const StoredTrigger,
     function: []const u8,
@@ -58,7 +60,8 @@ pub const Owner = union(enum) {
             .index => |of| of.table,
             .partition_key => |of| of.table,
             .trigger => |trigger| trigger.table,
-            .view, .materialized_view, .function, .domain_default, .domain_check => null,
+            .view, .view_default, .materialized_view => null,
+            .function, .domain_default, .domain_check => null,
         };
     }
 
@@ -75,6 +78,10 @@ pub const Owner = union(enum) {
         switch (owner) {
             .default => |of| {
                 const text = "default value for column {s} of table {s}";
+                try writer.print(text, .{ of.name, of.table });
+            },
+            .view_default => |of| {
+                const text = "default value for column {s} of view {s}";
                 try writer.print(text, .{ of.name, of.table });
             },
             .generated => |of| try writer.print("column {s} of table {s}", .{ of.name, of.table }),
@@ -112,14 +119,7 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
         }
     }
     for (try catalog.listEntries(arena, .view)) |entry| {
-        const view = catalog.getView(entry.name) catch |err|
-            if (isDamage(err)) continue else return err;
-        defer view.deinit();
-        try texts.append(arena, .{
-            .sql = try arena.dupe(u8, view.sql),
-            .is_expression = false,
-            .owner = .{ .view = entry.name },
-        });
+        try addOfView(catalog, arena, &texts, entry.name);
     }
     for (try catalog.listEntries(arena, .materialized_view)) |entry| {
         try texts.append(arena, .{
@@ -184,6 +184,25 @@ fn addType(
 
 fn isDamage(err: anyerror) bool {
     return err == error.InvalidSchemaData;
+}
+
+fn addOfView(
+    catalog: *Catalog,
+    arena: Allocator,
+    texts: *std.ArrayList(StoredText),
+    name: []const u8,
+) !void {
+    const view = catalog.getView(name) catch |err| return if (isDamage(err)) {} else err;
+    defer view.deinit();
+    try texts.append(arena, .{
+        .sql = try arena.dupe(u8, view.sql),
+        .is_expression = false,
+        .owner = .{ .view = name },
+    });
+    for (try catalog.viewDefaults(arena, name)) |default| {
+        const own: Owner.OfTable = .{ .table = name, .name = default.name };
+        try add(arena, texts, default.value, .{ .view_default = own });
+    }
 }
 
 fn addOfTable(
@@ -253,6 +272,7 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             try catalog.createView(name, sql, true, false, view.column_names, view.options);
         },
         .materialized_view => |name| try catalog.setEntry(.materialized_view, name, sql),
+        .view_default => |of| try catalog.setViewDefault(of.table, of.name, sql),
         .default, .generated => |of| {
             const table = try catalog.getTable(of.table);
             defer table.deinit(catalog.allocator);

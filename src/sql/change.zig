@@ -40,6 +40,7 @@ const RowWriter = @import("row_writer.zig").RowWriter;
 const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
+const updatable_view = @import("updatable_view.zig");
 const with_query = @import("with_query.zig");
 
 const ChangedRow = trigger.ChangedRow;
@@ -52,6 +53,7 @@ const OperatorChain = engine.OperatorChain;
 const PlanNode = planner.PlanNode;
 const Row = executor.Row;
 const Triggers = trigger.Triggers;
+const UpdatableView = updatable_view.UpdatableView;
 const Value = executor.Value;
 const WriteTarget = Database.WriteTarget;
 
@@ -385,6 +387,8 @@ const Change = struct {
     plan: *const LogicalPlan,
     ops: *OperatorChain = undefined,
     target: WriteTarget = undefined,
+    /// The clause of an INSERT, with the keys of the table and not those of a view.
+    on_conflict: ?*const ast.OnConflictClause = null,
     /// Whether it is a view, and its triggers do the work.
     is_instead: bool = false,
     triggers: Triggers = undefined,
@@ -470,7 +474,7 @@ const Change = struct {
     }
 
     fn conflictClause(self: *const Change) ?*const ast.OnConflictClause {
-        return if (self.work == .insert) self.plan.root.values.on_conflict else null;
+        return self.on_conflict;
     }
 
     // ── INSERT ──
@@ -488,12 +492,49 @@ const Change = struct {
             }, .change);
         self.target.overriding = insert.overriding;
         self.work = .insert;
-        const clause = insert.on_conflict orelse return .{ .insert = true };
+        const clause = try self.clauseOnTable(insert.on_conflict) orelse return .{ .insert = true };
+        self.on_conflict = clause;
         try db.checkConflictTarget(&self.target.table, clause.conflict_target);
         if (clause.action == .update) {
             try exclusion.checkUpdate(db, &self.target.table, clause.conflict_target);
         }
         return .{ .insert = true, .update = try self.updatedOnConflict(clause) };
+    }
+
+    /// The clause with the keys of the table where the statement has columns of a view.
+    fn clauseOnTable(
+        self: *Change,
+        clause: ?*const ast.OnConflictClause,
+    ) EngineError!?*const ast.OnConflictClause {
+        const given = clause orelse return null;
+        const view = if (self.target.view) |*view| view else return given;
+        const target = given.conflict_target orelse return given;
+        if (target == .constraint) return given;
+        const gpa = self.statement.arena.allocator();
+        const items = try gpa.dupe(ast.IndexItem, target.index.items);
+        for (items) |*item| item.expr = try self.exprOnTable(view, item.expr);
+        const condition = if (target.index.condition) |expr|
+            try self.exprOnTable(view, expr)
+        else
+            null;
+        const own = try gpa.create(ast.OnConflictClause);
+        own.* = given.*;
+        own.conflict_target = .{ .index = .{ .items = items, .condition = condition } };
+        return own;
+    }
+
+    fn exprOnTable(
+        self: *Change,
+        view: *const UpdatableView,
+        expr: *const ast.Expr,
+    ) EngineError!*const ast.Expr {
+        const gpa = self.statement.arena.allocator();
+        const columns = view.levels[0].columns;
+        if (try updatable_view.onTable(gpa, columns, expr, .refused)) |found| return found;
+        // Nothing but the name of a column that the view does not have stands in the way.
+        const db = self.statement.db;
+        return db.noColumn(self.target.named, updatable_view.unknownColumn(columns, expr) orelse
+            return db.refuse("0A000", "", "cannot use subquery in index expression", .{}));
     }
 
     fn insertRows(self: *Change, insert: PlanNode.Values) EngineError!void {
@@ -527,7 +568,7 @@ const Change = struct {
             }
         }
         if (self.writer.is_prompt or self.is_instead) return;
-        try self.writer.finishInserts(target, insert.on_conflict);
+        try self.writer.finishInserts(target, self.on_conflict);
         if (!self.returnsWritten()) return;
         for (self.writer.done.items) |row| try self.takeInserted(row);
     }
@@ -568,8 +609,7 @@ const Change = struct {
             const new = try self.insteadOf(gpa, .{ .old = null, .new = values }) orelse return;
             return self.returnInserted(.{ .old = null, .new = new });
         }
-        const clause = self.plan.root.values.on_conflict;
-        const row = try self.writer.insert(&self.target, values, clause) orelse return;
+        const row = try self.writer.insert(&self.target, values, self.on_conflict) orelse return;
         if (!self.returnsWritten()) return self.returnInserted(row);
         if (self.writer.is_prompt) try self.takeInserted(row);
     }
@@ -578,7 +618,7 @@ const Change = struct {
     /// shows then, and where it is.
     fn returnsWritten(self: *const Change) bool {
         const has_origin = self.target.hidden_table != null;
-        return has_origin or self.plan.root.values.on_conflict != null;
+        return has_origin or self.on_conflict != null;
     }
 
     /// Takes down what became of a row with ON CONFLICT.
@@ -622,7 +662,7 @@ const Change = struct {
         const names = try arena.alloc([]const u8, clause.assignments.len);
         for (names, clause.assignments) |*name, assignment| name.* = assignment.column;
         const db = self.statement.db;
-        const columns = try db.assignedColumns(arena, &self.target, names);
+        const columns = try db.assignedColumns(arena, &self.target, names, .insert);
         for (columns, clause.assignments) |index, assignment| {
             try sequence.checkAssigned(db, &self.target.table, index, assignment.value);
         }
@@ -645,7 +685,7 @@ const Change = struct {
             name.* = assignment.alias orelse return EngineError.ExecutionError;
         }
         const db = self.statement.db;
-        const columns = try db.assignedColumns(gpa, &self.target, names);
+        const columns = try db.assignedColumns(gpa, &self.target, names, .update);
         for (columns, set.columns) |index, assignment| {
             try sequence.checkAssigned(db, &self.target.table, index, assignment.expr);
         }
@@ -787,11 +827,7 @@ const Change = struct {
             self.is_instead = true;
             return instead_of.target(self.statement.db, self.statement.arena, named.table);
         }
-        const target = try self.statement.openTarget(named.table, write_policy, .change);
-        if (target.view == null or !named.is_joined) return target;
-        const text = "a statement with other tables beside it cannot change the view \"{s}\"";
-        const db = self.statement.db;
-        return db.failAs("0A000", EngineError.ViewNotUpdatable, named.table, text, .{named.table});
+        return self.statement.openTarget(named.table, write_policy, .change);
     }
 
     /// Finds the rows that an UPDATE or a DELETE changes.

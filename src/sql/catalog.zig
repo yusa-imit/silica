@@ -1489,6 +1489,35 @@ pub const Catalog = struct {
         if (column.default_expr.len > 0) try self.tree.insert(key, column.default_expr);
     }
 
+    /// Gives a column of a view another default. An empty one takes it away.
+    pub fn setViewDefault(
+        self: *Catalog,
+        view: []const u8,
+        column: []const u8,
+        sql: []const u8,
+    ) !void {
+        const key = try self.columnEntryKey("default", view, column);
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+        if (sql.len > 0) try self.tree.insert(key, sql);
+    }
+
+    /// The columns of a view that have a default of their own, with it.
+    pub fn viewDefaults(self: *Catalog, arena: Allocator, view: []const u8) ![]const Entry {
+        const start = try std.mem.concat(arena, u8, &.{ "default:", view, ":" });
+        return self.entriesFrom(arena, start);
+    }
+
+    /// Moves the defaults of the columns of a view, or drops them.
+    fn moveViewDefaults(self: *Catalog, old_name: []const u8, new_name: ?[]const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        for (try self.viewDefaults(arena.allocator(), old_name)) |entry| {
+            try self.setViewDefault(old_name, entry.name, "");
+            if (new_name) |name| try self.setViewDefault(name, entry.name, entry.value);
+        }
+    }
+
     /// What `storeColumnEntries` stored, or an empty text. The caller owns it.
     fn columnEntry(self: *Catalog, kind: []const u8, table: []const u8, column: []const u8) ![]u8 {
         const key = try self.columnEntryKey(kind, table, column);
@@ -1877,6 +1906,7 @@ pub const Catalog = struct {
         const names = view.column_names;
         try self.createView(new_name, view.sql, false, false, names, view.options);
         try self.removeEntry(.view, old_name);
+        try self.moveViewDefaults(old_name, new_name);
         try self.moveColumnComments(old_name, new_name);
         try self.movePrivilegesOf(old_name, new_name);
     }
@@ -1903,6 +1933,7 @@ pub const Catalog = struct {
         if (!try self.viewExists(name)) return CatalogError.ViewNotFound;
         // Another view with this name must not take over anything.
         try self.dropTriggersOf(name);
+        try self.moveViewDefaults(name, null);
         try self.moveColumnComments(name, null);
         try self.movePrivilegesOf(name, null);
         try self.removeEntry(.view, name);

@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const ColumnInfo = @import("catalog.zig").ColumnInfo;
+const TableInfo = @import("catalog.zig").TableInfo;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -56,6 +57,13 @@ pub fn target(
     }
     const defaults = try gpa.alloc(?*const ast.Expr, types.len);
     @memset(defaults, null);
+    const own_defaults = db.catalog.viewDefaults(gpa, name) catch |err|
+        return Database.catalogError(err);
+    const no_table: TableInfo = .{ .name = "", .columns = &.{}, .constraints = &.{} };
+    for (own_defaults) |own| for (columns, defaults) |*column, *default| {
+        if (!std.mem.eql(u8, column.name, own.name)) continue;
+        default.* = try db.storedValue(arena, &no_table, column, own.value);
+    };
     return .{
         .table = .{
             .name = try gpa.dupe(u8, name),

@@ -18,6 +18,7 @@ const planner = @import("planner.zig");
 const CtePlan = planner.CtePlan;
 const LogicalPlan = planner.LogicalPlan;
 const PlanNode = planner.PlanNode;
+const select_plan = @import("select_plan.zig");
 
 /// Puts the queries of the views into a plan. `arena` owns them, as it does the plan.
 pub fn expand(db: *Database, arena: *ast.AstArena, plan: *LogicalPlan) EngineError!void {
@@ -47,10 +48,7 @@ const Expansion = struct {
     /// The same node if it reads no view.
     fn node(self: *const Expansion, from: *const PlanNode) EngineError!*const PlanNode {
         switch (from.*) {
-            .scan => |*scan| {
-                const is_view = scan.is_view and scan.command == null;
-                return if (is_view) self.queryOf(scan) else from;
-            },
+            .scan => |*scan| return if (scan.is_view) self.queryOf(scan) else from,
             inline .join, .set_op => |own, tag| {
                 const left = try self.node(own.left);
                 const right = try self.node(own.right);
@@ -105,6 +103,7 @@ const Expansion = struct {
         };
         const typed = try db.typedQuery(self.arena, .{ .select = query });
         var plan = try db.plainPlan(self.arena, typed);
+        if (scan.command) |command| plan.root = try withKeys(self, plan.root, command);
         try expand(db, self.arena, &plan);
         return self.create(.{ .subquery_scan = .{
             .input = plan.root,
@@ -116,6 +115,39 @@ const Expansion = struct {
         } });
     }
 };
+
+/// The plan of the query of a view through which a statement changes rows, with the key of each row
+/// in one more column.
+fn withKeys(
+    self: *const Expansion,
+    from: *const PlanNode,
+    command: ast.PolicyCommand,
+) EngineError!*const PlanNode {
+    const gpa = self.arena.allocator();
+    switch (from.*) {
+        .scan => |own| return self.create(.{
+            .scan = try select_plan.withKey(gpa, own, command),
+        }),
+        .filter => |own| {
+            var copy = own;
+            copy.input = try withKeys(self, own.input, command);
+            return self.create(.{ .filter = copy });
+        },
+        .project => |own| {
+            var copy = own;
+            copy.input = try withKeys(self, own.input, command);
+            const key = try self.arena.create(ast.Expr, .{
+                .column_ref = .{ .name = select_plan.row_key },
+            });
+            copy.columns = try std.mem.concat(gpa, PlanNode.ProjectColumn, &.{
+                own.columns, &.{.{ .expr = key }},
+            });
+            return self.create(.{ .project = copy });
+        },
+        // SAFETY: `updatable_view.zig` refuses any other query.
+        else => unreachable,
+    }
+}
 
 /// Gives the rows of the query of a view, which reads its tables for the owner of the view.
 pub const ViewOp = struct {

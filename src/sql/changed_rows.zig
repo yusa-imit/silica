@@ -338,6 +338,10 @@ pub const ChangedRows = struct {
         const join = if (self.join) |*join| join else {
             return self.db.namedRow(gpa, target, values, origin);
         };
+        if (target.view != null) {
+            const row = try self.db.namedRow(gpa, target, values, origin);
+            return join.after(gpa, row.values);
+        }
         const table = target.hidden_table orelse return join.after(gpa, values);
         const all = try std.mem.concat(gpa, Value, &.{ values, &origin.values(table) });
         return join.after(gpa, all);
@@ -392,10 +396,11 @@ pub const Join = struct {
         for (row.columns, 0..) |column, i| {
             if (std.mem.eql(u8, executor.bareName(column), select_plan.row_key)) return i;
         }
-        unreachable; // SAFETY: `planTargetScan` puts it there, and joins keep all columns.
+        unreachable; // SAFETY: `withKey` puts it there, and joins keep all columns.
     }
 
-    /// `new_values` has one for each column of the target, the hidden ones with them.
+    /// `new_values` has one for each column of the table or view that the statement names, the
+    /// hidden ones with them.
     fn after(self: *Join, gpa: Allocator, new_values: []const Value) Allocator.Error!Row {
         const row = &self.row.?;
         const names = self.names orelse names: {

@@ -1310,6 +1310,13 @@ pub const Dump = struct {
             .local => " WITH LOCAL CHECK OPTION;\n",
             .cascaded => " WITH CASCADED CHECK OPTION;\n",
         });
+        for (try self.db.catalog.viewDefaults(self.arena.allocator(), name)) |default| {
+            try self.out.writeAll("ALTER VIEW ");
+            try self.writeFullName(name);
+            try self.out.writeAll(" ALTER COLUMN ");
+            try self.writeName(default.name);
+            try self.writeExpression(" SET DEFAULT ", default.value, ";\n");
+        }
     }
 
     fn writeViewOptions(self: *Dump, options: ast.ViewOptions) !void {

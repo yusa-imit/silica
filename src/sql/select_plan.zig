@@ -321,17 +321,29 @@ fn planTargetScan(
     command: ast.PolicyCommand,
 ) PlanError!*const PlanNode {
     const table = targetRef(target.table, target.alias);
-    var scan = (try planner.planTableRef(&table)).scan;
+    const scan = (try planner.planTableRef(&table)).scan;
+    return planner.createNode(.{
+        .scan = try withKey(planner.arena.allocator(), scan, command),
+    });
+}
+
+/// The scan of a table or a view that also gives the key of each row, for a statement that changes
+/// them.
+pub fn withKey(
+    gpa: Allocator,
+    from: PlanNode.Scan,
+    command: ast.PolicyCommand,
+) Allocator.Error!PlanNode.Scan {
     const key = [_]ColumnRef{.{
-        .table = target.table,
+        .table = from.table,
         .column = row_key,
         .col_type = .blob,
         .is_hidden = true,
     }};
-    const gpa = planner.arena.allocator();
-    scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ scan.columns, &key });
+    var scan = from;
+    scan.columns = try std.mem.concat(gpa, ColumnRef, &.{ from.columns, &key });
     scan.command = command;
-    return planner.createNode(.{ .scan = scan });
+    return scan;
 }
 
 /// `items` with columns in the place of each `*`. `rows` is what the statement reads.

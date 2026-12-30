@@ -5948,9 +5948,9 @@ pub const Database = struct {
         /// The partition, if the statement names a table that has it.
         leaf: ?*partition_write.Leaf = null,
 
-        /// Lets the statement read the hidden columns. A view does not have them.
+        /// Lets the statement, or a view that reads them, read the hidden columns of the table.
         pub fn showHidden(self: *WriteTarget, db: *Database, arena: Allocator) EngineError!void {
-            if (self.view != null) return;
+            if (self.view) |*view| if (!view.reads_hidden) return;
             self.hidden_table = try db.numberOfTable(self.table.name);
             const lists = [_][]const []const u8{ self.names, &hidden_column.names };
             self.shown_names = try std.mem.concat(arena, []const u8, &lists);
@@ -5962,39 +5962,28 @@ pub const Database = struct {
             return !is_identity or self.overriding != .user_value;
         }
 
-        /// `condition` with what the columns of the view stand for in the table.
+        /// The parts of `condition` that are about the table too, if the statement names a view.
+        /// Null if there are none.
         pub fn onTable(
             self: *const WriteTarget,
             arena: Allocator,
             condition: *const ast_mod.Expr,
-        ) Allocator.Error!*const ast_mod.Expr {
-            if (self.view == null) return condition;
-            var mapper: ViewColumns = .{ .arena = arena, .target = self };
-            return mapper.expr(condition);
-        }
-    };
-
-    const ViewColumns = struct {
-        arena: Allocator,
-        target: *const WriteTarget,
-
-        pub const Error = Allocator.Error;
-        pub const enters_queries = false;
-
-        pub fn expr(self: *ViewColumns, from: *const ast_mod.Expr) Error!*const ast_mod.Expr {
-            if (from.* != .column_ref) return rewrite.children(self.arena, self, from);
-            for (self.target.columns) |*column| {
-                if (!std.ascii.eqlIgnoreCase(column.name, from.column_ref.name)) continue;
-                if (column.expr) |computed| {
-                    var unnamer: index_lookup.Unnamer = .{ .arena = self.arena };
-                    return unnamer.expr(computed);
-                }
-                const copy = try self.arena.create(ast_mod.Expr);
-                copy.* = from.*;
-                copy.column_ref = .{ .name = self.target.names[column.index.?] };
+        ) Allocator.Error!?*const ast_mod.Expr {
+            const view = if (self.view) |*own| own else return condition;
+            if (condition.* == .binary_op and condition.binary_op.op == .@"and") {
+                const both = &condition.binary_op;
+                const left = try self.onTable(arena, both.left);
+                const right = try self.onTable(arena, both.right);
+                const copy = try arena.create(ast_mod.Expr);
+                copy.* = condition.*;
+                copy.binary_op.left = left orelse return right;
+                copy.binary_op.right = right orelse return left;
                 return copy;
             }
-            return from;
+            const columns = view.levels[0].columns;
+            const own = try updatable_view.onTable(arena, columns, condition, .kept_as_they_are);
+            var unnamer: index_lookup.Unnamer = .{ .arena = arena };
+            return try unnamer.expr(own orelse return null);
         }
     };
 
@@ -6012,11 +6001,7 @@ pub const Database = struct {
 
     /// A column that a statement can name. `index` is its place in the table, or null for a
     /// column of a view that computes something.
-    pub const TargetColumn = struct {
-        name: []const u8,
-        index: ?u16,
-        expr: ?*const ast_mod.Expr = null,
-    };
+    pub const TargetColumn = struct { name: []const u8, index: ?u16 };
 
     /// The caller calls `deinit` on the `table` of the result. `arena` owns the rest.
     pub fn writeTarget(
@@ -6029,30 +6014,73 @@ pub const Database = struct {
         const view: ?UpdatableView = if (is_table)
             null
         else
-            updatable_view.find(self, arena, name) orelse
+            try updatable_view.find(self, arena, name) orelse
                 return self.noTarget(name, command.kind);
+        if (view) |*own| try updatable_view.checkTriggers(self, own, command.kind);
 
-        const table = self.catalog.getTable(if (view) |info| info.base_table else name) catch
+        const gpa = arena.allocator();
+        const table = self.catalog.getTable(if (view) |own| own.base_table else name) catch
             return self.noTable(name);
         errdefer table.deinit(self.allocator);
         var target = try self.targetOf(arena, &table, command.kind != .delete);
-        const policies = try self.writePolicies(arena, &table, name, command);
-        var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
+        const reader = if (view) |*own| own.inner().name else name;
+        const policies = try self.writePolicies(arena, &table, reader, command);
         if (command.kind != .insert) {
-            if (view) |info| if (info.where_clause) |where| {
-                try conditions.append(arena.allocator(), where);
-            };
-            try conditions.appendSlice(arena.allocator(), policies.existing);
+            const own_conditions = if (view) |*own| try viewConditions(gpa, own) else &.{};
+            const all = [_][]const *const ast_mod.Expr{ own_conditions, policies.existing };
+            target.conditions = try std.mem.concat(gpa, *const ast_mod.Expr, &all);
         }
         target.named = name;
         target.view = view;
-        target.columns = try targetColumns(arena.allocator(), &table, view);
-        target.conditions = conditions.items;
+        if (view != null) try target.showHidden(self, gpa);
+        target.columns = try targetColumns(gpa, &table, view);
         target.row_policies = policies.new;
-        if (command.kind != .delete and table.isPartition()) {
-            target.own_bound = try .open(self, arena.allocator(), &table);
+        if (command.kind != .delete) {
+            if (view) |*own| try self.setViewDefaults(arena, &target, own, command.kind);
+            if (table.isPartition()) target.own_bound = try .open(self, gpa, &table);
         }
         return target;
+    }
+
+    /// The conditions of the views that are about a row of the table. `passesViews` has the others.
+    fn viewConditions(
+        gpa: Allocator,
+        view: *const UpdatableView,
+    ) Allocator.Error![]const *const ast_mod.Expr {
+        var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
+        for (view.levels) |*level| try conditions.append(gpa, level.condition orelse continue);
+        return conditions.items;
+    }
+
+    /// A view can have other defaults than its table. Those of the view that the statement names
+    /// come first. For `SET column = DEFAULT` in an UPDATE, PostgreSQL knows no other ones.
+    fn setViewDefaults(
+        self: *Database,
+        arena: *AstArena,
+        target: *WriteTarget,
+        view: *const UpdatableView,
+        command: ast_mod.PolicyCommand,
+    ) EngineError!void {
+        const defaults = try arena.allocator().dupe(?*const ast_mod.Expr, target.defaults);
+        const null_value: *const ast_mod.Expr = &.{ .null_literal = {} };
+        if (command == .update) @memset(defaults, null_value);
+        var place = if (command == .update) 1 else view.levels.len;
+        while (place > 0) {
+            place -= 1;
+            const level = &view.levels[place];
+            const entries = self.catalog.viewDefaults(arena.allocator(), level.name) catch |err|
+                return catalogError(err);
+            for (entries) |entry| for (level.columns, 0..) |*column, i| {
+                if (!std.mem.eql(u8, column.name, entry.name)) continue;
+                const index = column.index orelse {
+                    if (command != .insert) continue;
+                    return self.isComputed(entry.name, view.computesBelow(place, i), "insert into");
+                };
+                const own = &target.table.columns[index];
+                defaults[index] = try self.storedValue(arena, &target.table, own, entry.value);
+            };
+        }
+        target.defaults = defaults;
     }
 
     /// The target for a partition of the one that a statement names. The statement sees the rows
@@ -6147,34 +6175,20 @@ pub const Database = struct {
         arena: Allocator,
         table: *const catalog_mod.TableInfo,
         view: ?UpdatableView,
-    ) EngineError![]const TargetColumn {
-        var columns: std.ArrayList(TargetColumn) = .empty;
-        const all_columns = [_]ast_mod.ResultColumn{.all_columns};
-        for (if (view) |info| info.view_columns else &all_columns) |result| switch (result) {
-            .all_columns, .table_all_columns => for (table.columns, 0..) |column, i| {
-                try columns.append(arena, .{ .name = column.name, .index = @intCast(i) });
-            },
-            .expr => |expr| {
-                const name = columnRefName(expr.value);
-                const index: ?u16 = for (table.columns, 0..) |column, i| {
-                    if (std.ascii.eqlIgnoreCase(column.name, name orelse break null)) {
-                        break @intCast(i);
-                    }
-                } else null;
-                try columns.append(arena, .{
-                    .name = expr.alias orelse name orelse "",
-                    .index = index,
-                    .expr = expr.value,
-                });
-            },
-        };
-        if (view) |info| {
-            const named = @min(info.column_names.len, columns.items.len);
-            for (columns.items[0..named], info.column_names[0..named]) |*column, name| {
-                column.name = name;
+    ) Allocator.Error![]const TargetColumn {
+        if (view) |own| {
+            const columns = own.levels[0].columns;
+            const named = try arena.alloc(TargetColumn, columns.len);
+            for (named, columns) |*to, *column| {
+                to.* = .{ .name = column.name, .index = column.index };
             }
+            return named;
         }
-        return columns.items;
+        const named = try arena.alloc(TargetColumn, table.columns.len);
+        for (named, table.columns, 0..) |*to, *column, i| {
+            to.* = .{ .name = column.name, .index = @intCast(i) };
+        }
+        return named;
     }
 
     /// For each column of a view whether a statement can change it, or null if none can change the
@@ -6186,17 +6200,21 @@ pub const Database = struct {
     ) EngineError!?[]const bool {
         var arena: AstArena = .init(gpa);
         defer arena.deinit();
-        const view = updatable_view.find(self, &arena, name) orelse return null;
-        const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
-        defer table.deinit(self.allocator);
-        const columns = try targetColumns(arena.allocator(), &table, view);
+        const view = try updatable_view.find(self, &arena, name) orelse return null;
+        const columns = view.levels[0].columns;
         const can_change = try gpa.alloc(bool, columns.len);
-        for (can_change, columns) |*to, column| to.* = column.index != null;
+        for (can_change, columns) |*to, *column| to.* = column.index != null;
         return can_change;
     }
 
-    /// The columns of its table that some of a view stand for.
-    pub const ChangedByView = struct { table: []const u8, columns: []const []const u8 };
+    /// What some columns of a view are in the table or view that it reads.
+    pub const ChangedByView = struct {
+        table: []const u8,
+        /// Those that the columns stand for.
+        columns: []const []const u8,
+        /// All that the view reads of it.
+        read: []const []const u8,
+    };
 
     /// Null for a view whose rows no statement can change. `gpa` owns the result.
     pub fn changedByView(
@@ -6207,25 +6225,26 @@ pub const Database = struct {
     ) EngineError!?ChangedByView {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const view = updatable_view.find(self, &arena, name) orelse return null;
-        const table = self.catalog.getTable(view.base_table) catch return self.noTable(name);
-        defer table.deinit(self.allocator);
+        const view = try updatable_view.find(self, &arena, name) orelse return null;
         var own: std.ArrayList([]const u8) = .empty;
-        for (try targetColumns(arena.allocator(), &table, view)) |*column| {
+        var read: std.ArrayList([]const u8) = .empty;
+        for (view.levels[0].columns) |*column| {
             const is_meant = for (columns) |each| {
                 if (std.ascii.eqlIgnoreCase(each, column.name)) break true;
             } else false;
-            const index = if (is_meant) column.index orelse continue else continue;
-            try own.append(gpa, try gpa.dupe(u8, table.columns[index].name));
+            for (try updatable_view.namesIn(arena.allocator(), column.value)) |name_below| {
+                const kept = try gpa.dupe(u8, name_below);
+                try read.append(gpa, kept);
+                if (is_meant and column.place != null) try own.append(gpa, kept);
+            }
         }
-        return .{ .table = try gpa.dupe(u8, view.base_table), .columns = own.items };
-    }
-
-    /// The name of the column that an expression reads, or null if it computes something.
-    fn columnRefName(expr: *const ast_mod.Expr) ?[]const u8 {
-        var inner = expr;
-        while (inner.* == .paren) inner = inner.paren;
-        return if (inner.* == .column_ref) inner.column_ref.name else null;
+        if (view.levels[0].where_clause) |where| {
+            for (try updatable_view.namesIn(arena.allocator(), where)) |name_below| {
+                try read.append(gpa, try gpa.dupe(u8, name_below));
+            }
+        }
+        const table = if (view.levels.len > 1) view.levels[1].name else view.base_table;
+        return .{ .table = try gpa.dupe(u8, table), .columns = own.items, .read = read.items };
     }
 
     /// The places in the table of the columns that SET names.
@@ -6234,8 +6253,12 @@ pub const Database = struct {
         arena: Allocator,
         target: *const WriteTarget,
         names: []const []const u8,
+        command: enum { insert, update },
     ) EngineError![]const u16 {
-        return self.columnsNamed(arena, target, names, "update");
+        return switch (command) {
+            .insert => self.columnsNamed(arena, target, names, "insert into"),
+            .update => self.columnsNamed(arena, target, names, "update"),
+        };
     }
 
     /// `use` is what the statement does with a column.
@@ -6248,16 +6271,25 @@ pub const Database = struct {
     ) EngineError![]const u16 {
         const indexes = try arena.alloc(u16, names.len);
         for (names, indexes, 0..) |name, *index, i| {
-            const column = for (target.columns) |column| {
-                if (std.ascii.eqlIgnoreCase(column.name, name)) break column;
+            const place = for (target.columns, 0..) |*column, place| {
+                if (std.ascii.eqlIgnoreCase(column.name, name)) break place;
             } else return self.noColumn(target.named, name);
-            index.* = column.index orelse return self.computedColumn(target, name, use);
-            if (std.mem.findScalar(u16, indexes[0..i], index.*) != null) {
-                const text = "column \"{s}\" specified more than once";
-                return self.refuse("42701", name, text, .{name});
+            index.* = target.columns[place].index orelse
+                return self.computedColumn(target, place, use);
+            const first = std.mem.findScalar(u16, indexes[0..i], index.*) orelse continue;
+            if (!std.ascii.eqlIgnoreCase(names[first], name)) {
+                return self.assignsTwice(target, index.*);
             }
+            const text = "column \"{s}\" specified more than once";
+            return self.refuse("42701", name, text, .{name});
         }
         return indexes;
+    }
+
+    /// Two columns of the view are the same one of the table.
+    fn assignsTwice(self: *Database, target: *const WriteTarget, index: u16) EngineError {
+        const name = target.table.columns[index].name;
+        return self.refuse("42601", name, "multiple assignments to same column \"{s}\"", .{name});
     }
 
     /// The columns of the table that the values of each row are for, in the order of the values.
@@ -6287,8 +6319,13 @@ pub const Database = struct {
         var plain_count: usize = columns.len;
         var others: std.ArrayList(u16) = .empty;
         for (columns, all, 0..) |wanted, *index, place| {
-            index.* = wanted.index orelse
-                return self.computedColumn(target, wanted.name, "insert into");
+            index.* = wanted.index orelse {
+                index.* = std.math.maxInt(u16);
+                if (place >= values_count) continue;
+                return self.computedColumn(target, place, "insert into");
+            };
+            const is_again = std.mem.findScalar(u16, all[0..place], index.*) != null;
+            if (is_again and place < values_count) return self.assignsTwice(target, index.*);
             const column = &target.table.columns[index.*];
             if (column.flags.is_generated or column.isSerial()) {
                 plain_count = @min(plain_count, place);
@@ -6308,11 +6345,20 @@ pub const Database = struct {
     fn computedColumn(
         self: *Database,
         target: *const WriteTarget,
+        place: usize,
+        comptime use: []const u8,
+    ) EngineError {
+        return self.isComputed(target.columns[place].name, target.view.?.computes(place), use);
+    }
+
+    fn isComputed(
+        self: *Database,
         name: []const u8,
+        own: UpdatableView.ComputedColumn,
         comptime use: []const u8,
     ) EngineError {
         const text = "cannot " ++ use ++ " column \"{s}\" of view \"{s}\"";
-        const args = .{ name, schema_mod.ownName(target.named) };
+        const args = .{ own.column, schema_mod.ownName(own.view) };
         const err = self.failAs("0A000", EngineError.ViewNotUpdatable, name, text, args);
         self.detail.explain(
             "View columns that are not columns of their base relation are not updatable.",
@@ -6412,18 +6458,76 @@ pub const Database = struct {
         values: []const Value,
         origin: *const Origin,
     ) EngineError!bool {
-        const table_row = borrowedRow(arena, target.names, values);
+        const table_row = try tableRow(arena, target, values, origin);
         for (target.conditions) |condition| {
             if (!try self.isTrue(arena, condition, &table_row)) return false;
         }
+        if (target.view) |*view| if (view.hasOwnConditions()) {
+            if (!try self.passesViews(arena, view, &table_row)) return false;
+        };
         const row = try self.namedRow(arena, target, values, origin);
         return self.isTrue(arena, predicate orelse return true, &row);
+    }
+
+    /// Whether views on top of another one have a row of the table, as far as `viewConditions` has
+    /// not said it.
+    fn passesViews(
+        self: *Database,
+        arena: Allocator,
+        view: *const UpdatableView,
+        table_row: *const Row,
+    ) EngineError!bool {
+        var row = table_row.*;
+        var place = view.levels.len;
+        while (place > 0) {
+            place -= 1;
+            const level = &view.levels[place];
+            if (level.condition == null) if (level.where_clause) |where| {
+                if (!try self.isTrue(arena, where, &row)) return false;
+            };
+            if (place > 0) row = try self.rowOfView(arena, level, &row);
+        }
+        return true;
+    }
+
+    /// The row of a view for one of what it reads. It borrows the values that it takes over.
+    fn rowOfView(
+        self: *Database,
+        arena: Allocator,
+        level: *const updatable_view.Level,
+        row: *const Row,
+    ) EngineError!Row {
+        const names = try arena.alloc([]const u8, level.columns.len);
+        const values = try arena.alloc(Value, level.columns.len);
+        for (level.columns, names, values) |*column, *name, *value| {
+            name.* = column.name;
+            value.* = if (column.place) |place|
+                row.values[place]
+            else
+                try self.valueOf(arena, column.value, row);
+        }
+        return .{ .columns = names, .values = values, .allocator = arena };
     }
 
     /// A row to evaluate expressions with. It must not be changed or freed.
     pub fn borrowedRow(gpa: Allocator, names: []const []const u8, values: []const Value) Row {
         std.debug.assert(names.len == values.len);
         return .{ .columns = names, .values = @constCast(values), .allocator = gpa };
+    }
+
+    /// A row of the table, with the hidden columns if something reads them.
+    fn tableRow(
+        arena: Allocator,
+        target: *const WriteTarget,
+        values: []const Value,
+        origin: ?*const Origin,
+    ) Allocator.Error!Row {
+        const number = target.hidden_table orelse
+            return borrowedRow(arena, target.names, values);
+        const none: [hidden_column.count]Value = @splat(.null_value);
+        const hidden = if (origin) |known| known.values(number) else none;
+        const shown = try std.mem.concat(arena, Value, &.{ values, &hidden });
+        return borrowedRow(arena, target.shown_names, shown);
     }
 
     /// A row of the table with the names that the statement uses for its columns. It borrows the
@@ -6436,33 +6540,16 @@ pub const Database = struct {
         /// Null for a row that is in no table.
         origin: ?*const Origin,
     ) EngineError!Row {
-        var table_row = borrowedRow(arena, target.names, values);
-        if (target.hidden_table) |number| {
-            const none: [hidden_column.count]Value = @splat(.null_value);
-            const hidden = if (origin) |known| known.values(number) else none;
-            const shown = try std.mem.concat(arena, Value, &.{ values, &hidden });
-            table_row = borrowedRow(arena, target.shown_names, shown);
+        var table_row = try tableRow(arena, target, values, origin);
+        if (target.view) |*view| {
+            var place = view.levels.len;
+            while (place > 0) {
+                place -= 1;
+                table_row = try self.rowOfView(arena, &view.levels[place], &table_row);
+            }
         }
-        if (target.view == null) {
-            table_row.outer = target.scope;
-            return table_row;
-        }
-
-        const names = try arena.alloc([]const u8, target.columns.len);
-        const shown = try arena.alloc(Value, target.columns.len);
-        for (target.columns, names, shown) |column, *name, *value| {
-            name.* = column.name;
-            value.* = if (column.index) |index|
-                values[index]
-            else
-                try self.valueOf(arena, column.expr.?, &table_row);
-        }
-        return .{
-            .columns = names,
-            .values = shown,
-            .allocator = arena,
-            .outer = target.scope,
-        };
+        table_row.outer = target.scope;
+        return table_row;
     }
 
     /// The whole row that the values of an INSERT make. `targets` says which column of the table
@@ -6555,7 +6642,7 @@ pub const Database = struct {
                 try self.columnValueOf(arena, column, source, if (is_default) &no_columns else row)
             else
                 .null_value;
-            if (is_default and column.flags.autoincrement) {
+            if (is_default and expr == null and column.flags.autoincrement) {
                 values[index] = try sequence.numberFor(self, &target.table, column);
             }
         }
@@ -6601,6 +6688,7 @@ pub const Database = struct {
         for (table.columns, values) |column, value| {
             if (column.modifier.domain) |domain| try domain_type.check(self, gpa, domain, value);
         }
+        try self.checkPolicies(gpa, target, target.row_policies, values);
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
                 const err = self.isNull(table.name, column.name);
@@ -6614,15 +6702,33 @@ pub const Database = struct {
                 return self.withRow(table, values, err);
             }
         }
-        if (target.view) |view| if (view.check_option != .none) if (view.where_clause) |where| {
-            if (!try self.isTrue(gpa, where, &row)) {
-                const text = "new row violates check option for view \"{s}\"";
-                const code = EngineError.CheckOptionViolation;
-                const err = self.fail(code, "", text, .{target.named});
-                return self.withRow(table, values, err);
-            }
-        };
-        try self.checkPolicies(gpa, target, target.row_policies, values);
+    }
+
+    /// Refuses a row of the table that WITH CHECK OPTION does not let a view write. The table looks
+    /// at the row before.
+    pub fn checkViews(
+        self: *Database,
+        gpa: Allocator,
+        target: *const WriteTarget,
+        values: []const Value,
+        origin: *const Origin,
+    ) EngineError!void {
+        const view = if (target.view) |*view| view else return;
+        var row = try tableRow(gpa, target, values, origin);
+        var place = view.levels.len;
+        while (place > 0) {
+            place -= 1;
+            const level = &view.levels[place];
+            if (view.isChecked(place)) if (level.where_clause) |where| {
+                if (!try self.isTrue(gpa, where, &row)) {
+                    const text = "new row violates check option for view \"{s}\"";
+                    const args = .{schema_mod.ownName(level.name)};
+                    const err = self.fail(EngineError.CheckOptionViolation, "", text, args);
+                    return self.withRow(&target.table, values, err);
+                }
+            };
+            if (place > 0) row = try self.rowOfView(gpa, level, &row);
+        }
     }
 
     fn isNull(self: *Database, table: []const u8, column: []const u8) EngineError {
@@ -6832,6 +6938,7 @@ pub const Database = struct {
             const savepoint: ?u32 = if (on_conflict != null) try self.newSavepoint() else null;
             if (self.insertRow(&target.table, &row_key, row_data, values, header)) |_| {
                 if (savepoint) |number| self.endSavepoint(number);
+                try self.checkViews(gpa, target, values, &.{ .key = &row_key, .header = header });
                 next_key += 1;
                 const own_key = try gpa.dupe(u8, &row_key);
                 var written = row;
@@ -7394,6 +7501,7 @@ pub const Database = struct {
         defer self.pages.source = now;
         const old_header = stored_row.split(old_data).header;
         const origin: Origin = .{ .key = row_key, .header = old_header };
+        try self.checkShown(gpa, target, old_row.values, &origin);
         const both = try self.conflictRow(gpa, target, old_row.values, &origin, excluded);
         if (on_conflict.where) |condition| {
             if (!try self.isTrue(gpa, condition, &both)) return null;
@@ -7401,7 +7509,8 @@ pub const Database = struct {
 
         // The row is there, so the policies cannot hide it from the statement: refuse it.
         const whole = if (target.leaf) |leaf| &leaf.leaves.root.table else table;
-        const policies = try self.writePolicies(arena, whole, target.named, .{
+        const reader = if (target.view) |*view| view.inner().name else target.named;
+        const policies = try self.writePolicies(arena, whole, reader, .{
             .kind = .update,
             .reads_rows = true,
         });
@@ -7420,9 +7529,10 @@ pub const Database = struct {
         };
         try self.completeRow(gpa, target, new_values);
         try self.checkPolicies(gpa, target, policies.new, new_values);
+        const header = try self.newRowHeader();
+        try self.checkViews(gpa, target, new_values, &.{ .key = own_key, .header = header });
         self.pages.source = now;
         if (triggers.hasBeforeRow()) try self.checkUnchanged(table, row_key, old_data);
-        const header = try self.newRowHeader();
         const update: RowUpdate = .{
             .key = own_key,
             .old_data = old_data,
@@ -7434,6 +7544,29 @@ pub const Database = struct {
         self.updateRow(table, update) catch |err| return rowWriteError(err);
         self.indexUpdatedRow(table, update) catch |err| return rowWriteError(err);
         return .{ .old = old_row.values, .new = new_values, .key = own_key };
+    }
+
+    /// Refuses to change a row that a view of the statement does not show, as PostgreSQL 16.16
+    /// does. The conditions of an outer view must not see a row that an inner one hides.
+    fn checkShown(
+        self: *Database,
+        gpa: Allocator,
+        target: *const WriteTarget,
+        values: []const Value,
+        origin: *const Origin,
+    ) EngineError!void {
+        const view = if (target.view) |*view| view else return;
+        var row = try tableRow(gpa, target, values, origin);
+        var place = view.levels.len;
+        while (place > 0) {
+            place -= 1;
+            const level = &view.levels[place];
+            if (level.where_clause) |where| if (!try self.isTrue(gpa, where, &row)) {
+                const text = "conflicting row is not visible through view \"{s}\"";
+                return self.refuse("55000", "", text, .{schema_mod.ownName(level.name)});
+            };
+            if (place > 0) row = try self.rowOfView(gpa, level, &row);
+        }
     }
 
     /// What the expressions of DO UPDATE can read: the row that is there, and the new one, which is
@@ -7476,7 +7609,7 @@ pub const Database = struct {
             name.* = assignment.column;
             value.* = .{ .expr = assignment.value, .alias = assignment.column };
         }
-        const columns = try self.assignedColumns(arena, target, names);
+        const columns = try self.assignedColumns(arena, target, names, .insert);
         for (columns, assignments) |index, assignment| {
             try sequence.checkAssigned(self, &target.table, index, assignment.value);
         }
@@ -9515,7 +9648,7 @@ pub const Database = struct {
 
     /// Whether a statement that no analyzer has seen can have the values that `typing.shareTypes`
     /// is about.
-    fn needsTypes(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
+    pub fn needsTypes(self: *Database, stmt: ast_mod.Stmt) EngineError!bool {
         if (rewrite.any(ReadsTables{}, ast_mod.Stmt, stmt)) return true;
         return self.catalog.hasEnumTypes() catch |err| return catalogError(err);
     }

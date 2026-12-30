@@ -459,26 +459,39 @@ const Change = struct {
         try checkSchemaOf(db, self.arena, self.asker, name);
         try self.checkAs(self.asker, name, wanted, columns);
         try db.access.approve(self.asker.name, name);
-        if (try relation.kindOf(db, name) != .view) return;
+        const reads_rows = self.reads.tables.contains(name);
+        var changed: Database.ChangedByView = .{
+            .table = name,
+            .columns = columns orelse &.{},
+            .read = &.{},
+        };
+        while (try self.passesOn(changed.table, wanted)) {
+            // What a view stands for is read and changed with the privileges of its owner, or with
+            // `security_invoker` with those of whoever names it.
+            const view = changed.table;
+            changed = try db.changedByView(self.arena, view, changed.columns) orelse return;
+            try db.access.approve(self.asker.name, changed.table);
+            const owner = try Asker.ofRole(db, try db.actorOf(view)) orelse continue;
+            const own_columns = if (columns == null) null else changed.columns;
+            try self.checkAs(&owner, changed.table, wanted, own_columns);
+            // PostgreSQL asks for all that the view reads, as for a SELECT.
+            if (reads_rows) try self.checkAs(&owner, changed.table, .select, changed.read);
+        }
+    }
+
+    /// Whether it is a view, and the statement changes what the view reads. A trigger INSTEAD OF
+    /// does its work with its own privileges.
+    fn passesOn(self: *const Change, name: []const u8, wanted: Privilege) EngineError!bool {
+        const db = self.db;
+        if (try relation.kindOf(db, name) != .view) return false;
         const event: ast.TriggerEvent = switch (wanted) {
             .insert => .insert,
             .update => .update,
             .delete => .delete,
-            else => .truncate, // No view has a trigger for it.
+            else => return true, // No view has a trigger for it.
         };
-        const has_triggers = instead_of.has(&db.catalog, name, event) catch |err|
-            return Database.catalogError(err);
-        if (has_triggers) return;
-        // What a view stands for is read and changed with the privileges of its owner, or with
-        // `security_invoker` with those of whoever names it.
-        const changed = try db.changedByView(self.arena, name, columns orelse &.{}) orelse return;
-        try db.access.approve(self.asker.name, changed.table);
-        const owner = try Asker.ofRole(db, try db.actorOf(name)) orelse return;
-        const own_columns = if (columns == null) null else changed.columns;
-        try self.checkAs(&owner, changed.table, wanted, own_columns);
-        const read_columns = self.reads.tables.getPtr(name) orelse return;
-        const read = try db.changedByView(self.arena, name, read_columns.keys()) orelse return;
-        try self.checkAs(&owner, read.table, .select, read.columns);
+        return !(instead_of.has(&db.catalog, name, event) catch |err|
+            return Database.catalogError(err));
     }
 
     fn checkAs(
