@@ -10,11 +10,14 @@ const Database = silica.engine.Database;
 
 test {
     _ = @import("group.zig");
+    _ = @import("listener.zig");
     _ = @import("login.zig");
+    _ = @import("options.zig");
     _ = @import("protocol_test.zig");
     _ = @import("server.zig");
     _ = @import("session.zig");
     _ = @import("value_test.zig");
+    _ = @import("wire.zig");
     _ = @import("wire_fuzz.zig");
 }
 

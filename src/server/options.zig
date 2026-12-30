@@ -55,7 +55,7 @@ test "the settings in the options of a client" {
         .{ .name = "x", .value = "y=z" },
     };
     var options: Iterator = .{ .arena = arena.allocator(), .rest = text };
-    for (wanted) |*setting| {
+    for (&wanted) |*setting| {
         const found = (try options.next()).?;
         try testing.expectEqualStrings(setting.name, found.name);
         try testing.expectEqualStrings(setting.value, found.value);
