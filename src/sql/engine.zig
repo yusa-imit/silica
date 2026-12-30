@@ -229,6 +229,9 @@ const DistinctOp = executor_mod.DistinctOp;
 const SetOpOp = executor_mod.SetOpOp;
 const WindowOp = executor_mod.WindowOp;
 const IndexScanOp = executor_mod.IndexScanOp;
+const BitmapIndexScanOp = executor_mod.BitmapIndexScanOp;
+const BitmapAndOp = executor_mod.BitmapAndOp;
+const BitmapOrOp = executor_mod.BitmapOrOp;
 const serializeRow = executor_mod.serializeRow;
 const deserializeRow = executor_mod.deserializeRow;
 const evalExpr = executor_mod.evalExpr;
@@ -272,6 +275,7 @@ fn collectAndLeaves(
     db: *Database,
     expr: *const ast_mod.Expr,
     scan: PlanNode.Scan,
+    table: *const TableInfo,
     leaves: *std.ArrayListUnmanaged(BitmapEqualityPredicate),
 ) !void {
     if (expr.* != .binary_op) return;
@@ -279,23 +283,21 @@ fn collectAndLeaves(
 
     // Recurse into AND sub-expressions
     if (op.op == .@"and") {
-        try collectAndLeaves(db, op.left, scan, leaves);
-        try collectAndLeaves(db, op.right, scan, leaves);
+        try collectAndLeaves(db, op.left, scan, table, leaves);
+        try collectAndLeaves(db, op.right, scan, table, leaves);
         return;
     }
 
-    if (indexedEquality(db, expr, scan)) |leaf| try leaves.append(db.allocator, leaf);
+    if (indexedEquality(expr, scan, table)) |leaf| try leaves.append(db.allocator, leaf);
 }
 
 /// `column = constant` with a B+Tree index of the column that can find the constant.
 fn indexedEquality(
-    db: *Database,
     expr: *const ast_mod.Expr,
     scan: PlanNode.Scan,
+    table: *const TableInfo,
 ) ?BitmapEqualityPredicate {
     const equality = index_lookup.equalityOf(expr, scan.name()) orelse return null;
-    var table = db.catalog.getTable(scan.table) catch return null;
-    defer table.deinit(db.allocator);
     const place = table.columnIndex(equality.column_name) orelse return null;
     const target: cast.Target = .ofColumn(&table.columns[place]);
     const value = index_lookup.valueToFind(target, equality.constant) orelse return null;
@@ -320,6 +322,7 @@ fn collectOrLeaves(
     db: *Database,
     expr: *const ast_mod.Expr,
     scan: PlanNode.Scan,
+    table: *const TableInfo,
     leaves: *std.ArrayListUnmanaged(BitmapEqualityPredicate),
 ) !bool {
     if (expr.* != .binary_op) return false;
@@ -327,18 +330,18 @@ fn collectOrLeaves(
 
     // Recurse into OR sub-expressions
     if (op.op == .@"or") {
-        if (!(try collectOrLeaves(db, op.left, scan, leaves))) {
+        if (!(try collectOrLeaves(db, op.left, scan, table, leaves))) {
             leaves.clearRetainingCapacity();
             return false;
         }
-        if (!(try collectOrLeaves(db, op.right, scan, leaves))) {
+        if (!(try collectOrLeaves(db, op.right, scan, table, leaves))) {
             leaves.clearRetainingCapacity();
             return false;
         }
         return true;
     }
 
-    const leaf = indexedEquality(db, expr, scan) orelse return false;
+    const leaf = indexedEquality(expr, scan, table) orelse return false;
     try leaves.append(db.allocator, leaf);
     return true;
 }
@@ -1383,6 +1386,15 @@ fn copyNames(gpa: Allocator, names: []const []const u8) Allocator.Error![]const 
         count += 1;
     }
     return copies;
+}
+
+/// Puts an operator into a list of those that end with the query.
+fn keep(gpa: Allocator, list: anytype, operator: anytype) Allocator.Error!*@TypeOf(operator) {
+    try list.ensureUnusedCapacity(gpa, 1);
+    const kept = try gpa.create(@TypeOf(operator));
+    kept.* = operator;
+    list.appendAssumeCapacity(kept);
+    return kept;
 }
 
 fn freeNames(gpa: Allocator, names: []const []const u8) void {
@@ -4637,7 +4649,8 @@ pub const Database = struct {
             // What an index of lists has, or a bitmap of several indexes, can be more than the
             // condition wants.
             if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| break :rows rows;
-            const rows = self.tryBuildBitmapScan(scan, expr, ops) orelse break :rows null;
+            const rows = try self.tryBuildBitmapScan(scan, &table, expr, ops) orelse
+                break :rows null;
             break :rows try self.explainBitmaps(rows, scan, &table, expr, ops);
         };
         if (rows) |found| {
@@ -5034,8 +5047,8 @@ pub const Database = struct {
         var leaves: std.ArrayList(BitmapEqualityPredicate) = .empty;
         defer leaves.deinit(self.allocator);
         if (is_any) {
-            _ = try collectOrLeaves(self, predicate, scan, &leaves);
-        } else try collectAndLeaves(self, predicate, scan, &leaves);
+            _ = try collectOrLeaves(self, predicate, scan, table, &leaves);
+        } else try collectAndLeaves(self, predicate, scan, table, &leaves);
         const arena = explanation.arena;
         const parts = try arena.alloc(explain_plan.Way.Bitmap, leaves.items.len);
         for (parts, leaves.items) |*part, *leaf| {
@@ -5072,204 +5085,74 @@ pub const Database = struct {
         return rows.iterator();
     }
 
-    /// Try to use bitmap index scan for an AND/OR predicate on a scan.
-    /// Returns a RowIterator if successful, null if bitmap scan is not applicable
-    /// (falls through to full scan + FilterOp in that case).
-    ///
-    /// Wiring strategy (per architecture.md):
-    /// 1. Try collectOrLeaves: if ALL OR-disjuncts are indexed equalities, use bitmap-OR
-    /// 2. Else try collectAndLeaves: if AND has >=2 indexed-equality conjuncts, use bitmap-AND
-    /// 3. Else return null (fall through to full scan + FilterOp)
-    ///
-    /// The result is ALWAYS wrapped in a FilterOp re-check of the full original predicate
-    /// (applied by the caller, mandatory since bitmap operations may drop non-indexed leaves).
-    ///
-    /// Explicitly out of scope (mirrors GIN's / index-only-scan's own "out of scope" sections
-    /// in architecture.md): joins (single-table scans only — `collectAndLeaves`/`collectOrLeaves`
-    /// only look at columns of `scan.table`); mixed AND-of-OR / OR-of-AND predicate trees (only a
-    /// flat top-level AND or flat top-level OR is recognized, checked via the `expr.* !=
-    /// .binary_op`
-    /// / `op.op == .@"and"`/`.@"or"` guards in `collectAndLeaves`/`collectOrLeaves`); non-`.btree`
-    /// index types (`.hash`/`.gist`/`.gin` leaves are skipped, same restriction as
-    /// covering-storage);
-    /// and covering-storage interaction (`buildBitmapAndScan`/`buildBitmapOrScan` always route
-    /// through
-    /// `BitmapHeapScanOp`, which does a full row fetch — it never reads a covering index
-    /// payload).
-    /// None of these fail loudly: they just make `tryBuildBitmapScan` return `null`, falling
-    /// through
-    /// to the pre-existing full-scan + `FilterOp` behavior, so there's no regression risk.
+    /// The rows of a table that several indexes find together, or null: `a = 1 OR b = 2` if each
+    /// part has an index, and `a = 1 AND b = 2` if two of the parts have one. They can be more than
+    /// the condition wants, so the caller filters them.
     fn tryBuildBitmapScan(
         self: *Database,
         scan: PlanNode.Scan,
-        predicate: *const ast_mod.Expr,
+        table: *const TableInfo,
+        condition: *const ast_mod.Expr,
         ops: *OperatorChain,
-    ) ?RowIterator {
-        // Look up the table to find schema and index info
-        var table_info = self.catalog.getTable(scan.table) catch return null;
-        defer table_info.deinit(self.allocator);
-        if (table_info.is_filled == false) return null; // The scan of all rows says so.
-
-        // Register SSI read for SERIALIZABLE transactions
-
-        // Try to collect OR leaves first (prefer bitmap-OR when ALL disjuncts are indexed)
-        var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
-        defer or_leaves.deinit(self.allocator);
-        if (collectOrLeaves(self, predicate, scan, &or_leaves) catch false) {
-            if (or_leaves.items.len >= 2) {
-                // Build bitmap-OR path
-                return self.buildBitmapOrScan(scan, table_info, or_leaves.items, ops);
-            }
+    ) EngineError!?RowIterator {
+        var leaves: std.ArrayList(BitmapEqualityPredicate) = .empty;
+        defer leaves.deinit(self.allocator);
+        if (try collectOrLeaves(self, condition, scan, table, &leaves) and leaves.items.len > 1) {
+            return try self.buildBitmapScan(scan, table, leaves.items, .any, ops);
         }
-        or_leaves.clearRetainingCapacity();
-
-        // Try to collect AND leaves (prefer bitmap-AND when AND has >=2 indexed-equality conjuncts)
-        var and_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
-        defer and_leaves.deinit(self.allocator);
-        collectAndLeaves(self, predicate, scan, &and_leaves) catch return null;
-        if (and_leaves.items.len >= 2) {
-            // Build bitmap-AND path
-            return self.buildBitmapAndScan(scan, table_info, and_leaves.items, ops);
-        }
-
-        // Neither AND nor OR bitmap plans are applicable
-        return null;
+        leaves.clearRetainingCapacity();
+        try collectAndLeaves(self, condition, scan, table, &leaves);
+        if (leaves.items.len < 2) return null;
+        return try self.buildBitmapScan(scan, table, leaves.items, .all, ops);
     }
 
-    /// Build and wire a bitmap-OR scan from a set of indexed equalities.
-    fn buildBitmapOrScan(
+    /// The rows that all of the leaves have, or those that one of them has.
+    fn buildBitmapScan(
         self: *Database,
         scan: PlanNode.Scan,
-        table_info: TableInfo,
-        leaves: []BitmapEqualityPredicate,
+        table: *const TableInfo,
+        leaves: []const BitmapEqualityPredicate,
+        rows_of: enum { all, any },
         ops: *OperatorChain,
-    ) ?RowIterator {
-        // Create one BitmapIndexScanOp per leaf equality
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        // Both sides of a join can have such scans. Those of this one begin here.
+        const first = ops.bitmap_index_scans.items.len;
         for (leaves) |leaf| {
-            const idx_key = table_index.keyOf(
-                self.allocator,
-                self.pages,
-                &.{leaf.value},
-                leaf.column_count,
-            ) catch return null;
-
-            const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
-            bis_op.* = executor_mod.BitmapIndexScanOp.init(
-                self.allocator,
-                self.pages,
-                leaf.root_page_id,
-                idx_key,
-            );
-            ops.bitmap_index_scans.append(self.allocator, bis_op) catch return null;
+            const key = try table_index.keyOf(gpa, self.pages, &.{leaf.value}, leaf.column_count);
+            errdefer gpa.free(key);
+            const one: BitmapIndexScanOp = .init(gpa, self.pages, leaf.root_page_id, key);
+            _ = try keep(gpa, &ops.bitmap_index_scans, one);
         }
-
-        // Collect BitmapPlan vtable wrappers for each leaf just appended above.
-        // `ops.bitmap_index_scans` is shared across the whole OperatorChain (e.g. both
-        // sides of a JOIN may each build their own bitmap scan), so only the tail slice
-        // just appended in the loop above belongs to this call.
-        const bitmap_plans = self.allocator.alloc(
-            executor_mod.BitmapPlan,
-            leaves.len,
-        ) catch return null;
-        const new_scans =
-            ops.bitmap_index_scans.items[ops.bitmap_index_scans.items.len - leaves.len ..];
-        for (new_scans, 0..) |bis, i| {
-            bitmap_plans[i] = bis.asBitmapPlan();
+        const inputs = try gpa.alloc(executor_mod.BitmapPlan, leaves.len);
+        for (inputs, ops.bitmap_index_scans.items[first..]) |*input, index_scan| {
+            input.* = index_scan.asBitmapPlan();
         }
-        ops.bitmap_inputs_slices.append(self.allocator, bitmap_plans) catch return null;
-
-        // Create BitmapOrOp combinator
-        const or_op = self.allocator.create(executor_mod.BitmapOrOp) catch return null;
-        or_op.* = executor_mod.BitmapOrOp.init(self.allocator, bitmap_plans);
-        ops.bitmap_or_ops.append(self.allocator, or_op) catch return null;
-
-        // Build column names for the scan
-        const col_names = self.scannedNames(self.allocator, scan, table_info.columns) catch
-            return null;
-
-        // Create BitmapHeapScanOp as the root operator
-        const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
-        heap_op.* = executor_mod.BitmapHeapScanOp.init(
-            self.allocator,
-            self.pages,
-            table_info.data_root_page_id,
-            or_op.asBitmapPlan(),
-            col_names,
-        );
-        heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
-        heap_op.hidden_table = self.hiddenTable(scan) catch return null;
-        heap_op.reader = self.rowReader();
-        ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
-
-        return heap_op.iterator();
-    }
-
-    /// Build and wire a bitmap-AND scan from a set of indexed equalities.
-    fn buildBitmapAndScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        table_info: TableInfo,
-        leaves: []BitmapEqualityPredicate,
-        ops: *OperatorChain,
-    ) ?RowIterator {
-        // Create one BitmapIndexScanOp per leaf equality
-        for (leaves) |leaf| {
-            const idx_key = table_index.keyOf(
-                self.allocator,
-                self.pages,
-                &.{leaf.value},
-                leaf.column_count,
-            ) catch return null;
-
-            const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
-            bis_op.* = executor_mod.BitmapIndexScanOp.init(
-                self.allocator,
-                self.pages,
-                leaf.root_page_id,
-                idx_key,
-            );
-            ops.bitmap_index_scans.append(self.allocator, bis_op) catch return null;
+        {
+            errdefer gpa.free(inputs);
+            try ops.bitmap_inputs_slices.append(gpa, inputs);
         }
-
-        // Collect BitmapPlan vtable wrappers for each leaf just appended above.
-        // `ops.bitmap_index_scans` is shared across the whole OperatorChain (e.g. both
-        // sides of a JOIN may each build their own bitmap scan), so only the tail slice
-        // just appended in the loop above belongs to this call.
-        const bitmap_plans = self.allocator.alloc(
-            executor_mod.BitmapPlan,
-            leaves.len,
-        ) catch return null;
-        const new_scans =
-            ops.bitmap_index_scans.items[ops.bitmap_index_scans.items.len - leaves.len ..];
-        for (new_scans, 0..) |bis, i| {
-            bitmap_plans[i] = bis.asBitmapPlan();
-        }
-        ops.bitmap_inputs_slices.append(self.allocator, bitmap_plans) catch return null;
-
-        // Create BitmapAndOp combinator
-        const and_op = self.allocator.create(executor_mod.BitmapAndOp) catch return null;
-        and_op.* = executor_mod.BitmapAndOp.init(self.allocator, bitmap_plans);
-        ops.bitmap_and_ops.append(self.allocator, and_op) catch return null;
-
-        // Build column names for the scan
-        const col_names = self.scannedNames(self.allocator, scan, table_info.columns) catch
-            return null;
-
-        // Create BitmapHeapScanOp as the root operator
-        const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
-        heap_op.* = executor_mod.BitmapHeapScanOp.init(
-            self.allocator,
-            self.pages,
-            table_info.data_root_page_id,
-            and_op.asBitmapPlan(),
-            col_names,
-        );
-        heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
-        heap_op.hidden_table = self.hiddenTable(scan) catch return null;
-        heap_op.reader = self.rowReader();
-        ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
-
-        return heap_op.iterator();
+        const found = switch (rows_of) {
+            .all => all: {
+                const all: BitmapAndOp = .init(gpa, inputs);
+                break :all (try keep(gpa, &ops.bitmap_and_ops, all)).asBitmapPlan();
+            },
+            .any => any: {
+                const any: BitmapOrOp = .init(gpa, inputs);
+                break :any (try keep(gpa, &ops.bitmap_or_ops, any)).asBitmapPlan();
+            },
+        };
+        const names = try self.scannedNames(gpa, scan, table.columns);
+        errdefer freeNames(gpa, names);
+        const defaults = try self.columnDefaults(table);
+        errdefer freeValues(gpa, defaults);
+        const hidden_table = try self.hiddenTable(scan);
+        var rows: executor_mod.BitmapHeapScanOp =
+            .init(gpa, self.pages, table.data_root_page_id, found, names);
+        rows.col_defaults = defaults;
+        rows.hidden_table = hidden_table;
+        rows.reader = self.rowReader();
+        return (try keep(gpa, &ops.bitmap_heap_scans, rows)).iterator();
     }
 
     fn buildProject(
@@ -42873,7 +42756,9 @@ test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak
 
     // First call, as `buildJoin` would do for the left subtree: populates
     // ops.bitmap_and / ops.bitmap_heap_scan / ops.bitmap_inputs_slice.
-    const iter1 = db.tryBuildBitmapScan(scan1, &pred1, ops);
+    const table1 = try db.catalog.getTable("tbl1");
+    defer table1.deinit(allocator);
+    const iter1 = try db.tryBuildBitmapScan(scan1, &table1, &pred1, ops);
     try testing.expect(iter1 != null);
 
     // Second call on the SAME ops, as `buildJoin` would do for the right subtree:
@@ -42882,7 +42767,9 @@ test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak
     // never freed by OperatorChain.deinit, which only frees whatever is currently
     // stored in each single-value field — testing.allocator's leak detector at test
     // teardown is what actually catches this.
-    const iter2 = db.tryBuildBitmapScan(scan2, &pred2, ops);
+    const table2 = try db.catalog.getTable("tbl2");
+    defer table2.deinit(allocator);
+    const iter2 = try db.tryBuildBitmapScan(scan2, &table2, &pred2, ops);
     try testing.expect(iter2 != null);
 }
 
