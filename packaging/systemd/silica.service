@@ -8,7 +8,7 @@ Type=simple
 User=silica
 Group=silica
 WorkingDirectory=/var/lib/silica
-ExecStart=/usr/bin/silica server --data-dir /var/lib/silica --port 5433
+ExecStart=/usr/bin/silica server --port 5433 /var/lib/silica/silica.db
 Restart=on-failure
 RestartSec=5s
 

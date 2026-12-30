@@ -226,11 +226,13 @@ write.
 - [Changelog](CHANGELOG.md)
 - [Getting Started](docs/GETTING_STARTED.md), [SQL Reference](docs/SQL_REFERENCE.md),
   [settings](docs/CONFIGURATION.md) and [Three Servers](docs/THREE_SERVERS.md)
+- [Coming from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database)
+- [API Reference](docs/API_REFERENCE.md) for programs in Zig
+- [Operations Guide](docs/OPERATIONS_GUIDE.md): a server that starts by itself, backups, monitoring, security
 - [Architecture](docs/ARCHITECTURE_GUIDE.md)
 
-The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
-[product document](docs/PRD.md) tell a lot of what is planned as if it were there. This page is the one
-to trust.
+The [product document](docs/PRD.md) and the [packaging guide](docs/PACKAGING.md) tell what was planned, as if it were
+there.
 
 ## License
 

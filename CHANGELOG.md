@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
+  [Architecture Guide](docs/ARCHITECTURE_GUIDE.md) say what is there, and no longer what was planned. The SQL reference
+  has a page for those who come [from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database).
 - **`--full-fsync`** and `OpenOptions.full_fsync`: on macOS, a commit waits until the drive has written what is in its
   cache, so that a power cut takes no commit. It takes many times as long, so it is not the default, as in SQLite and
   PostgreSQL. `SHOW wal_sync_method` says which one it is.

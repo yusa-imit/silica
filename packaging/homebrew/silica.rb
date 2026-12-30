@@ -31,7 +31,7 @@ class Silica < Formula
   end
 
   service do
-    run [opt_bin/"silica", "server", "--data-dir", var/"lib/silica", "--port", "5433"]
+    run [opt_bin/"silica", "server", "--port", "5433", var/"lib/silica/silica.db"]
     keep_alive true
     log_path var/"log/silica.log"
     error_log_path var/"log/silica_error.log"

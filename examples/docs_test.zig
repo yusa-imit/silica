@@ -10,15 +10,17 @@ const testing = std.testing;
 const readme = @embedFile("README.md");
 const guide = @embedFile("GETTING_STARTED.md");
 const sql_reference = @embedFile("SQL_REFERENCE.md");
+const api_reference = @embedFile("API_REFERENCE.md");
 
 test {
     _ = @import("embedded.zig");
     _ = @import("guide.zig");
+    _ = @import("api.zig");
 }
 
 test "the Zig in the documents is the one of the examples" {
-    const examples = @embedFile("embedded.zig") ++ @embedFile("guide.zig");
-    for ([_][]const u8{ readme, guide }) |document| {
+    const examples = @embedFile("embedded.zig") ++ @embedFile("guide.zig") ++ @embedFile("api.zig");
+    for ([_][]const u8{ readme, guide, api_reference }) |document| {
         var blocks: Blocks = .{ .rest = document, .language = "zig" };
         var count: usize = 0;
         while (blocks.next()) |code| : (count += 1) {

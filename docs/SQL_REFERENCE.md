@@ -23,6 +23,7 @@ follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what 
 - [Roles and Privileges](#roles-and-privileges)
 - [System Catalog](#system-catalog)
 - [Limits](#limits)
+- [Coming from Another Database](#coming-from-another-database)
 
 ---
 
@@ -284,8 +285,8 @@ ALTER TABLE measurement ATTACH PARTITION old_values FOR VALUES FROM ('2020-01-01
 ALTER TABLE measurement DETACH PARTITION measurement_2027;
 ```
 
-`ATTACH PARTITION` looks at all rows of the table and of the DEFAULT partition. The table needs the same columns, and the
-constraints of the other one. It gets the indexes and foreign keys that it lacks.
+`ATTACH PARTITION` looks at all rows of the table and of the DEFAULT partition. The table needs the same columns, and
+the constraints of the other one. It gets the indexes and foreign keys that it lacks.
 
 `\d+` of psql, `pg_partition_tree('measurement')`, `pg_partitioned_table`, `pg_inherits` and
 `pg_get_partkeydef('measurement'::regclass)` show the partitions. `pg_dump` and `.dump` write them.
@@ -345,10 +346,10 @@ keys of the column have to fit its new values. A DEFAULT gets the new type too, 
 first if its value cannot. The column of a policy, of the condition of a trigger, of a generated column or of a
 [view](#create-view) keeps its type.
 
-`ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY`
-makes its columns NOT NULL. A CHECK or a foreign key that is `NOT VALID` holds for new and changed rows,
-and `VALIDATE CONSTRAINT` looks at the others later. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
-`CASCADE` drops the foreign key too.
+`ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY` makes its
+columns NOT NULL. A CHECK or a foreign key that is `NOT VALID` holds for new and changed rows, and
+`VALIDATE CONSTRAINT` looks at the others later. `DROP CONSTRAINT` of a key that a foreign key needs is an error,
+unless `CASCADE` drops the foreign key too.
 
 `USING INDEX` makes a constraint of a unique index of the table. The index gets the name of the constraint. It has to
 be about columns only, in ascending order and without WHERE.
@@ -1536,8 +1537,8 @@ so that two of them do not run at the same time. It keeps nobody from reading or
 | `pg_advisory_unlock_all()` | Gives back all of them |
 | `pg_advisory_xact_lock(key)`, `pg_try_advisory_xact_lock(key)` | The same for a lock that ends with the transaction |
 
-- `key` is a BIGINT, or two INTEGERs: `pg_advisory_lock(1, 2)`. `hashtext('name')` makes a number of a name, the same one
-  as in PostgreSQL.
+- `key` is a BIGINT, or two INTEGERs: `pg_advisory_lock(1, 2)`. `hashtext('name')` makes a number of a name, the same
+  one as in PostgreSQL.
 - Behind each `lock` and `unlock` but the last one can be `_shared`. Several sessions can have a shared lock.
 - A session keeps a lock until it gives it back or ends, also after a ROLLBACK. If it has taken a lock twice, it has to
   give it back twice.
@@ -1570,8 +1571,8 @@ there, also the one that sends it.
 | `pg_listening_channels()` | The channels that the session listens to |
 | `pg_notification_queue_usage()` | How full the queue is, from 0 to 1 |
 
-- What a transaction sends comes with its COMMIT, and not at all if it is taken back. So whoever hears of a row finds it.
-  Notifications come in the order of the commits.
+- What a transaction sends comes with its COMMIT, and not at all if it is taken back. So whoever hears of a row finds
+  it. Notifications come in the order of the commits.
 - The same text for the same channel comes only once from a transaction.
 - A session that is in a transaction hears nothing until that ends. What waits for it is in memory, up to 64 MB for all.
   When that is full, NOTIFY fails with SQLSTATE 54000, so do not leave a transaction open in a session that listens.
@@ -2795,9 +2796,9 @@ A query that needs only the indexed columns and the included ones reads the inde
 an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
 as `users_email_idx`.
 
-**An index of an expression** finds the rows for `lower(email) = 'a@b.c'` and the other conditions above if it
-has `lower(email)`, written in the same way. The expression reads one row and gives the same value each time: a subquery, an aggregate
-function, `now()`, `random()` and a function of your own that is not IMMUTABLE are errors.
+**An index of an expression** finds the rows for `lower(email) = 'a@b.c'` and the other conditions above if it has
+`lower(email)`, written in the same way. The expression reads one row and gives the same value each time: a subquery,
+an aggregate function, `now()`, `random()` and a function of your own that is not IMMUTABLE are errors.
 
 **An index with a WHERE** has the rows for which the condition is true, and a UNIQUE one keeps only those apart.
 A query uses it if its own condition says that no other row fits: `WHERE email = 'a@b.c' AND deleted_at IS NULL`
@@ -2876,8 +2877,9 @@ CLUSTER [table_name [USING index_name]];
 
 `ANALYZE`, and `VACUUM ANALYZE`, look at 30,000 rows of each table, and say in `pg_stats` what is in its columns: the
 share of NULL, how many different values there are, the common ones, and how the others are spread. See the
-[Operations Guide](OPERATIONS_GUIDE.md#analyze). Otherwise VACUUM and CLUSTER only check the names: the space of deleted rows is used again without them, and an index
-does not order the rows of its table. VACUUM cannot run in a transaction, as in PostgreSQL.
+[Operations Guide](OPERATIONS_GUIDE.md#analyze). Otherwise VACUUM and CLUSTER only check the names: the space of
+deleted rows is used again without them, and an index does not order the rows of its table. VACUUM cannot run in a
+transaction, as in PostgreSQL.
 
 ---
 
@@ -3169,8 +3171,8 @@ $$;
 
 This is the language of PostgreSQL, with:
 
-- Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`, `table%ROWTYPE`,
-  `record` and arrays, and `ALIAS FOR`.
+- Blocks with `DECLARE`: variables of all types, `CONSTANT`, `NOT NULL`, `DEFAULT`, `table.column%TYPE`,
+  `table%ROWTYPE`, `record` and arrays, and `ALIAS FOR`.
 - `:=`, `IF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN 1..10`, `FOR row IN SELECT ...`, `FOREACH x IN ARRAY`,
   also with `SLICE 1` for the lists in an array, `EXIT` and `CONTINUE`.
 - All statements of SQL, CALL too, with `INTO [STRICT]`, `PERFORM`, `FOUND` and `GET DIAGNOSTICS`.
@@ -3339,9 +3341,9 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gist`, and
-`plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a
-column, a default, an index, a view or a constraint uses its type or one of its functions or operators, and with
-CASCADE it drops those too.
+`plpgsql`, which is always there. Any other one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP
+EXTENSION refuses while a column, a default, an index, a view or a constraint uses its type or one of its functions or
+operators, and with CASCADE it drops those too.
 
 ### uuid-ossp
 
@@ -3762,8 +3764,8 @@ comparing plans, in no unit of time.
 | `FORMAT` | `text`, `json`, `yaml` or `xml`. |
 
 `BUFFERS`, `WAL`, `SETTINGS` and `GENERIC_PLAN` are taken and show nothing. A statement can be a query, INSERT,
-UPDATE, DELETE, MERGE, `CREATE TABLE ... AS`, `CREATE MATERIALIZED VIEW` or EXECUTE. EXPLAIN never makes the table of the
-last ones, and ANALYZE refuses them.
+UPDATE, DELETE, MERGE, `CREATE TABLE ... AS`, `CREATE MATERIALIZED VIEW` or EXECUTE. EXPLAIN never makes the table of
+the last ones, and ANALYZE refuses them.
 
 What is not as in PostgreSQL: a view or a WITH query that is read once is a step of its own and not a part of the query
 around it, `IN (SELECT ...)` is a `SubPlan` and not a join, a hash join has no line `Hash`, and a text such as `'a'` is
@@ -3786,6 +3788,60 @@ length. A statement that goes over a limit is an error with SQLSTATE `54001`, al
 other in a circle after CREATE OR REPLACE VIEW.
 
 ---
+
+## Coming from Another Database
+
+What Silica does not know is an error, so most of what is different shows itself. This is what does not.
+
+### From PostgreSQL
+
+- **`INSERT INTO t VALUES (...)`** without the names of columns leaves out those that number themselves: with
+  `t (id SERIAL, name TEXT)`, `VALUES ('a')` gives the name. PostgreSQL takes it for the `id`. With a value for each
+  column it is the same. Name the columns, and nobody has to know.
+- **Texts have the order of their bytes**, `COLLATE "C"`: `'B' < 'a'`, and `ä` comes after `z`. A database of PostgreSQL
+  mostly has the order of a language. `ORDER BY lower(name)` is close to that for English.
+- **REAL has all digits of a DOUBLE PRECISION**, so `0.1::REAL::DOUBLE PRECISION` is 0.1 and not 0.10000000149011612.
+- **`2147483647 + 1`** is 2147483648. PostgreSQL says that an INTEGER is out of range. It is an error here too when the
+  value goes into an INTEGER column.
+- **Keys count at the end of a statement**, so `UPDATE t SET id = id + 1` works. PostgreSQL looks at each row and
+  fails, or not, by the order of the rows.
+- **Rows have the order of their numbers** in a query without ORDER BY, also after an UPDATE. PostgreSQL moves changed
+  rows to the end. Neither promises an order.
+- **One transaction at a time can change something.** The changes of others wait for it, and fail after
+  `lock_timeout`, 5 seconds, whichever tables they are for. See [Transaction Control](#transaction-control).
+- **Policies hold for the owner of a table and for superusers too**, until `SET row_security = off`. See
+  [Row Level Security](#row-level-security).
+- **In a program and in the shell, a statement that fails does not end its transaction.** COMMIT keeps what the others
+  did. The server does as PostgreSQL.
+- **`X'41'`** is a BLOB, not a string of bits.
+- **`ON CONFLICT DO UPDATE`** without columns is for any key.
+
+What is missing in a part that is there stands at the end of that part, for example of [Partitions](#partitions),
+[Views](#views) and [Functions](#functions).
+
+### From SQLite
+
+A type is a promise here: `'7'` goes into an INTEGER column as 7, and `'x'` is an error.
+
+| In SQLite | Here |
+|---|---|
+| `INTEGER PRIMARY KEY` numbers the rows | `SERIAL PRIMARY KEY`, or `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `INSERT OR REPLACE`, `INSERT OR IGNORE`, `REPLACE INTO` | `INSERT ... ON CONFLICT (id) DO UPDATE SET ...`, `ON CONFLICT DO NOTHING` |
+| `1 / 0` is NULL | An error |
+| `CAST('12abc' AS INTEGER)` is 12, and `CAST(9.99 AS INTEGER)` is 9 | An error, and 10 |
+| `'abc' LIKE 'ABC'` is true | False. `ILIKE`, or a CITEXT column for `COLLATE NOCASE` |
+| `WHERE n`, `active = 1` | `WHERE n <> 0`, `WHERE active` with a BOOLEAN |
+| NULL comes first in ORDER BY | Last, or first with `NULLS FIRST` |
+| `SELECT name, count(*) FROM t` takes any name | An error without `GROUP BY name` |
+| `"abc"` is a text if no column has the name | Always a name. Texts have single quotes |
+| `max(a, b)`, `ifnull`, `group_concat` | `greatest(a, b)`, `coalesce`, `string_agg` |
+| `datetime('now')`, `strftime('%Y', t)` | `now()`, `to_char(t, 'YYYY')` or `extract(year FROM t)` |
+| `instr(a, b)`, `hex(b)`, `printf` | `position(b IN a)`, `encode(b, 'hex')`, `format` |
+| `rowid`, `sqlite_master`, `PRAGMA table_info(t)` | A key of your own, `information_schema.tables`, `.schema t` in the shell |
+| `LIMIT 10, 20` | `LIMIT 20 OFFSET 10` |
+
+These work as they are: `==`, `typeof(x)`, `?` for a parameter, `BLOB`, `X'41'`, columns without a type, `STRICT` and
+`WITHOUT ROWID`, which change nothing, and `BEGIN IMMEDIATE`.
 
 ## Performance Tips
 
