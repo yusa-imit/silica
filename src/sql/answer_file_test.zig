@@ -996,3 +996,7 @@ test "conditions with something in common on all sides of an OR" {
 test "strings of bits" {
     try expectAnswers("bits");
 }
+
+test "a new table from a query whose WITH changes tables" {
+    try expectAnswers("with_change");
+}

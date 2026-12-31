@@ -861,6 +861,11 @@ pub const CycleClause = struct {
 pub const With = struct {
     queries: []const CteDefinition = &.{},
     is_recursive: bool = false,
+
+    pub fn hasChanges(self: *const With) bool {
+        for (self.queries) |*query| if (query.body == .change) return true;
+        return false;
+    }
 };
 
 /// One query of WITH.
