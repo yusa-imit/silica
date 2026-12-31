@@ -735,23 +735,54 @@ pub const QueryResult = struct {
     }
 };
 
-/// Prepared statement — parse once, execute many times.
-/// Caches tokenizer/parser/analyzer output to skip expensive pipeline steps
-/// on repeated executions with different parameter values.
+/// What a prepared statement runs. The results of it share it, so it stays until the last one is
+/// closed, also when the statement has got another one.
+const SharedPlan = struct {
+    gpa: Allocator,
+    user_count: u32 = 1,
+    /// Owns the text and the plan, which no execution changes.
+    arena: *AstArena,
+    text: []const u8,
+    logical: LogicalPlan,
+    access: Database.Access,
+    /// As `Stmt.command`.
+    command: []const u8,
+    param_count: usize,
+    /// Whether `logical` runs the statement. Others, such as EXPLAIN, run from their text.
+    has_plan: bool,
+    basis: PlanBasis,
+
+    pub fn release(self: *SharedPlan) void {
+        assert(self.user_count > 0);
+        self.user_count -= 1;
+        if (self.user_count > 0) return;
+        self.arena.deinit();
+        self.gpa.destroy(self.arena);
+        self.gpa.destroy(self);
+    }
+};
+
+/// What a plan rests on: the definitions of tables, functions and policies, and the settings, which
+/// say what a name stands for and who asks.
+const PlanBasis = struct {
+    version: SchemaVersion,
+    path_key: u64,
+    revision: u64,
+
+    fn isSame(self: *const PlanBasis, other: *const PlanBasis) bool {
+        return self.version.isSame(other.version) and self.path_key == other.path_key and
+            self.revision == other.revision;
+    }
+};
+
+/// A statement that runs more than once, with other values for its parameters each time. It is
+/// planned again when somebody has changed what its plan rests on.
 pub const PreparedStatement = struct {
     db: *Database,
     allocator: Allocator,
-    /// Template arena: owns the original cached plan (read-only after prepare).
-    /// Never modified during execution. Only freed when PreparedStatement closes.
-    template_arena: *AstArena,
-    /// Cached optimized logical plan.
-    plan: LogicalPlan,
-    /// Parameter count (number of ? placeholders).
-    param_count: usize,
-    access: Database.Access,
-    text: []const u8,
-    /// Whether `plan` runs it. Others, such as CREATE VIEW, run from their text.
-    has_plan: bool,
+    shared: *SharedPlan,
+    /// Of the first parameters, see `Database.prepareFor`.
+    types: []const cast.Target,
     /// Bound parameter values (indexed by position).
     bound_params: []?Value,
     /// Track which parameters have been bound (for validation).
@@ -759,16 +790,26 @@ pub const PreparedStatement = struct {
 
     /// Bind a parameter at the given index (0-based).
     pub fn bind(self: *PreparedStatement, index: usize, value: Value) !void {
-        if (index >= self.param_count) {
-            return error.InvalidParameterIndex;
-        }
-        // Free previous value if any
-        if (self.bound_params[index]) |prev| {
-            prev.free(self.allocator);
-        }
-        // Duplicate the value to ensure PreparedStatement owns it
-        self.bound_params[index] = try value.dupe(self.allocator);
+        if (index >= self.bound_params.len) return error.InvalidParameterIndex;
+        // The caller can free its own.
+        const own = try value.dupe(self.allocator);
+        if (self.bound_params[index]) |prev| prev.free(self.allocator);
+        self.bound_params[index] = own;
         self.bound_flags[index] = true;
+    }
+
+    /// Forgets the values, which can be long. The next execution needs new ones.
+    pub fn unbind(self: *PreparedStatement) void {
+        for (self.bound_params) |*maybe_value| {
+            if (maybe_value.*) |value| value.free(self.allocator);
+            maybe_value.* = null;
+        }
+        @memset(self.bound_flags, false);
+    }
+
+    /// How many bytes the plan has, which open rows can share.
+    pub fn memory(self: *const PreparedStatement) usize {
+        return self.shared.arena.memory();
     }
 
     /// Execute the prepared statement with currently bound parameters.
@@ -779,46 +820,91 @@ pub const PreparedStatement = struct {
         return self.executeUnlocked();
     }
 
-    /// Unlocked implementation of execute, for callers that hold exec_mutex.
-    fn executeUnlocked(self: *PreparedStatement) !QueryResult {
-        if (self.db.isTransactionFailed()) return error.TransactionError;
-        for (self.bound_flags) |is_bound| if (!is_bound) return error.UnboundParameter;
-        if (!self.has_plan) return self.db.execWith(self.text, self.bound_params);
-
-        // Create a fresh execution arena for this execution.
-        // This arena is used for parameter substitution (creating new AST nodes)
-        // and is passed to the executor, which will free it (even on error).
-        const execution_arena = try self.allocator.create(AstArena);
-        execution_arena.* = AstArena.init(self.allocator);
-
-        // Execute with both arenas:
-        // - template_arena: read-only, contains cached plan
-        // - execution_arena: writable, used for parameter substitution and temporary data
-        // NOTE: Ownership of execution_arena is transferred to executePlanWithParams.
-        // It will be freed by the executor (in executeInsert/Update/Delete/Select/etc) even on
-        // error.
-        return self.db.executePlanWithParams(
-            execution_arena,
-            self.text,
-            self.plan,
-            self.access,
-            self.bound_params,
-        );
+    /// As `execute`. Null, and nothing has happened, if the statement would have to be planned
+    /// again: whoever has told somebody what its columns are wants to look at them before.
+    pub fn executeIfCurrent(self: *PreparedStatement) !?QueryResult {
+        self.db.exec_mutex.lockUncancelable(self.db.io);
+        defer self.db.exec_mutex.unlock(self.db.io);
+        try self.check();
+        return if (self.shared.has_plan) self.run(.never) else null;
     }
 
-    /// Close the prepared statement and free all resources.
-    pub fn close(self: *PreparedStatement) void {
-        // Free bound parameters
-        for (self.bound_params) |maybe_value| {
-            if (maybe_value) |v| {
-                v.free(self.allocator);
-            }
+    /// Unlocked implementation of execute, for callers that hold exec_mutex.
+    fn executeUnlocked(self: *PreparedStatement) !QueryResult {
+        try self.check();
+        if (!self.shared.has_plan) return self.db.execWith(self.shared.text, self.bound_params);
+        // The second time, the plan is new, and has the access that it needs.
+        return try self.run(.once) orelse (try self.run(.always)).?;
+    }
+
+    fn check(self: *const PreparedStatement) !void {
+        if (self.db.isTransactionFailed()) return error.TransactionError;
+        for (self.bound_flags) |is_bound| if (!is_bound) return error.UnboundParameter;
+    }
+
+    const Replans = enum { never, once, always };
+
+    /// Null, and nothing has happened, if the statement has to be planned again and must not be, or
+    /// if its new plan needs more than the old one has asked for.
+    fn run(self: *PreparedStatement, replans: Replans) EngineError!?QueryResult {
+        const db = self.db;
+        var scope = db.enter(self.shared.text);
+        defer db.leave(&scope);
+        db.startStatement(&scope, self.shared.access) catch |err|
+            return db.notStarted(err, self.shared.command);
+        db.setStatementContext();
+        const is_current = self.shared.basis.isSame(&db.planBasis());
+        if (is_current) return try db.finishStatement(&scope, self.runPlan());
+        if (replans != .never) {
+            self.planAgain(&scope) catch |err| return try db.finishStatement(&scope, err);
+            const needs_more = self.shared.access == .write and scope.access != .write;
+            if (!needs_more) return try db.finishStatement(&scope, self.runPlan());
+            assert(replans == .once);
         }
+        db.giveUp(&scope);
+        return null;
+    }
+
+    fn planAgain(self: *PreparedStatement, scope: *Database.Scope) EngineError!void {
+        const shared = try self.db.planShared(self.shared.gpa, self.shared.text, self.types);
+        assert(shared.param_count == self.bound_params.len); // The text is the same.
+        self.shared.release();
+        self.shared = shared;
+        scope.text = shared.text;
+        self.db.statement = shared.text;
+    }
+
+    /// The executor frees the arena in any case.
+    fn runPlan(self: *PreparedStatement) EngineError!QueryResult {
+        const arena = try self.allocator.create(AstArena);
+        arena.* = .init(self.allocator);
+        const bound = self.boundPlan(arena) catch |err| {
+            arena.deinit();
+            self.allocator.destroy(arena);
+            return err;
+        };
+        return self.db.executePlan(arena, bound);
+    }
+
+    /// The plan with the values. It stays as it is for the next execution.
+    fn boundPlan(self: *PreparedStatement, arena: *AstArena) EngineError!LogicalPlan {
+        try arena.borrow(SharedPlan, self.shared);
+        self.shared.user_count += 1;
+        var bound: Database.BoundParameters = .{ .arena = arena, .params = self.bound_params };
+        const gpa = arena.allocator();
+        return rewrite.map(gpa, &bound, LogicalPlan, self.shared.logical) catch |err| switch (err) {
+            error.OutOfMemory => EngineError.OutOfMemory,
+            else => EngineError.ExecutionError,
+        };
+    }
+
+    /// Close the prepared statement and free all resources. The rows of a query stay.
+    pub fn close(self: *PreparedStatement) void {
+        for (self.bound_params) |maybe_value| if (maybe_value) |value| value.free(self.allocator);
         self.allocator.free(self.bound_params);
         self.allocator.free(self.bound_flags);
-        // Free the template arena (execution arenas are freed by executor)
-        self.template_arena.deinit();
-        self.allocator.destroy(self.template_arena);
+        self.allocator.free(self.types);
+        self.shared.release();
     }
 };
 
@@ -1505,6 +1591,7 @@ pub const Database = struct {
     /// What functions have told the user since the last statement began.
     notices: Notices,
     deadline: ?interrupt.Deadline = null,
+    time_limits: interrupt.Limits = .{},
     /// How many views are being read, each in the query of the one before.
     view_depth: u8 = 0,
     /// Whether `resolveViewAsTable` has given up because of `view_depth`.
@@ -1846,19 +1933,46 @@ pub const Database = struct {
         var scope = self.enter(sql);
         defer self.leave(&scope);
         try self.startStatement(&scope, .read);
-        // The statement owns it.
-        const arena = try allocator.create(AstArena);
-        errdefer allocator.destroy(arena);
-        arena.* = .init(allocator);
+        const shared = try self.planShared(allocator, sql, types);
+        errdefer shared.release();
+        const own_types = try allocator.dupe(cast.Target, types);
+        errdefer allocator.free(own_types);
+        const bound_params = try allocator.alloc(?Value, shared.param_count);
+        errdefer allocator.free(bound_params);
+        @memset(bound_params, null);
+        const bound_flags = try allocator.alloc(bool, shared.param_count);
+        @memset(bound_flags, false);
+        return .{
+            .db = self,
+            .allocator = allocator,
+            .shared = shared,
+            .types = own_types,
+            .bound_params = bound_params,
+            .bound_flags = bound_flags,
+        };
+    }
+
+    /// Plans a prepared statement. The statement that runs now has its pages.
+    fn planShared(
+        self: *Database,
+        gpa: Allocator,
+        sql: []const u8,
+        types: []const cast.Target,
+    ) EngineError!*SharedPlan {
+        const arena = try gpa.create(AstArena);
+        errdefer gpa.destroy(arena);
+        arena.* = .init(gpa);
         errdefer arena.deinit();
 
-        var parser = Parser.init(allocator, sql, arena) catch return EngineError.OutOfMemory;
+        // What it stands on is what it finds, also if that is something else by the end.
+        const basis = self.planBasis();
+        const text = try arena.allocator().dupe(u8, sql);
+        var parser = Parser.init(gpa, text, arena) catch return EngineError.OutOfMemory;
         defer parser.deinit();
         try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
         const plan = try self.planOf(arena, stmt, types, .all);
-
         const has_plan = switch (plan.plan_type) {
             .select_query, .insert, .update, .delete, .merge, .call => true,
             else => false,
@@ -1868,27 +1982,26 @@ pub const Database = struct {
             const message = "a statement of this kind takes no parameters";
             return self.fail(EngineError.UnboundParameter, "", message, .{});
         }
-
-        // Allocate parameter storage
-        const bound_params = try allocator.alloc(?Value, param_count);
-        errdefer allocator.free(bound_params);
-        @memset(bound_params, null);
-
-        const bound_flags = try allocator.alloc(bool, param_count);
-        errdefer allocator.free(bound_flags);
-        @memset(bound_flags, false);
-
-        return PreparedStatement{
+        const shared = try gpa.create(SharedPlan);
+        shared.* = .{
+            .gpa = gpa,
+            .arena = arena,
+            .text = text,
+            .logical = plan,
             .access = if (plan.needsWriting()) .write else self.accessOf(&stmt),
-            .db = self,
-            .allocator = allocator,
-            .template_arena = arena,
-            .plan = plan,
+            .command = stmt.command(),
             .param_count = param_count,
-            .text = try arena.allocator().dupe(u8, sql),
             .has_plan = has_plan,
-            .bound_params = bound_params,
-            .bound_flags = bound_flags,
+            .basis = basis,
+        };
+        return shared;
+    }
+
+    fn planBasis(self: *const Database) PlanBasis {
+        return .{
+            .version = self.pages.schemaVersion(),
+            .path_key = self.pathKey(),
+            .revision = self.config.revision,
         };
     }
 
@@ -2100,39 +2213,6 @@ pub const Database = struct {
         return if (self.current_txn) |txn| txn.is_failed else false;
     }
 
-    /// Execute a plan with bound parameters (used by PreparedStatement).
-    fn executePlanWithParams(
-        self: *Database,
-        execution_arena: *AstArena,
-        text: []const u8,
-        plan: LogicalPlan,
-        access: Access,
-        params: []const ?Value,
-    ) EngineError!QueryResult {
-        // The plan stays as it is for the next execution.
-        var bound: BoundParameters = .{ .arena = execution_arena, .params = params };
-        const alloc = execution_arena.allocator();
-        const substituted_plan = rewrite.map(alloc, &bound, LogicalPlan, plan) catch |err| {
-            // If substitution fails, free the execution_arena (executor hasn't taken ownership yet)
-            execution_arena.deinit();
-            self.allocator.destroy(execution_arena);
-            return if (err == error.OutOfMemory)
-                EngineError.OutOfMemory
-            else
-                EngineError.ExecutionError;
-        };
-        var scope = self.enter(text);
-        defer self.leave(&scope);
-        self.startStatement(&scope, access) catch |err| {
-            execution_arena.deinit();
-            self.allocator.destroy(execution_arena);
-            return err;
-        };
-        self.setStatementContext();
-        // Pass execution_arena to executor — it will be freed in executor's defer block
-        return self.finishStatement(&scope, self.executePlan(execution_arena, substituted_plan));
-    }
-
     fn bindAll(
         arena: *AstArena,
         stmt: ast_mod.Stmt,
@@ -2161,7 +2241,9 @@ pub const Database = struct {
             if (from.* != .bind_parameter) return rewrite.children(alloc, self, from);
             const index = from.bind_parameter;
             if (index >= self.params.len) return error.InvalidParameterIndex;
-            const value = self.params[index] orelse return error.UnboundParameter;
+            const given = self.params[index] orelse return error.UnboundParameter;
+            // The rows need it, also when the statement has been given another one.
+            const value = try given.dupe(alloc);
             // The text of a parameter has no type, as one that stands in the statement.
             if (value == .text) {
                 return self.arena.create(ast_mod.Expr, .{ .string_literal = value.text });
@@ -2214,6 +2296,36 @@ pub const Database = struct {
         self.current_txn = txn;
         self.config.begin();
         self.setTransactionTime();
+    }
+
+    /// Begins the transaction of the statements that a client sends together. It has not asked for
+    /// one, so `pg_stat_statements` does not count a BEGIN.
+    pub fn beginUnasked(self: *Database) EngineError!void {
+        return self.runUnasked("BEGIN", beginPlain);
+    }
+
+    /// Commits what `beginUnasked` has begun.
+    pub fn commitUnasked(self: *Database) EngineError!void {
+        return self.runUnasked("COMMIT", commitTransaction);
+    }
+
+    fn beginPlain(self: *Database) EngineError!void {
+        return self.beginAs(&.{});
+    }
+
+    fn runUnasked(
+        self: *Database,
+        text: []const u8,
+        comptime work: fn (*Database) EngineError!void,
+    ) EngineError!void {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter(text);
+        defer self.leave(&scope);
+        errdefer self.endStatement(true);
+        try self.startStatement(&scope, .none);
+        work(self) catch |err| return self.causeOf(err);
+        self.endStatement(false);
     }
 
     /// BEGIN, with what it says about the transaction. The settings have the rest.
@@ -3178,10 +3290,10 @@ pub const Database = struct {
         self.advisory_locks.giveBackTo(self.io, 0);
     }
 
-    fn notStarted(self: *Database, err: EngineError, stmt: *const ast_mod.Stmt) EngineError {
+    fn notStarted(self: *Database, err: EngineError, command: []const u8) EngineError {
         if (err != error.ReadOnlyTransaction) return err;
         const text = "cannot execute {s} in a read-only transaction";
-        return self.failAs("25006", err, "", text, .{stmt.command()});
+        return self.failAs("25006", err, "", text, .{command});
     }
 
     /// Gives a statement its pages, before it looks at the schema.
@@ -3369,6 +3481,12 @@ pub const Database = struct {
         if (!self.pages.is_writing) return; // The transaction has failed as a whole.
         self.takeBackTo(number) catch return;
         self.endSavepoint(number);
+    }
+
+    /// The statement does not run after all.
+    fn giveUp(self: *Database, scope: *const Scope) void {
+        self.takeBack(scope);
+        if (scope.outer_statement == null) self.endStatement(true);
     }
 
     /// The rows of a result are read when the caller asks for them. They come from the pages that
@@ -5085,7 +5203,9 @@ pub const Database = struct {
         rows.reader = self.rowReader();
         errdefer rows.arena.deinit();
         const arena = rows.arena.allocator();
-        rows.source = try index_only.sourceOf(self, arena, scan, table, search.index, ops);
+        const index = search.index;
+        rows.source =
+            try index_only.sourceOfColumns(self, arena, scan, table, index, ops, needed);
         ops.index_scan = rows;
         return rows.iterator();
     }
@@ -7899,7 +8019,7 @@ pub const Database = struct {
         const stmt = try arena.create(ast_mod.Stmt, try self.parseText(&parser));
         // The client should not send all data for nothing.
         if (stmt.copy.direction == .from) {
-            self.checkNotReadOnly() catch |err| return self.notStarted(err, stmt);
+            self.checkNotReadOnly() catch |err| return self.notStarted(err, stmt.command());
         }
         const query = try copy_mod.queryOf(self, arena.allocator(), &stmt.copy);
         const columns = try self.checkCopyQuery(arena, query);
@@ -9118,7 +9238,7 @@ pub const Database = struct {
         const accessed = if (execution) |*own| own.accessTo(&stmt) else &stmt;
         if (!scope.is_started) {
             self.startStatement(scope, access orelse self.accessOf(accessed)) catch |err|
-                return self.notStarted(err, accessed);
+                return self.notStarted(err, accessed.command());
         }
         scope.is_started = true;
         if (scope.access != .none) {

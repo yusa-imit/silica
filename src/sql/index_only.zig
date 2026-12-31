@@ -27,26 +27,31 @@ pub fn sourceOf(
     index: *const IndexInfo,
     ops: *const engine.OperatorChain,
 ) EngineError!?Source {
-    if (scan.command != null or scan.shows_hidden or ops.locking_clauses.len > 0) return null;
-    const needed = try neededOf(db, arena, scan, table, ops);
-    const source = try Source.of(arena, db.pages, table, index, needed) orelse return null;
-    return if (source.isFor(db.rowReader())) source else null;
+    const has_policies = try db.hasPolicies(scan); // They can read other columns too.
+    const names = if (has_policies) null else ops.needed;
+    const needed = if (names) |own| try own.ofTable(arena, table, scan.name()) else null;
+    return sourceOfColumns(db, arena, scan, table, index, ops, needed);
 }
 
-/// For each column of the table, whether the query can read it.
-fn neededOf(
+/// As `sourceOf`. `needed` says for each column of the table whether the query can read it, and is
+/// null if it can read all.
+pub fn sourceOfColumns(
     db: *Database,
     arena: Allocator,
     scan: Scan,
     table: *const TableInfo,
+    index: *const IndexInfo,
     ops: *const engine.OperatorChain,
-) EngineError![]const bool {
-    if (ops.needed) |needed| if (!try db.hasPolicies(scan)) {
-        if (try needed.ofTable(arena, table, scan.name())) |columns| return columns;
+    needed: ?[]const bool,
+) EngineError!?Source {
+    if (scan.command != null or scan.shows_hidden or ops.locking_clauses.len > 0) return null;
+    const columns = needed orelse all: {
+        const all = try arena.alloc(bool, table.columns.len);
+        @memset(all, true);
+        break :all all;
     };
-    const all = try arena.alloc(bool, table.columns.len);
-    @memset(all, true);
-    return all;
+    const source = try Source.of(arena, db.pages, table, index, columns) orelse return null;
+    return if (source.isFor(db.rowReader())) source else null;
 }
 
 pub const Whole = struct { index: *const IndexInfo, source: Source };

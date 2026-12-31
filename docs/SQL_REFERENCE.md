@@ -4430,7 +4430,8 @@ These work as they are: `==`, `typeof(x)`, `?` for a parameter, `BLOB`, `X'41'`,
    as in `lower(a.name) = lower(b.name)`, but not by a function that is VOLATILE, which is what `CREATE FUNCTION`
    makes without IMMUTABLE or STABLE. A join without such an `=` compares every pair of rows. The same holds for
    `UPDATE ... FROM`, `DELETE ... USING` and MERGE.
-3. A prepared statement of the library is parsed and planned once. The server and EXECUTE do that each time.
+3. A statement that a program prepares, with the library or with a driver, is parsed and planned once, until its tables
+   change. EXECUTE does that each time.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
 5. [EXPLAIN](#explain) shows which index a statement uses, and `EXPLAIN ANALYZE` where its time goes.
 
