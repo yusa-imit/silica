@@ -79,8 +79,6 @@ const no_such_type = "42704";
 const no_such_schema = "3F000";
 const too_complex = "54001";
 
-/// The schema of all tables, functions and types that somebody has made. There is no other.
-const public_schema = schema_mod.public;
 /// The schema of the types and functions that are there from the start.
 const own_schema = schema_mod.own;
 
@@ -2093,16 +2091,6 @@ pub const Parser = struct {
             };
         }
         return .{ .method = method, .percent = percent, .seed = seed };
-    }
-
-    fn peekIsClauseKeyword(self: *const Parser) bool {
-        const t = self.peek().type;
-        return t == .kw_where or t == .kw_order or t == .kw_group or
-            t == .kw_having or t == .kw_limit or t == .kw_join or
-            t == .kw_inner or t == .kw_left or t == .kw_right or
-            t == .kw_full or t == .kw_cross or t == .kw_natural or
-            t == .kw_lateral or t == .kw_on or t == .kw_set or
-            t == .kw_tablesample;
     }
 
     fn peekIsJoinKeyword(self: *const Parser) bool {
@@ -4546,21 +4534,6 @@ pub const Parser = struct {
         return self.matchWords(&.{ "owner", "to" });
     }
 
-    /// From one parenthesis to the one that closes it.
-    fn skipParentheses(self: *Parser) Error!void {
-        _ = try self.expect(.left_paren);
-        var depth: usize = 1;
-        while (depth > 0) switch (self.advance().type) {
-            .left_paren => depth += 1,
-            .right_paren => depth -= 1,
-            .eof => {
-                try self.addError(self.peek(), "a parenthesis is not closed");
-                return error.ParseFailed;
-            },
-            else => {},
-        };
-    }
-
     fn parseComment(self: *Parser) Error!ast.Stmt {
         const kinds = std.enums.values(ast.CommentStmt.Kind);
         _ = try self.expect(.kw_on);
@@ -5935,15 +5908,6 @@ pub const Parser = struct {
         }
         _ = try self.expect(.right_paren);
         return list.items;
-    }
-
-    fn parseStringLiteral(self: *Parser) Error![]const u8 {
-        const t = self.advance();
-        if (t.type != .string_literal) {
-            try self.addError(t, "expected string literal");
-            return error.ParseFailed;
-        }
-        return self.lexeme(t);
     }
 
     // ── CREATE TRIGGER / DROP TRIGGER ──────────────────

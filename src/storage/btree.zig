@@ -644,14 +644,6 @@ pub const BTree = struct {
         return .{ .underflow = underflow };
     }
 
-    /// Information about which child was found during internal node traversal.
-    const ChildInfo = struct {
-        child_page_id: u32,
-        /// Index into the internal node's children (0..cell_count for left children, cell_count for
-        /// right_child)
-        child_index: u16,
-    };
-
     /// Check if a leaf node is underflowing (less than 1/4 of usable space is used).
     /// Root leaves never underflow (nothing to merge with at root level).
     fn isLeafUnderflow(data: []const u8, page_size: u32, cell_count: u16) bool {
@@ -1666,23 +1658,6 @@ fn leafSearchPosition(
     }
 
     return .{ .index = low, .found = false };
-}
-
-/// Find a key's value in a leaf page. Returns owned copy or null.
-fn findInLeaf(
-    allocator: std.mem.Allocator,
-    data: []const u8,
-    page_size: u32,
-    cell_count: u16,
-    key: []const u8,
-) !?[]u8 {
-    const pos = leafSearchPosition(data, page_size, cell_count, key);
-    if (!pos.found) return null;
-
-    const cell = readLeafCell(data, page_size, pos.index);
-    const result = try allocator.alloc(u8, cell.value.len);
-    @memcpy(result, cell.value);
-    return result;
 }
 
 /// Like findInLeaf but decodes overflow values. Returns the actual user value.

@@ -165,6 +165,7 @@ pub const Work = struct {
         count, count, pair,   pair, read, count, move, push, take, take,
         read,  move,  define, load,
     };
+    /// `synod_failures` starts so many of them.
     pub const clients_count = tasks.len;
 
     pub fn init(cluster: *Cluster) Work {

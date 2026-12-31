@@ -73,7 +73,7 @@ pub const Estimate = struct {
         result.table_rows = first.table_rows;
         if (result.width == 0) result.width = first.width;
         switch (node.kind) {
-            .nested_loop, .hash_join, .merge_join => result.join(node),
+            .nested_loop, .hash_join => result.join(node),
             .append, .merge_append, .recursive_union, .bitmap_or, .bitmap_and => {
                 for (children) |child| {
                     result.rows += estimateOf(&child).rows;

@@ -150,18 +150,6 @@ fn countDigits(text: []const u8, base: u8) usize {
     return text.len;
 }
 
-/// The string literal that stands for `text`, the reverse of `unquoteString`.
-/// The caller owns the result.
-pub fn quoteString(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
-    const quotes = std.mem.countScalar(u8, text, '\'');
-    const literal = try gpa.alloc(u8, text.len + quotes + 2);
-    literal[0] = '\'';
-    literal[literal.len - 1] = '\'';
-    const replaced = std.mem.replace(u8, text, "'", "''", literal[1 .. literal.len - 1]);
-    assert(replaced == quotes);
-    return literal;
-}
-
 /// Whether PostgreSQL reads a name without quotes as it is.
 pub fn isPlainName(name: []const u8) bool {
     if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
@@ -1630,7 +1618,6 @@ test "a string literal and its text" {
     for (cases) |case| {
         const literal, const text = case;
         try std.testing.expectEqualStrings(text, try unquoteString(arena.allocator(), literal));
-        try std.testing.expectEqualStrings(literal, try quoteString(arena.allocator(), text));
     }
 }
 

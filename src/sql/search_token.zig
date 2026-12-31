@@ -133,10 +133,6 @@ pub const Tokens = struct {
         return if (at < self.text.len) self.text[at] else 0;
     }
 
-    fn isAsciiWordAt(self: *const Tokens, at: usize) bool {
-        return std.ascii.isAlphanumeric(self.byteAt(at));
-    }
-
     fn digitsEnd(self: *const Tokens, start: usize) usize {
         var at = start;
         while (std.ascii.isDigit(self.byteAt(at))) at += 1;

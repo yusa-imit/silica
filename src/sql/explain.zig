@@ -49,7 +49,6 @@ pub const Kind = enum {
     result,
     nested_loop,
     hash_join,
-    merge_join,
     sort,
     incremental_sort,
     aggregate,
@@ -67,7 +66,7 @@ pub const Kind = enum {
     modify_table,
 
     pub fn isJoin(self: Kind) bool {
-        return self == .nested_loop or self == .hash_join or self == .merge_join;
+        return self == .nested_loop or self == .hash_join;
     }
 };
 

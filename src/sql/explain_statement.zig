@@ -237,18 +237,15 @@ const Tree = struct {
         report.indent += 1;
         const kind = self.kindOf(node);
         switch (kind) {
-            .hash_join, .merge_join, .nested_loop => {
+            .hash_join, .nested_loop => {
                 const words: []const u8 = switch (self.joinTypeOf(node)) {
                     .left => " Left Join",
                     .right => " Right Join",
                     .full => " Full Join",
                     .inner, .cross => if (kind == .nested_loop) "" else " Join",
                 };
-                try out.print("{s}{s}", .{ switch (kind) {
-                    .hash_join => "Hash",
-                    .merge_join => "Merge",
-                    else => "Nested Loop",
-                }, words });
+                const method = if (kind == .hash_join) "Hash" else "Nested Loop";
+                try out.print("{s}{s}", .{ method, words });
             },
             .hash_aggregate => try out.writeAll("HashAggregate"),
             .grouping_sets => try out.writeAll(strategyOf(node).name),
@@ -534,7 +531,6 @@ fn nameOf(kind: explain.Kind) []const u8 {
         .result => "Result",
         .nested_loop => "Nested Loop",
         .hash_join => "Hash Join",
-        .merge_join => "Merge Join",
         .sort => "Sort",
         .incremental_sort => "Incremental Sort",
         .aggregate, .hash_aggregate, .grouping_sets => "Aggregate",

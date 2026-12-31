@@ -2156,37 +2156,6 @@ pub const Catalog = struct {
         return false;
     }
 
-    /// List all view names. Caller must free each name and the returned slice.
-    pub fn listViews(self: *Catalog, allocator: Allocator) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
-
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            // Only include view entries (key starts with VIEW_KEY_PREFIX)
-            if (entry.key.len > VIEW_KEY_PREFIX.len and
-                std.mem.eql(u8, entry.key[0..VIEW_KEY_PREFIX.len], VIEW_KEY_PREFIX))
-            {
-                const view_name = entry.key[VIEW_KEY_PREFIX.len..];
-                const name_copy = try allocator.dupe(u8, view_name);
-                errdefer allocator.free(name_copy);
-                try names.append(allocator, name_copy);
-            }
-        }
-
-        return names.toOwnedSlice(allocator);
-    }
-
     // ── ENUM Types ─────────────────────────
 
     pub fn createEnumType(self: *Catalog, name: []const u8, values: []const []const u8) !void {
@@ -2260,37 +2229,6 @@ pub const Catalog = struct {
         defer self.allocator.free(entry.key);
         defer self.allocator.free(entry.value);
         return std.mem.startsWith(u8, entry.key, prefix);
-    }
-
-    pub fn listEnumTypes(self: *Catalog, allocator: Allocator) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
-
-        const TYPE_KEY_PREFIX = "type:";
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            // Only include type entries (key starts with TYPE_KEY_PREFIX)
-            if (entry.key.len > TYPE_KEY_PREFIX.len and
-                std.mem.eql(u8, entry.key[0..TYPE_KEY_PREFIX.len], TYPE_KEY_PREFIX))
-            {
-                const type_name = entry.key[TYPE_KEY_PREFIX.len..];
-                const name_copy = try allocator.dupe(u8, type_name);
-                errdefer allocator.free(name_copy);
-                try names.append(allocator, name_copy);
-            }
-        }
-
-        return names.toOwnedSlice(allocator);
     }
 
     pub fn storeDomain(self: *Catalog, domain: *const Domain) !void {
@@ -3077,37 +3015,6 @@ pub const Catalog = struct {
         try self.putRole(&changed);
     }
 
-    /// List all role names. Caller must free each name and the returned slice.
-    pub fn listRoles(self: *Catalog, allocator: Allocator) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |n| allocator.free(n);
-            names.deinit(allocator);
-        }
-
-        const role_prefix = "role:";
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            if (entry.key.len > role_prefix.len and
-                std.mem.eql(u8, entry.key[0..role_prefix.len], role_prefix))
-            {
-                const role_name = entry.key[role_prefix.len..];
-                const name_copy = try allocator.dupe(u8, role_name);
-                errdefer allocator.free(name_copy);
-                try names.append(allocator, name_copy);
-            }
-        }
-
-        return names.toOwnedSlice(allocator);
-    }
-
     // ── ROLE MEMBERSHIP ───────────────────────
 
     /// Create a catalog key for a role membership entry.
@@ -3176,99 +3083,6 @@ pub const Catalog = struct {
             try self.tree.delete(key);
         }
         // Silently succeed if membership doesn't exist (PostgreSQL behavior)
-    }
-
-    /// Check if a role membership exists.
-    pub fn hasRoleMembership(self: *Catalog, role: []const u8, member: []const u8) !bool {
-        const key = try self.makeRoleMemberKey(role, member);
-        defer self.allocator.free(key);
-
-        const value = try self.readKey(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
-    }
-
-    /// Get all members of a role. Caller must free each name and the returned slice.
-    pub fn getRoleMembers(self: *Catalog, allocator: Allocator, role: []const u8) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var members = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (members.items) |m| allocator.free(m);
-            members.deinit(allocator);
-        }
-
-        // Build prefix: "rolemember:{role}:"
-        const prefix_len = 11 + role.len + 1;
-        const prefix = try allocator.alloc(u8, prefix_len);
-        defer allocator.free(prefix);
-        var offset: usize = 0;
-        @memcpy(prefix[offset..][0..11], "rolemember:");
-        offset += 11;
-        @memcpy(prefix[offset..][0..role.len], role);
-        offset += role.len;
-        prefix[offset] = ':';
-
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            if (entry.key.len > prefix.len and
-                std.mem.eql(u8, entry.key[0..prefix.len], prefix))
-            {
-                const member_name = entry.key[prefix.len..];
-                const name_copy = try allocator.dupe(u8, member_name);
-                errdefer allocator.free(name_copy);
-                try members.append(allocator, name_copy);
-            }
-        }
-
-        return members.toOwnedSlice(allocator);
-    }
-
-    /// Get all roles that a member belongs to. Caller must free each name and the returned slice.
-    pub fn getMemberRoles(self: *Catalog, allocator: Allocator, member: []const u8) ![][]const u8 {
-        var cursor = Cursor.init(allocator, &self.tree);
-        defer cursor.deinit();
-
-        try cursor.seekFirst();
-
-        var roles = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (roles.items) |r| allocator.free(r);
-            roles.deinit(allocator);
-        }
-
-        const rolemember_prefix = "rolemember:";
-        while (try cursor.next()) |entry| {
-            defer allocator.free(entry.value);
-            defer allocator.free(entry.key);
-
-            if (entry.key.len > rolemember_prefix.len and
-                std.mem.eql(u8, entry.key[0..rolemember_prefix.len], rolemember_prefix))
-            {
-                // Parse key: "rolemember:{role}:{member}"
-                const after_prefix = entry.key[rolemember_prefix.len..];
-                if (std.mem.findScalar(u8, after_prefix, ':')) |colon_idx| {
-                    const role_name = after_prefix[0..colon_idx];
-                    const member_name = after_prefix[colon_idx + 1 ..];
-
-                    if (std.mem.eql(u8, member_name, member)) {
-                        const role_copy = try allocator.dupe(u8, role_name);
-                        errdefer allocator.free(role_copy);
-                        try roles.append(allocator, role_copy);
-                    }
-                }
-            }
-        }
-
-        return roles.toOwnedSlice(allocator);
     }
 
     // ── Privileges ──
@@ -4011,6 +3825,19 @@ const TestCatalog = struct {
         self.file.deinit();
         allocator.destroy(self.file);
     }
+
+    /// The names of the entries of a kind, in the order of their keys.
+    fn expectNames(
+        self: *TestCatalog,
+        kind: Catalog.EntryKind,
+        expected: []const []const u8,
+    ) !void {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const entries = try self.catalog.listEntries(arena.allocator(), kind);
+        try std.testing.expectEqual(expected.len, entries.len);
+        for (expected, entries) |name, entry| try std.testing.expectEqualStrings(name, entry.name);
+    }
 };
 
 test "Catalog create and get table" {
@@ -4466,30 +4293,22 @@ test "Catalog getView not found" {
     try std.testing.expectError(CatalogError.ViewNotFound, tc.catalog.getView("ghost"));
 }
 
-test "Catalog listViews" {
+test "the catalog lists its views" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // No views initially
-    const empty = try tc.catalog.listViews(allocator);
-    defer allocator.free(empty);
-    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try tc.expectNames(.view, &.{});
 
     // Create views
     try tc.catalog.createView("alpha_view", "SELECT 1", false, false, &.{}, .{});
     try tc.catalog.createView("beta_view", "SELECT 2", false, false, &.{}, .{});
 
-    const views = try tc.catalog.listViews(allocator);
-    defer {
-        for (views) |v| allocator.free(v);
-        allocator.free(views);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), views.len);
+    try tc.expectNames(.view, &.{ "alpha_view", "beta_view" });
 }
 
-test "Catalog listViews does not include tables" {
+test "the list of the views has no tables, and the other way round" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
@@ -4499,14 +4318,7 @@ test "Catalog listViews does not include tables" {
     }, &.{}, 0);
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, .{});
 
-    const views = try tc.catalog.listViews(allocator);
-    defer {
-        for (views) |v| allocator.free(v);
-        allocator.free(views);
-    }
-
-    try std.testing.expectEqual(@as(usize, 1), views.len);
-    try std.testing.expectEqualStrings("v1", views[0]);
+    try tc.expectNames(.view, &.{"v1"});
 
     // Tables list should not include views
     const tables = try tc.catalog.listTables(allocator);
@@ -4604,15 +4416,13 @@ test "Catalog enumTypeExists" {
     try std.testing.expect(try tc.catalog.enumTypeExists("mood"));
 }
 
-test "Catalog listEnumTypes" {
+test "the catalog lists its types" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // No types initially
-    const empty = try tc.catalog.listEnumTypes(allocator);
-    defer allocator.free(empty);
-    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try tc.expectNames(.type, &.{});
 
     // Create types
     const vals1 = [_][]const u8{"happy"};
@@ -4620,13 +4430,7 @@ test "Catalog listEnumTypes" {
     try tc.catalog.createEnumType("mood", &vals1);
     try tc.catalog.createEnumType("status", &vals2);
 
-    const types = try tc.catalog.listEnumTypes(allocator);
-    defer {
-        for (types) |t| allocator.free(t);
-        allocator.free(types);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), types.len);
+    try tc.expectNames(.type, &.{ "mood", "status" });
 }
 
 test "Catalog createEnumType name collision with table" {
@@ -4814,7 +4618,7 @@ test "Catalog getEnumType with corrupted data - truncated value data" {
     try std.testing.expectError(CatalogError.InvalidSchemaData, tc.catalog.getEnumType("corrupt3"));
 }
 
-test "Catalog listEnumTypes excludes tables and views" {
+test "the list of the types has no tables and no views" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
@@ -4834,20 +4638,8 @@ test "Catalog listEnumTypes excludes tables and views" {
     const values2 = [_][]const u8{ "x", "y" };
     try tc.catalog.createEnumType("enum2", &values2);
 
-    const types = try tc.catalog.listEnumTypes(allocator);
-    defer {
-        for (types) |t| allocator.free(t);
-        allocator.free(types);
-    }
-
-    // Should only list the 2 enum types, not table or view
-    try std.testing.expectEqual(@as(usize, 2), types.len);
-
-    // Check that returned names are enum types
-    const has_enum1 = std.mem.eql(u8, types[0], "enum1") or std.mem.eql(u8, types[1], "enum1");
-    const has_enum2 = std.mem.eql(u8, types[0], "enum2") or std.mem.eql(u8, types[1], "enum2");
-    try std.testing.expect(has_enum1);
-    try std.testing.expect(has_enum2);
+    // Only the types are there, not the table or the view.
+    try tc.expectNames(.type, &.{ "enum1", "enum2" });
 }
 
 // ── Function and Trigger Catalog Tests ──
@@ -5276,7 +5068,7 @@ test "Catalog alterRole — nonexistent role" {
     );
 }
 
-test "Catalog listRoles" {
+test "the catalog lists its roles" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
@@ -5290,27 +5082,7 @@ test "Catalog listRoles" {
     try tc.catalog.createRole(stmt2);
     try tc.catalog.createRole(stmt3);
 
-    // List roles
-    const names = try tc.catalog.listRoles(allocator);
-    defer {
-        for (names) |n| allocator.free(n);
-        allocator.free(names);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), names.len);
-
-    // Names should be present (order not guaranteed)
-    var found_user1 = false;
-    var found_user2 = false;
-    var found_admin = false;
-    for (names) |name| {
-        if (std.mem.eql(u8, name, "user1")) found_user1 = true;
-        if (std.mem.eql(u8, name, "user2")) found_user2 = true;
-        if (std.mem.eql(u8, name, "admin")) found_admin = true;
-    }
-    try std.testing.expect(found_user1);
-    try std.testing.expect(found_user2);
-    try std.testing.expect(found_admin);
+    try tc.expectNames(.role, &.{ "admin", "user1", "user2" });
 }
 
 test "Catalog getRole — nonexistent role" {
@@ -5345,8 +5117,7 @@ test "Catalog grantRole — basic membership" {
     try tc.catalog.grantRole("admin", "user1", false);
 
     // Verify membership exists
-    const has_membership = try tc.catalog.hasRoleMembership("admin", "user1");
-    try std.testing.expect(has_membership);
+    try tc.expectNames(.role_member, &.{"admin:user1"});
 }
 
 test "Catalog grantRole — with admin option" {
@@ -5371,8 +5142,7 @@ test "Catalog grantRole — with admin option" {
     // Grant with admin option
     try tc.catalog.grantRole("role1", "role2", true);
 
-    const has_membership = try tc.catalog.hasRoleMembership("role1", "role2");
-    try std.testing.expect(has_membership);
+    try tc.expectNames(.role_member, &.{"role1:role2"});
 }
 
 test "Catalog grantRole — role does not exist" {
@@ -5424,8 +5194,7 @@ test "Catalog revokeRole — existing membership" {
     try tc.catalog.revokeRole("admin", "user1");
 
     // Verify membership no longer exists
-    const has_membership = try tc.catalog.hasRoleMembership("admin", "user1");
-    try std.testing.expect(!has_membership);
+    try tc.expectNames(.role_member, &.{});
 }
 
 test "Catalog revokeRole — nonexistent membership (no error)" {
@@ -5451,120 +5220,6 @@ test "Catalog revokeRole — nonexistent membership (no error)" {
     try tc.catalog.revokeRole("role1", "role2");
 }
 
-test "Catalog getRoleMembers — multiple members" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const admin_stmt = ast.CreateRoleStmt{ .name = "admin", .or_replace = false, .options = .{} };
-    const user1_stmt = ast.CreateRoleStmt{ .name = "user1", .or_replace = false, .options = .{} };
-    const user2_stmt = ast.CreateRoleStmt{ .name = "user2", .or_replace = false, .options = .{} };
-    const user3_stmt = ast.CreateRoleStmt{ .name = "user3", .or_replace = false, .options = .{} };
-
-    try tc.catalog.createRole(admin_stmt);
-    try tc.catalog.createRole(user1_stmt);
-    try tc.catalog.createRole(user2_stmt);
-    try tc.catalog.createRole(user3_stmt);
-
-    // Grant admin to multiple users
-    try tc.catalog.grantRole("admin", "user1", false);
-    try tc.catalog.grantRole("admin", "user2", false);
-    try tc.catalog.grantRole("admin", "user3", false);
-
-    // Get members
-    const members = try tc.catalog.getRoleMembers(allocator, "admin");
-    defer {
-        for (members) |m| allocator.free(m);
-        allocator.free(members);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), members.len);
-
-    // Verify all members are present (order not guaranteed)
-    var found_user1 = false;
-    var found_user2 = false;
-    var found_user3 = false;
-    for (members) |m| {
-        if (std.mem.eql(u8, m, "user1")) found_user1 = true;
-        if (std.mem.eql(u8, m, "user2")) found_user2 = true;
-        if (std.mem.eql(u8, m, "user3")) found_user3 = true;
-    }
-    try std.testing.expect(found_user1);
-    try std.testing.expect(found_user2);
-    try std.testing.expect(found_user3);
-}
-
-test "Catalog getRoleMembers — no members" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const role_stmt = ast.CreateRoleStmt{ .name = "lonely", .or_replace = false, .options = .{} };
-    try tc.catalog.createRole(role_stmt);
-
-    const members = try tc.catalog.getRoleMembers(allocator, "lonely");
-    defer allocator.free(members);
-
-    try std.testing.expectEqual(@as(usize, 0), members.len);
-}
-
-test "Catalog getMemberRoles — multiple roles" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const admin_stmt = ast.CreateRoleStmt{ .name = "admin", .or_replace = false, .options = .{} };
-    const editor_stmt = ast.CreateRoleStmt{ .name = "editor", .or_replace = false, .options = .{} };
-    const viewer_stmt = ast.CreateRoleStmt{ .name = "viewer", .or_replace = false, .options = .{} };
-    const user_stmt = ast.CreateRoleStmt{ .name = "alice", .or_replace = false, .options = .{} };
-
-    try tc.catalog.createRole(admin_stmt);
-    try tc.catalog.createRole(editor_stmt);
-    try tc.catalog.createRole(viewer_stmt);
-    try tc.catalog.createRole(user_stmt);
-
-    // Grant multiple roles to alice
-    try tc.catalog.grantRole("admin", "alice", false);
-    try tc.catalog.grantRole("editor", "alice", false);
-    try tc.catalog.grantRole("viewer", "alice", false);
-
-    // Get roles
-    const roles = try tc.catalog.getMemberRoles(allocator, "alice");
-    defer {
-        for (roles) |r| allocator.free(r);
-        allocator.free(roles);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), roles.len);
-
-    // Verify all roles are present (order not guaranteed)
-    var found_admin = false;
-    var found_editor = false;
-    var found_viewer = false;
-    for (roles) |r| {
-        if (std.mem.eql(u8, r, "admin")) found_admin = true;
-        if (std.mem.eql(u8, r, "editor")) found_editor = true;
-        if (std.mem.eql(u8, r, "viewer")) found_viewer = true;
-    }
-    try std.testing.expect(found_admin);
-    try std.testing.expect(found_editor);
-    try std.testing.expect(found_viewer);
-}
-
-test "Catalog getMemberRoles — no roles" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const user_stmt = ast.CreateRoleStmt{ .name = "bob", .or_replace = false, .options = .{} };
-    try tc.catalog.createRole(user_stmt);
-
-    const roles = try tc.catalog.getMemberRoles(allocator, "bob");
-    defer allocator.free(roles);
-
-    try std.testing.expectEqual(@as(usize, 0), roles.len);
-}
-
 test "Catalog role membership — grant overwrite" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator);
@@ -5583,8 +5238,7 @@ test "Catalog role membership — grant overwrite" {
     try tc.catalog.grantRole("role1", "role2", true);
 
     // Verify membership still exists (only one entry)
-    const has_membership = try tc.catalog.hasRoleMembership("role1", "role2");
-    try std.testing.expect(has_membership);
+    try tc.expectNames(.role_member, &.{"role1:role2"});
 }
 
 test "the privileges of an object" {

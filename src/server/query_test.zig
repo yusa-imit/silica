@@ -16,7 +16,6 @@ test {
     _ = @import("options.zig");
     _ = @import("protocol_test.zig");
     _ = @import("server.zig");
-    _ = @import("session.zig");
     _ = @import("settings_file.zig");
     _ = @import("search_format.zig");
     _ = @import("statement.zig");
@@ -181,7 +180,7 @@ const TestClient = struct {
         errdefer session.close();
         return .{
             .session = session,
-            .conn = try .init(allocator, session, "user", "db"),
+            .conn = .{ .allocator = allocator, .db = session },
             .response = .init(allocator),
         };
     }

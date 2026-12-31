@@ -29,9 +29,6 @@ const place_mark = "\x00#";
 /// The column with the key of a row that UPDATE or DELETE changes.
 pub const row_key = "\x00row";
 
-/// 2 to the power of this many grouping sets are the most that CUBE can have, as in PostgreSQL.
-const cube_keys_max = 12;
-
 /// Whether a column of a row is a slot, and not a column of a table.
 pub fn isSlot(column: []const u8) bool {
     return column.len > 0 and column[0] == slot_mark;

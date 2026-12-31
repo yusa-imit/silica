@@ -19,7 +19,6 @@ const Value = @import("executor.zig").Value;
 
 /// The function that the parser makes of `@?`, and the one that `@@` calls.
 pub const exists_operator = "jsonb_path_exists_opr";
-pub const match_operator = "jsonb_path_match_opr";
 
 pub const functions = [_]Entry{
     .{ "jsonb_path_exists", ofPath(exists, false) },
