@@ -1,7 +1,7 @@
-# silica.conf: what the settings of a session are at its beginning.
+# silica.conf: what the settings of the clients of `silica server` are at the beginning.
 #
-# The first of these files that exists is read when a session is opened:
-#   1. ./silica.conf
+# The first of these files that exists is read when a client connects:
+#   1. silica.conf in the folder in which the server was started
 #   2. ~/.config/silica/silica.conf
 #   3. /etc/silica/silica.conf
 #

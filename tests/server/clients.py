@@ -1410,6 +1410,42 @@ def check_passwords(silica_exe, directory):
         server.stop()
 
 
+def check_settings_file(silica_exe, directory):
+    """The server reads silica.conf, also if a line of it is wrong. The shell does not."""
+    home = os.path.join(directory, "home")
+    os.makedirs(home)
+    with open(os.path.join(home, "silica.conf"), "w", encoding="utf-8") as file:
+        file.write("lock_timeout = 2s\nnothing\nwork_mem = much\n")
+        file.write("statement_timeout = 1min\napplication_name = 'of the file'\n")
+    silica_exe = os.path.abspath(silica_exe)
+    path = os.path.join(home, "settings.db")
+    server = Server(silica_exe, path, folder=home)
+    try:
+        with server.connect() as client:
+            client.query("ALTER ROLE silica SET statement_timeout = '2min'")
+        with server.connect() as client:
+            names = ["lock_timeout", "work_mem", "statement_timeout", "application_name"]
+            shown = "SELECT " + ", ".join(f"current_setting('{name}')" for name in names)
+            expect(client.query(shown), [("2s", "4MB", "2min", "of the file")])
+            client.query("SET lock_timeout = '3s'")
+            client.query("RESET lock_timeout")
+            expect(client.query("SHOW lock_timeout"), [("2s",)])
+    finally:
+        server.stop()
+    warnings = [line for line in server.output if "silica.conf" in line]
+    expect(any("silica.conf:2: this is not 'name = value'" in line for line in warnings), True)
+    expect(any("silica.conf:3: work_mem cannot be 'much'" in line for line in warnings), True)
+    shell = subprocess.run(
+        [silica_exe, path],
+        cwd=home,
+        input="SHOW lock_timeout;",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    expect("5s" in shell.stdout, True)
+
+
 def check_backups(silica_exe, directory):
     check_backup(lambda path: Server(silica_exe, path), directory)
 
@@ -1555,11 +1591,12 @@ def deaf_client(server):
 
 
 class Server:
-    def __init__(self, silica_exe, path, *options):
+    def __init__(self, silica_exe, path, *options, folder=None):
         self.silica_exe = silica_exe
         self.path = path
         self.process = subprocess.Popen(
             [silica_exe, "server", "--port", "0", *options, path],
+            cwd=folder,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1626,7 +1663,7 @@ def main():
     signal.signal(signal.SIGINT, signal.default_int_handler)
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
-        for check in [check_passwords, check_backups, check_end]:
+        for check in [check_passwords, check_settings_file, check_backups, check_end]:
             try:
                 check(arguments.silica_exe, directory)
             except (AssertionError, SqlError, OSError) as error:

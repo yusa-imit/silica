@@ -63,7 +63,6 @@ pub const Kind = enum {
     project_set,
     lock_rows,
     modify_table,
-    match_recognize,
 
     pub fn isJoin(self: Kind) bool {
         return self == .nested_loop or self == .hash_join or self == .merge_join;

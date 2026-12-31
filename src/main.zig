@@ -157,7 +157,6 @@ pub const executor = @import("sql/executor.zig");
 pub const engine = @import("sql/engine.zig");
 pub const dump = @import("sql/dump.zig");
 pub const failure = @import("sql/failure.zig");
-pub const pattern_match = @import("sql/pattern_match.zig");
 pub const stats = @import("sql/stats.zig");
 pub const selectivity = @import("sql/selectivity.zig");
 pub const cost = @import("sql/cost.zig");
@@ -294,7 +293,6 @@ pub const jepsen_test = @import("tx/jepsen_test.zig");
 
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
-pub const config_file = @import("config/file.zig");
 
 // Replication modules
 pub const replication_protocol = @import("replication/protocol.zig");
