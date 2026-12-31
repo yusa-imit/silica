@@ -11,10 +11,6 @@ function_length:src/sql/executor.zig:evalExpr:193
 function_length:src/sql/executor.zig:evalBuiltin:406
 function_length:src/sql/tokenizer.zig:lookupKeyword:262
 function_length:src/sql/planner.zig:deriveOutputSchemaFromNode:181
-function_length:src/tx/jepsen_test.zig:phantomReadTest:132
-function_length:src/tx/jepsen_test.zig:dirtyReadTest:80
-function_length:src/tx/jepsen_test.zig:nonRepeatableReadTest:101
-function_length:src/tx/jepsen_test.zig:longForkTestDisabled:111
 function_length:src/tx/vacuum.zig:vacuumTable:122
 debug_print_in_lib:src/tidy.zig:3
 catch_unreachable_no_safety:src/tidy.zig:1
