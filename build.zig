@@ -337,78 +337,30 @@ pub fn build(b: *std.Build) void {
     const lib_test_step = b.step("test-lib", "Run library tests only");
     lib_test_step.dependOn(&run_lib_unit_tests.step);
 
-    // Simple benchmark executable
-    const bench_mod = b.addModule("bench", .{
-        .root_source_file = b.path("bench/simple.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    bench_mod.addImport("silica", mod);
-
-    const bench_exe = b.addExecutable(.{
-        .max_rss = engine_rss,
-        .name = "silica-bench",
-        .root_module = bench_mod,
-    });
-    b.installArtifact(bench_exe);
-
-    const run_bench = b.addRunArtifact(bench_exe);
-    run_bench.step.dependOn(b.getInstallStep());
-
-    const bench_step = b.step("bench", "Run performance benchmarks");
-    bench_step.dependOn(&run_bench.step);
-
-    // TPC-C benchmark executable
-    const tpcc_mod = b.addModule("tpcc", .{
-        .root_source_file = b.path("bench/tpcc.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    tpcc_mod.addImport("silica", mod);
-    tpcc_mod.addImport("harness", b.addModule("harness", .{
-        .root_source_file = b.path("bench/harness.zig"),
-        .target = target,
-        .optimize = optimize,
-    }));
-
-    const tpcc_exe = b.addExecutable(.{
-        .max_rss = engine_rss,
-        .name = "tpcc-bench",
-        .root_module = tpcc_mod,
-    });
-    b.installArtifact(tpcc_exe);
-
-    const run_tpcc = b.addRunArtifact(tpcc_exe);
-    run_tpcc.step.dependOn(b.getInstallStep());
-
-    const tpcc_step = b.step("tpcc", "Run TPC-C benchmark");
-    tpcc_step.dependOn(&run_tpcc.step);
-
-    // TPC-H benchmark executable
-    const tpch_mod = b.addModule("tpch", .{
-        .root_source_file = b.path("bench/tpch.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    tpch_mod.addImport("silica", mod);
-    tpch_mod.addImport("harness", b.addModule("harness-tpch", .{
-        .root_source_file = b.path("bench/harness.zig"),
-        .target = target,
-        .optimize = optimize,
-    }));
-
-    const tpch_exe = b.addExecutable(.{
-        .max_rss = engine_rss,
-        .name = "tpch-bench",
-        .root_module = tpch_mod,
-    });
-    b.installArtifact(tpch_exe);
-
-    const run_tpch = b.addRunArtifact(tpch_exe);
-    run_tpch.step.dependOn(b.getInstallStep());
-
-    const tpch_step = b.step("tpch", "Run TPC-H benchmark");
-    tpch_step.dependOn(&run_tpch.step);
+    // `zig build` alone leaves these out: each one takes as long to build as Silica itself.
+    const harness = b.createModule(.{ .root_source_file = b.path("bench/harness.zig") });
+    for ([_][2][]const u8{
+        .{ "bench", "bench/simple.zig" },
+        .{ "tpcc", "bench/tpcc.zig" },
+        .{ "tpch", "bench/tpch.zig" },
+    }) |own| {
+        const name, const path = own;
+        const exe = b.addExecutable(.{
+            .max_rss = engine_rss,
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "silica", .module = mod },
+                    .{ .name = "harness", .module = harness },
+                },
+            }),
+        });
+        const step = b.step(name, b.fmt("Run the benchmark {s}", .{path}));
+        step.dependOn(&b.addRunArtifact(exe).step);
+    }
 }
 
 /// Runs the code of the documents and the SQL files. A statement that fails writes to stderr.

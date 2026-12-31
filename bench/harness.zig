@@ -1,5 +1,4 @@
 const std = @import("std");
-const silica = @import("silica");
 
 /// Benchmark result for a single operation
 pub const BenchmarkResult = struct {
