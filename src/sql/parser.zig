@@ -893,8 +893,8 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
-    /// `WITH ...` and the statement behind it. This is the only place where the queries of WITH can
-    /// change tables.
+    /// `WITH ...` and the statement behind it. The queries of WITH can change tables only here and
+    /// in CREATE TABLE AS.
     fn parseAfterWith(self: *Parser) Error!ast.Stmt {
         const start = self.advance();
         const with_count = self.with_names.items.len;
@@ -1081,12 +1081,25 @@ pub const Parser = struct {
 
     /// A query with all that belongs to it: `[WITH ...] SELECT ... [UNION ...] [ORDER BY ...]`.
     pub fn parseSelect(self: *Parser) Error!ast.SelectStmt {
+        return self.parseSelectWith(false);
+    }
+
+    /// The query of a view. `text` says that its WITH cannot change tables.
+    fn parseSelectOfView(self: *Parser, comptime text: []const u8) Error!ast.SelectStmt {
+        const start = self.peek();
+        const select = try self.parseSelectWith(true);
+        if (select.with.hasChanges()) return self.refuse(start, not_supported, text, .{});
+        return select;
+    }
+
+    fn parseSelectWith(self: *Parser, takes_changes: bool) Error!ast.SelectStmt {
         try self.enter();
         defer self.depth -= 1;
         const start = self.peek();
         const with_count = self.with_names.items.len;
         defer self.with_names.shrinkRetainingCapacity(with_count);
-        const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
+        const with: ast.With =
+            if (self.match(.kw_with)) try self.parseWith(takes_changes) else .{};
         return self.parseSelectAfter(start, with);
     }
 
@@ -2842,7 +2855,9 @@ pub const Parser = struct {
         _ = try self.expect(.kw_as);
         self.names_temporary = false;
         const start = self.peek();
-        const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+        const changes_text = "materialized views must not use data-modifying statements in WITH";
+        const select = try self.parseSelectOfView(changes_text);
+        const query = try self.arena.create(ast.SelectStmt, select);
         if (self.names_temporary and self.path.is_of_session) {
             const text = "materialized views must not use temporary tables or views";
             return self.refuse(start, not_supported, text, .{});
@@ -2911,7 +2926,7 @@ pub const Parser = struct {
         const query = if (execute != null)
             null
         else
-            try self.arena.create(ast.SelectStmt, try self.parseSelect());
+            try self.arena.create(ast.SelectStmt, try self.parseSelectWith(true));
         return .{
             .name = "",
             .as_select = query,
@@ -5194,7 +5209,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_as);
 
         self.names_temporary = false;
-        const select = try self.parseSelect();
+        const changes_text = "views must not contain data-modifying statements in WITH";
+        const select = try self.parseSelectOfView(changes_text);
         const becomes_temporary = self.path.is_of_session and self.names_temporary and
             !temporary.isName(name);
         if (becomes_temporary and has_schema) {

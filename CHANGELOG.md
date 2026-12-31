@@ -513,6 +513,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Wrong arguments: `pg_typeof(a, b)`, `sum(hstore)`, `jsonb_path_query(document, now())`,
     `generate_series(start, stop, step, 3)`, and `to_date` and `to_timestamp` with a text of blanks alone.
   - `array_agg(v)` and `ARRAY(SELECT v ...)` for a column without a type that has arrays and other values.
+  - `WITH x AS (UPDATE ... RETURNING ...) SELECT ... INTO t FROM x`, and `CREATE TABLE ... AS EXECUTE` of such a query.
+    Both make the table now, as in PostgreSQL, and so does `CREATE TABLE t AS WITH x AS (UPDATE ...) ...`, which was a
+    syntax error.
     `ORDER BY v` for such a column has the same order each time now: numbers, dates, texts, and arrays last.
 - **Values in the binary format**, which many drivers ask for:
   - `TSVECTOR` and `TSQUERY` had none, so that a driver such as Npgsql got an error for them. Neither had `"char"`

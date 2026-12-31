@@ -5,6 +5,7 @@ const std = @import("std");
 
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const change = @import("change.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const engine = @import("engine.zig");
 const Database = engine.Database;
@@ -38,23 +39,39 @@ pub const NewRows = struct {
     ) EngineError!NewRows {
         // The query sees what the statements before it in the transaction have done.
         try db.advanceStatement();
-        const typed = try db.typedQuery(arena, query);
-        const ops = try db.allocator.create(engine.OperatorChain);
-        ops.* = .{};
-        errdefer ops.deinit(db.allocator);
+        const ops, const source = try openQuery(db, arena, query);
         var new: NewRows = .{
             .db = db,
             .columns = columns,
             .ops = ops,
-            .source = try db.openSelect(arena, &typed.select, &.{}, ops),
+            .source = source,
             .batch = .init(db.allocator),
         };
         errdefer {
             new.source.close();
+            ops.deinit(db.allocator);
             new.batch.deinit();
         }
         try new.read();
         return new;
+    }
+
+    fn openQuery(
+        db: *Database,
+        arena: *ast.AstArena,
+        query: ast.Stmt,
+    ) EngineError!struct { *engine.OperatorChain, RowIterator } {
+        if (query.select.with.hasChanges()) {
+            // The changes come first, and the rows wait in memory until they are done.
+            const plan = try db.planOf(arena, query, &.{}, .none);
+            const result = try change.run(db, arena, &plan);
+            return .{ result._ops.?, result.rows.? };
+        }
+        const typed = try db.typedQuery(arena, query);
+        const ops = try db.allocator.create(engine.OperatorChain);
+        ops.* = .{};
+        errdefer ops.deinit(db.allocator);
+        return .{ ops, try db.openSelect(arena, &typed.select, &.{}, ops) };
     }
 
     pub fn deinit(self: *NewRows) void {

@@ -1301,8 +1301,8 @@ INSERT INTO posts (user_id, title) SELECT id, 'Hello' FROM new_user RETURNING id
 - Do not change a row in two parts. One of them gets it, and the others leave it out.
 - The number of rows that the statement reports is the one of the part behind WITH.
 - Without RETURNING, a query of WITH has no rows, and reading it is an error.
-- Such a WITH stands at the start of a statement: not in a subquery, a view, the query of INSERT, CREATE
-  TABLE AS or COPY. MERGE cannot stand in WITH, and a change cannot read itself.
+- Such a WITH stands at the start of a statement or of the query of CREATE TABLE AS: not in a subquery, a
+  view, the query of INSERT or COPY. MERGE cannot stand in WITH, and a change cannot read itself.
 
 ### Set Operations
 
