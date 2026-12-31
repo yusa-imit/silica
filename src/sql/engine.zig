@@ -2774,12 +2774,12 @@ pub const Database = struct {
     /// Makes the time zone of the session the one of this thread, and what it says about dates, for
     /// what a statement or a client reads and writes.
     pub fn useTimeZone(self: *Database) void {
-        if (self.time_zone_revision != self.config.revision) {
+        if (self.time_zone_revision != self.config.other_revision) {
             const name = self.config.get("TimeZone").?;
             // SAFETY: the setting takes nothing but the names of zones.
             self.time_zone = time_zone.Zone.find(name) orelse unreachable;
             self.text_style = self.config.textStyle();
-            self.time_zone_revision = self.config.revision;
+            self.time_zone_revision = self.config.other_revision;
         }
         time_zone.session = self.time_zone;
         text_style.session = self.text_style;
@@ -8690,6 +8690,8 @@ pub const Database = struct {
     pub const OuterCall = struct {
         path: ?schema_mod.Path,
         setting: ?u64,
+        /// How often the settings of the session had changed.
+        revision: u64,
         definer: ?Definer,
         /// How many settings the function has.
         held: u32 = 0,
@@ -8707,6 +8709,10 @@ pub const Database = struct {
     pub fn usePath(self: *Database) EngineError!void {
         if (self.path_revision == self.config.revision) return;
         try self.useUser();
+        try self.readPath();
+    }
+
+    fn readPath(self: *Database) EngineError!void {
         self.path_revision = self.config.revision;
         const text = self.config.get("search_path").?;
         // `$user` stands for a name in it.
@@ -8829,6 +8835,7 @@ pub const Database = struct {
         var outer: OuterCall = .{
             .path = if (has_path) self.catalog.path else null,
             .setting = self.path_setting,
+            .revision = self.config.revision,
             .definer = self.definer,
         };
         self.path_users += 1;
@@ -8840,9 +8847,7 @@ pub const Database = struct {
         }
         try own_setting.enter(self, settings, &outer.held);
         if (settings.len > 0) self.useHeldSettings();
-        // `$user` is another one for another user.
-        self.path_revision = null;
-        try self.usePath();
+        try self.readPath(); // `$user` is another one for another user.
         return outer;
     }
 
@@ -8853,6 +8858,7 @@ pub const Database = struct {
 
     /// Takes the settings that a function can change for what it does itself.
     fn useHeldSettings(self: *Database) void {
+        if (self.time_zone_revision == self.config.other_revision) return; // It has only a path.
         self.useTimeZone();
         self.useLockTimeout();
     }
@@ -8864,10 +8870,10 @@ pub const Database = struct {
         self.definer = outer.definer;
         self.catalog.user.current = self.currentUser();
         self.setPath(outer.path orelse return);
-        if (self.path_setting == outer.setting) return;
-        // The function has changed the setting, or had another user.
-        self.path_setting = null;
-        self.path_revision = null;
+        // Without a SET in the function, each of its settings has changed once at each end.
+        const is_as_before = self.config.revision == outer.revision + 2 * outer.held;
+        self.path_revision = if (is_as_before) self.config.revision else null;
+        self.path_setting = if (is_as_before) outer.setting else null;
     }
 
     fn currentUser(self: *const Database) []const u8 {

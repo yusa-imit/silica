@@ -90,6 +90,9 @@ pub const ConfigManager = struct {
     in_transaction: bool = false,
     /// Counts the changes, so that somebody who has read the settings knows when to do it again.
     revision: u64 = 0,
+    /// As `revision`, without the changes of search_path. A function that has a path of its own
+    /// changes it twice with each call.
+    other_revision: u64 = 0,
     /// Up to where clients have heard about the changes.
     reported_revision: u64 = 0,
     /// What the transaction has changed, or the statement if there is none. The newest one is last.
@@ -318,10 +321,16 @@ pub const ConfigManager = struct {
         const setting = &self.settings.items[index];
         if (setting.definition.is_fixed) return error.FixedParameter;
         const local = try canonical(self.allocator, setting.definition, text, setting.value());
+        return self.takeLocal(index, local);
+    }
+
+    /// Takes the memory of `local`, also if it fails.
+    fn takeLocal(self: *ConfigManager, index: usize, local: []const u8) error{OutOfMemory}!void {
         errdefer self.allocator.free(local);
+        const setting = &self.settings.items[index];
         const session = try self.allocator.dupe(u8, setting.session);
         errdefer self.allocator.free(session);
-        const version = self.settings.items[index].version;
+        const version = setting.version;
         try self.change(index, .{
             .index = index,
             .session = session,
@@ -333,7 +342,11 @@ pub const ConfigManager = struct {
     /// Gives a setting the value that a function has for it, up to `release`.
     pub fn hold(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
         try self.holds.ensureUnusedCapacity(self.allocator, 1);
-        try self.setLocal(name, text);
+        const index = try self.indexFor(name);
+        if (self.settings.items[index].definition.kind == .names) {
+            // CREATE FUNCTION has read the list, and most functions with a setting have this one.
+            try self.takeLocal(index, try self.allocator.dupe(u8, text));
+        } else try self.setLocal(name, text);
         self.hold_count += 1;
         const own = &self.changes.items[self.changes.items.len - 1];
         own.hold = self.hold_count;
@@ -398,8 +411,13 @@ pub const ConfigManager = struct {
         setting.session = new.session;
         setting.local = new.local;
         setting.version = new.version;
-        self.revision += 1;
+        self.countChange(setting);
         return old;
+    }
+
+    fn countChange(self: *ConfigManager, setting: *const Setting) void {
+        self.revision += 1;
+        if (setting.definition.kind != .names) self.other_revision += 1;
     }
 
     fn free(self: *ConfigManager, old: Change) void {
@@ -442,7 +460,7 @@ pub const ConfigManager = struct {
         for (self.settings.items) |*setting| {
             self.allocator.free(setting.local orelse continue);
             setting.local = null;
-            self.revision += 1;
+            self.countChange(setting);
         }
     }
 
