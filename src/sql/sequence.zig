@@ -30,6 +30,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
+const index_names = @import("index_names.zig");
 const inside = @import("inside.zig");
 const notice = @import("notice.zig");
 const EvalError = executor.EvalError;
@@ -176,7 +177,9 @@ pub fn list(db: *Database, arena: Allocator) EngineError![]const Found {
 /// finds the column by the name that it would get.
 fn findOld(db: *Database, gpa: Allocator, name: []const u8) EngineError!?Found {
     if (!std.mem.endsWith(u8, name, "_seq")) return null;
-    if (try constraint_mod.isTableOrIndex(db, name)) return null;
+    const can_be = index_names.hasUnnamedNumbers(&db.catalog, gpa) catch |err|
+        return Database.catalogError(err);
+    if (!can_be or try constraint_mod.isTableOrIndex(db, name)) return null;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const tables = db.catalog.listTables(arena.allocator()) catch |err|
@@ -204,6 +207,7 @@ fn findOld(db: *Database, gpa: Allocator, name: []const u8) EngineError!?Found {
 /// a column of an earlier version has them without a name. As `peek`, but it needs no statement.
 pub fn isOfOldColumn(catalog: *Catalog, gpa: Allocator, name: []const u8) !bool {
     if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, name, "0123456789"), "_seq")) return false;
+    if (!try index_names.hasUnnamedNumbers(catalog, gpa)) return false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -226,12 +230,7 @@ pub fn isOfOldColumn(catalog: *Catalog, gpa: Allocator, name: []const u8) !bool 
 fn isTaken(catalog: *Catalog, arena: Allocator, name: []const u8) !bool {
     if (try catalog.hasEntry(.sequence, name)) return true;
     if (try catalog.tableExists(name) or try catalog.viewExists(name)) return true;
-    for (try catalog.listTables(arena)) |table_name| {
-        const table = catalog.getTable(table_name) catch continue;
-        defer table.deinit(catalog.allocator);
-        if (table.hasIndex(name)) return true;
-    }
-    return false;
+    return try index_names.tableOf(catalog, arena, name) != null;
 }
 
 /// The names in it are `table` and `column`. It has the same ID each time, because a rollback can
@@ -599,13 +598,14 @@ pub fn alter(
 
 /// The sequence of an identity column belongs to it as long as there is one.
 fn checkOwnerCanChange(db: *Database, arena: Allocator, found: *const Found) EngineError!void {
-    for (try usersOf(db, arena, found.name)) |user| {
-        if (user.kind != .identity) continue;
-        const err = db.refuse("0A000", "", "cannot change ownership of identity sequence", .{});
-        const detail = "Sequence \"{s}\" is linked to table \"{s}\".";
-        db.detail.explain(detail, .{ schema.ownName(found.name), schema.ownName(user.table) });
-        return err;
-    }
+    const owner = found.sequence.owner orelse return;
+    const numbering = db.catalog.getNumbering(arena, owner.table, owner.column) catch |err|
+        return Database.catalogError(err);
+    if (numbering.identity == null or !std.mem.eql(u8, numbering.sequence, found.name)) return;
+    const err = db.refuse("0A000", "", "cannot change ownership of identity sequence", .{});
+    const detail = "Sequence \"{s}\" is linked to table \"{s}\".";
+    db.detail.explain(detail, .{ schema.ownName(found.name), schema.ownName(owner.table) });
+    return err;
 }
 
 fn changeSchema(
@@ -1308,12 +1308,19 @@ fn set(db: *Database, found: *Found, number: i64, is_called: bool) EngineError!i
 
 /// The sequence that a text names, as in `nextval('public.numbers')`.
 fn findNamed(db: *Database, arena: Allocator, text: []const u8) EngineError!Found {
+    const path = db.pathKey();
+    const version = db.pages.schemaVersion();
+    if (db.sequences.nameFor(text, path, version)) |name| {
+        if (try find(db, arena, name)) |found| return found;
+    }
     const name = try sequence_text.parseName(arena, text) orelse
         return db.refuse("42602", "", "invalid name syntax", .{});
     const full = try schema.findRelation(db, arena, &name) orelse
         return db.refuse("42P01", "", "relation \"{f}\" does not exist", .{name});
-    if (try find(db, arena, full)) |found| return found;
-    return db.refuse("42809", "", "\"{s}\" is not a sequence", .{name.own});
+    const found = try find(db, arena, full) orelse
+        return db.refuse("42809", "", "\"{s}\" is not a sequence", .{name.own});
+    try db.sequences.keepName(db.allocator, text, path, version, full);
+    return found;
 }
 
 /// The sequence that goes with a column, as a text for `nextval`, or NULL.

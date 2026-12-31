@@ -238,6 +238,7 @@ pub const query_once = @import("sql/query_once.zig");
 pub const row_names = @import("sql/row_names.zig");
 pub const query_once_test = @import("sql/query_once_test.zig");
 pub const index_join_test = @import("sql/index_join_test.zig");
+pub const index_names = @import("sql/index_names.zig");
 pub const partition_hash = @import("sql/partition_hash.zig");
 pub const inner_index_test = @import("sql/inner_index_test.zig");
 pub const index_search = @import("sql/index_search.zig");

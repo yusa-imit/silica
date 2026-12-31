@@ -21,6 +21,7 @@ const domain_type = @import("domain_type.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
 const extension = @import("extension.zig");
+const index_names = @import("index_names.zig");
 const notice = @import("notice.zig");
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
@@ -285,15 +286,9 @@ fn hasOne(catalog: *Catalog, name: []const u8, kinds: []const Catalog.EntryKind)
 }
 
 fn hasIndex(catalog: *Catalog, name: []const u8) !bool {
-    var arena: std.heap.ArenaAllocator = .init(catalog.allocator);
-    defer arena.deinit();
-    for (try catalog.listTables(arena.allocator())) |table_name| {
-        const table = catalog.getTable(table_name) catch |err|
-            if (err == error.InvalidSchemaData) continue else return err;
-        defer table.deinit(catalog.allocator);
-        if (table.hasIndex(name)) return true;
-    }
-    return false;
+    const table = try index_names.tableOf(catalog, catalog.allocator, name) orelse return false;
+    catalog.allocator.free(table);
+    return true;
 }
 
 /// The statement itself finds out what else is wrong with the catalog.
@@ -366,7 +361,7 @@ pub const Path = struct {
     /// Reads the value of the setting. Null if it is no list of names.
     pub fn parse(arena: Allocator, text: []const u8, user: []const u8) Allocator.Error!?Path {
         var names: std.ArrayList([]const u8) = .empty;
-        const key = std.hash.Wyhash.hash(0, text);
+        var key = std.hash.Wyhash.hash(0, text);
         const blanks = " \t\r\n";
         var rest = std.mem.trim(u8, text, blanks);
         if (rest.len == 0) return .{ .names = &.{}, .key = key };
@@ -392,7 +387,9 @@ pub const Path = struct {
                 rest = rest[end..];
                 if (name.len == 0) return null;
             }
-            try names.append(arena, if (std.mem.eql(u8, name, "$user")) user else name);
+            const is_user = std.mem.eql(u8, name, "$user");
+            if (is_user) key = std.hash.Wyhash.hash(key, user);
+            try names.append(arena, if (is_user) user else name);
             if (rest.len == 0) return .{ .names = names.items, .key = key };
             if (rest[0] != ',') return null;
             rest = std.mem.trimStart(u8, rest[1..], blanks);

@@ -494,6 +494,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **A number or a BOOLEAN becomes a JSON only by `to_json` or `to_jsonb`**, as in PostgreSQL: `1::json` is the error
   "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
+- Indexes whose names differ in case only, such as `"Ix"` and `ix`, are two indexes, as in PostgreSQL. The second one
+  could not be made, and `DROP INDEX "IX"` dropped `"Ix"`.
 - **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
   them are mistakes, and the others are rare:
   - `WHERE id IN ()`, which is a syntax error now, as in PostgreSQL.
@@ -819,6 +821,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session with another DateStyle: make it again with `to_char`.
 - A foreign key that cannot be, and an ON CONFLICT without a key that fits, have the errors of PostgreSQL, such as
   `there is no unique constraint matching given keys for referenced table "users"`.
+- **A name is found without a look at every table.** Each `CREATE` read the definitions of all tables to see whether an
+  index has the new name already, and so did each call of `nextval('orders_id_seq')`, the DEFAULT of tables that come
+  from `pg_dump`. The schema of GitLab, with 1,472 tables, takes 5 seconds now and not 73, and `nextval` in a database
+  with 300 tables 0.002 ms and not 0.2. The catalog has an entry for each index now. A file without these entries gets
+  them with the next change of a table.
 - The library has no `silica.hash_index` and `silica.gist_index` any more, two kinds of pages that silica did not use.
   Indexes `USING hash` and `USING gist` work as before.
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
