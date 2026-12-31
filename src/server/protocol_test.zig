@@ -2097,3 +2097,53 @@ test "a value has the type that the client gave it, in both formats" {
         \\.. x01|x00000001010000666f7800|x00000001666f78000001c002 ; C SELECT 1 ; Z I
     );
 }
+
+test "the types of the parameters decide which procedure a CALL means" {
+    try expectTranscript(
+        \\Q CREATE PROCEDURE p(anyelement) LANGUAGE sql AS 'SELECT 1'
+        \\=> C CREATE PROCEDURE ; Z I
+        \\Q CREATE PROCEDURE p(INOUT a INTEGER) LANGUAGE sql AS 'SELECT a + 2'
+        \\=> C CREATE PROCEDURE ; Z I
+        \\Q CREATE PROCEDURE q(INOUT a INTEGER, b TEXT) LANGUAGE plpgsql AS 'BEGIN a := a + 1; END'
+        \\=> C CREATE PROCEDURE ; Z I
+        \\Q CREATE PROCEDURE q(INOUT a INTEGER, b DATE) LANGUAGE plpgsql AS 'BEGIN a := a + 100;
+        \\.. END'
+        \\=> C CREATE PROCEDURE ; Z I
+        \\P a~CALL p($1)~25
+        \\D S a
+        \\B ~a~~5~
+        \\E 
+        \\S
+        \\=> 1 ; t 25 ; n ; 2 ; C CALL ; Z I
+        \\P b~CALL p($1)~23
+        \\D S b
+        \\B ~b~~5~
+        \\E 
+        \\B ~b~~NULL~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 ; T a:23 ; 2 ; D 7 ; C CALL ; 2 ; D NULL ; C CALL ; Z I
+        \\P c~CALL q($1, $2)~23,25
+        \\D S c
+        \\B ~c~~5,2024-01-02~
+        \\E 
+        \\B ~c~~5,NULL~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 25 ; T a:23 ; 2 ; D 6 ; C CALL ; 2 ; D 6 ; C CALL ; Z I
+        \\P d~CALL q($1, $2)~23,1082
+        \\D S d
+        \\B ~d~~5,2024-01-02~
+        \\E 
+        \\B ~d~~5,NULL~
+        \\E 
+        \\S
+        \\=> 1 ; t 23 1082 ; T a:23 ; 2 ; D 105 ; C CALL ; 2 ; D 105 ; C CALL ; Z I
+        \\P e~CALL q($1, $2)~
+        \\S
+        \\=> 1 ; Z I
+        \\P f~CALL p($1)~
+        \\S
+        \\=> E 42725 at 6 ; Z I
+    );
+}
