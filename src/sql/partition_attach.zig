@@ -183,17 +183,11 @@ fn checkCondition(
     }
 }
 
-const WithoutParentheses = struct {
-    pub fn same(self: WithoutParentheses, a: *const ast.Expr, b: *const ast.Expr) bool {
-        return rewrite.equal(self, ast.Expr, rewrite.bare(a).*, rewrite.bare(b).*);
-    }
-};
-
 fn isSame(db: *Database, arena: *ast.AstArena, a: []const u8, b: []const u8) EngineError!bool {
     if (std.mem.eql(u8, a, b)) return true;
     const first = try db.parseStoredExpr(arena, a);
     const second = try db.parseStoredExpr(arena, b);
-    return (WithoutParentheses{}).same(first, second);
+    return (rewrite.WithoutParentheses{}).same(first, second);
 }
 
 /// Whether all rows of the new partition belong there. If the parent is a partition itself, they

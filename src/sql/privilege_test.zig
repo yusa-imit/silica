@@ -448,8 +448,9 @@ test "the password of the user that every session has" {
     try testing.expect(try canLogIn(&session, "silica", "secret"));
     // The user is still there once, and the same.
     try session.expect(
-        "SELECT rolname, rolsuper, rolcanlogin, rolbypassrls FROM pg_roles ORDER BY 1",
-        "app|f|t|f;pg_database_owner|f|f|f;silica|t|t|t",
+        "SELECT rolname, rolsuper, rolcanlogin, rolbypassrls FROM pg_roles " ++
+            "WHERE rolname !~ '^pg_' ORDER BY 1",
+        "app|f|t|f;silica|t|t|t",
     );
     const only = "of the user that every session has, only the password can change";
     try expectRefused(&session, only, "ALTER ROLE silica NOLOGIN");

@@ -5800,7 +5800,7 @@ pub const Parser = struct {
             .body = body,
             .volatility = options.volatility orelse .vol,
             .is_strict = options.is_strict orelse false,
-            .search_path = options.search_path,
+            .settings = options.settings.items,
             .is_definer = options.is_definer orelse false,
             .or_replace = is_replacing,
             .is_procedure = is_procedure,
@@ -6110,7 +6110,8 @@ pub const Parser = struct {
         body: ?[]const u8 = null,
         volatility: ?ast.FunctionVolatility = null,
         is_strict: ?bool = null,
-        search_path: ?[]const u8 = null,
+        /// SET and RESET. As in PostgreSQL, the last one for a setting counts.
+        settings: std.ArrayList(ast.SettingChange) = .empty,
         is_definer: ?bool = null,
     };
 
@@ -6148,15 +6149,8 @@ pub const Parser = struct {
             try self.setOption(start, &options.is_strict, true);
         } else if (self.matchWords(&.{ "called", "on", "null", "input" })) {
             try self.setOption(start, &options.is_strict, false);
-        } else if (self.match(.kw_set)) {
-            const name = try self.expectIdentifier();
-            if (!std.mem.eql(u8, name, "search_path")) {
-                const text = "SET {s} of a function is not supported yet";
-                return self.refuse(start, not_supported, text, .{name});
-            }
-            if (!self.match(.kw_to)) _ = try self.expect(.equals);
-            const path = try self.parseNameValues();
-            if (path) |text| try self.setOption(start, &options.search_path, text);
+        } else if (try stored_setting.parseChange(self)) |change| {
+            try options.settings.append(self.alloc(), change);
         } else if (self.checkWord("security") or self.checkWord("external")) {
             _ = self.matchWord("external");
             if (!self.matchWord("security")) return self.failWith("expected SECURITY");

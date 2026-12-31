@@ -341,7 +341,7 @@ pub fn define(
         return db.refuse("42P13", "", "aggregate stype must be specified", .{});
     const step_name = definition.step orelse
         return db.refuse("42P13", "", "aggregate sfunc must be specified", .{});
-    const function: *StoredFunction = try stored_function.ofStatement(gpa, stmt);
+    const function: *StoredFunction = try stored_function.ofStatement(gpa, stmt, &.{});
     const initial = definition.initial;
     if (initial) |text| if (polymorphic.Kind.of(state) == null) {
         const value = valueOf(db, gpa, text, state) catch |err| return engine.evalError(err);

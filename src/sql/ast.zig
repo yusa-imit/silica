@@ -1833,8 +1833,8 @@ pub const CreateFunctionStmt = struct {
     volatility: FunctionVolatility = .vol,
     /// STRICT, or RETURNS NULL ON NULL INPUT.
     is_strict: bool = false,
-    /// `SET search_path = ...`, for the time of a call.
-    search_path: ?[]const u8 = null,
+    /// `SET name = value`, for the time of a call.
+    settings: []const SettingChange = &.{},
     /// SECURITY DEFINER.
     is_definer: bool = false,
     or_replace: bool = false,
@@ -1960,7 +1960,8 @@ pub const AlterFunctionStmt = struct {
     pub const Change = struct {
         volatility: ?FunctionVolatility = null,
         is_strict: ?bool = null,
-        path: union(enum) { same, none, text: []const u8 } = .same,
+        /// SET and RESET, in the order of the statement.
+        settings: []const SettingChange = &.{},
         is_definer: ?bool = null,
     };
 };
@@ -2099,13 +2100,16 @@ pub const StoredSettingStmt = struct {
     /// The one that the statement names, if it does.
     database: ?[]const u8 = null,
     alters_database: bool = false,
-    change: union(enum) {
-        set: SetStmt,
-        /// The setting that takes the value that it has in the session.
-        from_current: []const u8,
-        /// RESET, or null for RESET ALL.
-        reset: ?[]const u8,
-    },
+    change: SettingChange,
+};
+
+/// SET or RESET of settings that a role, the database or a function has.
+pub const SettingChange = union(enum) {
+    set: SetStmt,
+    /// The setting that takes the value that it has in the session.
+    from_current: []const u8,
+    /// RESET, or null for RESET ALL.
+    reset: ?[]const u8,
 };
 
 /// GRANT and REVOKE for something of the database. An empty name of a role is PUBLIC.

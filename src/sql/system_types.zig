@@ -331,6 +331,20 @@ pub fn numberOf(target: Target) ?u32 {
     };
 }
 
+/// The letter of `pg_type.typcategory`. Values of two categories have no type in common.
+pub fn categoryOf(target: Target) u8 {
+    return switch (target.column_type) {
+        .@"enum" => 'E',
+        .citext => 'S',
+        .array => if (target.isVector()) 'V' else 'A',
+        .record => if (target.modifier.composite == null) 'P' else 'C',
+        else => {
+            const number = numberOf(target) orelse return 'U';
+            return if (find(number)) |found| found.type.category else 'U';
+        },
+    };
+}
+
 /// The number for the limits of a type, as in `pg_attribute.atttypmod`. -1 for none.
 pub fn limitsOf(target: Target) i32 {
     const modifier = target.modifier;

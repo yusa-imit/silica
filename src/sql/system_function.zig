@@ -27,6 +27,7 @@ const EvalError = executor.EvalError;
 const Value = executor.Value;
 const extended = @import("extended.zig");
 const function_list = @import("function_list.zig");
+const predefined_role = @import("predefined_role.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const schema_mod = @import("schema.zig");
 const Span = @import("stability.zig").Span;
@@ -693,7 +694,7 @@ fn ask(
 }
 
 /// As in PostgreSQL, nobody but a superuser can stop a session of one, and the others need the
-/// privileges of its user.
+/// privileges of its user or of `pg_signal_backend`.
 fn checkOther(
     db: *Database,
     gpa: Allocator,
@@ -708,14 +709,15 @@ fn checkOther(
     const user = if (other.kind == .client) other.user.slice() else system_catalog.own_name;
     if (try access.isRole(db, user)) return;
     const is_superuser = try access.Asker.ofRole(db, user) == null;
+    if (!is_superuser and try access.isRole(db, predefined_role.signal_backend)) return;
     if (wish == .stop) {
         const failed = access.refuse(db, "", "permission denied to cancel query", .{});
         db.detail.explain("{s}", .{if (is_superuser)
             "Only roles with the SUPERUSER attribute may cancel queries of roles with the " ++
                 "SUPERUSER attribute."
         else
-            "Only roles with privileges of the role whose query is being canceled may cancel " ++
-                "this query."});
+            "Only roles with privileges of the role whose query is being canceled or with " ++
+                "privileges of the \"pg_signal_backend\" role may cancel this query."});
         return failed;
     }
     const failed = access.refuse(db, "", "permission denied to terminate process", .{});
@@ -723,8 +725,8 @@ fn checkOther(
         "Only roles with the SUPERUSER attribute may terminate processes of roles with the " ++
             "SUPERUSER attribute."
     else
-        "Only roles with privileges of the role whose process is being terminated may " ++
-            "terminate this process."});
+        "Only roles with privileges of the role whose process is being terminated or with " ++
+            "privileges of the \"pg_signal_backend\" role may terminate this process."});
     return failed;
 }
 

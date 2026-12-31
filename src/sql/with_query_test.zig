@@ -282,7 +282,7 @@ test "what a query that reads itself cannot have" {
         .{
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1.5 FROM r WHERE n < 3) " ++
                 "SELECT n FROM r",
-            error.TypeMismatch,
+            error.InvalidValue,
         },
         .{
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT max(n) + 1 FROM r) SELECT n " ++

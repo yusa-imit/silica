@@ -3376,7 +3376,7 @@ CREATE [OR REPLACE] FUNCTION function_name(
 [IMMUTABLE | STABLE | VOLATILE]
 [STRICT]
 [SECURITY {INVOKER | DEFINER}]
-[SET search_path = schema_name, ...]
+[SET setting {= | TO} value | SET setting FROM CURRENT] ...
 AS 'body';
 ```
 
@@ -3395,7 +3395,11 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
   of any kind.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
 - `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
-  it. `SET search_path` gives it a path of its own.
+  it.
+- `SET search_path = app` gives it a path of its own, and `SET timezone = 'UTC'` or `SET work_mem = '64MB'` another
+  value of a [setting](CONFIGURATION.md) while it runs, for what it calls too. `SET LOCAL` in the function ends with
+  it, and a plain `SET` there is for the whole session. `role`, `session_authorization` and the settings of a
+  transaction cannot be set this way. A procedure with settings of its own cannot COMMIT.
 - A function with the name of a [built-in one](#built-in-functions) can be made, and a warning says that a call still
   means the built-in one. In another schema than `public`, `app.round(x)` calls it.
 
@@ -3608,14 +3612,14 @@ COMMIT and ROLLBACK can stand in the block, as in a procedure.
 ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
     RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name |
     [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT] [SECURITY {INVOKER | DEFINER}]
-    [SET search_path = schema_name, ... | RESET search_path | RESET ALL]
+    [SET setting {= | TO} value | SET setting FROM CURRENT | RESET setting | RESET ALL] ...
 };
 ```
 
 - A view, a DEFAULT, a CHECK, an index and a trigger go on calling a function with another name or schema. The body of
   another function has only the text that somebody wrote, so it asks for the old name.
-- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. Settings other than
-  `search_path` and `DEPENDS ON EXTENSION` are errors.
+- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. `DEPENDS ON EXTENSION` is an
+  error.
 
 ### DROP FUNCTION
 
@@ -4086,6 +4090,12 @@ table orders`, with the SQLSTATE 42501.
 - `ALTER ROLE ... SET` and `ALTER DATABASE ... SET` keep a setting for the sessions that begin later, see
   [Configuration](CONFIGURATION.md#the-statements). A role may change its own, the owner those of the database, and
   only a superuser those of `ALL` and those with a dot in their names.
+- Every database has the roles of PostgreSQL that GRANT can give to others, as in `GRANT pg_read_all_data TO reports`.
+  `pg_read_all_data` reads all tables, views and sequences, and `pg_write_all_data` writes them, wherever a policy lets
+  it. `pg_monitor` and `pg_read_all_stats` see what the other sessions do, in `pg_stat_activity` and
+  `pg_stat_statements`. `pg_signal_backend` stops them, but for those of a superuser. `pg_read_server_files` and
+  `pg_write_server_files` are for COPY with a file on the server. The others, such as `pg_checkpoint`, are only there to
+  be named. None of them can log in, change or go away.
 - The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
 - A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
   belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
@@ -4104,8 +4114,9 @@ table orders`, with the SQLSTATE 42501.
 | Call a function | `EXECUTE`, which everybody has until somebody takes it from `PUBLIC` |
 | `nextval`, `currval`, `setval` | `USAGE`, `SELECT` or `UPDATE` on the sequence. A `SERIAL` column needs it too, `GENERATED AS IDENTITY` does not |
 | Make and change roles | `CREATEROLE`, and `ADMIN` on the other role. Only a superuser makes superusers |
-| COPY with a file on the server, `RAFT ADD` and `RAFT REMOVE`, some extensions | To be a superuser |
-| Stop another session, or see its query | To belong to its role |
+| COPY with a file on the server | To belong to `pg_read_server_files` or `pg_write_server_files` |
+| `RAFT ADD` and `RAFT REMOVE`, some extensions | To be a superuser |
+| Stop another session, or see its query | To belong to its role, or to `pg_signal_backend` or `pg_read_all_stats` |
 | Connect | `CONNECT` on the database, which everybody has at first |
 
 - A view reads its tables with the privileges of its owner, or with [`security_invoker`](#create-view) with those of

@@ -105,8 +105,10 @@ pub const Optimizer = struct {
 
     // ── Filter Optimization ──────────────────────
 
-    fn optimizeFilter(self: *Optimizer, filter: PlanNode.Filter) !*const PlanNode {
+    fn optimizeFilter(self: *Optimizer, written: PlanNode.Filter) !*const PlanNode {
+        var filter = written;
         if (self.isAlwaysTrue(filter.predicate)) return self.optimizeNode(filter.input);
+        filter.predicate = try push_down.simplify(self.arena, filter.predicate);
         if (filter.input.* == .join) return self.optimizeJoins(filter.input, filter.predicate);
         if (filter.input.* == .subquery_scan) return self.optimizeFilteredQuery(filter);
         return self.createNode(.{ .filter = .{

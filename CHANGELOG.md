@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The roles of PostgreSQL that every database has**, such as `pg_read_all_data`, `pg_write_all_data`, `pg_monitor` and
+  `pg_signal_backend`, for GRANT and for policies. They were errors. See
+  [Roles and Privileges](docs/SQL_REFERENCE.md#roles-and-privileges).
+- **Settings of a function**: `CREATE FUNCTION ... SET timezone = 'UTC'`, `SET work_mem FROM CURRENT` and
+  `ALTER FUNCTION ... SET` or `RESET` take any setting, and not only `search_path`. It has the value while the function
+  runs, and `current_setting` in the function shows it, also for `search_path`.
 - **Trigger functions that you need not write**: `tsvector_update_trigger`, `tsvector_update_trigger_column` and
   `suppress_redundant_updates_trigger` of PostgreSQL, and the extension `moddatetime`.
 - **`silica.testing.Machine`**, a computer that loses its power, for the tests of your program. The program and its
@@ -505,6 +511,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beside a TEXT kept longer texts under that type, and no driver can read those. They are errors now. The first byte of
   a longer character is shown as `\355`, `'\101'::"char"` is `A`, and a cast to or from INTEGER takes the number of the
   byte: `'6'::"char"::int` is 54 and was 6.
+- **An error for values without a type in common says which two types they are**, as in PostgreSQL:
+  `COALESCE types integer and text cannot be matched`, also for CASE, ARRAY, GREATEST, LEAST, VALUES, UNION, INTERSECT
+  and EXCEPT. `CREATE VIEW` took such values, and each query of the view failed.
 - **A cursor that a driver declared with parameters**, `DECLARE c CURSOR FOR SELECT ... WHERE name = $1`, read their
   values from memory that was free already. Its rows could be wrong ones, or the server ended.
 - **Queries that kept memory until the server ended**: 72 bytes for each one with WHERE and HAVING, and the left side of
@@ -663,6 +672,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an array that is NULL gave NULL, and not `{1}`.
 - **`a JOIN b ON lower(a.name) = lower(b.name)` compared every pair of rows**, as did all joins on something else
   than plain columns, such as `a.id::text = b.ref` or `a.day = b.at::date`. Two tables with 100,000 rows took hours.
+- `WHERE (a.id = b.id AND a.x = 1) OR (a.id = b.id AND b.y = 2)` compared every pair of rows, which took hours for large
+  tables. What all sides of an OR have is the condition of the join now, or finds the rows in an index, also in ON and
+  for one table. `(a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)` tells each table which rows it needs before the join.
 - `FROM a, b WHERE b.id = a.id + 1`, and an `UPDATE ... FROM` with such a condition, compared every pair of rows. An
   equality of values that are computed and can fail finds the rows by an index or a hash now, too.
 - **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one

@@ -25,6 +25,7 @@ const instead_of = @import("instead_of.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const policy = @import("policy.zig");
+const predefined_role = @import("predefined_role.zig");
 const privilege = @import("privilege.zig");
 const Kind = privilege.Kind;
 const List = privilege.List;
@@ -129,6 +130,10 @@ pub const Asker = struct {
     }
 
     fn find(db: *Database, arena: Allocator, name: []const u8) EngineError!?Asker {
+        if (predefined_role.find(name) != null) return .{
+            .name = try arena.dupe(u8, name),
+            .roles = try role.reachedBy(db, arena, name, .inherited),
+        };
         const is_there = db.catalog.roleExists(name) catch |err| return Database.catalogError(err);
         // Somebody has dropped it while the session was there.
         if (!is_there) return .{ .name = "", .roles = &.{} };
@@ -171,6 +176,7 @@ pub const Asker = struct {
         place: *const Place,
         wanted: Privilege,
     ) EngineError!bool {
+        if (predefined_role.givesAll(self.roles, place.kind, wanted)) return true;
         const known = try grant.listOf(db, arena, place);
         // A column without a list has only what its table has.
         if (known == null and place.kind == .column) return false;
@@ -367,7 +373,7 @@ pub fn checkSequence(
     return denied(db, &place);
 }
 
-/// Whether the user of the session may stop another one, or see what it does.
+/// Whether the user of the session has the privileges of a role.
 pub fn isRole(db: *Database, name: []const u8) EngineError!bool {
     const asker = try Asker.ofRole(db, db.catalog.user.current) orelse return true;
     return asker.is(name);

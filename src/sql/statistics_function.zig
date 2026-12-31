@@ -13,6 +13,7 @@ const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const extension = @import("extension.zig");
 const numeric = @import("numeric.zig");
+const predefined_role = @import("predefined_role.zig");
 const SetFunction = @import("set_function.zig").Function;
 const statistics = @import("../tx/statement_statistics.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -146,7 +147,8 @@ fn readRows(
     const snapshot = system_catalog.Snapshot.open(db) catch |err|
         return system_function.evalError(db, err);
     defer snapshot.release();
-    const sees_all = try isSuperuser(db);
+    const sees_all = access.isRole(db, predefined_role.read_all_stats) catch |err|
+        return system_function.evalError(db, err);
     const own_role = statistics.Key.of(db.chosen_user, 0).role;
     const shown = try db.storage.statistics.read(db.io, arena);
     const rows = try arena.alloc([]const Value, shown.len);
