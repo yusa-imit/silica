@@ -9,10 +9,18 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const magic = "SilicaDB";
-/// The files of Silica 1 had 1 and 2, in a header of another kind.
-pub const format_version: u32 = 3;
+/// A file has the number of the newest version that has changed something in it. Every version
+/// opens the files with lower numbers and none with a higher one, for there can be things in it
+/// that this version does not see, and could write over. A release that writes something new takes
+/// the next number.
+///
+/// 1 and 2 are those of Silica 1, in a header of another kind (`old_file.zig`). 3 is that of 2.0.
+pub const format_version: u32 = 4;
+const format_version_min = 3;
 
 pub const FileInfo = struct {
+    /// That of the file as it was read. `write` makes it the newest.
+    version: u32 = format_version,
     /// No row in the file has this transaction ID or a higher one.
     next_transaction: u64,
     /// See `src/server/group.zig`.
@@ -34,10 +42,13 @@ pub const FileInfo = struct {
     pub fn read(page: []const u8) error{ InvalidMagic, UnsupportedVersion }!FileInfo {
         if (!std.mem.eql(u8, page[0..8], magic)) return error.InvalidMagic;
         const version = std.mem.readInt(u32, page[8..12], .little);
-        if (version != format_version) return error.UnsupportedVersion;
+        if (version < format_version_min or version > format_version) {
+            return error.UnsupportedVersion;
+        }
         const next_transaction = std.mem.readInt(u64, page[16..24], .little);
         if (next_transaction == 0) return error.InvalidMagic;
         return .{
+            .version = version,
             .next_transaction = next_transaction,
             .servers_page = std.mem.readInt(u32, page[24..28], .little),
             .folds_names = page[28] == 1,
@@ -54,8 +65,12 @@ test "FileInfo: what was written is read, and nothing else" {
     };
     info.write(&page);
     try std.testing.expectEqual(info, try FileInfo.read(&page));
-    page[8] += 1;
-    try std.testing.expectError(error.UnsupportedVersion, FileInfo.read(&page));
+    page[8] = 3;
+    try std.testing.expectEqual(3, (try FileInfo.read(&page)).version);
+    for ([_]u8{ 2, format_version + 1 }) |version| {
+        page[8] = version;
+        try std.testing.expectError(error.UnsupportedVersion, FileInfo.read(&page));
+    }
     page[0] = 0;
     try std.testing.expectError(error.InvalidMagic, FileInfo.read(&page));
 }
