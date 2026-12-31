@@ -86,6 +86,7 @@ pub const notice = @import("sql/notice.zig");
 pub const condition_names = @import("sql/condition_names.zig");
 pub const plpgsql = @import("sql/plpgsql.zig");
 pub const plpgsql_parser = @import("sql/plpgsql_parser.zig");
+pub const own_setting = @import("sql/own_setting.zig");
 pub const policy = @import("sql/policy.zig");
 pub const rewrite = @import("sql/rewrite.zig");
 pub const english_stem = @import("sql/english_stem.zig");

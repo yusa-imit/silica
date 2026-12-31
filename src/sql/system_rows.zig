@@ -1586,7 +1586,7 @@ const Rows = struct {
             .proargmodes = if (has_modes) @as(?[]const []const u8, modes) else null,
             .proargnames = if (has_names) @as(?[]const []const u8, names) else null,
             .prosrc = info.body,
-            .proconfig = if (info.path == null) null else try self.settingsOf(info),
+            .proconfig = if (info.settings.len > 0) info.settings else null,
             .proacl = try self.privilegesOf(.function, "", info.name),
         });
     }
@@ -1631,13 +1631,6 @@ const Rows = struct {
             if (own.isIn(schema_mod.split(beside).schema)) return found.number;
         }
         return 0;
-    }
-
-    /// The settings of its own that a function has.
-    fn settingsOf(self: *Rows, function: *const StoredFunction) ![]const []const u8 {
-        const gpa = self.arena;
-        const setting = try std.mem.concat(gpa, u8, &.{ "search_path=", function.path_text });
-        return gpa.dupe([]const u8, &.{setting});
     }
 
     fn addTriggers(self: *Rows) !void {

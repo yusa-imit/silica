@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Settings of a function**: `CREATE FUNCTION ... SET timezone = 'UTC'`, `SET work_mem FROM CURRENT` and
+  `ALTER FUNCTION ... SET` or `RESET` take any setting, and not only `search_path`. It has the value while the function
+  runs, and `current_setting` in the function shows it, also for `search_path`.
 - **Trigger functions that you need not write**: `tsvector_update_trigger`, `tsvector_update_trigger_column` and
   `suppress_redundant_updates_trigger` of PostgreSQL, and the extension `moddatetime`.
 - **`silica.testing.Machine`**, a computer that loses its power, for the tests of your program. The program and its

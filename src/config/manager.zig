@@ -71,6 +71,8 @@ pub const Setting = struct {
     session: []const u8,
     /// The value of SET LOCAL, up to the end of the transaction.
     local: ?[]const u8 = null,
+    /// Another one after each SET for the whole session.
+    version: u64 = 0,
     /// What clients know, if the setting is one that they hear about.
     reported: ?[]const u8,
     /// Whether an application has made it. Then the definition belongs to the setting.
@@ -92,9 +94,23 @@ pub const ConfigManager = struct {
     reported_revision: u64 = 0,
     /// What the transaction has changed, or the statement if there is none. The newest one is last.
     changes: std.ArrayList(Change) = .empty,
+    /// The settings of the functions that run. The newest one is last.
+    holds: std.ArrayList(Hold) = .empty,
+    /// How many there have been.
+    hold_count: u64 = 0,
 
     /// What a setting was before a change.
-    const Change = struct { index: usize, session: []const u8, local: ?[]const u8 };
+    const Change = struct {
+        index: usize,
+        session: []const u8,
+        local: ?[]const u8,
+        version: u64,
+        /// The number of the `Hold` that has made it, or 0.
+        hold: u64 = 0,
+    };
+
+    /// A setting that a function has while it runs.
+    const Hold = struct { number: u64, version: u64 };
 
     pub fn init(allocator: Allocator) ConfigManager {
         return .{ .allocator = allocator };
@@ -103,6 +119,7 @@ pub const ConfigManager = struct {
     pub fn deinit(self: *ConfigManager) void {
         self.forgetChanges();
         self.changes.deinit(self.allocator);
+        self.holds.deinit(self.allocator);
         for (self.settings.items) |setting| {
             self.allocator.free(setting.initial);
             self.allocator.free(setting.session);
@@ -270,7 +287,7 @@ pub const ConfigManager = struct {
         errdefer self.allocator.free(initial);
         const session = try self.allocator.dupe(u8, initial);
         // No statement takes it back, so it is no change of one.
-        self.free(self.swap(index, .{ .index = index, .session = session, .local = null }));
+        self.free(self.swap(index, self.ofSession(index, session)));
         self.allocator.free(setting.initial);
         setting.initial = initial;
     }
@@ -282,7 +299,7 @@ pub const ConfigManager = struct {
         assert(setting.definition.is_fixed);
         const session = try canonical(self.allocator, setting.definition, text, setting.value());
         // No transaction takes it back.
-        self.free(self.swap(index, .{ .index = index, .session = session, .local = null }));
+        self.free(self.swap(index, self.ofSession(index, session)));
     }
 
     /// SET SESSION
@@ -292,7 +309,7 @@ pub const ConfigManager = struct {
         if (setting.definition.is_fixed) return error.FixedParameter;
         const session = try canonical(self.allocator, setting.definition, text, setting.value());
         errdefer self.allocator.free(session);
-        try self.change(index, .{ .index = index, .session = session, .local = null });
+        try self.change(index, self.ofSession(index, session));
     }
 
     /// SET LOCAL. Outside of a transaction, it ends with the statement, as in PostgreSQL.
@@ -304,7 +321,58 @@ pub const ConfigManager = struct {
         errdefer self.allocator.free(local);
         const session = try self.allocator.dupe(u8, setting.session);
         errdefer self.allocator.free(session);
-        try self.change(index, .{ .index = index, .session = session, .local = local });
+        const version = self.settings.items[index].version;
+        try self.change(index, .{
+            .index = index,
+            .session = session,
+            .local = local,
+            .version = version,
+        });
+    }
+
+    /// Gives a setting the value that a function has for it, up to `release`.
+    pub fn hold(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
+        try self.holds.ensureUnusedCapacity(self.allocator, 1);
+        try self.setLocal(name, text);
+        self.hold_count += 1;
+        const own = &self.changes.items[self.changes.items.len - 1];
+        own.hold = self.hold_count;
+        self.holds.appendAssumeCapacity(.{ .number = own.hold, .version = own.version });
+    }
+
+    /// Ends the newest `hold`. The setting is what it was before, whatever SET LOCAL has made of it
+    /// since then. As in PostgreSQL, a SET for the whole session stays, and so does what comes
+    /// after it.
+    pub fn release(self: *ConfigManager) void {
+        const own = self.holds.pop().?;
+        var place = self.changes.items.len;
+        while (place > 0) : (place -= 1) {
+            if (self.changes.items[place - 1].hold == own.number) break;
+        } else return; // The transaction has ended, or has gone back to before the function.
+        const old = self.changes.items[place - 1];
+        if (self.settings.items[old.index].version != own.version) return;
+        // Nothing is left to take back, so that a function does not add to the list with each call.
+        self.free(self.swap(old.index, old));
+        var kept = place - 1;
+        for (self.changes.items[place..]) |later| {
+            if (later.index == old.index) {
+                self.free(later);
+            } else {
+                self.changes.items[kept] = later;
+                kept += 1;
+            }
+        }
+        self.changes.shrinkRetainingCapacity(kept);
+    }
+
+    /// A value that SET gives to the whole session.
+    fn ofSession(self: *const ConfigManager, index: usize, session: []const u8) Change {
+        return .{
+            .index = index,
+            .session = session,
+            .local = null,
+            .version = self.revision + 1,
+        };
     }
 
     /// Ends a statement. One that is no part of a transaction is one of its own.
@@ -321,9 +389,15 @@ pub const ConfigManager = struct {
 
     fn swap(self: *ConfigManager, index: usize, new: Change) Change {
         const setting = &self.settings.items[index];
-        const old: Change = .{ .index = index, .session = setting.session, .local = setting.local };
+        const old: Change = .{
+            .index = index,
+            .session = setting.session,
+            .local = setting.local,
+            .version = setting.version,
+        };
         setting.session = new.session;
         setting.local = new.local;
+        setting.version = new.version;
         self.revision += 1;
         return old;
     }
@@ -339,7 +413,7 @@ pub const ConfigManager = struct {
         if (self.settings.items[index].definition.is_fixed) return error.FixedParameter;
         const session = try self.allocator.dupe(u8, self.settings.items[index].initial);
         errdefer self.allocator.free(session);
-        try self.change(index, .{ .index = index, .session = session, .local = null });
+        try self.change(index, self.ofSession(index, session));
     }
 
     /// As in PostgreSQL, the user of the session stays.
@@ -725,6 +799,52 @@ test "a transaction takes its settings back, and SET LOCAL ends with it" {
     try config.resetAll();
     config.rollback();
     try testing.expectEqualStrings("one", config.get("title").?);
+}
+
+test "a function has settings of its own until it ends" {
+    var config = try sampleSettings();
+    defer config.deinit();
+    config.begin();
+    try config.setLocal("title", "outer");
+    const before = config.mark();
+
+    // What SET LOCAL does in the function goes with it.
+    try config.hold("title", "own");
+    try testing.expectEqualStrings("own", config.get("title").?);
+    try config.setLocal("title", "other");
+    try config.set("wait", "3s");
+    config.release();
+    try testing.expectEqualStrings("outer", config.get("title").?);
+    try testing.expectEqualStrings("3s", config.get("wait").?);
+    try testing.expectEqual(before + 1, config.mark());
+    config.rollbackTo(before);
+
+    // SET is for the whole session, also with the value that was there.
+    try config.hold("title", "own");
+    try config.set("title", "");
+    config.release();
+    try testing.expectEqualStrings("", config.get("title").?);
+    config.rollbackTo(before);
+    try testing.expectEqualStrings("outer", config.get("title").?);
+
+    // One that is taken back counts for nothing.
+    try config.hold("title", "own");
+    const inside = config.mark();
+    try config.set("title", "new");
+    config.rollbackTo(inside);
+    try config.hold("title", "inner");
+    config.release();
+    try testing.expectEqualStrings("own", config.get("title").?);
+    config.release();
+    try testing.expectEqualStrings("outer", config.get("title").?);
+    try testing.expectEqual(before, config.mark());
+
+    // The whole transaction can have ended before the function gives back what it had.
+    try config.hold("title", "own");
+    config.rollback();
+    config.release();
+    try testing.expectEqualStrings("", config.get("title").?);
+    try testing.expectEqual(0, config.holds.items.len);
 }
 
 test "SET makes a setting with a dot in its name" {

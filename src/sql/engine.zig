@@ -88,6 +88,7 @@ const catalog_mod = @import("catalog.zig");
 const OuterValues = @import("outer_values.zig").OuterValues;
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
+const own_setting = @import("own_setting.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const access_mod = @import("access.zig");
@@ -1486,10 +1487,10 @@ pub const Database = struct {
     /// The hash of the setting that has been read last.
     path_setting: ?u64 = null,
     path_arena: std.heap.ArenaAllocator,
+    /// Those that `path_arena` has, by the hash of their settings.
+    paths: std.AutoHashMapUnmanaged(u64, schema_mod.Path) = .empty,
     /// How many functions are running.
     path_users: u32 = 0,
-    /// Whether a function runs that has a path of its own, or something that it has called.
-    has_own_path: bool = false,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
@@ -2758,12 +2759,16 @@ pub const Database = struct {
     fn applySettings(self: *Database) void {
         if (self.settings_revision == self.config.revision) return;
         self.settings_revision = self.config.revision;
-        const wait_ms = self.config.milliseconds("lock_timeout");
-        self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
+        self.useLockTimeout();
         self.is_read_only = self.config.isOn("default_transaction_read_only");
         self.is_deferrable = self.config.isOn("default_transaction_deferrable");
         const level = levelNamed(self.config.get("default_transaction_isolation").?);
         self.isolation = isolationOf(level.?);
+    }
+
+    fn useLockTimeout(self: *Database) void {
+        const wait_ms = self.config.milliseconds("lock_timeout");
+        self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
     }
 
     /// Makes the time zone of the session the one of this thread, and what it says about dates, for
@@ -8681,12 +8686,13 @@ pub const Database = struct {
             if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
-    /// What a function gives back at its end. The path is only there if it had another one.
+    /// What a function gives back at its end. The path is only there if it could have another one.
     pub const OuterCall = struct {
         path: ?schema_mod.Path,
-        has_own_path: bool,
         setting: ?u64,
         definer: ?Definer,
+        /// How many settings the function has.
+        held: u32 = 0,
     };
 
     /// Whose privileges count, other than those of the user of the session.
@@ -8708,10 +8714,19 @@ pub const Database = struct {
         const setting = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, user), text);
         if (setting == self.path_setting) return;
         // A function that runs gives the one before it back.
-        if (self.path_users == 0) _ = self.path_arena.reset(.retain_capacity);
-        const path = try schema_mod.Path.parse(self.path_arena.allocator(), text, user);
-        // SAFETY: the setting takes nothing else.
-        self.setPath(path orelse unreachable);
+        if (self.path_users == 0) {
+            self.paths = .empty;
+            _ = self.path_arena.reset(.retain_capacity);
+        }
+        const arena = self.path_arena.allocator();
+        // A function that a query calls for each row reads its path only once.
+        const path = self.paths.get(setting) orelse path: {
+            // SAFETY: the setting takes nothing else.
+            const read = try schema_mod.Path.parse(arena, text, user) orelse unreachable;
+            try self.paths.put(arena, setting, read);
+            break :path read;
+        };
+        self.setPath(path);
         self.path_setting = setting;
     }
 
@@ -8775,23 +8790,28 @@ pub const Database = struct {
         self.catalog.path.has_temporary = self.catalog.temporary.mark != null;
     }
 
-    /// Before a function that has a path of its own, or the privileges of its owner. The caller
+    /// Before a function that has settings of its own, or the privileges of its owner. The caller
     /// needs the result for `leaveCall`.
     pub fn enterFunction(self: *Database, function: *const StoredFunction) EngineError!OuterCall {
-        if (!function.is_definer) return self.enterCall(function.path, null);
+        if (!function.is_definer) return self.enterCall(function.settings, null);
         const owner = try self.ownerOf(&.{ .kind = .function, .name = function.keptName() });
-        return self.enterCall(function.path, .{
+        return self.enterCall(function.settings, .{
             .name = owner,
             .is_function = true,
             .is_restricted = self.isRestricted(),
         });
     }
 
+    /// Before something that needs the settings of a function, and not the function itself.
+    pub fn enterSettings(self: *Database, settings: []const []const u8) EngineError!OuterCall {
+        return self.enterCall(settings, null);
+    }
+
     /// Before the functions run that the owner of a table has put into the query of a view or into
     /// an index. Whoever says REFRESH or REINDEX must not lend them more privileges than that.
     pub fn enterOwner(self: *Database, table: []const u8) EngineError!OuterCall {
         const owner = try self.ownerOf(&.{ .kind = .table, .name = table });
-        return self.enterCall(null, .{
+        return self.enterCall(&.{}, .{
             .name = owner,
             .is_function = false,
             .is_restricted = true,
@@ -8800,38 +8820,47 @@ pub const Database = struct {
 
     fn enterCall(
         self: *Database,
-        path: ?schema_mod.Path,
+        settings: []const []const u8,
         definer: ?Definer,
     ) EngineError!OuterCall {
-        // A setting that changed before the call must not replace the path in it.
+        // The path that the function gives back is the one of now.
         try self.usePath();
-        const has_path = path != null or definer != null;
-        const outer: OuterCall = .{
+        const has_path = settings.len > 0 or definer != null;
+        var outer: OuterCall = .{
             .path = if (has_path) self.catalog.path else null,
-            .has_own_path = self.has_own_path,
             .setting = self.path_setting,
             .definer = self.definer,
         };
         self.path_users += 1;
         errdefer self.leaveCall(outer);
+        if (!has_path) return outer;
         if (definer) |own| {
             self.definer = own;
             self.catalog.user.current = own.name;
         }
-        if (path) |own| {
-            self.setPath(own);
-            self.has_own_path = true;
-        } else if (definer != null and !self.has_own_path) {
-            // `$user` is another one.
-            self.path_revision = null;
-            try self.usePath();
-        }
+        try own_setting.enter(self, settings, &outer.held);
+        if (settings.len > 0) self.useHeldSettings();
+        // `$user` is another one for another user.
+        self.path_revision = null;
+        try self.usePath();
         return outer;
     }
 
+    /// See `ConfigManager.hold`.
+    pub fn holdSetting(self: *Database, name: []const u8, text: []const u8) EngineError!void {
+        self.config.hold(name, text) catch |err| return self.failedSetting(name, text, err);
+    }
+
+    /// Takes the settings that a function can change for what it does itself.
+    fn useHeldSettings(self: *Database) void {
+        self.useTimeZone();
+        self.useLockTimeout();
+    }
+
     pub fn leaveCall(self: *Database, outer: OuterCall) void {
+        own_setting.leave(self, outer.held);
+        if (outer.held > 0) self.useHeldSettings();
         self.path_users -= 1;
-        self.has_own_path = outer.has_own_path;
         self.definer = outer.definer;
         self.catalog.user.current = self.currentUser();
         self.setPath(outer.path orelse return);

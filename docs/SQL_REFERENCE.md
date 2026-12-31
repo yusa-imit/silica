@@ -3376,7 +3376,7 @@ CREATE [OR REPLACE] FUNCTION function_name(
 [IMMUTABLE | STABLE | VOLATILE]
 [STRICT]
 [SECURITY {INVOKER | DEFINER}]
-[SET search_path = schema_name, ...]
+[SET setting {= | TO} value | SET setting FROM CURRENT] ...
 AS 'body';
 ```
 
@@ -3395,7 +3395,11 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
   of any kind.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
 - `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
-  it. `SET search_path` gives it a path of its own.
+  it.
+- `SET search_path = app` gives it a path of its own, and `SET timezone = 'UTC'` or `SET work_mem = '64MB'` another
+  value of a [setting](CONFIGURATION.md) while it runs, for what it calls too. `SET LOCAL` in the function ends with
+  it, and a plain `SET` there is for the whole session. `role`, `session_authorization` and the settings of a
+  transaction cannot be set this way. A procedure with settings of its own cannot COMMIT.
 - A function with the name of a [built-in one](#built-in-functions) can be made, and a warning says that a call still
   means the built-in one. In another schema than `public`, `app.round(x)` calls it.
 
@@ -3608,14 +3612,14 @@ COMMIT and ROLLBACK can stand in the block, as in a procedure.
 ALTER {FUNCTION | PROCEDURE | ROUTINE} name[(type, ...)] {
     RENAME TO new_name | SET SCHEMA schema_name | OWNER TO role_name |
     [IMMUTABLE | STABLE | VOLATILE] [STRICT | CALLED ON NULL INPUT] [SECURITY {INVOKER | DEFINER}]
-    [SET search_path = schema_name, ... | RESET search_path | RESET ALL]
+    [SET setting {= | TO} value | SET setting FROM CURRENT | RESET setting | RESET ALL] ...
 };
 ```
 
 - A view, a DEFAULT, a CHECK, an index and a trigger go on calling a function with another name or schema. The body of
   another function has only the text that somebody wrote, so it asks for the old name.
-- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. Settings other than
-  `search_path` and `DEPENDS ON EXTENSION` are errors.
+- `PARALLEL SAFE`, `COST 100`, `ROWS 10` and `LEAKPROOF` are read and change nothing. `DEPENDS ON EXTENSION` is an
+  error.
 
 ### DROP FUNCTION
 

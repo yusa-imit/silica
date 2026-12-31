@@ -81,7 +81,6 @@ pub fn writeSettings(dump: *Dump) !void {
         const place = &own.place;
         dump.object = place.role;
         for (own.settings) |text| {
-            const setting = stored_setting.split(text);
             const out = dump.out;
             if (place.role.len > 0) {
                 try out.writeAll("ALTER ROLE ");
@@ -90,12 +89,7 @@ pub fn writeSettings(dump: *Dump) !void {
             } else if (place.is_of_database) {
                 try out.writeAll("ALTER DATABASE " ++ privilege.own_name);
             } else try out.writeAll("ALTER ROLE ALL");
-            try out.writeAll(" SET ");
-            try stored_setting.writeName(out, setting.name);
-            try out.writeAll(" TO ");
-            if (std.mem.eql(u8, setting.name, "search_path") and setting.value.len > 0) {
-                try out.writeAll(setting.value); // Its names have their quotes.
-            } else try dump.writeText(setting.value);
+            try dump.writeSetting(text);
             try out.writeAll(";\n");
         }
     }

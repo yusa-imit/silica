@@ -352,6 +352,10 @@ test "ALTER ROLE ... SET" {
     try expectAnswers("stored_setting");
 }
 
+test "CREATE FUNCTION ... SET" {
+    try expectAnswers("function_setting");
+}
+
 test "the cases of letters beyond ASCII" {
     try expectAnswers("letters");
 }

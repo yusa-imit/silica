@@ -54,7 +54,7 @@ pub fn parse(parser: *Parser, name: ?[]const u8) Error!?ast.Stmt {
     return .{ .stored_setting = .{ .role = name, .database = database, .change = change } };
 }
 
-const Change = @FieldType(ast.StoredSettingStmt, "change");
+const Change = ast.SettingChange;
 
 /// SET or RESET, or null for another word.
 pub fn parseChange(parser: *Parser) Error!?Change {

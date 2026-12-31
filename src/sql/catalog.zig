@@ -2457,7 +2457,7 @@ pub const Catalog = struct {
         }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        try self.storeFunction(try stored_function.ofStatement(arena.allocator(), stmt));
+        try self.storeFunction(try stored_function.ofStatement(arena.allocator(), stmt, &.{}));
     }
 
     /// In place of the function that has the name, if there is one.
