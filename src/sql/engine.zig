@@ -11,17 +11,6 @@
 //!   var db = try Database.open(allocator, "app.db", .{});
 //!   defer db.close();
 //!   var result = try db.exec("SELECT * FROM users");
-// TEMPORARILY DISABLED: Test suite hangs (Session 265 - STABILIZATION)
-// Tests re-enabled after fixing the hanging zzz_cleanup_global_registry test.
-// That test caused deadlocks due to race conditions with the global registry.
-const ENABLE_TESTS = true;
-
-// TEMPORARILY DISABLED: PreparedStatement arena lifecycle bug (double-free + memory leak)
-// Root cause: PreparedStatement caches plan in arena, but execute() passes arena to
-// executePlan() which frees it. Need architectural refactor: separate template arena
-// (owned by PreparedStatement) vs execution arena (temporary per-execute call).
-// See .claude/memory/MEMORY.md session 61 for detailed analysis.
-const ENABLE_PREPARED_STMT_TESTS = true;
 
 const std = @import("std");
 const Io = std.Io;
@@ -203,7 +192,6 @@ const SortOp = executor_mod.SortOp;
 const FirstRowsOp = executor_mod.FirstRowsOp;
 const AggregateOp = executor_mod.AggregateOp;
 const JoinOp = executor_mod.JoinOp;
-const MergeJoinOp = executor_mod.MergeJoinOp;
 const ValuesOp = executor_mod.ValuesOp;
 const MaterializedOp = executor_mod.MaterializedOp;
 const with_query = @import("with_query.zig");
@@ -927,7 +915,6 @@ pub const OperatorChain = struct {
     sort: ?*SortOp = null,
     aggregate: ?*AggregateOp = null,
     join: ?*JoinOp = null,
-    merge_join: ?*MergeJoinOp = null,
     values: ?*ValuesOp = null,
     empty: ?*EmptyOp = null,
     materialized: ?*MaterializedOp = null,
@@ -1088,7 +1075,6 @@ pub const OperatorChain = struct {
         if (self.join_side) |side| side.destroy();
         if (self.results) |results| results.destroy();
         if (self.own_needed) |needed| needed.destroy(allocator);
-        if (self.merge_join) |mj| allocator.destroy(mj);
         if (self.values) |v| allocator.destroy(v);
         if (self.empty) |e| allocator.destroy(e);
         if (self.materialized) |m| allocator.destroy(m);
@@ -5831,15 +5817,6 @@ pub const Database = struct {
             break :right try self.buildIterator(join.right, below);
         };
         const condition = join.on_condition;
-        if (join.algorithm == .merge) {
-            const op = try self.operatorOver(MergeJoinOp, &.{ left, right });
-            const join_type = join.join_type;
-            op.* = MergeJoinOp.init(self.io, self.allocator, left, right, join_type, condition);
-            errdefer op.close();
-            ops.merge_join = op;
-            const explanation = self.explanation orelse return op.iterator();
-            return explain_plan.join(explanation, op.iterator(), &join, true, null);
-        }
         const op = try self.operatorOver(JoinOp, &.{ left, right });
         op.* = JoinOp.init(self.io, self.allocator, left, right, join.join_type, condition);
         errdefer op.close();
@@ -10438,7 +10415,6 @@ test "a text with two statements is refused, not cut" {
 }
 
 test "Database open and close" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10463,7 +10439,6 @@ test "Database open and close" {
 }
 
 test "CREATE TABLE via execSQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10487,7 +10462,6 @@ test "CREATE TABLE via execSQL" {
 }
 
 test "CREATE TABLE IF NOT EXISTS" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10513,7 +10487,6 @@ test "CREATE TABLE IF NOT EXISTS" {
 }
 
 test "DROP TABLE via execSQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10536,7 +10509,6 @@ test "DROP TABLE via execSQL" {
 }
 
 test "INSERT and SELECT round-trip" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10575,7 +10547,6 @@ test "INSERT and SELECT round-trip" {
 }
 
 test "INSERT multiple rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10608,7 +10579,6 @@ test "INSERT multiple rows" {
 }
 
 test "SELECT with WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10642,7 +10612,6 @@ test "SELECT with WHERE clause" {
 }
 
 test "SELECT with ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10676,7 +10645,6 @@ test "SELECT with ORDER BY" {
 }
 
 test "ORDER BY on non-selected column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10730,7 +10698,6 @@ test "ORDER BY on non-selected column" {
 }
 
 test "SELECT with LIMIT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10761,7 +10728,6 @@ test "SELECT with LIMIT" {
 }
 
 test "SELECT COUNT(*) aggregate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10799,7 +10765,6 @@ test "SELECT COUNT(*) aggregate" {
 }
 
 test "DELETE with WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10835,7 +10800,6 @@ test "DELETE with WHERE" {
 }
 
 test "UPDATE with WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10871,7 +10835,6 @@ test "UPDATE with WHERE" {
 }
 
 test "SELECT * (all columns)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10902,7 +10865,6 @@ test "SELECT * (all columns)" {
 }
 
 test "table not found error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10919,7 +10881,6 @@ test "table not found error" {
 }
 
 test "duplicate CREATE TABLE error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10939,7 +10900,6 @@ test "duplicate CREATE TABLE error" {
 }
 
 test "DROP TABLE IF EXISTS on nonexistent" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10957,7 +10917,6 @@ test "DROP TABLE IF EXISTS on nonexistent" {
 }
 
 test "empty SELECT result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -10981,7 +10940,6 @@ test "empty SELECT result" {
 }
 
 test "SELECT with expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11012,7 +10970,6 @@ test "SELECT with expression" {
 }
 
 test "SELECT with LIMIT and OFFSET" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11053,7 +11010,6 @@ test "SELECT with LIMIT and OFFSET" {
 }
 
 test "DELETE all rows (no WHERE)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11088,7 +11044,6 @@ test "DELETE all rows (no WHERE)" {
 }
 
 test "UPDATE all rows (no WHERE)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11128,7 +11083,6 @@ test "UPDATE all rows (no WHERE)" {
 }
 
 test "SUM aggregate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11162,7 +11116,6 @@ test "SUM aggregate" {
 }
 
 test "MIN and MAX aggregates" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11200,7 +11153,6 @@ test "MIN and MAX aggregates" {
 }
 
 test "SELECT with compound WHERE (AND)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11236,7 +11188,6 @@ test "SELECT with compound WHERE (AND)" {
 }
 
 test "SELECT with OR in WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11271,7 +11222,6 @@ test "SELECT with OR in WHERE" {
 }
 
 test "NULL value insertion and retrieval" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11303,7 +11253,6 @@ test "NULL value insertion and retrieval" {
 }
 
 test "data persistence across close and reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11348,7 +11297,6 @@ test "data persistence across close and reopen" {
 }
 
 test "multiple tables in same database" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11395,7 +11343,6 @@ test "multiple tables in same database" {
 }
 
 test "parse error returns ParseError" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11412,7 +11359,6 @@ test "parse error returns ParseError" {
 }
 
 test "DROP nonexistent table without IF EXISTS" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11429,7 +11375,6 @@ test "DROP nonexistent table without IF EXISTS" {
 }
 
 test "INNER JOIN two tables" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11475,7 +11420,6 @@ test "INNER JOIN two tables" {
 }
 
 test "LEFT JOIN with unmatched rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11520,7 +11464,6 @@ test "LEFT JOIN with unmatched rows" {
 }
 
 test "GROUP BY with COUNT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11558,7 +11501,6 @@ test "GROUP BY with COUNT" {
 }
 
 test "GROUP BY with SUM" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11593,7 +11535,6 @@ test "GROUP BY with SUM" {
 }
 
 test "AVG aggregate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11631,7 +11572,6 @@ test "AVG aggregate" {
 }
 
 test "multiple aggregates in one query" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11667,7 +11607,6 @@ test "multiple aggregates in one query" {
 }
 
 test "ORDER BY DESC" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11706,7 +11645,6 @@ test "ORDER BY DESC" {
 }
 
 test "SELECT with LIKE in WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11741,7 +11679,6 @@ test "SELECT with LIKE in WHERE" {
 }
 
 test "SELECT with BETWEEN in WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11779,7 +11716,6 @@ test "SELECT with BETWEEN in WHERE" {
 }
 
 test "SELECT with IN list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11814,7 +11750,6 @@ test "SELECT with IN list" {
 }
 
 test "UPDATE with expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11853,7 +11788,6 @@ test "UPDATE with expression" {
 }
 
 test "INSERT and DELETE then re-insert" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11900,7 +11834,6 @@ test "INSERT and DELETE then re-insert" {
 }
 
 test "large INSERT batch" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11940,7 +11873,6 @@ test "large INSERT batch" {
 }
 
 test "SELECT with negative value in WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -11975,7 +11907,6 @@ test "SELECT with negative value in WHERE" {
 }
 
 test "empty table aggregate returns zero" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12003,7 +11934,6 @@ test "empty table aggregate returns zero" {
 }
 
 test "INSERT with NULL explicit and column types" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12036,7 +11966,6 @@ test "INSERT with NULL explicit and column types" {
 }
 
 test "SELECT with IS NULL filter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12071,7 +12000,6 @@ test "SELECT with IS NULL filter" {
 }
 
 test "transaction statements return OK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12095,7 +12023,6 @@ test "transaction statements return OK" {
 // ── Index Selection Tests ──────────────────────
 
 test "index scan: WHERE on PRIMARY KEY integer column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12142,7 +12069,6 @@ test "index scan: WHERE on PRIMARY KEY integer column" {
 }
 
 test "index scan: WHERE PK not found returns empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12174,7 +12100,6 @@ test "index scan: WHERE PK not found returns empty" {
 }
 
 test "index scan: multiple inserts then PK lookup" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12227,7 +12152,6 @@ test "index scan: multiple inserts then PK lookup" {
 }
 
 test "index scan: DELETE then index lookup returns empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12269,7 +12193,6 @@ test "index scan: DELETE then index lookup returns empty" {
 }
 
 test "index scan: UPDATE then index lookup returns updated value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12309,7 +12232,6 @@ test "index scan: UPDATE then index lookup returns updated value" {
 }
 
 test "index scan: text PRIMARY KEY lookup" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12346,7 +12268,6 @@ test "index scan: text PRIMARY KEY lookup" {
 }
 
 test "index scan: non-PK column falls back to full scan" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12379,7 +12300,6 @@ test "index scan: non-PK column falls back to full scan" {
 }
 
 test "index scan: persistence across close/reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12422,7 +12342,6 @@ test "index scan: persistence across close/reopen" {
 }
 
 test "catalog index serialization roundtrip" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const columns = [_]catalog_mod.ColumnInfo{
         .{
             .name = "id",
@@ -12456,7 +12375,6 @@ test "catalog index serialization roundtrip" {
 }
 
 test "catalog index backward compatibility (no indexes)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Serialize without indexes (old format)
     const columns = [_]catalog_mod.ColumnInfo{
         .{ .name = "id", .column_type = .integer, .flags = .{} },
@@ -12481,7 +12399,6 @@ test "catalog index backward compatibility (no indexes)" {
 // ── WAL Mode Integration Tests ─────────────────────
 
 test "WAL mode: CREATE TABLE and INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12526,7 +12443,6 @@ test "WAL mode: CREATE TABLE and INSERT" {
 }
 
 test "WAL mode: data persistence across close and reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12574,7 +12490,6 @@ test "WAL mode: data persistence across close and reopen" {
 }
 
 test "WAL mode: UPDATE and DELETE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12627,7 +12542,6 @@ test "WAL mode: UPDATE and DELETE" {
 }
 
 test "WAL mode: aggregates" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12673,7 +12587,6 @@ test "WAL mode: aggregates" {
 }
 
 test "WAL mode: multiple tables" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12729,7 +12642,6 @@ test "WAL mode: multiple tables" {
 }
 
 test "WAL mode: DROP TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12763,7 +12675,6 @@ test "WAL mode: DROP TABLE" {
 }
 
 test "WAL mode: large batch insert" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12812,7 +12723,6 @@ test "WAL mode: large batch insert" {
 // ── Error Handling Tests ───────────────────────
 
 test "error: parse invalid SQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12831,7 +12741,6 @@ test "error: parse invalid SQL" {
 }
 
 test "error: empty and whitespace SQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12850,7 +12759,6 @@ test "error: empty and whitespace SQL" {
 }
 
 test "error: SELECT from non-existent table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12867,7 +12775,6 @@ test "error: SELECT from non-existent table" {
 }
 
 test "error: INSERT into non-existent table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12887,7 +12794,6 @@ test "error: INSERT into non-existent table" {
 }
 
 test "error: UPDATE non-existent table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12904,7 +12810,6 @@ test "error: UPDATE non-existent table" {
 }
 
 test "error: DELETE from non-existent table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12921,7 +12826,6 @@ test "error: DELETE from non-existent table" {
 }
 
 test "error: CREATE TABLE that already exists" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12944,7 +12848,6 @@ test "error: CREATE TABLE that already exists" {
 }
 
 test "error: DROP TABLE that does not exist" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12961,7 +12864,6 @@ test "error: DROP TABLE that does not exist" {
 }
 
 test "DROP TABLE IF EXISTS on non-existent table succeeds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12980,7 +12882,6 @@ test "DROP TABLE IF EXISTS on non-existent table succeeds" {
 }
 
 test "error: SELECT with non-existent column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13000,7 +12901,6 @@ test "error: SELECT with non-existent column" {
 }
 
 test "error: INSERT column count mismatch" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13024,7 +12924,6 @@ test "error: INSERT column count mismatch" {
 }
 
 test "successive exec calls on same database" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13072,7 +12971,6 @@ test "successive exec calls on same database" {
 }
 
 test "transaction statement returns OK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13095,7 +12993,6 @@ test "transaction statement returns OK" {
 }
 
 test "error: exec after error recovers" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13131,7 +13028,6 @@ test "error: exec after error recovers" {
 // ── MVCC Integration Tests ──────────────────────
 
 test "MVCC: BEGIN starts a transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13157,7 +13053,6 @@ test "MVCC: BEGIN starts a transaction" {
 }
 
 test "MVCC: ROLLBACK aborts a transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13180,7 +13075,6 @@ test "MVCC: ROLLBACK aborts a transaction" {
 }
 
 test "MVCC: double BEGIN returns error message" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13206,7 +13100,6 @@ test "MVCC: double BEGIN returns error message" {
 }
 
 test "MVCC: COMMIT without BEGIN returns warning" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13224,7 +13117,6 @@ test "MVCC: COMMIT without BEGIN returns warning" {
 }
 
 test "MVCC: INSERT in transaction writes versioned rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13265,7 +13157,6 @@ test "MVCC: INSERT in transaction writes versioned rows" {
 }
 
 test "MVCC: multiple inserts in transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13317,7 +13208,6 @@ test "MVCC: multiple inserts in transaction" {
 }
 
 test "MVCC: UPDATE in transaction writes versioned rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13361,7 +13251,6 @@ test "MVCC: UPDATE in transaction writes versioned rows" {
 }
 
 test "MVCC: DELETE in transaction writes versioned rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13393,7 +13282,6 @@ test "MVCC: DELETE in transaction writes versioned rows" {
 }
 
 test "MVCC: auto-commit mode still works" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13426,7 +13314,6 @@ test "MVCC: auto-commit mode still works" {
 }
 
 test "MVCC: a transaction gets its ID when it changes something" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13457,7 +13344,6 @@ test "MVCC: a transaction gets its ID when it changes something" {
 }
 
 test "MVCC: transaction context cleanup on close" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13478,7 +13364,6 @@ test "MVCC: transaction context cleanup on close" {
 }
 
 test "MVCC: mixed auto-commit and explicit transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13519,7 +13404,6 @@ test "MVCC: mixed auto-commit and explicit transaction" {
 }
 
 test "MVCC: ROLLBACK with no BEGIN returns warning" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13537,7 +13421,6 @@ test "MVCC: ROLLBACK with no BEGIN returns warning" {
 }
 
 test "MVCC: ROLLBACK undoes inserted rows visibility" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13603,7 +13486,6 @@ test "MVCC: ROLLBACK undoes inserted rows visibility" {
 }
 
 test "MVCC: committed rows visible in subsequent transactions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13641,7 +13523,6 @@ test "MVCC: committed rows visible in subsequent transactions" {
 }
 
 test "MVCC: empty transaction (BEGIN then COMMIT with no DML)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13667,7 +13548,6 @@ test "MVCC: empty transaction (BEGIN then COMMIT with no DML)" {
 }
 
 test "MVCC: empty transaction (BEGIN then ROLLBACK with no DML)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13693,7 +13573,6 @@ test "MVCC: empty transaction (BEGIN then ROLLBACK with no DML)" {
 }
 
 test "MVCC: DELETE then commit makes row invisible in next txn" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13746,7 +13625,6 @@ test "MVCC: DELETE then commit makes row invisible in next txn" {
 }
 
 test "MVCC: UPDATE then SELECT in same transaction sees updated value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13790,7 +13668,6 @@ test "MVCC: UPDATE then SELECT in same transaction sees updated value" {
 }
 
 test "MVCC: multiple statements with CID progression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13835,7 +13712,6 @@ test "MVCC: multiple statements with CID progression" {
 }
 
 test "MVCC: NULL values in versioned rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13880,7 +13756,6 @@ test "MVCC: NULL values in versioned rows" {
 }
 
 test "MVCC: REPEATABLE READ uses same snapshot across statements" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13930,7 +13805,6 @@ test "MVCC: REPEATABLE READ uses same snapshot across statements" {
 }
 
 test "MVCC: committed INSERT visible after auto-commit SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -13967,7 +13841,6 @@ test "MVCC: committed INSERT visible after auto-commit SELECT" {
 }
 
 test "MVCC: mixed legacy and versioned rows backward compatibility" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14022,7 +13895,6 @@ test "MVCC: mixed legacy and versioned rows backward compatibility" {
 }
 
 test "MVCC: INSERT then DELETE in same transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14061,7 +13933,6 @@ test "MVCC: INSERT then DELETE in same transaction" {
 }
 
 test "MVCC: multiple tables in single transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14111,7 +13982,6 @@ test "MVCC: multiple tables in single transaction" {
 }
 
 test "MVCC: ROLLBACK multi-table transaction leaves all tables unchanged" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14169,7 +14039,6 @@ test "MVCC: ROLLBACK multi-table transaction leaves all tables unchanged" {
 }
 
 test "MVCC: beginTransaction error when already in transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14187,7 +14056,6 @@ test "MVCC: beginTransaction error when already in transaction" {
 }
 
 test "MVCC: commitTransaction error when no active transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14203,7 +14071,6 @@ test "MVCC: commitTransaction error when no active transaction" {
 }
 
 test "MVCC: rollbackTransaction error when no active transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14221,7 +14088,6 @@ test "MVCC: rollbackTransaction error when no active transaction" {
 // ── Lock Manager Integration Tests ───────────────────
 
 test "error recovery: exec succeeds after previous exec error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14264,7 +14130,6 @@ test "error recovery: exec succeeds after previous exec error" {
 }
 
 test "MVCC: transaction commit after successful DML is atomic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Verifies that committed DML in a transaction persists,
     // and can be read in a subsequent auto-commit query.
     var tmp = std.testing.tmpDir(.{});
@@ -14308,7 +14173,6 @@ test "MVCC: transaction commit after successful DML is atomic" {
 }
 
 test "MVCC: transaction rollback makes DML invisible" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14355,7 +14219,6 @@ test "MVCC: transaction rollback makes DML invisible" {
 }
 
 test "MVCC: UPDATE within transaction is visible" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Note: UPDATE/DELETE rollback is a known limitation — they physically modify
     // the B+Tree (delete + re-insert) so rollback doesn't undo the data change.
     // This will be fixed in Milestone 7 (VACUUM & SSI) with proper MVCC versioning.
@@ -14401,7 +14264,6 @@ test "MVCC: UPDATE within transaction is visible" {
 }
 
 test "MVCC: DELETE within transaction removes row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Tests that DELETE within a transaction correctly removes the row
     // from visibility within the same transaction.
     var tmp = std.testing.tmpDir(.{});
@@ -14450,7 +14312,6 @@ test "MVCC: DELETE within transaction removes row" {
 }
 
 test "MVCC: ROLLBACK undoes UPDATE to original value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14528,7 +14389,6 @@ test "MVCC: ROLLBACK undoes UPDATE to original value" {
 }
 
 test "MVCC: ROLLBACK undoes DELETE — row returns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14618,7 +14478,6 @@ test "MVCC: ROLLBACK undoes DELETE — row returns" {
 }
 
 test "WAL mode: transaction rollback preserves committed data" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14673,7 +14532,6 @@ test "WAL mode: transaction rollback preserves committed data" {
 }
 
 test "MVCC: sequential transactions see each other's committed results" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14733,7 +14591,6 @@ test "MVCC: sequential transactions see each other's committed results" {
 }
 
 test "MVCC: INSERT-UPDATE-DELETE in single transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14809,7 +14666,6 @@ test "MVCC: INSERT-UPDATE-DELETE in single transaction" {
 // ── VACUUM Integration Tests ─────────────────────
 
 test "VACUUM: basic VACUUM command" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14854,7 +14710,6 @@ test "VACUUM: basic VACUUM command" {
 }
 
 test "VACUUM: VACUUM specific table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14895,7 +14750,6 @@ test "VACUUM: VACUUM specific table" {
 }
 
 test "VACUUM: error when inside transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14922,7 +14776,6 @@ test "VACUUM: error when inside transaction" {
 }
 
 test "VACUUM: error for nonexistent table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14938,7 +14791,6 @@ test "VACUUM: error for nonexistent table" {
 }
 
 test "VACUUM: cleans aborted transaction rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14996,7 +14848,6 @@ test "VACUUM: cleans aborted transaction rows" {
 }
 
 test "VACUUM: freezes old committed tuples" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15042,7 +14893,6 @@ test "VACUUM: freezes old committed tuples" {
 // ── Savepoint Tests ────────────────────────
 
 test "SAVEPOINT: basic savepoint creation via SQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15069,7 +14919,6 @@ test "SAVEPOINT: basic savepoint creation via SQL" {
 }
 
 test "SAVEPOINT: release savepoint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15100,7 +14949,6 @@ test "SAVEPOINT: release savepoint" {
 }
 
 test "SAVEPOINT: rollback to savepoint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15148,7 +14996,6 @@ test "SAVEPOINT: rollback to savepoint" {
 }
 
 test "SAVEPOINT: error outside transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15172,7 +15019,6 @@ test "SAVEPOINT: error outside transaction" {
 }
 
 test "SAVEPOINT: release nonexistent savepoint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15194,7 +15040,6 @@ test "SAVEPOINT: release nonexistent savepoint" {
 }
 
 test "SAVEPOINT: rollback to nonexistent savepoint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15216,7 +15061,6 @@ test "SAVEPOINT: rollback to nonexistent savepoint" {
 }
 
 test "SAVEPOINT: nested savepoints" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15273,7 +15117,6 @@ test "SAVEPOINT: nested savepoints" {
 }
 
 test "SAVEPOINT: replace same-name savepoint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15350,7 +15193,6 @@ test "SAVEPOINT: replace same-name savepoint" {
 }
 
 test "SAVEPOINT: transaction commit cleans up savepoints" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15393,7 +15235,6 @@ test "SAVEPOINT: transaction commit cleans up savepoints" {
 }
 
 test "SAVEPOINT: transaction rollback cleans up savepoints" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15431,7 +15272,6 @@ test "SAVEPOINT: transaction rollback cleans up savepoints" {
 }
 
 test "MVCC isolation: aborted INSERT invisible after rollback via new transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15473,7 +15313,6 @@ test "MVCC isolation: aborted INSERT invisible after rollback via new transactio
 }
 
 test "MVCC isolation: committed INSERT visible to subsequent transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15517,7 +15356,6 @@ test "MVCC isolation: committed INSERT visible to subsequent transaction" {
 }
 
 test "MVCC isolation: INSERT then commit then DELETE then commit makes row invisible" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15568,7 +15406,6 @@ test "MVCC isolation: INSERT then commit then DELETE then commit makes row invis
 }
 
 test "MVCC isolation: UPDATE then commit reflects new value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15619,7 +15456,6 @@ test "MVCC isolation: UPDATE then commit reflects new value" {
 }
 
 test "MVCC: double commit returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15639,7 +15475,6 @@ test "MVCC: double commit returns error" {
 }
 
 test "MVCC: double rollback returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15659,7 +15494,6 @@ test "MVCC: double rollback returns error" {
 }
 
 test "MVCC: nested BEGIN returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15685,7 +15519,6 @@ test "MVCC: nested BEGIN returns error" {
 }
 
 test "SAVEPOINT: create and release within transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15756,7 +15589,6 @@ test "SAVEPOINT: create and release within transaction" {
 }
 
 test "SAVEPOINT: outside transaction returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15779,7 +15611,6 @@ test "SAVEPOINT: outside transaction returns error" {
 }
 
 test "MVCC isolation: multiple sequential transactions accumulate data" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15843,7 +15674,6 @@ test "MVCC isolation: multiple sequential transactions accumulate data" {
 // ── SSI (Serializable Snapshot Isolation) Tests ───────────────
 
 test "SSI: single serializable transaction commits successfully" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15880,7 +15710,6 @@ test "SSI: single serializable transaction commits successfully" {
 }
 
 test "SSI: sequential serializable transactions succeed" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15935,7 +15764,6 @@ test "SSI: sequential serializable transactions succeed" {
 // ── View integration tests ──────────────────────
 
 test "CREATE VIEW and SELECT from view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15977,7 +15805,6 @@ test "CREATE VIEW and SELECT from view" {
 }
 
 test "DROP VIEW removes view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16005,7 +15832,6 @@ test "DROP VIEW removes view" {
 }
 
 test "DROP VIEW IF EXISTS on non-existent view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16023,7 +15849,6 @@ test "DROP VIEW IF EXISTS on non-existent view" {
 }
 
 test "CREATE OR REPLACE VIEW updates definition" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16064,7 +15889,6 @@ test "CREATE OR REPLACE VIEW updates definition" {
 }
 
 test "CREATE VIEW IF NOT EXISTS does not overwrite" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16100,7 +15924,6 @@ test "CREATE VIEW IF NOT EXISTS does not overwrite" {
 }
 
 test "view with column aliases" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16135,7 +15958,6 @@ test "view with column aliases" {
 }
 
 test "view on empty table returns no rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16166,7 +15988,6 @@ test "view on empty table returns no rows" {
 }
 
 test "view reflects underlying table changes" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16215,7 +16036,6 @@ test "view reflects underlying table changes" {
 }
 
 test "view with WHERE clause filters correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16253,7 +16073,6 @@ test "view with WHERE clause filters correctly" {
 }
 
 test "duplicate CREATE VIEW returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16276,7 +16095,6 @@ test "duplicate CREATE VIEW returns error" {
 }
 
 test "view does not appear in table list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16311,7 +16129,6 @@ test "view does not appear in table list" {
 }
 
 test "view appears in view list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16330,19 +16147,15 @@ test "view appears in view list" {
     var r3 = try db.execSQL("CREATE VIEW v2 AS SELECT x FROM t1");
     defer r3.close(testing.allocator);
 
-    const views = try db.catalog.listViews(testing.allocator);
-    defer {
-        for (views) |v| testing.allocator.free(v);
-        testing.allocator.free(views);
-    }
-
-    try testing.expectEqual(@as(usize, 2), views.len);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const views = try db.catalog.listEntries(arena.allocator(), .view);
+    try testing.expectEqual(2, views.len);
 }
 
 // ── CTE (WITH ... AS) Integration Tests ──────────────────
 
 test "CTE: simple CTE from table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16376,7 +16189,6 @@ test "CTE: simple CTE from table" {
 }
 
 test "CTE: CTE referencing real table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16409,7 +16221,6 @@ test "CTE: CTE referencing real table" {
 }
 
 test "CTE: CTE with column aliases" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16441,7 +16252,6 @@ test "CTE: CTE with column aliases" {
 }
 
 test "CTE: multiple CTEs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16476,7 +16286,6 @@ test "CTE: multiple CTEs" {
 }
 
 test "CTE: CTE with aggregate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16516,7 +16325,6 @@ test "CTE: CTE with aggregate" {
 }
 
 test "CTE: CTE with WHERE in main query" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16551,7 +16359,6 @@ test "CTE: CTE with WHERE in main query" {
 }
 
 test "CTE: empty CTE result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16579,7 +16386,6 @@ test "CTE: empty CTE result" {
 // ── Set Operation Tests ───────────────────────
 
 test "UNION ALL returns all rows from both queries" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16614,7 +16420,6 @@ test "UNION ALL returns all rows from both queries" {
 }
 
 test "UNION removes duplicate rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16649,7 +16454,6 @@ test "UNION removes duplicate rows" {
 }
 
 test "INTERSECT returns only common rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16684,7 +16488,6 @@ test "INTERSECT returns only common rows" {
 }
 
 test "EXCEPT removes rows present in second query" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16722,7 +16525,6 @@ test "EXCEPT removes rows present in second query" {
 }
 
 test "UNION ALL with ORDER BY and LIMIT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16771,7 +16573,6 @@ test "UNION ALL with ORDER BY and LIMIT" {
 }
 
 test "UNION with empty table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16803,7 +16604,6 @@ test "UNION with empty table" {
 }
 
 test "INTERSECT with no common rows returns empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16832,7 +16632,6 @@ test "INTERSECT with no common rows returns empty" {
 }
 
 test "UNION with CTE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16866,7 +16665,6 @@ test "UNION with CTE" {
 }
 
 test "EXCEPT with identical tables returns empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16891,7 +16689,6 @@ test "EXCEPT with identical tables returns empty" {
 }
 
 test "UNION deduplicates within same table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16922,7 +16719,6 @@ test "UNION deduplicates within same table" {
 }
 
 test "SELECT DISTINCT removes duplicate rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16956,7 +16752,6 @@ test "SELECT DISTINCT removes duplicate rows" {
 }
 
 test "SELECT DISTINCT single column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -16986,7 +16781,6 @@ test "SELECT DISTINCT single column" {
 }
 
 test "SELECT DISTINCT with ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17020,7 +16814,6 @@ test "SELECT DISTINCT with ORDER BY" {
 }
 
 test "SELECT DISTINCT with LIMIT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17050,7 +16843,6 @@ test "SELECT DISTINCT with LIMIT" {
 }
 
 test "SELECT DISTINCT with NULLs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17081,7 +16873,6 @@ test "SELECT DISTINCT with NULLs" {
 }
 
 test "SELECT DISTINCT ON returns first row per group" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17126,7 +16917,6 @@ test "SELECT DISTINCT ON returns first row per group" {
 }
 
 test "SELECT DISTINCT ON multiple columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17159,7 +16949,6 @@ test "SELECT DISTINCT ON multiple columns" {
 }
 
 test "SELECT DISTINCT all same rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17189,7 +16978,6 @@ test "SELECT DISTINCT all same rows" {
 }
 
 test "SELECT DISTINCT empty table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17211,7 +16999,6 @@ test "SELECT DISTINCT empty table" {
 }
 
 test "SELECT DISTINCT with WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17246,7 +17033,6 @@ test "SELECT DISTINCT with WHERE clause" {
 // ── CTE advanced scenarios ──────────────────────
 
 test "CTE: CTE referencing another CTE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17279,7 +17065,6 @@ test "CTE: CTE referencing another CTE" {
 }
 
 test "CTE: CTE with JOIN to real table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17324,7 +17109,6 @@ test "CTE: CTE with JOIN to real table" {
 }
 
 test "CTE: CTE with GROUP BY and aggregate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17362,7 +17146,6 @@ test "CTE: CTE with GROUP BY and aggregate" {
 }
 
 test "CTE: CTE with LIMIT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17398,7 +17181,6 @@ test "CTE: CTE with LIMIT" {
 // ── Recursive CTE tests ───────────────────────
 
 test "recursive CTE: counting sequence" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17431,7 +17213,6 @@ test "recursive CTE: counting sequence" {
 }
 
 test "recursive CTE: fibonacci sequence" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17466,7 +17247,6 @@ test "recursive CTE: fibonacci sequence" {
 }
 
 test "recursive CTE: tree traversal" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17507,7 +17287,6 @@ test "recursive CTE: tree traversal" {
 }
 
 test "recursive CTE: single anchor row, no recursion" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17537,7 +17316,6 @@ test "recursive CTE: single anchor row, no recursion" {
 }
 
 test "recursive CTE: powers of 2" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17571,7 +17349,6 @@ test "recursive CTE: powers of 2" {
 }
 
 test "recursive CTE: with main query filter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17605,7 +17382,6 @@ test "recursive CTE: with main query filter" {
 }
 
 test "recursive CTE: with aggregate on result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17633,7 +17409,6 @@ test "recursive CTE: with aggregate on result" {
 }
 
 test "recursive CTE: count result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17663,7 +17438,6 @@ test "recursive CTE: count result" {
 // ── VIEW advanced scenarios ──────────────────────
 
 test "view with JOIN query" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17710,7 +17484,6 @@ test "view with JOIN query" {
 }
 
 test "view with aggregate query" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17753,7 +17526,6 @@ test "view with aggregate query" {
 }
 
 test "view with ORDER BY and LIMIT in definition" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17794,7 +17566,6 @@ test "view with ORDER BY and LIMIT in definition" {
 }
 
 test "view queried with additional WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17831,7 +17602,6 @@ test "view queried with additional WHERE" {
 }
 
 test "view with NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17866,7 +17636,6 @@ test "view with NULL values" {
 // ── Set operations advanced scenarios ──────────────────
 
 test "UNION ALL with NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17904,7 +17673,6 @@ test "UNION ALL with NULL values" {
 }
 
 test "UNION deduplicates NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17943,7 +17711,6 @@ test "UNION deduplicates NULL values" {
 }
 
 test "INTERSECT with NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -17985,7 +17752,6 @@ test "INTERSECT with NULL values" {
 }
 
 test "EXCEPT with NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18022,7 +17788,6 @@ test "EXCEPT with NULL values" {
 }
 
 test "UNION with aggregate queries" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18064,7 +17829,6 @@ test "UNION with aggregate queries" {
 }
 
 test "set operation with DISTINCT on left side" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18102,7 +17866,6 @@ test "set operation with DISTINCT on left side" {
 }
 
 test "CTE with set operation" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18148,7 +17911,6 @@ test "CTE with set operation" {
 }
 
 test "view with multiple columns and WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18195,7 +17957,6 @@ test "view with multiple columns and WHERE" {
 }
 
 test "view persistence across close and reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18242,7 +18003,6 @@ test "view persistence across close and reopen" {
 }
 
 test "recursive CTE: single anchor row with immediate termination" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18271,7 +18031,6 @@ test "recursive CTE: single anchor row with immediate termination" {
 }
 
 test "recursive CTE: with ORDER BY on result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18308,7 +18067,6 @@ test "recursive CTE: with ORDER BY on result" {
 // ── CYCLE Clause Tests (SQL:1999) ────────────────────
 
 test "CYCLE: basic cycle detection in recursive CTE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18355,7 +18113,6 @@ test "CYCLE: basic cycle detection in recursive CTE" {
 }
 
 test "CYCLE: cycle column defaults to 0 for non-cycle rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18398,7 +18155,6 @@ test "CYCLE: cycle column defaults to 0 for non-cycle rows" {
 }
 
 test "CYCLE: cycle terminates recursion" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18444,7 +18200,6 @@ test "CYCLE: cycle terminates recursion" {
 }
 
 test "CYCLE: filter on is_cycle excludes cycle rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18488,7 +18243,6 @@ test "CYCLE: filter on is_cycle excludes cycle rows" {
 }
 
 test "CYCLE: custom TO/DEFAULT values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18521,7 +18275,6 @@ test "CYCLE: custom TO/DEFAULT values" {
 }
 
 test "CYCLE: without CYCLE clause still works (no regression)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18553,7 +18306,6 @@ test "CYCLE: without CYCLE clause still works (no regression)" {
 // ── Updatable View Tests ───────────────────────
 
 test "INSERT through updatable view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18589,7 +18341,6 @@ test "INSERT through updatable view" {
 }
 
 test "UPDATE through updatable view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18622,7 +18373,6 @@ test "UPDATE through updatable view" {
 }
 
 test "DELETE through updatable view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18659,7 +18409,6 @@ test "DELETE through updatable view" {
 }
 
 test "DELETE through updatable view with WHERE merging" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18701,7 +18450,6 @@ test "DELETE through updatable view with WHERE merging" {
 }
 
 test "UPDATE through updatable view with WHERE merging" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18747,7 +18495,6 @@ test "UPDATE through updatable view with WHERE merging" {
 }
 
 test "WITH CHECK OPTION blocks INSERT violating view condition" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18782,7 +18529,6 @@ test "WITH CHECK OPTION blocks INSERT violating view condition" {
 }
 
 test "WITH CHECK OPTION blocks UPDATE violating view condition" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18818,7 +18564,6 @@ test "WITH CHECK OPTION blocks UPDATE violating view condition" {
 }
 
 test "WITH LOCAL CHECK OPTION stored and enforced" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18841,7 +18586,6 @@ test "WITH LOCAL CHECK OPTION stored and enforced" {
 }
 
 test "view without CHECK OPTION allows any INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18867,7 +18611,6 @@ test "view without CHECK OPTION allows any INSERT" {
 }
 
 test "non-updatable view rejects INSERT (aggregates)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18888,7 +18631,6 @@ test "non-updatable view rejects INSERT (aggregates)" {
 }
 
 test "non-updatable view rejects INSERT (DISTINCT)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18908,7 +18650,6 @@ test "non-updatable view rejects INSERT (DISTINCT)" {
 }
 
 test "non-updatable view rejects INSERT (GROUP BY)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18928,7 +18669,6 @@ test "non-updatable view rejects INSERT (GROUP BY)" {
 }
 
 test "INSERT through updatable view with star columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18954,7 +18694,6 @@ test "INSERT through updatable view with star columns" {
 }
 
 test "DELETE all rows through updatable view" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -18981,7 +18720,6 @@ test "DELETE all rows through updatable view" {
 }
 
 test "WITH CHECK OPTION catalog roundtrip" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19005,7 +18743,6 @@ test "WITH CHECK OPTION catalog roundtrip" {
 // ── Stabilization: LIKE edge case tests ──────────────────
 
 test "LIKE with underscore wildcard" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19039,7 +18776,6 @@ test "LIKE with underscore wildcard" {
 }
 
 test "LIKE with percent in middle" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19077,7 +18813,6 @@ test "LIKE with percent in middle" {
 }
 
 test "NOT LIKE filters matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19106,7 +18841,6 @@ test "NOT LIKE filters matching rows" {
 }
 
 test "LIKE with no wildcard is case-sensitive exact match" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19140,7 +18874,6 @@ test "LIKE with no wildcard is case-sensitive exact match" {
 // ── Stabilization: NULL three-valued logic tests ───────────────
 
 test "NULL AND FALSE yields FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19162,7 +18895,6 @@ test "NULL AND FALSE yields FALSE" {
 }
 
 test "NULL OR TRUE yields TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19188,7 +18920,6 @@ test "NULL OR TRUE yields TRUE" {
 }
 
 test "NULL AND TRUE yields NULL (row excluded)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19211,7 +18942,6 @@ test "NULL AND TRUE yields NULL (row excluded)" {
 }
 
 test "NULL OR FALSE yields NULL (row excluded)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19235,7 +18965,6 @@ test "NULL OR FALSE yields NULL (row excluded)" {
 // ── Stabilization: non-updatable view rejection tests ─────────────
 
 test "non-updatable view rejects INSERT (set operation / UNION)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19257,7 +18986,6 @@ test "non-updatable view rejects INSERT (set operation / UNION)" {
 }
 
 test "non-updatable view rejects UPDATE (JOIN)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19280,7 +19008,6 @@ test "non-updatable view rejects UPDATE (JOIN)" {
 }
 
 test "non-updatable view rejects DELETE (HAVING clause)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19303,7 +19030,6 @@ test "non-updatable view rejects DELETE (HAVING clause)" {
 }
 
 test "non-updatable view rejects INSERT (CTE)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19326,7 +19052,6 @@ test "non-updatable view rejects INSERT (CTE)" {
 // ── Stabilization: set operation edge case tests ───────────────
 
 test "UNION ALL with both sides empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19349,7 +19074,6 @@ test "UNION ALL with both sides empty" {
 }
 
 test "INTERSECT with one side empty returns empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19374,7 +19098,6 @@ test "INTERSECT with one side empty returns empty" {
 }
 
 test "EXCEPT with empty right side returns all left rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19408,7 +19131,6 @@ test "EXCEPT with empty right side returns all left rows" {
 // ── Stabilization: arithmetic edge case ──────────────────
 
 test "integer arithmetic in SELECT expressions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19437,7 +19159,6 @@ test "integer arithmetic in SELECT expressions" {
 // ── Stabilization: IS NULL / IS NOT NULL edge cases ──────────────
 
 test "IS NULL and IS NOT NULL with mixed values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19477,7 +19198,6 @@ test "IS NULL and IS NOT NULL with mixed values" {
 // ── Stabilization: CASE expression tests ─────────────────
 
 test "CASE WHEN with NULL comparison" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19514,7 +19234,6 @@ test "CASE WHEN with NULL comparison" {
 // ── Stabilization: IN list test ────────────────────
 
 test "IN list with multiple matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19549,7 +19268,6 @@ test "IN list with multiple matches" {
 // ── Stabilization: BETWEEN test ────────────────────
 
 test "NOT BETWEEN excludes range" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19583,7 +19301,6 @@ test "NOT BETWEEN excludes range" {
 // ── Window Functions: Milestone 9 ────────────────────
 
 test "ROW_NUMBER() OVER (ORDER BY ...)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19626,7 +19343,6 @@ test "ROW_NUMBER() OVER (ORDER BY ...)" {
 }
 
 test "RANK() with ties" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19664,7 +19380,6 @@ test "RANK() with ties" {
 }
 
 test "DENSE_RANK() with ties" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19702,7 +19417,6 @@ test "DENSE_RANK() with ties" {
 }
 
 test "ROW_NUMBER() with PARTITION BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19754,7 +19468,6 @@ test "ROW_NUMBER() with PARTITION BY" {
 }
 
 test "SUM() OVER (aggregate as window function)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19794,7 +19507,6 @@ test "SUM() OVER (aggregate as window function)" {
 }
 
 test "COUNT(*) OVER (PARTITION BY ...)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19834,7 +19546,6 @@ test "COUNT(*) OVER (PARTITION BY ...)" {
 }
 
 test "LAG() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19874,7 +19585,6 @@ test "LAG() window function" {
 }
 
 test "LEAD() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19913,7 +19623,6 @@ test "LEAD() window function" {
 }
 
 test "FIRST_VALUE() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19950,7 +19659,6 @@ test "FIRST_VALUE() window function" {
 }
 
 test "NTILE() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -19996,7 +19704,6 @@ test "NTILE() window function" {
 }
 
 test "Multiple window functions in single SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20038,7 +19745,6 @@ test "Multiple window functions in single SELECT" {
 }
 
 test "Window function with empty OVER()" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20071,7 +19777,6 @@ test "Window function with empty OVER()" {
 }
 
 test "Window function with alias" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20104,7 +19809,6 @@ test "Window function with alias" {
 }
 
 test "LAST_VALUE() window function with default frame" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20145,7 +19849,6 @@ test "LAST_VALUE() window function with default frame" {
 }
 
 test "LAST_VALUE() with ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20185,7 +19888,6 @@ test "LAST_VALUE() with ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
 }
 
 test "NTH_VALUE() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20225,7 +19927,6 @@ test "NTH_VALUE() window function" {
 }
 
 test "NTH_VALUE() with n > partition size returns NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20257,7 +19958,6 @@ test "NTH_VALUE() with n > partition size returns NULL" {
 }
 
 test "PERCENT_RANK() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20307,7 +20007,6 @@ test "PERCENT_RANK() window function" {
 }
 
 test "PERCENT_RANK() single row returns 0.0" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20333,7 +20032,6 @@ test "PERCENT_RANK() single row returns 0.0" {
 }
 
 test "CUME_DIST() window function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20383,7 +20081,6 @@ test "CUME_DIST() window function" {
 }
 
 test "CUME_DIST() single row returns 1.0" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20409,7 +20106,6 @@ test "CUME_DIST() single row returns 1.0" {
 }
 
 test "Window function with NULL in PARTITION BY column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20463,7 +20159,6 @@ test "Window function with NULL in PARTITION BY column" {
 }
 
 test "Window aggregate SUM with NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20506,7 +20201,6 @@ test "Window aggregate SUM with NULL values" {
 }
 
 test "Window aggregate AVG with NULLs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20546,7 +20240,6 @@ test "Window aggregate AVG with NULLs" {
 }
 
 test "LAG() with offset > 1" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20592,7 +20285,6 @@ test "LAG() with offset > 1" {
 }
 
 test "LEAD() with offset > 1" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20638,7 +20330,6 @@ test "LEAD() with offset > 1" {
 }
 
 test "LAG() with default value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20678,7 +20369,6 @@ test "LAG() with default value" {
 }
 
 test "Window function on empty table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20700,7 +20390,6 @@ test "Window function on empty table" {
 }
 
 test "Window function with PARTITION BY and ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20757,7 +20446,6 @@ test "Window function with PARTITION BY and ORDER BY" {
 }
 
 test "Window MIN/MAX aggregate functions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20797,7 +20485,6 @@ test "Window MIN/MAX aggregate functions" {
 }
 
 test "Window function with self-join" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20831,7 +20518,6 @@ test "Window function with self-join" {
 }
 
 test "Window function with CTE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20873,7 +20559,6 @@ test "Window function with CTE" {
 }
 
 test "Window function LAST_VALUE with empty OVER" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20912,7 +20597,6 @@ test "Window function LAST_VALUE with empty OVER" {
 }
 
 test "DENSE_RANK with multiple partitions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -20960,7 +20644,6 @@ test "DENSE_RANK with multiple partitions" {
 }
 
 test "Window function COUNT(column) skips NULLs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21000,7 +20683,6 @@ test "Window function COUNT(column) skips NULLs" {
 }
 
 test "SUM OVER with ORDER BY (running sum)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21041,7 +20723,6 @@ test "SUM OVER with ORDER BY (running sum)" {
 }
 
 test "WINDOW clause: named window with ROW_NUMBER and RANK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21077,7 +20758,6 @@ test "WINDOW clause: named window with ROW_NUMBER and RANK" {
 }
 
 test "WINDOW clause: named window with aggregate-as-window SUM" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21117,7 +20797,6 @@ test "WINDOW clause: named window with aggregate-as-window SUM" {
 }
 
 test "WINDOW clause: multiple named windows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21151,7 +20830,6 @@ test "WINDOW clause: multiple named windows" {
 }
 
 test "DATE type: CREATE TABLE, INSERT, SELECT with CAST" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21184,7 +20862,6 @@ test "DATE type: CREATE TABLE, INSERT, SELECT with CAST" {
 }
 
 test "TIMESTAMP type: CREATE TABLE, INSERT, SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21217,7 +20894,6 @@ test "TIMESTAMP type: CREATE TABLE, INSERT, SELECT" {
 }
 
 test "DATE arithmetic: date + integer, date - date" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21244,7 +20920,6 @@ test "DATE arithmetic: date + integer, date - date" {
 }
 
 test "NOW() and CURRENT_DATE() functions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21274,7 +20949,6 @@ test "NOW() and CURRENT_DATE() functions" {
 }
 
 test "multi-table INSERT does not produce DuplicateKey" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21329,7 +21003,6 @@ test "multi-table INSERT does not produce DuplicateKey" {
 }
 
 test "multi-table INSERT with constrained cache forces evictions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21412,7 +21085,6 @@ test "multi-table INSERT with constrained cache forces evictions" {
 }
 
 test "INTERVAL type: CAST from text" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21452,7 +21124,6 @@ test "INTERVAL type: CAST from text" {
 }
 
 test "INTERVAL type: CAST to text" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21475,7 +21146,6 @@ test "INTERVAL type: CAST to text" {
 }
 
 test "INTERVAL type: store and retrieve" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21512,7 +21182,6 @@ test "INTERVAL type: store and retrieve" {
 }
 
 test "INTERVAL type: arithmetic with dates" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21553,7 +21222,6 @@ test "INTERVAL type: arithmetic with dates" {
 }
 
 test "INTERVAL type: arithmetic between intervals" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21592,7 +21260,6 @@ test "INTERVAL type: arithmetic between intervals" {
 }
 
 test "INTERVAL type: timestamp arithmetic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21616,7 +21283,6 @@ test "INTERVAL type: timestamp arithmetic" {
 }
 
 test "INTERVAL type: typeof function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21636,7 +21302,6 @@ test "INTERVAL type: typeof function" {
 }
 
 test "INTERVAL type: comparison and ordering" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21677,7 +21342,6 @@ test "INTERVAL type: comparison and ordering" {
 }
 
 test "INTERVAL type: HH:MM:SS format parsing" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21698,7 +21362,6 @@ test "INTERVAL type: HH:MM:SS format parsing" {
 }
 
 test "INTERVAL type: zero interval" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21721,7 +21384,6 @@ test "INTERVAL type: zero interval" {
 }
 
 test "INTERVAL type: multiplication and division" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21751,7 +21413,6 @@ test "INTERVAL type: multiplication and division" {
 }
 
 test "INTERVAL type: date plus interval with time component" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21783,7 +21444,6 @@ test "INTERVAL type: date plus interval with time component" {
 }
 
 test "INTERVAL type: ORDER BY on non-selected column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21828,7 +21488,6 @@ test "INTERVAL type: ORDER BY on non-selected column" {
 }
 
 test "INTERVAL type: negative interval formatting" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21866,7 +21525,6 @@ test "INTERVAL type: negative interval formatting" {
 }
 
 test "NUMERIC type: CREATE TABLE, INSERT, SELECT with CAST" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21906,7 +21564,6 @@ test "NUMERIC type: CREATE TABLE, INSERT, SELECT with CAST" {
 }
 
 test "NUMERIC type: arithmetic in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21946,7 +21603,6 @@ test "NUMERIC type: arithmetic in SELECT" {
 }
 
 test "NUMERIC type: comparison in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -21981,7 +21637,6 @@ test "NUMERIC type: comparison in WHERE clause" {
 }
 
 test "NUMERIC type: CAST roundtrip text→numeric→text" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22008,7 +21663,6 @@ test "NUMERIC type: CAST roundtrip text→numeric→text" {
 }
 
 test "NUMERIC type: CAST integer to numeric" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22030,7 +21684,6 @@ test "NUMERIC type: CAST integer to numeric" {
 }
 
 test "NUMERIC type: CAST numeric to integer rounds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22051,7 +21704,6 @@ test "NUMERIC type: CAST numeric to integer rounds" {
 }
 
 test "DECIMAL type: alias for NUMERIC" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22075,7 +21727,6 @@ test "DECIMAL type: alias for NUMERIC" {
 }
 
 test "NUMERIC type: typeof function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22095,7 +21746,6 @@ test "NUMERIC type: typeof function" {
 }
 
 test "NUMERIC type: mixed scale arithmetic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22116,7 +21766,6 @@ test "NUMERIC type: mixed scale arithmetic" {
 }
 
 test "NUMERIC type: negative arithmetic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22140,7 +21789,6 @@ test "NUMERIC type: negative arithmetic" {
 // ── UUID Integration Tests ──────────────────────
 
 test "UUID type: CREATE TABLE, INSERT, SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22177,7 +21825,6 @@ test "UUID type: CREATE TABLE, INSERT, SELECT" {
 }
 
 test "UUID type: gen_random_uuid() function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22207,7 +21854,6 @@ test "UUID type: gen_random_uuid() function" {
 }
 
 test "UUID type: CAST roundtrip text→uuid→text" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22230,7 +21876,6 @@ test "UUID type: CAST roundtrip text→uuid→text" {
 }
 
 test "UUID type: typeof function" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22251,7 +21896,6 @@ test "UUID type: typeof function" {
 }
 
 test "UUID type: comparison in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22290,7 +21934,6 @@ test "UUID type: comparison in WHERE clause" {
 }
 
 test "UUID type: ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22330,7 +21973,6 @@ test "UUID type: ORDER BY" {
 }
 
 test "UUID type: gen_random_uuid uniqueness" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22359,7 +22001,6 @@ test "UUID type: gen_random_uuid uniqueness" {
 }
 
 test "UUID type: INSERT with gen_random_uuid" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22392,7 +22033,6 @@ test "UUID type: INSERT with gen_random_uuid" {
 }
 
 test "SERIAL type: CREATE TABLE and INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22426,7 +22066,6 @@ test "SERIAL type: CREATE TABLE and INSERT" {
 }
 
 test "BIGSERIAL type: CREATE TABLE and INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22451,7 +22090,6 @@ test "BIGSERIAL type: CREATE TABLE and INSERT" {
 }
 
 test "SERIAL type: CAST to SERIAL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22472,7 +22110,6 @@ test "SERIAL type: CAST to SERIAL" {
 }
 
 test "NUMERIC type: negative values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22508,7 +22145,6 @@ test "NUMERIC type: negative values" {
 }
 
 test "NUMERIC type: arithmetic operations" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22529,7 +22165,6 @@ test "NUMERIC type: arithmetic operations" {
 }
 
 test "UUID type: case-insensitive parsing" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22556,7 +22191,6 @@ test "UUID type: case-insensitive parsing" {
 }
 
 test "JSON type: CREATE TABLE, INSERT, SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22589,7 +22223,6 @@ test "JSON type: CREATE TABLE, INSERT, SELECT" {
 }
 
 test "JSONB type: CREATE TABLE, INSERT, SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22622,7 +22255,6 @@ test "JSONB type: CREATE TABLE, INSERT, SELECT" {
 }
 
 test "JSON type: CAST from various types" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22662,7 +22294,6 @@ test "JSON type: CAST from various types" {
 }
 
 test "JSON/JSONB type: NULL handling" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22695,7 +22326,6 @@ test "JSON/JSONB type: NULL handling" {
 }
 
 test "TIMESTAMP type: microsecond precision" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22726,7 +22356,6 @@ test "TIMESTAMP type: microsecond precision" {
 }
 
 test "DATE type: comparison operators" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22761,7 +22390,6 @@ test "DATE type: comparison operators" {
 }
 
 test "TIME type: basic operations" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22792,7 +22420,6 @@ test "TIME type: basic operations" {
 }
 
 test "INTERVAL type: negative days formatting" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22813,7 +22440,6 @@ test "INTERVAL type: negative days formatting" {
 }
 
 test "INTERVAL type: date plus interval in table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22841,7 +22467,6 @@ test "INTERVAL type: date plus interval in table" {
 // ── ENUM Type Tests ────────────────────────
 
 test "CREATE TYPE AS ENUM basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22859,7 +22484,6 @@ test "CREATE TYPE AS ENUM basic" {
 }
 
 test "DROP TYPE basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22878,7 +22502,6 @@ test "DROP TYPE basic" {
 }
 
 test "DROP TYPE IF EXISTS no error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22896,7 +22519,6 @@ test "DROP TYPE IF EXISTS no error" {
 }
 
 test "CREATE TYPE duplicate name error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22914,7 +22536,6 @@ test "CREATE TYPE duplicate name error" {
 }
 
 test "DROP TYPE nonexistent error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22931,7 +22552,6 @@ test "DROP TYPE nonexistent error" {
 }
 
 test "CREATE DOMAIN basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22955,7 +22575,6 @@ test "CREATE DOMAIN basic" {
 }
 
 test "CREATE DOMAIN without constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22978,7 +22597,6 @@ test "CREATE DOMAIN without constraint" {
 }
 
 test "DROP DOMAIN basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22997,7 +22615,6 @@ test "DROP DOMAIN basic" {
 }
 
 test "DROP DOMAIN IF EXISTS no error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23015,7 +22632,6 @@ test "DROP DOMAIN IF EXISTS no error" {
 }
 
 test "CREATE DOMAIN duplicate name error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23033,7 +22649,6 @@ test "CREATE DOMAIN duplicate name error" {
 }
 
 test "DROP DOMAIN nonexistent error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23054,7 +22669,6 @@ test "DROP DOMAIN nonexistent error" {
 }
 
 test "CREATE DOMAIN conflicts with table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23072,7 +22686,6 @@ test "CREATE DOMAIN conflicts with table" {
 }
 
 test "CREATE DOMAIN conflicts with enum" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23090,7 +22703,6 @@ test "CREATE DOMAIN conflicts with enum" {
 }
 
 test "ANY operator with array literal" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23117,7 +22729,6 @@ test "ANY operator with array literal" {
 }
 
 test "ALL operator with array literal" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23144,7 +22755,6 @@ test "ALL operator with array literal" {
 }
 
 test "ANY with array column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23167,7 +22777,6 @@ test "ANY with array column" {
 }
 
 test "ALL with comparison operators" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23195,7 +22804,6 @@ test "ALL with comparison operators" {
 // ── unnest() Table Function Tests ────────────────────
 
 test "unnest() with integer array" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23219,7 +22827,6 @@ test "unnest() with integer array" {
 }
 
 test "unnest() with text array" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23238,7 +22845,6 @@ test "unnest() with text array" {
 }
 
 test "unnest() with single-element array" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23253,7 +22859,6 @@ test "unnest() with single-element array" {
 }
 
 test "unnest() column name default" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23267,7 +22872,6 @@ test "unnest() column name default" {
 }
 
 test "unnest() with alias" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23281,7 +22885,6 @@ test "unnest() with alias" {
 }
 
 test "unnest() with array of booleans" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23304,7 +22907,6 @@ test "unnest() with array of booleans" {
 }
 
 test "unnest() with WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23324,7 +22926,6 @@ test "unnest() with WHERE clause" {
 }
 
 test "unnest() with ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23350,7 +22951,6 @@ test "unnest() with ORDER BY" {
 // ── WITH ORDINALITY Table Function Tests ─────────────────
 
 test "unnest() WITH ORDINALITY — integer array, default column names" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23378,7 +22978,6 @@ test "unnest() WITH ORDINALITY — integer array, default column names" {
 }
 
 test "unnest() WITH ORDINALITY AS t(val, ord) — column aliases" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23401,7 +23000,6 @@ test "unnest() WITH ORDINALITY AS t(val, ord) — column aliases" {
 }
 
 test "unnest() WITH ORDINALITY — text array" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23430,7 +23028,6 @@ test "unnest() WITH ORDINALITY — text array" {
 }
 
 test "unnest() WITH ORDINALITY — single element" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23446,7 +23043,6 @@ test "unnest() WITH ORDINALITY — single element" {
 }
 
 test "unnest() WITH ORDINALITY — column name 'ordinality' accessible" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23468,7 +23064,6 @@ test "unnest() WITH ORDINALITY — column name 'ordinality' accessible" {
 }
 
 test "unnest() WITH ORDINALITY — WHERE filter on ordinality column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23497,7 +23092,6 @@ test "unnest() WITH ORDINALITY — WHERE filter on ordinality column" {
 }
 
 test "unnest() WITH ORDINALITY — ORDER BY ordinality DESC reverses output" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23523,7 +23117,6 @@ test "unnest() WITH ORDINALITY — ORDER BY ordinality DESC reverses output" {
 }
 
 test "generate_series() WITH ORDINALITY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23554,7 +23147,6 @@ test "generate_series() WITH ORDINALITY" {
 }
 
 test "generate_series() WITH ORDINALITY — step 2" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23581,7 +23173,6 @@ test "generate_series() WITH ORDINALITY — step 2" {
 }
 
 test "json_array_elements() WITH ORDINALITY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23608,7 +23199,6 @@ test "json_array_elements() WITH ORDINALITY" {
 }
 
 test "unnest() without ORDINALITY still works (no regression)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23628,7 +23218,6 @@ test "unnest() without ORDINALITY still works (no regression)" {
 }
 
 test "ts_headline: basic usage" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23648,7 +23237,6 @@ test "ts_headline: basic usage" {
 }
 
 test "ts_headline: multiple query terms" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23665,7 +23253,6 @@ test "ts_headline: multiple query terms" {
 }
 
 test "ts_headline: no match" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23708,7 +23295,6 @@ test "ts_headline: no match" {
 // }
 
 test "SELECT division by zero: proper cleanup with defer" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -23726,7 +23312,6 @@ test "SELECT division by zero: proper cleanup with defer" {
 // ── Stabilization: Additional Edge Case Tests ────────────────
 
 test "edge case: multiple ORDER BY columns with mixed ASC/DESC" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Verify complex ORDER BY sorting is stable and correct
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -23771,7 +23356,6 @@ test "edge case: multiple ORDER BY columns with mixed ASC/DESC" {
 }
 
 test "edge case: WHERE with complex boolean expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // Verify AND/OR precedence and short-circuit evaluation
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -23804,7 +23388,6 @@ test "edge case: WHERE with complex boolean expression" {
 }
 
 test "CREATE FUNCTION and DROP FUNCTION integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23855,7 +23438,6 @@ test "CREATE FUNCTION and DROP FUNCTION integration" {
 }
 
 test "SQL function with expression body evaluates correctly (named parameter)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23895,7 +23477,6 @@ test "SQL function with expression body evaluates correctly (named parameter)" {
 }
 
 test "SQL function with $1 positional parameter evaluates correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23940,7 +23521,6 @@ test "SQL function with $1 positional parameter evaluates correctly" {
 }
 
 test "SQL function in WHERE clause returns correct rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -23997,7 +23577,6 @@ test "SQL function in WHERE clause returns correct rows" {
 }
 
 test "SQL function in ORDER BY clause affects sort order" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24057,7 +23636,6 @@ test "SQL function in ORDER BY clause affects sort order" {
 // ── Milestone 14H: Trigger Engine Integration Tests ──────────────
 
 test "CREATE TRIGGER and DROP TRIGGER integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24095,7 +23673,6 @@ test "CREATE TRIGGER and DROP TRIGGER integration" {
 }
 
 test "CREATE OR REPLACE TRIGGER integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24133,7 +23710,6 @@ test "CREATE OR REPLACE TRIGGER integration" {
 }
 
 test "ALTER TRIGGER ENABLE/DISABLE integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24171,7 +23747,6 @@ test "ALTER TRIGGER ENABLE/DISABLE integration" {
 }
 
 test "CREATE TRIGGER with different timings" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24210,7 +23785,6 @@ test "CREATE TRIGGER with different timings" {
 // ── Role Management Tests ──────────────────────
 
 test "CREATE POLICY and DROP POLICY basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -24272,7 +23846,6 @@ test "CREATE POLICY and DROP POLICY basic" {
 }
 
 test "ALTER TABLE RLS commands" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -24311,7 +23884,6 @@ test "ALTER TABLE RLS commands" {
 }
 
 test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -24338,7 +23910,6 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
 }
 
 test "SQL function NULLIF integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -24380,7 +23951,6 @@ test "SQL function NULLIF integration" {
 }
 
 test "SQL function GREATEST integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -24432,7 +24002,6 @@ test "SQL function GREATEST integration" {
 }
 
 test "SQL function LEAST integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -24476,7 +24045,6 @@ test "SQL function LEAST integration" {
 }
 
 test "SQL function COALESCE integration" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -24518,7 +24086,6 @@ test "SQL function COALESCE integration" {
 }
 
 test "CREATE INDEX creates index on table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24549,7 +24116,6 @@ test "CREATE INDEX creates index on table" {
 }
 
 test "CREATE INDEX IF NOT EXISTS" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24577,7 +24143,6 @@ test "CREATE INDEX IF NOT EXISTS" {
 }
 
 test "CREATE UNIQUE INDEX creates unique index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24607,7 +24172,6 @@ test "CREATE UNIQUE INDEX creates unique index" {
 }
 
 test "CREATE INDEX with INCLUDE clause stores included columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24639,7 +24203,6 @@ test "CREATE INDEX with INCLUDE clause stores included columns" {
 }
 
 test "DROP INDEX removes index from table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24677,7 +24240,6 @@ test "DROP INDEX removes index from table" {
 }
 
 test "DROP INDEX IF EXISTS does not error when index missing" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24701,7 +24263,6 @@ test "DROP INDEX IF EXISTS does not error when index missing" {
 }
 
 test "CREATE INDEX USING HASH parses successfully" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24729,7 +24290,6 @@ test "CREATE INDEX USING HASH parses successfully" {
 }
 
 test "CREATE INDEX USING HASH stores hash index in catalog" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24764,7 +24324,6 @@ test "CREATE INDEX USING HASH stores hash index in catalog" {
 }
 
 test "CREATE UNIQUE INDEX USING HASH creates unique hash index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24801,7 +24360,6 @@ test "CREATE UNIQUE INDEX USING HASH creates unique hash index" {
 }
 
 test "CREATE INDEX USING BTREE is default if USING clause omitted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24836,7 +24394,6 @@ test "CREATE INDEX USING BTREE is default if USING clause omitted" {
 }
 
 test "CREATE INDEX USING HASH with INCLUDE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24874,7 +24431,6 @@ test "CREATE INDEX USING HASH with INCLUDE clause" {
 }
 
 test "Hash index INSERT stores values in hash index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24906,7 +24462,6 @@ test "Hash index INSERT stores values in hash index" {
 }
 
 test "Hash index equality SELECT uses hash index for equality queries" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -24949,7 +24504,6 @@ test "Hash index equality SELECT uses hash index for equality queries" {
 }
 
 test "Hash index rejects range queries and falls back to seq scan" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25032,7 +24586,6 @@ test "Hash index rejects range queries and falls back to seq scan" {
 }
 
 test "Hash index supports IN clause for multiple equality checks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25078,7 +24631,6 @@ test "Hash index supports IN clause for multiple equality checks" {
 }
 
 test "CREATE INDEX USING HASH IF NOT EXISTS" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25110,7 +24662,6 @@ test "CREATE INDEX USING HASH IF NOT EXISTS" {
 }
 
 test "Hash index with NULL values in indexed column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25144,7 +24695,6 @@ test "Hash index with NULL values in indexed column" {
 }
 
 test "Hash index error when no column specified in CREATE INDEX" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25174,7 +24724,6 @@ test "Hash index error when no column specified in CREATE INDEX" {
 // ── CREATE INDEX CONCURRENTLY tests ───────────────────
 
 test "Parse CREATE INDEX CONCURRENTLY basic syntax" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25206,7 +24755,6 @@ test "Parse CREATE INDEX CONCURRENTLY basic syntax" {
 }
 
 test "Create index concurrently on empty table starts in building state" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25236,7 +24784,6 @@ test "Create index concurrently on empty table starts in building state" {
 }
 
 test "Create unique index concurrently should mark as unique" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25265,7 +24812,6 @@ test "Create unique index concurrently should mark as unique" {
 }
 
 test "Create index concurrently with IF NOT EXISTS" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25297,7 +24843,6 @@ test "Create index concurrently with IF NOT EXISTS" {
 }
 
 test "Create index concurrently with USING clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25321,7 +24866,6 @@ test "Create index concurrently with USING clause" {
 }
 
 test "Create index concurrently with INCLUDE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25347,7 +24891,6 @@ test "Create index concurrently with INCLUDE clause" {
 }
 
 test "Create unique index concurrently with multiple columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25379,7 +24922,6 @@ test "Create unique index concurrently with multiple columns" {
 }
 
 test "Concurrent writes still work during index build" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25407,7 +24949,6 @@ test "Concurrent writes still work during index build" {
 }
 
 test "Index marked valid after successful build" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25435,7 +24976,6 @@ test "Index marked valid after successful build" {
 }
 
 test "Second create index concurrently on same name fails" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25471,7 +25011,6 @@ test "Second create index concurrently on same name fails" {
 }
 
 test "Create unique index concurrently with hash type" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25503,7 +25042,6 @@ test "Create unique index concurrently with hash type" {
 // ── REINDEX tests ─────────────────────────
 
 test "REINDEX INDEX rebuilds a btree index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25550,7 +25088,6 @@ test "REINDEX INDEX rebuilds a btree index" {
 }
 
 test "REINDEX INDEX rebuilds a hash index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25597,14 +25134,12 @@ test "REINDEX INDEX rebuilds a hash index" {
 }
 
 test "REINDEX INDEX on gin index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     // SKIP: TSVECTOR type not implemented yet (Phase 5+)
     // This test will be enabled when full-text search types are added
     return error.SkipZigTest;
 }
 
 test "REINDEX TABLE rebuilds all indexes on a table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25653,7 +25188,6 @@ test "REINDEX TABLE rebuilds all indexes on a table" {
 }
 
 test "REINDEX INDEX handles concurrent index state" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25681,7 +25215,6 @@ test "REINDEX INDEX handles concurrent index state" {
 }
 
 test "REINDEX INDEX updates statistics" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25718,7 +25251,6 @@ test "REINDEX INDEX updates statistics" {
 }
 
 test "REINDEX INDEX on nonexistent index fails" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25740,7 +25272,6 @@ test "REINDEX INDEX on nonexistent index fails" {
 }
 
 test "REINDEX TABLE on nonexistent table fails" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25762,7 +25293,6 @@ test "REINDEX TABLE on nonexistent table fails" {
 }
 
 test "REINDEX TABLE on table without indexes succeeds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25790,7 +25320,6 @@ test "REINDEX TABLE on table without indexes succeeds" {
 }
 
 test "REINDEX DATABASE rebuilds all indexes" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25823,7 +25352,6 @@ test "REINDEX DATABASE rebuilds all indexes" {
 }
 
 test "REINDEX INDEX preserves index type" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25859,7 +25387,6 @@ test "REINDEX INDEX preserves index type" {
 }
 
 test "REINDEX INDEX preserves UNIQUE constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -25903,7 +25430,6 @@ test "REINDEX INDEX preserves UNIQUE constraint" {
 }
 
 test "REINDEX INDEX on invalid index state" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26007,7 +25533,6 @@ const ReindexFixture = struct {
 };
 
 test "REINDEX TABLE keeps every row in every kind of index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26028,7 +25553,6 @@ test "REINDEX TABLE keeps every row in every kind of index" {
 }
 
 test "REINDEX keeps UNIQUE enforced" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     inline for (.{ "REINDEX TABLE users", "REINDEX DATABASE", "REINDEX INDEX idx_nick" }) |sql| {
         var fixture: ReindexFixture = undefined;
         try fixture.init(.{});
@@ -26054,7 +25578,6 @@ test "REINDEX keeps UNIQUE enforced" {
 }
 
 test "REINDEX skips the row that a rejected INSERT left behind" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26087,7 +25610,6 @@ test "REINDEX skips the row that a rejected INSERT left behind" {
 }
 
 test "REINDEX INDEX builds a new index and leaves the others alone" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26112,7 +25634,6 @@ test "REINDEX INDEX builds a new index and leaves the others alone" {
 }
 
 test "REINDEX DATABASE keeps every row and survives reopening" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     inline for (.{ false, true }) |wal_mode| {
         var fixture: ReindexFixture = undefined;
         try fixture.init(.{ .wal_mode = wal_mode });
@@ -26147,7 +25668,6 @@ test "REINDEX DATABASE keeps every row and survives reopening" {
 }
 
 test "REINDEX TABLE after most rows were deleted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     inline for (.{ false, true }) |wal_mode| {
         var fixture: ReindexFixture = undefined;
         try fixture.init(.{ .wal_mode = wal_mode });
@@ -26168,7 +25688,6 @@ test "REINDEX TABLE after most rows were deleted" {
 }
 
 test "REINDEX covers rows of an open transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26188,7 +25707,6 @@ test "REINDEX covers rows of an open transaction" {
 }
 
 test "REINDEX reports duplicates and keeps the old unique index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     inline for (.{ false, true }) |wal_mode| {
         var fixture: ReindexFixture = undefined;
         try fixture.init(.{ .wal_mode = wal_mode });
@@ -26239,7 +25757,6 @@ test "REINDEX reports duplicates and keeps the old unique index" {
 // ── Indexes that grow and shrink during a statement ─────
 
 test "INSERT of many rows in one statement indexes every row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26258,7 +25775,6 @@ test "INSERT of many rows in one statement indexes every row" {
 }
 
 test "DELETE of most rows keeps the indexes of the rest" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
@@ -26279,7 +25795,6 @@ test "DELETE of most rows keeps the indexes of the rest" {
 // GitHub issue #126: Column-level UNIQUE constraints should auto-create an index
 
 test "Column-level UNIQUE constraint is enforced on duplicate INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26305,7 +25820,6 @@ test "Column-level UNIQUE constraint is enforced on duplicate INSERT" {
 }
 
 test "Table-level single-column UNIQUE constraint is enforced on duplicate INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26331,7 +25845,6 @@ test "Table-level single-column UNIQUE constraint is enforced on duplicate INSER
 }
 
 test "Column-level UNIQUE constraint allows distinct non-duplicate values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26368,8 +25881,6 @@ test "Column-level UNIQUE constraint allows distinct non-duplicate values" {
 // ── PreparedStatement Tests ──────────────────────
 
 test "prepared stmt: basic prepare and execute SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26413,8 +25924,6 @@ test "prepared stmt: basic prepare and execute SELECT" {
 }
 
 test "prepared stmt: bind multiple parameters INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26460,8 +25969,6 @@ test "prepared stmt: bind multiple parameters INSERT" {
 }
 
 test "prepared stmt: repeated execution with different binds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26502,8 +26009,6 @@ test "prepared stmt: repeated execution with different binds" {
 }
 
 test "prepared stmt: SELECT with repeated execution" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26552,8 +26057,6 @@ test "prepared stmt: SELECT with repeated execution" {
 }
 
 test "prepared stmt: NULL parameter binding" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26595,8 +26098,6 @@ test "prepared stmt: NULL parameter binding" {
 }
 
 test "prepared stmt: all parameter types" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26649,8 +26150,6 @@ test "prepared stmt: all parameter types" {
 }
 
 test "prepared stmt: error on invalid SQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26668,8 +26167,6 @@ test "prepared stmt: error on invalid SQL" {
 }
 
 test "prepared stmt: error on wrong parameter count" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26701,8 +26198,6 @@ test "prepared stmt: error on wrong parameter count" {
 }
 
 test "prepared stmt: error on invalid parameter index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26726,8 +26221,6 @@ test "prepared stmt: error on invalid parameter index" {
 }
 
 test "prepared stmt: error on execute without bind" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26751,8 +26244,6 @@ test "prepared stmt: error on execute without bind" {
 }
 
 test "prepared stmt: memory leak detection" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26783,8 +26274,6 @@ test "prepared stmt: memory leak detection" {
 }
 
 test "prepared stmt: complex SELECT with JOIN" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26834,8 +26323,6 @@ test "prepared stmt: complex SELECT with JOIN" {
 }
 
 test "prepared stmt: UPDATE with parameter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26874,8 +26361,6 @@ test "prepared stmt: UPDATE with parameter" {
 }
 
 test "prepared stmt: DELETE with parameter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26913,8 +26398,6 @@ test "prepared stmt: DELETE with parameter" {
 }
 
 test "prepared stmt: SELECT with multiple WHERE parameters" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -26960,8 +26443,6 @@ test "prepared stmt: SELECT with multiple WHERE parameters" {
 }
 
 test "prepared stmt: performance vs direct exec" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27001,8 +26482,6 @@ test "prepared stmt: performance vs direct exec" {
 }
 
 test "prepared stmt: rebind after execution" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27052,8 +26531,6 @@ test "prepared stmt: rebind after execution" {
 }
 
 test "prepared stmt: bind date parameter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27096,8 +26573,6 @@ test "prepared stmt: bind date parameter" {
 }
 
 test "prepared stmt: bind timestamp parameter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27138,8 +26613,6 @@ test "prepared stmt: bind timestamp parameter" {
 }
 
 test "prepared stmt: bind numeric parameter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27179,8 +26652,6 @@ test "prepared stmt: bind numeric parameter" {
 }
 
 test "prepared stmt: bind date in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27241,8 +26712,6 @@ test "prepared stmt: bind date in WHERE clause" {
 // ── $N-Style Parameter Tests ─────────────────────
 
 test "numbered param: $1 in SELECT WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27285,8 +26754,6 @@ test "numbered param: $1 in SELECT WHERE" {
 }
 
 test "numbered param: $1 and $2 in INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27328,8 +26795,6 @@ test "numbered param: $1 and $2 in INSERT" {
 }
 
 test "numbered param: reuse same parameter $1 twice" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27375,8 +26840,6 @@ test "numbered param: reuse same parameter $1 twice" {
 }
 
 test "numbered param: out of order $2 before $1" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27422,8 +26885,6 @@ test "numbered param: out of order $2 before $1" {
 }
 
 test "numbered param: $1-style rejects $0" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27448,8 +26909,6 @@ test "numbered param: $1-style rejects $0" {
 }
 
 test "numbered param: mixed ? and $1 rejected" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    if (!ENABLE_PREPARED_STMT_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27474,7 +26933,6 @@ test "numbered param: mixed ? and $1 rejected" {
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - median with even set" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27513,7 +26971,6 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - median with even set"
 }
 
 test "percentile_cont(0.0) WITHIN GROUP (ORDER BY value) - minimum" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27549,7 +27006,6 @@ test "percentile_cont(0.0) WITHIN GROUP (ORDER BY value) - minimum" {
 }
 
 test "percentile_cont(1.0) WITHIN GROUP (ORDER BY value) - maximum" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27585,7 +27041,6 @@ test "percentile_cont(1.0) WITHIN GROUP (ORDER BY value) - maximum" {
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - single row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27621,7 +27076,6 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - single row" {
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - all NULLs returns NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27652,7 +27106,6 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - all NULLs returns NUL
 }
 
 test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value) - discrete median" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27686,7 +27139,6 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value) - discrete median" {
 }
 
 test "percentile_disc(0.0) WITHIN GROUP (ORDER BY value) - first value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27717,7 +27169,6 @@ test "percentile_disc(0.0) WITHIN GROUP (ORDER BY value) - first value" {
 }
 
 test "percentile_disc(1.0) WITHIN GROUP (ORDER BY value) - last value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27748,7 +27199,6 @@ test "percentile_disc(1.0) WITHIN GROUP (ORDER BY value) - last value" {
 }
 
 test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value DESC) - with descending order" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27782,7 +27232,6 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value DESC) - with descending 
 }
 
 test "mode() WITHIN GROUP (ORDER BY value) - most frequent value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27814,7 +27263,6 @@ test "mode() WITHIN GROUP (ORDER BY value) - most frequent value" {
 }
 
 test "mode() WITHIN GROUP (ORDER BY value) - equal frequency returns smallest" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27846,7 +27294,6 @@ test "mode() WITHIN GROUP (ORDER BY value) - equal frequency returns smallest" {
 }
 
 test "percentile_cont(0.25) WITHIN GROUP (ORDER BY value) - Q1 quartile" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -27888,7 +27335,6 @@ test "percentile_cont(0.25) WITHIN GROUP (ORDER BY value) - Q1 quartile" {
 // ── generate_series() Table Function Tests ─────────────────
 
 test "generate_series basic 1 to 5" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -27920,7 +27366,6 @@ test "generate_series basic 1 to 5" {
 }
 
 test "generate_series with step 2" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -27952,7 +27397,6 @@ test "generate_series with step 2" {
 }
 
 test "generate_series with negative step" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -27984,7 +27428,6 @@ test "generate_series with negative step" {
 }
 
 test "generate_series single element" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -28000,7 +27443,6 @@ test "generate_series single element" {
 }
 
 test "generate_series empty range" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -28012,7 +27454,6 @@ test "generate_series empty range" {
 }
 
 test "generate_series with alias" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -28036,7 +27477,6 @@ test "generate_series with alias" {
 }
 
 test "generate_series with WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -28062,7 +27502,6 @@ test "generate_series with WHERE" {
 // ── RETURNING Clause Tests ──────────────────────
 
 test "INSERT RETURNING *" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28097,7 +27536,6 @@ test "INSERT RETURNING *" {
 }
 
 test "INSERT RETURNING specific column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28134,7 +27572,6 @@ test "INSERT RETURNING specific column" {
 }
 
 test "INSERT RETURNING expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28171,7 +27608,6 @@ test "INSERT RETURNING expression" {
 }
 
 test "UPDATE RETURNING *" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28208,7 +27644,6 @@ test "UPDATE RETURNING *" {
 }
 
 test "UPDATE RETURNING specific column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28248,7 +27683,6 @@ test "UPDATE RETURNING specific column" {
 }
 
 test "DELETE RETURNING *" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28285,7 +27719,6 @@ test "DELETE RETURNING *" {
 }
 
 test "DELETE RETURNING specific column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28321,7 +27754,6 @@ test "DELETE RETURNING specific column" {
 }
 
 test "UPDATE RETURNING multiple rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28363,7 +27795,6 @@ test "UPDATE RETURNING multiple rows" {
 }
 
 test "INSERT RETURNING multiple rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28410,7 +27841,6 @@ test "INSERT RETURNING multiple rows" {
 }
 
 test "percentile_cont with integers" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28450,7 +27880,6 @@ test "percentile_cont with integers" {
 }
 
 test "mode() WITHIN GROUP - all same value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28482,7 +27911,6 @@ test "mode() WITHIN GROUP - all same value" {
 }
 
 test "percentile_cont empty table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28513,7 +27941,6 @@ test "percentile_cont empty table" {
 // ── INSERT ON CONFLICT (UPSERT) Tests ──────────────────
 
 test "INSERT ON CONFLICT DO NOTHING — basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28573,7 +28000,6 @@ test "INSERT ON CONFLICT DO NOTHING — basic" {
 }
 
 test "INSERT ON CONFLICT DO NOTHING — no conflict" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28621,7 +28047,6 @@ test "INSERT ON CONFLICT DO NOTHING — no conflict" {
 }
 
 test "INSERT ON CONFLICT DO UPDATE SET — basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28665,7 +28090,6 @@ test "INSERT ON CONFLICT DO UPDATE SET — basic" {
 }
 
 test "INSERT ON CONFLICT DO UPDATE SET — uses EXCLUDED" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28715,7 +28139,6 @@ test "INSERT ON CONFLICT DO UPDATE SET — uses EXCLUDED" {
 }
 
 test "INSERT ON CONFLICT DO UPDATE SET — with expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28760,7 +28183,6 @@ test "INSERT ON CONFLICT DO UPDATE SET — with expression" {
 }
 
 test "INSERT ON CONFLICT DO NOTHING — multiple values, some conflict" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28807,7 +28229,6 @@ test "INSERT ON CONFLICT DO NOTHING — multiple values, some conflict" {
 }
 
 test "INSERT ON CONFLICT DO UPDATE SET — multiple assignments" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28853,7 +28274,6 @@ test "INSERT ON CONFLICT DO UPDATE SET — multiple assignments" {
 }
 
 test "INSERT ON CONFLICT DO NOTHING — with RETURNING" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28911,7 +28331,6 @@ test "INSERT ON CONFLICT DO NOTHING — with RETURNING" {
 }
 
 test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -28973,7 +28392,6 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction"
 }
 
 test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29038,7 +28456,6 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
 // ============================================================================
 
 test "json_each — basic object returns key-value rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29085,7 +28502,6 @@ test "json_each — basic object returns key-value rows" {
 }
 
 test "json_each — empty object returns no rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29096,7 +28512,6 @@ test "json_each — empty object returns no rows" {
 }
 
 test "json_each — NULL arg returns empty or error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29109,7 +28524,6 @@ test "json_each — NULL arg returns empty or error" {
 }
 
 test "json_each — nested object value stays as JSON text" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29126,7 +28540,6 @@ test "json_each — nested object value stays as JSON text" {
 }
 
 test "json_each_text — string values are unquoted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29171,7 +28584,6 @@ test "json_each_text — string values are unquoted" {
 }
 
 test "json_each_text — null value becomes NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29188,7 +28600,6 @@ test "json_each_text — null value becomes NULL" {
 }
 
 test "json_array_elements — basic array returns element rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29211,7 +28622,6 @@ test "json_array_elements — basic array returns element rows" {
 }
 
 test "json_array_elements — array of objects" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29230,7 +28640,6 @@ test "json_array_elements — array of objects" {
 }
 
 test "json_array_elements — empty array returns no rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29241,7 +28650,6 @@ test "json_array_elements — empty array returns no rows" {
 }
 
 test "json_array_elements — with LIMIT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29260,7 +28668,6 @@ test "json_array_elements — with LIMIT" {
 }
 
 test "json_array_elements_text — string elements unquoted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29279,7 +28686,6 @@ test "json_array_elements_text — string elements unquoted" {
 }
 
 test "json_array_elements_text — null element becomes NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29298,7 +28704,6 @@ test "json_array_elements_text — null element becomes NULL" {
 }
 
 test "jsonb_each — works like json_each" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29315,7 +28720,6 @@ test "jsonb_each — works like json_each" {
 }
 
 test "jsonb_array_elements — works like json_array_elements" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29334,7 +28738,6 @@ test "jsonb_array_elements — works like json_array_elements" {
 }
 
 test "json_each with WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
@@ -29368,7 +28771,6 @@ test "json_each with WHERE clause" {
 // ── LATERAL join support for table-valued functions ──────────────
 
 test "LATERAL — json_each expands column from table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29431,7 +28833,6 @@ test "LATERAL — json_each expands column from table" {
 }
 
 test "LATERAL — json_each multiple rows expand independently" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29473,7 +28874,6 @@ test "LATERAL — json_each multiple rows expand independently" {
 }
 
 test "LATERAL — LEFT JOIN LATERAL with empty JSON object" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29537,7 +28937,6 @@ test "LATERAL — LEFT JOIN LATERAL with empty JSON object" {
 }
 
 test "LATERAL — json_array_elements expands column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29582,7 +28981,6 @@ test "LATERAL — json_array_elements expands column" {
 }
 
 test "LATERAL — generate_series with column as stop" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29626,7 +29024,6 @@ test "LATERAL — generate_series with column as stop" {
 // ── row_to_json Integration Tests ────────────────────
 
 test "row_to_json integration: basic row from table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29689,7 +29086,6 @@ test "row_to_json integration: basic row from table" {
 }
 
 test "row_to_json integration: filtered single row with WHERE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29746,7 +29142,6 @@ test "row_to_json integration: filtered single row with WHERE" {
 // ── FILTER Clause for Aggregate Functions Tests ───────────────
 
 test "FILTER — COUNT(*) FILTER (WHERE condition)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29797,7 +29192,6 @@ test "FILTER — COUNT(*) FILTER (WHERE condition)" {
 }
 
 test "FILTER — COUNT(*) FILTER (WHERE false) returns 0" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29837,7 +29231,6 @@ test "FILTER — COUNT(*) FILTER (WHERE false) returns 0" {
 }
 
 test "FILTER — SUM(x) FILTER (WHERE x > 0)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29877,7 +29270,6 @@ test "FILTER — SUM(x) FILTER (WHERE x > 0)" {
 }
 
 test "FILTER — AVG(x) FILTER (WHERE x IS NOT NULL)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29917,7 +29309,6 @@ test "FILTER — AVG(x) FILTER (WHERE x IS NOT NULL)" {
 }
 
 test "FILTER — Multiple FILTER clauses in one SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -29970,7 +29361,6 @@ test "FILTER — Multiple FILTER clauses in one SELECT" {
 }
 
 test "FILTER — with GROUP BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30050,7 +29440,6 @@ test "FILTER — with GROUP BY" {
 }
 
 test "FILTER — COUNT(DISTINCT x) FILTER (WHERE x > 0)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30094,7 +29483,6 @@ test "FILTER — COUNT(DISTINCT x) FILTER (WHERE x > 0)" {
 // ============================================================================
 
 test "ROLLUP: basic two-column rollup" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30155,7 +29543,6 @@ test "ROLLUP: basic two-column rollup" {
 }
 
 test "ROLLUP: one-column rollup" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30198,7 +29585,6 @@ test "ROLLUP: one-column rollup" {
 }
 
 test "CUBE: basic two-column cube" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30261,7 +29647,6 @@ test "CUBE: basic two-column cube" {
 }
 
 test "GROUPING SETS: explicit three groupings" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30320,7 +29705,6 @@ test "GROUPING SETS: explicit three groupings" {
 }
 
 test "GROUPING SETS: single grouping set" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30365,7 +29749,6 @@ test "GROUPING SETS: single grouping set" {
 }
 
 test "ROLLUP: NULL in non-grouped columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30428,7 +29811,6 @@ test "ROLLUP: NULL in non-grouped columns" {
 // ============================================================================
 
 test "GROUPING() with ROLLUP — detect grand total rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30496,7 +29878,6 @@ test "GROUPING() with ROLLUP — detect grand total rows" {
 }
 
 test "GROUPING() with GROUPING SETS — bitmask for two-arg GROUPING" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30578,7 +29959,6 @@ test "GROUPING() with GROUPING SETS — bitmask for two-arg GROUPING" {
 }
 
 test "GROUPING() returns 0 for regular GROUP BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30625,7 +30005,6 @@ test "GROUPING() returns 0 for regular GROUP BY" {
 }
 
 test "ORDER BY ASC NULLS FIRST — NULLs appear before non-NULLs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30676,7 +30055,6 @@ test "ORDER BY ASC NULLS FIRST — NULLs appear before non-NULLs" {
 }
 
 test "ORDER BY ASC NULLS LAST — NULLs appear after non-NULLs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30727,7 +30105,6 @@ test "ORDER BY ASC NULLS LAST — NULLs appear after non-NULLs" {
 }
 
 test "ORDER BY DESC NULLS LAST — NULLs appear after non-NULLs in DESC sort" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30778,7 +30155,6 @@ test "ORDER BY DESC NULLS LAST — NULLs appear after non-NULLs in DESC sort" {
 }
 
 test "ORDER BY DESC NULLS FIRST — NULLs appear before non-NULLs in DESC sort" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30829,7 +30205,6 @@ test "ORDER BY DESC NULLS FIRST — NULLs appear before non-NULLs in DESC sort" 
 }
 
 test "FETCH FIRST n ROWS ONLY — basic limit" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30866,7 +30241,6 @@ test "FETCH FIRST n ROWS ONLY — basic limit" {
 }
 
 test "FETCH NEXT n ROWS ONLY — NEXT is alias for FIRST" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30903,7 +30277,6 @@ test "FETCH NEXT n ROWS ONLY — NEXT is alias for FIRST" {
 }
 
 test "FETCH FIRST 1 ROW ONLY — singular ROW keyword" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30943,7 +30316,6 @@ test "FETCH FIRST 1 ROW ONLY — singular ROW keyword" {
 }
 
 test "FETCH FIRST 0 ROWS ONLY — zero rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -30976,7 +30348,6 @@ test "FETCH FIRST 0 ROWS ONLY — zero rows" {
 }
 
 test "DEFAULT ASC ordering — NULLs go last without explicit NULLS clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31023,7 +30394,6 @@ test "DEFAULT ASC ordering — NULLs go last without explicit NULLS clause" {
 }
 
 test "DEFAULT DESC ordering — NULLs go first without explicit NULLS clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31070,7 +30440,6 @@ test "DEFAULT DESC ordering — NULLs go first without explicit NULLS clause" {
 }
 
 test "Multi-column ORDER BY with different NULLS policies" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31123,7 +30492,6 @@ test "Multi-column ORDER BY with different NULLS policies" {
 }
 
 test "NULLS FIRST with TEXT column — NULLs sort before text values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31177,7 +30545,6 @@ test "NULLS FIRST with TEXT column — NULLs sort before text values" {
 }
 
 test "FETCH FIRST combined with OFFSET" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31217,7 +30584,6 @@ test "FETCH FIRST combined with OFFSET" {
 }
 
 test "FETCH FIRST more rows than available" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31259,7 +30625,6 @@ test "FETCH FIRST more rows than available" {
 }
 
 test "ORDER BY with all NULLs in column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31309,7 +30674,6 @@ test "ORDER BY with all NULLs in column" {
 }
 
 test "Window function ORDER BY with NULLS FIRST" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31376,7 +30740,6 @@ test "Window function ORDER BY with NULLS FIRST" {
 }
 
 test "GENERATED ALWAYS AS — basic string concatenation" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31428,7 +30791,6 @@ test "GENERATED ALWAYS AS — basic string concatenation" {
 }
 
 test "GENERATED ALWAYS AS — arithmetic expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31476,7 +30838,6 @@ test "GENERATED ALWAYS AS — arithmetic expression" {
 }
 
 test "GENERATED ALWAYS AS — generated column survives UPDATE of base columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31532,7 +30893,6 @@ test "GENERATED ALWAYS AS — generated column survives UPDATE of base columns" 
 }
 
 test "GENERATED ALWAYS AS — error when inserting into generated column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31569,7 +30929,6 @@ test "GENERATED ALWAYS AS — error when inserting into generated column" {
 }
 
 test "GENERATED ALWAYS AS — generated column is selectable like any other" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31624,7 +30983,6 @@ test "GENERATED ALWAYS AS — generated column is selectable like any other" {
 }
 
 test "GENERATED ALWAYS AS — multiple generated columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31674,7 +31032,6 @@ test "GENERATED ALWAYS AS — multiple generated columns" {
 }
 
 test "SERIAL: auto-increment when column omitted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31707,7 +31064,6 @@ test "SERIAL: auto-increment when column omitted" {
 }
 
 test "BIGSERIAL: auto-increment when column omitted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31746,7 +31102,6 @@ test "BIGSERIAL: auto-increment when column omitted" {
 }
 
 test "SERIAL: explicit value skips auto-increment" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31779,7 +31134,6 @@ test "SERIAL: explicit value skips auto-increment" {
 }
 
 test "SERIAL: INSERT without column list auto-increments" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31821,7 +31175,6 @@ test "SERIAL: INSERT without column list auto-increments" {
 }
 
 test "SERIAL: multiple auto-increments in sequence" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31870,7 +31223,6 @@ test "SERIAL: multiple auto-increments in sequence" {
 }
 
 test "SERIAL: auto-increment with NULL omitted from column list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31904,7 +31256,6 @@ test "SERIAL: auto-increment with NULL omitted from column list" {
 }
 
 test "CHECK: basic constraint enforced on INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31928,7 +31279,6 @@ test "CHECK: basic constraint enforced on INSERT" {
 }
 
 test "CHECK: NULL value passes constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31955,7 +31305,6 @@ test "CHECK: NULL value passes constraint" {
 }
 
 test "CHECK: zero fails strictly-greater constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -31976,7 +31325,6 @@ test "CHECK: zero fails strictly-greater constraint" {
 }
 
 test "CHECK: UPDATE enforces constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32000,7 +31348,6 @@ test "CHECK: UPDATE enforces constraint" {
 }
 
 test "CHECK: UPDATE to valid value succeeds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32030,7 +31377,6 @@ test "CHECK: UPDATE to valid value succeeds" {
 }
 
 test "CHECK: multi-column expression references column by name" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32056,7 +31402,6 @@ test "CHECK: multi-column expression references column by name" {
 }
 
 test "CHECK: text comparison constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32082,7 +31427,6 @@ test "CHECK: text comparison constraint" {
 }
 
 test "CHECK: constraint persisted across db reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32113,7 +31457,6 @@ test "CHECK: constraint persisted across db reopen" {
 }
 
 test "CHECK: BETWEEN expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32147,7 +31490,6 @@ test "CHECK: BETWEEN expression" {
 }
 
 test "CHECK: IN expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32176,7 +31518,6 @@ test "CHECK: IN expression" {
 }
 
 test "CHECK: arithmetic expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32203,7 +31544,6 @@ test "CHECK: arithmetic expression" {
 }
 
 test "CHECK: multiple CHECK constraints on one column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32237,7 +31577,6 @@ test "CHECK: multiple CHECK constraints on one column" {
 }
 
 test "SERIAL: counter persists across db reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32277,7 +31616,6 @@ test "SERIAL: counter persists across db reopen" {
 }
 
 test "GENERATED ALWAYS AS — expression persists across db reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32323,7 +31661,6 @@ test "GENERATED ALWAYS AS — expression persists across db reopen" {
 }
 
 test "ALTER TABLE ADD COLUMN — new column appears with NULL for existing rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32377,7 +31714,6 @@ test "ALTER TABLE ADD COLUMN — new column appears with NULL for existing rows"
 }
 
 test "ALTER TABLE ADD COLUMN with DEFAULT — existing rows get default value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32424,7 +31760,6 @@ test "ALTER TABLE ADD COLUMN with DEFAULT — existing rows get default value" {
 }
 
 test "ALTER TABLE RENAME COLUMN — new name accessible, old name fails" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32458,7 +31793,6 @@ test "ALTER TABLE RENAME COLUMN — new name accessible, old name fails" {
 }
 
 test "ALTER TABLE RENAME TO — table accessible under new name" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32493,7 +31827,6 @@ test "ALTER TABLE RENAME TO — table accessible under new name" {
 }
 
 test "ALTER TABLE DROP COLUMN — column no longer accessible" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32528,7 +31861,6 @@ test "ALTER TABLE DROP COLUMN — column no longer accessible" {
 }
 
 test "ALTER TABLE DROP COLUMN IF EXISTS — no error on missing column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32557,7 +31889,6 @@ test "ALTER TABLE DROP COLUMN IF EXISTS — no error on missing column" {
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — odd count — median" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32592,7 +31923,6 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — odd count — median" {
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — even count — interpolated" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32627,7 +31957,6 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — even count — interpol
 }
 
 test "percentile_cont(0.0) and percentile_cont(1.0) — min and max" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32680,7 +32009,6 @@ test "percentile_cont(0.0) and percentile_cont(1.0) — min and max" {
 }
 
 test "percentile_disc(0.5) WITHIN GROUP (ORDER BY v) — discrete percentile" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32715,7 +32043,6 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY v) — discrete percentile" {
 }
 
 test "percentile_disc(0.25) and percentile_disc(0.75) — quartiles" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32772,7 +32099,6 @@ test "percentile_disc(0.25) and percentile_disc(0.75) — quartiles" {
 }
 
 test "percentile_cont — NULL handling (skips NULLs)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32808,7 +32134,6 @@ test "percentile_cont — NULL handling (skips NULLs)" {
 }
 
 test "percentile_cont ORDER BY DESC — reverses sort order" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32847,7 +32172,6 @@ test "percentile_cont ORDER BY DESC — reverses sort order" {
 }
 
 test "percentile_disc WITH GROUP BY — aggregate per group" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32908,7 +32232,6 @@ test "percentile_disc WITH GROUP BY — aggregate per group" {
 }
 
 test "CREATE TABLE AS SELECT — basic copy of all columns from source table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -32953,7 +32276,6 @@ test "CREATE TABLE AS SELECT — basic copy of all columns from source table" {
 }
 
 test "CREATE TABLE AS SELECT — with column selection and WHERE filter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33011,7 +32333,6 @@ test "CREATE TABLE AS SELECT — with column selection and WHERE filter" {
 }
 
 test "CREATE TABLE AS SELECT — with computed/aliased column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33054,7 +32375,6 @@ test "CREATE TABLE AS SELECT — with computed/aliased column" {
 }
 
 test "CREATE TABLE AS SELECT — with aggregation and GROUP BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33119,7 +32439,6 @@ test "CREATE TABLE AS SELECT — with aggregation and GROUP BY" {
 }
 
 test "CREATE TABLE AS SELECT — fails if target table already exists" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33143,7 +32462,6 @@ test "CREATE TABLE AS SELECT — fails if target table already exists" {
 }
 
 test "CREATE TABLE IF NOT EXISTS AS SELECT — succeeds then no-op on second attempt" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33198,7 +32516,6 @@ test "CREATE TABLE IF NOT EXISTS AS SELECT — succeeds then no-op on second att
 // ── IS DISTINCT FROM / IS NOT DISTINCT FROM tests ──────────────
 
 test "IS DISTINCT FROM: NULL IS DISTINCT FROM NULL returns FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33217,7 +32534,6 @@ test "IS DISTINCT FROM: NULL IS DISTINCT FROM NULL returns FALSE" {
 }
 
 test "IS DISTINCT FROM: NULL IS DISTINCT FROM 1 returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33236,7 +32552,6 @@ test "IS DISTINCT FROM: NULL IS DISTINCT FROM 1 returns TRUE" {
 }
 
 test "IS DISTINCT FROM: 1 IS DISTINCT FROM 1 returns FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33255,7 +32570,6 @@ test "IS DISTINCT FROM: 1 IS DISTINCT FROM 1 returns FALSE" {
 }
 
 test "IS DISTINCT FROM: 1 IS DISTINCT FROM 2 returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33274,7 +32588,6 @@ test "IS DISTINCT FROM: 1 IS DISTINCT FROM 2 returns TRUE" {
 }
 
 test "IS DISTINCT FROM: string literals" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33305,7 +32618,6 @@ test "IS DISTINCT FROM: string literals" {
 }
 
 test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM NULL returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33324,7 +32636,6 @@ test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM NULL returns TRUE" {
 }
 
 test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM 1 returns FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33343,7 +32654,6 @@ test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM 1 returns FALSE" {
 }
 
 test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 1 returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33362,7 +32672,6 @@ test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 1 returns TRUE" {
 }
 
 test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 2 returns FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33381,7 +32690,6 @@ test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 2 returns FALSE" {
 }
 
 test "IS NOT DISTINCT FROM: string literals" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33412,7 +32720,6 @@ test "IS NOT DISTINCT FROM: string literals" {
 }
 
 test "IS DISTINCT FROM: with table columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
@@ -33454,7 +32761,6 @@ test "IS DISTINCT FROM: with table columns" {
 }
 
 test "IS NOT DISTINCT FROM: in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
@@ -33486,7 +32792,6 @@ test "IS NOT DISTINCT FROM: in WHERE clause" {
 }
 
 test "IS DISTINCT FROM: in WHERE clause with non-NULL values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
@@ -33516,7 +32821,6 @@ test "IS DISTINCT FROM: in WHERE clause with non-NULL values" {
 }
 
 test "IS DISTINCT FROM: with both operands NULL via expressions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33537,7 +32841,6 @@ test "IS DISTINCT FROM: with both operands NULL via expressions" {
 }
 
 test "IS NOT DISTINCT FROM: with both operands NULL via expressions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33558,7 +32861,6 @@ test "IS NOT DISTINCT FROM: with both operands NULL via expressions" {
 }
 
 test "scalar subquery: SELECT (SELECT 42) AS val" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33576,7 +32878,6 @@ test "scalar subquery: SELECT (SELECT 42) AS val" {
 }
 
 test "scalar subquery: returns first column of first row from table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33597,7 +32898,6 @@ test "scalar subquery: returns first column of first row from table" {
 }
 
 test "scalar subquery: returns NULL when subquery has no rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33617,7 +32917,6 @@ test "scalar subquery: returns NULL when subquery has no rows" {
 }
 
 test "EXISTS: returns TRUE when subquery has rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33638,7 +32937,6 @@ test "EXISTS: returns TRUE when subquery has rows" {
 }
 
 test "EXISTS: returns FALSE when subquery has no matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33659,7 +32957,6 @@ test "EXISTS: returns FALSE when subquery has no matching rows" {
 }
 
 test "NOT EXISTS: returns TRUE when subquery empty" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33680,7 +32977,6 @@ test "NOT EXISTS: returns TRUE when subquery empty" {
 }
 
 test "WHERE EXISTS: filters rows based on subquery" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33710,7 +33006,6 @@ test "WHERE EXISTS: filters rows based on subquery" {
 }
 
 test "IN (subquery): matches rows from subquery result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33736,7 +33031,6 @@ test "IN (subquery): matches rows from subquery result" {
 }
 
 test "NOT IN (subquery): excludes rows from subquery result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33765,7 +33059,6 @@ test "NOT IN (subquery): excludes rows from subquery result" {
 }
 
 test "scalar subquery in arithmetic expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33785,7 +33078,6 @@ test "scalar subquery in arithmetic expression" {
 // ── SELECT FOR UPDATE / FOR SHARE Integration Tests ──────────────
 
 test "SELECT FOR UPDATE OF one of two joined tables" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33830,7 +33122,6 @@ test "SELECT FOR UPDATE OF one of two joined tables" {
 }
 
 test "SELECT FOR UPDATE returns the rows in their order" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -33897,7 +33188,6 @@ test "SELECT FOR UPDATE returns the rows in their order" {
 // ── MERGE Tests ──
 
 test "MERGE basic: insert when not matched" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -33969,7 +33259,6 @@ test "MERGE basic: insert when not matched" {
 }
 
 test "MERGE basic: update when matched" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34040,7 +33329,6 @@ test "MERGE basic: update when matched" {
 }
 
 test "MERGE: insert and update in same statement" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34112,7 +33400,6 @@ test "MERGE: insert and update in same statement" {
 }
 
 test "MERGE: delete when matched" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34178,7 +33465,6 @@ test "MERGE: delete when matched" {
 }
 
 test "MERGE: when matched with additional condition" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34247,7 +33533,6 @@ test "MERGE: when matched with additional condition" {
 }
 
 test "MERGE: not matched by source delete" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34319,7 +33604,6 @@ test "MERGE: not matched by source delete" {
 }
 
 test "MERGE: using subquery as source" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34390,7 +33674,6 @@ test "MERGE: using subquery as source" {
 }
 
 test "MERGE: no rows affected when no match and no clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34457,7 +33740,6 @@ test "MERGE: no rows affected when no match and no clause" {
 }
 
 test "MERGE: error when target table does not exist" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34490,7 +33772,6 @@ test "MERGE: error when target table does not exist" {
 }
 
 test "MERGE: error when source table does not exist" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34518,7 +33799,6 @@ test "MERGE: error when source table does not exist" {
 }
 
 test "MERGE: handles NULL values in match column correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34585,7 +33865,6 @@ test "MERGE: handles NULL values in match column correctly" {
 }
 
 test "MERGE: with conditional WHEN MATCHED clause filters correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34659,7 +33938,6 @@ test "MERGE: with conditional WHEN MATCHED clause filters correctly" {
 }
 
 test "MERGE DELETE action: rows_affected count is accurate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34731,7 +34009,6 @@ test "MERGE DELETE action: rows_affected count is accurate" {
 }
 
 test "SELECT FOR UPDATE on non-existent table returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34749,7 +34026,6 @@ test "SELECT FOR UPDATE on non-existent table returns error" {
 // ── VALUES Table Expression Tests ──
 
 test "VALUES table expr: basic select all columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34767,7 +34043,6 @@ test "VALUES table expr: basic select all columns" {
 }
 
 test "VALUES table expr: with WHERE filter" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34788,7 +34063,6 @@ test "VALUES table expr: with WHERE filter" {
 }
 
 test "VALUES table expr: column access by name" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34811,7 +34085,6 @@ test "VALUES table expr: column access by name" {
 }
 
 test "VALUES table expr: numeric expressions in values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34836,7 +34109,6 @@ test "VALUES table expr: numeric expressions in values" {
 }
 
 test "VALUES table expr: single column" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34859,7 +34131,6 @@ test "VALUES table expr: single column" {
 }
 
 test "VALUES table expr: JOIN with real table" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -34907,7 +34178,6 @@ test "VALUES table expr: JOIN with real table" {
 }
 
 test "VALUES table expr: single row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34933,7 +34203,6 @@ test "VALUES table expr: single row" {
 }
 
 test "VALUES table expr: NULL in values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34967,7 +34236,6 @@ test "VALUES table expr: NULL in values" {
 // ────────────────────────────────
 
 test "version() returns Silica version string in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -34986,7 +34254,6 @@ test "version() returns Silica version string in SELECT" {
 }
 
 test "current_user() returns 'silica' in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35005,7 +34272,6 @@ test "current_user() returns 'silica' in SELECT" {
 }
 
 test "current_schema() returns 'public' in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35024,7 +34290,6 @@ test "current_schema() returns 'public' in SELECT" {
 }
 
 test "current_database() returns 'silica' in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35043,7 +34308,6 @@ test "current_database() returns 'silica' in SELECT" {
 }
 
 test "clock_timestamp() returns non-NULL timestamp" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35062,7 +34326,6 @@ test "clock_timestamp() returns non-NULL timestamp" {
 }
 
 test "txid_current() in autocommit returns positive integer" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35081,7 +34344,6 @@ test "txid_current() in autocommit returns positive integer" {
 }
 
 test "txid_current() in explicit transaction returns real xid >= FIRST_NORMAL_XID" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35119,7 +34381,6 @@ test "txid_current() in explicit transaction returns real xid >= FIRST_NORMAL_XI
 }
 
 test "txid_current() returns same xid for multiple calls in same transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35169,7 +34430,6 @@ test "txid_current() returns same xid for multiple calls in same transaction" {
 }
 
 test "txid_current() returns different xids for separate transactions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35224,7 +34484,6 @@ test "txid_current() returns different xids for separate transactions" {
 }
 
 test "num_nulls with mixed NULL and non-NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35243,7 +34502,6 @@ test "num_nulls with mixed NULL and non-NULL" {
 }
 
 test "num_nonnulls with mixed NULL and non-NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35262,7 +34520,6 @@ test "num_nonnulls with mixed NULL and non-NULL" {
 }
 
 test "setseed gives a value of the type void" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35280,7 +34537,6 @@ test "setseed gives a value of the type void" {
 }
 
 test "pg_table_size returns positive integer after inserting rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -35319,7 +34575,6 @@ test "pg_table_size returns positive integer after inserting rows" {
 }
 
 test "pg_total_relation_size returns value >= pg_table_size" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -35358,7 +34613,6 @@ test "pg_total_relation_size returns value >= pg_table_size" {
 }
 
 test "pg_database_size returns positive integer" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -35381,7 +34635,6 @@ test "pg_database_size returns positive integer" {
 // Currently marked as failing because trigger execution is not yet implemented.
 
 test "trigger: AFTER INSERT ROW trigger fires and executes body SQL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35436,7 +34689,6 @@ test "trigger: AFTER INSERT ROW trigger fires and executes body SQL" {
 }
 
 test "trigger: AFTER DELETE ROW trigger fires on DELETE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35495,7 +34747,6 @@ test "trigger: AFTER DELETE ROW trigger fires on DELETE" {
 }
 
 test "trigger: AFTER UPDATE ROW trigger fires on UPDATE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35554,7 +34805,6 @@ test "trigger: AFTER UPDATE ROW trigger fires on UPDATE" {
 }
 
 test "trigger: BEFORE INSERT trigger fires before the row is inserted" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35605,7 +34855,6 @@ test "trigger: BEFORE INSERT trigger fires before the row is inserted" {
 }
 
 test "trigger: AFTER INSERT fires for each row (multiple inserts)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35662,7 +34911,6 @@ test "trigger: AFTER INSERT fires for each row (multiple inserts)" {
 }
 
 test "trigger: Disabled trigger does not fire" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35726,7 +34974,6 @@ test "trigger: Disabled trigger does not fire" {
 }
 
 test "trigger: AFTER INSERT STATEMENT trigger fires once for multi-row insert" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35783,7 +35030,6 @@ test "trigger: AFTER INSERT STATEMENT trigger fires once for multi-row insert" {
 }
 
 test "TRIGGER WHEN condition TRUE fires trigger" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35835,7 +35081,6 @@ test "TRIGGER WHEN condition TRUE fires trigger" {
 }
 
 test "TRIGGER WHEN condition FALSE suppresses trigger" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35887,7 +35132,6 @@ test "TRIGGER WHEN condition FALSE suppresses trigger" {
 }
 
 test "TRIGGER WHEN condition with arithmetic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -35947,7 +35191,6 @@ test "TRIGGER WHEN condition with arithmetic" {
 // ============================================================================
 
 test "RLS USING expression filters rows in SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36014,7 +35257,6 @@ test "RLS USING expression filters rows in SELECT" {
 }
 
 test "RLS USING expression with FALSE suppresses all rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36067,7 +35309,6 @@ test "RLS USING expression with FALSE suppresses all rows" {
 }
 
 test "RLS DELETE USING — only deletes rows matching policy" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36131,7 +35372,6 @@ test "RLS DELETE USING — only deletes rows matching policy" {
 }
 
 test "RLS UPDATE USING — only updates rows matching policy" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36214,7 +35454,6 @@ test "RLS UPDATE USING — only updates rows matching policy" {
 }
 
 test "RLS INSERT WITH CHECK — blocks violating inserts" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36275,7 +35514,6 @@ test "RLS INSERT WITH CHECK — blocks violating inserts" {
 }
 
 test "RLS INSERT WITH CHECK — allows valid inserts" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -36343,7 +35581,6 @@ test "RLS INSERT WITH CHECK — allows valid inserts" {
 // ── json_object_agg Integration Tests ──────────────────
 
 test "json_object_agg: basic aggregation of text key and integer value" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36366,7 +35603,6 @@ test "json_object_agg: basic aggregation of text key and integer value" {
 }
 
 test "json_object_agg: jsonb_object_agg alias produces same result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36388,7 +35624,6 @@ test "json_object_agg: jsonb_object_agg alias produces same result" {
 }
 
 test "json_object_agg: text value is JSON-escaped" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36409,7 +35644,6 @@ test "json_object_agg: text value is JSON-escaped" {
 }
 
 test "json_object_agg: empty table returns NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36427,7 +35661,6 @@ test "json_object_agg: empty table returns NULL" {
 }
 
 test "json_object_agg: with GROUP BY produces per-group objects" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36458,7 +35691,6 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
 }
 
 test "JSON_OBJECTAGG gives what json_object_agg gives" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36480,7 +35712,6 @@ test "JSON_OBJECTAGG gives what json_object_agg gives" {
 }
 
 test "JSON_ARRAYAGG gives what json_agg gives" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36500,7 +35731,6 @@ test "JSON_ARRAYAGG gives what json_agg gives" {
 }
 
 test "string_agg ORDER BY ASC produces alphabetically sorted result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36521,7 +35751,6 @@ test "string_agg ORDER BY ASC produces alphabetically sorted result" {
 }
 
 test "string_agg ORDER BY DESC produces reverse alphabetically sorted result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36542,7 +35771,6 @@ test "string_agg ORDER BY DESC produces reverse alphabetically sorted result" {
 }
 
 test "array_agg ORDER BY produces a sorted array" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36563,7 +35791,6 @@ test "array_agg ORDER BY produces a sorted array" {
 }
 
 test "string_agg with GROUP BY and ORDER BY produces ordered per-group concatenation" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36600,7 +35827,6 @@ test "string_agg with GROUP BY and ORDER BY produces ordered per-group concatena
 }
 
 test "string_agg ORDER BY numeric column sorts correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36621,7 +35847,6 @@ test "string_agg ORDER BY numeric column sorts correctly" {
 }
 
 test "json_agg ORDER BY different column returns array in specified order" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36643,7 +35868,6 @@ test "json_agg ORDER BY different column returns array in specified order" {
 }
 
 test "string_agg with FILTER and ORDER BY combines both clauses" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36666,7 +35890,6 @@ test "string_agg with FILTER and ORDER BY combines both clauses" {
 }
 
 test "string_agg ORDER BY with NULL values in sort column (NULLs last)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36687,7 +35910,6 @@ test "string_agg ORDER BY with NULL values in sort column (NULLs last)" {
 }
 
 test "string_agg ORDER BY multiple columns (compound sort key)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36711,7 +35933,6 @@ test "string_agg ORDER BY multiple columns (compound sort key)" {
 }
 
 test "string_agg ORDER BY with NULL values in aggregated column (should skip NULLs)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36732,7 +35953,6 @@ test "string_agg ORDER BY with NULL values in aggregated column (should skip NUL
 }
 
 test "array_agg ORDER BY DESC with integers (reverse numeric order)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36755,7 +35975,6 @@ test "array_agg ORDER BY DESC with integers (reverse numeric order)" {
 }
 
 test "json_agg ORDER BY with GROUP BY: per-group ordered arrays" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -36791,7 +36010,6 @@ test "json_agg ORDER BY with GROUP BY: per-group ordered arrays" {
 // ── COPY statement for bulk CSV import/export ────────────────
 
 test "COPY FROM basic CSV import without header" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -36832,7 +36050,6 @@ test "COPY FROM basic CSV import without header" {
 }
 
 test "COPY FROM with HEADER skips first line" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -36877,7 +36094,6 @@ test "COPY FROM with HEADER skips first line" {
 }
 
 test "COPY FROM with custom DELIMITER" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -36926,7 +36142,6 @@ test "COPY FROM with custom DELIMITER" {
 }
 
 test "COPY TO basic export to CSV" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -36976,7 +36191,6 @@ test "COPY TO basic export to CSV" {
 }
 
 test "COPY TO with HEADER includes column names" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37025,7 +36239,6 @@ test "COPY TO with HEADER includes column names" {
 }
 
 test "COPY (query) TO exports query result subset" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37075,7 +36288,6 @@ test "COPY (query) TO exports query result subset" {
 }
 
 test "a transaction sees its rows after more than 65535 statements" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -37108,7 +36320,6 @@ test "a transaction sees its rows after more than 65535 statements" {
 }
 
 test "COPY FROM leaves no rows if one of them is rejected" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -37168,7 +36379,6 @@ test "COPY FROM gives an identity column the numbers of the file" {
 }
 
 test "COPY FROM nonexistent file returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37191,7 +36401,6 @@ test "COPY FROM nonexistent file returns error" {
 }
 
 test "COPY FROM type coercion across columns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37236,7 +36445,6 @@ test "COPY FROM type coercion across columns" {
 }
 
 test "ALTER COLUMN SET DEFAULT applies to new inserts" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37266,7 +36474,6 @@ test "ALTER COLUMN SET DEFAULT applies to new inserts" {
 }
 
 test "ALTER COLUMN DROP DEFAULT removes default" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37305,7 +36512,6 @@ test "ALTER COLUMN DROP DEFAULT removes default" {
 }
 
 test "ALTER COLUMN SET NOT NULL adds constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37337,7 +36543,6 @@ test "ALTER COLUMN SET NOT NULL adds constraint" {
 }
 
 test "ALTER COLUMN DROP NOT NULL removes constraint" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37373,7 +36578,6 @@ test "ALTER COLUMN DROP NOT NULL removes constraint" {
 }
 
 test "ALTER COLUMN SET DEFAULT with string literal" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37407,7 +36611,6 @@ test "ALTER COLUMN SET DEFAULT with string literal" {
 }
 
 test "ALTER COLUMN SET DEFAULT persists across reopen" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37456,7 +36659,6 @@ test "ALTER COLUMN SET DEFAULT persists across reopen" {
 }
 
 test "trigger WHEN (NEW.col > threshold) fires only when condition true on INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37516,7 +36718,6 @@ test "trigger WHEN (NEW.col > threshold) fires only when condition true on INSER
 }
 
 test "trigger WHEN (OLD.status != NEW.status) fires only on UPDATE change" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37580,7 +36781,6 @@ test "trigger WHEN (OLD.status != NEW.status) fires only on UPDATE change" {
 }
 
 test "trigger WHEN (OLD.amount < 0) fires on DELETE with OLD row reference" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37643,7 +36843,6 @@ test "trigger WHEN (OLD.amount < 0) fires on DELETE with OLD row reference" {
 }
 
 test "trigger WHEN (NEW.col < 0) condition false suppresses INSERT trigger" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37705,7 +36904,6 @@ test "trigger WHEN (NEW.col < 0) condition false suppresses INSERT trigger" {
 }
 
 test "trigger WHEN (NEW.col >= 0 AND NEW.col <= 50) compound condition on INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37777,7 +36975,6 @@ test "trigger WHEN (NEW.col >= 0 AND NEW.col <= 50) compound condition on INSERT
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - basic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37858,7 +37055,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - basic" {
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - uses target column value in expression" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -37937,7 +37133,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - uses target column value i
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE THEN DELETE - verifies delete still works" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38004,7 +37199,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN DELETE - verifies delete still work
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - empty source updates all" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38065,7 +37259,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - empty source updates all" 
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN DELETE - filters correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38157,7 +37350,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN DELETE - filters corr
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN UPDATE - conditional update" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38250,7 +37442,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN UPDATE - conditional 
 }
 
 test "MERGE: WHEN NOT MATCHED BY SOURCE - multiple clauses with conditions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38352,7 +37543,6 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE - multiple clauses with conditions" {
 }
 
 test "FETCH FIRST n ROWS WITH TIES — basic, returns tied rows at boundary" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38418,7 +37608,6 @@ test "FETCH FIRST n ROWS WITH TIES — basic, returns tied rows at boundary" {
 }
 
 test "FETCH FIRST n ROWS WITH TIES — no tie at boundary, returns exactly n rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38479,7 +37668,6 @@ test "FETCH FIRST n ROWS WITH TIES — no tie at boundary, returns exactly n row
 }
 
 test "FETCH FIRST n ROWS WITH TIES — all remaining rows tie" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38525,7 +37713,6 @@ test "FETCH FIRST n ROWS WITH TIES — all remaining rows tie" {
 }
 
 test "FETCH FIRST 1 ROWS WITH TIES — single row with no tie" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38577,7 +37764,6 @@ test "FETCH FIRST 1 ROWS WITH TIES — single row with no tie" {
 }
 
 test "FETCH FIRST n ROWS WITH TIES — with NULL values and NULLS LAST" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38632,7 +37818,6 @@ test "FETCH FIRST n ROWS WITH TIES — with NULL values and NULLS LAST" {
 }
 
 test "trigger: UPDATE OF salary fires when salary column is updated" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38695,7 +37880,6 @@ test "trigger: UPDATE OF salary fires when salary column is updated" {
 }
 
 test "trigger: UPDATE OF salary suppressed when only name column is updated" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38758,7 +37942,6 @@ test "trigger: UPDATE OF salary suppressed when only name column is updated" {
 }
 
 test "trigger: UPDATE OF (multiple columns) fires when any specified column is updated" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38821,7 +38004,6 @@ test "trigger: UPDATE OF (multiple columns) fires when any specified column is u
 }
 
 test "trigger: UPDATE OF (multiple columns) suppressed when no specified column is updated" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38885,7 +38067,6 @@ test "trigger: UPDATE OF (multiple columns) suppressed when no specified column 
 }
 
 test "trigger: Regular AFTER UPDATE (without UPDATE OF) fires for all updates" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38945,7 +38126,6 @@ test "trigger: Regular AFTER UPDATE (without UPDATE OF) fires for all updates" {
 }
 
 test "gist index INSERT maintains index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -38986,7 +38166,6 @@ test "gist index INSERT maintains index" {
 }
 
 test "gist index DELETE removes index entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39029,7 +38208,6 @@ test "gist index DELETE removes index entry" {
 }
 
 test "gin index INSERT maintains index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39070,7 +38248,6 @@ test "gin index INSERT maintains index" {
 }
 
 test "gin index DELETE removes index entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39113,7 +38290,6 @@ test "gin index DELETE removes index entry" {
 }
 
 test "gist index created with USING GIN keyword recognizes gin in catalog" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39145,7 +38321,6 @@ test "gist index created with USING GIN keyword recognizes gin in catalog" {
 }
 
 test "GIN index on array column — catalog wiring sets array_ops opclass" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39176,7 +38351,6 @@ test "GIN index on array column — catalog wiring sets array_ops opclass" {
 }
 
 test "GIN index on jsonb column — catalog wiring sets jsonb_ops opclass" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39207,7 +38381,6 @@ test "GIN index on jsonb column — catalog wiring sets jsonb_ops opclass" {
 }
 
 test "GIN index on tsvector column assigns tsvector_ops opclass" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39238,7 +38411,6 @@ test "GIN index on tsvector column assigns tsvector_ops opclass" {
 }
 
 test "GIN index on scalar column — backward compatibility (gin_opclass remains .none)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39268,7 +38440,6 @@ test "GIN index on scalar column — backward compatibility (gin_opclass remains
 }
 
 test "GIN native storage — array_ops INSERT populates native GIN posting list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39338,7 +38509,6 @@ test "GIN native storage — array_ops INSERT populates native GIN posting list"
 }
 
 test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39411,7 +38581,6 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
 }
 
 test "GIN native storage — jsonb_ops INSERT populates native GIN posting list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39483,7 +38652,6 @@ test "GIN native storage — jsonb_ops INSERT populates native GIN posting list"
 }
 
 test "GIN native storage — tsvector_ops INSERT verifies opclass and GIN search" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39536,7 +38704,6 @@ test "GIN native storage — tsvector_ops INSERT verifies opclass and GIN search
 }
 
 test "GIN native storage — DELETE removes from array_ops posting list" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -39639,7 +38806,6 @@ fn foundByList(
 }
 
 test "GinIndexScanOp basic single match — returns matching row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -39718,7 +38884,6 @@ test "GinIndexScanOp basic single match — returns matching row" {
 }
 
 test "GinIndexScanOp multiple matches — returns all matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -39787,7 +38952,6 @@ test "GinIndexScanOp multiple matches — returns all matching rows" {
 }
 
 test "GinIndexScanOp no match — returns null immediately" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -39840,7 +39004,6 @@ test "GinIndexScanOp no match — returns null immediately" {
 }
 
 test "GinIndexScanOp skips rows of the running statement" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -39897,7 +39060,6 @@ test "GinIndexScanOp skips rows of the running statement" {
 }
 
 test "GinIndexScanOp orphaned posting entry — skips missing row without error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -39962,7 +39124,6 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
 }
 
 test "multiple rows with gist index — all found" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40008,7 +39169,6 @@ test "multiple rows with gist index — all found" {
 }
 
 test "TABLESAMPLE BERNOULLI(100) returns all rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40043,7 +39203,6 @@ test "TABLESAMPLE BERNOULLI(100) returns all rows" {
 }
 
 test "TABLESAMPLE BERNOULLI(0) returns no rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40078,7 +39237,6 @@ test "TABLESAMPLE BERNOULLI(0) returns no rows" {
 }
 
 test "TABLESAMPLE BERNOULLI(50) REPEATABLE is deterministic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40130,7 +39288,6 @@ test "TABLESAMPLE BERNOULLI(50) REPEATABLE is deterministic" {
 }
 
 test "TABLESAMPLE SYSTEM(100) returns all rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40165,7 +39322,6 @@ test "TABLESAMPLE SYSTEM(100) returns all rows" {
 }
 
 test "TABLESAMPLE BERNOULLI with alias" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40201,7 +39357,6 @@ test "TABLESAMPLE BERNOULLI with alias" {
 }
 
 test "window EXCLUDE CURRENT ROW: SUM excludes current row from running total" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40250,7 +39405,6 @@ test "window EXCLUDE CURRENT ROW: SUM excludes current row from running total" {
 }
 
 test "window EXCLUDE NO OTHERS: explicit — same as default running SUM" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40287,7 +39441,6 @@ test "window EXCLUDE NO OTHERS: explicit — same as default running SUM" {
 }
 
 test "window EXCLUDE GROUP: excludes all peers from full-partition frame" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40338,7 +39491,6 @@ test "window EXCLUDE GROUP: excludes all peers from full-partition frame" {
 }
 
 test "window EXCLUDE TIES: excludes peers but not current row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40381,7 +39533,6 @@ test "window EXCLUDE TIES: excludes peers but not current row" {
 }
 
 test "window EXCLUDE CURRENT ROW: COUNT(*) reduces by one per row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40421,7 +39572,6 @@ test "window EXCLUDE CURRENT ROW: COUNT(*) reduces by one per row" {
 }
 
 test "SIMILAR TO: basic pattern matching in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40485,7 +39635,6 @@ test "SIMILAR TO: basic pattern matching in WHERE clause" {
 }
 
 test "SIMILAR TO: alternation pattern" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40531,7 +39680,6 @@ test "SIMILAR TO: alternation pattern" {
 }
 
 test "SIMILAR TO: quantifier patterns" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40588,7 +39736,6 @@ test "SIMILAR TO: quantifier patterns" {
 }
 
 test "SIMILAR TO: character class pattern" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40628,7 +39775,6 @@ test "SIMILAR TO: character class pattern" {
 }
 
 test "SIMILAR TO: NOT SIMILAR TO excludes matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40673,7 +39819,6 @@ test "SIMILAR TO: NOT SIMILAR TO excludes matching rows" {
 }
 
 test "SIMILAR TO: NULL value handling" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40711,7 +39856,6 @@ test "SIMILAR TO: NULL value handling" {
 }
 
 test "SIMILAR TO: underscore wildcard" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40754,7 +39898,6 @@ test "SIMILAR TO: underscore wildcard" {
 }
 
 test "SIMILAR TO: grouping and quantifiers" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40802,7 +39945,6 @@ test "SIMILAR TO: grouping and quantifiers" {
 // ── ROW constructor integration tests ──────────────────
 
 test "row constructor: (a, b) = (1, 2) equality" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40847,7 +39989,6 @@ test "row constructor: (a, b) = (1, 2) equality" {
 }
 
 test "row constructor: (a, b) <> (3, 4) inequality" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40894,7 +40035,6 @@ test "row constructor: (a, b) <> (3, 4) inequality" {
 }
 
 test "row constructor: (a, b) < (2, 0) lexicographic" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40948,7 +40088,6 @@ test "row constructor: (a, b) < (2, 0) lexicographic" {
 }
 
 test "row constructor: (a, b) IN ((1, 2), (5, 6))" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -40999,7 +40138,6 @@ test "row constructor: (a, b) IN ((1, 2), (5, 6))" {
 }
 
 test "row constructor: ROW(a, b) = ROW(1, 2) explicit keyword" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41043,7 +40181,6 @@ test "row constructor: ROW(a, b) = ROW(1, 2) explicit keyword" {
 }
 
 test "row constructor: (a, b) = (1, 2) with NULL returns NULL" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41086,7 +40223,6 @@ test "row constructor: (a, b) = (1, 2) with NULL returns NULL" {
 }
 
 test "TRUNCATE TABLE removes all rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41125,7 +40261,6 @@ test "TRUNCATE TABLE removes all rows" {
 }
 
 test "TRUNCATE TABLE without TABLE keyword" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41164,7 +40299,6 @@ test "TRUNCATE TABLE without TABLE keyword" {
 }
 
 test "TRUNCATE TABLE on empty table succeeds" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41193,7 +40327,6 @@ test "TRUNCATE TABLE on empty table succeeds" {
 }
 
 test "TRUNCATE TABLE multiple tables" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41251,7 +40384,6 @@ test "TRUNCATE TABLE multiple tables" {
 }
 
 test "TRUNCATE TABLE preserves schema" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41291,7 +40423,6 @@ test "TRUNCATE TABLE preserves schema" {
 }
 
 test "TRUNCATE TABLE clears secondary indexes" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41337,7 +40468,6 @@ test "TRUNCATE TABLE clears secondary indexes" {
 }
 
 test "TRUNCATE TABLE non-existent table returns error" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41373,7 +40503,6 @@ fn expectBooleanResult(db: *Database, sql: []const u8, expected: bool) !void {
 }
 
 test "IS JSON: valid object literal returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41382,7 +40511,6 @@ test "IS JSON: valid object literal returns TRUE" {
 }
 
 test "IS JSON: malformed text returns FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41391,7 +40519,6 @@ test "IS JSON: malformed text returns FALSE" {
 }
 
 test "IS NOT JSON: malformed text returns TRUE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41400,7 +40527,6 @@ test "IS NOT JSON: malformed text returns TRUE" {
 }
 
 test "IS JSON OBJECT: object matches, array does not" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41410,7 +40536,6 @@ test "IS JSON OBJECT: object matches, array does not" {
 }
 
 test "IS JSON ARRAY: array matches, object does not" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41420,7 +40545,6 @@ test "IS JSON ARRAY: array matches, object does not" {
 }
 
 test "IS JSON SCALAR: number matches, object/array do not" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41432,7 +40556,6 @@ test "IS JSON SCALAR: number matches, object/array do not" {
 }
 
 test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41461,7 +40584,6 @@ test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
 }
 
 test "IS JSON: an integer has no documents" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
@@ -41470,7 +40592,6 @@ test "IS JSON: an integer has no documents" {
 }
 
 test "IS JSON: filters rows in WHERE clause" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41746,7 +40867,6 @@ test "threads that acquire a shared Database can read rows" {
 // correctly excluded — not just "index exists, still full-scans".
 
 test "GIN cutover — jsonb_ops @> uses native GIN scan and excludes non-matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41802,7 +40922,6 @@ test "GIN cutover — jsonb_ops @> uses native GIN scan and excludes non-matchin
 }
 
 test "GIN cutover — jsonb_ops @> with no matches returns empty result" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41840,7 +40959,6 @@ test "GIN cutover — jsonb_ops @> with no matches returns empty result" {
 }
 
 test "GIN cutover — tsvector_ops @@ uses native GIN scan and excludes non-matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41883,7 +41001,6 @@ test "GIN cutover — tsvector_ops @@ uses native GIN scan and excludes non-matc
 }
 
 test "GIN cutover — array_ops @> uses native GIN scan and excludes non-matching rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -41950,7 +41067,6 @@ fn planText(allocator: Allocator, result: *QueryResult) ![]u8 {
 }
 
 test "step 6: Full scan with covering index uses Index Only Scan path" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42030,7 +41146,6 @@ test "step 6: Full scan with covering index uses Index Only Scan path" {
 }
 
 test "step 6: WHERE equality on indexed column finds its row through the covering index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42109,7 +41224,6 @@ test "step 6: WHERE equality on indexed column finds its row through the coverin
 }
 
 test "step 6: SELECT * must fallback to heap scan (not in covering index)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42178,7 +41292,6 @@ test "step 6: SELECT * must fallback to heap scan (not in covering index)" {
 }
 
 test "step 6: Partial coverage fallback to heap scan" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42246,7 +41359,6 @@ test "step 6: Partial coverage fallback to heap scan" {
 }
 
 test "step 6: an index without a column of the query does not answer it alone" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42314,7 +41426,6 @@ test "step 6: an index without a column of the query does not answer it alone" {
 // are wired into the engine.zig planner in buildFilter().
 
 test "phase 5: Bitmap-OR basic correctness — two indexed columns with OR predicate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42382,7 +41493,6 @@ test "phase 5: Bitmap-OR basic correctness — two indexed columns with OR predi
 }
 
 test "phase 5: Bitmap-AND basic correctness — two indexed columns with AND predicate" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42452,7 +41562,6 @@ test "phase 5: Bitmap-AND basic correctness — two indexed columns with AND pre
 }
 
 test "phase 5: Mixed AND-of-OR predicate falls back correctly (no regression)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42514,7 +41623,6 @@ test "phase 5: Mixed AND-of-OR predicate falls back correctly (no regression)" {
 }
 
 test "phase 5: OR with one non-indexed column falls back correctly" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42580,7 +41688,6 @@ test "phase 5: OR with one non-indexed column falls back correctly" {
 }
 
 test "phase 5: MVCC visibility through bitmap-OR path — invisible rows do not appear" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42649,7 +41756,6 @@ test "phase 5: MVCC visibility through bitmap-OR path — invisible rows do not 
 }
 
 test "phase 5: Empty result correctness — bitmap-OR/AND with zero matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42724,7 +41830,6 @@ test "phase 5: Empty result correctness — bitmap-OR/AND with zero matches" {
 }
 
 test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak regression)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -42821,22 +41926,6 @@ test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak
     try testing.expect(iter2 != null);
 }
 
-/// Store a row as v1.0.x did, with values of any type.
-fn insertUntyped(db: *Database, table_name: []const u8, values: []const Value) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const table = try db.catalog.getTable(table_name);
-    defer table.deinit(testing.allocator);
-    _ = try db.exec("BEGIN");
-    const header = try db.newRowHeader();
-    const data = try stored_row.write(arena.allocator(), header, values);
-    var tree = BTree.init(db.pages, table.data_root_page_id);
-    var key: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key, try db.findNextRowKey(&tree), .big);
-    try db.insertRow(&table, &key, data, values, header);
-    _ = try db.exec("COMMIT");
-}
-
 fn expectRows(db: *Database, expected: []const []const u8, sql: []const u8) !void {
     var result = try db.exec(sql);
     defer result.close(testing.allocator);
@@ -42852,18 +41941,6 @@ fn expectRows(db: *Database, expected: []const []const u8, sql: []const u8) !voi
         try testing.expectEqualStrings(text, actual);
     }
     try testing.expectEqual(null, try result.rows.?.next());
-}
-
-/// Make a file look like one of v1.0.x: a lookup finds none of the entries in its indexes.
-fn forgetIndexes(db: *Database, table_name: []const u8) !void {
-    const table = try db.catalog.getTable(table_name);
-    defer table.deinit(testing.allocator);
-    for (table.indexes) |index| {
-        try db.storeRebuiltIndex(table_name, index, try db.emptyIndex(index));
-    }
-    db.pager.format_version = 1;
-    try db.pager.setNextXid(db.pager.next_xid);
-    try db.commitWal();
 }
 
 test "ALTER TABLE in a transaction that is rolled back leaves the rows of before" {

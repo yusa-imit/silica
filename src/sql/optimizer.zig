@@ -4,7 +4,6 @@
 //! 1. Predicate pushdown — push Filter below Join where possible
 //! 2. Constant folding — evaluate constant expressions at plan time
 //! 3. Redundant filter elimination — remove always-true filters
-//! 4. Join order optimization — DP-based join reordering for ≤8 tables
 //!
 //! The optimizer takes a LogicalPlan and returns an optimized LogicalPlan.
 //! All nodes are allocated in the provided AstArena.
@@ -13,7 +12,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const planner_mod = @import("planner.zig");
-const cost_mod = @import("cost.zig");
 const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const rewrite = @import("rewrite.zig");
@@ -21,19 +19,14 @@ const rewrite = @import("rewrite.zig");
 const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
 const CtePlan = planner_mod.CtePlan;
-const CostEstimator = cost_mod.CostEstimator;
 
 // ── Optimizer ──────────────────────────
 
 pub const Optimizer = struct {
     arena: *ast.AstArena,
-    cost_estimator: CostEstimator,
 
     pub fn init(arena: *ast.AstArena) Optimizer {
-        return .{
-            .arena = arena,
-            .cost_estimator = CostEstimator.init(.{}),
-        };
+        return .{ .arena = arena };
     }
 
     /// Optimize a logical plan by applying all rules.
@@ -161,142 +154,10 @@ pub const Optimizer = struct {
     }
 
     fn optimizeJoin(self: *Optimizer, join: PlanNode.Join) !*const PlanNode {
-        const opt_left = try self.optimizePushed(join.left);
-        const opt_right = try self.optimizePushed(join.right);
-
-        if (join.is_lateral) {
-            var lateral = join;
-            lateral.left = opt_left;
-            lateral.right = opt_right;
-            return self.createNode(.{ .join = lateral });
-        }
-
-        // Enable DP-based join reordering for INNER joins
-        // Now properly tracks join conditions during extraction and reassignment
-        if (join.join_type == .inner) {
-            return self.tryDpJoinReordering(opt_left, opt_right, join.on_condition);
-        }
-
-        // For non-INNER joins (LEFT, RIGHT, FULL), still select the algorithm
-        const algorithm = self.selectJoinAlgorithm(opt_left, opt_right, join.on_condition);
-
-        return self.createNode(.{ .join = .{
-            .left = opt_left,
-            .right = opt_right,
-            .join_type = join.join_type,
-            .on_condition = join.on_condition,
-            .algorithm = algorithm,
-        } });
-    }
-
-    fn tryDpJoinReordering(
-        self: *Optimizer,
-        left: *const PlanNode,
-        right: *const PlanNode,
-        on_condition: ?*const ast.Expr,
-    ) !*const PlanNode {
-        // Simplified DP join reordering: only optimize if both sides are scans
-        // This avoids the complexity of tracking join conditions across multi-way joins
-        // For simple two-table joins, preserve the condition correctly
-        const is_simple_join = (left.* == .scan and right.* == .scan);
-
-        if (!is_simple_join) {
-            // Fall back to simple binary join for complex join trees
-            // Still apply algorithm selection even for complex joins
-            const algorithm = self.selectJoinAlgorithm(left, right, on_condition);
-            return self.createNode(.{ .join = .{
-                .left = left,
-                .right = right,
-                .join_type = .inner,
-                .on_condition = on_condition,
-                .algorithm = algorithm,
-            } });
-        }
-
-        // For two scans, we can safely apply cost-based ordering
-        // Estimate costs for both orders
-        const left_cost = self.estimateScanCost(left);
-        const right_cost = self.estimateScanCost(right);
-
-        // Simplified: just check if we should swap based on costs
-        // In a full implementation, we'd use cardinality estimates
-        const should_swap = right_cost < left_cost;
-
-        // Select the best join algorithm
-        const final_left = if (should_swap) right else left;
-        const final_right = if (should_swap) left else right;
-        const algorithm = self.selectJoinAlgorithm(final_left, final_right, on_condition);
-
-        return self.createNode(.{ .join = .{
-            .left = final_left,
-            .right = final_right,
-            .join_type = .inner,
-            .on_condition = on_condition,
-            .algorithm = algorithm,
-        } });
-    }
-
-    /// Select the best join algorithm based on cost estimates.
-    fn selectJoinAlgorithm(
-        self: *Optimizer,
-        left: *const PlanNode,
-        right: *const PlanNode,
-        on_condition: ?*const ast.Expr,
-    ) PlanNode.JoinAlgorithm {
-        // If no join condition, only nested loop works
-        if (on_condition == null) return .nested_loop;
-
-        // Check if the join condition is an equi-join (a.col = b.col)
-        const is_equi_join = self.isEquiJoin(on_condition.?);
-
-        // For non-equi-joins, only nested loop works
-        if (!is_equi_join) return .nested_loop;
-
-        // Cost-based join algorithm selection
-        const left_card = self.estimateCardinality(left);
-        const right_card = self.estimateCardinality(right);
-
-        // Hash join is best when right side is smaller (builds hash table)
-        // Merge join is best when both sides are sorted
-        // For now, use simple heuristic: hash join for medium-large tables
-        if (right_card > 100 and left_card > 100) {
-            return .hash;
-        } else if (left_card < 50 or right_card < 50) {
-            return .nested_loop; // Small tables, nested loop is fine
-        } else {
-            return .hash; // Default to hash join for equi-joins
-        }
-    }
-
-    /// Check if a join condition is an equi-join (contains = comparison).
-    fn isEquiJoin(_: *Optimizer, condition: *const ast.Expr) bool {
-        return switch (condition.*) {
-            .binary_op => |op| switch (op.op) {
-                .equal => true,
-                .@"and" => {
-                    // For AND, at least one side should be equi-join
-                    return true; // Simplified: assume AND with = is equi-join
-                },
-                else => false,
-            },
-            else => false,
-        };
-    }
-
-    /// Estimate the cardinality (row count) of a plan node.
-    fn estimateCardinality(_: *Optimizer, node: *const PlanNode) u32 {
-        // Simplified: return fixed estimates
-        // In production, this would use ANALYZE statistics from catalog
-        return switch (node.*) {
-            .scan => 1000, // Assume 1000 rows per table
-            .filter => 100, // Assume filter reduces to 10%
-            else => 100,
-        };
-    }
-
-    fn estimateScanCost(_: *Optimizer, _: *const PlanNode) f64 {
-        // Simplified: assume each table scan costs 100.0 units
-        return 100.0;
+        var optimized = join;
+        optimized.left = try self.optimizePushed(join.left);
+        optimized.right = try self.optimizePushed(join.right);
+        return self.createNode(.{ .join = optimized });
     }
 
     // ── Sort Optimization ──────────────────────
@@ -1399,205 +1260,6 @@ test "join reordering: multiple conditions ANDed together" {
 }
 
 // ── Join Algorithm Selection Tests ───────────────────
-
-test "join algorithm selection: equi-join selects hash join" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users" } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "orders" } });
-
-    // Equi-join condition: users.id = orders.user_id
-    const left_col = try arena.create(
-        ast.Expr,
-        .{ .column_ref = .{ .name = "id", .prefix = "users" } },
-    );
-    const right_col = try arena.create(
-        ast.Expr,
-        .{ .column_ref = .{ .name = "user_id", .prefix = "orders" } },
-    );
-    const condition = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = left_col,
-        .op = .equal,
-        .right = right_col,
-    } });
-
-    const join = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-        .on_condition = condition,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = join, .plan_type = .select_query });
-
-    // Hash join now enabled with proper join key extraction
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expectEqual(PlanNode.JoinAlgorithm.hash, j.algorithm);
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "join algorithm selection: non-equi-join uses nested loop" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users" } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "orders" } });
-
-    // Non-equi-join condition: users.age > orders.quantity
-    const left_col = try arena.create(
-        ast.Expr,
-        .{ .column_ref = .{ .name = "age", .prefix = "users" } },
-    );
-    const right_col = try arena.create(
-        ast.Expr,
-        .{ .column_ref = .{ .name = "quantity", .prefix = "orders" } },
-    );
-    const condition = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = left_col,
-        .op = .greater_than,
-        .right = right_col,
-    } });
-
-    const join = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-        .on_condition = condition,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = join, .plan_type = .select_query });
-
-    // Non-equi-join can only use nested loop
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expectEqual(PlanNode.JoinAlgorithm.nested_loop, j.algorithm);
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "join algorithm selection: no condition uses nested loop" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users" } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "orders" } });
-
-    const join = try arena.create(PlanNode, .{
-        .join = .{
-            .left = left_scan,
-            .right = right_scan,
-            .join_type = .inner,
-            .on_condition = null, // Cross join (no condition)
-        },
-    });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = join, .plan_type = .select_query });
-
-    // Cross join (no condition) must use nested loop
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expectEqual(PlanNode.JoinAlgorithm.nested_loop, j.algorithm);
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "join algorithm selection: LEFT JOIN with equi-join" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users" } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "orders" } });
-
-    // Equi-join condition
-    const condition = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "id", .prefix = "users" } }),
-        .op = .equal,
-        .right = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "user_id", .prefix = "orders" } },
-        ),
-    } });
-
-    const join = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .left,
-        .on_condition = condition,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = join, .plan_type = .select_query });
-
-    // Hash join now enabled with proper join key extraction
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expectEqual(ast.JoinType.left, j.join_type);
-            try testing.expectEqual(PlanNode.JoinAlgorithm.hash, j.algorithm);
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "join algorithm selection: complex equi-join with AND" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users" } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "orders" } });
-
-    // Complex equi-join: users.id = orders.user_id AND users.region = orders.region
-    const cond1 = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "id", .prefix = "users" } }),
-        .op = .equal,
-        .right = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "user_id", .prefix = "orders" } },
-        ),
-    } });
-    const cond2 = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "region", .prefix = "users" } },
-        ),
-        .op = .equal,
-        .right = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "region", .prefix = "orders" } },
-        ),
-    } });
-    const and_condition = try arena.create(ast.Expr, .{ .binary_op = .{
-        .left = cond1,
-        .op = .@"and",
-        .right = cond2,
-    } });
-
-    const join = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-        .on_condition = and_condition,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = join, .plan_type = .select_query });
-
-    // Hash join now enabled with multi-column join key support
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expectEqual(PlanNode.JoinAlgorithm.hash, j.algorithm);
-        },
-        else => return error.InvalidPlan,
-    }
-}
 
 test "optimize filter with OR predicate (not pushable)" {
     var arena = ast.AstArena.init(testing.allocator);

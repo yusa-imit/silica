@@ -1078,6 +1078,7 @@ fn formatJsonl(
 const JsonNumber = struct {
     text: []const u8,
 
+    /// The library calls it.
     pub fn formatNumber(
         self: JsonNumber,
         writer: *std.Io.Writer,
@@ -1196,42 +1197,6 @@ fn parseModeString(s: []const u8) ?OutputMode {
     if (std.mem.eql(u8, s, "jsonl")) return .jsonl;
     if (std.mem.eql(u8, s, "plain")) return .plain;
     return null;
-}
-
-// ── Process SQL (parse-only, for testing without a DB) ─────────────
-
-fn processSQL(
-    allocator: std.mem.Allocator,
-    sql: []const u8,
-    stdout: anytype,
-    stderr: anytype,
-) void {
-    var arena = silica.ast.AstArena.init(allocator);
-    defer arena.deinit();
-
-    var sql_parser = silica.parser.Parser.init(allocator, sql, &arena) catch {
-        printError(stderr, "Failed to initialize parser.");
-        return;
-    };
-    defer sql_parser.deinit();
-
-    var stmt_count: usize = 0;
-    while (true) {
-        const stmt = sql_parser.parseStatement() catch {
-            const failure = sql_parser.failure(arena.allocator()) catch
-                return printError(stderr, "Out of memory.");
-            return printFailure(stderr, &failure, sql);
-        };
-
-        if (stmt == null) break;
-
-        stmt_count += 1;
-        printStmtInfo(stdout, stmt.?);
-    }
-
-    if (stmt_count == 0) {
-        printError(stderr, "No SQL statement found.");
-    }
 }
 
 /// Print info about a parsed statement.
@@ -2527,88 +2492,6 @@ fn forward(io: Io, pipe: Io.File, writer: anytype) !void {
 
 // ── Utility Functions ────────────────────────
 
-fn sqlHighlighter(buf: []const u8, writer: *Io.Writer) anyerror!void {
-    var tok = silica.tokenizer.Tokenizer.init(buf);
-    var last_end: usize = 0;
-
-    while (true) {
-        const t = tok.next();
-        if (t.type == .eof) break;
-
-        if (t.start > last_end) {
-            try writer.writeAll(buf[last_end..t.start]);
-        }
-
-        const text = buf[t.start .. t.start + t.len];
-
-        if (t.type.isKeyword()) {
-            try sailor.color.writeStyled(writer, .{
-                .fg = .{ .basic = .blue },
-                .attrs = .{ .bold = true },
-            }, text);
-        } else if (t.type == .string_literal) {
-            try sailor.color.writeStyled(writer, .{
-                .fg = .{ .basic = .green },
-            }, text);
-        } else if (t.type == .integer_literal or t.type == .float_literal) {
-            try sailor.color.writeStyled(writer, .{
-                .fg = .{ .basic = .cyan },
-            }, text);
-        } else {
-            try writer.writeAll(text);
-        }
-
-        last_end = t.start + t.len;
-    }
-
-    if (last_end < buf.len) {
-        try writer.writeAll(buf[last_end..]);
-    }
-}
-
-const Validation = enum { complete, incomplete };
-
-fn sqlValidator(buf: []const u8) Validation {
-    const trimmed = std.mem.trimEnd(u8, buf, " \t\r\n");
-    if (trimmed.len == 0) return .complete;
-    if (trimmed[trimmed.len - 1] == ';') return .complete;
-    if (trimmed[0] == '.') return .complete;
-    return .incomplete;
-}
-
-fn sqlCompleter(buf: []const u8, allocator: std.mem.Allocator) anyerror![]const []const u8 {
-    const trimmed = std.mem.trimEnd(u8, buf, " \t");
-    if (trimmed.len == 0) return &.{};
-
-    var word_start = trimmed.len;
-    while (word_start > 0 and isWordChar(trimmed[word_start - 1])) : (word_start -= 1) {}
-
-    const prefix = trimmed[word_start..];
-    if (prefix.len == 0) return &.{};
-
-    var results = std.ArrayListUnmanaged([]const u8).empty;
-
-    for (sql_keywords) |kw| {
-        if (kw.len >= prefix.len and std.ascii.startsWithIgnoreCase(kw, prefix)) {
-            results.append(allocator, kw) catch continue;
-        }
-    }
-
-    return results.toOwnedSlice(allocator) catch &.{};
-}
-
-fn isWordChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
-fn buildHistoryPath(
-    allocator: std.mem.Allocator,
-    environ_map: *const std.process.Environ.Map,
-) ?[]const u8 {
-    const home = environ_map.get("HOME") orelse return null;
-    return std.fmt.allocPrint(allocator, "{s}/.silica_history", .{home}) catch null;
-}
-
 fn printUsage(writer: anytype) void {
     writer.writeAll(
         \\Usage: silica [OPTIONS] <database>
@@ -2694,45 +2577,6 @@ fn printError(writer: anytype, message: []const u8) void {
     writer.writeAll("\n") catch {};
 }
 
-/// SQL keywords for tab completion.
-const sql_keywords = [_][]const u8{
-    "SELECT",     "FROM",        "WHERE",        "INSERT",        "INTO",
-    "VALUES",     "UPDATE",      "SET",          "DELETE",        "CREATE",
-    "TABLE",      "DROP",        "INDEX",        "ALTER",         "ADD",
-    "COLUMN",     "RENAME",      "PRIMARY",      "KEY",           "UNIQUE",
-    "NOT",        "NULL",        "DEFAULT",      "CHECK",         "FOREIGN",
-    "REFERENCES", "BEGIN",       "COMMIT",       "ROLLBACK",      "SAVEPOINT",
-    "RELEASE",    "EXPLAIN",     "ORDER",        "BY",            "ASC",
-    "DESC",       "LIMIT",       "OFFSET",       "GROUP",         "HAVING",
-    "DISTINCT",   "ALL",         "UNION",        "EXCEPT",        "INTERSECT",
-    "JOIN",       "INNER",       "LEFT",         "RIGHT",         "FULL",
-    "OUTER",      "CROSS",       "NATURAL",      "ON",            "AS",
-    "AND",        "OR",          "IN",           "BETWEEN",       "IS",
-    "LIKE",       "CASE",        "WHEN",         "THEN",          "ELSE",
-    "END",        "CAST",        "COUNT",        "SUM",           "AVG",
-    "MIN",        "MAX",         "INTEGER",      "INT",           "REAL",
-    "TEXT",       "BLOB",        "BOOLEAN",      "VARCHAR",       "TRUE",
-    "FALSE",      "IF",          "EXISTS",       "AUTOINCREMENT", "TRANSACTION",
-    "VACUUM",     "ANALYZE",     "REINDEX",      "VIEW",          "TRIGGER",
-    "FUNCTION",   "WITH",        "RECURSIVE",    "WINDOW",        "PARTITION",
-    "OVER",       "ROW_NUMBER",  "RANK",         "DENSE_RANK",    "LAG",
-    "LEAD",       "FIRST_VALUE", "LAST_VALUE",   "ROWS",          "RANGE",
-    "UNBOUNDED",  "PRECEDING",   "FOLLOWING",    "CURRENT",       "GRANT",
-    "REVOKE",     "ROLE",        "POLICY",       "CONCURRENTLY",  "MATERIALIZED",
-    "TO",         "WITHOUT",     "ROWID",        "STRICT",        "TEMP",
-    "TEMPORARY",  "REPLACE",     "CONSTRAINT",   "CASCADE",       "RESTRICT",
-    "ACTION",     "NO",          "OF",           "ENUM",          "DOMAIN",
-    "RETURNS",    "LANGUAGE",    "IMMUTABLE",    "STABLE",        "VOLATILE",
-    "BEFORE",     "AFTER",       "INSTEAD",      "EACH",          "STATEMENT",
-    "OLD",        "NEW",         "ENABLE",       "DISABLE",       "TRUNCATE",
-    "GLOB",       "ANY",         "ROW",          "ISOLATION",     "READ",
-    "COMMITTED",  "REPEATABLE",  "SERIALIZABLE", "PRAGMA",        "SHOW",
-    "RESET",      "DATE",        "TIME",         "TIMESTAMP",     "INTERVAL",
-    "NUMERIC",    "DECIMAL",     "UUID",         "TIMESTAMPTZ",   "SERIAL",
-    "BIGSERIAL",  "ARRAY",       "JSON",         "JSONB",         "TSVECTOR",
-    "TSQUERY",
-};
-
 // ── Tests ────────────────────────────
 
 test "printUsage does not error" {
@@ -2751,67 +2595,6 @@ test "printError formats error message" {
     const output = w.buffered();
     try std.testing.expect(std.mem.find(u8, output, "error") != null);
     try std.testing.expect(std.mem.find(u8, output, "something went wrong") != null);
-}
-
-test "sqlValidator complete with semicolon" {
-    try std.testing.expectEqual(Validation.complete, sqlValidator("SELECT 1;"));
-    try std.testing.expectEqual(Validation.complete, sqlValidator("SELECT * FROM t;  "));
-}
-
-test "sqlValidator incomplete without semicolon" {
-    try std.testing.expectEqual(Validation.incomplete, sqlValidator("SELECT 1"));
-    try std.testing.expectEqual(Validation.incomplete, sqlValidator("SELECT *"));
-}
-
-test "sqlValidator complete for dot-commands" {
-    try std.testing.expectEqual(Validation.complete, sqlValidator(".help"));
-    try std.testing.expectEqual(Validation.complete, sqlValidator(".quit"));
-}
-
-test "sqlValidator empty input is complete" {
-    try std.testing.expectEqual(Validation.complete, sqlValidator(""));
-    try std.testing.expectEqual(Validation.complete, sqlValidator("   "));
-}
-
-test "sqlHighlighter does not error on valid SQL" {
-    var buf: [1024]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try sqlHighlighter("SELECT * FROM users WHERE id = 1;", &w);
-    const output = w.buffered();
-    try std.testing.expect(output.len > 0);
-    try std.testing.expect(std.mem.find(u8, output, "users") != null);
-}
-
-test "sqlHighlighter empty input" {
-    var buf: [64]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try sqlHighlighter("", &w);
-    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
-}
-
-test "sqlCompleter matches keywords" {
-    const allocator = std.testing.allocator;
-    const results = try sqlCompleter("SEL", allocator);
-    defer allocator.free(results);
-    try std.testing.expect(results.len >= 1);
-    var found = false;
-    for (results) |r| {
-        if (std.mem.eql(u8, r, "SELECT")) found = true;
-    }
-    try std.testing.expect(found);
-}
-
-test "sqlCompleter no match" {
-    const allocator = std.testing.allocator;
-    const results = try sqlCompleter("ZZZZZ", allocator);
-    defer allocator.free(results);
-    try std.testing.expectEqual(@as(usize, 0), results.len);
-}
-
-test "sqlCompleter empty input" {
-    const allocator = std.testing.allocator;
-    const results = try sqlCompleter("", allocator);
-    try std.testing.expectEqual(@as(usize, 0), results.len);
 }
 
 test "handleDotCommand help" {
@@ -4401,47 +4184,6 @@ test "an output file has the results of all statements and the dump" {
     try std.testing.expectEqualStrings(dump, try tmp.dir.readFile(io, "once.txt", &content));
     try std.testing.expectEqualStrings("", out.buffered());
     try std.testing.expectEqualStrings("", err.buffered());
-}
-
-test "processSQL parses valid SQL" {
-    var buf: [1024]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var ebuf: [256]u8 = undefined;
-    var ew: std.Io.Writer = .fixed(&ebuf);
-    processSQL(std.testing.allocator, "SELECT 1;", &w, &ew);
-    const output = w.buffered();
-    try std.testing.expect(std.mem.find(u8, output, "Parsed: SELECT") != null);
-}
-
-test "processSQL reports parse errors" {
-    var buf: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var ebuf: [1024]u8 = undefined;
-    var ew: std.Io.Writer = .fixed(&ebuf);
-    processSQL(std.testing.allocator, "INVALID SYNTAX;", &w, &ew);
-    const eoutput = ew.buffered();
-    try std.testing.expect(std.mem.find(u8, eoutput, "error") != null);
-}
-
-test "buildHistoryPath returns path" {
-    const allocator = std.testing.allocator;
-    var environ_map: std.process.Environ.Map = .init(allocator);
-    defer environ_map.deinit();
-    try std.testing.expectEqual(null, buildHistoryPath(allocator, &environ_map));
-
-    try environ_map.put("HOME", "/home/user");
-    const path = buildHistoryPath(allocator, &environ_map).?;
-    defer allocator.free(path);
-    try std.testing.expectEqualStrings("/home/user/.silica_history", path);
-}
-
-test "isWordChar" {
-    try std.testing.expect(isWordChar('a'));
-    try std.testing.expect(isWordChar('Z'));
-    try std.testing.expect(isWordChar('0'));
-    try std.testing.expect(isWordChar('_'));
-    try std.testing.expect(!isWordChar(' '));
-    try std.testing.expect(!isWordChar(';'));
 }
 
 test "printStmtInfo formats statement types" {

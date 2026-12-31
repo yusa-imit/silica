@@ -158,7 +158,7 @@ fn run(
         now = .{ .seed = seed };
         try execute(db, time_limit);
         for (own[0..start]) |statement| if (makesSomething(statement)) try execute(db, statement);
-        var driver: Driver = try .init(mutator.arena, random, db);
+        var driver: Driver = .init(mutator.arena, random, db);
         defer driver.deinit();
         const client: Client = .{
             .db = db,

@@ -28,7 +28,7 @@ fn expectTranscript(transcript: []const u8) !void {
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
     var client: Client = .{
-        .conn = try .init(allocator, &db, "user", "db"),
+        .conn = .{ .allocator = allocator, .db = &db },
         .answers = .init(allocator),
     };
     defer client.deinit();

@@ -816,9 +816,7 @@ pub fn join(
     has_key: bool,
     found: ?*explain.Found,
 ) EngineError!RowIterator {
-    const kind: Kind = if (plan.algorithm == .merge and !plan.is_lateral)
-        .merge_join
-    else if (has_key) .hash_join else .nested_loop;
+    const kind: Kind = if (has_key) .hash_join else .nested_loop;
     if (!self.isNew()) return self.again(rows, kind);
     var node: Node = .{
         .kind = kind,
@@ -830,9 +828,8 @@ pub fn join(
         var equal: std.ArrayList(*const Expr) = .empty;
         var others: std.ArrayList(*const Expr) = .empty;
         try splitKeys(self.arena, condition, has_key, &equal, &others);
-        const label = if (kind == .merge_join) "Merge Cond" else "Hash Cond";
         const lists = [_]struct { []const u8, []const *const Expr }{
-            .{ label, equal.items },
+            .{ "Hash Cond", equal.items },
             .{ "Join Filter", others.items },
         };
         for (lists) |list| if (list[1].len > 0) try node.properties.append(self.arena, .{

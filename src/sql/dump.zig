@@ -1721,13 +1721,6 @@ pub const Dump = struct {
     pub fn writeText(self: *Dump, text: []const u8) !void {
         return writeLiteral(self.out, text);
     }
-
-    fn writeDataType(self: *Dump, data_type: ast.DataType) !void {
-        if (data_type == .type_double) return self.out.writeAll("DOUBLE PRECISION");
-        if (data_type == .type_char) return self.out.writeAll("BPCHAR");
-        const tag = @tagName(data_type);
-        try writeUpper(self.out, tag["type_".len..]);
-    }
 };
 
 /// A type as SQL has it.

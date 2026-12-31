@@ -565,18 +565,12 @@ pub const Server = struct {
             return self.sayWhy(client, &session, err);
         };
 
-        // Create a connection handler with authenticated user
-        var conn = Connection.init(
-            self.allocator,
-            &session,
-            startup.user,
-            startup.database,
-        ) catch |err| {
-            log.warn("Failed to initialize connection: {any}", .{err});
-            return;
+        var conn: Connection = .{
+            .allocator = self.allocator,
+            .db = &session,
+            .group = self.group,
         };
         defer conn.deinit();
-        conn.group = self.group;
 
         // Process messages from the client
         self.processMessages(&conn, client, stream_reader) catch |err| {

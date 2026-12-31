@@ -37,12 +37,12 @@ pub const Driver = struct {
     /// Whether there is a transaction that an error would end.
     is_in_transaction: bool = false,
 
-    pub fn init(arena: Allocator, random: std.Random, db: *silica.Database) !Driver {
+    pub fn init(arena: Allocator, random: std.Random, db: *silica.Database) Driver {
         return .{
             .arena = arena,
             .random = random,
             .db = db,
-            .conn = try .init(db.allocator, db, "silica", "silica"),
+            .conn = .{ .allocator = db.allocator, .db = db },
             .answers = .init(arena),
         };
     }

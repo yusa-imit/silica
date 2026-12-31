@@ -176,10 +176,6 @@ pub const Reads = struct {
         const columns = try self.noteTable(origin.table);
         try columns.put(self.arena, origin.column, {});
     }
-
-    fn noteAll(self: *Reads, columns: []const Column) Allocator.Error!void {
-        for (columns) |*column| try self.note(column);
-    }
 };
 
 pub const Description = struct {

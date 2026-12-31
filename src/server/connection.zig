@@ -23,7 +23,6 @@ const Tokenizer = silica.tokenizer.Tokenizer;
 const Value = silica.executor.Value;
 const Column = silica.typing.Column;
 const Group = @import("group.zig").Group;
-const SessionState = @import("session.zig").SessionState;
 const raft_statement = @import("raft_statement.zig");
 const value_format = @import("value.zig");
 const Format = value_format.Format;
@@ -312,20 +311,6 @@ pub const Connection = struct {
     is_idle: bool = true,
     /// Whose time `idleTimeout` has said last.
     timeout_of: enum { idleness, transaction } = .idleness,
-    session: SessionState,
-
-    pub fn init(
-        allocator: Allocator,
-        db: *Database,
-        user: []const u8,
-        database: []const u8,
-    ) !Connection {
-        return .{
-            .allocator = allocator,
-            .db = db,
-            .session = try .init(allocator, user, database),
-        };
-    }
 
     pub fn deinit(self: *Connection) void {
         if (self.closeCopy()) |rest| self.allocator.free(rest.text);
@@ -335,7 +320,6 @@ pub const Connection = struct {
         self.closeAll(&self.statements);
         self.statements.deinit(self.allocator);
         self.recent.deinit(self.allocator);
-        self.session.deinit();
     }
 
     fn closeAll(self: *Connection, map: anytype) void {
