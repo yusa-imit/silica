@@ -86,13 +86,13 @@ pub const NeededColumns = struct {
         // The rows have the table of a column up to the first point.
         const prefix = own[0 .. std.mem.findScalar(u8, own, '.') orelse own.len];
         if (prefix.len + 1 + name.len > buffer.len) return null;
-        var writer: std.Io.Writer = .fixed(buffer);
-        // SAFETY: there is room for all of it.
-        if (table != null) writer.print("{s}.", .{prefix}) catch unreachable;
-        const start = writer.end;
-        writer.writeAll(name) catch unreachable; // SAFETY: as above.
-        for (buffer[start..writer.end]) |*byte| byte.* = std.ascii.toLower(byte.*);
-        return writer.buffered();
+        var length: usize = 0;
+        if (table != null) {
+            @memcpy(buffer[0..prefix.len], prefix);
+            buffer[prefix.len] = '.';
+            length = prefix.len + 1;
+        }
+        return buffer[0 .. length + std.ascii.lowerString(buffer[length..], name).len];
     }
 };
 

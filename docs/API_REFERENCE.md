@@ -166,8 +166,8 @@ fn addLines(gpa: std.mem.Allocator, db: *silica.Database, lines: []const []const
 }
 ```
 
-The statement is read and planned once, so many calls are faster than with `exec`. After an ALTER TABLE, prepare it
-again.
+The statement is read and planned once, so many calls are faster than with `exec`. When a table, a function, a role or
+a setting changes, the next `execute` plans it again by itself, and `SELECT *` has the columns of now.
 
 ## Transactions
 

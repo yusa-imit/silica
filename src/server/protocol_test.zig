@@ -1831,6 +1831,172 @@ test "a prepared statement whose columns have changed is an error that drivers k
     );
 }
 
+test "a statement that runs again while its tables change" {
+    try expectTranscript(
+        \\Q CREATE TABLE ag (a INT PRIMARY KEY, b TEXT); INSERT INTO ag VALUES (1, 'x'), (2, 'y')
+        \\=> C CREATE TABLE ; C INSERT 0 2 ; Z I
+        \\P b~SELECT b FROM ag WHERE a = $1~
+        \\P all~SELECT * FROM ag WHERE a >= $1 ORDER BY a~
+        \\P add~INSERT INTO ag (a) VALUES ($1)~
+        \\P put~UPDATE ag SET b = $2 WHERE a = $1~
+        \\B ~b~~1~
+        \\E
+        \\B ~all~~2~
+        \\E
+        \\B ~add~~3~
+        \\E
+        \\B ~put~~3,z~
+        \\E
+        \\S
+        \\=> 1 ; 1 ; 1 ; 1 ; 2 ; D x ; C SELECT 1 ; 2 ; D 2|y ; C SELECT 1 ; 2 ; C INSERT 0 1
+        \\.. ; 2 ; C UPDATE 1 ; Z I
+        \\B ~b~~2~
+        \\E
+        \\B ~all~~3~
+        \\E
+        \\S
+        \\=> 2 ; D y ; C SELECT 1 ; 2 ; D 3|z ; C SELECT 1 ; Z I
+        \\Q ALTER TABLE ag ADD COLUMN c INT DEFAULT 5
+        \\=> C ALTER TABLE ; Z I
+        \\B ~b~~2~
+        \\E
+        \\B ~add~~4~
+        \\E
+        \\S
+        \\=> 2 ; D y ; C SELECT 1 ; 2 ; C INSERT 0 1 ; Z I
+        \\B ~all~~3~
+        \\E
+        \\S
+        \\=> 2 ; E 0A000 ; Z I
+        \\Q SELECT * FROM ag WHERE a = 4; CREATE TABLE seen (a INT)
+        \\=> T a:23 b:25 c:23 ; D 4|NULL|5 ; C SELECT 1 ; C CREATE TABLE ; Z I
+        \\Q ALTER TABLE ag DROP COLUMN c
+        \\=> C ALTER TABLE ; Z I
+        \\B ~all~~3~
+        \\E
+        \\B ~add~~4~
+        \\E
+        \\S
+        \\=> 2 ; D 3|z ; D 4|NULL ; C SELECT 2 ; 2 ; E 23505 ; Z I
+        \\Q ALTER TABLE ag ADD CHECK (a < 10)
+        \\=> C ALTER TABLE ; Z I
+        \\B ~add~~10~
+        \\E
+        \\S
+        \\=> 2 ; E 23514 ; Z I
+        \\Q BEGIN READ ONLY
+        \\=> C BEGIN ; Z T
+        \\B ~add~~5~
+        \\E
+        \\S
+        \\=> 2 ; E 25006 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q DROP TABLE ag
+        \\=> C DROP TABLE ; Z I
+        \\B ~b~~2~
+        \\E
+        \\S
+        \\=> 2 ; E 42P01 ; Z I
+    );
+}
+
+test "a statement without parameters runs again" {
+    try expectTranscript(
+        \\Q CREATE TABLE np (a INT); INSERT INTO np VALUES (1); CREATE SEQUENCE nps
+        \\=> C CREATE TABLE ; C INSERT 0 1 ; C CREATE SEQUENCE ; Z I
+        \\P s~SELECT count(*) FROM np~
+        \\P i~INSERT INTO np VALUES (2)~
+        \\P w~WITH d AS (DELETE FROM np WHERE a = 1 RETURNING a) SELECT * FROM d~
+        \\P n~SELECT nextval('nps')~
+        \\P x~SELECT a INTO np2 FROM np~
+        \\P e~EXPLAIN (COSTS off) SELECT 1~
+        \\B ~s~~~
+        \\E
+        \\B ~i~~~
+        \\E
+        \\B ~s~~~
+        \\E
+        \\B ~n~~~
+        \\E
+        \\S
+        \\=> 1 ; 1 ; 1 ; 1 ; 1 ; 1 ; 2 ; D 1 ; C SELECT 1 ; 2 ; C INSERT 0 1 ; 2 ; D 2 ; C SELECT 1
+        \\.. ; 2 ; D 1 ; C SELECT 1 ; Z I
+        \\B ~i~~~
+        \\E
+        \\B ~s~~~
+        \\E
+        \\B ~w~~~
+        \\E
+        \\B ~w~~~
+        \\E
+        \\B ~n~~~
+        \\E
+        \\B ~e~~~
+        \\E
+        \\B ~e~~~
+        \\E
+        \\S
+        \\=> 2 ; C INSERT 0 1 ; 2 ; D 3 ; C SELECT 1 ; 2 ; D 1 ; C SELECT 1 ; 2 ; C SELECT 0 ; 2
+        \\.. ; D 2 ; C SELECT 1 ; 2 ; D Result ; C EXPLAIN ; 2 ; D Result ; C EXPLAIN ; Z I
+        \\B ~x~~~
+        \\E
+        \\S
+        \\=> 2 ; C SELECT 2 ; Z I
+        \\B ~x~~~
+        \\E
+        \\S
+        \\=> 2 ; E 42P07 ; Z I
+        \\Q ALTER TABLE np RENAME TO np3; CREATE VIEW np AS SELECT 7 AS a
+        \\=> C ALTER TABLE ; C CREATE VIEW ; Z I
+        \\B ~s~~~
+        \\E
+        \\S
+        \\=> 2 ; D 1 ; C SELECT 1 ; Z I
+    );
+}
+
+test "nobody counts the BEGIN and the COMMIT that the client has not sent" {
+    try expectTranscript(
+        \\Q CREATE EXTENSION pg_stat_statements
+        \\=> C CREATE EXTENSION ; Z I
+        \\P s~SELECT 1 + $1~23
+        \\B ~s~~2~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; D 3 ; C SELECT 1 ; Z I
+        \\Q SELECT 2; SELECT 3
+        \\=> T ?column?:23 ; D 2 ; C SELECT 1 ; T ?column?:23 ; D 3 ; C SELECT 1 ; Z I
+        \\Q BEGIN
+        \\Q COMMIT
+        \\=> C BEGIN ; Z T ; C COMMIT ; Z I
+        \\Q SELECT query, calls::int FROM pg_stat_statements WHERE query ~ '^[BC]' ORDER BY 1
+        \\=> T query:25 calls:23 ; D BEGIN|1 ; D COMMIT|1 ; D CREATE EXTENSION pg_stat_statements|1
+        \\.. ; C SELECT 3 ; Z I
+    );
+}
+
+test "two portals of one statement" {
+    try expectTranscript(
+        \\Q CREATE TABLE tw (a INT, b TEXT)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO tw VALUES (1, 'x'), (2, 'y'), (3, 'z')
+        \\=> C INSERT 0 3 ; Z I
+        \\P s~SELECT b || $2 FROM tw WHERE a > $1 ORDER BY a~
+        \\B one~s~~0,!~
+        \\B two~s~~1,?~
+        \\E one~1
+        \\E two~1
+        \\C S s
+        \\E one~1
+        \\E two~0
+        \\E one~0
+        \\S
+        \\=> 1 ; 2 ; 2 ; D x! ; s ; D y? ; s ; 3 ; D y! ; s ; D z? ; C SELECT 1 ; D z! ; C SELECT 1
+        \\.. ; Z I
+    );
+}
+
 test "the places of rows in the extended protocol" {
     try expectTranscript(
         \\Q CREATE TABLE ht (id INTEGER); INSERT INTO ht VALUES (1), (2), (3)
