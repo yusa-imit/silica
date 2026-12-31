@@ -366,7 +366,10 @@ pub fn checkNext(first: ?Value, next: Value) Error!void {
     if (first == null and next.array.len == 0) {
         return reason.give(Error.TypeError, "2202E", "cannot accumulate empty arrays", .{});
     }
-    if (first != null and !haveSameDimensions(first.?.array, next.array)) {
+    // A column without a type can have arrays and other values.
+    const is_even = first == null or
+        (first.? == .array and next == .array and haveSameDimensions(first.?.array, next.array));
+    if (!is_even) {
         const text = "cannot accumulate arrays of different dimensionality";
         return reason.give(Error.TypeError, "2202E", text, .{});
     }
@@ -475,4 +478,36 @@ test "new values in a part of an array" {
         defer value.free(gpa);
         try expectArray(expected, try set(gpa, array.array, places, value));
     }
+}
+
+test "values that are not all arrays, from a column without a type" {
+    const Session = @import("answer_test.zig").Session;
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v)",
+        "INSERT INTO t VALUES (1, 'a'), (2, ARRAY[1, 2]), (3, 7), (4, ARRAY[3, 4])",
+    });
+    defer session.deinit();
+    const mixed = [_][]const u8{
+        "SELECT array_agg(v ORDER BY id) FROM t",
+        "SELECT array_agg(v ORDER BY id DESC) FROM t WHERE id > 2",
+        "SELECT ARRAY(SELECT v FROM t ORDER BY id)",
+        "SELECT ARRAY(SELECT v FROM t WHERE id > 1 ORDER BY id)",
+    };
+    for (mixed) |sql| try session.expectError(error.TypeError, sql);
+    const arrays = "SELECT array_agg(v ORDER BY id) FROM t WHERE id % 2 = 0";
+    try session.expect(arrays, "{{1,2},{3,4}}");
+    try session.expect("SELECT array_agg(v ORDER BY id) FROM t WHERE id % 2 = 1", "{a,7}");
+}
+
+test "the order of values from a column without a type" {
+    const Session = @import("answer_test.zig").Session;
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v)",
+        "INSERT INTO t VALUES (1, true), (2, 'b'), (3, x'01'), (4, 'a'), (5, ARRAY[1]), " ++
+            "(6, DATE '2024-01-01'), (7, 5), (8, TIME '10:00'), (9, NULL), (10, false)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM t ORDER BY v", "7;6;8;4;2;3;10;1;5;9");
+    try session.expect("SELECT id FROM t ORDER BY v DESC", "9;5;1;10;3;2;4;8;6;7");
+    try session.expect("SELECT count(DISTINCT v) FROM t", "9");
 }
