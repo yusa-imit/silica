@@ -806,9 +806,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
-- **v2.0.0 does not open a file that this version has changed**, and says that a newer version has written it. It did open
-  such a file, but knew nothing of tables that this version had made or altered, so a `CREATE TABLE IF NOT EXISTS` could
-  put an empty one in their place. If you may want to go back, copy the file before the first change.
+- **v2.0.0 does not open a file that this version has changed**, and says that a newer version has written it. It would
+  open such a file, and then say that tables do not exist which this version has made or altered. If you may want to go
+  back, copy the file before the first change.
 - **A statement that a driver has prepared keeps its plan.** The server read and planned it again for each execution.
   Now one connection reads 14,400 rows per second by their keys instead of 10,000, and 8 connections 81,000 instead of
   53,000. When a table, a function, a role or a setting has changed, the statement is planned again, also one of the
