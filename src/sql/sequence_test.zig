@@ -687,3 +687,59 @@ test "a sequence that a transaction has altered" {
         .{ "INSERT INTO t (a) VALUES (6) RETURNING id", "9" },
     });
 }
+
+test "a text names another sequence when the path or the schema has changed" {
+    var session: Session = try .init(&.{
+        "CREATE SEQUENCE s START 100",
+        "CREATE SCHEMA app",
+        "SET search_path = app, public",
+    });
+    defer session.deinit();
+    const next = "SELECT nextval('s'), nextval('s')";
+    try session.expect(next, "100|101");
+    try session.run("CREATE SEQUENCE app.s START 500");
+    try session.expect(next, "500|501");
+    try session.run("SET search_path = public");
+    try session.expect(next, "102|103");
+    try session.run("SET search_path = app, public");
+    try session.expect(next, "502|503");
+    try session.run("BEGIN");
+    try session.run("DROP SEQUENCE app.s");
+    try session.expect(next, "104|105");
+    try session.run("ROLLBACK");
+    try session.expect(next, "504|505");
+    try session.run("ALTER SEQUENCE app.s RENAME TO r");
+    try session.expect(next, "106|107");
+    try session.run("CREATE TABLE app.s (a INTEGER)");
+    try session.expectError(error.InvalidArgument, next);
+}
+
+test "a text names another sequence for another user" {
+    var session: Session = try .init(&.{
+        "CREATE SEQUENCE s START 100",
+        "CREATE ROLE kim",
+        "CREATE SCHEMA kim AUTHORIZATION kim",
+        "CREATE SEQUENCE kim.s START 900",
+        "ALTER SEQUENCE kim.s OWNER TO kim",
+        "SET search_path = \"$user\", public",
+    });
+    defer session.deinit();
+    try session.expect("SELECT nextval('s')", "100");
+    try session.run("SET ROLE kim");
+    try session.expect("SELECT nextval('s')", "900");
+    try session.run("RESET ROLE");
+    try session.expect("SELECT nextval('s')", "101");
+}
+
+test "the sequence of an identity column stays with it under new names" {
+    try expectOutcomes(&.{
+        .{ "CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY, b INTEGER)", "" },
+        .{ "CREATE SEQUENCE own OWNED BY t.b", "" },
+        .{ "ALTER TABLE t RENAME COLUMN id TO nr", "" },
+        .{ "ALTER TABLE t RENAME TO u", "" },
+        .{ "ALTER SEQUENCE t_id_seq RENAME TO numbers", "" },
+        .{ "ALTER SEQUENCE numbers OWNED BY NONE", "! 0A000" },
+        .{ "ALTER SEQUENCE own OWNED BY u.nr", "" },
+        .{ "ALTER SEQUENCE own OWNED BY NONE", "" },
+    });
+}

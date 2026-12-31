@@ -407,11 +407,11 @@ test "a comment goes with what it is about" {
     try expectComment(&session, "copy", "a", "a column");
     try expectComment(&session, "copy_a_idx", "", "an index");
     for ([_][]const u8{ "i", "t_pkey", "s" }) |name| try expectComment(&session, name, "", null);
-    // An index is found in any letters.
     try session.run("CREATE INDEX \"Big\" ON u (renamed)");
-    try session.run("COMMENT ON INDEX big IS 'big'");
+    try session.expectError(error.TableNotFound, "COMMENT ON INDEX big IS 'big'");
+    try session.run("COMMENT ON INDEX \"Big\" IS 'big'");
     try expectComment(&session, "Big", "", "big");
-    try session.run("ALTER INDEX big RENAME TO small");
+    try session.run("ALTER INDEX \"Big\" RENAME TO small");
     try expectComment(&session, "small", "", "big");
     try session.run("ALTER TABLE u DROP COLUMN b");
     try session.run("COMMENT ON TABLE u IS ''");

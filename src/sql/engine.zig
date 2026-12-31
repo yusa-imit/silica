@@ -130,6 +130,7 @@ const inside = @import("inside.zig");
 const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const index_build = @import("index_build.zig");
+const index_names = @import("index_names.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const table_cache = @import("table_cache.zig");
@@ -1976,7 +1977,7 @@ pub const Database = struct {
     }
 
     /// Another one if a name can stand for something else.
-    fn pathKey(self: *const Database) u64 {
+    pub fn pathKey(self: *const Database) u64 {
         return self.catalog.path.key +% @intFromBool(self.catalog.temporary.mark != null);
     }
 
@@ -9814,19 +9815,13 @@ pub const Database = struct {
 
     /// The index with this name, and its table, which the caller frees.
     pub fn findNamedIndex(self: *Database, name: []const u8) EngineError!?NamedIndex {
-        const table_names = self.catalog.tablesNaming(self.allocator, name) catch |err|
+        const found = index_names.tableOf(&self.catalog, self.allocator, name) catch |err|
             return catalogError(err);
-        defer {
-            for (table_names) |table_name| self.allocator.free(table_name);
-            self.allocator.free(table_names);
-        }
-        for (table_names) |table_name| {
-            const table = self.catalog.getTable(table_name) catch |err| return catalogError(err);
-            if (table.indexNamed(name)) |index| {
-                return .{ .table = table, .index = index };
-            }
-            table.deinit(self.allocator);
-        }
+        const table_name = found orelse return null;
+        defer self.allocator.free(table_name);
+        const table = self.catalog.getTable(table_name) catch |err| return catalogError(err);
+        if (table.indexNamed(name)) |index| return .{ .table = table, .index = index };
+        table.deinit(self.allocator);
         return null;
     }
 

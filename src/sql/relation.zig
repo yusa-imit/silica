@@ -46,6 +46,10 @@ pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
         return if (is_view) .@"materialized view" else .table;
     }
     if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return .view;
+    // Whoever looks for an index reads the definitions of all tables.
+    if (db.catalog.hasEntry(.sequence, name) catch |err| return Database.catalogError(err)) {
+        return .sequence;
+    }
     if (try db.findNamedIndex(name)) |found| {
         found.table.deinit(db.allocator);
         return .index;

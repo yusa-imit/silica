@@ -6,12 +6,15 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
+const SchemaVersion = @import("../storage/pages.zig").SchemaVersion;
 
 pub const Session = struct {
     /// The last number from each sequence, by its ID.
     numbers: std.AutoHashMapUnmanaged(u64, i64) = .empty,
     /// The sequence that the last number came from.
     newest_id: ?u64 = null,
+    /// The sequence that a text named the last time.
+    known: ?Known = null,
     /// Somebody only wants to know whether an expression makes sense, so no number is taken.
     is_trial: bool = false,
     /// The table that is being made, whose columns have no sequences yet, but can name them.
@@ -32,10 +35,56 @@ pub const Session = struct {
         since: ?u32,
     };
 
+    /// What a text such as `'app.numbers'` stands for.
+    const Known = struct {
+        text: []const u8,
+        /// The name in the catalog.
+        name: []const u8,
+        /// The same path and the same schema give the same name.
+        path: u64,
+        version: SchemaVersion,
+    };
+
     pub fn deinit(self: *Session, gpa: Allocator) void {
+        self.forgetKnown(gpa);
         self.numbers.deinit(gpa);
         self.forgetMoved(gpa);
         self.moved.deinit(gpa);
+    }
+
+    /// The name of the sequence that `text` stands for, if that is known.
+    pub fn nameFor(
+        self: *const Session,
+        text: []const u8,
+        path: u64,
+        version: SchemaVersion,
+    ) ?[]const u8 {
+        const known = &(self.known orelse return null);
+        const is_it = known.path == path and known.version.isSame(version) and
+            std.mem.eql(u8, known.text, text);
+        return if (is_it) known.name else null;
+    }
+
+    pub fn keepName(
+        self: *Session,
+        gpa: Allocator,
+        text: []const u8,
+        path: u64,
+        version: SchemaVersion,
+        name: []const u8,
+    ) Allocator.Error!void {
+        self.forgetKnown(gpa);
+        const own_text = try gpa.dupe(u8, text);
+        errdefer gpa.free(own_text);
+        const own_name = try gpa.dupe(u8, name);
+        self.known = .{ .text = own_text, .name = own_name, .path = path, .version = version };
+    }
+
+    fn forgetKnown(self: *Session, gpa: Allocator) void {
+        const known = self.known orelse return;
+        gpa.free(known.text);
+        gpa.free(known.name);
+        self.known = null;
     }
 
     /// `currval` and `lastval` have no number any more.

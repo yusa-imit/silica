@@ -102,6 +102,7 @@ pub const Dump = struct {
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
             .domain => try self.writeTypes(),
             .composite => {}, // They come among the domains.
+            .index => {}, // They come with their tables.
             .role => for (try self.entries(kind)) |entry| {
                 self.object = entry.name;
                 try privilege_dump.writeRole(self, entry.name);

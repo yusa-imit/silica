@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const btree_mod = @import("../storage/btree.zig");
 const gin_index = @import("../storage/gin_index.zig");
+const index_names = @import("index_names.zig");
 const pages_mod = @import("../storage/pages.zig");
 const SchemaVersion = pages_mod.SchemaVersion;
 const ast = @import("ast.zig");
@@ -805,7 +806,7 @@ pub const TableInfo = struct {
     /// The index with this name in the catalog.
     pub fn indexNamed(self: *const TableInfo, name: []const u8) ?*const IndexInfo {
         for (self.indexLists()) |indexes| for (indexes) |*index| {
-            if (std.ascii.eqlIgnoreCase(index.index_name, name)) return index;
+            if (std.mem.eql(u8, index.index_name, name)) return index;
         };
         return null;
     }
@@ -1052,6 +1053,7 @@ pub const Catalog = struct {
         defer self.allocator.free(value);
         self.table_version += 1;
         try self.tree.insert(table.name, value);
+        try index_names.change(self, null, table);
         for (table.columns) |*column| try self.storeColumnEntries(table.name, column);
     }
 
@@ -1105,6 +1107,7 @@ pub const Catalog = struct {
         if (table) |*info| try partition_mod.forget(self, info);
         self.table_version += 1;
         try self.tree.delete(name);
+        if (table) |*info| try index_names.change(self, info, null);
         if (table) |*info| try self.freeUnused(info, null);
     }
 
@@ -1164,9 +1167,12 @@ pub const Catalog = struct {
     pub fn storeTable(self: *Catalog, table: *const TableInfo) !void {
         const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
+        const old = try self.getTable(table.name);
+        defer old.deinit(self.allocator);
         self.table_version += 1;
         try self.tree.delete(table.name);
         try self.tree.insert(table.name, value);
+        try index_names.change(self, &old, table);
     }
 
     /// Free the trees that `old` has and `new` has not. Null stands for no table at all.
@@ -1257,6 +1263,9 @@ pub const Catalog = struct {
         try self.tree.insert(new_name, value);
         self.table_version += 1;
         try self.tree.delete(old_name);
+        var renamed = table;
+        renamed.name = new_name;
+        try index_names.change(self, &table, &renamed);
         for (table.columns) |column| {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
@@ -1544,11 +1553,11 @@ pub const Catalog = struct {
         const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
         defer self.allocator.free(key);
         const definitions = self.pages.definition_change_count;
-        // No table is another one because a sequence has given a number.
-        defer if (kind == .sequence) {
+        const is_known = try self.removeKey(key);
+        // Nothing is defined anew because a sequence has given a number.
+        defer if (kind == .sequence and is_known) {
             self.pages.definition_change_count = definitions;
         };
-        try self.deleteEntry(key);
         try self.tree.insert(key, value);
     }
 
@@ -1602,9 +1611,15 @@ pub const Catalog = struct {
     }
 
     fn deleteEntry(self: *Catalog, key: []const u8) !void {
-        const value = try self.readKey(self.allocator, key) orelse return;
+        _ = try self.removeKey(key);
+    }
+
+    /// Whether it was there.
+    fn removeKey(self: *Catalog, key: []const u8) !bool {
+        const value = try self.readKey(self.allocator, key) orelse return false;
         self.allocator.free(value);
         try self.tree.delete(key);
+        return true;
     }
 
     fn columnEntryKey(
@@ -1755,6 +1770,8 @@ pub const Catalog = struct {
         sequence,
         function,
         table,
+        /// The table that an index belongs to, see `index_names.zig`.
+        index,
         column_default,
         column_generated,
         column_check,
@@ -1789,6 +1806,7 @@ pub const Catalog = struct {
                 .sequence => "sequence:",
                 .function => "func:",
                 .table => "",
+                .index => "index:",
                 .column_default => "default:",
                 .column_generated => "generated:",
                 .column_check => "check:",
@@ -1846,13 +1864,6 @@ pub const Catalog = struct {
 
     /// List all table names. Caller must free each name and the returned slice.
     pub fn listTables(self: *Catalog, allocator: Allocator) ![][]const u8 {
-        return self.tablesNaming(allocator, "");
-    }
-
-    /// The names of the tables that can have an index with this name: those that have it somewhere
-    /// in their record. The names of keys in the records of Silica 2.0 are not written down. They
-    /// begin with that of the table. Caller must free each name and the returned slice.
-    pub fn tablesNaming(self: *Catalog, allocator: Allocator, index: []const u8) ![][]const u8 {
         var cursor = Cursor.init(allocator, &self.tree);
         defer cursor.deinit();
 
@@ -1869,10 +1880,6 @@ pub const Catalog = struct {
             defer allocator.free(entry.key);
 
             if (!isTableKey(entry.key)) continue;
-            const can_have = std.ascii.startsWithIgnoreCase(index, entry.key) or
-                std.ascii.findIgnoreCase(entry.value, index) != null;
-            if (!can_have) continue;
-
             const name_copy = try allocator.dupe(u8, entry.key);
             errdefer allocator.free(name_copy);
             try names.append(allocator, name_copy);
