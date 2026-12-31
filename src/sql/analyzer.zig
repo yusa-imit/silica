@@ -134,9 +134,16 @@ pub const ResolvedColumn = struct {
 pub const SchemaProvider = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    /// Of whoever asks, if it can borrow a table.
+    borrower: ?*ast.AstArena = null,
 
     const VTable = struct {
-        getTable: *const fn (ptr: *anyopaque, allocator: Allocator, name: []const u8) ?TableInfo,
+        getTable: *const fn (
+            ptr: *anyopaque,
+            borrower: ?*ast.AstArena,
+            allocator: Allocator,
+            name: []const u8,
+        ) ?TableInfo,
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
         findRowType: *const fn (ptr: *anyopaque, name: []const u8) ?*const Composite,
         findOther: *const fn (ptr: *anyopaque, name: []const u8) Other,
@@ -165,9 +172,9 @@ pub const SchemaProvider = struct {
         return self.vtable.getColumnType(self.ptr, table, column);
     }
 
-    /// `allocator` is one of an arena, which owns the result.
+    /// `allocator` is one of an arena. The result is there as long as the arena and `borrower` are.
     pub fn getTable(self: SchemaProvider, allocator: Allocator, name: []const u8) ?TableInfo {
-        return self.vtable.getTable(self.ptr, allocator, name);
+        return self.vtable.getTable(self.ptr, self.borrower, allocator, name);
     }
 
     pub fn tableExists(self: SchemaProvider, name: []const u8) bool {
@@ -2618,7 +2625,12 @@ pub const MemorySchema = struct {
         return null;
     }
 
-    fn memoryGetTable(ptr: *anyopaque, _: Allocator, name: []const u8) ?TableInfo {
+    fn memoryGetTable(
+        ptr: *anyopaque,
+        _: ?*ast.AstArena,
+        _: Allocator,
+        name: []const u8,
+    ) ?TableInfo {
         const self: *MemorySchema = @ptrCast(@alignCast(ptr));
         return self.tables.get(name);
     }

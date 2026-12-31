@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const btree_mod = @import("../storage/btree.zig");
 const gin_index = @import("../storage/gin_index.zig");
 const pages_mod = @import("../storage/pages.zig");
+const SchemaVersion = pages_mod.SchemaVersion;
 const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
 const composite_mod = @import("composite.zig");
@@ -926,8 +927,8 @@ pub const Footprint = struct {
     entries: std.StringArrayHashMapUnmanaged(u64) = .empty,
     /// Where the statement has looked for its names.
     path_key: u64 = 0,
-    /// The last commit that had these entries. Null if it is one of an open transaction.
-    commit: ?u64 = null,
+    /// The last version of the schema that had these entries.
+    version: SchemaVersion = .unknown,
 
     fn note(self: *Footprint, key: []const u8, value: ?[]const u8) Allocator.Error!void {
         if (self.entries.contains(key)) return;
@@ -1542,6 +1543,11 @@ pub const Catalog = struct {
     pub fn setEntry(self: *Catalog, kind: EntryKind, name: []const u8, value: []const u8) !void {
         const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
         defer self.allocator.free(key);
+        const definitions = self.pages.definition_change_count;
+        // No table is another one because a sequence has given a number.
+        defer if (kind == .sequence) {
+            self.pages.definition_change_count = definitions;
+        };
         try self.deleteEntry(key);
         try self.tree.insert(key, value);
     }

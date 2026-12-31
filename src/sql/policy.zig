@@ -266,7 +266,7 @@ pub fn dropRole(db: *Database, arena: Allocator, name: []const u8) EngineError!v
 /// too. Here one has to say `SET row_security = off`, because every session of a program that has
 /// the database in it is one.
 pub fn holdsFor(db: *Database, table: []const u8) EngineError!bool {
-    const has_policies = db.catalog.isRLSEnabled(table) catch |err|
+    const has_policies = db.table_cache.hasRowSecurity(&db.catalog, table) catch |err|
         return Database.catalogError(err);
     if (!has_policies) return false;
     const is_on = std.mem.eql(u8, db.config.get("row_security").?, "on");
@@ -279,7 +279,7 @@ pub fn holdsFor(db: *Database, table: []const u8) EngineError!bool {
 
 /// Whether the user of the session sees only a part of the rows of a table.
 pub fn hidesRows(db: *Database, table: []const u8) EngineError!bool {
-    const has_policies = db.catalog.isRLSEnabled(table) catch |err|
+    const has_policies = db.table_cache.hasRowSecurity(&db.catalog, table) catch |err|
         return Database.catalogError(err);
     if (!has_policies) return false;
     if (try access.Asker.ofRole(db, db.catalog.user.current)) |asker| {

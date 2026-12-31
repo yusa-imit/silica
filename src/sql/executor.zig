@@ -45,6 +45,8 @@ const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const quick_condition = @import("quick_condition.zig");
+const QuickCondition = quick_condition.QuickCondition;
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const Range = range_mod.Range;
@@ -1645,7 +1647,7 @@ fn compareRecords(op: ast.BinaryOp, left: []const Value, right: []const Value) E
 }
 
 /// Whether two values that compare as `order` are in the relation that the operator asks for.
-fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
+pub fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
     return switch (op) {
         .equal => order == .eq,
         .not_equal => order != .eq,
@@ -1850,8 +1852,9 @@ noinline fn evalInList(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Truth {
-    const value = try evalExpr(io, allocator, expr, row, catalog);
-    defer value.free(allocator);
+    const lent = lentValue(row, expr);
+    const value = lent orelse try evalExpr(io, allocator, expr, row, catalog);
+    defer if (lent == null) value.free(allocator);
 
     if (list.len == 1 and list[0].* == .subquery) {
         const evaluator: *const SubqueryEvaluator = try .of(catalog);
@@ -1861,8 +1864,9 @@ noinline fn evalInList(
 
     var found: Truth = false;
     for (list) |item_expr| {
-        const item = try evalExpr(io, allocator, item_expr, row, catalog);
-        defer item.free(allocator);
+        const lent_item = lentValue(row, item_expr);
+        const item = lent_item orelse try evalExpr(io, allocator, item_expr, row, catalog);
+        defer if (lent_item == null) item.free(allocator);
         const is_equal = try compareOperands(
             allocator,
             .equal,
@@ -3623,12 +3627,12 @@ pub const ScanOp = struct {
     pub fn lend(self: *ScanOp) ExecError!?Row {
         const entry = try self.nextEntry() orelse return null;
         const stored = stored_row.split(entry.value);
-        if (self.lent == null) self.lent = .init(self.allocator);
+        if (self.lent == null) self.lent = .init(self.allocator, self.needed);
         const names = try self.shared_names.of(self.allocator, self.col_names);
         defer names.release(); // `shared_names` keeps them.
         const hidden = hiddenValues(self.hidden_table, entry.key, stored.header);
         const defaults = self.col_defaults;
-        return try self.lent.?.read(stored.values, names, defaults, self.needed, hidden);
+        return try self.lent.?.read(stored.values, names, defaults, hidden);
     }
 
     /// The next row that the statement sees. It is valid up to the next call.
@@ -3740,7 +3744,7 @@ pub const IndexScanOp = struct {
     pub fn lend(self: *IndexScanOp) ExecError!?Row {
         const names = try self.shared_names.of(self.allocator, self.col_names);
         defer names.release(); // `shared_names` keeps them.
-        if (self.lent == null) self.lent = .init(self.allocator);
+        if (self.lent == null) self.lent = .init(self.allocator, self.needed);
         const lent = &self.lent.?;
         while (try self.nextEntry()) |entry| {
             if (self.source) |*source| {
@@ -3753,7 +3757,7 @@ pub const IndexScanOp = struct {
             self.held = data;
             const stored = stored_row.split(data);
             const hidden = hiddenValues(self.hidden_table, &key, stored.header);
-            return try lent.read(stored.values, names, self.col_defaults, self.needed, hidden);
+            return try lent.read(stored.values, names, self.col_defaults, hidden);
         }
         return null;
     }
@@ -4124,6 +4128,12 @@ pub const FilterOp = struct {
     catalog: ?*Catalog = null,
     /// Whether the condition is true for no row, whatever is in it.
     is_never: bool = false,
+    /// How many rows there were, up to when `quick` is worth it.
+    row_count: u8 = 0,
+    quick: ?QuickCondition = null,
+
+    /// An index mostly finds fewer rows than this.
+    const rows_before_quick = 8;
 
     pub fn init(
         io: Io,
@@ -4153,19 +4163,30 @@ pub const FilterOp = struct {
         while (true) {
             var row = try read(self.input) orelse return null;
             errdefer row.deinit();
-            const truth = try evalCondition(
-                self.io,
-                self.allocator,
-                self.predicate,
-                &row,
-                self.catalog,
-            );
-            if (truth == true) return row;
+            if (try self.truthFor(&row) == true) return row;
             row.deinit();
         }
     }
 
+    fn truthFor(self: *FilterOp, row: *const Row) EvalError!Truth {
+        const context: quick_condition.Context = .{
+            .io = self.io,
+            .gpa = self.allocator,
+            .catalog = self.catalog,
+        };
+        if (self.quick) |*quick| if (quick.isFor(row)) return quick.decide(context, row);
+        if (self.row_count < rows_before_quick) {
+            self.row_count += 1;
+            if (self.row_count == rows_before_quick) {
+                self.quick = .of(context, self.predicate, row);
+            }
+        }
+        return evalCondition(self.io, self.allocator, self.predicate, row, self.catalog);
+    }
+
     pub fn close(self: *FilterOp) void {
+        if (self.quick) |*quick| quick.deinit();
+        self.quick = null;
         self.input.close();
     }
 

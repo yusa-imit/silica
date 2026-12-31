@@ -121,7 +121,7 @@ pub const Source = union(enum) {
             .entry => |places| {
                 const stored = index_entry.split(entry.value) orelse return error.InvalidRowData;
                 const found = try arena.alloc(Value, places.len);
-                const count = try lent_row.lendColumns(arena, stored.values, null, found);
+                const count = try lent_row.lendColumns(arena, stored.values, found);
                 if (count < places.len) return error.InvalidRowData;
                 for (found, places) |value, place| values[place] = value;
             },
