@@ -198,14 +198,14 @@ pub const Group = struct {
             errdefer own.close(io);
             // If a power failure took its name away, the server would come back without all that it
             // has agreed to.
-            try syncDirectoryOf(io, path);
+            try silica.directory.syncParentOf(io, path);
             const log_dir = try own.createDirPathOpen(io, "log", options);
             errdefer log_dir.close(io);
             const snapshots = try own.createDirPathOpen(io, "snapshots", options);
             errdefer snapshots.close(io);
             const parts = try own.createDirPathOpen(io, "parts", options);
             errdefer parts.close(io);
-            try parts_mod.syncDirectory(io, own);
+            try silica.directory.sync(io, own);
             return .{ .own = own, .log = log_dir, .snapshots = snapshots, .parts = parts };
         }
 
@@ -214,13 +214,6 @@ pub const Group = struct {
             self.snapshots.close(io);
             self.log.close(io);
             self.own.close(io);
-        }
-
-        fn syncDirectoryOf(io: Io, path: []const u8) !void {
-            const parent = std.fs.path.dirname(path) orelse ".";
-            const dir = try Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
-            defer dir.close(io);
-            try parts_mod.syncDirectory(io, dir);
         }
     };
 

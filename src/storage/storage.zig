@@ -25,6 +25,7 @@ const FileInfo = file_info.FileInfo;
 const Io = std.Io;
 const Pages = pages_mod.Pages;
 const Quorum = quorum_mod.Quorum;
+const Lsn = strata.store.store.Lsn;
 const Store = strata.store.Store;
 const SyncPolicy = strata.file.file.SyncPolicy;
 const assert = std.debug.assert;
@@ -47,6 +48,19 @@ pub const Options = struct {
     is_exclusive: bool,
     /// With this many changed pages in the log, a commit copies them to the file.
     write_back_pages: u32,
+};
+
+/// Who has to stop reading before the store can be closed (`src/archive/archive.zig`).
+pub const Follower = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// The last commit is there. Afterwards the follower reads nothing.
+        finish: *const fn (*anyopaque) void,
+        /// The next one who opens the store finds this commit. The follower goes.
+        close: *const fn (*anyopaque, Lsn) void,
+    };
 };
 
 /// IDs are reserved in blocks, so that few transactions have to write them down. After a crash or
@@ -79,6 +93,8 @@ pub const Storage = struct {
     schema_clock: SchemaClock = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
     quorum: ?Quorum = null,
+    /// Set if somebody else reads the last commit all the time, such as an archive.
+    follower: ?Follower = null,
 
     /// Opens or creates a database. Every `Storage` that is given out has to be closed.
     pub fn open(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
@@ -219,7 +235,9 @@ pub const Storage = struct {
     fn destroy(self: *Storage, io: Io) void {
         const gpa = self.gpa;
         self.statistics.deinit(gpa);
-        self.store.close(io);
+        if (self.follower) |follower| follower.vtable.finish(follower.context);
+        const lsn = self.store.close_lsn(io);
+        if (self.follower) |follower| follower.vtable.close(follower.context, lsn);
         if (self.dir) |dir| dir.close(io);
         gpa.free(self.path);
         gpa.destroy(self);

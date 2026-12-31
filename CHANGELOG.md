@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **An archive of the database, to go back to any moment** (point-in-time recovery): `silica server --archive DIR`
+  writes there every second what has changed, and `silica restore DIR before.db --until '2027-01-31 09:29:00'` makes a
+  database out of it as it was before a wrong `DELETE`, while the server goes on. See
+  [An Archive](docs/OPERATIONS_GUIDE.md#an-archive-back-to-any-moment).
 - **The roles of PostgreSQL that every database has**, such as `pg_read_all_data`, `pg_write_all_data`, `pg_monitor` and
   `pg_signal_backend`, for GRANT and for policies. They were errors. See
   [Roles and Privileges](docs/SQL_REFERENCE.md#roles-and-privileges).

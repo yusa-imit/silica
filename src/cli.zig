@@ -7,10 +7,12 @@ const Io = std.Io;
 const sailor = @import("sailor");
 const silica = @import("silica");
 
+const archive_flags = @import("server/archive_flags.zig");
 const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
 const stop_signal = @import("server/stop_signal.zig");
 const raft_flags = @import("server/raft_flags.zig");
+const restore_command = @import("restore_command.zig");
 const memory_size = @import("memory_size.zig");
 
 const version = silica.version;
@@ -72,7 +74,7 @@ const CliFlags = [_]sailor.arg.FlagDef{
         .type = .string,
         .help = "Who can log in: trust for everybody (default), or scram-sha-256 for passwords",
     },
-} ++ raft_flags.definitions;
+} ++ archive_flags.definitions ++ raft_flags.definitions;
 
 // ── Server Mode ──────────────────────────
 
@@ -105,6 +107,8 @@ fn runServer(
         .{ .database_path = db_path, .host = host, .port = port },
         &problem.writer,
     ) catch exitWith(stderr, problem.written());
+    const archive = archive_flags.read(arg_parser, &problem.writer) catch
+        exitWith(stderr, problem.written());
 
     const opening: Opening = .of(arg_parser, stderr);
 
@@ -118,6 +122,7 @@ fn runServer(
         .full_fsync = opening.full_fsync,
         .environ_map = init.environ_map,
         .group = if (group) |*options| options else null,
+        .archive = if (archive) |*options| options else null,
         .login = login,
     }) catch |err| exitWith(stderr, describeServerError(err));
     defer server.deinit();
@@ -212,7 +217,8 @@ fn describeServerError(err: anyerror) []const u8 {
         error.AddressInUse => "Another server listens on this port",
         error.AddressUnavailable => "This machine does not have the address",
         error.AccessDenied => "Access to the port or to the database is denied",
-        else => raft_flags.describe(err) orelse "Failed to initialize server",
+        else => raft_flags.describe(err) orelse archive_flags.describe(err) orelse
+            "Failed to initialize server",
     };
 }
 
@@ -243,17 +249,13 @@ pub fn main(init: std.process.Init) !void {
     var arg_parser = sailor.arg.Parser(&CliFlags).init(allocator);
     defer arg_parser.deinit();
 
-    arg_parser.parse(args) catch |err| {
-        printError(stderr, switch (err) {
-            error.UnknownFlag => "Unknown flag. Use --help for usage information.",
-            error.MissingValue => "Flag requires a value.",
-            error.MissingRequiredFlag => "Required flag missing.",
-            error.InvalidValue => "Invalid flag value.",
-            else => "Failed to parse arguments.",
-        });
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
+    arg_parser.parse(args) catch |err| exitWith(stderr, switch (err) {
+        error.UnknownFlag => "Unknown flag. Use --help for usage information.",
+        error.MissingValue => "Flag requires a value.",
+        error.MissingRequiredFlag => "Required flag missing.",
+        error.InvalidValue => "Invalid flag value.",
+        else => "Failed to parse arguments.",
+    });
 
     const wants_help = arg_parser.getBool("help", false);
     if (!wants_help and arg_parser.getBool("version", false)) {
@@ -272,14 +274,15 @@ pub fn main(init: std.process.Init) !void {
 
     // Check if running in server mode
     if (std.mem.eql(u8, first_arg, "server")) {
-        if (arg_parser.positional.items.len < 2) {
-            printError(stderr, "Server mode requires database path: silica server <database>");
-            stderr.flush() catch {};
-            std.process.exit(1);
-        }
+        if (arg_parser.positional.items.len < 2)
+            exitWith(stderr, "Server mode requires database path: silica server <database>");
         const db_path = arg_parser.positional.items[1];
         return runServer(init, stdout, stderr, db_path, &arg_parser);
     }
+    if (std.mem.eql(u8, first_arg, "restore")) return restore_command.run(init, stdout, stderr, .{
+        .names = arg_parser.positional.items[1..],
+        .until = arg_parser.getString("until", ""),
+    });
 
     var db_path = first_arg;
     if (arg_parser.getBool("raft-leave", false)) leaveGroup(init, stdout, stderr, db_path);
@@ -2613,6 +2616,7 @@ fn printUsage(writer: anytype) void {
     writer.writeAll(
         \\Usage: silica [OPTIONS] <database>
         \\       silica server [OPTIONS] <database>
+        \\       silica restore <archive> [<new database> [--until <time>]]
         \\
         \\A lightweight, embedded relational database engine.
         \\
@@ -2621,6 +2625,7 @@ fn printUsage(writer: anytype) void {
         \\
         \\Commands:
         \\  server        Start PostgreSQL wire protocol server
+        \\  restore       Show what an archive has, or make a database out of it as it was at a time
         \\
         \\
     ) catch {};
@@ -2635,6 +2640,10 @@ fn printUsage(writer: anytype) void {
         \\  silica server --port 5432 db    Start server on custom port
         \\  silica server --auth scram-sha-256 db
         \\                                  Start server that asks for the passwords of the roles
+        \\
+        \\A server with an archive, and the database as it was before a mistake:
+        \\  silica server --archive /backup/shop shop.db
+        \\  silica restore /backup/shop before.db --until '2027-01-31 09:29:00+09'
         \\
         \\Three servers that have the same database, here the first one:
         \\  silica server --host 10.0.0.1 --raft-id 1 \
@@ -2734,6 +2743,11 @@ const sql_keywords = [_][]const u8{
 };
 
 // ── Tests ────────────────────────────
+
+test {
+    _ = archive_flags;
+    _ = restore_command;
+}
 
 test "printUsage does not error" {
     var buf: [4096]u8 = undefined;

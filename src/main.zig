@@ -25,7 +25,11 @@ pub const slab_allocator = @import("util/slab_allocator.zig");
 pub const tidy = @import("tidy.zig");
 
 // Storage modules
+pub const archive = @import("archive/archive.zig");
+pub const archive_files = @import("archive/files.zig");
+pub const restore = @import("archive/restore.zig");
 pub const page = @import("storage/page.zig");
+pub const directory = @import("storage/directory.zig");
 pub const old_file = @import("storage/old_file.zig");
 pub const old_file_test = @import("storage/old_file_test.zig");
 pub const pages = @import("storage/pages.zig");

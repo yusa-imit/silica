@@ -38,6 +38,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   [What the Server Supports](docs/GETTING_STARTED.md#what-the-server-supports).
 - **Backups** of a running server with `pg_dump`, `pg_dumpall` and `pg_restore`. See
   [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
+- **Back to any moment**, such as the one before a wrong `DELETE`, with `silica server --archive DIR` and
+  `silica restore`. See [An Archive](docs/OPERATIONS_GUIDE.md#an-archive-back-to-any-moment).
 - **Three servers** with the same database, that go on without one of them and lose no commit. See
   [Three Servers](docs/THREE_SERVERS.md).
 - **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`.
