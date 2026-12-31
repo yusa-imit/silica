@@ -18,8 +18,6 @@ pub const Value = executor.Value;
 pub const testing = @import("testing.zig");
 
 // Utility modules
-pub const checksum = @import("util/checksum.zig");
-pub const varint = @import("util/varint.zig");
 pub const uncancelable = @import("util/uncancelable.zig");
 pub const slab_allocator = @import("util/slab_allocator.zig");
 

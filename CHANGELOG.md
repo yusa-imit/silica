@@ -841,9 +841,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database, but it took memory for each row. `pg_locks` had these rows with the type `tuple`, which it has no more:
   PostgreSQL does not show them either.
 - `LIKE '%text%'` takes half the time.
-- The library no longer has the modules `wal`, `wal_fuzz`, `mvcc`, `vacuum`, `lock`, `buffer_pool` and `fsm`, the storage
-  of Silica 1. strata has had its place since 2.0. A file of Silica 1 is still read, by 300 lines that do only that.
-  Silica does not depend on zuda any more.
+- The library no longer has the modules `wal`, `wal_fuzz`, `mvcc`, `vacuum`, `lock`, `buffer_pool`, `fsm`, `checksum` and
+  `varint`, the storage of Silica 1. strata has had its place since 2.0. A file of Silica 1 is still read, by 300 lines
+  that do only that. Silica does not depend on zuda any more.
 - The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
 - The server keeps up to 64 MB of the memory that a statement has given back, for the next one.
 - **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of

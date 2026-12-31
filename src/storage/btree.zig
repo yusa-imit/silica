@@ -20,7 +20,7 @@
 const std = @import("std");
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
-const varint = @import("../util/varint.zig");
+const varint = @import("strata").codec.varint;
 const overflow_mod = @import("overflow.zig");
 
 const PageEdit = pages_mod.PageEdit;
@@ -1581,8 +1581,8 @@ fn writeCellPtr(data: []u8, ptr_offset: u16, cell_offset: u16) void {
 
 /// Calculate the size of a leaf cell (without cell pointer).
 fn leafCellSize(key: []const u8, value: []const u8) u16 {
-    const key_len_size: u16 = @intCast(varint.encodedLen(key.len));
-    const val_len_size: u16 = @intCast(varint.encodedLen(value.len));
+    const key_len_size: u16 = @intCast(varint.encoded_size(key.len));
+    const val_len_size: u16 = @intCast(varint.encoded_size(value.len));
     return key_len_size + @as(u16, @intCast(key.len)) + val_len_size + @as(
         u16,
         @intCast(value.len),
@@ -1628,14 +1628,14 @@ fn readLeafCell(data: []const u8, page_size: u32, index: u16) LeafCell {
 
     // Read key
     const key_dec = varint.decode(data[offset..]) catch return .{ .key = &.{}, .value = &.{} };
-    offset += key_dec.bytes_read;
+    offset += key_dec.size;
     const key_len: usize = @intCast(key_dec.value);
     const key_data = data[offset..][0..key_len];
     offset += key_len;
 
     // Read value
     const val_dec = varint.decode(data[offset..]) catch return .{ .key = key_data, .value = &.{} };
-    offset += val_dec.bytes_read;
+    offset += val_dec.size;
     const val_len: usize = @intCast(val_dec.value);
     const val_data = data[offset..][0..val_len];
 
@@ -1726,15 +1726,15 @@ fn insertLeafCell(
 
     // Write cell data
     var offset: usize = cell_off;
-    var vbuf: [varint.max_encoded_len]u8 = undefined;
+    var vbuf: [varint.encoded_size_max]u8 = undefined;
 
-    var n = varint.encode(key.len, &vbuf) catch return error.PageCorrupt;
+    var n = varint.encode(&vbuf, key.len) catch return error.PageCorrupt;
     @memcpy(data[offset..][0..n], vbuf[0..n]);
     offset += n;
     @memcpy(data[offset..][0..key.len], key);
     offset += key.len;
 
-    n = varint.encode(value.len, &vbuf) catch return error.PageCorrupt;
+    n = varint.encode(&vbuf, value.len) catch return error.PageCorrupt;
     @memcpy(data[offset..][0..n], vbuf[0..n]);
     offset += n;
     @memcpy(data[offset..][0..value.len], value);
@@ -1832,7 +1832,7 @@ pub fn readInternalCell(data: []const u8, page_size: u32, index: u16) InternalCe
         .left_child = left_child,
         .key = &.{},
     };
-    offset += key_dec.bytes_read;
+    offset += key_dec.size;
     const key_len: usize = @intCast(key_dec.value);
     const key_data = data[offset..][0..key_len];
 
@@ -1840,7 +1840,7 @@ pub fn readInternalCell(data: []const u8, page_size: u32, index: u16) InternalCe
 }
 
 fn internalCellSize(key: []const u8) u16 {
-    const key_len_size: u16 = @intCast(varint.encodedLen(key.len));
+    const key_len_size: u16 = @intCast(varint.encoded_size(key.len));
     return 4 + key_len_size + @as(u16, @intCast(key.len)); // child_id + key_len + key_data
 }
 
@@ -1956,8 +1956,8 @@ fn insertInternalCell(
     std.mem.writeInt(u32, data[offset..][0..4], left_child, .little);
     offset += 4;
 
-    var vbuf: [varint.max_encoded_len]u8 = undefined;
-    const n = varint.encode(key.len, &vbuf) catch return error.PageCorrupt;
+    var vbuf: [varint.encoded_size_max]u8 = undefined;
+    const n = varint.encode(&vbuf, key.len) catch return error.PageCorrupt;
     @memcpy(data[offset..][0..n], vbuf[0..n]);
     offset += n;
     @memcpy(data[offset..][0..key.len], key);

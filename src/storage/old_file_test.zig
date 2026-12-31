@@ -2,7 +2,7 @@
 //! real old files hold is in `sql/upgrade_test.zig`.
 
 const std = @import("std");
-const checksum = @import("../util/checksum.zig");
+const crc32c = @import("strata").codec.crc32c;
 const old_file = @import("old_file.zig");
 const page_mod = @import("page.zig");
 
@@ -18,7 +18,7 @@ fn pageOf(id: u32, byte: u8) [page_size]u8 {
     const header: page_mod.PageHeader = .{
         .page_type = .leaf,
         .page_id = id,
-        .checksum_value = checksum.crc32c(page[page_mod.PAGE_HEADER_SIZE..]),
+        .checksum_value = crc32c.checksum(page[page_mod.PAGE_HEADER_SIZE..]),
     };
     header.serialize(page[0..page_mod.PAGE_HEADER_SIZE]);
     return page;
@@ -47,7 +47,7 @@ const LogWriter = struct {
         std.mem.writeInt(u32, header[4..8], 1, .little);
         std.mem.writeInt(u32, header[8..12], page_size, .little);
         header[16..24].* = salts;
-        std.mem.writeInt(u32, header[28..32], checksum.crc32c(header[0..28]), .little);
+        std.mem.writeInt(u32, header[28..32], crc32c.checksum(header[0..28]), .little);
         try self.bytes.appendSlice(gpa, &header);
     }
 
@@ -56,9 +56,11 @@ const LogWriter = struct {
         var frame: [24]u8 = @splat(0);
         std.mem.writeInt(u32, frame[0..4], id, .little);
         frame[8..16].* = salts;
-        const own = checksum.crc32cUpdate(checksum.crc32c(frame[0..16]), page);
+        var own: crc32c.Hasher = .init();
+        own.update(frame[0..16]);
+        own.update(page);
         std.mem.writeInt(u32, frame[4..8], page_count, .little);
-        std.mem.writeInt(u32, frame[16..20], own, .little);
+        std.mem.writeInt(u32, frame[16..20], own.final(), .little);
         try self.bytes.appendSlice(gpa, &frame);
         try self.bytes.appendSlice(gpa, page);
     }

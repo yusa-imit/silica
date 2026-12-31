@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const checksum = @import("../util/checksum.zig");
+const crc32c = @import("strata").codec.crc32c;
 const page_mod = @import("page.zig");
 
 const Allocator = std.mem.Allocator;
@@ -145,7 +145,7 @@ pub const OldFile = struct {
         }
         const header: page_mod.PageHeader = try .deserialize(bytes[0..page_header_size]);
         const content = bytes[page_header_size..];
-        if (!checksum.verify(content, header.checksum_value)) return error.ChecksumMismatch;
+        if (crc32c.checksum(content) != header.checksum_value) return error.ChecksumMismatch;
     }
 
     /// Writes what is only in the log into the file, and deletes the log: a process that was killed
@@ -192,7 +192,7 @@ pub const OldFile = struct {
                 if (self.header.page_size != bytes.len) return error.InvalidPageSize;
             } else {
                 // The log had a checksum of its own, and the one in the page may be an old one.
-                const own = checksum.crc32c(bytes[page_header_size..]);
+                const own = crc32c.checksum(bytes[page_header_size..]);
                 std.mem.writeInt(u32, bytes[page_checksum_offset..][0..4], own, .little);
             }
             try self.file.writePositionalAll(self.io, bytes, @as(u64, id) * bytes.len);
@@ -231,7 +231,7 @@ const Log = struct {
         const is_ours = std.mem.eql(u8, bytes[0..4], "SLCW") and
             readNumber(bytes[4..8]) == 1 and
             readNumber(bytes[8..12]) == page_size and
-            checksum.verify(bytes[0..28], readNumber(bytes[28..32]));
+            crc32c.checksum(bytes[0..28]) == readNumber(bytes[28..32]);
         return if (is_ours) bytes[16..24].* else error.InvalidLog;
     }
 
@@ -264,8 +264,10 @@ const Log = struct {
         // The one of the frame without the count of pages.
         var head: [16]u8 = frame[0..16].*;
         @memset(head[4..8], 0);
-        const wanted = checksum.crc32cUpdate(checksum.crc32c(&head), frame[frame_header_size..]);
-        return readNumber(frame[16..20]) == wanted;
+        var wanted: crc32c.Hasher = .init();
+        wanted.update(&head);
+        wanted.update(frame[frame_header_size..]);
+        return readNumber(frame[16..20]) == wanted.final();
     }
 };
 
