@@ -8,7 +8,7 @@ const Database = engine_mod.Database;
 const OpenOptions = engine_mod.OpenOptions;
 const allocator = std.testing.allocator;
 const io = std.testing.io;
-const cwd = std.Io.Dir.cwd();
+const Dir = std.Io.Dir;
 
 const Fixture = struct {
     tmp: std.testing.TmpDir,
@@ -91,7 +91,7 @@ test "databases in memory do not lock each other out" {
     var second = try Database.open(io, allocator, ":memory:", .{ .wal_mode = true });
     defer second.close();
     try exec(&second, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
-    try std.testing.expectError(error.FileNotFound, cwd.access(io, ":memory:-wal", .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, ":memory:-wal", .{}));
 }
 
 test "commits in a WAL file count without wal_mode too" {
@@ -143,7 +143,7 @@ test "the WAL file of a deleted database is kept, but not used" {
     defer fixture.deinit();
     for ([_]bool{ false, true }) |wal_mode| {
         const path = try fixture.killedDatabase("test.db");
-        try cwd.deleteFile(io, path);
+        try Dir.cwd().deleteFile(io, path);
         {
             var db = try Database.open(io, allocator, path, .{ .wal_mode = wal_mode });
             defer db.close();
@@ -155,7 +155,7 @@ test "the WAL file of a deleted database is kept, but not used" {
         defer db.close();
         try expectRowCount(1, &db);
         try fixture.tmp.dir.deleteTree(io, "test.db-wal-set-aside-1");
-        try cwd.deleteFile(io, path);
+        try Dir.cwd().deleteFile(io, path);
     }
 }
 
@@ -196,7 +196,7 @@ test "backup does not make a file that an old WAL file would be applied to" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
     const old = try fixture.killedDatabase("copy.db");
-    try cwd.deleteFile(io, old);
+    try Dir.cwd().deleteFile(io, old);
     var db = try Database.open(io, allocator, try fixture.path("test.db"), .{});
     defer db.close();
     try std.testing.expectError(error.PathAlreadyExists, db.backup(old));
