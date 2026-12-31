@@ -3770,6 +3770,8 @@ pub const IndexScanOp = struct {
     source: ?index_row.Source = null,
     /// Counts the rows that were read from the table.
     fetch_count: ?*u64 = null,
+    /// Counts the entries that were read from the index.
+    entry_count: ?*u64 = null,
     lent: ?LentRow = null,
     /// The stored row that `lent` needs.
     held: []const u8 = "",
@@ -3843,6 +3845,7 @@ pub const IndexScanOp = struct {
 
     fn nextEntry(self: *IndexScanOp) ExecError!?Cursor.LentEntry {
         try interrupt.goOn();
+        if (self.entry_count) |count| count.* += 1;
         return self.entries.nextEntry() catch |err| switch (err) {
             error.OutOfMemory => ExecError.OutOfMemory,
             else => ExecError.StorageError,

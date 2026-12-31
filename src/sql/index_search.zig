@@ -331,6 +331,9 @@ pub const Ordered = struct {
 /// Whether the rows with a NULL in the first item of ORDER BY are wanted too.
 pub const Wanted = enum { all, values };
 
+/// How much of a table a condition leaves out. Nobody knows it for one that has no index.
+pub const share_unknown = 0.1;
+
 /// The search that has to read the fewest rows to find `row_goal` of them in the order of `items`,
 /// or null if no index has the order. `best` is what `find` gives, and the table has about
 /// `table_count` rows.
@@ -342,8 +345,6 @@ pub fn findOrdered(
     best: ?*const Search,
     table_count: f64,
 ) EngineError!?Ordered {
-    // What the condition leaves out. Nobody knows it for one that has no index.
-    const share_unknown = 0.1;
     const share = if (best) |search| search.row_count / @max(table_count, 1) else share_unknown;
     var result: ?Ordered = null;
     var result_count: f64 = std.math.inf(f64);
@@ -659,6 +660,13 @@ const Indexed = struct {
                     if (!try self.addValue(condition, item, values)) return false;
                 }
                 return true;
+            },
+            .exists => |exists| {
+                if (exists.negated) return false;
+                const side: Side = .{ .indexed = self, .condition = condition };
+                const found = try condition.listOfExists(self.type, exists.subquery, side) orelse
+                    return false;
+                return self.addAll(condition, found, values);
             },
             .any => |any| {
                 if (any.op != .equal or !self.is(condition, any.expr)) return false;

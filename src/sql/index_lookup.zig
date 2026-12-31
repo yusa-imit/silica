@@ -42,6 +42,8 @@ pub const Condition = struct {
     listed: []const ListedColumn = &.{},
     /// Whether the queries behind IN may run to have their rows looked for.
     runs_lists: bool = false,
+    /// About how many rows somebody has to look at if they do not.
+    row_count: f64 = std.math.inf(f64),
     use: Use = .search,
 
     pub const Use = enum {
@@ -224,6 +226,7 @@ pub const Condition = struct {
     ) EngineError!?[]const Value {
         if (!self.runs_lists or self.use == .certain) return null;
         const row = try self.unknownRow(query) orelse return null;
+        if (try self.db.isProbed(query, &row, self.row_count)) return null;
         if (self.db.explanation) |explanation| if (explanation.isDry()) {
             const sample = sampleOf(target) orelse return null;
             return try self.arena.allocator().dupe(Value, &.{sample});
@@ -235,6 +238,24 @@ pub const Condition = struct {
         return list.values.items;
     }
 
+    /// As `listOf`, for the values of the expression that `side` means in rows for which EXISTS is
+    /// true.
+    pub fn listOfExists(
+        self: *const Condition,
+        target: cast.Target,
+        query: *const ast.SelectStmt,
+        side: anytype,
+    ) EngineError!?[]const Value {
+        if (!self.runs_lists or self.use == .certain) return null;
+        const row = try self.rowOfNulls(query) orelse return null;
+        const depth = @intFromBool(self.isInRule(query));
+        self.db.policy_depth += depth;
+        defer self.db.policy_depth -= depth;
+        const arena = self.arena.allocator();
+        const sample = sampleOf(target);
+        return self.db.valuesForExists(arena, query, &row, side, self.row_count, sample);
+    }
+
     /// Whether a part of the condition gives a column its value.
     pub fn gives(self: *const Condition, part: *const Expr, place: u16) EngineError!bool {
         const known = try self.arena.allocator().alloc(?Value, self.known.len);
@@ -243,7 +264,7 @@ pub const Condition = struct {
         return known[place] != null;
     }
 
-    /// Whether a column has to be IN the rows of a query.
+    /// Whether a query has the values for a column.
     pub fn hasLists(self: *const Condition) bool {
         for (self.parts) |part| switch (part.*) {
             .in_list => |list| {
@@ -251,6 +272,7 @@ pub const Condition = struct {
                 if (is_query and !list.negated) return true;
             },
             .any => |any| if (any.op == .equal and any.array.* == .array_subquery) return true,
+            .exists => |exists| if (!exists.negated) return true,
             else => {},
         };
         return false;
@@ -259,10 +281,14 @@ pub const Condition = struct {
     /// A row of the table for a query that may not need it. A query that reads it has no answer
     /// yet. Null if this one does for sure.
     fn unknownRow(self: *const Condition, query: *const ast.SelectStmt) EngineError!?Row {
-        const own_outer = if (self.isInRule(query)) self.rule_scope else self.outer;
-        const outer = own_outer orelse return null;
         const reads_table = ReadsTable{ .name = self.name };
         if (rewrite.any(reads_table, *const ast.SelectStmt, query)) return null;
+        return self.rowOfNulls(query);
+    }
+
+    fn rowOfNulls(self: *const Condition, query: *const ast.SelectStmt) EngineError!?Row {
+        const own_outer = if (self.isInRule(query)) self.rule_scope else self.outer;
+        const outer = own_outer orelse return null;
         const expr: Expr = .{ .subquery = query };
         if (try stability.changing(self.db, &expr, .in_statement) != null) return null;
         const gpa = self.arena.allocator();

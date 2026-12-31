@@ -48,7 +48,14 @@ pub const Printer = struct {
     };
 
     /// Whether a query stands for one value, or for a list of them.
-    pub const QueryUse = enum { value, list };
+    pub const QueryUse = union(enum) {
+        value,
+        /// Those of IN.
+        list: Needle,
+    };
+
+    /// What IN looks for, and the table of the columns that are written without one.
+    pub const Needle = struct { expr: *const Expr, table: ?[]const u8 };
 
     pub const Context = struct {
         ptr: *anyopaque,
@@ -363,7 +370,8 @@ pub const Printer = struct {
     ) Error!void {
         if (values.len == 1 and values[0].* == .subquery) {
             if (is_negated) try self.out.writeAll("(NOT ");
-            try self.queryName(values[0].subquery, .list);
+            const needle: Needle = .{ .expr = expr, .table = self.columns.table };
+            try self.queryName(values[0].subquery, .{ .list = needle });
             if (is_negated) try self.out.writeAll(")");
             return;
         }

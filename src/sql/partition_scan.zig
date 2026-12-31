@@ -185,6 +185,7 @@ const Asked = struct {
         var condition = try self.read(db, arena, &table, .search);
         const listed = condition.listed;
         condition.runs_lists = condition.hasLists();
+        if (condition.runs_lists) condition.row_count = try db.guessRowCount(&table);
         const names = try choose(&condition);
         condition.listed = &.{};
         const own_names = if (listed.len > 0) try choose(&condition) else names;

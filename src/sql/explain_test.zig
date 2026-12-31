@@ -27,6 +27,10 @@ fn openSession() !Session {
 fn expectPlans(options: []const u8, cases: []const Case) !void {
     var session = try openSession();
     defer session.deinit();
+    try expectPlansOf(&session, options, cases);
+}
+
+fn expectPlansOf(session: *Session, options: []const u8, cases: []const Case) !void {
     for (cases) |case| {
         const parts = [_][]const u8{ "EXPLAIN ", options, " ", case[0] };
         const sql = try std.mem.concat(allocator, u8, &parts);
@@ -742,4 +746,79 @@ test "EXPLAIN shows a policy, and not what a function does" {
         defer allocator.free(plan);
         try std.testing.expectEqualStrings(case[1], plan);
     }
+}
+
+test "EXPLAIN of queries that do not have to give all of their rows" {
+    var session = try openSession();
+    defer session.deinit();
+    try session.run("INSERT INTO posts SELECT g, g % 300 + 1, 't' || g, g % 7 FROM " ++
+        "generate_series(901, 5000) g");
+    const probe = "SELECT * FROM users WHERE age = 3 AND id NOT IN " ++
+        "(SELECT user_id FROM posts WHERE title LIKE 't1%')";
+    const list = "SELECT * FROM posts p WHERE EXISTS " ++
+        "(SELECT 1 FROM users u WHERE u.id = p.user_id AND u.age = 3)";
+    try expectPlansOf(&session, "(COSTS off)", &.{
+        .{
+            probe,
+            \\Index Scan using users_age on users
+            \\  Index Cond: (age = 3)
+            \\  Filter: (NOT (SubPlan 1))
+            \\  SubPlan 1
+            \\    ->  Index Scan using posts_user on posts
+            \\          Index Cond: (user_id = users.id)
+            \\          Filter: (title ~~ 't1%')
+            ,
+        },
+        .{
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM posts WHERE title LIKE 't1%')",
+            \\Index Scan using users_pkey on users
+            \\  Index Cond: (id = ANY (SubPlan 1))
+            \\  SubPlan 1
+            \\    ->  Seq Scan on posts
+            \\          Filter: (title ~~ 't1%')
+            ,
+        },
+        .{
+            "SELECT * FROM users WHERE name NOT IN (SELECT title FROM posts WHERE n = 2)",
+            \\Seq Scan on users
+            \\  Filter: (NOT (hashed SubPlan 1))
+            \\  SubPlan 1
+            \\    ->  Seq Scan on posts
+            \\          Filter: (n = 2)
+            ,
+        },
+        .{
+            list,
+            \\Index Scan using posts_user on posts p
+            \\  Index Cond: (user_id = ANY (SubPlan 1))
+            \\  SubPlan 1
+            \\    ->  Index Scan using users_age on users u
+            \\          Index Cond: (age = 3)
+            ,
+        },
+    });
+    try expectPlansOf(&session, "(ANALYZE, COSTS off, TIMING off, SUMMARY off)", &.{
+        .{
+            probe,
+            \\Index Scan using users_age on users (actual rows=0 loops=1)
+            \\  Index Cond: (age = 3)
+            \\  Filter: (NOT (SubPlan 1))
+            \\  Rows Removed by Filter: 6
+            \\  SubPlan 1
+            \\    ->  Index Scan using posts_user on posts (actual rows=1 loops=6)
+            \\          Index Cond: (user_id = users.id)
+            \\          Filter: (title ~~ 't1%')
+            \\          Rows Removed by Filter: 5
+            ,
+        },
+        .{
+            list,
+            \\Index Scan using posts_user on posts p (actual rows=100 loops=1)
+            \\  Index Cond: (user_id = ANY (SubPlan 1))
+            \\  SubPlan 1
+            \\    ->  Index Scan using users_age on users u (actual rows=6 loops=1)
+            \\          Index Cond: (age = 3)
+            ,
+        },
+    });
 }

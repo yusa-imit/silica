@@ -19,6 +19,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
+const explain = @import("explain.zig");
 const EvalError = executor.EvalError;
 const planner = @import("planner.zig");
 const push_down = @import("push_down.zig");
@@ -106,6 +107,99 @@ pub fn note(db: *const Database, state: *State, value: Value) Allocator.Error!vo
     }
 }
 
+/// Values that an index can look for, instead of an EXISTS for each row.
+pub const List = struct {
+    /// Gives the values, and the others with which the query compares.
+    query: *const ast.SelectStmt,
+    /// What is equal to one of them if EXISTS is true.
+    column: *const Expr,
+    groups: *Groups,
+    /// Which of the values of a group are meant.
+    place: usize,
+
+    /// Null if the rows go on one by one. `arena` owns the result.
+    pub fn values(
+        self: *const List,
+        db: *Database,
+        arena: Allocator,
+        run: *query_once.Run,
+        /// The query as the statement has it.
+        query: *const ast.SelectStmt,
+    ) EvalError!?[]const Value {
+        const state = &run.entry.grouped;
+        if (state.way == .planned) {
+            if (!try fill(db, state, &run.row, .{ .query = query, .form = .list })) return null;
+            // It has a condition for that.
+            run.entry.reads_row = true;
+        }
+        const groups = self.groups.groups.items;
+        const result = try arena.alloc(Value, groups.len);
+        for (result, groups) |*value, *group| value.* = group.key[self.place];
+        return result;
+    }
+};
+
+/// The list of an EXISTS that is true for no other values of the expression that `side` means. Null
+/// if there is none, or if it costs more than to ask for each of about `row_count` rows.
+pub fn listFor(
+    db: *Database,
+    run: *query_once.Run,
+    query: *const ast.SelectStmt,
+    row: *const Row,
+    side: anytype,
+    row_count: f64,
+) EvalError!?List {
+    if (run.results == null or row_count * indexed_cost < cost_min) return null;
+    const state = &run.entry.grouped;
+    if (state.way == .open) try plan(db, state, query, .exists, row);
+    const groups = switch (state.way) {
+        .open, .row_by_row => return null,
+        .planned, .ready => |own| own,
+    };
+    if (state.way == .planned and row_count * indexed_cost < groups.cost) return null;
+    const place = for (groups.outer, 0..) |expr, i| {
+        if (side.is(expr)) break i;
+    } else return null;
+    return .{
+        .query = &groups.query,
+        .column = groups.outer[place],
+        .groups = groups,
+        .place = place,
+    };
+}
+
+/// Makes the query for all rows, or lets them go on one by one if there is none.
+fn plan(
+    db: *Database,
+    state: *State,
+    query: *const ast.SelectStmt,
+    kind: Kind,
+    row: *const Row,
+) EvalError!void {
+    assert(state.way == .open);
+    state.way = .row_by_row;
+    const detail = db.detail;
+    defer db.detail = detail;
+    const groups = Groups.create(db, query, kind, row) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (groups) |own| state.way = .{ .planned = own };
+}
+
+/// Computes all answers. False if they cannot be looked up.
+fn fill(db: *Database, state: *State, row: *const Row, way: explain.Way) EvalError!bool {
+    const groups = state.way.planned;
+    const detail = db.detail;
+    defer db.detail = detail;
+    const is_ready = groups.fill(db, row, way) catch |err| switch (err) {
+        error.OutOfMemory, error.Stopped => return err,
+        else => false,
+    };
+    if (is_ready) state.way = .{ .ready = groups } else state.giveUp();
+    return is_ready;
+}
+
 /// Whether the answers are ready.
 fn prepare(
     db: *Database,
@@ -116,32 +210,13 @@ fn prepare(
 ) EvalError!bool {
     const state = &entry.grouped;
     if (state.cost < cost_min and state.scan_count == 0) return false;
+    if (state.way == .open) try plan(db, state, query, kind, row);
+    if (state.way == .row_by_row) return false;
+    if (state.cost < state.way.planned.cost * (1 - state.scan_count)) return false;
     // EXPLAIN shows the query as it runs for one row.
     const scope = db.explainPart(null);
     defer db.leavePart(&scope);
-    const detail = db.detail;
-    if (state.way == .open) {
-        state.way = .row_by_row;
-        const groups = if (entry.plan) |plan|
-            Groups.create(db, query, plan, kind, row) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            }
-        else
-            null;
-        db.detail = detail;
-        const own = groups orelse return false;
-        state.way = .{ .planned = own };
-    }
-    const groups = state.way.planned;
-    if (state.cost < groups.row_count * (1 - state.scan_count)) return false;
-    const is_ready = groups.fill(db, row) catch |err| switch (err) {
-        error.OutOfMemory, error.Stopped => return err,
-        else => false,
-    };
-    db.detail = detail;
-    if (is_ready) state.way = .{ .ready = groups } else state.giveUp();
-    return is_ready;
+    return fill(db, state, row, .{ .query = query });
 }
 
 /// The answers of a query for all rows that can come, by what these have in the conditions
@@ -154,8 +229,8 @@ const Groups = struct {
     /// Gives the values that they are compared with, and then the answer.
     query: ast.SelectStmt,
     kind: Kind,
-    /// How many rows the tables of the query have.
-    row_count: f64,
+    /// How many rows of a scan it costs to compute all answers.
+    cost: f64 = 0,
     /// By the hashes of their keys.
     places: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     groups: std.ArrayList(Group) = .empty,
@@ -174,11 +249,9 @@ const Groups = struct {
     fn create(
         db: *Database,
         query: *const ast.SelectStmt,
-        plan: *const query_once.Plan,
         kind: Kind,
         row: *const Row,
     ) !?*Groups {
-        const row_count = try rowsOf(db, plan.logical.root);
         const self = try db.allocator.create(Groups);
         self.* = .{
             .gpa = db.allocator,
@@ -186,7 +259,6 @@ const Groups = struct {
             .outer = &.{},
             .query = query.*,
             .kind = kind,
-            .row_count = row_count,
         };
         errdefer self.destroy();
         const is_grouped = try self.regroup(db, row.commonTables());
@@ -194,6 +266,10 @@ const Groups = struct {
         const key = if (is_grouped) try self.keyOf(db, row) else null;
         if (key) |values| {
             freeAll(self.gpa, values);
+            const own = try db.planSubquery(self.query, row.commonTables());
+            defer own.release();
+            const ops: engine.OperatorChain = .{ .outer_row = row };
+            self.cost = try costOf(db, own.logical.root, &ops);
             return self;
         }
         self.destroy();
@@ -324,7 +400,7 @@ const Groups = struct {
     }
 
     /// Runs the query for all rows. False if the answers cannot be looked up.
-    fn fill(self: *Groups, db: *Database, row: *const Row) !bool {
+    fn fill(self: *Groups, db: *Database, row: *const Row, way: explain.Way) !bool {
         var reads_row = false;
         const around: Row = .{
             .columns = &.{},
@@ -333,7 +409,7 @@ const Groups = struct {
             .outer = row,
             .is_read = &reads_row,
         };
-        var rows: Database.Subquery = try .open(db, &self.query, self.query, &around, null);
+        var rows: Database.Subquery = try .open(db, way, self.query, &around, null);
         defer rows.close();
         while (try rows.next()) |next_row| {
             var own = next_row;
@@ -411,22 +487,35 @@ const Groups = struct {
     }
 };
 
-/// How many rows the tables have that a query reads.
-fn rowsOf(db: *Database, node: *const planner.PlanNode) EngineError!f64 {
+/// About how many rows of a scan it costs to read the tables of a query.
+fn costOf(
+    db: *Database,
+    node: *const planner.PlanNode,
+    ops: *const engine.OperatorChain,
+) EngineError!f64 {
     switch (node.*) {
-        .scan => |scan| {
-            if (scan.is_cte) return 0; // Its rows are in memory.
-            const table = try db.openTable(scan.table);
-            defer table.deinit(db.allocator);
-            return db.guessRowCount(&table);
+        .scan => |scan| return costOfScan(db, scan, null, ops),
+        .filter => |filter| {
+            if (filter.input.* != .scan) return costOf(db, filter.input, ops);
+            return costOfScan(db, filter.input.scan, filter.predicate, ops);
         },
         inline .join, .set_op => |pair| {
-            return try rowsOf(db, pair.left) + try rowsOf(db, pair.right);
+            return try costOf(db, pair.left, ops) + try costOf(db, pair.right, ops);
         },
         inline else => |above| {
-            return if (@hasField(@TypeOf(above), "input")) rowsOf(db, above.input) else 0;
+            return if (@hasField(@TypeOf(above), "input")) costOf(db, above.input, ops) else 0;
         },
     }
+}
+
+fn costOfScan(
+    db: *Database,
+    scan: planner.PlanNode.Scan,
+    condition: ?*const Expr,
+    ops: *const engine.OperatorChain,
+) EngineError!f64 {
+    if (scan.is_cte) return 0; // Its rows are in memory.
+    return db.guessScannedCount(scan, condition, ops);
 }
 
 /// The two sides of `inner = outer`, in this order. Null for another condition.

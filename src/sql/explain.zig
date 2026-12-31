@@ -24,6 +24,8 @@ const outer_query = @import("outer_query.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const Printer = @import("expression_text.zig").Printer;
+const grouped_query = @import("grouped_query.zig");
+const probed_query = @import("probed_query.zig");
 const select_plan = @import("select_plan.zig");
 const CommonTable = @import("with_query.zig").CommonTable;
 
@@ -197,12 +199,31 @@ pub const SubPlan = struct {
     is_alone: bool,
     /// Whether a node has it as its child.
     is_attached: bool = false,
+    /// How the plan shows it.
+    form: Way.Form = .whole,
+    probe: ?*probed_query.Shown = null,
+    list: ?grouped_query.List = null,
 };
 
 /// A part that has to be made if nobody else does it.
 const Pending = struct { part: *Part, from: From };
 
 const From = union(enum) { query: *const ast.SelectStmt, node: Source };
+
+/// How a query of the statement runs.
+pub const Way = struct {
+    /// As the statement has it.
+    query: *const ast.SelectStmt,
+    form: Form = .whole,
+
+    pub const Form = enum {
+        whole,
+        /// IN looks for one value. See `probed_query.zig`.
+        probe,
+        /// An index looks for the values that EXISTS wants. See `grouped_query.zig`.
+        list,
+    };
+};
 
 pub const Source = struct {
     plan: *const PlanNode,
@@ -658,7 +679,15 @@ pub const Explanation = struct {
             const db = self.db;
             // What cannot be made is not shown.
             switch (next.from) {
-                .query => |query| db.lookAtQuery(query) catch {},
+                .query => |query| {
+                    const known = self.sub_plans.get(query).?;
+                    const own = switch (known.form) {
+                        .whole => query,
+                        .probe => &known.probe.?.query,
+                        .list => known.list.?.query,
+                    };
+                    db.lookAtQuery(own, .{ .query = query, .form = known.form }) catch {};
+                },
                 .node => |*own| {
                     const around = self.enter(next.part);
                     defer self.leave(&around);
@@ -669,10 +698,29 @@ pub const Explanation = struct {
     }
 
     /// The part of a query in an expression. Null for one that no node has mentioned, such as one
-    /// in the body of a function.
-    pub fn partOf(self: *Explanation, query: *const ast.SelectStmt) ?*Part {
-        const known = self.sub_plans.get(query) orelse return null;
+    /// in the body of a function, and for another way than the one that is shown.
+    pub fn partOf(self: *Explanation, way: Way) ?*Part {
+        const known = self.sub_plans.get(way.query) orelse return null;
+        // What it does first is better than a guess, as long as no node tells of it.
+        if (!known.part.is_known and !known.is_attached) {
+            known.form = if (way.form == .probe and known.probe == null) .whole else way.form;
+        }
+        if (way.form != known.form) return null;
+        if (way.form == .probe) {
+            self.setSlot(probed_query.needle_name, known.probe.?.needle) catch return null;
+        }
         return &known.part;
+    }
+
+    /// An index looks for the values of a list, instead of what `query` does for each row.
+    pub fn showList(
+        self: *Explanation,
+        query: *const ast.SelectStmt,
+        list: grouped_query.List,
+    ) void {
+        const known = self.sub_plans.get(query) orelse return;
+        known.list = list;
+        if (!known.part.is_known and !known.is_attached) known.form = .list;
     }
 
     /// Gives a node the queries that its expressions have mentioned.
@@ -790,13 +838,26 @@ pub const Explanation = struct {
         expr: *const Expr,
         node: *const Node,
     ) Allocator.Error![]const u8 {
-        const whole = try self.textOf(expr, node);
-        if (expr.* != .in_list) return whole;
-        const items = expr.in_list.list;
-        if (items.len != 1 or items[0].* != .subquery) return whole;
-        const known = self.sub_plans.get(items[0].subquery) orelse return whole;
-        const column = try self.textOf(expr.in_list.expr, node);
-        const args = .{ column, known.number };
+        const known, const column = switch (expr.*) {
+            .in_list => |in| of_list: {
+                const is_query = in.list.len == 1 and in.list[0].* == .subquery;
+                if (!is_query) return self.textOf(expr, node);
+                const use: Printer.QueryUse = .{ .list = .{ .expr = in.expr, .table = null } };
+                const known = self.mention(in.list[0].subquery, use) catch
+                    return error.OutOfMemory;
+                known.form = .whole;
+                break :of_list .{ known, in.expr };
+            },
+            .exists => |exists| of_exists: {
+                const known = self.mention(exists.subquery, .value) catch
+                    return error.OutOfMemory;
+                const list = known.list orelse return self.textOf(expr, node);
+                known.form = .list;
+                break :of_exists .{ known, list.column };
+            },
+            else => return self.textOf(expr, node),
+        };
+        const args = .{ try self.textOf(column, node), known.number };
         return std.fmt.allocPrint(self.arena, "({s} = ANY (SubPlan {d}))", args);
     }
 
@@ -857,7 +918,8 @@ pub const Explanation = struct {
         const sub_plan = self.mention(query, use) catch return error.WriteFailed;
         const number = sub_plan.number;
         if (sub_plan.is_alone) return out.print("${d}", .{number - 1});
-        const is_hashed = use == .list and !try self.readsOuter(query);
+        const is_hashed = use == .list and sub_plan.form == .whole and
+            !try self.readsOuter(query);
         try out.print("({s}SubPlan {d})", .{ if (is_hashed) "hashed " else "", number });
     }
 
@@ -880,10 +942,28 @@ pub const Explanation = struct {
                 // The rows of a list are kept in a table with their hashes, and not as a value.
                 .is_alone = use == .value and !try self.readsOuter(query),
             };
+            if (use == .list) own.probe = try self.probeOf(query, use.list.expr);
+            if (own.probe != null) own.form = .probe;
             found.value_ptr.* = own;
             try self.expect(&own.part, .{ .query = query });
         }
+        if (use == .list) if (found.value_ptr.*.probe) |probe| {
+            const columns: Printer.Columns = .{ .table = use.list.table, .shows = .all };
+            probe.needle = try self.write(use.list.expr, columns);
+        };
         try self.mentioned.append(self.arena, found.value_ptr.*);
         return found.value_ptr.*;
+    }
+
+    fn probeOf(
+        self: *Explanation,
+        query: *const ast.SelectStmt,
+        needle: *const Expr,
+    ) !?*probed_query.Shown {
+        const own = try probed_query.shownOf(self.db, self.arena, query, needle) orelse
+            return null;
+        const result = try self.arena.create(probed_query.Shown);
+        result.* = .{ .query = own };
+        return result;
     }
 };
