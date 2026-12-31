@@ -682,6 +682,8 @@ pub const Dump = struct {
     // ── Comments ──
 
     fn writeComments(self: *Dump) anyerror!void {
+        const comments = try self.entries(.comment);
+        if (comments.len == 0) return; // Saves a look at each column.
         for (try self.entries(.table)) |entry| {
             if (self.leavesOut(entry.name)) continue;
             self.object = entry.name;
@@ -701,7 +703,7 @@ pub const Dump = struct {
         for (try self.entries(.sequence)) |entry| {
             try self.writeComment("SEQUENCE", entry.name, "");
         }
-        for (try self.entries(.comment)) |entry| {
+        for (comments) |entry| {
             const described = Catalog.Described.ofPlace(entry.name) orelse continue;
             if (temporary.isName(described.name) or temporary.isName(described.owner)) continue;
             self.object = described.name;

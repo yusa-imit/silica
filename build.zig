@@ -98,12 +98,20 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
     const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
 
-    // Unit tests for library
+    // The tests of the library take minutes one after the other, so several processes share them.
     const lib_unit_tests = b.addTest(.{
         .root_module = mod,
         .filters = test_filters,
+        .test_runner = .{ .path = b.path("tests/runner.zig"), .mode = .server },
     });
-    const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
+    const lib_test_step = b.step("test-lib", "Run library tests only");
+    const shards_max = 4;
+    for (0..shards_max) |i| {
+        const run = b.addRunArtifact(lib_unit_tests);
+        run.setName(b.fmt("library tests {d}/{d}", .{ i, shards_max }));
+        run.addArg(b.fmt("--shard={d}/{d}", .{ i, shards_max }));
+        lib_test_step.dependOn(&run.step);
+    }
 
     // Unit tests for CLI
     const cli_test_mod = b.addModule("silica-cli-test", .{
@@ -120,10 +128,6 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_test_mod,
     });
     const run_cli_unit_tests = b.addRunArtifact(cli_unit_tests);
-
-    // CLI tests must run AFTER library tests (not in parallel) because both
-    // include library test blocks that create test DB files in the working directory.
-    run_cli_unit_tests.step.dependOn(&run_lib_unit_tests.step);
 
     // Queries through the server's protocol handlers.
     const server_test_mod = b.createModule(.{
@@ -204,6 +208,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&shell_test.step);
     test_step.dependOn(&pipe_test.step);
     test_step.dependOn(&run_output_tests.step);
+    test_step.dependOn(lib_test_step);
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
     test_step.dependOn(&run_reopen_tests.step);
@@ -332,10 +337,6 @@ pub fn build(b: *std.Build) void {
     run_sqllogictest.addPassthruArgs();
     const sqllogictest_step = b.step("test-sqllogictest", "Run files of sqllogictest");
     sqllogictest_step.dependOn(&run_sqllogictest.step);
-
-    // Add lib-only test step for debugging
-    const lib_test_step = b.step("test-lib", "Run library tests only");
-    lib_test_step.dependOn(&run_lib_unit_tests.step);
 
     // `zig build` alone leaves these out: each one takes as long to build as Silica itself.
     for ([_][2][]const u8{
