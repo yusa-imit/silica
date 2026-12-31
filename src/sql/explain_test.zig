@@ -123,7 +123,7 @@ test "EXPLAIN of the ways to find rows" {
         .{
             "SELECT relname FROM pg_class WHERE relkind = 'r'",
             \\Seq Scan on pg_class
-            \\  Filter: (relkind = 'r')
+            \\  Filter: (relkind = 'r'::"char")
             ,
         },
     });

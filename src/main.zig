@@ -97,6 +97,7 @@ pub const search_rank = @import("sql/search_rank.zig");
 pub const search_test = @import("sql/search_test.zig");
 pub const search_token = @import("sql/search_token.zig");
 pub const search_vector = @import("sql/search_vector.zig");
+pub const single_byte = @import("sql/single_byte.zig");
 pub const search_words = @import("sql/search_words.zig");
 pub const select_plan = @import("sql/select_plan.zig");
 pub const sort_key = @import("sql/sort_key.zig");

@@ -32,6 +32,7 @@ const reason = @import("reason.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
+const single_byte = @import("single_byte.zig");
 const text_style = @import("text_style.zig");
 const time_text = @import("time_text.zig");
 const time_zone = @import("time_zone.zig");
@@ -166,6 +167,23 @@ pub const Target = struct {
     pub fn hasCharacters(target: Target) bool {
         return (target.column_type == .text or target.modifier.element == .text) and
             target.modifier.precision == TypeModifier.character;
+    }
+
+    /// Whether it is a `"char"`, a single byte that is no text beside one, or an array of them.
+    pub fn isCode(target: Target) bool {
+        return target.innerType() == .text and target.modifier.precision == TypeModifier.code;
+    }
+
+    /// Whether one of them is a `"char"`, or an array of them, and the other a text or an array of
+    /// texts. There is no type that both are.
+    pub fn isOtherText(a: Target, b: Target) bool {
+        return a.hasTexts() and b.hasTexts() and a.isCode() != b.isCode();
+    }
+
+    /// `ARRAY['a']` has texts too.
+    fn hasTexts(target: Target) bool {
+        const is_open = target.column_type == .array and target.modifier.element == .untyped;
+        return is_open or target.innerType() == .text;
     }
 
     /// Whether it is a CITEXT or an array of them.
@@ -818,13 +836,26 @@ pub fn baseOf(number: []const u8) ?u8 {
 // ── Text and bytes ─────────────────────
 
 fn toText(gpa: Allocator, value: Value, modifier: TypeModifier, context: Context) Error![]u8 {
-    if (modifier.precision == TypeModifier.code) return toShortText(gpa, value, 1, .explicit);
+    if (modifier.precision == TypeModifier.code) return toByte(gpa, value);
     const text = try toShortText(gpa, value, modifier.length, context);
     if (modifier.precision != TypeModifier.character) return text;
     const kept = std.mem.trimEnd(u8, text, " ");
     if (kept.len == text.len) return text;
     defer gpa.free(text);
     return try gpa.dupe(u8, kept);
+}
+
+fn toByte(gpa: Allocator, value: Value) Error![]u8 {
+    const byte: u8 = if (value == .integer)
+        @bitCast(std.math.cast(i8, value.integer) orelse return Error.ValueOutOfRange)
+    else byte: {
+        const text = try asText(gpa, value);
+        defer gpa.free(text);
+        break :byte single_byte.byteOf(text);
+    };
+    // SAFETY: `textOf` writes what it returns.
+    var buffer: [single_byte.text_len_max]u8 = undefined;
+    return try gpa.dupe(u8, single_byte.textOf(byte, &buffer));
 }
 
 /// What a cast to TEXT gives. It differs from what a query shows for an address, which has the bits

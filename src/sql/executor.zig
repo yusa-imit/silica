@@ -6674,7 +6674,9 @@ pub fn giveTypes(row: *Row, types: []const ?ast.TypeName) ExecError!void {
     for (row.values, types) |*value, maybe_type| {
         const type_name = maybe_type orelse continue;
         const target: cast.Target = .fromAst(type_name.data_type, type_name.modifier);
-        if (value.* == .null_value or cast.isOfType(value.*, target.column_type)) continue;
+        if (value.* == .null_value) continue;
+        const has_rules = target.isCode() or target.hasCharacters();
+        if (!has_rules and cast.isOfType(value.*, target.column_type)) continue;
         const converted = try cast.cast(row.allocator, value.*, target, .assignment);
         value.free(row.allocator);
         value.* = converted;

@@ -20,6 +20,7 @@ const numeric_mod = silica.numeric;
 const extended = silica.extended;
 const range_mod = silica.range;
 const search_format = @import("search_format.zig");
+const single_byte = silica.single_byte;
 const Range = range_mod.Range;
 const Value = silica.executor.Value;
 const ColumnType = @FieldType(Target, "column_type");
@@ -410,8 +411,7 @@ fn writeText(writer: *std.Io.Writer, text: []const u8, target: Target) WriteErro
             try writer.writeInt(u32, place.block, .big);
             try writer.writeInt(u16, place.offset, .big);
         },
-        // Always one byte, and a zero for the empty text.
-        TypeModifier.code => try writer.writeAll(if (text.len == 0) "\x00" else text),
+        TypeModifier.code => try writer.writeByte(single_byte.byteOf(text)),
         else => try writer.writeAll(text),
     }
 }
@@ -632,7 +632,8 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         => .{ .text = try checkedText(bytes) },
         oid.code => {
             if (bytes.len != 1) return invalid;
-            return .{ .text = if (bytes[0] == 0) "" else try checkedText(bytes) };
+            const buffer = try arena.create([single_byte.text_len_max]u8);
+            return .{ .text = single_byte.textOf(bytes[0], buffer) };
         },
         oid.jsonb, oid.jsonpath => {
             if (bytes.len == 0 or bytes[0] != json_version) return error.InvalidBinaryValue;

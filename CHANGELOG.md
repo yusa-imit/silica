@@ -501,6 +501,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not read back what it had written for such a column. `SELECT '{1259}'::regclass[]` showed the number and no name.
 - **Texts beside an array of rows**: `items = '{"(1,2)"}'`, `items || '{"(3,4)"}'` and `array_append(items, '(3,4)')`
   were errors. Arrays of rows of two types can be neither compared nor joined.
+- **`"char"` is a single byte everywhere**, as in PostgreSQL. `'x'::"char" || ARRAY['abc']` and COALESCE, CASE and UNION
+  beside a TEXT kept longer texts under that type, and no driver can read those. They are errors now. The first byte of
+  a longer character is shown as `\355`, `'\101'::"char"` is `A`, and a cast to or from INTEGER takes the number of the
+  byte: `'6'::"char"::int` is 54 and was 6.
 - **A cursor that a driver declared with parameters**, `DECLARE c CURSOR FOR SELECT ... WHERE name = $1`, read their
   values from memory that was free already. Its rows could be wrong ones, or the server ended.
 - **Queries that kept memory until the server ended**: 72 bytes for each one with WHERE and HAVING, and the left side of

@@ -48,6 +48,7 @@ const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
 const Snapshot = system_catalog.Snapshot;
+const single_byte = @import("single_byte.zig");
 const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
@@ -423,6 +424,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "regtypein", named(.regtype, true) },
     .{ "regtypeout", nameOf(.regtype) },
     .{ "shobj_description", call(.description, &.{ number_oid, own_name }, 2, plain_text) },
+    .{ "char_number", fixed(single_byte.number, &.{plain_text}, integer) },
     .{ "record_names", stable(object_names.run, &.{ anything, plain_text }, 2, anything) },
     .{ "tidin", fixed(readPlace, &.{anything}, objectTarget(.tid)) },
     .{ "tidout", fixed(placeText, &.{anything}, plain_text) },

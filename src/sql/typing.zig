@@ -435,6 +435,7 @@ pub fn needTypes(columns: []const Column) bool {
         const modifier = &column.type.modifier;
         if (modifier.enumeration != null or modifier.composite != null) break true;
         if (column.type.hasCharacters() or column.type.isCaseless()) break true;
+        if (column.type.isCode()) break true;
         if (column.type.rangeKind() != null or column.fields != null) break true;
         if (system_function.textFunction(column.type) != null) break true;
     } else false;
@@ -774,6 +775,8 @@ const SharedPlaces = struct {
                 if (modifier.enumeration != null or modifier.composite != null) return true;
                 if (conversion.target_type == .type_char) return true;
                 if (conversion.modifier.element == .type_char) return true;
+                if (conversion.target_type == .type_code) return true;
+                if (conversion.modifier.element == .type_code) return true;
                 if (conversion.target_type == .type_object) return true;
                 if (conversion.modifier.element == .type_object) return true;
                 // See `noteMoment`.
@@ -1033,7 +1036,7 @@ const Shared = struct {
         };
         const has_fields = target.column_type == .array and target.modifier.composite != null;
         const has_rules = target.modifier.enumeration != null or target.hasCharacters() or
-            has_fields or
+            has_fields or target.isCode() or
             target.isCaseless() or target.rangeKind() != null or is_place or
             target.extendedKind() != null;
         if (!has_rules) return;
@@ -1059,7 +1062,8 @@ const Shared = struct {
     ) error{ TypesDiffer, EnumsDiffer }!bool {
         if (isTyped(from)) return differs(from, target);
         if (target.column_type == .untyped) return false;
-        if (target.column_type == .text and !target.hasCharacters()) return false;
+        const has_rules = target.hasCharacters() or target.isCode();
+        if (target.column_type == .text and !has_rules) return false;
         return switch (rewrite.bare(value).*) {
             .string_literal => true,
             // A program can bind 2.5 where the others are integers, and means it.
@@ -1072,6 +1076,7 @@ const Shared = struct {
     fn differs(from: Target, target: Target) error{ TypesDiffer, EnumsDiffer }!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
         if (from.isOtherOwn(target)) return cannotBecome(from, target);
+        if (from.isOtherText(target)) return error.TypesDiffer;
         if (from.extendedKind() != target.extendedKind()) return true;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
@@ -3812,6 +3817,12 @@ const Typing = struct {
                     const to: TypeName = .{ .target = target };
                     return reason.give(error.InvalidValue, "42846", text, .{ from, to });
                 }
+                if (own.isCode() and target.column_type == .integer) {
+                    if (self.shared) |shared| {
+                        try shared.names.put(shared.arena, conversion.expr, "char_number");
+                    }
+                    return target;
+                }
                 try self.checkText(conversion.expr, target);
                 try self.noteMoment(conversion.expr, target);
                 self.noteMix(&.{ own, target });
@@ -4042,7 +4053,8 @@ const Typing = struct {
                 const value = try self.typeOf(each.expr, scope);
                 const array = try self.typeOf(each.array, scope);
                 try checkList(array);
-                if (isTyped(value) and !areComparable(arrayOf(value), array)) {
+                const is_known = isTyped(value) and !value.isOtherText(array);
+                if (is_known and !areComparable(arrayOf(value), array)) {
                     return self.missingOperator(value, each.op.sign(), elementOf(array));
                 }
                 try self.give(each.array, arrayOf(value));
@@ -4105,7 +4117,8 @@ const Typing = struct {
         var a = try self.typeOf(left, scope);
         var b = try self.typeOf(right, scope);
         if (a.column_type == .array or b.column_type == .array) {
-            if (!areComparable(a, b) or a.isOtherOwn(b)) return self.missingOperator(a, "||", b);
+            const are_alike = areComparable(a, b) and !a.isOtherOwn(b) and !a.isOtherText(b);
+            if (!are_alike) return self.missingOperator(a, "||", b);
             // The operator does this for the other types, whose values know them.
             if (!isTyped(a) and hasOwnKind(b)) {
                 try self.give(left, b);
@@ -4661,9 +4674,10 @@ const Typing = struct {
         const own_types = try self.arena.allocator().alloc(ColumnType, types.len);
         for (own_types, types) |*to, each| to.* = each.column_type;
         const function = named.formFor(own_types);
-        const array: Target = for (types) |each| {
-            if (each.column_type != .array) continue;
-            if (hasOwnKind(each)) break each;
+        const array: Target = for (types, 0..) |each, i| {
+            if (!hasOwnKind(each)) continue;
+            if (each.column_type == .array) break each;
+            if (function.argument(i) == .element) break arrayOf(each);
         } else untyped;
         const known: Target = for (types) |each| {
             if (each.column_type == .array and each.modifier.element != .untyped) break each;
@@ -4678,7 +4692,9 @@ const Typing = struct {
             if (isTyped(array) and (argument == .array or argument == .element)) {
                 const wanted = if (argument == .array) array else elementOf(array);
                 const is_other = isTyped(arg_type) and arg_type.column_type != wanted.column_type;
-                if (is_other or !areComparable(arg_type, wanted) or arg_type.isOtherOwn(wanted)) {
+                const are_alike = areComparable(arg_type, wanted) and
+                    !arg_type.isOtherOwn(wanted) and !arg_type.isOtherText(wanted);
+                if (is_other or !are_alike) {
                     // The parser makes a function of this one operator.
                     if (std.mem.eql(u8, name, "arrayoverlap")) {
                         return self.missingOperator(types[0], "&&", types[1]);
@@ -5089,7 +5105,7 @@ fn isTyped(target: Target) bool {
 fn hasOwnKind(target: Target) bool {
     const modifier = &target.modifier;
     return modifier.enumeration != null or modifier.composite != null or
-        target.rangeKind() != null;
+        target.rangeKind() != null or target.isCode();
 }
 
 /// The analyzer refuses to compare most types that have nothing in common. It does not know which
@@ -5101,7 +5117,7 @@ fn areComparable(a: Target, b: Target) bool {
     };
     if (a.column_type != .array or b.column_type != .array) return true;
     // Rows of two types can be compared, and lists of them cannot.
-    if (a.isOtherOwn(b)) return false;
+    if (a.isOtherOwn(b) or a.isOtherText(b)) return false;
     const has_enum = a.modifier.enumeration != null or b.modifier.enumeration != null;
     return !has_enum or a.modifier.element == b.modifier.element;
 }
