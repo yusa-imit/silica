@@ -317,8 +317,7 @@ too.
 | TIMESTAMPTZ | timestamptz | | INET, CIDR | inet, cidr |
 | INT4RANGE, TSTZRANGE, ... | the same | | INT4MULTIRANGE, ... | the same |
 
-Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
-always text. The time zone of a session is UTC, or the one that the program gives when it connects, as the
+Values go in both directions as text or in the binary format. The time zone of a session is UTC, or the one that the program gives when it connects, as the
 driver for Java does.
 
 **Errors** have the SQLSTATE of PostgreSQL and name what is wrong, most of them in its words. psql shows the place in

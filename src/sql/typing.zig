@@ -775,6 +775,7 @@ const SharedPlaces = struct {
                 if (conversion.target_type == .type_char) return true;
                 if (conversion.modifier.element == .type_char) return true;
                 if (conversion.target_type == .type_object) return true;
+                if (conversion.modifier.element == .type_object) return true;
                 // See `noteMoment`.
                 if (conversion.target_type == .type_timestamptz) return true;
                 // See `networkType`.
@@ -1030,7 +1031,9 @@ const Shared = struct {
             }
             return;
         };
+        const has_fields = target.column_type == .array and target.modifier.composite != null;
         const has_rules = target.modifier.enumeration != null or target.hasCharacters() or
+            has_fields or
             target.isCaseless() or target.rangeKind() != null or is_place or
             target.extendedKind() != null;
         if (!has_rules) return;
@@ -3260,7 +3263,8 @@ const Typing = struct {
         if (target.modifier.enumeration != null) return self.checkLabel(expr, target);
         if (!isTyped(target) or target.column_type == .text) return;
         // The name of an object is looked up later, and an array of texts can be anything.
-        if (target.objectType()) |object| if (object != .tid) return;
+        const is_object = target.objectType() != null or system_function.hasObjects(target);
+        if (is_object and target.objectType() != .tid) return;
         const literal = rewrite.bare(expr);
         if (literal.* != .string_literal) return;
         const value: Value = .{ .text = literal.string_literal };
@@ -4101,7 +4105,7 @@ const Typing = struct {
         var a = try self.typeOf(left, scope);
         var b = try self.typeOf(right, scope);
         if (a.column_type == .array or b.column_type == .array) {
-            if (!areComparable(a, b)) return self.missingOperator(a, "||", b);
+            if (!areComparable(a, b) or a.isOtherOwn(b)) return self.missingOperator(a, "||", b);
             // The operator does this for the other types, whose values know them.
             if (!isTyped(a) and hasOwnKind(b)) {
                 try self.give(left, b);
@@ -4630,6 +4634,14 @@ const Typing = struct {
         return if (function.is_set) arrayOf(own) else own;
     }
 
+    /// A text of the statement in the place of an element whose type is a composite one.
+    fn giveRow(self: *Typing, arg: *const Expr, target: Target) Allocator.Error!void {
+        const shared = self.shared orelse return;
+        const is_text = rewrite.bare(arg).* == .string_literal;
+        if (!is_text or target.column_type != .record) return;
+        try shared.exprs.put(shared.arena, arg, target.toAst().?);
+    }
+
     /// The parameters of a statement that are arguments of a function have the types of these. A
     /// text beside an array of enums is one of these, or an array of them.
     fn giveArguments(
@@ -4666,7 +4678,7 @@ const Typing = struct {
             if (isTyped(array) and (argument == .array or argument == .element)) {
                 const wanted = if (argument == .array) array else elementOf(array);
                 const is_other = isTyped(arg_type) and arg_type.column_type != wanted.column_type;
-                if (is_other or !areComparable(arg_type, wanted)) {
+                if (is_other or !areComparable(arg_type, wanted) or arg_type.isOtherOwn(wanted)) {
                     // The parser makes a function of this one operator.
                     if (std.mem.eql(u8, name, "arrayoverlap")) {
                         return self.missingOperator(types[0], "&&", types[1]);
@@ -4674,6 +4686,7 @@ const Typing = struct {
                     return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
                 }
                 try self.give(arg, wanted);
+                try self.giveRow(arg, wanted);
                 continue;
             }
             const beside = switch (argument) {
@@ -5071,9 +5084,12 @@ fn isTyped(target: Target) bool {
     return target.column_type != .untyped;
 }
 
-/// Whether it is an enum, a range or an array of such values. These do not tell which one.
+/// Whether it is an enum, a range, a composite type or an array of such values. These do not tell
+/// which one.
 fn hasOwnKind(target: Target) bool {
-    return target.modifier.enumeration != null or target.rangeKind() != null;
+    const modifier = &target.modifier;
+    return modifier.enumeration != null or modifier.composite != null or
+        target.rangeKind() != null;
 }
 
 /// The analyzer refuses to compare most types that have nothing in common. It does not know which
@@ -5084,6 +5100,8 @@ fn areComparable(a: Target, b: Target) bool {
         if (kind != other) return false;
     };
     if (a.column_type != .array or b.column_type != .array) return true;
+    // Rows of two types can be compared, and lists of them cannot.
+    if (a.isOtherOwn(b)) return false;
     const has_enum = a.modifier.enumeration != null or b.modifier.enumeration != null;
     return !has_enum or a.modifier.element == b.modifier.element;
 }

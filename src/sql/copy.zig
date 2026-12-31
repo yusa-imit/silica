@@ -415,9 +415,7 @@ const Rows = struct {
             }
             value.* = .{ .text = text };
             const target: cast.Target = .ofColumn(&self.target.table.columns[place]);
-            const reader = system_function.inputFunction(target) orelse continue;
-            const function = system_function.find(reader).?;
-            value.* = system_function.run(db, arena, function, &.{value.*}) catch |err|
+            value.* = system_function.withNumbers(db, arena, value.*, target) catch |err|
                 return self.at(line, column, value.*, engine.evalError(err));
         }
         return values;

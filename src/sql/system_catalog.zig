@@ -25,7 +25,9 @@ const extension = @import("extension.zig");
 const Composite = @import("composite.zig").Composite;
 const Enumeration = enumeration.Enumeration;
 const grant = @import("grant.zig");
+const function_list = @import("function_list.zig");
 const overload = @import("overload.zig");
+const Ready = @import("ready_trigger.zig").Ready;
 const own_function = @import("own_function.zig");
 const Pages = @import("../storage/pages.zig").Pages;
 const privilege = @import("privilege.zig");
@@ -620,7 +622,7 @@ pub const Snapshot = struct {
         return for (self.functions.values()) |*function| {
             if (function.info.parameters.len > 0) continue;
             if (std.mem.eql(u8, overload.nameOf(function.info.name), name)) break function.number;
-        } else 0;
+        } else if (Ready.isOfSystem(name)) function_list.numberOf(name) orelse 0 else 0;
     }
 
     /// The number of a type by its name in `pg_type`, as in `_text` for an array of texts. Without

@@ -16,6 +16,7 @@ test {
     _ = @import("protocol_test.zig");
     _ = @import("server.zig");
     _ = @import("session.zig");
+    _ = @import("search_format.zig");
     _ = @import("value_test.zig");
     _ = @import("wire.zig");
     _ = @import("wire_fuzz.zig");

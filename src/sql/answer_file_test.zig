@@ -956,3 +956,11 @@ test "statements that ended the process or kept memory" {
 test "statements that are no SQL" {
     try expectAnswers("syntax_error");
 }
+
+test "names of objects and rows inside of arrays" {
+    try expectAnswers("names_inside");
+}
+
+test "trigger functions that nobody has to write" {
+    try expectAnswers("ready_trigger");
+}

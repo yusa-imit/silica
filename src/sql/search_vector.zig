@@ -25,7 +25,7 @@ pub const word_length_max = 2046;
 pub const place_max = 16_383;
 
 /// So many places of a word are kept.
-const place_count_max = 255;
+pub const place_count_max = 255;
 
 pub const Weight = enum(u2) {
     d,

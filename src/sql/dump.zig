@@ -2744,3 +2744,14 @@ test "triggers with tables, constraint triggers, and those of a view" {
         \\INSERT INTO t VALUES (1, 'x');
     );
 }
+
+test "triggers with functions that nobody has to write" {
+    try expectRoundTrip(
+        \\CREATE SCHEMA ext;
+        \\CREATE EXTENSION moddatetime SCHEMA ext;
+        \\CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, words TSVECTOR, at TIMESTAMP);
+        \\CREATE TRIGGER a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION ext.moddatetime(at);
+        \\CREATE TRIGGER b BEFORE INSERT OR UPDATE ON t FOR EACH ROW
+        \\  EXECUTE FUNCTION tsvector_update_trigger(words, 'pg_catalog.simple', name);
+    );
+}

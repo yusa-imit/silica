@@ -2037,3 +2037,38 @@ test "an array of nothing but NULL has a type" {
         \\.. ; D x0000000100000001000000190000000100000001ffffffff ; C SELECT 1 ; Z I
     );
 }
+
+test "a value has the type that the client gave it, in both formats" {
+    // The type of a VARCHAR was TEXT in the answer, a "char" had no binary format, and rows in an
+    // array were said to be a text.
+    try expectTranscript(
+        \\P ~SELECT $1, $2, $3~1043,1042,18
+        \\B ~~0,0,1~abc,d,#69~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T ?column?:1043:b ?column?:1042:b ?column?:18:b ; D x616263|x64|x69 ; C
+        \\.. SELECT 1 ; Z I
+        \\P ~SELECT $1, ''::"char"~1002
+        \\B ~~1~#0000000100000000000000120000000100000001000000016e~0,1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T ?column?:1002 char:18:b ; D {n}|x00 ; C SELECT 1 ; Z I
+        \\P ~SELECT ARRAY[ROW(1::bigint, 'a')]~
+        \\B ~~~~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T array:2287:b ; D x000000010000000000
+        \\..0008c900000001000000010000001d0000000200000014000000080000000000000001000000190000000161
+        \\.. ; C SELECT 1 ; Z I
+        \\P ~SELECT to_tsvector('a fox') @@ $1, $1, $2~3615,3614
+        \\B ~~1,0~#00000001010000666f7800,'fox':2A~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T ?column?:16:b ?column?:3615:b ?column?:3614:b ; D
+        \\.. x01|x00000001010000666f7800|x00000001666f78000001c002 ; C SELECT 1 ; Z I
+    );
+}

@@ -10,6 +10,7 @@
 const std = @import("std");
 const silica = @import("silica");
 const mutation = @import("mutator.zig");
+const Driver = @import("driver.zig").Driver;
 const Bound = mutation.Bound;
 const Mutator = mutation.Mutator;
 const Target = silica.cast.Target;
@@ -24,6 +25,9 @@ const memory_max = 1 << 30;
 /// The statements of a longer file are cut into parts of so many.
 const statements_max = 300;
 const changes_per_statement = 3;
+const time_limit = "SET statement_timeout = '1s'";
+/// So many tables of a file go through COPY.
+const tables_max = 3;
 
 /// What runs now, for the message of a panic.
 var now: struct { seed: u64 = 0, statement: []const u8 = "" } = .{};
@@ -152,15 +156,29 @@ fn run(
         db.* = try .open(io, limited.allocator(), ":memory:", .{});
         defer db.close();
         now = .{ .seed = seed };
-        try execute(db, "SET statement_timeout = '1s'");
+        try execute(db, time_limit);
         for (own[0..start]) |statement| if (makesSomething(statement)) try execute(db, statement);
-        const client: Client = .{ .db = db, .mutator = &mutator, .is_printing = is_printing };
+        var driver: Driver = try .init(mutator.arena, random, db);
+        defer driver.deinit();
+        const client: Client = .{
+            .db = db,
+            .mutator = &mutator,
+            .driver = if (random.boolean()) &driver else null,
+            .is_printing = is_printing,
+        };
         for (own[start..@min(start + statements_max, own.len)]) |statement| {
             try client.send(statement);
             for (0..changes_per_statement) |_| {
                 const changed = try mutator.change(statement) orelse continue;
                 if (isUsed(changed)) try client.send(changed);
             }
+        }
+        if (client.driver) |own_driver| {
+            now.statement = "(values and tables)";
+            for ([_][]const u8{ "ROLLBACK", "RESET ALL", time_limit }) |statement| {
+                try own_driver.send(statement, &.{});
+            }
+            try own_driver.finish(try pickTables(mutator.arena, random, db));
         }
         now.statement = "(the end)";
     }
@@ -170,6 +188,25 @@ fn run(
     }
     const count: usize = @min(statements_max, own.len);
     return count * (1 + changes_per_statement);
+}
+
+/// Some of the tables that the statements have made.
+fn pickTables(arena: Allocator, random: std.Random, db: *silica.Database) ![]const []const u8 {
+    var result = db.exec(
+        \\SELECT oid::regclass::text FROM pg_class
+        \\WHERE relkind = 'r' AND relnatts > 0 AND relnamespace = 'public'::regnamespace
+        \\ORDER BY relname
+    ) catch return &.{};
+    defer result.close(db.allocator);
+    var names: std.ArrayList([]const u8) = .empty;
+    const rows = &(result.rows orelse return &.{});
+    while (rows.next() catch return &.{}) |found| {
+        var row = found;
+        defer row.deinit();
+        try names.append(arena, try arena.dupe(u8, row.values[0].text));
+    }
+    random.shuffle([]const u8, names.items);
+    return names.items[0..@min(tables_max, names.items.len)];
 }
 
 fn makesSomething(statement: []const u8) bool {
@@ -183,6 +220,8 @@ fn makesSomething(statement: []const u8) bool {
 const Client = struct {
     db: *silica.Database,
     mutator: *const Mutator,
+    /// Set if the statements go through the protocol of the server.
+    driver: ?*Driver,
     is_printing: bool,
 
     fn send(self: *const Client, statement: []const u8) !void {
@@ -191,6 +230,10 @@ const Client = struct {
         if (self.is_printing) {
             const text = if (bound) |own| own.statement else statement;
             std.debug.print("{s}\n", .{text});
+        }
+        if (self.driver) |driver| {
+            now.statement = if (bound) |own| own.statement else statement;
+            return driver.send(now.statement, if (bound) |own| own.constants else &.{});
         }
         const own = bound orelse return execute(self.db, statement);
         if (way == 0) return self.sendBound(&own);

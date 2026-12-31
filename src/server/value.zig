@@ -19,6 +19,7 @@ const Network = silica.network.Network;
 const numeric_mod = silica.numeric;
 const extended = silica.extended;
 const range_mod = silica.range;
+const search_format = @import("search_format.zig");
 const Range = range_mod.Range;
 const Value = silica.executor.Value;
 const ColumnType = @FieldType(Target, "column_type");
@@ -68,6 +69,7 @@ pub const oid = struct {
     pub const tsvector = 3614;
     pub const tsquery = 3615;
     pub const record = 2249;
+    pub const records = 2287;
     pub const jsonb = 3802;
     pub const jsonpath = 4072;
 };
@@ -126,6 +128,9 @@ const base_arrays = [_]ArrayType{
     .{ .array = 651, .element = oid.cidr },
     .{ .array = 3807, .element = oid.jsonb },
     .{ .array = 4073, .element = oid.jsonpath },
+    .{ .array = oid.records, .element = oid.record },
+    .{ .array = 3643, .element = oid.tsvector },
+    .{ .array = 3645, .element = oid.tsquery },
 };
 
 /// What a client is told about a type of silica.
@@ -202,18 +207,11 @@ pub fn typeOf(type_oid: i32) Target {
         oid.tid => return objectTarget(.tid),
         oid.xid => return objectTarget(.xid),
         oid.cid => return objectTarget(.cid),
-        oid.name => return .{
-            .column_type = .text,
-            .modifier = .{ .precision = TypeModifier.name },
-        },
-        oid.code => return .{
-            .column_type = .text,
-            .modifier = .{ .precision = TypeModifier.code },
-        },
-        oid.refcursor => return .{
-            .column_type = .text,
-            .modifier = .{ .precision = TypeModifier.cursor },
-        },
+        oid.varchar => return textTarget(TypeModifier.varchar),
+        oid.bpchar => return textTarget(TypeModifier.character),
+        oid.name => return textTarget(TypeModifier.name),
+        oid.code => return textTarget(TypeModifier.code),
+        oid.refcursor => return textTarget(TypeModifier.cursor),
         else => {},
     }
     return .{ .column_type = switch (type_oid) {
@@ -221,7 +219,7 @@ pub fn typeOf(type_oid: i32) Target {
         oid.bytea => .blob,
         oid.int8 => .integer,
         oid.float4, oid.float8 => .real,
-        oid.text, oid.varchar, oid.bpchar => .text,
+        oid.text => .text,
         oid.date => .date,
         oid.time => .time,
         oid.timestamp => .timestamp,
@@ -234,6 +232,7 @@ pub fn typeOf(type_oid: i32) Target {
         oid.json => .json,
         oid.jsonb => .jsonb,
         oid.jsonpath => .jsonpath,
+        oid.record => .record,
         oid.tsvector => .tsvector,
         oid.tsquery => .tsquery,
         else => .untyped,
@@ -246,6 +245,10 @@ fn rangeOf(type_oid: i32) ?Target {
         if (type_oid == numbers.range) break kind.range();
         if (type_oid == numbers.multirange) break kind.multirange();
     } else null;
+}
+
+fn textTarget(precision: u8) Target {
+    return .{ .column_type = .text, .modifier = .{ .precision = precision } };
 }
 
 fn objectTarget(object: ObjectType) Target {
@@ -349,12 +352,7 @@ fn writeBinary(
         },
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
-        .text => |text| {
-            if (target.modifier.precision != TypeModifier.place) return writer.writeAll(text);
-            const place = Place.parse(text) orelse return error.InvalidBinaryValue;
-            try writer.writeInt(u32, place.block, .big);
-            try writer.writeInt(u16, place.offset, .big);
-        },
+        .text => |text| try writeText(writer, text, target),
         .citext, .json, .blob => |bytes| try writer.writeAll(bytes),
         .extended => |bytes| try extended.writeBinary(writer, bytes),
         .@"enum" => |label| try writer.writeAll(label.text),
@@ -400,7 +398,21 @@ fn writeBinary(
             }
             try writer.writeAll(try textOf(arena, value));
         },
-        .tsvector, .tsquery => return error.UnsupportedBinaryType,
+        .tsvector => |text| try search_format.writeVector(arena, writer, text),
+        .tsquery => |text| try search_format.writeQuery(arena, writer, text),
+    }
+}
+
+fn writeText(writer: *std.Io.Writer, text: []const u8, target: Target) WriteError!void {
+    switch (target.modifier.precision) {
+        TypeModifier.place => {
+            const place = Place.parse(text) orelse return error.InvalidBinaryValue;
+            try writer.writeInt(u32, place.block, .big);
+            try writer.writeInt(u16, place.offset, .big);
+        },
+        // Always one byte, and a zero for the empty text.
+        TypeModifier.code => try writer.writeAll(if (text.len == 0) "\x00" else text),
+        else => try writer.writeAll(text),
     }
 }
 
@@ -618,6 +630,10 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.unknown,
         oid.json,
         => .{ .text = try checkedText(bytes) },
+        oid.code => {
+            if (bytes.len != 1) return invalid;
+            return .{ .text = if (bytes[0] == 0) "" else try checkedText(bytes) };
+        },
         oid.jsonb, oid.jsonpath => {
             if (bytes.len == 0 or bytes[0] != json_version) return error.InvalidBinaryValue;
             return .{ .text = try checkedText(bytes[1..]) };
@@ -626,14 +642,9 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.uuid => .{ .uuid = if (bytes.len == 16) bytes[0..16].* else return invalid },
         oid.inet => .{ .inet = try readNetwork(bytes, false) },
         oid.cidr => .{ .cidr = try readNetwork(bytes, true) },
-        oid.date => {
-            const since_2000 = try readInt(i32, bytes);
-            if (infinity.is(since_2000)) return .{ .date = since_2000 };
-            const days = std.math.add(i32, since_2000, days_to_2000) catch
-                return error.ValueOutOfRange;
-            if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
-            return .{ .date = days };
-        },
+        oid.tsvector => .{ .tsvector = try search_format.readVector(arena, bytes) },
+        oid.tsquery => .{ .tsquery = try search_format.readQuery(arena, bytes) },
+        oid.date => .{ .date = try readDate(bytes) },
         oid.time => {
             const micros = try readInt(i64, bytes);
             if (micros < 0 or micros > micros_per_day) return error.ValueOutOfRange;
@@ -660,6 +671,14 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
         oid.numeric => .{ .numeric = try readNumeric(arena, bytes) },
         else => error.UnsupportedBinaryType,
     };
+}
+
+fn readDate(bytes: []const u8) Error!i32 {
+    const since_2000 = try readInt(i32, bytes);
+    if (infinity.is(since_2000)) return since_2000;
+    const days = std.math.add(i32, since_2000, days_to_2000) catch return error.ValueOutOfRange;
+    if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
+    return days;
 }
 
 fn readRange(arena: Allocator, bytes: []const u8, target: Target) Error!Range {

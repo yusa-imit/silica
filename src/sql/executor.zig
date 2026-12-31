@@ -2110,7 +2110,7 @@ pub fn evalExpr(
             defer val.free(allocator);
             const target: cast.Target = .fromAst(c.target_type, c.modifier);
             const domain = c.modifier.domain orelse
-                return cast.cast(allocator, val, target, .explicit) catch |err|
+                return castTo(allocator, val, target, catalog) catch |err|
                     return failedAt(c.expr, err);
             return castToDomain(allocator, val, domain, catalog);
         },
@@ -2249,6 +2249,34 @@ noinline fn evalInRange(
     defer high.free(gpa);
     const high_end: Operand = .{ .value = high, .expr = between.high };
     return truthAnd(is_above, try compareOperands(gpa, .less_than_or_equal, operand, high_end));
+}
+
+inline fn castTo(
+    gpa: Allocator,
+    value: Value,
+    target: cast.Target,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const has_parts = target.column_type == .array or target.column_type == .record;
+    if (!has_parts or !system_function.hasObjects(target)) {
+        return cast.cast(gpa, value, target, .explicit);
+    }
+    return castWithNames(gpa, value, target, catalog);
+}
+
+/// A row or an array that can have names of objects in it, such as that of a table.
+noinline fn castWithNames(
+    gpa: Allocator,
+    value: Value,
+    target: cast.Target,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const evaluator: *const SubqueryEvaluator = try .of(catalog);
+    const db = evaluator.database();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const own = try system_function.withNumbers(db, arena.allocator(), value, target);
+    return cast.cast(gpa, own, target, .explicit);
 }
 
 noinline fn castToDomain(
