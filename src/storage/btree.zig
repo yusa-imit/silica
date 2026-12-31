@@ -231,7 +231,6 @@ pub const BTree = struct {
                     const next_id = overflow_mod.nextPage(page.data);
                     if (next_id != 0) try ids.append(gpa, next_id);
                 },
-                else => return BTreeError.PageCorrupt,
             }
         }
         try pages_mod.checkDistinct(ids.items);

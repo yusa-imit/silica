@@ -13,12 +13,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // zuda dependency
-    const zuda_dep = b.dependency("zuda", .{
-        .target = target,
-        .optimize = optimize,
-    });
-
     // strata dependency: the pages of a database and their log
     const strata_dep = b.dependency("strata", .{
         .target = target,
@@ -41,7 +35,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mod.addImport("strata", strata_dep.module("strata"));
-    mod.addImport("zuda", zuda_dep.module("zuda"));
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     mod.addOptions("build_options", build_options);

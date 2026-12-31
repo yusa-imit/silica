@@ -12,7 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 /// Documents a condition that is legitimately sometimes true, as distinct
-/// from `assert`'s "always". One-line no-op, kept local until zuda ships it.
+/// from `assert`'s "always". One-line no-op.
 fn maybe(ok: bool) void {
     _ = ok;
 }
