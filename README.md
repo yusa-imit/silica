@@ -213,6 +213,9 @@ That `open` prints a warning for each table with values or rows that v1.0.x shou
 cannot see are rows that v1.0.x has changed or deleted by mistake. The [changelog](CHANGELOG.md) says what
 to look at, under 2.0.0.
 
+Files of v2.0.0 open as they are. After the first change, v2.0.0 does not open them any more and says that a newer
+version of Silica has written the file. So copy the file before you try a new version, if you may want to go back.
+
 ## Tests
 
 | Command | What it does |

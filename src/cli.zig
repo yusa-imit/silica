@@ -1496,7 +1496,7 @@ fn showDbInfo(db: *Database, db_path: []const u8, stdout: anytype, stderr: anyty
     const rows = [_]struct { []const u8, u64 }{
         .{ "database page size:", facts.page_size },
         .{ "write format:", silica.file_info.format_version },
-        .{ "read format:", silica.file_info.format_version },
+        .{ "read format:", facts.format_version },
         .{ "number of pages:", facts.page_count },
         .{ "file size in bytes:", facts.file_size },
         .{ "freelist count:", facts.free_page_count },
