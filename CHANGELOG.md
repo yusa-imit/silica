@@ -770,6 +770,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A small commit waits for the disk half as long.** The log has up to 1 MiB of zeros behind its end, so that an
   `fsync` has the pages to write and not the length of the file as well. One connection with one INSERT for each
   commit gets 5,000 per second instead of 3,100.
+- **More commits in a group of servers.** The next transaction begins while the commit before it is on its way to the
+  other servers, and no longer when most of them have it. Between three servers with a round trip of a millisecond, 32
+  connections with one INSERT for each commit get 5,800 per second instead of 520. As before, a client hears only of
+  what most of the servers have.
 - **Others go on writing while a commit copies the log to the file.** They waited for it each time that 4 MB had been
   written, and longer after a large commit. 8 connections that write at the same time get 1.15 times as many commits,
   and the slowest one in a hundred takes 8 ms instead of 16. In a group of three servers no commit waits for it any

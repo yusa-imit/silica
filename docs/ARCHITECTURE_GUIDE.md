@@ -242,17 +242,21 @@ session                    Group.commit              synod                    th
   │ COMMIT                      │                      │                         │
   ├────────────────────────────>│ write_changes        │                         │
   │                             ├─────────────────────>│ append ────────────────>│ write, sync
-  │  (its transaction           │                      │ write, sync             │
-  │   is still open)            │                      │<────────────────────────┤
-  │                             │        apply         │ most of them have it    │
+  │                             │ propose to the store │ write, sync             │
+  │  (another session can       │                      │<────────────────────────┤
+  │   write now)                │        apply         │ most of them have it    │
   │                             │<─────────────────────┤ ───────────────────────>│ apply_changes,
-  │                             │ commit the store     │                         │ commit the store
+  │                             │ settle the store     │                         │ commit the store
   │<────────────────────────────┤                      │                         │
 ```
 
-A store has one transaction at a time, so there is one commit on its way at a time too. If another server
-comes to lead and has something else at that place in the log, the transaction is rolled back and the client
-gets 40001. If nobody here can know, it gets 08007.
+A store has one transaction at a time, but a commit does not keep the next one waiting while it is on its way.
+`Transaction.propose` ends the transaction of the session, and the next one builds on what it has changed.
+Nobody can read that before `apply` tells the store that it counts (`Store.settle`), and no client hears a
+word that comes from it. So many commits can be on their way, each built on the one before it. If another
+server comes to lead and has something else at that place in the log, all of them are taken back
+(`Store.take_back`), and their clients get 40001. If nobody here can know, they get 08007. A
+statement that has begun on top of one of them fails too.
 
 **The place in the log** is in the store, in a note of 32 bytes that a commit writes together with its pages.
 So a commit of the store need not wait for its disk: after a power cut, the server finds the note of an older

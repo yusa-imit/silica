@@ -182,9 +182,9 @@ not. Rows per second, with one INSERT for each row:
 
 | Rows in one commit | Default | `wal_mode = false` |
 |---|---|---|
-| 1 | 8,100 | 47,000 |
-| 100 | 84,000 | 115,000 |
-| 10,000 | 102,000 | 124,000 |
+| 1 | 11,000 | 49,000 |
+| 100 | 96,000 | 125,000 |
+| 10,000 | 132,000 | 131,000 |
 
 Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` of the log
 takes 0.08 ms. The first line depends on that time most of all: with an `fsync` of 5 ms, it is about 200.
@@ -194,9 +194,9 @@ them. INSERT statements per second on that machine, each a commit of its own, wi
 
 | Connections | Statements per second |
 |---|---|
-| 1 | 5,000 |
-| 8 | 9,200 |
-| 32 | 9,600 |
+| 1 | 6,000 |
+| 8 | 11,000 |
+| 32 | 11,500 |
 
 `OpenOptions.wal_mode = false` is for data that can be made again. A commit then survives the end of the
 process, also if it is killed, but it does not wait for the disk: a power cut can take the last commits or

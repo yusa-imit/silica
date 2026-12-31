@@ -438,3 +438,74 @@ test "a transaction does not outlive the lead" {
     try pair.run(0, "INSERT INTO t VALUES (1)");
     try std.testing.expectEqual(1, try pair.number(1, "SELECT count(*) FROM t"));
 }
+
+test "what is built on a commit that is lost" {
+    var pair: Pair = undefined; // SAFETY: `open` sets it.
+    try pair.open();
+    defer pair.close();
+    const session = &pair.members[0].session;
+    const store = &session.storage.store;
+    for ([_]bool{ false, true }) |counts| {
+        // As the servers have it, a commit of another session that is on its way to the others.
+        var transaction: Transaction = undefined; // SAFETY: `begin_write` sets it.
+        try store.begin_write(&transaction, io, .none);
+        transaction.release_edit(try transaction.create(io, strata.store.page_type_min));
+        try transaction.propose(io);
+
+        // The next one can begin, and learns what became of the other one before it says a word.
+        try session.pages.begin(.none);
+        try std.testing.expect(!session.pages.has_durable_base);
+        if (counts) try store.settle(io, transaction.lsn) else store.take_back(io);
+        if (counts) {
+            try transaction.commit_finish(io);
+            try session.pages.awaitBase();
+            try std.testing.expect(!session.pages.has_lost_lead);
+            session.pages.rollback();
+            continue;
+        }
+        try std.testing.expectError(error.Failed, transaction.commit_finish(io));
+        transaction.rollback(io);
+        try std.testing.expectError(error.NotLeader, session.pages.awaitBase());
+        try std.testing.expect(session.pages.has_lost_lead);
+        session.pages.rollback();
+        try pair.run(0, "CREATE TABLE t (n INTEGER)");
+        try std.testing.expectEqual(0, try pair.number(0, "SELECT count(*) FROM t"));
+    }
+}
+
+/// A commit of another session that is on its way to the others when a statement begins, and is
+/// lost before that can answer.
+fn loseBase(transaction: *Transaction, is_writing: *const bool) !void {
+    while (!@atomicLoad(bool, is_writing, .acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    transaction.store.take_back(io);
+    try std.testing.expectError(error.Failed, transaction.commit_finish(io));
+    transaction.rollback(io);
+}
+
+test "a statement does not tell what comes from a commit that is lost" {
+    var pair: Pair = undefined; // SAFETY: `open` sets it.
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    const session = &pair.members[0].session;
+    const cases = [_]struct { sql: []const u8, is_in_transaction: bool }{
+        .{ .sql = "INSERT INTO t VALUES (2)", .is_in_transaction = true },
+        .{ .sql = "INSERT INTO t VALUES (1)", .is_in_transaction = true },
+        .{ .sql = "INSERT INTO t VALUES (1)", .is_in_transaction = false },
+    };
+    for (cases) |case| {
+        var transaction: Transaction = undefined; // SAFETY: `begin_write` sets it.
+        try session.storage.store.begin_write(&transaction, io, .none);
+        transaction.release_edit(try transaction.create(io, strata.store.page_type_min));
+        try transaction.propose(io);
+        var losing = try io.concurrent(loseBase, .{ &transaction, &session.pages.is_writing });
+        if (case.is_in_transaction) try pair.run(0, "BEGIN");
+        try std.testing.expectError(error.NotLeader, pair.run(0, case.sql));
+        try losing.await(io);
+        if (!case.is_in_transaction) continue;
+        try std.testing.expectError(error.TransactionError, pair.run(0, "SELECT 1"));
+        try pair.run(0, "ROLLBACK");
+    }
+    try std.testing.expectEqual(1, try pair.number(0, "SELECT count(*) FROM t"));
+}
