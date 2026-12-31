@@ -106,7 +106,7 @@ test "a type that is not there is named" {
         },
         .{ "SELECT CAST(1 AS strng)", "42704", "type \"strng\" does not exist", "strng)" },
         .{ "SELECT CAST(1 AS money)", "0A000", "type money is not supported", "money)" },
-        .{ "CREATE TABLE n (c BIT(3))", "0A000", "type bit is not supported", "BIT(3))" },
+        .{ "CREATE TABLE n (c MACADDR)", "0A000", "type macaddr is not supported", "MACADDR)" },
         .{
             "CREATE TABLE n (at TIMETZ)",
             "0A000",

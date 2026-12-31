@@ -12,6 +12,7 @@ const calendar = @import("calendar.zig");
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const Enumeration = @import("enumeration.zig").Enumeration;
+const bits_mod = @import("bits.zig");
 const extended = @import("extended.zig");
 const hstore = @import("hstore.zig");
 const Label = @import("enumeration.zig").Label;
@@ -202,11 +203,17 @@ pub const Target = struct {
         return (target.extendedKind() orelse return false).isVector();
     }
 
+    /// Whether it is a BIT or a BIT VARYING, or an array of them.
+    pub fn hasBits(target: Target) bool {
+        return (target.extendedKind() orelse return false).isBits();
+    }
+
     /// The name of the type if an extension has brought it, or if it is an array of one. Null for
     /// other types.
     pub fn nameInExtension(target: Target) ?[]const u8 {
         if (target.isCaseless()) return "citext";
-        return if (target.extendedKind()) |kind| kind.name() else null;
+        const kind = target.extendedKind() orelse return null;
+        return if (kind.isBits()) null else kind.name();
     }
 
     /// If it is one of these, or an array of them.
@@ -315,6 +322,7 @@ pub fn convert(gpa: Allocator, value: Value, target: Target, context: Context) E
             value,
             target.extendedKind() orelse return Error.TypeError,
             target.modifier.length,
+            context == .explicit,
         ) },
         .blob => .{ .blob = try toBlob(gpa, value) },
         .boolean => .{ .boolean = try toBoolean(value, context) },
@@ -561,6 +569,11 @@ fn toNumber(value: Value, target: Target, context: Context) Error!i64 {
     if (target.objectType() == .tid and value == .text) {
         const place = Place.parse(trimmed(value.text)) orelse return error.InvalidValue;
         return place.number();
+    }
+    if (value == .extended and extended.Kind.ofValue(value.extended) == .bit) {
+        if (context != .explicit) return Error.TypeError;
+        const size: bits_mod.IntegerSize = if (target.modifier.precision == 4) .int4 else .int8;
+        return bits_mod.toInteger(value.extended, size) orelse Error.ValueOutOfRange;
     }
     return inBytes(try toInteger(value, context), target.modifier);
 }

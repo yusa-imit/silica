@@ -2002,6 +2002,31 @@ test "vectors in the binary format" {
     );
 }
 
+test "strings of bits in the binary format" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (b BIT(4), v BIT VARYING(6))
+        \\=> C CREATE TABLE ; Z I
+        \\P s~INSERT INTO t VALUES ($1, $2) RETURNING *~
+        \\B ~s~1~#00000004a0§#0000000560~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T b:1560:b v:1562:b ; D x00000004a0|x0000000560 ; C INSERT 0 1 ; Z I
+        \\Q SELECT b, v, b || v, b::integer FROM t
+        \\=> T b:1560 v:1562 ?column?:1562 b:23 ; D 1010|01100|101001100|10 ; C SELECT 1 ; Z I
+        \\B ~s~1~#0000000560§#0000000560~1
+        \\E
+        \\S
+        \\=> 2 ; E 22026 ; Z I
+        \\B ~s~1~#00000004§#0000000560~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+        \\B ~s~1~#ffffffff§#0000000560~1
+        \\S
+        \\=> E 22P03 in unnamed portal parameter $1 ; Z I
+    );
+}
+
 test "hstore in the binary format" {
     try expectTranscript(
         \\Q CREATE EXTENSION hstore; CREATE TABLE t (h hstore)

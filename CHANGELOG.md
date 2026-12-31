@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CREATE EXTENSION hstore`**: the type `HSTORE` for keys with values in one column, with its operators and functions,
   `h['key']` to read and to write a value, casts to JSON, the binary format, and GIN indexes for `@>`, `?`, `?&` and
   `?|`. See [hstore](docs/SQL_REFERENCE.md#hstore).
+- **The types `BIT(n)` and `BIT VARYING(n)`**, with `B'101'`, their operators and functions, `bit_and` and its like, the
+  binary format, and casts from and to whole numbers. Schemas use them for flags, and
+  `('x' || substr(id::text, 1, 8))::bit(32)::bigint` to read a number out of a UUID. See
+  [Bit Strings](docs/SQL_REFERENCE.md#bit-strings).
+- `VARCHAR(5) 'text'`, `BIT(3) '101'` and so on, a type with a length before a text.
+- `jsonb_to_tsvector` and `json_to_tsvector`, for a document of the words in some parts of a JSON.
+- `variable := value AS name` in PL/pgSQL, where the name means nothing. `pg_dump` files of real programs have it.
 - **`CREATE EXTENSION vector`**: the types `VECTOR` and `HALFVEC` of pgvector 0.8 for embeddings, with `<->`, `<=>`,
   `<#>`, `<+>`, their functions, `+`, `-`, `*`, `||`, `sum`, `avg` and the binary format, so that
   `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` and `ivfflat` are

@@ -673,6 +673,8 @@ pub const Reader = struct {
             const place = try self.readPlace();
             _ = self.takeAssignment();
             const value = try self.readExpression();
+            // The value is what SELECT gives, so it can have a name there. Nothing uses it.
+            if (sql.match(.kw_as)) _ = try sql.expectIdentifier();
             try self.endStatement();
             return .{ .assign = .{ .place = place, .value = value } };
         }

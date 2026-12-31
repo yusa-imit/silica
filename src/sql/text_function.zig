@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const base64 = std.base64.standard;
 
+const bits_function = @import("bits_function.zig");
 const cast = @import("cast.zig");
 const characters_mod = @import("characters.zig");
 const CharacterEncoding = @import("encoding_function.zig").Encoding;
@@ -38,8 +39,8 @@ pub const functions = [_]Entry{
         .call = arrayToString,
     } },
     .{ "ascii", fixed(&.{.text}, ascii) },
-    .{ "bit_count", fixed(&.{.bytes}, bitCount) },
-    .{ "bit_length", fixed(&.{.text_or_bytes}, bitLength) },
+    .{ "bit_count", withForm(fixed(&.{.bytes}, bitCount), bits_function.count) },
+    .{ "bit_length", withForm(fixed(&.{.text_or_bytes}, bitLength), bits_function.length) },
     .{ "btrim", trimmer(trimBoth, std.mem.trim) },
     .{ "char_length", fixed(&.{.text}, length) },
     .{ "character_length", fixed(&.{.text}, length) },
@@ -55,7 +56,7 @@ pub const functions = [_]Entry{
         .takes_null = true,
         .call = format,
     } },
-    .{ "get_bit", fixed(&.{ .bytes, .integer }, getBit) },
+    .{ "get_bit", withForm(fixed(&.{ .bytes, .integer }, getBit), bits_function.get) },
     .{ "get_byte", fixed(&.{ .bytes, .integer }, getByte) },
     .{ "hashtext", fixed(&.{.text}, hashText) },
     .{ "hashtextextended", fixed(&.{ .text, .integer }, hashTextExtended) },
@@ -65,19 +66,23 @@ pub const functions = [_]Entry{
         .arguments = &.{.text_or_bytes},
         .required = 1,
         .call = length,
-        .others = &.{ search_function.length, fixed(&.{ .bytes, .text }, lengthIn) },
+        .others = &.{
+            search_function.length,
+            fixed(&.{ .bytes, .text }, lengthIn),
+            bits_function.length,
+        },
     } },
-    .{ "lower", withRange(fixed(&.{.text}, lower), range_function.lower) },
+    .{ "lower", withForm(fixed(&.{.text}, lower), range_function.lower) },
     .{ "like_escape", ofBoth(fixed(&.{ .text, .text }, likeEscape), likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
     .{ "ltrim", trimmer(trimStart, std.mem.trimStart) },
     .{ "md5", fixed(&.{.text_or_bytes}, md5) },
-    .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
-    .{ "overlay", ofBoth(
+    .{ "octet_length", withForm(fixed(&.{.text_or_bytes}, octetLength), bits_function.octets) },
+    .{ "overlay", withForm(ofBoth(
         optional(&.{ .text, .text, .integer, .integer }, 3, overlay),
         overlayBytes,
-    ) },
-    .{ "position", fixed(&.{ .text, .text }, strpos) },
+    ), bits_function.overlay) },
+    .{ "position", withForm(fixed(&.{ .text, .text }, strpos), bits_function.position) },
     .{ "parse_ident", .{
         .arguments = &.{ .text, .boolean },
         .required = 1,
@@ -98,7 +103,7 @@ pub const functions = [_]Entry{
     .{ "right", fixed(&.{ .text, .integer }, right) },
     .{ "rpad", optional(&.{ .text, .integer, .text }, 2, padRight) },
     .{ "rtrim", trimmer(trimEnd, std.mem.trimEnd) },
-    .{ "set_bit", fixed(&.{ .bytes, .integer, .integer }, setBit) },
+    .{ "set_bit", withForm(fixed(&.{ .bytes, .integer, .integer }, setBit), bits_function.set) },
     .{ "set_byte", fixed(&.{ .bytes, .integer, .integer }, setByte) },
     .{ "sha224", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha224)) },
     .{ "sha256", fixed(&.{.bytes}, digestOf(std.crypto.hash.sha2.Sha256)) },
@@ -121,16 +126,16 @@ pub const functions = [_]Entry{
     } },
     .{ "strpos", fixed(&.{ .text, .text }, strpos) },
     .{ "substr", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
-    .{ "substring", optional(
+    .{ "substring", withForm(optional(
         &.{ .text_or_bytes, .place_or_pattern, .count_or_escape },
         2,
         substring,
-    ) },
+    ), bits_function.substring) },
     .{ "to_hex", fixed(&.{.integer}, toHex) },
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
     .{ "trim", trimmer(trimBoth, std.mem.trim) },
     .{ "unistr", fixed(&.{.text}, unescaped) },
-    .{ "upper", withRange(fixed(&.{.text}, upper), range_function.upper) },
+    .{ "upper", withForm(fixed(&.{.text}, upper), range_function.upper) },
 };
 
 const Call = fn (Allocator, []const Value) Error!Value;
@@ -155,9 +160,11 @@ fn ofBoth(comptime function: Function, comptime of_bytes: Call) Function {
     return result;
 }
 
-fn withRange(comptime function: Function, comptime of_range: Function) Function {
+/// The function with a form for values of another type.
+fn withForm(comptime function: Function, comptime other: Function) Function {
     var result = function;
-    result.others = &.{of_range};
+    const all = function.others ++ .{other};
+    result.others = all;
     return result;
 }
 

@@ -26,6 +26,7 @@ const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
+const bits_function = @import("bits_function.zig");
 const catalog_mod = @import("catalog.zig");
 const part_change = @import("part_change.zig");
 const privilege = @import("privilege.zig");
@@ -1690,6 +1691,7 @@ noinline fn evalOperands(
             return network_function.apply(gpa, sign, left.value, right.value);
         }
     }
+    if (try applyToBits(gpa, op, left, right)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         return try hstore_function.apply(gpa, op, left.value, right.value) orelse
             missingOperator(op, left.value, right.value);
@@ -1730,6 +1732,7 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
         .array, .blob, .jsonb, .tsvector, .tsquery => break true,
         else => {},
     } else false;
+    if (try applyToBits(gpa, .concat, left, right)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         const own = try hstore_function.apply(gpa, .concat, left.value, right.value);
         if (own) |value| return value;
@@ -1744,6 +1747,14 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
     const b = try right.valueBeside(gpa, left.value);
     defer b.free(gpa);
     return joining.join(gpa, a, b);
+}
+
+/// As `bits_function.apply`. A text with a type does not become bits.
+fn applyToBits(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!?Value {
+    for ([_]Operand{ left, right }) |side| {
+        if (side.value == .text and !side.isUntyped()) return null;
+    }
+    return bits_function.apply(gpa, op, left.value, right.value);
 }
 
 /// `document @@ query`, and `query @@ document` for a `tsvector`. A text of the statement beside
@@ -2601,6 +2612,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     if (op == .bitwise_not) {
         if (operand == .inet or operand == .cidr) return network_function.otherBits(&.{operand});
         if (operand == .integer) return .{ .integer = ~operand.integer };
+        if (try bits_function.inverted(gpa, operand)) |value| return value;
         return cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "~", operand);
     }
     std.debug.assert(op == .negate);

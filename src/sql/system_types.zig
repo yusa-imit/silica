@@ -130,7 +130,7 @@ pub const Type = struct {
     /// As in PostgreSQL, of the types with the same category.
     pub fn isPreferred(self: *const Type) bool {
         return switch (self.number) {
-            boolean, text, oid, float8, timestamptz, interval, inet => true,
+            boolean, text, oid, float8, timestamptz, interval, inet, varbit => true,
             else => false,
         };
     }
@@ -169,6 +169,8 @@ pub const time = 1083;
 pub const timestamp = 1114;
 pub const timestamptz = 1184;
 pub const interval = 1186;
+pub const bit = 1560;
+pub const varbit = 1562;
 pub const numeric = 1700;
 pub const refcursor = 1790;
 pub const record = 2249;
@@ -207,6 +209,8 @@ pub const types = [_]Type{
     .of(timestamp, "timestamp", "timestamp without time zone", 8, 'D', 1115, 'd'),
     .of(timestamptz, "timestamptz", "timestamp with time zone", 8, 'D', 1185, 'd'),
     .of(interval, "interval", "interval", 16, 'T', 1187, 'd'),
+    .of(bit, "bit", "bit", -1, 'V', 1561, 'i'),
+    .of(varbit, "varbit", "bit varying", -1, 'V', 1563, 'i'),
     .of(numeric, "numeric", "numeric", -1, 'N', 1231, 'i'),
     .of(refcursor, "refcursor", "refcursor", -1, 'U', 2201, 'i'),
     .of(2202, "regprocedure", "regprocedure", 4, 'N', 2207, 'i'),
@@ -276,7 +280,11 @@ fn arrayOf(element: u32) u32 {
 pub fn numberOf(target: Target) ?u32 {
     const modifier = target.modifier;
     return switch (target.column_type) {
-        .@"enum", .citext, .extended => null,
+        .@"enum", .citext => null,
+        .extended => {
+            const kind = target.extendedKind() orelse return null;
+            return if (kind.isBits()) kind.numbers().type else null;
+        },
         .untyped => if (polymorphic.Kind.of(target)) |kind| kind.number() else null,
         .integer => if (target.objectType()) |object| switch (object) {
             .oid => oid,
@@ -372,7 +380,7 @@ pub fn limitsOf(target: Target) i32 {
 const header = 4;
 
 /// Writes a type as `format_type` does. `limits` is null if nobody asks for them, and then a CHAR
-/// is a `character`, which without limits is a `bpchar`.
+/// is a `character`, which without limits is a `bpchar`, and a BIT is not a `"bit"`.
 pub fn write(out: *std.Io.Writer, number: u32, limits: ?i32) std.Io.Writer.Error!bool {
     const found = find(number) orelse return false;
     const limit = limits orelse -1;
@@ -390,6 +398,7 @@ pub fn write(out: *std.Io.Writer, number: u32, limits: ?i32) std.Io.Writer.Error
             }
             if (limit & 0xffff != 0xffff) try out.print("({d})", .{limit & 0xffff});
         },
+        bit, varbit => try out.print("({d})", .{limit}),
         time, timestamp, timestamptz => {}, // `writeName` has it before the zone.
         else => {},
     };
@@ -401,6 +410,7 @@ fn writeName(out: *std.Io.Writer, found: *const Type, limits: ?i32) std.Io.Write
     const limit = limits orelse -1;
     switch (found.number) {
         bpchar => if (limits != null and limit < 0) return out.writeAll(found.name),
+        bit => if (limits != null and limit < 0) return out.writeAll("\"bit\""),
         time, timestamp, timestamptz => if (limit >= 0) {
             const first, const rest = std.mem.cutScalar(u8, found.long_name, ' ').?;
             return out.print("{s}({d}) {s}", .{ first, limit, rest });

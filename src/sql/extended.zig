@@ -1,6 +1,6 @@
-//! The types that extensions bring and that silica makes itself: `vector` and `halfvec`. They have
-//! one tag in `Value`, in the catalog and in the records of rows, so that a new one is made here
-//! and nowhere else.
+//! The types that extensions bring and that silica makes itself, such as `vector`, and BIT and BIT
+//! VARYING. They have one tag in `Value`, in the catalog and in the records of rows, so that a new
+//! one is made here and nowhere else.
 //!
 //! A value is a list of bytes. The first one is the `Kind`, and the rest is up to the type.
 
@@ -9,9 +9,11 @@ const Allocator = std.mem.Allocator;
 const Order = std.math.Order;
 const Writer = std.Io.Writer;
 
+const bits = @import("bits.zig");
 const cast = @import("cast.zig");
 const reason = @import("reason.zig");
 const hstore = @import("hstore.zig");
+const system_types = @import("system_types.zig");
 const vector = @import("vector.zig");
 const Value = @import("executor.zig").Value;
 
@@ -22,6 +24,8 @@ pub const Kind = enum(u8) {
     vector = 1,
     halfvec = 2,
     hstore = 3,
+    bit = 4,
+    varbit = 5,
 
     /// That of a modifier. Null if the record is damaged, or if a newer silica has written it.
     pub fn of(precision: u16) ?Kind {
@@ -44,20 +48,27 @@ pub const Kind = enum(u8) {
     pub fn isVector(kind: Kind) bool {
         return switch (kind) {
             .vector, .halfvec => true,
-            .hstore => false,
+            .hstore, .bit, .varbit => false,
         };
+    }
+
+    /// Whether it is a BIT or a BIT VARYING, which every database has.
+    pub fn isBits(kind: Kind) bool {
+        return kind == .bit or kind == .varbit;
     }
 
     /// Whether there is a CAST from one to the other.
     pub fn becomes(kind: Kind, other: Kind) bool {
-        return kind == other or (kind.isVector() and other.isVector());
+        return kind == other or (kind.isVector() and other.isVector()) or
+            (kind.isBits() and other.isBits());
     }
 
     /// The type of operators between the two, or null if there are none. A `vector` becomes a
-    /// `halfvec` beside one.
+    /// `halfvec` beside one, and a BIT a BIT VARYING.
     pub fn beside(kind: Kind, other: Kind) ?Kind {
         if (kind == other) return kind;
-        return if (kind.becomes(other)) .halfvec else null;
+        if (!kind.becomes(other)) return null;
+        return if (kind.isBits()) .varbit else .halfvec;
     }
 
     /// The type that all vectors among these values get.
@@ -83,6 +94,10 @@ pub const Kind = enum(u8) {
     /// extension is made, and clients ask for them. Here they are always the same, so that the
     /// server knows them too.
     pub fn numbers(kind: Kind) struct { type: u32, array: u32 } {
+        if (kind.isBits()) {
+            const number: u32 = if (kind == .bit) system_types.bit else system_types.varbit;
+            return .{ .type = number, .array = number + 1 };
+        }
         const first: u32 = 16_384 + 2 * @as(u32, @backingInt(kind));
         return .{ .type = first, .array = first + 1 };
     }
@@ -93,9 +108,18 @@ pub const Kind = enum(u8) {
         } else null;
     }
 
+    /// What the number in the parentheses is.
+    pub fn lengthName(kind: Kind) []const u8 {
+        return if (kind.isBits()) "length" else "dimensions";
+    }
+
     /// The largest number in the parentheses, or null if there cannot be any.
     pub fn lengthMax(kind: Kind) ?u32 {
-        return if (kind.isVector()) vector.dimensions_max else null;
+        return switch (kind) {
+            .vector, .halfvec => vector.dimensions_max,
+            .bit, .varbit => bits.length_max,
+            .hstore => null,
+        };
     }
 };
 
@@ -106,11 +130,18 @@ pub fn isValid(value: []const u8) bool {
         .vector => (value.len - 1) % 4 == 0,
         .halfvec => (value.len - 1) % 2 == 0,
         .hstore => hstore.isValid(value),
+        .bit, .varbit => bits.isValid(value),
     };
 }
 
 /// The value as one of the type. The caller owns it. `length` is that of the type.
-pub fn convert(gpa: Allocator, value: Value, kind: Kind, length: u32) Error![]u8 {
+pub fn convert(
+    gpa: Allocator,
+    value: Value,
+    kind: Kind,
+    length: u32,
+    is_explicit: bool,
+) Error![]u8 {
     switch (kind) {
         inline .vector, .halfvec => |numbers_kind| {
             const own = comptime numbersOf(numbers_kind);
@@ -130,10 +161,26 @@ pub fn convert(gpa: Allocator, value: Value, kind: Kind, length: u32) Error![]u8
                         if (other == numbers_kind) return gpa.dupe(u8, bytes);
                         return vector.converted(from, gpa, bytes, own);
                     },
-                    .hstore => return error.TypeError,
+                    .hstore, .bit, .varbit => return error.TypeError,
                 },
                 else => return error.TypeError,
             }
+        },
+        .bit, .varbit => switch (value) {
+            .text => |text| {
+                const whole = try bits.read(gpa, kind, text);
+                defer gpa.free(whole);
+                return bits.resized(gpa, whole, kind, length, is_explicit);
+            },
+            .extended => |bytes| {
+                if (!Kind.ofValue(bytes).isBits()) return error.TypeError;
+                return bits.resized(gpa, bytes, kind, length, is_explicit);
+            },
+            .integer => |number| {
+                if (kind != .bit or !is_explicit) return error.TypeError;
+                return bits.ofInteger(gpa, number, length);
+            },
+            else => return error.TypeError,
         },
         .hstore => return switch (value) {
             .text => |text| hstore.read(gpa, text),
@@ -168,7 +215,7 @@ fn readNumbers(elements: []const Value, numbers: []f64) Error!void {
 /// them. Only a vector has some.
 pub fn toNumbers(gpa: Allocator, value: []const u8) error{ OutOfMemory, TypeError }![]Value {
     switch (Kind.ofValue(value)) {
-        .hstore => return error.TypeError,
+        .hstore, .bit, .varbit => return error.TypeError,
         inline .vector, .halfvec => |kind| {
             const Own = vector.Of(comptime numbersOf(kind));
             const numbers = try gpa.alloc(Value, Own.dimensionsOf(value));
@@ -185,6 +232,7 @@ pub const Text = struct {
     pub fn format(self: Text, out: *Writer) Writer.Error!void {
         switch (Kind.ofValue(self.value)) {
             .hstore => try hstore.write(out, self.value),
+            .bit, .varbit => try bits.write(out, self.value),
             inline .vector, .halfvec => |kind| {
                 try vector.write(comptime numbersOf(kind), out, self.value);
             },
@@ -203,10 +251,13 @@ pub fn format(gpa: Allocator, value: []const u8) Allocator.Error![]u8 {
 
 /// Two types cannot be compared, so that the order of their values is any.
 pub fn order(a: []const u8, b: []const u8) Order {
+    const kind = Kind.ofValue(a);
+    if (kind.isBits() and Kind.ofValue(b).isBits()) return bits.order(a, b);
     if (a[0] != b[0]) return std.math.order(a[0], b[0]);
-    return switch (Kind.ofValue(a)) {
+    return switch (kind) {
+        .bit, .varbit => unreachable, // SAFETY: see above.
         .hstore => hstore.order(a, b),
-        inline .vector, .halfvec => |kind| vector.order(comptime numbersOf(kind), a, b),
+        inline .vector, .halfvec => |own| vector.order(comptime numbersOf(own), a, b),
     };
 }
 
@@ -214,6 +265,7 @@ pub fn order(a: []const u8, b: []const u8) Order {
 pub fn hash(hasher: anytype, value: []const u8) void {
     switch (Kind.ofValue(value)) {
         .hstore => hasher.update(value),
+        .bit, .varbit => bits.hash(hasher, value),
         inline .vector, .halfvec => |kind| vector.hash(comptime numbersOf(kind), hasher, value),
     }
 }
@@ -226,6 +278,7 @@ pub fn appendKey(
 ) Allocator.Error!void {
     switch (Kind.ofValue(value)) {
         .hstore => try hstore.appendKey(gpa, key, value),
+        .bit, .varbit => try bits.appendKey(gpa, key, value),
         inline .vector, .halfvec => |kind| {
             try vector.appendKey(comptime numbersOf(kind), gpa, key, value);
         },
@@ -235,6 +288,7 @@ pub fn appendKey(
 pub fn writeBinary(out: *Writer, value: []const u8) Writer.Error!void {
     switch (Kind.ofValue(value)) {
         .hstore => try hstore.writeBinary(out, value),
+        .bit, .varbit => try bits.writeBinary(out, value),
         inline .vector, .halfvec => |kind| {
             try vector.writeBinary(comptime numbersOf(kind), out, value);
         },
@@ -245,6 +299,7 @@ pub fn writeBinary(out: *Writer, value: []const u8) Writer.Error!void {
 pub fn readBinary(gpa: Allocator, bytes: []const u8, kind: Kind, length: u32) Error![]u8 {
     switch (kind) {
         .hstore => return hstore.readBinary(gpa, bytes),
+        .bit, .varbit => return bits.readBinary(gpa, kind, bytes),
         inline .vector, .halfvec => |own| {
             return vector.readBinary(comptime numbersOf(own), gpa, bytes, length);
         },
