@@ -1054,7 +1054,9 @@ pub const Group = struct {
     }
 
     fn applyError(err: anyerror) StateMachine.ApplyError {
-        log.err("could not apply a commit of the group: {t}", .{err});
+        const format = "could not apply a commit of the group: {t}. " ++
+            "If the server that leads has a newer version, this one needs it too";
+        log.err(format, .{err});
         return error.StateMachineFailed;
     }
 

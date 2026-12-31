@@ -546,7 +546,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SELECT id, FROM users` is a syntax error. It said that there was no column `id`.
 - **A group of servers refused a transaction that had changed more than about 15 MB**, such as an `ALTER TABLE` or a
   `COPY` of a larger table, with SQLSTATE 54000. Now what it has changed goes to the other servers in parts. A server
-  of an older version ends when it gets such a part, so give all servers of a group the new version first.
+  of an older version ends when it gets such a part, so give all servers of a group
+  [the new version](docs/THREE_SERVERS.md#a-new-version) first.
 - **A client that connected to a server of a group while another one began to lead** could lose the connection without a
   word. It gets a session that reads now, or hears `57P03`, after which drivers try the next server.
 - **A new connection takes 40 ms less.** The server sent its greeting in two parts, and the second one waited until the
