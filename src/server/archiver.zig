@@ -77,28 +77,42 @@ test "a server writes its archive" {
     for (&paths, [_][]const u8{ "test.db", "archive", "new.db" }) |*path, name|
         path.* = try std.fs.path.join(arena.allocator(), &.{ root, name });
 
-    var db: silica.engine.Database = try .open(io, gpa, paths[0], .{});
-    const options: Options = .{ .archive = .{ .path = paths[1] }, .interval_ms = 1 };
-    const archiver: *Archiver = try .open(gpa, io, db.storage, &options);
-    defer gpa.destroy(archiver);
-    try archiver.start();
-    _ = try db.execSQL("CREATE TABLE t (id INTEGER)");
-    // It has the commit after a while, without an end of the database.
     var restoring: silica.restore.Restore = .{
         .io = io,
         .gpa = gpa,
         .archive_path = paths[1],
         .target_path = paths[2],
     };
-    for (0..10_000) |_| {
-        const spans = try silica.restore.spans(io, arena.allocator(), paths[1]);
-        if (spans.len > 0 and spans[0].last > spans[0].first) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.TestNothingArchived;
-    try restoring.run();
-    archiver.stop();
-    db.close();
+    {
+        const options: Options = .{ .archive = .{ .path = paths[1] }, .interval_ms = 1 };
+        var db: silica.engine.Database = try .open(io, gpa, paths[0], .{});
+        const archiver: *Archiver = try .open(gpa, io, db.storage, &options);
+        defer gpa.destroy(archiver);
+        defer db.close();
+        try archiver.start();
+        defer archiver.stop();
+        // The table is in no copy, so it has to come with the changes.
+        try waitForArchive(paths[1], .copy);
+        _ = try db.execSQL("CREATE TABLE t (id INTEGER)");
+        try waitForArchive(paths[1], .changes);
+        try restoring.run();
+    }
     var restored: silica.engine.Database = try .open(io, gpa, paths[2], .{});
     defer restored.close();
     _ = try restored.execSQL("INSERT INTO t VALUES (1)");
+}
+
+fn waitForArchive(path: []const u8, wanted: enum { copy, changes }) !void {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (0..30_000) |_| {
+        const spans = try silica.restore.spans(testing.io, arena.allocator(), path);
+        if (spans.len > 0) {
+            if (wanted == .copy or spans[0].last > spans[0].first) return;
+        }
+        _ = arena.reset(.retain_capacity);
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestNothingArchived;
 }
