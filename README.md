@@ -40,8 +40,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   [Backup & Restore](docs/OPERATIONS_GUIDE.md#backup--restore).
 - **Three servers** with the same database, that go on without one of them and lose no commit. See
   [Three Servers](docs/THREE_SERVERS.md).
-- **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`, and a browser with
-  `silica --tui mydb.db`.
+- **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`.
 
 ## What Is Not There
 
