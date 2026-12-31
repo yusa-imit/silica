@@ -89,7 +89,6 @@ const time_zone = @import("time_zone.zig");
 const value_key = @import("value_key.zig");
 const CommonTable = @import("with_query.zig").CommonTable;
 
-const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
 
 /// The answer of `version()`.
@@ -107,9 +106,6 @@ const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
 const stored_row = @import("stored_row.zig");
 const LentRow = @import("lent_row.zig").LentRow;
-const LockManager = lock_mod.LockManager;
-const LockMode = lock_mod.LockMode;
-const LockTarget = lock_mod.LockTarget;
 
 const ENABLE_TESTS = true;
 
@@ -3578,13 +3574,6 @@ pub const ScanOp = struct {
     hidden_table: ?u32 = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
-    /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
-    lock_manager: ?*LockManager = null,
-    lock_xid: u32 = 0,
-    lock_table_page_id: u32 = 0,
-    lock_mode: ?LockMode = null,
-    /// When true, skip rows that cannot be locked (SKIP LOCKED behavior).
-    lock_skip_locked: bool = false,
     /// TABLESAMPLE: percent in [0, 100]. 100.0 = include all rows (no sampling).
     sample_pct: f64 = 100.0,
     /// TABLESAMPLE PRNG state (xorshift64). Initialized from REPEATABLE seed or a constant.
@@ -3614,27 +3603,6 @@ pub const ScanOp = struct {
         if (self.cursor == null) self.initCursor();
         self.cursor.?.seekFirst() catch return ExecError.StorageError;
         self.opened = true;
-    }
-
-    /// Attempt to acquire a row lock for SELECT FOR UPDATE/SHARE.
-    /// Returns false if lock conflicts and skip_locked is set (caller should skip row).
-    /// Returns ExecError.LockConflict if lock conflicts and skip_locked is not set.
-    fn acquireLock(self: *ScanOp, row_key_bytes: []const u8) ExecError!bool {
-        const lm = self.lock_manager orelse return true;
-        const mode = self.lock_mode orelse return true;
-        const row_key: u64 = if (row_key_bytes.len >= 8)
-            std.mem.readInt(u64, row_key_bytes[0..8], .big)
-        else
-            0;
-        const target = LockTarget{
-            .table_page_id = self.lock_table_page_id,
-            .row_key = row_key,
-        };
-        lm.acquireRowLock(self.lock_xid, target, mode) catch {
-            if (self.lock_skip_locked) return false;
-            return ExecError.LockConflict;
-        };
-        return true;
     }
 
     pub fn next(self: *ScanOp) ExecError!?Row {
@@ -3678,7 +3646,6 @@ pub const ScanOp = struct {
             }
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
-            if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
             return entry;
         }
     }

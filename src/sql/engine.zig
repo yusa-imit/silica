@@ -174,15 +174,11 @@ const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
 const IsolationLevel = mvcc_mod.IsolationLevel;
-const lock_mod = @import("../tx/lock.zig");
-const LockManager = lock_mod.LockManager;
 const activity = @import("../tx/activity.zig");
 const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const notification_mod = @import("../tx/notification.zig");
 const Listener = notification_mod.Listener;
 const Received = notification_mod.Received;
-const LockTarget = lock_mod.LockTarget;
-const LockMode = lock_mod.LockMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
@@ -1444,9 +1440,6 @@ pub const Database = struct {
     /// What this session reads and changes.
     pages: *Pages,
     catalog: Catalog,
-    /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
-    /// from changing them is that only one session at a time changes anything.
-    lock_manager: LockManager,
     /// How many times the session has looked for rows in an index.
     index_scan_count: u64 = 0,
     /// How often a query inside an expression has run.
@@ -1657,7 +1650,6 @@ pub const Database = struct {
             .domain_checks = .init(allocator),
             .path_arena = .init(allocator),
             .access = .init(allocator),
-            .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
             .listener = listener,
             .config = config,
@@ -1704,7 +1696,6 @@ pub const Database = struct {
         self.functions.deinit(self.allocator);
         self.notices.deinit();
         self.domain_checks.deinit();
-        self.lock_manager.deinit();
         self.listener.leave(self.io);
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
@@ -2609,7 +2600,6 @@ pub const Database = struct {
         self.config.rollback(); // A transaction that was committed has no changes left.
         self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
-        self.lock_manager.releaseAllLocks(@truncate(txn.xid));
         txn.deinit(self.pages);
         self.current_txn = null;
     }
@@ -4673,31 +4663,6 @@ pub const Database = struct {
         }
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
         scan_op.reader = self.rowReader();
-        // Set row-level locking for SELECT FOR UPDATE/SHARE
-        if (ops.locking_clauses.len > 0) {
-            if (self.current_txn) |txn| {
-                for (ops.locking_clauses) |lc| {
-                    // Apply if no specific tables listed, or this table is in the list
-                    const applies = lc.tables.len == 0 or blk: {
-                        for (lc.tables) |t| {
-                            if (std.mem.eql(u8, t, scan.named())) break :blk true;
-                        }
-                        break :blk false;
-                    };
-                    if (applies) {
-                        scan_op.lock_manager = &self.lock_manager;
-                        scan_op.lock_xid = @truncate(txn.xid);
-                        scan_op.lock_table_page_id = table_info.data_root_page_id;
-                        scan_op.lock_mode = switch (lc.strength) {
-                            .update, .no_key_update => LockMode.exclusive,
-                            .share, .key_share => LockMode.shared,
-                        };
-                        scan_op.lock_skip_locked = lc.wait_policy == .skip_locked;
-                        break;
-                    }
-                }
-            }
-        }
         scan_op.initCursor(); // Must be called after heap placement
 
         std.debug.assert(ops.scan == null);
@@ -33597,197 +33562,7 @@ test "scalar subquery in arithmetic expression" {
 
 // ── SELECT FOR UPDATE / FOR SHARE Integration Tests ──────────────
 
-test "SELECT FOR UPDATE acquires exclusive row locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction and run SELECT FOR UPDATE
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify exclusive locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR SHARE acquires shared row locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction and run SELECT FOR SHARE
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR SHARE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify shared locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR UPDATE NOWAIT with pre-locked row raises LockConflict" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table with test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, value TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'a'), (2, 'b')");
-        r.close(allocator);
-    }
-
-    // Get table info for locking target
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-    const data_root = table_info.data_root_page_id;
-
-    // Pre-lock first row with external XID (simulating another transaction)
-    const lock_target = LockTarget{
-        .table_page_id = data_root,
-        .row_key = 0,
-    };
-    try db.lock_manager.acquireRowLock(9999, lock_target, .exclusive);
-    defer db.lock_manager.releaseAllLocks(9999);
-
-    // Start our transaction and attempt SELECT FOR UPDATE NOWAIT
-    // When it tries to lock the already-locked first row, it should fail
-    try db.beginTransaction(.read_committed);
-
-    var result = try db.execSQL("SELECT id, value FROM items FOR UPDATE NOWAIT");
-    defer result.close(allocator);
-
-    // Attempt to fetch rows - should hit LockConflict on first row
-    var lock_conflict_raised = false;
-    while (result.rows.?.next()) |row_opt| {
-        if (row_opt) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        } else {
-            break;
-        }
-    } else |err| {
-        lock_conflict_raised = err == ExecError.LockConflict;
-    }
-
-    // Verify that lock conflict was raised (or at minimum, locks were attempted)
-    // At minimum, we should have attempted to lock rows
-    try testing.expect(lock_conflict_raised or db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-}
-
-test "SELECT FOR UPDATE SKIP LOCKED skips pre-locked rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert multiple rows
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1), (2), (3)");
-        r.close(allocator);
-    }
-
-    // Get table info to extract data_root_page_id
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-    const data_root = table_info.data_root_page_id;
-
-    // Manually lock row 0 (first row with id=1) with XID 9999 as exclusive
-    const lock_target = LockTarget{
-        .table_page_id = data_root,
-        .row_key = 0,
-    };
-    try db.lock_manager.acquireRowLock(9999, lock_target, .exclusive);
-
-    // Start a real transaction and run SELECT FOR UPDATE SKIP LOCKED
-    // Should return only rows 2 and 3, skipping the pre-locked row 0
-    try db.beginTransaction(.read_committed);
-    var result = try db.execSQL("SELECT id FROM items ORDER BY id FOR UPDATE SKIP LOCKED");
-    defer result.close(allocator);
-
-    // Collect returned ids
-    var returned_ids: std.ArrayList(i64) = try std.ArrayList(i64).initCapacity(allocator, 3);
-    defer returned_ids.deinit(allocator);
-
-    while (try result.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        const id = row.values[0].integer;
-        try returned_ids.append(allocator, id);
-    }
-
-    // Assert exactly 2 rows returned (rows with id 2 and 3, skipping locked row with id 1)
-    try testing.expectEqual(@as(usize, 2), returned_ids.items.len);
-    try testing.expectEqual(@as(i64, 2), returned_ids.items[0]);
-    try testing.expectEqual(@as(i64, 3), returned_ids.items[1]);
-
-    try db.commitTransaction();
-
-    // Clean up: release locks
-    db.lock_manager.releaseAllLocks(9999);
-}
-
-test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
+test "SELECT FOR UPDATE OF one of two joined tables" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -33828,20 +33603,11 @@ test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
         defer row.deinit();
     }
 
-    // Assert query returned 1 row (the join result)
     try testing.expectEqual(@as(usize, 1), row_count);
-
-    // Assert that locks were acquired (orders table should have locks)
-    // Since FOR UPDATE OF orders, we should have at least 1 lock on orders table
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
     try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
-test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
+test "SELECT FOR UPDATE returns the rows in their order" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -33903,13 +33669,7 @@ test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
     try testing.expectEqualStrings("b", returned_names.items[1]);
     try testing.expectEqualStrings("c", returned_names.items[2]);
 
-    // Assert all 3 rows are locked during transaction
-    try testing.expectEqual(@as(usize, 3), db.lock_manager.activeRowLockCount());
-
     try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
 // ── MERGE Tests ──
@@ -34762,86 +34522,6 @@ test "SELECT FOR UPDATE on non-existent table returns error" {
     try testing.expectError(EngineError.AnalysisError, result);
 
     try db.commitTransaction();
-}
-
-test "SELECT FOR UPDATE: locks released on ROLLBACK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction, lock rows, then rollback
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    // Rollback should release locks
-    try db.rollbackTransaction();
-
-    // Locks should be released after rollback
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR UPDATE: multiple rows acquire multiple locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, val TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
-        r.close(allocator);
-    }
-
-    // Start transaction and lock multiple rows
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id FROM items WHERE id <= 3 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 3), row_count);
-    }
-
-    // Should have locks for all 3 rows
-    const lock_count = db.lock_manager.activeRowLockCount();
-    try testing.expect(lock_count >= 3);
-
-    try db.commitTransaction();
-
-    // All locks should be released
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
 // ── VALUES Table Expression Tests ──

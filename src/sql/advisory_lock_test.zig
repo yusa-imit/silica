@@ -122,7 +122,7 @@ test "how long a session waits for an advisory lock" {
     try b.run("COMMIT");
 }
 
-test "pg_locks has the advisory locks of all sessions, and the rows of this one" {
+test "pg_locks has the advisory locks of all sessions" {
     var pair = try Pair.init(&.{
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         "INSERT INTO t VALUES (7)",
@@ -138,13 +138,10 @@ test "pg_locks has the advisory locks of all sessions, and the rows of this one"
         "4294967295|4294967295|1|ExclusiveLock|t|f";
     try a.expect(list, locks);
     try a.run("BEGIN");
+    // That is a lock on the whole database, as an INSERT has it, and not on the row.
     try a.expect("SELECT id FROM t FOR UPDATE", "7");
-    try a.expect(
-        "SELECT relation::REGCLASS, mode FROM pg_locks WHERE locktype = 'tuple'",
-        "t|RowExclusiveLock",
-    );
+    try a.expect("SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype <> 'advisory'", "0");
     try a.run("COMMIT");
-    try a.expect("SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype = 'tuple'", "0");
 }
 
 test "the hash of a name for an advisory lock" {
