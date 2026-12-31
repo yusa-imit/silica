@@ -13,6 +13,7 @@ const std = @import("std");
 const answer_test = @import("answer_test.zig");
 const database_files = @import("../storage/database_files.zig");
 const engine = @import("engine.zig");
+const file_info = @import("../storage/file_info.zig");
 const index_check = @import("index_check.zig");
 const FaultyDisk = @import("../tx/faulty_disk.zig").FaultyDisk;
 const Database = engine.Database;
@@ -221,6 +222,20 @@ fn expectConstraintNames(session: *Session, table_name: []const u8, wanted: []co
         try names.writer.writeAll(constraint.name);
     }
     try std.testing.expectEqualStrings(wanted, names.written());
+}
+
+test "a file of v2.0.0 has the version of this one after the first change" {
+    var fixture = try Fixture.init(v2_0_0);
+    defer fixture.deinit();
+    for ([_]u32{ 3, 3, file_info.format_version, file_info.format_version }, 0..) |version, i| {
+        var session = try fixture.open();
+        defer session.deinit();
+        // Who only looks can go back.
+        try session.expect("SELECT count(*) >= 0 FROM shop", "t");
+        const facts = try session.db.storage.facts(io);
+        try std.testing.expectEqual(version, facts.format_version);
+        if (i == 1) try session.run("CREATE TABLE own (id INTEGER)");
+    }
 }
 
 test "the constraints of a file of v2.0.0 have the names that they would get today" {

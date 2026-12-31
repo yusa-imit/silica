@@ -323,9 +323,14 @@ pub const Storage = struct {
         free_page_count: u32,
         /// Without what is only in the log. 0 for a database in memory.
         file_size: u64,
+        /// That of the version that has changed something last.
+        format_version: u32,
     };
 
     pub fn facts(self: *Storage, io: Io) !Facts {
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        const info = try readFileInfo(&pages);
         var snapshot = try self.store.begin_read(io);
         defer snapshot.end(io);
         const counts = try snapshot.counts(io);
@@ -338,6 +343,7 @@ pub const Storage = struct {
             .page_count = counts.pages,
             .free_page_count = counts.free,
             .file_size = file_size,
+            .format_version = info.version,
         };
     }
 
@@ -353,11 +359,12 @@ pub const Storage = struct {
             self.quorum_token = pages.quorum_token;
         }
         const id = self.next_transaction;
-        // More than one if the transactions that reserved them were rolled back.
-        if (id >= info.next_transaction) {
+        const is_older = info.version < file_info.format_version;
+        if (id >= info.next_transaction or is_older) {
             const page = try pages.edit(pages_mod.info_page_id);
             defer pages.releaseEdit(page);
-            info.next_transaction = id + transaction_id_block;
+            // More than one if the transactions that reserved them were rolled back.
+            info.next_transaction = @max(info.next_transaction, id + transaction_id_block);
             info.write(page.data);
         }
         self.next_transaction = id + 1;

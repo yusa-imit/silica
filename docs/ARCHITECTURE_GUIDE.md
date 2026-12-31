@@ -94,9 +94,15 @@ store of [strata](https://github.com/yusa-imit/strata), a library of its own:
 | Page | What is in it |
 |---|---|
 | 0 and 1 | strata's: page size, number of pages, first free page, how far the log has been copied |
-| 2 | `SilicaDB`, the version of the format (3), the next transaction ID (`src/storage/file_info.zig`) |
+| 2 | `SilicaDB`, the version of the format (4), the next transaction ID (`src/storage/file_info.zig`) |
 | 3 | The root of the tree with the schema |
 | from 4 on | Trees of tables and indexes, long values, free pages |
+
+The version of the format is that of the newest Silica that has changed something in the file. Each Silica opens files
+with a lower number, and refuses those with a higher one. The first transaction that changes something writes the
+number, so a release that puts anything into files that the one before does not know takes the next one: a new type or
+kind of entry in the catalog, or another form of one. `src/sql/testdata` has files of older versions, and
+`upgrade_test.zig` opens them.
 
 While a database is open, and after a crash, the directory `mydb.db-wal` with the files of the log is next
 to it. The last session that closes the database copies the log to the file and deletes the directory.
