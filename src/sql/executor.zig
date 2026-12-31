@@ -1326,6 +1326,10 @@ pub const EvalError = cast.Error || function_mod.Error || interrupt.Error || err
 /// Vtable for executing subqueries at the engine level.
 /// Stored as opaque pointer in Catalog to avoid circular imports.
 pub const SubqueryEvaluator = struct {
+    /// What the values of a query are: the elements of one array, as in `ARRAY(query)`, which have
+    /// to fit together, or a list, as in `x > ALL (query)`.
+    pub const Gathered = enum { as_array, as_list };
+
     ptr: *anyopaque,
     eval_scalar_fn: *const fn (
         ptr: *anyopaque,
@@ -1352,6 +1356,7 @@ pub const SubqueryEvaluator = struct {
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
+        gathered: Gathered,
     ) EvalError!Value,
     /// Whether a domain has a value.
     check_domain_fn: *const fn (
@@ -1462,14 +1467,15 @@ pub const SubqueryEvaluator = struct {
         return cast.cast(allocator, own, target, .assignment);
     }
 
-    /// The values of the only column of a query, for ARRAY(query).
+    /// The values of the only column of a query.
     pub fn evalArray(
         self: *const SubqueryEvaluator,
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
+        gathered: Gathered,
     ) EvalError!Value {
-        return self.eval_array_fn(self.ptr, allocator, stmt, row);
+        return self.eval_array_fn(self.ptr, allocator, stmt, row, gathered);
     }
 };
 
@@ -1944,6 +1950,10 @@ noinline fn evalQuantified(
         if (quantifier == .all and quantified.op == .not_equal) {
             return truthValue(truthNot(try evaluator.evalContains(allocator, query, row, operand)));
         }
+        const list = try evaluator.evalArray(allocator, query, row, .as_list);
+        defer list.free(allocator);
+        const values = list.array;
+        return truthValue(try matchesValues(allocator, quantifier, quantified.op, operand, values));
     }
 
     var array = try evalExpr(io, allocator, quantified.array, row, catalog);
@@ -1963,7 +1973,17 @@ noinline fn evalQuantified(
     return truthValue(try matchesElements(allocator, quantifier, quantified.op, operand, elements));
 }
 
-const Quantifier = enum { any, all };
+const Quantifier = enum {
+    any,
+    all,
+
+    fn join(quantifier: Quantifier, truth: Truth, is_match: Truth) Truth {
+        return switch (quantifier) {
+            .any => truthOr(truth, is_match),
+            .all => truthAnd(truth, is_match),
+        };
+    }
+};
 
 /// Whether the operand matches one or all of the elements, in all dimensions of an array.
 fn matchesElements(
@@ -1973,22 +1993,37 @@ fn matchesElements(
     operand: Operand,
     elements: []const Value,
 ) EvalError!Truth {
+    if (elements.len == 0 or elements[0] != .array) {
+        return matchesValues(gpa, quantifier, op, operand, elements);
+    }
     var truth: Truth = quantifier == .all;
     for (elements) |element| {
-        const is_match = if (element == .array)
-            try matchesElements(gpa, quantifier, op, operand, element.array)
-        else is_match: {
-            if (!isComparisonOp(op)) {
-                break :is_match try conditionHolds(gpa, op, operand, .{ .value = element });
-            }
-            const is_known = isComparable(operand.value, element) or operand.isUntyped();
-            if (!is_known) return EvalError.TypeError;
-            break :is_match try compareOperands(gpa, op, operand, .{ .value = element });
-        };
-        truth = switch (quantifier) {
-            .any => truthOr(truth, is_match),
-            .all => truthAnd(truth, is_match),
-        };
+        if (element != .array) return EvalError.TypeError;
+        const is_match = try matchesElements(gpa, quantifier, op, operand, element.array);
+        truth = quantifier.join(truth, is_match);
+        if (truth == (quantifier == .any)) break;
+    }
+    return truth;
+}
+
+/// Whether the operand matches one or all of the values. One that is an array is a value too.
+fn matchesValues(
+    gpa: Allocator,
+    quantifier: Quantifier,
+    op: ast.BinaryOp,
+    operand: Operand,
+    values: []const Value,
+) EvalError!Truth {
+    var truth: Truth = quantifier == .all;
+    for (values) |value| {
+        const right: Operand = .{ .value = value };
+        const is_match = if (!isComparisonOp(op))
+            try conditionHolds(gpa, op, operand, right)
+        else if (isComparable(operand.value, value) or operand.isUntyped())
+            try compareOperands(gpa, op, operand, right)
+        else
+            return EvalError.TypeError;
+        truth = quantifier.join(truth, is_match);
         if (truth == (quantifier == .any)) break;
     }
     return truth;
@@ -2224,7 +2259,7 @@ pub fn evalExpr(
 
         .array_subquery => |query| {
             const evaluator: *const SubqueryEvaluator = try .of(catalog);
-            return evaluator.evalArray(allocator, query, row);
+            return evaluator.evalArray(allocator, query, row, .as_array);
         },
 
         .exists => |ex| {

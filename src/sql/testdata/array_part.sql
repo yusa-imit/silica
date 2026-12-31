@@ -539,3 +539,25 @@ SELECT '{a{b}}'::text[];
 --> ERROR 22P02: malformed array literal: "{a{b}}"
 SELECT '{{"a","b"},{c d,"NULL"}}'::text[];
 --> {{a,b},{"c d","NULL"}}
+SELECT array_append(ARRAY[1,2], ARRAY[]::int[]);
+--> ERROR 42883: function array_append(integer[], integer[]) does not exist
+SELECT array_append(ARRAY[1,2], ARRAY[3]);
+--> ERROR 42883: function array_append(integer[], integer[]) does not exist
+SELECT array_prepend(ARRAY[3], ARRAY[1,2]);
+--> ERROR 42883: function array_prepend(integer[], integer[]) does not exist
+SELECT array_append(ARRAY[[1,2]], ARRAY[3,4]);
+--> ERROR 42883: function array_append(integer[], integer[]) does not exist
+SELECT array_replace(ARRAY[1,2], 2, ARRAY[2]);
+--> ERROR 42883: function array_replace(integer[], integer, integer[]) does not exist
+SELECT array_append('{lg}'::name[], ARRAY[]::int[]);
+--> ERROR 42883: function array_append(name[], integer[]) does not exist
+SELECT array_append('{lg}'::name[], 'ab');
+--> {lg,ab}
+SELECT array_fill(ARRAY[1], ARRAY[2]);
+--> ERROR 42704: could not find array type for data type integer[]
+SELECT array_fill(ARRAY[]::int[], ARRAY[2]);
+--> ERROR 42704: could not find array type for data type integer[]
+SELECT ARRAY[1,2] || ARRAY[]::int[], ARRAY[[1,2]] || ARRAY[3,4], ARRAY[]::int[] || 5;
+--> {1,2}|{{1,2},{3,4}}|{5}
+SELECT array_fill();
+--> ERROR 42883: function array_fill() does not exist

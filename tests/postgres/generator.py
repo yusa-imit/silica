@@ -689,7 +689,7 @@ class Table:
     def __init__(self, name, columns, sizes=None, domains=None):
         self.name = name
         self.columns = columns  # Pairs of a name and a type.
-        self.sizes = sizes or {}  # The types of the columns that have smaller integers.
+        self.sizes = sizes or {}  # The types of the columns that have smaller numbers.
         self.domains = domains or {}  # Those of columns that have one.
         self.conditions = []  # Those of its indexes.
         self.unique = []  # What ON CONFLICT can name beside the key.
@@ -1068,9 +1068,9 @@ class Generator:
             for i in range(self.random.randint(3, 6)):
                 columns.append((f"c{i}", self.random.choice(COLUMN_TYPES + ["tsvector"])))
             sizes = {
-                column: self.random.choice(["SMALLINT", "INTEGER"]) + kind.removeprefix("integer")
+                column: self.size(kind)
                 for column, kind in columns
-                if kind in ("integer", "integer[]") and self.random.random() < 0.5
+                if kind in ("integer", "integer[]", "numeric") and self.random.random() < 0.5
             }
             domains = {
                 column: self.random.choice(fitting)
@@ -1207,6 +1207,12 @@ class Generator:
             actions.insert(0, rule)
             texts.append(f"ALTER TABLE {table.name} {', '.join(actions)}")
         return Node("run", texts[0], values, texts[1])
+
+    def size(self, kind):
+        """A smaller type for a column. The sum of a few values can be too large for it."""
+        if kind == "numeric":
+            return "NUMERIC(5, 2)"
+        return self.random.choice(["SMALLINT", "INTEGER"]) + kind.removeprefix("integer")
 
     def fitting(self, table, name, value):
         """The value for a column. Few of them are too large for it."""

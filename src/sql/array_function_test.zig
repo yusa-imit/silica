@@ -67,7 +67,7 @@ test "new arrays have elements of one type" {
         .{ "array_append(ARRAY['a'], 5)", error.TypeError },
         .{ "array_append(CAST(NULL AS INTEGER[]), 1)", "{1}" },
         .{ "array_append(CAST('{}' AS INTEGER[]), 1)", "{1}" },
-        .{ "array_append(ARRAY[1,2], ARRAY[3])", error.TypeError },
+        .{ "array_append(ARRAY[1,2], ARRAY[3])", error.InvalidValue },
         .{ "array_prepend(0, ARRAY[1,2])", "{0,1,2}" },
         .{ "array_prepend('0', ARRAY[1,2])", "{0,1,2}" },
         .{ "array_prepend('a', ARRAY[1,2])", error.InvalidValue },
