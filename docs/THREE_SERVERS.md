@@ -119,6 +119,24 @@ So you can restart the servers one after the other, for work on a machine for ex
 `RAFT STATUS` on the server that leads says that `is_there` is true for it and that its `log_index` is that of the
 others. The one that leads comes last. Then the lead moves only once.
 
+## A New Version
+
+Update the servers in the same way: one after the other, and the one that leads last. The group goes on meanwhile.
+
+**Do not create or alter tables until all of them have the new version, and commit no transaction that changes
+more than 15 MB.** An older server ends when it gets something from a newer one that it does not know, with this in its
+log:
+
+```text
+error(group): the log of the group has failed, so the server ends: StateMachineFailed
+```
+
+Nothing is lost then, but the group takes no changes if only one server is left. Start the ones that have ended
+with the new version, and they go on where they were.
+
+There is no way back with the same databases: once a newer server has led, an older one does not open the file.
+Take a `pg_dump` before you begin.
+
 ## From One Server to Three, and Back
 
 **A database that you have already** becomes that of a group when its server starts alone in the list. Add the
