@@ -496,7 +496,6 @@ pub fn execute(
     arena: *ast.AstArena,
     stmt: *const ast.SchemaStmt,
 ) EngineError![]const u8 {
-    try db.checkWriteAllowed();
     switch (stmt.*) {
         .create => |own_stmt| {
             if (own_stmt.owner) |owner| try role.checkThere(db, owner);

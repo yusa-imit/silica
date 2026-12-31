@@ -27,6 +27,7 @@ const overload = @import("overload.zig");
 const object_names = @import("object_names.zig");
 const own_aggregate = @import("own_aggregate.zig");
 const own_function = @import("own_function.zig");
+const own_setting = @import("own_setting.zig");
 const polymorphic = @import("polymorphic.zig");
 const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
@@ -46,7 +47,6 @@ pub fn execute(
     arena: *ast.AstArena,
     stmt: *const ast.Stmt,
 ) EngineError!engine.QueryResult {
-    try db.checkWriteAllowed();
     switch (stmt.*) {
         .create_function => |*create| {
             try createFunction(db, arena, create);
@@ -102,7 +102,11 @@ fn createFunction(
     const function: *const StoredFunction = if (stmt.aggregate != null)
         try own_aggregate.define(db, tree, stmt)
     else
-        try stored_function.ofStatement(arena, stmt);
+        try stored_function.ofStatement(
+            arena,
+            stmt,
+            try own_setting.changed(db, arena, &.{}, stmt.settings),
+        );
     try checkNames(db, function.declared);
     const others = overload.all(&db.catalog, arena, stmt.name) catch |err|
         return Database.catalogError(err);
@@ -116,6 +120,10 @@ fn createFunction(
     // The files of pg_dump and `.dump` switch it off: a body can name tables that come later.
     const is_checked = std.mem.eql(u8, db.config.get("check_function_bodies").?, "on");
     if (stmt.aggregate == null) {
+        // The body has to fit to what the settings say, and to nothing if nobody looks at it.
+        const settings = if (is_checked) function.settings else &.{};
+        const outer = try db.enterSettings(settings);
+        defer db.leaveCall(outer);
         try checkBody(db, arena, try stored_function.withExample(arena, function), is_checked);
     }
     const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|

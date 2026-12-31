@@ -559,7 +559,6 @@ silica connect --host localhost --port 5433 --user admin --db mydb
 
 # Embedded mode (single-file, no server)
 silica shell app.db
-silica --tui app.db
 ```
 
 ---

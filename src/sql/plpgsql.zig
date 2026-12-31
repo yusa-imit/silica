@@ -547,7 +547,7 @@ pub fn callProcedure(
     var run: Run = undefined;
     try run.init(db, procedure, null);
     defer run.deinit();
-    const has_own = procedure.path != null or procedure.is_definer;
+    const has_own = procedure.settings.len > 0 or procedure.is_definer;
     run.rights.ending = if (has_own) .never else ending;
     try run.body(arguments);
     const values = try gpa.alloc(Value, procedure.outputs.len);

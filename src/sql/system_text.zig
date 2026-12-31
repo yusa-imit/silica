@@ -22,6 +22,7 @@ const schema_mod = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const sequence_text = @import("sequence_text.zig");
 const stored_function = @import("stored_function.zig");
+const stored_setting = @import("stored_setting.zig");
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const view_names = @import("view_names.zig");
@@ -195,16 +196,12 @@ fn writeTable(out: *Writer, snapshot: *const Snapshot, name: []const u8) Writer.
 
 pub fn roleName(snapshot: *const Snapshot, number: u32) ?[]const u8 {
     if (number == system_catalog.owner) return system_catalog.own_name;
-    if (number == system_catalog.database_owner) return system_catalog.database_owner_name;
     const role = snapshot.roles.getPtr(number) orelse return null;
     return role.name;
 }
 
 pub fn roleNamed(snapshot: *const Snapshot, name: []const u8) ?u32 {
     if (std.mem.eql(u8, name, system_catalog.own_name)) return system_catalog.owner;
-    if (std.mem.eql(u8, name, system_catalog.database_owner_name)) {
-        return system_catalog.database_owner;
-    }
     for (snapshot.roles.keys(), snapshot.roles.values()) |number, *role| {
         if (std.mem.eql(u8, role.name, name)) return number;
     }
@@ -797,9 +794,9 @@ pub fn writeResult(
 /// The statement that makes a function, with the lines of PostgreSQL.
 pub fn writeFunction(
     out: *Writer,
-    snapshot: *const Snapshot,
+    snapshot: *Snapshot,
     placed: *const system_catalog.Function,
-) Writer.Error!void {
+) (Writer.Error || Allocator.Error)!void {
     const function = placed.info;
     const word, const quote = if (function.is_procedure)
         .{ "PROCEDURE", "$procedure$" }
@@ -826,13 +823,31 @@ pub fn writeFunction(
     if (volatility.len + strict.len + definer.len > 0) {
         try out.print("{s}{s}{s}\n", .{ volatility, strict, definer });
     }
-    if (function.path) |*path| {
-        for (path.names, 0..) |name, i| {
-            try out.print("{s}'{s}'", .{ if (i == 0) " SET search_path TO " else ", ", name });
-        }
-        try out.writeAll("\n");
-    }
+    for (function.settings) |text| try writeSetting(out, snapshot, text);
     try out.print("AS {s}{s}{s}\n", .{ quote, function.body, quote });
+}
+
+/// A setting that a function has while it runs.
+fn writeSetting(
+    out: *Writer,
+    snapshot: *Snapshot,
+    text: []const u8,
+) (Writer.Error || Allocator.Error)!void {
+    const arena = snapshot.arena.allocator();
+    const setting = stored_setting.split(text);
+    try out.writeAll(" SET ");
+    try writeName(out, setting.name);
+    try out.writeAll(" TO ");
+    if (std.mem.eql(u8, setting.name, "search_path")) {
+        // SAFETY: the setting takes nothing else.
+        const path = try schema_mod.Path.parse(arena, setting.value, "$user") orelse unreachable;
+        for (path.names, 0..) |name, i| {
+            if (i > 0) try out.writeAll(", ");
+            try out.writeAll(try quotedText(arena, name));
+        }
+        if (path.names.len == 0) try out.writeAll("''");
+    } else try out.writeAll(try quotedText(arena, setting.value));
+    try out.writeAll("\n");
 }
 
 /// The statement that makes a trigger.

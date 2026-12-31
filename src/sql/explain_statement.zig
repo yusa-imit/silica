@@ -54,7 +54,6 @@ pub fn execute(
     if (stmt.options.analyze) try db.advanceStatement();
     const running = std.Io.Clock.awake.now(db.io);
     if (plan.plan_type != .select_query or plan.hasChanges()) {
-        if (stmt.options.analyze) try db.checkWriteAllowed();
         var result = try change.run(db, arena, &plan);
         result.close(db.allocator);
         own.lookAtRest(.{});
@@ -549,6 +548,5 @@ fn nameOf(kind: explain.Kind) []const u8 {
         .project_set => "ProjectSet",
         .lock_rows => "LockRows",
         .modify_table => "ModifyTable",
-        .match_recognize => "Match Recognize",
     };
 }

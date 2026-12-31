@@ -34,8 +34,6 @@ pub const file_info = @import("storage/file_info.zig");
 pub const quorum = @import("storage/quorum.zig");
 pub const storage = @import("storage/storage.zig");
 pub const btree = @import("storage/btree.zig");
-pub const hash_index = @import("storage/hash_index.zig");
-pub const gist_index = @import("storage/gist_index.zig");
 pub const gin_index = @import("storage/gin_index.zig");
 pub const entry_batch = @import("storage/entry_batch.zig");
 pub const overflow = @import("storage/overflow.zig");
@@ -86,7 +84,9 @@ pub const notice = @import("sql/notice.zig");
 pub const condition_names = @import("sql/condition_names.zig");
 pub const plpgsql = @import("sql/plpgsql.zig");
 pub const plpgsql_parser = @import("sql/plpgsql_parser.zig");
+pub const own_setting = @import("sql/own_setting.zig");
 pub const policy = @import("sql/policy.zig");
+pub const predefined_role = @import("sql/predefined_role.zig");
 pub const rewrite = @import("sql/rewrite.zig");
 pub const english_stem = @import("sql/english_stem.zig");
 pub const search_entries = @import("sql/search_entries.zig");
@@ -156,7 +156,6 @@ pub const executor = @import("sql/executor.zig");
 pub const engine = @import("sql/engine.zig");
 pub const dump = @import("sql/dump.zig");
 pub const failure = @import("sql/failure.zig");
-pub const pattern_match = @import("sql/pattern_match.zig");
 pub const stats = @import("sql/stats.zig");
 pub const selectivity = @import("sql/selectivity.zig");
 pub const cost = @import("sql/cost.zig");
@@ -289,22 +288,6 @@ pub const jepsen_test = @import("tx/jepsen_test.zig");
 
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
-pub const config_file = @import("config/file.zig");
-
-// Replication modules
-pub const replication_protocol = @import("replication/protocol.zig");
-pub const replication_slot = @import("replication/slot.zig");
-pub const replication_sender = @import("replication/sender.zig");
-pub const replication_receiver = @import("replication/receiver.zig");
-pub const replication_standby = @import("replication/standby.zig");
-pub const replication_sync = @import("replication/sync.zig");
-pub const replication_promotion = @import("replication/promotion.zig");
-pub const replication_cascade = @import("replication/cascade.zig");
-pub const replication_backup = @import("replication/backup.zig");
-pub const replication_monitor = @import("replication/monitor.zig");
-pub const replication_switchover = @import("replication/switchover.zig");
-pub const replication_transport = @import("replication/transport.zig");
-pub const replication_integration_test = @import("replication/integration_test.zig");
 
 // The modules of the server are not here, because they import this one as "silica". Their tests are
 // in the run of `src/server/query_test.zig`.

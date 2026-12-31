@@ -219,6 +219,13 @@ pub const AsWritten = struct {
     }
 };
 
+/// For `equal`: parentheses change nothing.
+pub const WithoutParentheses = struct {
+    pub fn same(self: WithoutParentheses, a: *const Expr, b: *const Expr) bool {
+        return a == b or equal(self, Expr, bare(a).*, bare(b).*);
+    }
+};
+
 /// An expression without the parentheses around it.
 pub fn bare(expr: *const Expr) *const Expr {
     var inner = expr;
@@ -242,12 +249,6 @@ const Seven = struct {
         const seven = try self.arena.create(Expr);
         seven.* = .{ .integer_literal = 7 };
         return seven;
-    }
-};
-
-const Plain = struct {
-    fn same(self: Plain, a: *const Expr, b: *const Expr) bool {
-        return equal(self, Expr, bare(a).*, bare(b).*);
     }
 };
 
@@ -333,6 +334,6 @@ test equal {
             false,
         },
     };
-    const plain: Plain = .{};
+    const plain: WithoutParentheses = .{};
     for (cases) |case| try testing.expectEqual(case[2], plain.same(&case[0], &case[1]));
 }

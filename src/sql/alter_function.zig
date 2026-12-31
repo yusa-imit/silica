@@ -13,6 +13,7 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const extension = @import("extension.zig");
 const overload = @import("overload.zig");
+const own_setting = @import("own_setting.zig");
 const own_aggregate = @import("own_aggregate.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
@@ -50,18 +51,7 @@ pub fn parseAction(
             .kw_language, .kw_as, .kw_return => break,
             else => if (parser.checkWord("begin")) break,
         }
-        if (parser.matchWord("reset")) {
-            const setting = if (parser.match(.kw_all)) "" else try parser.expectIdentifier();
-            // A function has no other setting that could go.
-            const is_path = setting.len == 0 or std.mem.eql(u8, setting, "search_path");
-            if (is_path) change.path = .none;
-            continue;
-        }
-        const has_path = options.search_path != null;
         if (!try parser.parseFunctionOption(&options)) break;
-        if (!has_path) if (options.search_path) |text| {
-            change.path = .{ .text = text };
-        };
         const is_of_function = options.volatility != null or options.is_strict != null;
         if (kind != .procedure or !is_of_function) continue;
         return parser.refuse(start, "42P13", "invalid attribute in procedure definition", .{});
@@ -71,6 +61,7 @@ pub fn parseAction(
     change.volatility = options.volatility;
     change.is_strict = options.is_strict;
     change.is_definer = options.is_definer;
+    change.settings = options.settings.items;
     return .{ .change = change };
 }
 
@@ -100,11 +91,8 @@ pub fn execute(
             if (change.volatility) |volatility| changed.volatility = volatility;
             if (change.is_strict) |is_strict| changed.is_strict = is_strict;
             if (change.is_definer) |is_definer| changed.is_definer = is_definer;
-            switch (change.path) {
-                .same => {},
-                .none => changed.path = null,
-                .text => |text| try changed.setPath(gpa, text),
-            }
+            changed.settings =
+                try own_setting.changed(db, gpa, function.settings, change.settings);
             db.catalog.storeFunction(&changed) catch |err| return Database.catalogError(err);
         },
     }

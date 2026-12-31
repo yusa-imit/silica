@@ -67,7 +67,6 @@ pub fn execute(
         arena.deinit();
         db.allocator.destroy(arena);
     }
-    try db.checkWriteAllowed();
     return run(db, arena, &plan);
 }
 

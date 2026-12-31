@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The roles of PostgreSQL that every database has**, such as `pg_read_all_data`, `pg_write_all_data`, `pg_monitor` and
+  `pg_signal_backend`, for GRANT and for policies. They were errors. See
+  [Roles and Privileges](docs/SQL_REFERENCE.md#roles-and-privileges).
+- **Settings of a function**: `CREATE FUNCTION ... SET timezone = 'UTC'`, `SET work_mem FROM CURRENT` and
+  `ALTER FUNCTION ... SET` or `RESET` take any setting, and not only `search_path`. It has the value while the function
+  runs, and `current_setting` in the function shows it, also for `search_path`.
 - **Trigger functions that you need not write**: `tsvector_update_trigger`, `tsvector_update_trigger_column` and
   `suppress_redundant_updates_trigger` of PostgreSQL, and the extension `moddatetime`.
 - **`silica.testing.Machine`**, a computer that loses its power, for the tests of your program. The program and its
@@ -505,6 +511,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beside a TEXT kept longer texts under that type, and no driver can read those. They are errors now. The first byte of
   a longer character is shown as `\355`, `'\101'::"char"` is `A`, and a cast to or from INTEGER takes the number of the
   byte: `'6'::"char"::int` is 54 and was 6.
+- **An error for values without a type in common says which two types they are**, as in PostgreSQL:
+  `COALESCE types integer and text cannot be matched`, also for CASE, ARRAY, GREATEST, LEAST, VALUES, UNION, INTERSECT
+  and EXCEPT. `CREATE VIEW` took such values, and each query of the view failed.
 - **A cursor that a driver declared with parameters**, `DECLARE c CURSOR FOR SELECT ... WHERE name = $1`, read their
   values from memory that was free already. Its rows could be wrong ones, or the server ended.
 - **Queries that kept memory until the server ended**: 72 bytes for each one with WHERE and HAVING, and the left side of
@@ -663,6 +672,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an array that is NULL gave NULL, and not `{1}`.
 - **`a JOIN b ON lower(a.name) = lower(b.name)` compared every pair of rows**, as did all joins on something else
   than plain columns, such as `a.id::text = b.ref` or `a.day = b.at::date`. Two tables with 100,000 rows took hours.
+- `WHERE (a.id = b.id AND a.x = 1) OR (a.id = b.id AND b.y = 2)` compared every pair of rows, which took hours for large
+  tables. What all sides of an OR have is the condition of the join now, or finds the rows in an index, also in ON and
+  for one table. `(a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)` tells each table which rows it needs before the join.
 - `FROM a, b WHERE b.id = a.id + 1`, and an `UPDATE ... FROM` with such a condition, compared every pair of rows. An
   equality of values that are computed and can fail finds the rows by an index or a hash now, too.
 - **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
@@ -727,6 +739,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
+- **`.system` in the shell never came back** from a command that writes more than 1 MB, or much to stderr. What it
+  writes is there at once now, and not at its end.
 - **`SELECT row_to_json(q) FROM (SELECT * FROM a JOIN b ...) q` gave a wrong value** if both tables have a column
   with the same name, such as `id`: it had the one of `a` in both places. Each whole row of such a query did.
 - `SELECT q, q.*` with a query `q` behind a LEFT JOIN had one column too many, and over the server it was the error
@@ -782,11 +796,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/`, `abs`, `gcd` and `lcm` without room in the type of its arguments. It was a larger number, which the server could
   not send as the INTEGER that it had announced. Write `price::BIGINT * quantity` where the result can be large. In a
   file of 2.0 the INTEGER columns are BIGINT, so nothing changes for them.
+- **Only the server reads `silica.conf`.** The library read it too, so a file in the folder of a program or in `/etc`
+  changed without a word what its statements did, and so did the shell. A program says `SET` after `open`, or stores
+  the settings in the database: `ALTER DATABASE app SET lock_timeout = '10s'`. `OpenOptions.environ_map` is gone. A line
+  that is wrong does not keep the others of the file from it, and the log of the server says which one it is.
 - A text such as `day::text` depends on DateStyle now, so a new index or generated column cannot have it. Use
   `to_char(day, 'YYYY-MM-DD')`. An index of an older version with such an expression goes on working, but not for a
   session with another DateStyle: make it again with `to_char`.
 - A foreign key that cannot be, and an ON CONFLICT without a key that fits, have the errors of PostgreSQL, such as
   `there is no unique constraint matching given keys for referenced table "users"`.
+- The library has no `silica.hash_index` and `silica.gist_index` any more, two kinds of pages that silica did not use.
+  Indexes `USING hash` and `USING gist` work as before.
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
   of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
   joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.
@@ -795,8 +815,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
   and no more than one copy of it. A join of 200,000 rows with 20,000 takes a third of the time, `ORDER BY ... LIMIT`
   without an index two thirds.
+- The library no longer has the modules `replication_*` and `OpenOptions.standby_mode`. They were an older replication
+  that no program could start, and [three servers](docs/THREE_SERVERS.md) are in its place. A program that only wants
+  to read says `SET default_transaction_read_only = on`.
 - `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
   begins with `user_id`. It read and sorted the whole table.
+- `MATCH_RECOGNIZE` is a syntax error, as in PostgreSQL. Nothing described it, and its code had a sort and an evaluation
+  of its own. Functions and aggregates with the names `first`, `last`, `prev` and `next` can be called now: silica said
+  that they belong into a MATCH_RECOGNIZE clause.
 - `SELECT ... FOR UPDATE` keeps no list of the rows that it has read. Nothing needed it, because the lock is on the whole
   database, but it took memory for each row. `pg_locks` had these rows with the type `tuple`, which it has no more:
   PostgreSQL does not show them either.
@@ -914,6 +940,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An index cannot have the name of a table or of a constraint with an index, and the other way round. DROP INDEX does
   not drop the index of a constraint.
   In Zig, `TableInfo.constraints` has all constraints of a table, also those behind a column.
+
+### Removed
+- **`silica --tui`**, the browser for the terminal. Most of its 10,000 lines drew charts and other widgets. The shell shows
+  tables too, with `.tables`, `.schema` and SQL, and so does every tool for PostgreSQL with `silica server`. Version
+  2.0.0 still has it.
 
 ## [2.0.0] - 2026-12-27
 

@@ -88,6 +88,7 @@ const catalog_mod = @import("catalog.zig");
 const OuterValues = @import("outer_values.zig").OuterValues;
 const overload = @import("overload.zig");
 const own_function = @import("own_function.zig");
+const own_setting = @import("own_setting.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const access_mod = @import("access.zig");
@@ -178,16 +179,10 @@ const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const notification_mod = @import("../tx/notification.zig");
 const Listener = notification_mod.Listener;
 const Received = notification_mod.Received;
-const standby_mod = @import("../replication/standby.zig");
-const StandbyCoordinator = standby_mod.StandbyCoordinator;
-const StandbyMode = standby_mod.StandbyCoordinator.StandbyMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
 const Limit = @import("../config/shown.zig").Limit;
-const config_file = @import("../config/file.zig");
-const ConfigLoader = config_file.ConfigLoader;
-const findConfigFile = config_file.findConfigFile;
 
 const Value = executor_mod.Value;
 const Row = executor_mod.Row;
@@ -385,17 +380,14 @@ pub const OpenOptions = struct {
     /// How long a statement that changes something waits for the transaction of another session to
     /// end. Then it fails with `LockConflict`.
     ///
-    /// Null is what the setting `lock_timeout` of the config file says, or 5 seconds. A session can
-    /// change it with SET. With 0, the statement does not wait at all.
+    /// Null is what the setting `lock_timeout` says: 5 seconds, if ALTER ROLE and ALTER DATABASE
+    /// have stored nothing else. A session can change it with SET. With 0, the statement does not
+    /// wait at all.
     lock_timeout_ms: ?u32 = null,
-    standby_mode: StandbyMode = .disabled,
     /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
     /// ... SET` have stored. A server that has to ask for the user first calls
     /// `useStoredSettings` later.
     has_stored_settings: bool = true,
-    /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
-    /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
-    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const EngineError = error{
@@ -853,7 +845,6 @@ pub const OperatorChain = struct {
     distinct: ?*DistinctOp = null,
     set_op: ?*SetOpOp = null,
     window: ?*WindowOp = null,
-    match_recognize: ?*executor_mod.MatchRecognizeOp = null,
     /// The chains of the parts of the query that have their own operators: the sides of a join or
     /// of a set operation, and the subqueries in FROM. See `childChain`.
     children: std.ArrayListUnmanaged(*OperatorChain) = .empty,
@@ -1019,7 +1010,6 @@ pub const OperatorChain = struct {
         for (self.unfold_ops.items) |op| op.destroy();
         self.unfold_ops.deinit(allocator);
         if (self.window) |w| allocator.destroy(w);
-        if (self.match_recognize) |mr| allocator.destroy(mr);
         if (self.lateral_join) |lj| allocator.destroy(lj);
         for (self.common_scans.items) |op| op.destroy(allocator);
         self.common_scans.deinit(allocator);
@@ -1479,14 +1469,12 @@ pub const Database = struct {
     /// The hash of the setting that has been read last.
     path_setting: ?u64 = null,
     path_arena: std.heap.ArenaAllocator,
+    /// Those that `path_arena` has, by the hash of their settings.
+    paths: std.AutoHashMapUnmanaged(u64, schema_mod.Path) = .empty,
     /// How many functions are running.
     path_users: u32 = 0,
-    /// Whether a function runs that has a path of its own, or something that it has called.
-    has_own_path: bool = false,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
-    /// Standby coordinator for hot standby read-only access on replicas.
-    standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
     config: ConfigManager,
     /// Vtable for subquery evaluation (self-referential, initialized lazily on first exec).
@@ -1600,7 +1588,7 @@ pub const Database = struct {
 
     /// A session with its settings. The storage closes if this fails.
     fn begin(io: Io, allocator: Allocator, storage: *Storage, opts: OpenOptions) !Database {
-        var db = ofStorage(io, allocator, storage, opts) catch |err| {
+        var db = ofStorage(io, allocator, storage) catch |err| {
             storage.close(io);
             return err;
         };
@@ -1626,7 +1614,7 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode`, `has_stored_settings` and `environ_map`.
+    /// an effect: `lock_timeout_ms` and `has_stored_settings`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -1634,17 +1622,12 @@ pub const Database = struct {
     }
 
     /// The caller closes the storage if this fails.
-    fn ofStorage(
-        io: Io,
-        allocator: Allocator,
-        storage: *Storage,
-        opts: OpenOptions,
-    ) !Database {
+    fn ofStorage(io: Io, allocator: Allocator, storage: *Storage) !Database {
         const pages = try allocator.create(Pages);
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
         pages.quorum = storage.quorum;
-        var config = try sessionParameters(io, allocator, opts.environ_map);
+        var config = try sessionParameters(allocator);
         errdefer config.deinit();
         try showStorage(&config, storage);
         const advisory_locks = try storage.advisory_locks.join(io, allocator);
@@ -1669,7 +1652,6 @@ pub const Database = struct {
             .access = .init(allocator),
             .advisory_locks = advisory_locks,
             .listener = listener,
-            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
@@ -1690,38 +1672,12 @@ pub const Database = struct {
         try config.setFixed("wal_sync_method", method);
     }
 
-    /// The parameters that SET changes, with the values of the config file if there is one.
-    fn sessionParameters(
-        io: Io,
-        allocator: Allocator,
-        environ_map: ?*const std.process.Environ.Map,
-    ) !ConfigManager {
+    /// The parameters that SET changes.
+    fn sessionParameters(allocator: Allocator) !ConfigManager {
         var config = ConfigManager.init(allocator);
         errdefer config.deinit();
 
         for (&settings_mod.all) |*definition| try config.register(definition);
-
-        // Load configuration from silica.conf if present
-        // Search standard locations: ./silica.conf, ~/.config/silica/silica.conf,
-        // /etc/silica/silica.conf
-        if (findConfigFile(io, allocator, environ_map) catch null) |config_path| {
-            defer allocator.free(config_path);
-
-            var loader = ConfigLoader.init(allocator, config_path);
-            defer loader.deinit();
-
-            // Load and apply config file (ignore errors - use defaults if file is invalid)
-            loader.load(io) catch |err| {
-                // Log warning but continue with defaults
-                log.warn("Failed to load config from {s}: {}", .{ config_path, err });
-            };
-
-            // Apply config to manager (this overrides defaults with file values)
-            loader.applyTo(&config) catch |err| {
-                // Log warning but continue
-                log.warn("Failed to apply config from {s}: {}", .{ config_path, err });
-            };
-        }
         return config;
     }
 
@@ -1740,7 +1696,6 @@ pub const Database = struct {
         self.functions.deinit(self.allocator);
         self.notices.deinit();
         self.domain_checks.deinit();
-        self.standby_coordinator.deinit();
         self.listener.leave(self.io);
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
@@ -2748,23 +2703,27 @@ pub const Database = struct {
     fn applySettings(self: *Database) void {
         if (self.settings_revision == self.config.revision) return;
         self.settings_revision = self.config.revision;
-        const wait_ms = self.config.milliseconds("lock_timeout");
-        self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
+        self.useLockTimeout();
         self.is_read_only = self.config.isOn("default_transaction_read_only");
         self.is_deferrable = self.config.isOn("default_transaction_deferrable");
         const level = levelNamed(self.config.get("default_transaction_isolation").?);
         self.isolation = isolationOf(level.?);
     }
 
+    fn useLockTimeout(self: *Database) void {
+        const wait_ms = self.config.milliseconds("lock_timeout");
+        self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
+    }
+
     /// Makes the time zone of the session the one of this thread, and what it says about dates, for
     /// what a statement or a client reads and writes.
     pub fn useTimeZone(self: *Database) void {
-        if (self.time_zone_revision != self.config.revision) {
+        if (self.time_zone_revision != self.config.other_revision) {
             const name = self.config.get("TimeZone").?;
             // SAFETY: the setting takes nothing but the names of zones.
             self.time_zone = time_zone.Zone.find(name) orelse unreachable;
             self.text_style = self.config.textStyle();
-            self.time_zone_revision = self.config.revision;
+            self.time_zone_revision = self.config.other_revision;
         }
         time_zone.session = self.time_zone;
         text_style.session = self.text_style;
@@ -3975,7 +3934,6 @@ pub const Database = struct {
             .set_op => |s| self.buildSetOp(s, ops),
             .distinct => |d| self.buildDistinct(d, ops),
             .window => |w| self.buildWindow(w, ops),
-            .match_recognize => |mr| self.buildMatchRecognize(mr, ops),
             .values => |v| self.buildValues(v, ops),
             .empty => |e| self.buildEmpty(e, ops),
         };
@@ -3994,26 +3952,6 @@ pub const Database = struct {
         const op: *UnfoldOp = try .create(self, unfold, input, ops);
         ops.unfold_ops.appendAssumeCapacity(op);
         return op.iterator();
-    }
-
-    fn buildMatchRecognize(
-        self: *Database,
-        mr: PlanNode.MatchRecognize,
-        ops: *OperatorChain,
-    ) EngineError!RowIterator {
-        const input = try self.buildIterator(mr.input, ops);
-        const match_recognize_op = self.allocator.create(
-            executor_mod.MatchRecognizeOp,
-        ) catch return EngineError.OutOfMemory;
-        match_recognize_op.* = executor_mod.MatchRecognizeOp.init(
-            self.io,
-            self.allocator,
-            input,
-            mr.spec,
-            &self.catalog,
-        );
-        ops.match_recognize = match_recognize_op;
-        return match_recognize_op.iterator();
     }
 
     /// The rows of a scan that the policies of the table let a statement read.
@@ -6925,14 +6863,6 @@ pub const Database = struct {
         return .{ .transaction = txn.xid, .command = txn.cid };
     }
 
-    /// Standby servers do not write.
-    pub fn checkWriteAllowed(self: *Database) EngineError!void {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
-    }
-
     // ── INSERT execution ───────────────────────
 
     /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
@@ -8646,12 +8576,15 @@ pub const Database = struct {
             if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
-    /// What a function gives back at its end. The path is only there if it had another one.
+    /// What a function gives back at its end. The path is only there if it could have another one.
     pub const OuterCall = struct {
         path: ?schema_mod.Path,
-        has_own_path: bool,
         setting: ?u64,
+        /// How often the settings of the session had changed.
+        revision: u64,
         definer: ?Definer,
+        /// How many settings the function has.
+        held: u32 = 0,
     };
 
     /// Whose privileges count, other than those of the user of the session.
@@ -8666,6 +8599,10 @@ pub const Database = struct {
     pub fn usePath(self: *Database) EngineError!void {
         if (self.path_revision == self.config.revision) return;
         try self.useUser();
+        try self.readPath();
+    }
+
+    fn readPath(self: *Database) EngineError!void {
         self.path_revision = self.config.revision;
         const text = self.config.get("search_path").?;
         // `$user` stands for a name in it.
@@ -8673,10 +8610,19 @@ pub const Database = struct {
         const setting = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, user), text);
         if (setting == self.path_setting) return;
         // A function that runs gives the one before it back.
-        if (self.path_users == 0) _ = self.path_arena.reset(.retain_capacity);
-        const path = try schema_mod.Path.parse(self.path_arena.allocator(), text, user);
-        // SAFETY: the setting takes nothing else.
-        self.setPath(path orelse unreachable);
+        if (self.path_users == 0) {
+            self.paths = .empty;
+            _ = self.path_arena.reset(.retain_capacity);
+        }
+        const arena = self.path_arena.allocator();
+        // A function that a query calls for each row reads its path only once.
+        const path = self.paths.get(setting) orelse path: {
+            // SAFETY: the setting takes nothing else.
+            const read = try schema_mod.Path.parse(arena, text, user) orelse unreachable;
+            try self.paths.put(arena, setting, read);
+            break :path read;
+        };
+        self.setPath(path);
         self.path_setting = setting;
     }
 
@@ -8740,23 +8686,28 @@ pub const Database = struct {
         self.catalog.path.has_temporary = self.catalog.temporary.mark != null;
     }
 
-    /// Before a function that has a path of its own, or the privileges of its owner. The caller
+    /// Before a function that has settings of its own, or the privileges of its owner. The caller
     /// needs the result for `leaveCall`.
     pub fn enterFunction(self: *Database, function: *const StoredFunction) EngineError!OuterCall {
-        if (!function.is_definer) return self.enterCall(function.path, null);
+        if (!function.is_definer) return self.enterCall(function.settings, null);
         const owner = try self.ownerOf(&.{ .kind = .function, .name = function.keptName() });
-        return self.enterCall(function.path, .{
+        return self.enterCall(function.settings, .{
             .name = owner,
             .is_function = true,
             .is_restricted = self.isRestricted(),
         });
     }
 
+    /// Before something that needs the settings of a function, and not the function itself.
+    pub fn enterSettings(self: *Database, settings: []const []const u8) EngineError!OuterCall {
+        return self.enterCall(settings, null);
+    }
+
     /// Before the functions run that the owner of a table has put into the query of a view or into
     /// an index. Whoever says REFRESH or REINDEX must not lend them more privileges than that.
     pub fn enterOwner(self: *Database, table: []const u8) EngineError!OuterCall {
         const owner = try self.ownerOf(&.{ .kind = .table, .name = table });
-        return self.enterCall(null, .{
+        return self.enterCall(&.{}, .{
             .name = owner,
             .is_function = false,
             .is_restricted = true,
@@ -8765,45 +8716,54 @@ pub const Database = struct {
 
     fn enterCall(
         self: *Database,
-        path: ?schema_mod.Path,
+        settings: []const []const u8,
         definer: ?Definer,
     ) EngineError!OuterCall {
-        // A setting that changed before the call must not replace the path in it.
+        // The path that the function gives back is the one of now.
         try self.usePath();
-        const has_path = path != null or definer != null;
-        const outer: OuterCall = .{
+        const has_path = settings.len > 0 or definer != null;
+        var outer: OuterCall = .{
             .path = if (has_path) self.catalog.path else null,
-            .has_own_path = self.has_own_path,
             .setting = self.path_setting,
+            .revision = self.config.revision,
             .definer = self.definer,
         };
         self.path_users += 1;
         errdefer self.leaveCall(outer);
+        if (!has_path) return outer;
         if (definer) |own| {
             self.definer = own;
             self.catalog.user.current = own.name;
         }
-        if (path) |own| {
-            self.setPath(own);
-            self.has_own_path = true;
-        } else if (definer != null and !self.has_own_path) {
-            // `$user` is another one.
-            self.path_revision = null;
-            try self.usePath();
-        }
+        try own_setting.enter(self, settings, &outer.held);
+        if (settings.len > 0) self.useHeldSettings();
+        try self.readPath(); // `$user` is another one for another user.
         return outer;
     }
 
+    /// See `ConfigManager.hold`.
+    pub fn holdSetting(self: *Database, name: []const u8, text: []const u8) EngineError!void {
+        self.config.hold(name, text) catch |err| return self.failedSetting(name, text, err);
+    }
+
+    /// Takes the settings that a function can change for what it does itself.
+    fn useHeldSettings(self: *Database) void {
+        if (self.time_zone_revision == self.config.other_revision) return; // It has only a path.
+        self.useTimeZone();
+        self.useLockTimeout();
+    }
+
     pub fn leaveCall(self: *Database, outer: OuterCall) void {
+        own_setting.leave(self, outer.held);
+        if (outer.held > 0) self.useHeldSettings();
         self.path_users -= 1;
-        self.has_own_path = outer.has_own_path;
         self.definer = outer.definer;
         self.catalog.user.current = self.currentUser();
         self.setPath(outer.path orelse return);
-        if (self.path_setting == outer.setting) return;
-        // The function has changed the setting, or had another user.
-        self.path_setting = null;
-        self.path_revision = null;
+        // Without a SET in the function, each of its settings has changed once at each end.
+        const is_as_before = self.config.revision == outer.revision + 2 * outer.held;
+        self.path_revision = if (is_as_before) self.config.revision else null;
+        self.path_setting = if (is_as_before) outer.setting else null;
     }
 
     fn currentUser(self: *const Database) []const u8 {
@@ -9192,14 +9152,6 @@ pub const Database = struct {
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
             .create_table => |ct| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try temporary.checkOnCommit(self, &ct);
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
@@ -9209,25 +9161,10 @@ pub const Database = struct {
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.drop(self, arena.?, .table, &dt);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try self.truncateTables(arena.?, &tr);
                 return .{ .message = "TRUNCATE TABLE" };
             },
@@ -9362,14 +9299,6 @@ pub const Database = struct {
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table => |at| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try alter_table.execute(self, arena.?, &at);
                 const answer = switch (at.kind) {
                     .table => "ALTER TABLE",
@@ -9382,19 +9311,10 @@ pub const Database = struct {
                 return self.executeCreateIndex(&ci);
             },
             .drop_index => |di| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.dropIndexes(self, arena.?.allocator(), &di);
                 return .{ .message = "DROP INDEX" };
             },
             .alter_index => |ai| {
-                try self.checkWriteAllowed();
                 try relation.renameIndex(self, arena.?.allocator(), &ai);
                 return .{ .message = "ALTER INDEX" };
             },
@@ -9417,19 +9337,10 @@ pub const Database = struct {
                 } };
             },
             .comment => |co| {
-                try self.checkWriteAllowed();
                 try comment.execute(self, arena.?, &co);
                 return .{ .message = "COMMENT" };
             },
             .reindex => |r| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 return self.executeReindex(r);
             },
             .set => |set| {
@@ -9467,7 +9378,6 @@ pub const Database = struct {
                 return self.executeCopy(&c, arena.?);
             },
             .create_sequence, .alter_sequence, .drop_sequence => {
-                try self.checkWriteAllowed();
                 return self.changeSequence(arena.?.allocator(), &stmt);
             },
             else => {},
@@ -9813,10 +9723,6 @@ pub const Database = struct {
         self: *Database,
         stmt: *const ast_mod.CreateIndexStmt,
     ) EngineError!QueryResult {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
         const message =
             if (stmt.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
 
@@ -24208,205 +24114,6 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
     try std.testing.expectEqualStrings("CREATE POLICY", r1.message);
 }
 
-// ============================================================================
-// Hot Standby Integration Tests
-// ============================================================================
-
-test "Hot standby prevents INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_insert.db", .{dir_path});
-
-    // Create database on primary first
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // INSERT should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("INSERT INTO users VALUES (1, 'Alice');"),
-    );
-}
-
-test "Hot standby prevents UPDATE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_update.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // UPDATE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("UPDATE users SET name = 'Bob' WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DELETE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_delete.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DELETE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("DELETE FROM users WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DROP TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_drop.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DROP TABLE should fail in hot standby
-    try std.testing.expectError(EngineError.TransactionError, db.execSQL("DROP TABLE users;"));
-}
-
-test "Hot standby allows SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_select.db", .{dir_path});
-
-    // Create table and insert data on primary
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // SELECT should work (read-only)
-    var r = try db.execSQL("SELECT * FROM users;");
-    defer r.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), row_count);
-}
-
-test "Hot standby prevents CREATE TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_create_table.db", .{dir_path});
-
-    // Create initial table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_init = try db_primary.execSQL("CREATE TABLE initial_table (id INTEGER);");
-    r_init.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // CREATE TABLE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("CREATE TABLE new_table (id INTEGER, name TEXT);"),
-    );
-
-    // Verify we can still SELECT from existing table
-    var r_select = try db.execSQL("SELECT * FROM initial_table;");
-    defer r_select.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r_select.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 0), row_count);
-}
-
 test "SQL function NULLIF integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -26304,22 +26011,6 @@ test "REINDEX reports duplicates and keeps the old unique index" {
             try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
         }
     }
-}
-
-test "REINDEX is refused on a hot standby" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
-
-    fixture.options.standby_mode = .hot;
-    try fixture.reopen();
-
-    try testing.expectError(
-        EngineError.TransactionError,
-        fixture.db.execSQL("REINDEX TABLE users"),
-    );
 }
 
 // ── Indexes that grow and shrink during a statement ─────
@@ -42906,535 +42597,6 @@ test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak
     defer table2.deinit(allocator);
     const iter2 = try db.tryBuildBitmapScan(scan2, &table2, &pred2, ops);
     try testing.expect(iter2 != null);
-}
-
-// ── MATCH_RECOGNIZE Phase 6 Tests (end-to-end SQL integration) ──────────
-
-test "MATCH_RECOGNIZE: classic V-shape stock price pattern" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_vshape.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table and insert V-shaped price data: 100, 90, 80, 85, 95
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // Pattern: A B+ C+ where B is descending, C is ascending
-    // Expected: rows 1-5 form one match (A=row1 at 100, B=rows 2-3 at 90,80, C=rows 4-5 at 85,95)
-    // ONE ROW PER MATCH (default) only exposes PARTITION BY + MEASURES columns per SQL:2016 —
-    // there's no 1:1 correspondence with input rows for other columns since a match spans
-    // several of them — so pull MATCH_NUMBER() through MEASURES rather than raw table columns.
-    var r3 = try db.execSQL("SELECT match_num FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  MEASURES MATCH_NUMBER() AS match_num " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    var count: usize = 0;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-    }
-    // ONE ROW PER MATCH (default): should return 1 row per match found
-    try testing.expectEqual(@as(usize, 1), count);
-}
-
-test "MATCH_RECOGNIZE: ALL ROWS PER MATCH outputs all matched rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_allrows.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // Same V-shape pattern but with ALL ROWS PER MATCH — should output 5 rows
-    var r3 = try db.execSQL("SELECT stock, day, price FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  ALL ROWS PER MATCH " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ") " ++
-        "WHERE stock = 'AAPL'");
-    defer r3.close(testing.allocator);
-
-    var count: usize = 0;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-    }
-    // ALL ROWS PER MATCH: should return 5 rows (one per input row in the match)
-    try testing.expectEqual(@as(usize, 5), count);
-}
-
-test "MATCH_RECOGNIZE: PARTITION BY with multiple partitions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_partition.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    // Two partitions: AAPL with V-shape (matches), GOOG with monotonic (no match)
-    var r2 = try db.execSQL("INSERT INTO prices VALUES " ++
-        "('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), ('AAPL', 4, 85), ('AAPL', 5, 95), " ++
-        "('GOOG', 1, 100), ('GOOG', 2, 110), ('GOOG', 3, 120)");
-    defer r2.close(testing.allocator);
-
-    // Partition by stock, find V-patterns within each partition. ONE ROW PER MATCH (default)
-    // always exposes PARTITION BY columns per SQL:2016, so "stock" is available without a
-    // MEASURES clause; "day" (an ORDER BY, not PARTITION BY, column) would not be.
-    var r3 = try db.execSQL("SELECT stock FROM prices MATCH_RECOGNIZE (" ++
-        "  PARTITION BY stock " ++
-        "  ORDER BY day " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    var aapl_matches: usize = 0;
-    var goog_matches: usize = 0;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        if (row.values.len >= 1) {
-            if (row.values[0] == .text) {
-                if (std.mem.eql(u8, row.values[0].text, "AAPL")) {
-                    aapl_matches += 1;
-                } else if (std.mem.eql(u8, row.values[0].text, "GOOG")) {
-                    goog_matches += 1;
-                }
-            }
-        }
-    }
-    // AAPL partition should have 1 match, GOOG should have 0 (monotonic increasing, no B+ C+
-    // pattern)
-    try testing.expectEqual(@as(usize, 1), aapl_matches);
-    try testing.expectEqual(@as(usize, 0), goog_matches);
-}
-
-test "MATCH_RECOGNIZE: MEASURES with FIRST/LAST/MATCH_NUMBER/CLASSIFIER" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_measures.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // Query with MEASURES: first_price (FIRST), last_price (LAST), match_num (MATCH_NUMBER).
-    // The outer SELECT references the MEASURES aliases as plain output columns — PREV/NEXT/
-    // FIRST/LAST/MATCH_NUMBER/CLASSIFIER are only valid inside the MATCH_RECOGNIZE clause itself.
-    var r3 = try db.execSQL("SELECT first_price, last_price, match_num " ++
-        "FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  MEASURES " ++
-        "    FIRST(A.price) AS first_price, " ++
-        "    LAST(C.price) AS last_price, " ++
-        "    MATCH_NUMBER() AS match_num " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    var count: usize = 0;
-    var first_price_ok = false;
-    var last_price_ok = false;
-    var match_num_ok = false;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-        // Expected values: first_price=100 (A), last_price=95 (last C), match_num=1
-        if (row.values.len >= 1 and row.values[0] == .integer and row.values[0].integer == 100) {
-            first_price_ok = true;
-        }
-        if (row.values.len >= 2 and row.values[1] == .integer and row.values[1].integer == 95) {
-            last_price_ok = true;
-        }
-        if (row.values.len >= 3 and row.values[2] == .integer and row.values[2].integer == 1) {
-            match_num_ok = true;
-        }
-    }
-    try testing.expectEqual(@as(usize, 1), count);
-    try testing.expect(first_price_ok);
-    try testing.expect(last_price_ok);
-    try testing.expect(match_num_ok);
-}
-
-test "MATCH_RECOGNIZE: AFTER MATCH SKIP TO NEXT ROW allows overlapping matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_skip_next.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE t (id INTEGER, val INTEGER)");
-    defer r1.close(testing.allocator);
-
-    // Simple pattern: A B. Rows 1-2 match (A=1,B=2), then with SKIP TO NEXT ROW rows 2-3 also match
-    // (A=2,B=3)
-    var r2 = try db.execSQL("INSERT INTO t VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)");
-    defer r2.close(testing.allocator);
-
-    // With SKIP TO NEXT ROW, overlapping matches are found. ONE ROW PER MATCH (default) only
-    // exposes PARTITION BY + MEASURES columns, so pull the match's first id through MEASURES
-    // rather than selecting the raw "id" column.
-    var r3 = try db.execSQL("SELECT first_id FROM t MATCH_RECOGNIZE (" ++
-        "  ORDER BY id " ++
-        "  MEASURES FIRST(A.id) AS first_id " ++
-        "  AFTER MATCH SKIP TO NEXT ROW " ++
-        "  PATTERN (A B) " ++
-        "  DEFINE A AS A.val = 1, B AS B.val = 1 " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    var count: usize = 0;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-    }
-    // Should find multiple matches: (1,2), (2,3), (3,4), (4,5) = 4 matches
-    try testing.expect(count >= 2); // At least 2 overlapping matches
-}
-
-test "MATCH_RECOGNIZE: AFTER MATCH SKIP PAST LAST ROW prevents overlapping matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_skip_past.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE t (id INTEGER, val INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL("INSERT INTO t VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)");
-    defer r2.close(testing.allocator);
-
-    // With SKIP PAST LAST ROW (default), non-overlapping matches only
-    var r3 = try db.execSQL("SELECT first_id FROM t MATCH_RECOGNIZE (" ++
-        "  ORDER BY id " ++
-        "  MEASURES FIRST(A.id) AS first_id " ++
-        "  AFTER MATCH SKIP PAST LAST ROW " ++
-        "  PATTERN (A B) " ++
-        "  DEFINE A AS A.val = 1, B AS B.val = 1 " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    var count: usize = 0;
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-    }
-    // Should find non-overlapping: (1,2), (3,4) = 2 matches
-    try testing.expectEqual(@as(usize, 2), count);
-}
-
-test "MATCH_RECOGNIZE: error path - DEFINE variable not in PATTERN" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_err_define.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE t (id INTEGER, val INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL("INSERT INTO t VALUES (1, 1)");
-    defer r2.close(testing.allocator);
-
-    // DEFINE references variable X that doesn't appear in PATTERN (A B) — should error
-    const result = db.execSQL("SELECT * FROM t MATCH_RECOGNIZE (" ++
-        "  ORDER BY id " ++
-        "  PATTERN (A B) " ++
-        "  DEFINE X AS X.val = 1 " ++ // X not in pattern!
-        ")");
-    try testing.expectError(error.AnalysisError, result);
-}
-
-test "MATCH_RECOGNIZE: error path - missing ORDER BY" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_err_orderby.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE t (id INTEGER, val INTEGER)");
-    defer r1.close(testing.allocator);
-
-    var r2 = try db.execSQL("INSERT INTO t VALUES (1, 1)");
-    defer r2.close(testing.allocator);
-
-    // MATCH_RECOGNIZE without ORDER BY — should error per analyzer requirement
-    const result = db.execSQL("SELECT * FROM t MATCH_RECOGNIZE (" ++
-        "  PATTERN (A B) " ++
-        "  DEFINE A AS A.val = 1, B AS B.val = 1 " ++
-        ")");
-    try testing.expectError(error.AnalysisError, result);
-}
-
-test "MATCH_RECOGNIZE MEASURES SEMANTICS: RUNNING LAST() in ALL ROWS PER MATCH grows per row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_running_semantics.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    // V-shape pattern: prices 100,90,80,85,95 over 5 days
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // ALL ROWS PER MATCH with RUNNING LAST(price) — should emit 5 rows where running_last value
-    // grows from 100→90→80→85→95 (the match "so far" at each row)
-    var r3 = try db.execSQL("SELECT price, running_last FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  ALL ROWS PER MATCH " ++
-        "  MEASURES RUNNING LAST(price) AS running_last " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    // Collect all rows and verify running_last values
-    var running_last_values = std.ArrayListUnmanaged(i64).empty;
-    defer running_last_values.deinit(testing.allocator);
-
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        if (row.values.len >= 2 and row.values[1] == .integer) {
-            running_last_values.append(
-                testing.allocator,
-                row.values[1].integer,
-            ) catch return error.OutOfMemory;
-        }
-    }
-
-    // Should have 5 output rows (one per input row in the match)
-    try testing.expectEqual(@as(usize, 5), running_last_values.items.len);
-
-    // RUNNING semantics: values should grow/change: 100, 90, 80, 85, 95
-    // (each row's value is the price of the match "up to" that row)
-    try testing.expectEqual(@as(i64, 100), running_last_values.items[0]);
-    try testing.expectEqual(@as(i64, 90), running_last_values.items[1]);
-    try testing.expectEqual(@as(i64, 80), running_last_values.items[2]);
-    try testing.expectEqual(@as(i64, 85), running_last_values.items[3]);
-    try testing.expectEqual(@as(i64, 95), running_last_values.items[4]);
-}
-
-test "MATCH_RECOGNIZE MEASURES SEMANTICS: FINAL LAST() in ALL ROWS PER MATCH is constant" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_final_semantics.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    // Same V-shape pattern: prices 100,90,80,85,95 over 5 days
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // ALL ROWS PER MATCH with FINAL LAST(price) — should emit 5 rows where final_last value
-    // is constant at 95 (the match's final row) for all 5 rows
-    var r3 = try db.execSQL("SELECT price, final_last FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  ALL ROWS PER MATCH " ++
-        "  MEASURES FINAL LAST(price) AS final_last " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    // Collect all rows and verify final_last values
-    var final_last_values = std.ArrayListUnmanaged(i64).empty;
-    defer final_last_values.deinit(testing.allocator);
-
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        if (row.values.len >= 2 and row.values[1] == .integer) {
-            final_last_values.append(
-                testing.allocator,
-                row.values[1].integer,
-            ) catch return error.OutOfMemory;
-        }
-    }
-
-    // Should have 5 output rows (one per input row in the match)
-    try testing.expectEqual(@as(usize, 5), final_last_values.items.len);
-
-    // FINAL semantics: all values should be 95 (the match's final row)
-    for (final_last_values.items) |val| {
-        try testing.expectEqual(@as(i64, 95), val);
-    }
-}
-
-test "MATCH_RECOGNIZE MEASURES SEMANTICS: no keyword defaults to RUNNING (grows per row)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mr_default_semantics.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE prices (stock TEXT, day INTEGER, price INTEGER)");
-    defer r1.close(testing.allocator);
-
-    // Same V-shape pattern: prices 100,90,80,85,95 over 5 days
-    var r2 = try db.execSQL(
-        "INSERT INTO prices VALUES ('AAPL', 1, 100), ('AAPL', 2, 90), ('AAPL', 3, 80), " ++
-            "('AAPL', 4, 85), ('AAPL', 5, 95)",
-    );
-    defer r2.close(testing.allocator);
-
-    // ALL ROWS PER MATCH without RUNNING/FINAL keyword — should default to RUNNING
-    // (values grow per row, same as explicit RUNNING)
-    var r3 = try db.execSQL("SELECT price, default_last FROM prices MATCH_RECOGNIZE (" ++
-        "  ORDER BY day " ++
-        "  ALL ROWS PER MATCH " ++
-        "  MEASURES LAST(price) AS default_last " ++
-        "  PATTERN (A B+ C+) " ++
-        "  DEFINE B AS B.price < PREV(B.price), " ++
-        "         C AS C.price > PREV(C.price) " ++
-        ")");
-    defer r3.close(testing.allocator);
-
-    // Collect all rows and verify default_last values
-    var default_last_values = std.ArrayListUnmanaged(i64).empty;
-    defer default_last_values.deinit(testing.allocator);
-
-    while (try r3.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        if (row.values.len >= 2 and row.values[1] == .integer) {
-            default_last_values.append(
-                testing.allocator,
-                row.values[1].integer,
-            ) catch return error.OutOfMemory;
-        }
-    }
-
-    // Should have 5 output rows (one per input row in the match)
-    try testing.expectEqual(@as(usize, 5), default_last_values.items.len);
-
-    // Default (no keyword) should behave as RUNNING: values grow: 100, 90, 80, 85, 95
-    try testing.expectEqual(@as(i64, 100), default_last_values.items[0]);
-    try testing.expectEqual(@as(i64, 90), default_last_values.items[1]);
-    try testing.expectEqual(@as(i64, 80), default_last_values.items[2]);
-    try testing.expectEqual(@as(i64, 85), default_last_values.items[3]);
-    try testing.expectEqual(@as(i64, 95), default_last_values.items[4]);
 }
 
 /// Store a row as v1.0.x did, with values of any type.

@@ -308,6 +308,10 @@ test "aggregates that a user makes" {
     try expectAnswers("own_aggregate_use");
 }
 
+test "functions with the names that MATCH_RECOGNIZE took for itself" {
+    try expectAnswers("names_of_patterns");
+}
+
 test "the functions behind the operators" {
     try expectAnswers("operator_function");
 }
@@ -350,6 +354,10 @@ test "roles" {
 
 test "ALTER ROLE ... SET" {
     try expectAnswers("stored_setting");
+}
+
+test "CREATE FUNCTION ... SET" {
+    try expectAnswers("function_setting");
 }
 
 test "the cases of letters beyond ASCII" {
@@ -654,6 +662,10 @@ test "a policy has found the tables and functions in it" {
 
 test "a table and a column that a policy or a trigger needs" {
     try expectAnswers("policy_need");
+}
+
+test "the roles that every database has" {
+    try expectAnswers("predefined_role");
 }
 
 test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {
@@ -961,10 +973,18 @@ test "names of objects and rows inside of arrays" {
     try expectAnswers("names_inside");
 }
 
+test "values without a type in common" {
+    try expectAnswers("type_mix");
+}
+
 test "a type of a single byte beside texts" {
     try expectAnswers("single_byte");
 }
 
 test "trigger functions that nobody has to write" {
     try expectAnswers("ready_trigger");
+}
+
+test "conditions with something in common on all sides of an OR" {
+    try expectAnswers("or_common");
 }

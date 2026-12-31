@@ -596,7 +596,6 @@ fn kindOf(plan: *const PlanNode, ops: *const OperatorChain) ?Kind {
         .distinct => |distinct| if (distinct.on_exprs.len > 0) .unique else .hash_aggregate,
         .window => .window_agg,
         .unfold => .project_set,
-        .match_recognize => .match_recognize,
         .empty => .result,
     };
 }

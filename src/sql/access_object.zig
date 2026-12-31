@@ -19,6 +19,7 @@ const extension = @import("extension.zig");
 const foreign_key = @import("foreign_key.zig");
 const grant = @import("grant.zig");
 const notice = @import("notice.zig");
+const predefined_role = @import("predefined_role.zig");
 const privilege = @import("privilege.zig");
 const Kind = privilege.Kind;
 const List = privilege.List;
@@ -327,11 +328,14 @@ const Check = struct {
     /// The query of a COPY goes through `access.checkRows`.
     fn mayCopy(self: *const Check, copy: *const ast.CopyStmt) EngineError!void {
         const db = self.db;
-        if (copy.path != null) {
-            const way = if (copy.direction == .from) "from" else "to";
+        const is_from = copy.direction == .from;
+        const needed = if (is_from) predefined_role.read_files else predefined_role.write_files;
+        if (copy.path != null and !self.asker.is(needed)) {
+            const way = if (is_from) "from" else "to";
             const text = "permission denied to COPY {s} a file";
             const failed = access.refuse(db, "", text, .{way});
-            db.detail.explain("Only a superuser may COPY {s} a file.", .{way});
+            db.detail.explain("Only roles with privileges of the \"{s}\" role may COPY {s} a " ++
+                "file.", .{ needed, way });
             db.detail.suggest("Anyone can COPY to stdout or from stdin. psql's \\copy command " ++
                 "also works for anyone.", .{});
             return failed;

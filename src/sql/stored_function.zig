@@ -5,7 +5,8 @@
 //!   0xffff: u16, version: u8, flags: u8, language, body
 //!   count: u16, parameters: mode: u8, name, type, DEFAULT
 //!   whether the result is a set: u8, its kind: u8, and its type, or the name of its table
-//!   the path of its own, if it has one
+//!   the path of its own, if that is its only setting
+//!   the settings that it has while it runs, if they are others, count: u16, `name=value`
 //!   of an aggregate: SFUNC, STYPE, FINALFUNC, its flags: u8, INITCOND if it has one,
 //!   count: u16, the options that change nothing: name, value
 //!
@@ -20,8 +21,6 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
-const own_user = @import("system_catalog.zig").own_name;
-const Path = @import("schema.zig").Path;
 const polymorphic = @import("polymorphic.zig");
 const count16 = @import("table_record.zig").count16;
 const sql_function = @import("sql_function.zig");
@@ -48,10 +47,8 @@ pub const StoredFunction = struct {
     /// Whether the body runs statement after statement. Otherwise it is a query in SQL that can run
     /// like a subquery.
     has_statements: bool = false,
-    /// The path of its own that a call has. The other settings of a function are refused.
-    path: ?Path = null,
-    /// `path` as the statement has it.
-    path_text: []const u8 = "",
+    /// The settings that a call has, as `stored_setting.zig` has them.
+    settings: []const []const u8 = &.{},
     /// SECURITY DEFINER: it works with the privileges of its owner.
     is_definer: bool = false,
     /// What CREATE AGGREGATE has made it of. Such a function has neither a language nor a body.
@@ -121,16 +118,6 @@ pub const StoredFunction = struct {
         return self.language != .unknown and self.volatility == .vol;
     }
 
-    pub fn setPath(
-        self: *StoredFunction,
-        arena: Allocator,
-        text: []const u8,
-    ) Allocator.Error!void {
-        // The parser has written the text. One that is damaged finds nothing.
-        self.path = try Path.parse(arena, text, own_user) orelse .{ .names = &.{} };
-        self.path_text = text;
-    }
-
     /// How many arguments a call has to have at least.
     pub fn requiredCount(self: *const StoredFunction) usize {
         const parameters = self.arguments();
@@ -187,6 +174,9 @@ pub const Result = struct {
     };
 };
 
+/// Older records have no setting but this one.
+const path_setting = "search_path=";
+
 const mark = 0xffff;
 const version_now = 1;
 
@@ -194,10 +184,11 @@ const Flags = packed struct(u8) {
     volatility: enum(u2) { immutable, stable, vol },
     is_strict: bool,
     is_procedure: bool,
+    /// The function has a path of its own, and no other setting.
     has_path: bool = false,
     is_definer: bool = false,
     is_aggregate: bool = false,
-    _: u1 = 0,
+    has_settings: bool = false,
 };
 
 const AggregateFlags = packed struct(u8) {
@@ -233,6 +224,7 @@ fn writeRecord(
     function: *const StoredFunction,
 ) (Writer.Error || error{DefinitionTooLarge})!void {
     try out.writeInt(u16, mark, .little);
+    const path = onlyPath(function);
     const Volatility = @FieldType(Flags, "volatility");
     const flags: Flags = .{
         .volatility = switch (function.volatility) {
@@ -240,7 +232,8 @@ fn writeRecord(
         },
         .is_strict = function.is_strict,
         .is_procedure = function.is_procedure,
-        .has_path = function.path != null,
+        .has_path = path != null,
+        .has_settings = path == null and function.settings.len > 0,
         .is_definer = function.is_definer,
         .is_aggregate = function.aggregate != null,
     };
@@ -264,8 +257,18 @@ fn writeRecord(
         .row => |table| try writeText(out, table),
         .record, .nothing, .trigger => {},
     }
-    if (function.path != null) try writeText(out, function.path_text);
+    if (path) |text| try writeText(out, text);
+    if (flags.has_settings) {
+        try out.writeInt(u16, try count16(function.settings.len), .little);
+        for (function.settings) |text| try writeText(out, text);
+    }
     if (function.aggregate) |*aggregate| try writeAggregate(out, aggregate);
+}
+
+/// The value of `search_path` if the function has it and nothing else.
+fn onlyPath(function: *const StoredFunction) ?[]const u8 {
+    if (function.settings.len != 1) return null;
+    return std.mem.cutPrefix(u8, function.settings[0], path_setting);
 }
 
 fn writeAggregate(
@@ -341,6 +344,7 @@ pub fn read(
 pub fn ofStatement(
     arena: Allocator,
     stmt: *const ast.CreateFunctionStmt,
+    settings: []const []const u8,
 ) Allocator.Error!*StoredFunction {
     const declared = try arena.alloc(Parameter, stmt.parameters.len);
     for (declared, stmt.parameters) |*to, *from| to.* = .{
@@ -368,8 +372,8 @@ pub fn ofStatement(
         .is_strict = stmt.is_strict,
         .is_procedure = stmt.is_procedure,
         .is_definer = stmt.is_definer,
+        .settings = settings,
     };
-    if (stmt.search_path) |text| try function.setPath(arena, text);
     try finish(arena, function);
     return function;
 }
@@ -394,7 +398,7 @@ fn finish(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
     try setParameters(arena, function);
     function.has_statements = switch (function.language) {
         .sql => function.result.is_set or function.givesRows() or
-            function.path != null or function.is_definer or takesRow(function) or
+            function.settings.len > 0 or function.is_definer or takesRow(function) or
             sql_function.hasStatements(function.body, function.volatility),
         .plpgsql => true,
         .unknown => false,
@@ -462,7 +466,16 @@ const Reader = struct {
             .is_procedure = flags.is_procedure,
             .is_definer = flags.is_definer,
         };
-        if (flags.has_path) try function.setPath(self.arena, try self.text(u32));
+        if (flags.has_path) {
+            const parts = [_][]const u8{ path_setting, try self.text(u32) };
+            const path = try std.mem.concat(self.arena, u8, &parts);
+            function.settings = try self.arena.dupe([]const u8, &.{path});
+        }
+        if (flags.has_settings) {
+            const settings = try self.arena.alloc([]const u8, try self.number(u16));
+            for (settings) |*setting| setting.* = try self.text(u32);
+            function.settings = settings;
+        }
         if (flags.is_aggregate) function.aggregate = try self.readAggregate(types);
         return function;
     }
@@ -610,7 +623,7 @@ test "a record gives the function back" {
         .volatility = .stable,
         .is_strict = true,
     };
-    const record = try write(gpa, try ofStatement(arena, &stmt));
+    const record = try write(gpa, try ofStatement(arena, &stmt, &.{}));
     defer gpa.free(record);
     const found = try read(arena, NoTypes{}, "pick", record);
     try testing.expectEqual(Language.plpgsql, found.language);
