@@ -33,6 +33,7 @@ const engine = @import("engine.zig");
 const rewrite = @import("rewrite.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
+const stored_setting = @import("stored_setting.zig");
 const stored_text = @import("stored_text.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const view_text = @import("view_text.zig");
@@ -1265,10 +1266,16 @@ pub const Dump = struct {
             try self.db.catalog.viewExists(name);
     }
 
-    /// An empty path is no name in a statement.
-    fn writePath(self: *Dump, text: []const u8) !void {
-        const shown = if (text.len == 0) "''" else text;
-        try self.out.print(" SET search_path TO {s}", .{shown});
+    /// ` SET name TO value` for a text of `stored_setting.zig`.
+    pub fn writeSetting(self: *Dump, text: []const u8) !void {
+        const setting = stored_setting.split(text);
+        try self.out.writeAll(" SET ");
+        try stored_setting.writeName(self.out, setting.name);
+        try self.out.writeAll(" TO ");
+        // The names of a path have their quotes. An empty one is no name in a statement.
+        const is_path = std.mem.eql(u8, setting.name, "search_path") and setting.value.len > 0;
+        if (is_path) return self.out.writeAll(setting.value);
+        try self.writeText(setting.value);
     }
 
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
@@ -1291,7 +1298,7 @@ pub const Dump = struct {
         });
         if (function.is_strict) try self.out.writeAll(" STRICT");
         if (function.is_definer) try self.out.writeAll(" SECURITY DEFINER");
-        if (function.path != null) try self.writePath(function.path_text);
+        for (function.settings) |setting| try self.writeSetting(setting);
         try self.out.writeAll(" AS ");
         // The names in the text of another language are not those of a statement.
         const is_sql = function.language == .sql;
@@ -2621,6 +2628,9 @@ test "a dump makes schemas and what is in them again" {
         \\CREATE FUNCTION app.note() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
         \\  SET search_path TO app, public
         \\  AS $$BEGIN RETURN new; END$$;
+        \\CREATE PROCEDURE app.work() LANGUAGE plpgsql SET "TimeZone" TO 'Asia/Seoul'
+        \\  SET foo.bar TO 'it''s' SET search_path TO '' SET work_mem TO '8MB'
+        \\  AS $$BEGIN END$$;
         \\CREATE TRIGGER note BEFORE INSERT ON app.users FOR EACH ROW EXECUTE FUNCTION app.note();
         \\CREATE POLICY some ON app.posts USING (n > 0);
         \\INSERT INTO app.users (name) VALUES ('kim'), ('lee');

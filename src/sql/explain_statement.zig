@@ -548,6 +548,5 @@ fn nameOf(kind: explain.Kind) []const u8 {
         .project_set => "ProjectSet",
         .lock_rows => "LockRows",
         .modify_table => "ModifyTable",
-        .match_recognize => "Match Recognize",
     };
 }

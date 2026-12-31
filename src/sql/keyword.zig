@@ -26,6 +26,6 @@ pub const goes_on: std.EnumSet(TokenType) = .initMany(&.{
     .kw_natural, .kw_not, .kw_null, .kw_offset, .kw_on, .kw_or, .kw_order,
     .kw_outer, .kw_primary, .kw_references, .kw_returning, .kw_right, .kw_select, .kw_similar,
     .kw_table, .kw_tablesample, .kw_then, .kw_to, .kw_true, .kw_union, .kw_unique, .kw_using,
-    .kw_when, .kw_where, .kw_window, .kw_with, .kw_match_recognize,
+    .kw_when, .kw_where, .kw_window, .kw_with,
     // zig fmt: on
 });

@@ -1088,6 +1088,36 @@ const Shared = struct {
         return from.column_type != target.column_type;
     }
 
+    /// What to say of values without a type that all of them can have. `what` is the place that
+    /// they share, such as COALESCE, or nothing if it has no name.
+    fn refuse(
+        err: error{ TypesDiffer, EnumsDiffer },
+        what: []const u8,
+        own: []const Target,
+        target: Target,
+    ) error{ TypesDiffer, EnumsDiffer } {
+        if (what.len == 0) return err;
+        const Refused = error{EnumsDiffer};
+        var known = untyped;
+        for (own) |each| {
+            if (!isTyped(each)) continue;
+            defer known = common(known, each);
+            if (!isTyped(known)) continue;
+            if (system_types.categoryOf(known) == system_types.categoryOf(each)) continue;
+            const text = "{s} types {f} and {f} cannot be matched";
+            const names = .{ what, TypeName{ .target = known }, TypeName{ .target = each } };
+            return reason.give(@as(Refused, error.EnumsDiffer), "42804", text, names);
+        }
+        for (own) |each| {
+            if (differs(each, target)) |_| continue else |_| {}
+            const text = "{s} could not convert type {f} to {f}";
+            const place = if (std.mem.eql(u8, what, "CASE")) "CASE/WHEN" else what;
+            const names = .{ place, TypeName{ .target = each }, TypeName{ .target = target } };
+            return reason.give(@as(Refused, error.EnumsDiffer), "42846", text, names);
+        }
+        return err;
+    }
+
     /// `left` and `right` are the types beside a `||`, and one of them is an array.
     fn addJoin(
         self: *Shared,
@@ -1122,7 +1152,15 @@ const Shared = struct {
     ) error{ OutOfMemory, TypesDiffer, EnumsDiffer }!void {
         if (left.len != right.len) return; // The analyzer refuses it.
         const types = try self.arena.alloc(?ast.TypeName, both.len);
+        const what = switch (operation.op) {
+            .@"union", .union_all => "UNION",
+            .intersect, .intersect_all => "INTERSECT",
+            .except, .except_all => "EXCEPT",
+        };
         for (types, left, right, both, 0..) |*to, a, b, column, i| {
+            const own = [_]Target{ a.type, b.type };
+            for (own) |from| _ = differs(from, column.type) catch |err|
+                return refuse(err, what, &own, column.type);
             const left_differs = try differs(a.type, column.type) or !isTyped(a.type);
             const right_differs = try differs(b.type, column.type) or !isTyped(b.type);
             // The query on the right can be a set operation of its own.
@@ -1404,7 +1442,6 @@ const Shared = struct {
         const alias = switch (from.*) {
             .table_name => |table| table.alias orelse table.name,
             .table_function => |function| function.alias orelse function.name,
-            .match_recognize => |match| match.alias orelse return copy,
             inline .subquery, .values_table => |query| query.alias,
             .joined => return copy,
         };
@@ -2128,7 +2165,16 @@ const Typing = struct {
         for (columns, 0..) |column, i| {
             if (i == both.len) break;
             // The next run would read another type than this one.
-            if (try Shared.differs(both[i].type, column.type)) return error.TypesDiffer;
+            const has_changed = Shared.differs(both[i].type, column.type) catch true;
+            if (!has_changed) continue;
+            const text = "recursive query \"{s}\" column {d} has type {f} in non-recursive term " ++
+                "but type {f} overall";
+            const types = [_]TypeName{ .{ .target = column.type }, .{ .target = both[i].type } };
+            const names = .{ cte.name, i + 1, types[0], types[1] };
+            const refused = reason.give(@as(Error, error.InvalidValue), "42804", text, names);
+            const hint = "Cast the output of the non-recursive term to the correct type.";
+            reason.suggest(hint, .{});
+            return refused;
         }
         self.ctes.items[self.ctes.items.len - 1].columns = try self.cteColumns(cte, both);
     }
@@ -2480,13 +2526,6 @@ const Typing = struct {
                 values.column_names,
                 scope,
             ),
-            .match_recognize => |match| {
-                const source: Scope = .{
-                    .columns = try self.fromColumns(match.source, scope, query_outer),
-                };
-                if (self.source.reads) |reads| try reads.noteAll(source.columns);
-                return self.plannedColumns(ref, &source);
-            },
             .joined => |joined| return self.joinedColumns(joined, scope, query_outer),
         }
     }
@@ -2613,31 +2652,6 @@ const Typing = struct {
         return try self.withTable(try inside.query(&select, &.{}), name, names);
     }
 
-    /// The columns that the planner gives a table, with the types of the ones that `source` has.
-    fn plannedColumns(
-        self: *Typing,
-        ref: *const ast.TableRef,
-        source: *const Scope,
-    ) Error![]const Column {
-        const arena = self.arena.allocator();
-        var table_planner: planner.Planner = .init(self.arena, self.source.schema);
-        const node = table_planner.planTableRef(ref) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return &.{},
-        };
-        const planned = try planner.planColumns(arena, node);
-        const columns = try arena.alloc(Column, planned.len);
-        for (columns, planned) |*to, column| {
-            const own = plain(column.col_type.toColumnType());
-            to.* = .{
-                .table = column.table,
-                .name = try arena.dupe(u8, column.column),
-                .type = if (isTyped(own)) own else source.find(.{ .name = column.column }),
-            };
-        }
-        return columns;
-    }
-
     fn valuesColumns(
         self: *Typing,
         rows: []const []const *const Expr,
@@ -2658,7 +2672,7 @@ const Typing = struct {
             column.* = .{
                 .table = alias,
                 .name = if (i < names.len) names[i] else default,
-                .type = try self.sharedType(cells, scope),
+                .type = try self.sharedType("VALUES", cells, scope),
             };
         }
         return columns;
@@ -3371,10 +3385,21 @@ const Typing = struct {
     }
 
     /// As `oneType`, for values that share a place, so that they become values of this type.
-    fn sharedType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
+    /// `what` is the name of the place in an error, or nothing.
+    fn sharedType(
+        self: *Typing,
+        what: []const u8,
+        exprs: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
         const own = try self.typesOf(exprs, scope);
         var target = if (own.len == 0) untyped else own[0];
         for (own) |each| target = common(target, each);
+        for (own, exprs) |each, expr| _ = Shared.differs(each, target) catch |err| {
+            // The value that a program has bound becomes what the others are, if it can.
+            if (rewrite.bare(expr).* == .bind_parameter) continue;
+            return Shared.refuse(err, what, own, target);
+        };
         if (self.shared) |shared| try shared.add(exprs, own, target);
         self.noteMix(own);
         for (exprs) |expr| {
@@ -3405,7 +3430,7 @@ const Typing = struct {
                 const shown = .{ TypeName{ .target = own }, TypeName{ .target = given } };
                 return reason.give(@as(Error, error.InvalidValue), "42804", text, shown);
             }
-            _ = try self.sharedType(&.{ item.expr, arg }, scope);
+            _ = try self.sharedType("", &.{ item.expr, arg }, scope);
         }
         return switch (function) {
             .rank, .dense_rank => bigint,
@@ -3900,7 +3925,9 @@ const Typing = struct {
                 const has_list = types.len > 0 and types[0].column_type == .array;
                 return if (has_list) arrayOf(result) else result;
             },
-            .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
+            .array_constructor => |elements| {
+                return arrayOf(try self.sharedType("ARRAY", elements, scope));
+            },
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
                 if (array.column_type == .jsonb) {
@@ -4105,7 +4132,7 @@ const Typing = struct {
             if (case.operand == null) self.giveParameter(when.condition, plain(.boolean));
         }
         _ = try self.oneType(conditions.items, scope);
-        const target = try self.sharedType(results.items, scope);
+        const target = try self.sharedType("CASE", results.items, scope);
         // Without an ELSE, there is a NULL.
         return if (case.else_expr == null) target.withoutDomain() else target;
     }
@@ -4922,12 +4949,19 @@ const Typing = struct {
         const result = function_results.get(lower) orelse function_results.get(own_name) orelse {
             return self.ownFunctionType(call, &.of(call), scope);
         };
-        if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
+        if (SharedPlaces.isShared(name)) {
+            const what = try std.ascii.allocUpperString(self.arena.allocator(), name);
+            return self.sharedType(what, args, scope);
+        }
         if (args.len == 2 and SharedPlaces.isNullIf(name)) return self.nullIfType(args, scope);
         if (result == .common) return self.oneType(args, scope);
         if (args.len == 3 and SharedPlaces.takesDefault(name)) {
             try self.want(args[1], scope, integer);
-            return self.sharedType(&.{ args[0], args[2] }, scope);
+            const types = try self.typesOf(args, scope);
+            _ = Shared.differs(types[2], common(types[0], types[2])) catch {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+            };
+            return self.sharedType("", &.{ args[0], args[2] }, scope);
         }
         const types = try self.typesOf(args, scope);
         if (spread_function.isOne(lower)) {

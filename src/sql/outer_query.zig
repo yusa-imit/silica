@@ -69,7 +69,6 @@ const Tables = struct {
             .subquery => |sub| sub.alias,
             .values_table => |values| values.alias,
             .table_function => |function| function.alias orelse function.name,
-            .match_recognize => |match| match.alias orelse "",
             .joined => return,
         };
         if (table.* != .table_name) own.has_others = true;

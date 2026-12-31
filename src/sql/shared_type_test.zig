@@ -203,7 +203,7 @@ test "values that have nothing in common are an error" {
         .{ "SELECT CASE WHEN id = 1 THEN s ELSE n END FROM t", error.TypeMismatch },
         .{ "SELECT n FROM t UNION SELECT d FROM t", error.TypeMismatch },
         .{ "SELECT x FROM (VALUES (1), (TRUE)) q(x)", error.TypeMismatch },
-        .{ "SELECT id, lag(d, 1, 5) OVER (ORDER BY id) FROM t", error.TypeMismatch },
+        .{ "SELECT id, lag(d, 1, 5) OVER (ORDER BY id) FROM t", error.InvalidValue },
     });
 }
 

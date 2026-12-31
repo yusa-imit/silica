@@ -14,6 +14,7 @@ const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
 const login_mod = @import("login.zig");
 const options_mod = @import("options.zig");
+const settings_file = @import("settings_file.zig");
 const wire = @import("wire.zig");
 const group_mod = @import("group.zig");
 const Group = group_mod.Group;
@@ -309,7 +310,7 @@ pub const Server = struct {
         /// See `OpenOptions.full_fsync`.
         full_fsync: bool = false,
         login: login_mod.Method = .trust,
-        /// To find the per-user config file. Must outlive the server.
+        /// To find the `silica.conf` of the user, see `settings_file`. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
         /// If the server is one of a group.
         group: ?*const group_mod.Options = null,
@@ -326,7 +327,6 @@ pub const Server = struct {
         database.* = try Database.open(io, allocator, config.database_path, .{
             .cache_size = config.cache_pages,
             .full_fsync = config.full_fsync,
-            .environ_map = config.environ_map,
             .is_of_group = config.group != null,
         });
         errdefer database.close();
@@ -548,13 +548,13 @@ pub const Server = struct {
         };
         defer startup.deinit(self.allocator);
         var session = self.database.openSession(self.allocator, .{
-            .environ_map = self.environ_map,
             .has_stored_settings = false,
         }) catch |err| {
             log.warn("cannot open a session: {t}", .{err});
             return;
         };
         defer session.close();
+        settings_file.use(self.io, self.allocator, self.environ_map, &session.config) catch return;
         self.authenticate(&entry, &stream_reader.interface, &startup, &session) catch |err| {
             return self.sayWhy(client, &session, readCause(stream_reader, err));
         };

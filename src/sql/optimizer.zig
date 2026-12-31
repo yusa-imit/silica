@@ -84,14 +84,6 @@ pub const Optimizer = struct {
                 optimized.input = try self.optimizeNode(u.input);
                 return self.createNode(.{ .unfold = optimized });
             },
-            .match_recognize => |mr| {
-                const opt_input = try self.optimizeNode(mr.input);
-                return self.createNode(.{ .match_recognize = .{
-                    .input = opt_input,
-                    .spec = mr.spec,
-                    .alias = mr.alias,
-                } });
-            },
             .subquery_scan => |s| {
                 var optimized = s;
                 optimized.input = try self.optimizeNode(s.input);
@@ -105,8 +97,10 @@ pub const Optimizer = struct {
 
     // ── Filter Optimization ──────────────────────
 
-    fn optimizeFilter(self: *Optimizer, filter: PlanNode.Filter) !*const PlanNode {
+    fn optimizeFilter(self: *Optimizer, written: PlanNode.Filter) !*const PlanNode {
+        var filter = written;
         if (self.isAlwaysTrue(filter.predicate)) return self.optimizeNode(filter.input);
+        filter.predicate = try push_down.simplify(self.arena, filter.predicate);
         if (filter.input.* == .join) return self.optimizeJoins(filter.input, filter.predicate);
         if (filter.input.* == .subquery_scan) return self.optimizeFilteredQuery(filter);
         return self.createNode(.{ .filter = .{
