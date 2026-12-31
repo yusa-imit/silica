@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 
 const catalog_mod = @import("catalog.zig");
 const Catalog = catalog_mod.Catalog;
+const ColumnStats = catalog_mod.ColumnStats;
 const TableInfo = catalog_mod.TableInfo;
 const SchemaVersion = @import("../storage/pages.zig").SchemaVersion;
 const transition = @import("transition.zig");
@@ -22,19 +23,49 @@ pub const HeldTable = struct {
     gpa: Allocator,
     user_count: u32,
     table: TableInfo,
+    /// What ANALYZE has found out about each column, once somebody has asked. ANALYZE changes the
+    /// version of the definitions too.
+    facts: []?Facts = &.{},
+    /// Owns `facts` and what is in them.
+    facts_arena: std.heap.ArenaAllocator,
+
+    const Facts = struct { stats: ?ColumnStats };
 
     fn read(catalog: *Catalog, name: []const u8) !*HeldTable {
         const gpa = catalog.allocator;
         const self = try gpa.create(HeldTable);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .user_count = 1, .table = try catalog.getTable(name) };
+        self.* = .{
+            .gpa = gpa,
+            .user_count = 1,
+            .table = try catalog.getTable(name),
+            .facts_arena = .init(gpa),
+        };
         return self;
+    }
+
+    /// Null if nobody has analyzed the column.
+    pub fn statsOf(self: *HeldTable, catalog: *Catalog, place: usize) !?*const ColumnStats {
+        const arena = self.facts_arena.allocator();
+        const columns = self.table.columns;
+        if (self.facts.len == 0) {
+            const facts = try arena.alloc(?Facts, columns.len);
+            @memset(facts, null);
+            self.facts = facts;
+        }
+        const own = &self.facts[place];
+        if (own.* == null) {
+            const name = columns[place].name;
+            own.* = .{ .stats = try catalog.getColumnStats(arena, self.table.name, name) };
+        }
+        return if (own.*.?.stats) |*stats| stats else null;
     }
 
     pub fn release(self: *HeldTable) void {
         assert(self.user_count > 0);
         self.user_count -= 1;
         if (self.user_count > 0) return;
+        self.facts_arena.deinit();
         self.table.deinit(self.gpa);
         self.gpa.destroy(self);
     }

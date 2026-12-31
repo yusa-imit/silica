@@ -15,6 +15,7 @@ const planner_mod = @import("planner.zig");
 const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const rewrite = @import("rewrite.zig");
+const row_guess = @import("row_guess.zig");
 
 const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
@@ -24,6 +25,10 @@ const CtePlan = planner_mod.CtePlan;
 
 pub const Optimizer = struct {
     arena: *ast.AstArena,
+    /// Knows how large the tables are. Without it, joins stay in the order of FROM.
+    guesser: ?*row_guess.Guesser = null,
+    /// What the nodes around the one that comes next want of its rows.
+    goal: push_down.Goal = .{},
 
     pub fn init(arena: *ast.AstArena) Optimizer {
         return .{ .arena = arena };
@@ -52,6 +57,9 @@ pub const Optimizer = struct {
     }
 
     fn optimizeNode(self: *Optimizer, node: *const PlanNode) error{OutOfMemory}!*const PlanNode {
+        const goal = self.goal;
+        defer self.goal = goal;
+        self.goal = try self.goalBelow(node);
         return switch (node.*) {
             .filter => |f| self.optimizeFilter(f),
             .project => |p| self.optimizeProject(p),
@@ -85,6 +93,27 @@ pub const Optimizer = struct {
             },
             // Leaf nodes — no optimization
             .scan, .table_function_scan, .values_table_scan, .values, .empty => node,
+        };
+    }
+
+    /// What a node wants of the rows below it.
+    fn goalBelow(self: *Optimizer, node: *const PlanNode) error{OutOfMemory}!push_down.Goal {
+        const goal = self.goal;
+        return switch (node.*) {
+            .filter, .project, .join, .arrange, .shared_columns, .distinct, .unfold => goal,
+            .subquery_scan => .{ .is_limited = goal.is_limited },
+            .limit => |limit| .{ .is_limited = goal.is_limited or limit.limit_expr != null },
+            .sort => |sort| .{ .is_limited = goal.is_limited, .order_by = sort.order_by },
+            .aggregate => |aggregate| {
+                if (aggregate.group_by.len > 0 or aggregate.aggregates.len == 0) return .{};
+                const call = &aggregate.aggregates[0];
+                // An index can have the smallest and the largest value.
+                if (call.func != .min and call.func != .max) return .{};
+                const items = try self.arena.allocator().alloc(ast.OrderByItem, 1);
+                items[0] = .{ .expr = call.args[0] };
+                return .{ .is_limited = true, .order_by = items };
+            },
+            else => .{},
         };
     }
 
@@ -130,7 +159,12 @@ pub const Optimizer = struct {
         join: *const PlanNode,
         condition: ?*const ast.Expr,
     ) !*const PlanNode {
-        const node = try push_down.filterJoin(self.arena, join, condition);
+        const guide: ?push_down.Guide = if (self.guesser) |guesser|
+            .{ .guesser = guesser, .goal = self.goal }
+        else
+            null;
+        const node =
+            try push_down.filterJoin(self.arena, join, condition, if (guide) |*own| own else null);
         return self.optimizePushed(node);
     }
 
@@ -156,6 +190,10 @@ pub const Optimizer = struct {
     fn optimizeJoin(self: *Optimizer, join: PlanNode.Join) !*const PlanNode {
         var optimized = join;
         optimized.left = try self.optimizePushed(join.left);
+        // Each of its rows can be a match for the first one on the left.
+        const goal = self.goal;
+        defer self.goal = goal;
+        self.goal = .{};
         optimized.right = try self.optimizePushed(join.right);
         return self.createNode(.{ .join = optimized });
     }

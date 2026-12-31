@@ -7,7 +7,9 @@
 //!
 //! Joins that keep no rows without a partner can be made in any order. Each table comes as soon as
 //! an equality ties it to those before it: `FROM a, b, c WHERE a.id = c.a AND b.id = c.b` joins `c`
-//! before `b`. The columns stay in the order of FROM, see `arrange.zig`.
+//! before `b`. If another order has far fewer rows to look at, as `join_order.zig` finds out from
+//! the sizes of the tables, that one is taken. The columns stay in the order of FROM, see
+//! `arrange.zig`.
 //!
 //! Only parts that cannot fail move. `x <> 0 AND 1 / x > 2` must not divide by the zeros that the
 //! part before it leaves out, and a part that moves is decided for rows that the others leave out.
@@ -22,23 +24,43 @@ const BitSet = std.DynamicBitSetUnmanaged;
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const common_part = @import("common_part.zig");
+const join_graph = @import("join_graph.zig");
+const join_order = @import("join_order.zig");
 const planner = @import("planner.zig");
 const ColumnRef = planner.ColumnRef;
 const PlanNode = planner.PlanNode;
+const EngineError = @import("engine.zig").EngineError;
 const rewrite = @import("rewrite.zig");
+const row_guess = @import("row_guess.zig");
 
 pub const Parts = std.ArrayList(*const Expr);
 
-/// The rows of a join for which `condition` is true. Null stands for all of them.
+/// What helps to choose between the orders of joins.
+pub const Guide = struct {
+    guesser: *row_guess.Guesser,
+    goal: Goal = .{},
+};
+
+/// What a query wants of the rows of its FROM.
+pub const Goal = struct {
+    /// Whether it may take only the first of them.
+    is_limited: bool = false,
+    /// Their order. Empty if any will do, or if nobody can tell.
+    order_by: []const ast.OrderByItem = &.{},
+};
+
+/// The rows of a join for which `condition` is true. Null stands for all of them. Without a guide,
+/// the tables stay in the order of FROM as far as they can.
 pub fn filterJoin(
     arena: *ast.AstArena,
     join: *const PlanNode,
     condition: ?*const Expr,
+    guide: ?*const Guide,
 ) Allocator.Error!*const PlanNode {
     assert(join.* == .join);
     var parts: Parts = .empty;
     if (condition) |whole| try splitParts(arena.allocator(), whole, &parts);
-    return place(arena, join, parts.items);
+    return place(arena, join, parts.items, guide);
 }
 
 /// The rows of `node` for which all of `parts` are true.
@@ -46,10 +68,11 @@ fn place(
     arena: *ast.AstArena,
     node: *const PlanNode,
     parts: []const *const Expr,
+    guide: ?*const Guide,
 ) Allocator.Error!*const PlanNode {
     if (node.* != .join) return filter(arena, node, parts);
-    if (!isProduct(node)) return placeInSides(arena, node, parts);
-    var product: Product = .{ .arena = arena };
+    if (!isProduct(node)) return placeInSides(arena, node, parts, guide);
+    var product: Product = .{ .arena = arena, .guide = guide };
     try product.read(node);
     return product.join(parts);
 }
@@ -66,6 +89,7 @@ fn placeInSides(
     arena: *ast.AstArena,
     node: *const PlanNode,
     parts: []const *const Expr,
+    guide: ?*const Guide,
 ) Allocator.Error!*const PlanNode {
     const gpa = arena.allocator();
     var join = node.join;
@@ -94,8 +118,9 @@ fn placeInSides(
             try right.append(gpa, part);
         } else on_kept = try both(arena, on_kept, part);
     }
-    join.left = try place(arena, join.left, left.items);
-    join.right = try place(arena, join.right, right.items);
+    join.left = try place(arena, join.left, left.items, guide);
+    const own: ?Guide = if (guide) |around| .{ .guesser = around.guesser } else null;
+    join.right = try place(arena, join.right, right.items, if (own) |*all| all else null);
     // Without a condition, all pairs are partners.
     if (on_kept == null and on.items.len > 0) on_kept = try arena.create(Expr, .{
         .boolean_literal = true,
@@ -107,6 +132,7 @@ fn placeInSides(
 /// Joins whose order does not matter, as a list of what they read.
 const Product = struct {
     arena: *ast.AstArena,
+    guide: ?*const Guide,
     inputs: std.ArrayList(*const PlanNode) = .empty,
     conditions: std.ArrayList(Condition) = .empty,
 
@@ -191,8 +217,11 @@ const Product = struct {
                 },
             }
         }
-        const node = try self.joinInputs(below, &waiting, &late);
-        assert(waiting.items.len == 0);
+        const node = try self.joinFaster(&reader, below, waiting.items) orelse node: {
+            const node = try self.joinInputs(below, &waiting, &late);
+            assert(waiting.items.len == 0);
+            break :node node;
+        };
         var above: Parts = .empty;
         for (late.items) |*own| try above.append(gpa, own.part);
         return filter(self.arena, node, above.items);
@@ -234,7 +263,7 @@ const Product = struct {
         joined.set(0);
         const order = try self.arena.allocator().alloc(usize, inputs.len);
         order[0] = 0;
-        var node = try place(self.arena, inputs[0], below[0].items);
+        var node = try place(self.arena, inputs[0], below[0].items, self.guide);
         for (order[1..]) |*place_in_from| {
             var on: ?*const Expr = null;
             const next = tiedInput(&joined, waiting.items) orelse
@@ -252,13 +281,158 @@ const Product = struct {
             }
             node = try self.arena.create(PlanNode, .{ .join = .{
                 .left = node,
-                .right = try place(self.arena, inputs[next], below[next].items),
+                .right = try place(self.arena, inputs[next], below[next].items, self.guide),
                 .join_type = if (on == null) .cross else .inner,
                 .on_condition = on,
             } });
         }
+        return self.arrange(node, order);
+    }
+
+    /// Gives the columns the order of FROM.
+    fn arrange(
+        self: *Product,
+        node: *const PlanNode,
+        order: []const usize,
+    ) Allocator.Error!*const PlanNode {
         if (std.sort.isSorted(usize, order, {}, std.sort.asc(usize))) return node;
         return self.arena.create(PlanNode, .{ .arrange = .{ .input = node, .order = order } });
+    }
+
+    /// The joins in another order than that of `joinInputs`. Null if that one is about as good, or
+    /// if nobody can tell.
+    fn joinFaster(
+        self: *Product,
+        reader: *const Reader,
+        below: []const Parts,
+        waiting: []const Waiting,
+    ) Allocator.Error!?*const PlanNode {
+        const guide = self.guide orelse return null;
+        const count = self.inputs.items.len;
+        // Two tables are joined from either side, see `index_join.sideToFind`.
+        if (count < 3 or count > join_order.table_count_max) return null;
+        const guesser = guide.guesser;
+        const scratch = guesser.arena.allocator();
+        const parts = try scratch.alloc(join_graph.Part, waiting.len);
+        for (parts, waiting) |*part, *own| part.* = .{
+            .expr = own.part,
+            .inputs = setOf(&own.needs),
+            .is_tie = own.tie != null,
+        };
+        const found = self.choose(guesser, reader, below, parts) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return null; // The statement runs into it again, and says what it is.
+        };
+        const choice = found orelse return null;
+        const order = try self.arena.allocator().dupe(usize, choice.order);
+        return try self.joinInOrder(order, below, parts, &choice);
+    }
+
+    fn choose(
+        self: *const Product,
+        guesser: *row_guess.Guesser,
+        reader: *const Reader,
+        below: []const Parts,
+        parts: []const join_graph.Part,
+    ) EngineError!?join_graph.Choice {
+        const goal = &self.guide.?.goal;
+        // The first rows of a join are there long before the others.
+        if (goal.is_limited and goal.order_by.len == 0) return null;
+        const scratch = guesser.arena.allocator();
+        const rows = try scratch.alloc(row_guess.Rows, below.len);
+        for (rows, self.inputs.items, below) |*own, input, *conditions| {
+            // A statement that changes a table takes the first match for each of its rows.
+            if (input.* == .scan and input.scan.command != null) return null;
+            own.* = try guesser.rowsOf(input, conditions.items) orelse return null;
+        }
+        if (goal.is_limited) {
+            // They are also there in the order of an index, if its table comes first.
+            const item = rewrite.bare(goal.order_by[0].expr);
+            if (item.* == .column_ref) {
+                if (join_graph.placeOf(reader.columns, item.column_ref)) |found| {
+                    const input, const column = found;
+                    const name = reader.columns[input][column].column;
+                    if (try guesser.foundOf(&rows[input], name) != null) return null;
+                }
+            }
+        }
+        const graph: join_graph.Graph = .{
+            .arena = scratch,
+            .guesser = guesser,
+            .columns = reader.columns,
+            .rows = rows,
+            .parts = parts,
+        };
+        return graph.choose(try writtenOrder(scratch, below.len, parts));
+    }
+
+    /// The order of `joinInputs`.
+    fn writtenOrder(
+        arena: Allocator,
+        count: usize,
+        parts: []const join_graph.Part,
+    ) Allocator.Error![]const usize {
+        const order = try arena.alloc(usize, count);
+        order[0] = 0;
+        var joined = join_order.bit(0);
+        for (order[1..]) |*next| {
+            var tied: ?usize = null;
+            for (parts) |*part| {
+                const rest = part.inputs & ~joined;
+                if (!part.is_tie or @popCount(rest) != 1) continue;
+                const input = @ctz(rest);
+                tied = @min(tied orelse input, input);
+            }
+            next.* = tied orelse @ctz(~joined);
+            joined |= join_order.bit(next.*);
+        }
+        return order;
+    }
+
+    fn joinInOrder(
+        self: *Product,
+        order: []const usize,
+        below: []const Parts,
+        parts: []const join_graph.Part,
+        choice: *const join_graph.Choice,
+    ) Allocator.Error!*const PlanNode {
+        const inputs = self.inputs.items;
+        var joined = join_order.bit(order[0]);
+        var node = try place(self.arena, inputs[order[0]], below[order[0]].items, self.guide);
+        for (order[1..]) |next| {
+            var on: ?*const Expr = null;
+            for (choice.equals) |*equal| {
+                const own = equal.memberOf(next) orelse continue;
+                // The others are equal to this one already.
+                const other = equal.memberIn(joined) orelse continue;
+                on = try both(self.arena, on, try self.arena.create(Expr, .{ .binary_op = .{
+                    .left = other.expr,
+                    .op = .equal,
+                    .right = own.expr,
+                } }));
+            }
+            const before = joined;
+            joined |= join_order.bit(next);
+            for (parts, choice.is_equal) |*part, is_equal| {
+                if (is_equal or part.inputs & ~joined != 0) continue;
+                const is_new = part.inputs & ~before != 0;
+                if (is_new) on = try both(self.arena, on, part.expr);
+            }
+            node = try self.arena.create(PlanNode, .{ .join = .{
+                .left = node,
+                .right = try place(self.arena, inputs[next], below[next].items, self.guide),
+                .join_type = if (on == null) .cross else .inner,
+                .on_condition = on,
+            } });
+        }
+        return self.arrange(node, order);
+    }
+
+    fn setOf(inputs: *const BitSet) join_order.Set {
+        var set: join_order.Set = 0;
+        var own = inputs.iterator(.{});
+        while (own.next()) |input| set |= join_order.bit(input);
+        return set;
     }
 
     /// The first input that an equality ties to those that are joined.

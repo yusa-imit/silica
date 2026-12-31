@@ -1,7 +1,8 @@
 //! The settings of PostgreSQL for its planner and for what a statement may use.
 //!
-//! Silica finds its plans without them. Programs and tools set them for one statement or for a
-//! role, and schemas come with them, so they are kept and shown. EXPLAIN says what a plan is.
+//! Silica finds its plans without them, but for `join_collapse_limit`. Programs and tools set them
+//! for one statement or for a role, and schemas come with them, so they are kept and shown. EXPLAIN
+//! says what a plan is.
 
 const std = @import("std");
 const Definition = @import("manager.zig").Definition;
@@ -59,7 +60,12 @@ const rest = [_]Definition{
     of("jit_above_cost", jit_cost, "100000"),
     of("jit_inline_above_cost", jit_cost, "500000"),
     of("jit_optimize_above_cost", jit_cost, "500000"),
-    of("join_collapse_limit", table_count, "8"),
+    .{
+        .name = "join_collapse_limit",
+        .kind = table_count,
+        .default = "8",
+        .description = "With 1, the tables of FROM are joined in their order",
+    },
     of("maintenance_io_concurrency", count, "10"),
     of("max_parallel_maintenance_workers", count, "2"),
     of("max_parallel_workers", count, "8"),

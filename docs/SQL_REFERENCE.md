@@ -1004,6 +1004,25 @@ A query in FROM can have a name, and names for its columns. A table can have the
 SELECT author, n FROM (SELECT user_id, count(*) FROM posts GROUP BY user_id) AS p (author, n);
 ```
 
+### The Order of Joins
+
+FROM can name the tables in any order. With three or more of them, Silica begins where the conditions leave few rows,
+and goes on with the table that adds the fewest:
+
+```sql
+SELECT sum(i.price)
+FROM items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
+WHERE c.email = 'a@b.c';
+```
+
+This finds the customer, then the orders of the customer, and then their items, if `orders (customer_id)` and
+`items (order_id)` have indexes. Silica knows how large the tables are, and guesses how many rows a condition leaves.
+[ANALYZE](#vacuum-analyze-and-cluster) makes these guesses better.
+
+An outer join stays where it is, and so do the tables of an UPDATE, a DELETE and a MERGE. A query that needs only its
+first rows keeps the order of FROM if that has them first: one with LIMIT and without ORDER BY, or with an ORDER BY that
+an index has. [EXPLAIN](#explain) shows the order, and `SET join_collapse_limit = 1` keeps that of FROM for all queries.
+
 ### VALUES
 
 `VALUES` gives the rows that it has, and can stand where a SELECT can. Its columns are `column1`,

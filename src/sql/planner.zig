@@ -578,6 +578,9 @@ pub const CtePlan = struct {
     cycle: ?ast.CycleClause = null,
 };
 
+/// About how many rows a table had when somebody made a plan for it.
+pub const TableSize = struct { root_page_id: u32, row_count: f64 };
+
 /// The complete logical plan for a SQL statement.
 pub const LogicalPlan = struct {
     root: *const PlanNode,
@@ -606,6 +609,8 @@ pub const LogicalPlan = struct {
     calls_writer: bool = false,
     /// Whether it calls a function that sees what the statement has done so far. Set by `Database`.
     calls_reader: bool = false,
+    /// The sizes of tables that have decided about the plan.
+    sizes: []const TableSize = &.{},
 
     /// Whether a statement that seems to read only needs the pages for writing.
     pub fn needsWriting(self: *const LogicalPlan) bool {

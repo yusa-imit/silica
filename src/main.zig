@@ -44,6 +44,9 @@ pub const overflow = @import("storage/overflow.zig");
 pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
+pub const join_graph = @import("sql/join_graph.zig");
+pub const join_order = @import("sql/join_order.zig");
+pub const row_guess = @import("sql/row_guess.zig");
 pub const schema = @import("sql/schema.zig");
 pub const default_privilege = @import("sql/default_privilege.zig");
 pub const grant = @import("sql/grant.zig");
@@ -265,6 +268,7 @@ pub const literal_test = @import("sql/literal_test.zig");
 pub const standard_test = @import("sql/standard_test.zig");
 pub const depth_test = @import("sql/depth_test.zig");
 pub const explain_test = @import("sql/explain_test.zig");
+pub const join_order_test = @import("sql/join_order_test.zig");
 pub const typing_test = @import("sql/typing_test.zig");
 pub const with_query_test = @import("sql/with_query_test.zig");
 pub const long_definition_test = @import("sql/long_definition_test.zig");
