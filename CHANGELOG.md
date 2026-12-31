@@ -787,6 +787,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session with another DateStyle: make it again with `to_char`.
 - A foreign key that cannot be, and an ON CONFLICT without a key that fits, have the errors of PostgreSQL, such as
   `there is no unique constraint matching given keys for referenced table "users"`.
+- The library has no `silica.hash_index` and `silica.gist_index` any more, two kinds of pages that silica did not use.
+  Indexes `USING hash` and `USING gist` work as before.
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
   of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
   joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.
