@@ -193,6 +193,7 @@ pub const TokenType = enum {
     float_literal,
     string_literal,
     blob_literal,
+    bit_literal, // B'0101'
 
     // Identifiers
     identifier,
@@ -927,6 +928,12 @@ pub const Tokenizer = struct {
             return self.scanBlobLiteral();
         }
 
+        if ((ch == 'B' or ch == 'b') and self.pos + 1 < self.source.len and
+            self.source[self.pos + 1] == '\'')
+        {
+            return self.scanBitLiteral();
+        }
+
         // Identifiers and keywords
         if (isIdentStart(ch)) {
             return self.scanIdentifierOrKeyword();
@@ -1194,6 +1201,16 @@ pub const Tokenizer = struct {
 
         self.pos += 1; // skip closing '
         return .{ .type = .blob_literal, .start = start, .len = self.pos - start };
+    }
+
+    /// `B'0101'`. The parser says which character is no digit.
+    fn scanBitLiteral(self: *Tokenizer) Token {
+        const start = self.pos;
+        const rest = self.source[start + 2 ..];
+        const length = std.mem.findScalar(u8, rest, '\'');
+        self.pos += @intCast(2 + if (length) |found| found + 1 else rest.len);
+        const token_type: TokenType = if (length == null) .invalid else .bit_literal;
+        return .{ .type = token_type, .start = start, .len = self.pos - start };
     }
 
     fn scanIdentifierOrKeyword(self: *Tokenizer) Token {
@@ -1732,6 +1749,8 @@ test "unterminated string" {
 test "blob literals" {
     try expectSingleToken("X'FF'", .blob_literal, "X'FF'");
     try expectSingleToken("x'0123456789abcdef'", .blob_literal, "x'0123456789abcdef'");
+    try expectSingleToken("b'0102' ", .bit_literal, "b'0102'");
+    try expectSingleToken("B'01", .invalid, "B'01");
 }
 
 test "quoted identifiers" {

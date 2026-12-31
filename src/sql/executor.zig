@@ -26,6 +26,7 @@ const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const cast_failure = @import("cast_failure.zig");
 const bitmap_mod = @import("bitmap.zig");
+const bits_function = @import("bits_function.zig");
 const catalog_mod = @import("catalog.zig");
 const part_change = @import("part_change.zig");
 const privilege = @import("privilege.zig");
@@ -1690,6 +1691,7 @@ noinline fn evalOperands(
             return network_function.apply(gpa, sign, left.value, right.value);
         }
     }
+    if (try applyToBits(gpa, op, left, right)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         return try hstore_function.apply(gpa, op, left.value, right.value) orelse
             missingOperator(op, left.value, right.value);
@@ -1730,6 +1732,7 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
         .array, .blob, .jsonb, .tsvector, .tsquery => break true,
         else => {},
     } else false;
+    if (try applyToBits(gpa, .concat, left, right)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         const own = try hstore_function.apply(gpa, .concat, left.value, right.value);
         if (own) |value| return value;
@@ -1744,6 +1747,14 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
     const b = try right.valueBeside(gpa, left.value);
     defer b.free(gpa);
     return joining.join(gpa, a, b);
+}
+
+/// As `bits_function.apply`. A text with a type does not become bits.
+fn applyToBits(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!?Value {
+    for ([_]Operand{ left, right }) |side| {
+        if (side.value == .text and !side.isUntyped()) return null;
+    }
+    return bits_function.apply(gpa, op, left.value, right.value);
 }
 
 /// `document @@ query`, and `query @@ document` for a `tsvector`. A text of the statement beside
@@ -2601,6 +2612,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
     if (op == .bitwise_not) {
         if (operand == .inet or operand == .cidr) return network_function.otherBits(&.{operand});
         if (operand == .integer) return .{ .integer = ~operand.integer };
+        if (try bits_function.inverted(gpa, operand)) |value| return value;
         return cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "~", operand);
     }
     std.debug.assert(op == .negate);
@@ -7669,32 +7681,18 @@ test "evalExpr CAST to JSON/JSONB" {
         try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.json);
     }
 
-    // CAST integer to JSON (converts to numeric string)
+    // A number or a boolean has no cast to JSON, as in PostgreSQL: to_json() does that.
     {
-        const int_val = ast.Expr{ .integer_literal = 42 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("42", v.json);
-    }
-
-    // CAST real to JSON
-    {
-        const real_val = ast.Expr{ .float_literal = 3.14 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &real_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        // Should produce "3.14" or "3.14e0" format
-        try std.testing.expect(v == .json);
-    }
-
-    // CAST boolean to JSON
-    {
-        const bool_val = ast.Expr{ .boolean_literal = true };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &bool_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("true", v.json);
+        const refused = [_]ast.Expr{
+            .{ .integer_literal = 42 },
+            .{ .float_literal = 3.14 },
+            .{ .boolean_literal = true },
+        };
+        for (&refused) |*value| {
+            const cast_expr = ast.Expr{ .cast = .{ .expr = value, .target_type = .type_json } };
+            const answer = evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
+            try std.testing.expectError(error.TypeError, answer);
+        }
     }
 
     // CAST NULL to JSON (should return NULL)

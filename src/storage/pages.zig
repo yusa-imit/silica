@@ -19,14 +19,14 @@
 
 const std = @import("std");
 const strata = @import("strata");
-const buffer_pool_mod = @import("buffer_pool.zig");
+const old_file_mod = @import("old_file.zig");
 const page_mod = @import("page.zig");
 const quorum_mod = @import("quorum.zig");
 const SchemaClock = @import("schema_clock.zig").SchemaClock;
 
 const Allocator = std.mem.Allocator;
-const BufferPool = buffer_pool_mod.BufferPool;
 const Io = std.Io;
+const OldFile = old_file_mod.OldFile;
 const PageHeader = page_mod.PageHeader;
 const Quorum = quorum_mod.Quorum;
 const Store = strata.store.Store;
@@ -148,7 +148,7 @@ pub const Pages = struct {
     const Backing = union(enum) {
         store: *Store,
         /// A file of Silica 1, which is only read.
-        old_file: *BufferPool,
+        old_file: *OldFile,
     };
 
     pub const Source = union(enum) {
@@ -173,12 +173,12 @@ pub const Pages = struct {
         };
     }
 
-    pub fn ofOldFile(pool: *BufferPool) Pages {
+    pub fn ofOldFile(file: *OldFile) Pages {
         return .{
-            .allocator = pool.allocator,
-            .io = pool.pager.io,
-            .page_size = pool.pager.page_size,
-            .backing = .{ .old_file = pool },
+            .allocator = file.gpa,
+            .io = file.io,
+            .page_size = file.header.page_size,
+            .backing = .{ .old_file = file },
         };
     }
 
@@ -201,14 +201,14 @@ pub const Pages = struct {
     pub fn schemaRoot(self: *const Pages) u32 {
         return switch (self.backing) {
             .store => schema_root_id,
-            .old_file => page_mod.SCHEMA_ROOT_PAGE_ID,
+            .old_file => old_file_mod.schema_root_id,
         };
     }
 
     /// How many pages there are. No page has an ID as high as this.
     pub fn pageCount(self: *Pages) u32 {
         const store = switch (self.backing) {
-            .old_file => |pool| return pool.pager.page_count,
+            .old_file => |file| return file.header.page_count,
             .store => |store| store,
         };
         if (self.readsTransaction()) return self.transaction.meta.page_count;
@@ -225,7 +225,7 @@ pub const Pages = struct {
     pub fn view(self: *Pages, id: u32) !PageView {
         errdefer self.failure_count += 1;
         const store = switch (self.backing) {
-            .old_file => |pool| return .{ .id = id, .data = (try pool.fetchPage(id)).data },
+            .old_file => |file| return .{ .id = id, .data = try file.hold(id) },
             .store => |store| store,
         };
         const page = if (self.readsTransaction()) page: {
@@ -249,7 +249,7 @@ pub const Pages = struct {
     }
 
     pub fn release(self: *Pages, page: PageView) void {
-        if (self.backing == .old_file) return self.backing.old_file.unpinPage(page.id, false);
+        if (self.backing == .old_file) return self.backing.old_file.release(page.id);
         const bytes = (page.data.ptr - own_offset)[0 .. page.data.len + own_offset];
         const held: strata.store.View = .{ .id = page.id, .bytes = bytes, .slot = page.slot };
         if (self.readsTransaction()) return self.transaction.release(self.io, held);

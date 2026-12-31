@@ -18,6 +18,7 @@ const cast = @import("cast.zig");
 const call_failure = @import("call_failure.zig");
 const cast_failure = @import("cast_failure.zig");
 const TypeName = cast_failure.TypeName;
+const bits_function = @import("bits_function.zig");
 const catalog = @import("catalog.zig");
 const composite_mod = @import("composite.zig");
 const cursor = @import("cursor.zig");
@@ -1077,8 +1078,8 @@ const Shared = struct {
         if (!isTyped(from) or !isTyped(target)) return false;
         if (from.isOtherOwn(target)) return cannotBecome(from, target);
         if (from.isOtherText(target)) return error.TypesDiffer;
-        if (from.extendedKind() != target.extendedKind()) return true;
         if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
+        if (from.extendedKind() != target.extendedKind()) return true;
         if (from.column_type == .array) {
             return differs(from.element(), target.element());
         }
@@ -1358,7 +1359,8 @@ const Shared = struct {
             .extended_literal => |bytes| .{ .extended = bytes }, // One that a client has sent.
             else => return null,
         };
-        const bytes = extended.convert(self.arena, value, kind, target.modifier.length) catch |err|
+        const length = target.modifier.length;
+        const bytes = extended.convert(self.arena, value, kind, length, true) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null; // A row says it.
         const result = try self.arena.create(Expr);
         result.* = .{ .extended_literal = bytes };
@@ -3823,6 +3825,7 @@ const Typing = struct {
                 .bitwise_not => {
                     const own = try self.typeOf(unary.operand, scope);
                     const operand = self.typeWith(unary.operand, own, integer);
+                    if (bits_function.isOwn(operand)) return bits_function.bit;
                     return if (operand.column_type == .cidr) plain(.inet) else operand;
                 },
             },
@@ -3836,7 +3839,9 @@ const Typing = struct {
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
                 const own = try self.typeOf(conversion.expr, scope);
-                if (own.isOtherOwn(target) or !range_function.canCast(own, target)) {
+                const is_there = range_function.canCast(own, target) and
+                    bits_function.canCast(own, target);
+                if (own.isOtherOwn(target) or !is_there) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
                     const to: TypeName = .{ .target = target };
@@ -4164,6 +4169,11 @@ const Typing = struct {
         }
         const sides: Sides = .{ .left = left, .right = right, .a = a, .b = b };
         if (try self.hstoreType(.concat, &sides)) |own| return own;
+        if (try self.bitsType(.concat, &sides)) |own| return own;
+        for ([_]Target{ a, b }, [_]Target{ b, a }) |own, beside| {
+            const is_text = beside.column_type == .text or beside.column_type == .citext;
+            if (bits_function.isOwn(own) and !is_text) return self.missingOperator(a, "||", b);
+        }
         if (try self.vectorBeside(&sides)) |kind| return kind.target(0);
         // Beside a text, any other value becomes one too.
         for ([_]*const Expr{ left, right }, [_]Target{ a, b }) |side, own| {
@@ -4267,9 +4277,23 @@ const Typing = struct {
         return operator.result;
     }
 
+    /// The type of an operator with bits at one side. Null if there is no such operator.
+    fn bitsType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
+        const target = bits_function.resultOf(op, sides.a, sides.b) orelse return null;
+        if (op == .left_shift or op == .right_shift) {
+            try self.give(sides.right, integer);
+            return target;
+        }
+        // One of the two has bits, and a text beside it becomes some.
+        if (!isTyped(sides.a)) try self.give(sides.left, withoutLength(sides.b));
+        if (!isTyped(sides.b)) try self.give(sides.right, withoutLength(sides.a));
+        return target;
+    }
+
     /// The type of an operator with a type of an extension at one side. Null for a comparison of
     /// two that can be compared, and for other types.
     fn extendedSignType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
+        if (try self.bitsType(op, sides)) |target| return target;
         const is_own = hstore_function.isOwn(sides.a) or hstore_function.isOwn(sides.b);
         if (!is_own) return self.vectorSignType(op, sides);
         if (op == .@"and" or op == .@"or") return null;
@@ -4451,6 +4475,10 @@ const Typing = struct {
         const sign = network_function.signOf(shift.binary_op.op).?;
         if (try self.rangeSignType(sign, &sides)) |target| return target;
         if (try self.networkType(sign, &sides)) |target| return target;
+        if (try self.bitsType(shift.binary_op.op, &sides)) |target| return target;
+        if (sides.a.column_type == .extended or sides.b.column_type == .extended) {
+            return self.missingOperator(sides.a, sign, sides.b);
+        }
         self.giveParameter(sides.right, integer);
         const target = withoutLimits(self.typeWith(sides.left, sides.a, integer));
         const is_left = shift.binary_op.op == .left_shift;
@@ -5038,6 +5066,9 @@ const Typing = struct {
             return target;
         }
         try self.giveArguments(lower, args, types);
+        if (types.len > 0 and bits_function.isOwn(types[0]) and bits_function.givesBits(lower)) {
+            return bits_function.bit;
+        }
         if (self.source.zone_use) |use| {
             const has_zone = for (types) |own| {
                 if (own.column_type == .timestamptz) break true;

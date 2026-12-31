@@ -170,7 +170,6 @@ const Pages = pages_mod.Pages;
 const SchemaVersion = pages_mod.SchemaVersion;
 const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
-const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
 const statement_shape = @import("statement_shape.zig");
 const StatementKey = @import("../tx/statement_statistics.zig").Key;
@@ -178,7 +177,7 @@ const statistics_function = @import("statistics_function.zig");
 const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
-const IsolationLevel = mvcc_mod.IsolationLevel;
+const IsolationLevel = ast_mod.IsolationLevel;
 const activity = @import("../tx/activity.zig");
 const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const notification_mod = @import("../tx/notification.zig");
@@ -2225,7 +2224,7 @@ pub const Database = struct {
         if (self.current_txn != null) return EngineError.TransactionInProgress;
         self.applySettings();
         const level = characteristics.isolation_level;
-        try self.beginTransaction(if (level) |given| isolationOf(given) else self.isolation);
+        try self.beginTransaction(level orelse self.isolation);
         const txn = &self.current_txn.?;
         if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
         if (characteristics.is_deferrable) |is_deferrable| txn.is_deferrable = is_deferrable;
@@ -2263,7 +2262,7 @@ pub const Database = struct {
         const txn = &self.current_txn.?;
         const allows_writing = characteristics.is_read_only == false and txn.is_read_only;
         const level =
-            if (characteristics.isolation_level) |own| isolationOf(own) else txn.isolation;
+            characteristics.isolation_level orelse txn.isolation;
         const is_nested = txn.savepoints.items.len > 0;
         const late: ?[]const u8 = if (!txn.has_read and !is_nested)
             null
@@ -2300,15 +2299,7 @@ pub const Database = struct {
         if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
     }
 
-    fn isolationOf(level: ast_mod.IsolationLevel) IsolationLevel {
-        return switch (level) {
-            .read_committed => .read_committed,
-            .repeatable_read => .repeatable_read,
-            .serializable => .serializable,
-        };
-    }
-
-    fn isolationName(level: ast_mod.IsolationLevel) []const u8 {
+    fn isolationName(level: IsolationLevel) []const u8 {
         return switch (level) {
             .read_committed => "read committed",
             .repeatable_read => "repeatable read",
@@ -2707,7 +2698,7 @@ pub const Database = struct {
         self.is_read_only = self.config.isOn("default_transaction_read_only");
         self.is_deferrable = self.config.isOn("default_transaction_deferrable");
         const level = levelNamed(self.config.get("default_transaction_isolation").?);
-        self.isolation = isolationOf(level.?);
+        self.isolation = level.?;
     }
 
     fn useLockTimeout(self: *Database) void {
@@ -2741,8 +2732,8 @@ pub const Database = struct {
         return .{ .duration = .{ .raw = wait, .clock = .awake } };
     }
 
-    fn levelNamed(name: []const u8) ?ast_mod.IsolationLevel {
-        for (std.enums.values(ast_mod.IsolationLevel)) |level| {
+    fn levelNamed(name: []const u8) ?IsolationLevel {
+        for (std.enums.values(IsolationLevel)) |level| {
             if (std.mem.eql(u8, isolationName(level), name)) return level;
         }
         return null;
@@ -22445,19 +22436,24 @@ test "JSON type: CAST from various types" {
     var db = try createTestDb(testing.allocator, path);
     defer cleanupTestDb(&db, path);
 
-    // CAST integer to JSON
-    var r1 = try db.exec("SELECT CAST(42 AS JSON)");
+    // to_json() makes JSON of a number and of a boolean; a cast does not, as in PostgreSQL.
+    var r1 = try db.exec("SELECT to_json(42)");
     defer r1.close(testing.allocator);
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqualStrings("42", row1.values[0].json);
 
-    // CAST boolean to JSON
-    var r2 = try db.exec("SELECT CAST(true AS JSON)");
+    var r2 = try db.exec("SELECT to_json(true)");
     defer r2.close(testing.allocator);
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqualStrings("true", row2.values[0].json);
+
+    for ([_][]const u8{ "SELECT CAST(42 AS JSON)", "SELECT CAST(true AS JSON)" }) |text| {
+        var refused = try db.exec(text);
+        defer refused.close(testing.allocator);
+        try testing.expectError(error.TypeError, refused.rows.?.next());
+    }
 
     // CAST NULL to JSON
     var r3 = try db.exec("SELECT CAST(NULL AS JSON)");
@@ -28772,8 +28768,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction"
         (try tree.get(testing.allocator, &key_buf)) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(raw_row_data);
 
-    // Verify the row has an MVCC header by checking if it starts with ROW_VERSION_MVCC (0xAA)
-    try testing.expect(mvcc_mod.isVersionedRow(raw_row_data));
+    try testing.expect(stored_row.hasHeader(raw_row_data));
 
     var commit_r = try db.execSQL("COMMIT");
     defer commit_r.close(testing.allocator);

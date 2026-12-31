@@ -1786,7 +1786,14 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
         .range => try writeUpper(out, target.rangeKind().?.name()),
         .multirange => try writeUpper(out, target.rangeKind().?.multirangeName()),
         .extended => {
-            try writeUpper(out, target.extendedKind().?.name());
+            const kind = target.extendedKind().?;
+            if (kind == .varbit) {
+                try out.writeAll("BIT VARYING");
+            } else if (kind == .bit and modifier.length == 0) {
+                try out.writeAll("\"bit\""); // One without a limit. `BIT` has the length 1.
+            } else {
+                try writeUpper(out, kind.name());
+            }
             if (modifier.length > 0) try out.print("({d})", .{modifier.length});
         },
         // Of a function, or a NULL without a type.
@@ -2067,6 +2074,22 @@ test "a dump makes aggregates again, behind what they call" {
         \\  FINALFUNC_EXTRA, FINALFUNC_MODIFY = shareable);
         \\COMMENT ON AGGREGATE rows_of(*) IS 'counts';
         \\COMMENT ON AGGREGATE s1.pairs(INTEGER) IS 'it''s';
+    );
+}
+
+test "a dump makes strings of bits again" {
+    try expectRoundTrip(
+        \\CREATE DOMAIN nibble AS BIT(4) CHECK (VALUE <> B'0000');
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, one BIT, b BIT(4) DEFAULT B'0101',
+        \\  v BIT VARYING(6) DEFAULT '01', w VARBIT CHECK (w <> B'1'), n nibble, l BIT(2)[],
+        \\  t INTEGER GENERATED ALWAYS AS (b::integer) STORED);
+        \\CREATE INDEX ON a (b, v);
+        \\CREATE INDEX ON a (id) WHERE (b & B'0001') = B'0001';
+        \\CREATE VIEW ones AS SELECT id, ~b AS other, w || '1'::bit(1) AS more
+        \\  FROM a WHERE one = '1';
+        \\CREATE FUNCTION mask(b BIT, n INTEGER) RETURNS BIT LANGUAGE sql AS 'SELECT b << n';
+        \\INSERT INTO a VALUES (1, '1', B'1000', '', NULL, '0001', '{01,10}');
+        \\INSERT INTO a (id, w) VALUES (2, B'1010101010101');
     );
 }
 

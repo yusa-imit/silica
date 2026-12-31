@@ -466,7 +466,7 @@ const data_type =
 /// `v` has the number of the type and its limits.
 const character_limits =
     \\character_maximum_length: CASE WHEN v.type IN (1042, 1043) AND v.modifier <> -1
-    \\    THEN v.modifier - 4 END
+    \\    THEN v.modifier - 4 WHEN v.type IN (1560, 1562) AND v.modifier <> -1 THEN v.modifier END
     \\character_octet_length: CASE WHEN v.type NOT IN (25, 1042, 1043) THEN NULL
     \\    WHEN v.modifier = -1 THEN 1073741824 ELSE (v.modifier - 4) * 4 END
     \\

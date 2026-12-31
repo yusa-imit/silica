@@ -78,11 +78,15 @@ pub const Parts = struct {
     values: []const u8,
 };
 
+/// v0.x wrote rows without a header. They begin with the number of values, so one with 170 values
+/// cannot be told apart. No file has any since version 3 of the format.
+pub fn hasHeader(bytes: []const u8) bool {
+    return bytes.len >= values_offset + 2 and bytes[0] == marker;
+}
+
 pub fn split(bytes: []const u8) Parts {
-    // v0.x wrote rows without a header. They begin with the number of values, so one with 170
-    // values cannot be told apart. No file has any since version 3 of the format.
-    const has_header = bytes.len >= values_offset + 2 and bytes[0] == marker;
-    if (!has_header) return .{ .header = .{ .transaction = 0, .command = 0 }, .values = bytes };
+    const none: RowHeader = .{ .transaction = 0, .command = 0 };
+    if (!hasHeader(bytes)) return .{ .header = none, .values = bytes };
     return .{
         .header = .read(bytes[1..values_offset]),
         .values = bytes[values_offset..],

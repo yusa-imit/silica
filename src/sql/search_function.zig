@@ -28,6 +28,8 @@ const Word = search_vector.Word;
 pub const functions = [_]Entry{
     .{ "array_to_tsvector", strict(&.{.texts}, 1, ofArray) },
     .{ "get_current_ts_config", strict(&.{}, 0, currentConfig) },
+    .{ "json_to_tsvector", inConfig(&.{ .json, .jsonb }, 2, partsToVector) },
+    .{ "jsonb_to_tsvector", inConfig(&.{ .jsonb, .jsonb }, 2, partsToVector) },
     .{ "numnode", strict(&.{.search_query}, 1, countNodes) },
     .{ "phraseto_tsquery", inConfig(&.{.text}, 1, toQuery(.phrase)) },
     .{ "plainto_tsquery", inConfig(&.{.text}, 1, toQuery(.plain)) },
@@ -88,7 +90,7 @@ fn inConfig(
         }
 
         fn withName(arena: Allocator, values: []const Value) Error!Value {
-            const config = Config.find(values[0].text) orelse return error.UnknownSearchConfig;
+            const config = Config.find(values[0].text) orelse return unknownConfig(values[0].text);
             return run(arena, config, values[1..]);
         }
 
@@ -99,6 +101,13 @@ fn inConfig(
     var function = strict(arguments, required, calls.withDefault);
     function.others = &calls.others;
     return function;
+}
+
+fn unknownConfig(name: []const u8) Error {
+    const text = "text search configuration \"{s}\" does not exist";
+    const refused = reason.give(error.UnknownSearchConfig, "42704", text, .{name});
+    reason.suggest("There are simple and english.", .{});
+    return refused;
 }
 
 fn currentConfig(_: Allocator, _: []const Value) Error!Value {
@@ -115,24 +124,101 @@ fn vectorOf(arena: Allocator, config: Config, document: Value) Error!Vector {
     var texts: std.ArrayList([]const u8) = .empty;
     switch (document) {
         .text => |text| try texts.append(arena, text),
-        .json, .jsonb => |text| try listStrings(arena, text, &texts),
+        .json, .jsonb => |text| try listTexts(arena, text, .{ .string = true }, &texts),
         else => return error.TypeError,
     }
     return search_words.vectorOf(arena, config, texts.items);
 }
 
-/// Appends the strings that are values in a JSON.
-fn listStrings(arena: Allocator, text: []const u8, texts: *std.ArrayList([]const u8)) Error!void {
+/// Which parts of a JSON a document has the words of.
+const Parts = packed struct {
+    string: bool = false,
+    numeric: bool = false,
+    boolean: bool = false,
+    key: bool = false,
+
+    const all: Parts = .{ .string = true, .numeric = true, .boolean = true, .key = true };
+
+    /// `"all"` or `["string", "key"]`
+    fn read(arena: Allocator, wanted: []const u8) Error!Parts {
+        var parts: Parts = .{};
+        if (json.kindOf(wanted) == .object) {
+            const text = "wrong flag type, only arrays and scalars are allowed";
+            return reason.give(error.InvalidValue, "22023", text, .{});
+        }
+        if (json.kindOf(wanted) != .array) {
+            try parts.add(arena, wanted);
+            return parts;
+        }
+        var items: json.Items = .init(wanted);
+        while (items.next()) |item| try parts.add(arena, item);
+        return parts;
+    }
+
+    fn add(parts: *Parts, arena: Allocator, item: []const u8) Error!void {
+        const names = "Possible values are: \"string\", \"numeric\", \"boolean\", " ++
+            "\"key\", and \"all\".";
+        if (json.kindOf(item) != .string) {
+            const text = "flag array element is not a string";
+            const refused = reason.give(error.InvalidValue, "22023", text, .{});
+            reason.suggest(names, .{});
+            return refused;
+        }
+        const name = try json.stringBytes(arena, item);
+        if (std.ascii.eqlIgnoreCase(name, "all")) {
+            parts.* = .all;
+            return;
+        }
+        inline for (comptime std.meta.fieldNames(Parts)) |own| {
+            if (std.ascii.eqlIgnoreCase(name, own)) {
+                @field(parts, own) = true;
+                return;
+            }
+        }
+        const refused = reason.give(
+            error.InvalidValue,
+            "22023",
+            "wrong flag in flag array: \"{s}\"",
+            .{name},
+        );
+        reason.suggest(names, .{});
+        return refused;
+    }
+};
+
+fn partsToVector(arena: Allocator, config: Config, values: []const Value) Error!Value {
+    const document = switch (values[0]) {
+        .json, .jsonb => |text| text,
+        else => return error.TypeError,
+    };
+    const parts: Parts = try .read(arena, values[1].jsonb);
+    var texts: std.ArrayList([]const u8) = .empty;
+    try listTexts(arena, document, parts, &texts);
+    return ofVector(arena, try search_words.vectorOf(arena, config, texts.items));
+}
+
+/// Appends the values of a JSON, and its keys, that a document has.
+fn listTexts(
+    arena: Allocator,
+    text: []const u8,
+    parts: Parts,
+    texts: *std.ArrayList([]const u8),
+) Error!void {
     switch (json.kindOf(text)) {
-        .null, .number, .boolean => {},
-        .string => try texts.append(arena, try json.stringBytes(arena, text)),
+        .null => {},
+        .number => if (parts.numeric) try texts.append(arena, text),
+        .boolean => if (parts.boolean) try texts.append(arena, text),
+        .string => if (parts.string) try texts.append(arena, try json.stringBytes(arena, text)),
         .array => {
             var items: json.Items = .init(text);
-            while (items.next()) |item| try listStrings(arena, item, texts);
+            while (items.next()) |item| try listTexts(arena, item, parts, texts);
         },
         .object => {
             var members: json.Members = .init(text);
-            while (members.next()) |member| try listStrings(arena, member.value, texts);
+            while (members.next()) |member| {
+                if (parts.key) try texts.append(arena, try json.stringBytes(arena, member.key));
+                try listTexts(arena, member.value, parts, texts);
+            }
         },
     }
 }

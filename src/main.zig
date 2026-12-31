@@ -28,7 +28,8 @@ pub const tidy = @import("tidy.zig");
 
 // Storage modules
 pub const page = @import("storage/page.zig");
-pub const buffer_pool = @import("storage/buffer_pool.zig");
+pub const old_file = @import("storage/old_file.zig");
+pub const old_file_test = @import("storage/old_file_test.zig");
 pub const pages = @import("storage/pages.zig");
 pub const file_info = @import("storage/file_info.zig");
 pub const quorum = @import("storage/quorum.zig");
@@ -38,7 +39,6 @@ pub const btree = @import("storage/btree.zig");
 pub const gin_index = @import("storage/gin_index.zig");
 pub const entry_batch = @import("storage/entry_batch.zig");
 pub const overflow = @import("storage/overflow.zig");
-pub const fsm = @import("storage/fsm.zig");
 pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
@@ -79,6 +79,7 @@ pub const merge = @import("sql/merge.zig");
 pub const network = @import("sql/network.zig");
 pub const network_function = @import("sql/network_function.zig");
 pub const range = @import("sql/range.zig");
+pub const bits = @import("sql/bits.zig");
 pub const extended = @import("sql/extended.zig");
 pub const range_function = @import("sql/range_function.zig");
 pub const notice = @import("sql/notice.zig");
@@ -277,17 +278,13 @@ pub const arithmetic_test = @import("sql/arithmetic_test.zig");
 pub const numeric_test = @import("sql/numeric_test.zig");
 
 // Transaction modules
-pub const wal = @import("tx/wal.zig");
-pub const wal_fuzz = @import("tx/wal_fuzz.zig");
 pub const crash_test = @import("tx/crash_test.zig");
 pub const disk_fault_test = @import("tx/disk_fault_test.zig");
 pub const power_cut_test = @import("tx/power_cut_test.zig");
-pub const mvcc = @import("tx/mvcc.zig");
 pub const activity = @import("tx/activity.zig");
 pub const statement_statistics = @import("tx/statement_statistics.zig");
 pub const advisory_lock = @import("tx/advisory_lock.zig");
 pub const notification = @import("tx/notification.zig");
-pub const vacuum = @import("tx/vacuum.zig");
 pub const jepsen_test = @import("tx/jepsen_test.zig");
 
 // Configuration modules

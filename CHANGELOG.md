@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CREATE EXTENSION hstore`**: the type `HSTORE` for keys with values in one column, with its operators and functions,
   `h['key']` to read and to write a value, casts to JSON, the binary format, and GIN indexes for `@>`, `?`, `?&` and
   `?|`. See [hstore](docs/SQL_REFERENCE.md#hstore).
+- **The types `BIT(n)` and `BIT VARYING(n)`**, with `B'101'`, their operators and functions, `bit_and` and its like, the
+  binary format, and casts from and to whole numbers. Schemas use them for flags, and
+  `('x' || substr(id::text, 1, 8))::bit(32)::bigint` to read a number out of a UUID. See
+  [Bit Strings](docs/SQL_REFERENCE.md#bit-strings).
+- `VARCHAR(5) 'text'`, `BIT(3) '101'` and so on, a type with a length before a text.
+- `jsonb_to_tsvector` and `json_to_tsvector`, for a document of the words in some parts of a JSON.
+- `variable := value AS name` in PL/pgSQL, where the name means nothing. `pg_dump` files of real programs have it.
 - **`CREATE EXTENSION vector`**: the types `VECTOR` and `HALFVEC` of pgvector 0.8 for embeddings, with `<->`, `<=>`,
   `<#>`, `<+>`, their functions, `+`, `-`, `*`, `||`, `sum`, `avg` and the binary format, so that
   `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` and `ivfflat` are
@@ -485,6 +492,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **A number or a BOOLEAN becomes a JSON only by `to_json` or `to_jsonb`**, as in PostgreSQL: `1::json` is the error
+  "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
 - Indexes whose names differ in case only, such as `"Ix"` and `ix`, are two indexes, as in PostgreSQL. The second one
   could not be made, and `DROP INDEX "IX"` dropped `"Ix"`.
 - **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
@@ -839,6 +848,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database, but it took memory for each row. `pg_locks` had these rows with the type `tuple`, which it has no more:
   PostgreSQL does not show them either.
 - `LIKE '%text%'` takes half the time.
+- The library no longer has the modules `wal`, `wal_fuzz`, `mvcc`, `vacuum`, `lock`, `buffer_pool` and `fsm`, the storage
+  of Silica 1. strata has had its place since 2.0. A file of Silica 1 is still read, by 300 lines that do only that.
+  Silica does not depend on zuda any more.
 - The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
 - The server keeps up to 64 MB of the memory that a statement has given back, for the next one.
 - **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of
