@@ -308,6 +308,10 @@ test "aggregates that a user makes" {
     try expectAnswers("own_aggregate_use");
 }
 
+test "functions with the names that MATCH_RECOGNIZE took for itself" {
+    try expectAnswers("names_of_patterns");
+}
+
 test "the functions behind the operators" {
     try expectAnswers("operator_function");
 }

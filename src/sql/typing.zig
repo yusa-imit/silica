@@ -1404,7 +1404,6 @@ const Shared = struct {
         const alias = switch (from.*) {
             .table_name => |table| table.alias orelse table.name,
             .table_function => |function| function.alias orelse function.name,
-            .match_recognize => |match| match.alias orelse return copy,
             inline .subquery, .values_table => |query| query.alias,
             .joined => return copy,
         };
@@ -2480,13 +2479,6 @@ const Typing = struct {
                 values.column_names,
                 scope,
             ),
-            .match_recognize => |match| {
-                const source: Scope = .{
-                    .columns = try self.fromColumns(match.source, scope, query_outer),
-                };
-                if (self.source.reads) |reads| try reads.noteAll(source.columns);
-                return self.plannedColumns(ref, &source);
-            },
             .joined => |joined| return self.joinedColumns(joined, scope, query_outer),
         }
     }
@@ -2611,31 +2603,6 @@ const Typing = struct {
         const names = try arena.alloc([]const u8, view.column_names.len);
         for (names, view.column_names) |*to, from| to.* = try arena.dupe(u8, from);
         return try self.withTable(try inside.query(&select, &.{}), name, names);
-    }
-
-    /// The columns that the planner gives a table, with the types of the ones that `source` has.
-    fn plannedColumns(
-        self: *Typing,
-        ref: *const ast.TableRef,
-        source: *const Scope,
-    ) Error![]const Column {
-        const arena = self.arena.allocator();
-        var table_planner: planner.Planner = .init(self.arena, self.source.schema);
-        const node = table_planner.planTableRef(ref) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return &.{},
-        };
-        const planned = try planner.planColumns(arena, node);
-        const columns = try arena.alloc(Column, planned.len);
-        for (columns, planned) |*to, column| {
-            const own = plain(column.col_type.toColumnType());
-            to.* = .{
-                .table = column.table,
-                .name = try arena.dupe(u8, column.column),
-                .type = if (isTyped(own)) own else source.find(.{ .name = column.column }),
-            };
-        }
-        return columns;
     }
 
     fn valuesColumns(

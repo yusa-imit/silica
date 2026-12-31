@@ -84,14 +84,6 @@ pub const Optimizer = struct {
                 optimized.input = try self.optimizeNode(u.input);
                 return self.createNode(.{ .unfold = optimized });
             },
-            .match_recognize => |mr| {
-                const opt_input = try self.optimizeNode(mr.input);
-                return self.createNode(.{ .match_recognize = .{
-                    .input = opt_input,
-                    .spec = mr.spec,
-                    .alias = mr.alias,
-                } });
-            },
             .subquery_scan => |s| {
                 var optimized = s;
                 optimized.input = try self.optimizeNode(s.input);
