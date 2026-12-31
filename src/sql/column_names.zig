@@ -100,7 +100,8 @@ pub fn withoutTable(gpa: Allocator, sql: []const u8, table: []const u8) Allocato
             std.ascii.eqlIgnoreCase(lexeme, table);
         if (start == null) start = token.start;
         if (!is_table) continue;
-        try text.appendSlice(gpa, sql[written..start.?]);
+        // In `t.t.a`, the first one is gone already.
+        if (written <= start.?) try text.appendSlice(gpa, sql[written..start.?]);
         written = next.start + next.len;
     }
     try text.appendSlice(gpa, sql[written..]);
@@ -117,6 +118,7 @@ test withoutTable {
         .{ "\"T\".a = u.t", "\"T\".a = u.t" },
         .{ "a + tt.b", "a + tt.b" },
         .{ "1.5 > t.a", "1.5 > a" },
+        .{ "b + t.t.a", "b + a" },
     }) |case| {
         const sql, const expected = case;
         try std.testing.expectEqualStrings(expected, try withoutTable(arena.allocator(), sql, "t"));

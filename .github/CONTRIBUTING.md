@@ -404,17 +404,19 @@ std.log.debug("Page {d} pin_count: {d}", .{page_num, page.pin_count});
 
 ### Performance Profiling
 
-Use the benchmark suite:
+The numbers mean something only with `-Doptimize=ReleaseSafe` or `ReleaseFast`, before and after a change on
+the same machine:
 
 ```bash
-# Run simple benchmark
-zig build bench
+# Single operations: INSERT with commits of several sizes, a row by its key, a whole table
+zig build bench -Doptimize=ReleaseSafe
 
-# Run TPC-C (OLTP)
-zig build tpcc
+# Orders, payments and deliveries, after TPC-C, for 10 seconds and with 1 warehouse.
+# At the end, it checks that the sums and numbers of all tables fit together.
+zig build tpcc -Doptimize=ReleaseSafe -- 10 1
 
-# Run TPC-H (OLAP)
-zig build tpch
+# 22 questions about sales, after TPC-H
+zig build tpch -Doptimize=ReleaseSafe
 ```
 
 ### CI/CD

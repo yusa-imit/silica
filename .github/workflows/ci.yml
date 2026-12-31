@@ -62,9 +62,9 @@ jobs:
       - name: Cut the power of the example shop
         run: timeout 600 zig build simulate -- --seeds 100 --first ${{ github.run_number }}000
 
-      - name: Run Benchmarks
-        run: zig build bench
-        continue-on-error: true  # Don't fail CI on benchmark failures
+      # It checks its tables at the end. Its times mean nothing here.
+      - name: Run orders and payments for a few seconds
+        run: timeout 600 zig build tpcc -- 5
 
   compare-with-postgres:
     name: Compare with PostgreSQL
