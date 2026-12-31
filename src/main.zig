@@ -230,6 +230,7 @@ pub const list_search_test = @import("sql/list_search_test.zig");
 pub const json_path_test = @import("sql/json_path_test.zig");
 pub const index_join = @import("sql/index_join.zig");
 pub const needed_columns = @import("sql/needed_columns.zig");
+pub const quick_condition = @import("sql/quick_condition.zig");
 pub const query_once = @import("sql/query_once.zig");
 pub const row_names = @import("sql/row_names.zig");
 pub const query_once_test = @import("sql/query_once_test.zig");
