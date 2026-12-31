@@ -797,6 +797,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without an index two thirds.
 - `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
   begins with `user_id`. It read and sorted the whole table.
+- `SELECT ... FOR UPDATE` keeps no list of the rows that it has read. Nothing needed it, because the lock is on the whole
+  database, but it took memory for each row. `pg_locks` had these rows with the type `tuple`, which it has no more:
+  PostgreSQL does not show them either.
 - `LIKE '%text%'` takes half the time.
 - The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
 - The server keeps up to 64 MB of the memory that a statement has given back, for the next one.

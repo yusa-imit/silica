@@ -4174,7 +4174,7 @@ sees its own changes there.
 | `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-and-cluster) has found out. The columns that count reads and writes are NULL |
-| `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
+| `pg_locks` | The [advisory locks](#advisory-locks) of all sessions |
 
 Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its
 name, so it is another one after a RENAME. The built-in functions have the numbers of PostgreSQL in `pg_proc`, a line
