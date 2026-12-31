@@ -412,7 +412,9 @@ pub fn shareTypes(
     known: Known,
     needs_types: bool,
 ) Error!ast.Stmt {
-    if (!needs_types and !rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
+    const is_open_call = stmt == .call and stmt.call.overload == .open;
+    const has_places = is_open_call or rewrite.any(SharedPlaces{}, ast.Stmt, stmt);
+    if (!needs_types and !has_places) return stmt;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -424,7 +426,9 @@ pub fn shareTypes(
         .shown = known.shown,
     };
     const columns = try typing.statement(stmt);
-    const typed = try rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
+    var typed = try rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
+    // The values of the parameters no longer tell their types when the statement runs.
+    if (shared.procedure) |name| typed.call.overload = .{ .one = name };
     if (known.shown == .none or typed != .select or !hasNamedNumbers(columns)) return typed;
     return .{ .select = try shared.withNames(&typed.select, columns.?, known.shown) };
 }
@@ -910,6 +914,8 @@ const Shared = struct {
     binary_json: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The names in the catalog of the functions that calls with more than one choice mean.
     chosen: std.AutoHashMapUnmanaged(*const anyopaque, []const u8) = .empty,
+    /// The one of the procedure that a CALL means.
+    procedure: ?[]const u8 = null,
     /// Such calls in FROM, with the function and its columns.
     settled: std.AutoHashMapUnmanaged(*const ast.TableRef, CallInFrom) = .empty,
     /// The calls of functions of extensions.
@@ -1789,6 +1795,9 @@ const Typing = struct {
         const types = try self.typesOf(call.args, &self.outer);
         const own = self.source.catalog;
         const procedure = try self.functionFor(call, &.ofStatement(call), types) orelse return null;
+        if (self.shared) |shared| if (call.overload == .open) {
+            shared.procedure = procedure.name;
+        };
         const parameters = procedure.arguments();
         const count = @min(call.args.len, parameters.len);
         for (call.args[0..count], parameters[0..count]) |arg, *parameter| {

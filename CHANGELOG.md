@@ -499,6 +499,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
 - Indexes whose names differ in case only, such as `"Ix"` and `ix`, are two indexes, as in PostgreSQL. The second one
   could not be made, and `DROP INDEX "IX"` dropped `"Ix"`.
+- **`CALL p($1)` with several procedures `p` runs the one for the type of the parameter.** The value alone decided, so a
+  NULL or a text ran another procedure than a driver was told of before, or was the error "is not unique".
 - **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
   them are mistakes, and the others are rare:
   - `WHERE id IN ()`, which is a syntax error now, as in PostgreSQL.
