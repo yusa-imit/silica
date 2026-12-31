@@ -47,7 +47,6 @@ pub fn execute(
     arena: *ast.AstArena,
     stmt: *const ast.Stmt,
 ) EngineError!engine.QueryResult {
-    try db.checkWriteAllowed();
     switch (stmt.*) {
         .create_function => |*create| {
             try createFunction(db, arena, create);

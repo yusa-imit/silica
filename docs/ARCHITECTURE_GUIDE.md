@@ -277,8 +277,6 @@ other, and a part of each snapshot.
 and compares what they were told with what is there. One of the tests runs a server on a model of a disk
 that forgets what was not synced.
 
-The code in `src/replication` is older, and nothing uses it.
-
 ---
 
 ## Tests

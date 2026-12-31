@@ -815,6 +815,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
   and no more than one copy of it. A join of 200,000 rows with 20,000 takes a third of the time, `ORDER BY ... LIMIT`
   without an index two thirds.
+- The library no longer has the modules `replication_*` and `OpenOptions.standby_mode`. They were an older replication
+  that no program could start, and [three servers](docs/THREE_SERVERS.md) are in its place. A program that only wants
+  to read says `SET default_transaction_read_only = on`.
 - `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
   begins with `user_id`. It read and sorted the whole table.
 - `MATCH_RECOGNIZE` is a syntax error, as in PostgreSQL. Nothing described it, and its code had a sort and an evaluation

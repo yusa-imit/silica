@@ -291,21 +291,6 @@ pub const jepsen_test = @import("tx/jepsen_test.zig");
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
 
-// Replication modules
-pub const replication_protocol = @import("replication/protocol.zig");
-pub const replication_slot = @import("replication/slot.zig");
-pub const replication_sender = @import("replication/sender.zig");
-pub const replication_receiver = @import("replication/receiver.zig");
-pub const replication_standby = @import("replication/standby.zig");
-pub const replication_sync = @import("replication/sync.zig");
-pub const replication_promotion = @import("replication/promotion.zig");
-pub const replication_cascade = @import("replication/cascade.zig");
-pub const replication_backup = @import("replication/backup.zig");
-pub const replication_monitor = @import("replication/monitor.zig");
-pub const replication_switchover = @import("replication/switchover.zig");
-pub const replication_transport = @import("replication/transport.zig");
-pub const replication_integration_test = @import("replication/integration_test.zig");
-
 // The modules of the server are not here, because they import this one as "silica". Their tests are
 // in the run of `src/server/query_test.zig`.
 
