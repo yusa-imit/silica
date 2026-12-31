@@ -139,7 +139,15 @@ test split {
 
 /// What a name in a statement is for. A call can also be one of a function of the system, but what
 /// else names a function means one of a user.
-pub const Kind = enum { relation, index, type, function, routine };
+pub const Kind = enum {
+    relation,
+    index,
+    type,
+    function,
+    routine,
+    /// A function that a trigger calls.
+    trigger,
+};
 
 /// The name in the catalog of what a statement names without a schema.
 pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const u8 {
@@ -151,7 +159,7 @@ pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const 
     const is_of_system = switch (kind) {
         .relation => system_catalog.has(name),
         .function => own_function.isBuiltin(name),
-        .index, .type, .routine => false,
+        .index, .type, .routine, .trigger => false,
     };
     if (is_of_system) return name;
     var schemas = parser.path.reader(catalog, kind);
@@ -260,6 +268,10 @@ fn isUsed(catalog: *Catalog, kind: Kind, full: []const u8) Parser.Error!bool {
         else |err|
             err,
         .routine => catalog.functionExists(full),
+        .trigger => if (extension.hasTrigger(catalog, full)) |is_there|
+            if (is_there) true else catalog.functionExists(full)
+        else |err|
+            err,
     } catch |err| parserError(err);
 }
 
@@ -321,7 +333,7 @@ pub const Path = struct {
     fn reader(self: *const Path, catalog: *Catalog, kind: Kind) Reader {
         const own_temporary = switch (kind) {
             // Nobody should get another function than they mean because of these.
-            .function, .routine => null,
+            .function, .routine, .trigger => null,
             .relation, .index, .type => temporary.schemaOf(catalog, self),
         };
         return .{

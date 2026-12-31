@@ -259,7 +259,18 @@ pub fn build(b: *std.Build) void {
     const clients_test_step = b.step("test-clients", "Use the server through libpq and psql");
     clients_test_step.dependOn(&run_clients.step);
 
-    addFuzz(b, mod, engine_rss);
+    const server_mod = b.createModule(.{
+        .root_source_file = b.path("src/server/connection.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "silica", .module = mod },
+            .{ .name = "strata", .module = strata_dep.module("strata") },
+            .{ .name = "synod", .module = synod_dep.module("synod") },
+            .{ .name = "synod_strata", .module = synod_strata_mod },
+        },
+    });
+    addFuzz(b, mod, server_mod, engine_rss);
 
     // Three servers of a group, which are killed, frozen, cut off and without power.
     const group_failures = b.addExecutable(.{
@@ -462,7 +473,12 @@ fn addSimulation(b: *std.Build, silica: *std.Build.Module, examples_step: *std.B
 }
 
 /// Statements that are made by chance of those of the answer files.
-fn addFuzz(b: *std.Build, silica: *std.Build.Module, max_rss: usize) void {
+fn addFuzz(
+    b: *std.Build,
+    silica: *std.Build.Module,
+    server: *std.Build.Module,
+    max_rss: usize,
+) void {
     const run = b.addRunArtifact(b.addExecutable(.{
         .max_rss = max_rss,
         .name = "fuzz",
@@ -470,7 +486,10 @@ fn addFuzz(b: *std.Build, silica: *std.Build.Module, max_rss: usize) void {
             .root_source_file = b.path("tests/fuzz/main.zig"),
             .target = silica.resolved_target,
             .optimize = silica.optimize,
-            .imports = &.{.{ .name = "silica", .module = silica }},
+            .imports = &.{
+                .{ .name = "silica", .module = silica },
+                .{ .name = "server", .module = server },
+            },
         }),
     }));
     run.addDirectoryArg(b.path("src/sql/testdata"));

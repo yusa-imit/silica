@@ -3238,6 +3238,32 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
   they name, and the function of a trigger, can be dropped only with `CASCADE`, which drops the trigger too. The names
   in a function do not follow, nor those in the statements behind `AS`, whose columns cannot get another name.
 
+#### Triggers without a function of your own
+
+Some functions for triggers are there already:
+
+| Function | The row gets |
+|---|---|
+| `tsvector_update_trigger(words, config, text, ...)` | The words of the text columns in the column `words` |
+| `tsvector_update_trigger_column(words, column, text, ...)` | The same, with the configuration that a column names |
+| `moddatetime(column)` | The time of the change in a TIMESTAMP or TIMESTAMPTZ, with `CREATE EXTENSION moddatetime` |
+| `suppress_redundant_updates_trigger()` | Nothing: an UPDATE leaves a row out if it would not change it |
+
+```sql
+CREATE TABLE articles (id SERIAL PRIMARY KEY, title TEXT, body TEXT, words TSVECTOR);
+
+CREATE TRIGGER article_words
+BEFORE INSERT OR UPDATE ON articles
+FOR EACH ROW
+EXECUTE FUNCTION tsvector_update_trigger(words, 'pg_catalog.english', title, body);
+
+INSERT INTO articles (title, body) VALUES ('Quick foxes', 'They jumped over lazy dogs');
+SELECT title FROM articles WHERE words @@ to_tsquery('fox & jump');
+```
+
+The configuration needs its schema. An UPDATE makes the words again if it sets one of the texts, also to the value that
+it has: `UPDATE articles SET title = title` fills the column of rows from before the trigger.
+
 #### All rows of a statement at once
 
 An `AFTER` trigger can have the rows that the statement has changed as tables. `OLD TABLE` has them as they were, for
@@ -3702,8 +3728,8 @@ DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
 ```
 
 `pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `unaccent`, `btree_gin`,
-`btree_gist`, `hstore`, `pg_stat_statements`, `vector`, and `plpgsql`, which is always there. Any other one is an error
-(`0A000`).
+`btree_gist`, `hstore`, `pg_stat_statements`, `vector`, [`moddatetime`](#triggers-without-a-function-of-your-own), and
+`plpgsql`, which is always there. Any other one is an error (`0A000`).
 `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a column, a default, an index, a view or a
 constraint uses its type or one of its functions or operators, and with CASCADE it drops those too.
 

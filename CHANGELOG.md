@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Trigger functions that you need not write**: `tsvector_update_trigger`, `tsvector_update_trigger_column` and
+  `suppress_redundant_updates_trigger` of PostgreSQL, and the extension `moddatetime`.
 - **`silica.testing.Machine`**, a computer that loses its power, for the tests of your program. The program and its
   database run on it unchanged, and one seed brings back a failure. `examples/shop` is a shop that is tested that way,
   and `zig build simulate` runs it. See [Test Your Program Against Power Cuts](docs/CRASH_TESTS.md).
@@ -490,6 +492,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     beside an aggregate of the user with that name.
   - Wrong arguments: `pg_typeof(a, b)`, `sum(hstore)`, `jsonb_path_query(document, now())`,
     `generate_series(start, stop, step, 3)`, and `to_date` and `to_timestamp` with a text of blanks alone.
+- **Values in the binary format**, which many drivers ask for:
+  - `TSVECTOR` and `TSQUERY` had none, so that a driver such as Npgsql got an error for them. Neither had `"char"`
+    as a parameter, and an empty one came as no byte instead of a zero.
+  - An array of rows came in the binary format of `record[]` under the number of TEXT.
+  - A parameter that the client says is VARCHAR or CHAR gives a column of this type, and no TEXT.
+- **The name of a table or a type inside of an array or a row** was refused, as in `'{users}'::regclass[]`. `COPY` could
+  not read back what it had written for such a column. `SELECT '{1259}'::regclass[]` showed the number and no name.
+- **Texts beside an array of rows**: `items = '{"(1,2)"}'`, `items || '{"(3,4)"}'` and `array_append(items, '(3,4)')`
+  were errors. Arrays of rows of two types can be neither compared nor joined.
+- **`"char"` is a single byte everywhere**, as in PostgreSQL. `'x'::"char" || ARRAY['abc']` and COALESCE, CASE and UNION
+  beside a TEXT kept longer texts under that type, and no driver can read those. They are errors now. The first byte of
+  a longer character is shown as `\355`, `'\101'::"char"` is `A`, and a cast to or from INTEGER takes the number of the
+  byte: `'6'::"char"::int` is 54 and was 6.
 - **A cursor that a driver declared with parameters**, `DECLARE c CURSOR FOR SELECT ... WHERE name = $1`, read their
   values from memory that was free already. Its rows could be wrong ones, or the server ended.
 - **Queries that kept memory until the server ended**: 72 bytes for each one with WHERE and HAVING, and the left side of

@@ -162,9 +162,11 @@ fn refuseLarge(err: cast.Error, value: Value, target: Target) cast.Error {
             reason.explain(format, .{ modifier.precision, modifier.scale, base, power });
             return refused;
         },
-        .text => return reason.give(err, "22001", "value too long for type {f}({d})", .{
-            name, modifier.length,
-        }),
+        .text => {
+            if (target.isCode()) return reason.give(err, "22003", "{f} out of range", .{name});
+            const too_long = "value too long for type {f}({d})";
+            return reason.give(err, "22001", too_long, .{ name, modifier.length });
+        },
         .date, .timestamp, .timestamptz => {
             if (value == .date) {
                 return reason.give(err, "22008", "date out of range for timestamp", .{});

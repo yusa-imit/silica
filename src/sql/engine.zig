@@ -6449,7 +6449,15 @@ pub const Database = struct {
         column: *const catalog_mod.ColumnInfo,
         value: Value,
     ) EngineError!Value {
-        return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |cast_error| {
+        const target: cast.Target = .ofColumn(column);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const given = if (value != .integer and system_function.hasObjects(target))
+            system_function.withNumbers(self, arena.allocator(), value, target) catch |err|
+                return evalError(err)
+        else
+            value;
+        return cast.cast(gpa, given, target, .assignment) catch |cast_error| {
             const err = evalError(cast_error);
             // It says which part of the row is wrong.
             if (value == .record and column.modifier.composite != null) return err;
@@ -6613,28 +6621,33 @@ pub const Database = struct {
         }
         return self.wholeRow(arena, target, given) catch |err| {
             const columns = target.table.columns;
-            for (exprs, targets) |expr, index| self.pointAtValue(err, expr, &columns[index]);
+            for (exprs, targets) |expr, index| {
+                if (self.pointAtValue(err, expr, &columns[index])) break;
+            }
             return err;
         };
     }
 
-    /// Says where the statement has the literal that a column has refused with `err`, if it is
-    /// this one.
+    /// Says where the statement has the literal that a column has refused with `err`. Returns
+    /// whether it is this one.
     fn pointAtValue(
         self: *Database,
         err: EngineError,
         expr: *const ast_mod.Expr,
         column: *const catalog_mod.ColumnInfo,
-    ) void {
+    ) bool {
         const literal = rewrite.bare(expr);
-        if (literal.* != .string_literal) return;
+        if (literal.* != .string_literal) return false;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const value: Value = .{ .text = literal.string_literal };
-        const result = cast.convert(arena.allocator(), value, .ofColumn(column), .assignment);
-        if (result) |_| return else |refused| {
-            if (evalError(refused) == err) self.pointAt(err, literal.string_literal);
-        }
+        const kept = self.detail;
+        const is_same = if (self.valueFor(arena.allocator(), column, value)) |_|
+            false
+        else |refused|
+            refused == err;
+        if (is_same) self.pointAt(err, literal.string_literal) else self.detail = kept;
+        return is_same;
     }
 
     /// A new row of a table, without its generated columns. The columns that are not given get

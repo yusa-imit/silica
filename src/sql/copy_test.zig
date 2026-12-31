@@ -84,6 +84,25 @@ test "COPY FROM reads the names of tables and types into their numbers" {
     });
 }
 
+test "COPY reads back the names inside of arrays and rows" {
+    var session: Session = try .init(&.{
+        "CREATE TYPE pair AS (r REGCLASS, n INTEGER)",
+        "CREATE TABLE t (a REGCLASS[], b pair, c pair[], d REGTYPE[])",
+    });
+    defer session.deinit();
+    const rows = "{t,pg_class}\t(t,1)\t{\"(t,2)\",NULL}\t{integer}\n" ++
+        "{}\t(,)\t\\N\t{{text},{date}}\n";
+    try testing.expectEqual(2, try copyIn(&session, "COPY t FROM STDIN", rows));
+    try expectOut(&session, "COPY t TO STDOUT", rows);
+    const sql = "SELECT a[1] = 't'::regclass, (b).r::oid = 't'::regclass FROM t";
+    try session.expect(sql, "t|t;NULL|NULL");
+    try expectFailure(&session, "COPY t (a) FROM STDIN", "{nothing}\n", .{
+        .sqlstate = "42P01",
+        .message = "relation \"nothing\" does not exist",
+        .context = "COPY t, line 1, column a: \"{nothing}\"",
+    });
+}
+
 test "the options of a CSV" {
     var session = try Session.init(&.{
         "CREATE TABLE t (id INTEGER, name TEXT, note TEXT)",

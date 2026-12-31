@@ -39,6 +39,7 @@ const Network = @import("network.zig").Network;
 const Parser = @import("parser.zig").Parser;
 const partition_condition = @import("partition_condition.zig");
 const partition_system = @import("partition_system.zig");
+const record_mod = @import("record.zig");
 const privilege_function = @import("privilege_function.zig");
 const random_function = @import("random_function.zig");
 const object_names = @import("object_names.zig");
@@ -47,6 +48,7 @@ const Schema = system_catalog.Schema;
 const Relation = system_catalog.Relation;
 const placesAsTexts = @import("hidden_column.zig").placesAsTexts;
 const Snapshot = system_catalog.Snapshot;
+const single_byte = @import("single_byte.zig");
 const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
@@ -422,6 +424,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "regtypein", named(.regtype, true) },
     .{ "regtypeout", nameOf(.regtype) },
     .{ "shobj_description", call(.description, &.{ number_oid, own_name }, 2, plain_text) },
+    .{ "char_number", fixed(single_byte.number, &.{plain_text}, integer) },
     .{ "record_names", stable(object_names.run, &.{ anything, plain_text }, 2, anything) },
     .{ "tidin", fixed(readPlace, &.{anything}, objectTarget(.tid)) },
     .{ "tidout", fixed(placeText, &.{anything}, plain_text) },
@@ -441,26 +444,60 @@ pub fn withNumbers(
     value: Value,
     target: Target,
 ) EvalError!Value {
-    const is_list = target.column_type == .array;
-    if (inputFunction(if (is_list) target.element() else target)) |name| {
-        const names = switch (value) {
-            .text => if (is_list) try cast.cast(arena, value, text_list, .assignment) else value,
-            .array => value,
-            else => return value,
-        };
-        if (is_list != (names == .array)) return value;
+    if (value == .null_value or !hasObjects(target)) return value;
+    if (target.column_type == .array) {
+        const list = if (value == .text)
+            try cast.cast(arena, value, text_list, .assignment)
+        else
+            value;
+        if (list != .array) return value;
+        const own = try arena.alloc(Value, list.array.len);
+        for (own, list.array) |*to, element| {
+            // An array of arrays has the type of its elements only once.
+            const wanted = if (element == .array) target else target.element();
+            to.* = try withNumbers(db, arena, element, wanted);
+        }
+        return .{ .array = own };
+    }
+    if (inputFunction(target)) |name| {
+        if (value != .text) return value;
         const function = find(name).?; // SAFETY: `inputFunction` has its name.
-        return run(db, arena, function, &.{names});
+        return run(db, arena, function, &.{value});
     }
-    const composite = target.modifier.composite orelse return value;
-    if (is_list or value != .record) return value;
-    const record = value.record;
-    if (record.values.len != composite.fields.len) return value;
-    const own = try arena.alloc(Value, record.values.len);
-    for (own, record.values, composite.fields) |*to, from, *field| {
+    const fields = target.modifier.composite.?.fields; // `hasObjects` has found one in them.
+    const given: []const Value = switch (value) {
+        .record => |record| record.values,
+        .text => |text| given: {
+            var texts: std.ArrayList(?[]const u8) = .empty;
+            try record_mod.parse(arena, text, fields.len, &texts);
+            const given = try arena.alloc(Value, fields.len);
+            for (given, texts.items) |*to, field| {
+                to.* = if (field) |own| .{ .text = own } else .null_value;
+            }
+            break :given given;
+        },
+        else => return value,
+    };
+    if (given.len != fields.len) return value;
+    const own = try arena.alloc(Value, given.len);
+    for (own, given, fields) |*to, from, *field| {
         to.* = try withNumbers(db, arena, from, field.type);
+        // The fields of a text have the types of their places.
+        const is_done = value == .record or to.* == .null_value;
+        if (!is_done) to.* = try cast.cast(arena, to.*, field.type, .assignment);
     }
-    return .{ .record = .{ .names = record.names, .values = own } };
+    const names = if (value == .record) value.record.names else "";
+    return .{ .record = .{ .names = names, .values = own } };
+}
+
+/// Whether a value of the type is the number of an object that has a name, or has one in it.
+pub fn hasObjects(target: Target) bool {
+    if (target.column_type == .array) return hasObjects(target.element());
+    if (inputFunction(target) != null) return true;
+    const composite = target.modifier.composite orelse return false;
+    return for (composite.fields) |*field| {
+        if (hasObjects(field.type)) break true;
+    } else false;
 }
 
 pub fn find(name: []const u8) ?*const Function {

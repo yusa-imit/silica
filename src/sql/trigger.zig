@@ -25,6 +25,8 @@ const instead_of = @import("instead_of.zig");
 const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
+const Ready = @import("ready_trigger.zig").Ready;
+const ready_trigger = @import("ready_trigger.zig");
 const record_mod = @import("record.zig");
 const partition_trigger = @import("partition_trigger.zig");
 const relation = @import("relation.zig");
@@ -125,10 +127,13 @@ pub const Trigger = struct {
     action: Action,
     /// Of the call of a function.
     arguments: []const []const u8 = &.{},
+    /// The columns that the UPDATE sets.
+    updated: []const []const u8 = &.{},
 
     const Action = union(enum) {
         statements: []const ast.Stmt,
         function: *const StoredFunction,
+        ready: Ready,
     };
 
     fn fires(
@@ -295,12 +300,13 @@ pub const Triggers = struct {
                     .statements => |sql| .{
                         .statements = try parseBody(db, arena, sql, trigger.transition),
                     },
-                    .function => |*call| .{ .function = try functionOf(db, call.name) },
+                    .function => |*call| try calledBy(db, call.name),
                 },
                 .arguments = switch (trigger.action) {
                     .statements => &.{},
                     .function => |*call| call.arguments,
                 },
+                .updated = events.update orelse &.{},
             });
         }
         const types = if (items.items.len > 0) try typesOf(db, gpa, table, names) else &.{};
@@ -580,15 +586,20 @@ pub const Triggers = struct {
             .statements => |statements| for (statements) |statement| {
                 try inside.run(db, try rewrite.map(gpa, &values, ast.Stmt, statement));
             },
-            .function => |function| {
-                const given = try plpgsql.fire(db, result_arena, function, &.{
+            .function, .ready => {
+                const fired: plpgsql.Event = .{
                     .trigger = trigger,
                     .event = event,
                     .table = self.table,
                     .names = self.names,
                     .types = self.types,
                     .row = row,
-                });
+                };
+                const given = switch (trigger.action) {
+                    .ready => |ready| try ready_trigger.fire(db, result_arena, ready, &fired),
+                    .function => |function| try plpgsql.fire(db, result_arena, function, &fired),
+                    .statements => unreachable, // SAFETY: The case is one of the other two.
+                };
                 return if (given) |own| .{ .values = own } else .left_out;
             },
         }
@@ -679,14 +690,17 @@ fn storageError(err: anyerror) EngineError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
 }
 
-/// The function that a trigger calls.
-fn functionOf(db: *Database, name: []const u8) EngineError!*const StoredFunction {
+/// The function that a trigger calls. One of the user comes first.
+fn calledBy(db: *Database, name: []const u8) EngineError!Trigger.Action {
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
     const functions = overload.all(&db.catalog, arena.allocator(), name) catch |err|
         return storageError(err);
-    return overload.withTypes(functions, &.{}) orelse
-        db.refuse("42883", name, "function {s}() does not exist", .{name});
+    if (overload.withTypes(functions, &.{})) |function| return .{ .function = function };
+    const ready = Ready.find(&db.catalog, name) catch |err| return storageError(err);
+    if (ready) |own| return .{ .ready = own };
+    const asked = schema.asked(name);
+    return db.refuse("42883", asked, "function {s}() does not exist", .{asked});
 }
 
 /// The statements of a body.
@@ -913,8 +927,8 @@ pub fn check(
     const sql = switch (stmt.action) {
         .statements => |sql| sql,
         .function => |*call| {
-            const function = try functionOf(db, call.name);
-            if (function.result.kind == .trigger) return;
+            const called = try calledBy(db, call.name);
+            if (called == .ready or called.function.result.kind == .trigger) return;
             const text = "function {s} must return type trigger";
             return db.refuse("42P17", call.name, text, .{call.name});
         },

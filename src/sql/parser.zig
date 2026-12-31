@@ -6395,7 +6395,7 @@ pub const Parser = struct {
         if (!self.match(.kw_function) and !self.matchWord("procedure")) {
             return self.failWith("expected FUNCTION or PROCEDURE");
         }
-        const name = try self.expectName(.routine);
+        const name = try self.expectName(.trigger);
         _ = try self.expect(.left_paren);
         var arguments: std.ArrayList([]const u8) = .empty;
         while (!self.check(.right_paren)) {

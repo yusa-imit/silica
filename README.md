@@ -221,7 +221,7 @@ to look at, under 2.0.0.
 | `zig build test-sqllogictest` | Runs files of SQLite's collection of queries. Syntax that Silica does not have counts as refused, not as wrong |
 | `zig build test-sqlite` | Compares random sessions with SQLite, with reopened files between them |
 | `zig build test-clients` | Uses the server through psql and libpq, also with many clients that move money at the same time |
-| `zig build test-fuzz` | Runs statements that are made by chance, most of them wrong. None may end the process or keep memory |
+| `zig build test-fuzz` | Runs statements and messages that are made by chance, most of them wrong. None may end the process or keep memory |
 | `zig build test-kill` | Kills processes at 200 random moments and compares what is left with SQLite |
 | `zig build test-group` | Kills and freezes one of three servers, cuts it off and takes its power away, 100 times each, and compares what the clients were told with what is there |
 | `zig build bench` | Measures single operations. `tpcc` and `tpch` are small versions of these benchmarks |

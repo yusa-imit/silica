@@ -16,7 +16,7 @@ const Vector = search_vector.Vector;
 const Weight = search_vector.Weight;
 
 /// So many `!` and `(` can be around a word.
-const depth_max = 200;
+pub const depth_max = 200;
 
 /// The largest distance between two words.
 pub const distance_max = 16_384;

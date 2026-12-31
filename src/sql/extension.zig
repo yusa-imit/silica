@@ -45,6 +45,8 @@ pub const Extension = struct {
     /// Whether each database has it from the start.
     is_given: bool = false,
     functions: []const Entry = &.{},
+    /// The names of those that only a trigger can call. They are in `ready_trigger.zig`.
+    triggers: []const []const u8 = &.{},
     row_functions: []const RowFunction = &.{},
     views: []const View = &.{},
     types: []const Type = &.{},
@@ -102,6 +104,12 @@ pub const all = [_]Extension{
         .functions = &hstore.functions,
         .row_functions = &hstore.row_functions,
         .types = &.{.of(.hstore)},
+    },
+    .{
+        .name = "moddatetime",
+        .version = "1.0",
+        .description = "functions for tracking last modification time",
+        .triggers = &.{"moddatetime"},
     },
     .{
         .name = "pgcrypto",
@@ -313,6 +321,19 @@ pub fn functionNamed(full: []const u8) ?*const Function {
 /// Whether the database has an extension with this function.
 pub fn hasFunction(catalog: *Catalog, full: []const u8) !bool {
     return try findFunction(catalog, full) != null or try findRowFunction(catalog, full) != null;
+}
+
+/// Whether the database has an extension with this function for triggers.
+pub fn hasTrigger(catalog: *Catalog, full: []const u8) !bool {
+    const name = schema.split(full);
+    for (&all) |*extension| for (extension.triggers) |own| {
+        if (!std.mem.eql(u8, own, name.own)) continue;
+        const gpa = catalog.allocator;
+        const entry = try catalog.getEntry(gpa, .extension, extension.name) orelse return false;
+        defer gpa.free(entry);
+        return name.isIn(schemaIn(entry));
+    };
+    return false;
 }
 
 fn findRowFunction(catalog: *Catalog, full: []const u8) !?*const RowFunction {
@@ -546,6 +567,14 @@ fn checkNames(
         const why = "function \"{s}\" already exists with same argument types";
         return db.refuse("42723", function.name, why, .{function.name});
     }
+    for (extension.triggers) |function| {
+        const name = try schema.join(arena, wanted, function);
+        const has_own = db.catalog.functionExists(name) catch |err|
+            return Database.catalogError(err);
+        if (!has_own) continue;
+        const why = "function \"{s}\" already exists with same argument types";
+        return db.refuse("42723", function, why, .{function});
+    }
     for (extension.types) |*own| {
         const name = try schema.join(arena, wanted, own.name);
         if (!try enum_type.exists(db, name)) continue;
@@ -561,8 +590,9 @@ fn create(
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
-        const others = "Silica has btree_gin, btree_gist, citext, hstore, pg_stat_statements, " ++
-            "pg_trgm, pgcrypto, unaccent, uuid-ossp and vector, and PL/pgSQL without one.";
+        const others = "Silica has btree_gin, btree_gist, citext, hstore, moddatetime, " ++
+            "pg_stat_statements, pg_trgm, pgcrypto, unaccent, uuid-ossp and vector, and " ++
+            "PL/pgSQL without one.";
         db.detail.explain(others, .{});
         return err;
     };
@@ -664,6 +694,18 @@ fn addDependents(
         try others.addCallsOf(function.own, function.sign);
     }
     for (extension.types) |*own| try others.addOfType(own.name);
+    if (extension.triggers.len == 0) return;
+    const triggers = others.db.catalog.listTriggers(gpa) catch |err|
+        return Database.catalogError(err);
+    for (triggers) |trigger| {
+        if (trigger.action != .function) continue;
+        for (extension.triggers) |function| {
+            const name = try schema.join(gpa, own_schema, function);
+            if (!std.mem.eql(u8, trigger.action.function.name, name)) continue;
+            const sign = try std.fmt.allocPrint(gpa, "{s}()", .{function});
+            try others.addText(.{ .trigger = trigger }, sign);
+        }
+    }
 }
 
 pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {

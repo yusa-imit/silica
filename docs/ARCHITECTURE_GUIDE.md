@@ -285,9 +285,11 @@ The code in `src/replication` is older, and nothing uses it.
   each statement, written by `tests/postgres/answers.py`. `zig build test-postgres` makes random tables and statements
   and compares both databases. `zig build test-clients` runs psql, `pg_dump` and drivers for Python against the
   server.
-- **Statements are wrong.** `zig build test-fuzz` changes the statements of these files by chance and runs them. No
-  statement may end the process or keep memory, and a client gets as many columns as it was told. A seed gives the same
-  statements again: `zig build test-fuzz -- --seed 17 --print`.
+- **Statements are wrong.** `zig build test-fuzz` changes the statements of these files by chance and runs them, half
+  of them through the messages of the server. No statement may end the process or keep memory, and a client gets as
+  many columns as it was told. A value that comes in the binary format has to be the same value when it goes back, and
+  so has a table that goes through COPY. A seed gives the same statements again:
+  `zig build test-fuzz -- --seed 17 --print`.
 - **The disk fails.** `src/tx/power_cut_test.zig` opens the files that a power cut can leave at every moment of a
   commit, and `src/tx/disk_fault_test.zig` lets every write and every sync fail. `zig build test-kill` kills processes.
 - **Three servers** lose their leader, their network and their disk in `zig build test-group`, while clients count.
