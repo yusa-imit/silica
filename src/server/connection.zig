@@ -28,61 +28,14 @@ const raft_statement = @import("raft_statement.zig");
 const value_format = @import("value.zig");
 const Format = value_format.Format;
 const copy_stream = @import("copy_stream.zig");
+const statement_mod = @import("statement.zig");
 const wire = @import("wire.zig");
 
-const Footprint = silica.catalog.Footprint;
+const Basis = statement_mod.Basis;
+const Statement = statement_mod.Statement;
 const interrupt = silica.interrupt;
 
 const log = std.log.scoped(.connection);
-
-/// What Parse has made of a text.
-const Statement = struct {
-    /// Owns everything else.
-    arena: AstArena,
-    query: []const u8 = "",
-    /// Whether the text has no statement at all, which the protocol allows.
-    is_empty: bool = false,
-    parameter_oids: []const i32 = &.{},
-    /// Null if the statement gives no rows.
-    columns: ?[]const Column = null,
-    basis: ?*Basis = null,
-
-    fn deinit(self: *Statement) void {
-        if (self.basis) |basis| basis.release();
-        self.arena.deinit();
-    }
-};
-
-/// What the columns of a statement rest on, and its plan. The statement and its portals share it.
-const Basis = struct {
-    gpa: Allocator,
-    user_count: u32 = 1,
-    /// Owns the footprint.
-    arena: std.heap.ArenaAllocator,
-    footprint: Footprint,
-    /// Of the last portal with parameters.
-    prepared: ?silica.engine.PreparedStatement = null,
-
-    fn create(gpa: Allocator) error{OutOfMemory}!*Basis {
-        const self = try gpa.create(Basis);
-        self.* = .{ .gpa = gpa, .arena = .init(gpa), .footprint = undefined };
-        self.footprint = .{ .arena = self.arena.allocator() };
-        return self;
-    }
-
-    fn share(self: *Basis) *Basis {
-        self.user_count += 1;
-        return self;
-    }
-
-    fn release(self: *Basis) void {
-        self.user_count -= 1;
-        if (self.user_count > 0) return;
-        if (self.prepared) |*prepared| prepared.close();
-        self.arena.deinit();
-        self.gpa.destroy(self);
-    }
-};
 
 /// What Bind has made of a statement. It does not need the statement any more.
 const Portal = struct {
@@ -350,6 +303,8 @@ pub const Connection = struct {
     /// Where the statement that is running begins in the message of a simple query.
     statement_start: usize = 0,
     statements: std.StringHashMapUnmanaged(Statement) = .empty,
+    /// Those without a name that another one has replaced.
+    recent: statement_mod.Recent = .{},
     portals: std.StringHashMapUnmanaged(Portal) = .empty,
     /// Set from the answer to a COPY ... FROM STDIN up to the end of its data.
     copying: ?*Copying = null,
@@ -379,6 +334,7 @@ pub const Connection = struct {
         self.portals.deinit(self.allocator);
         self.closeAll(&self.statements);
         self.statements.deinit(self.allocator);
+        self.recent.deinit(self.allocator);
         self.session.deinit();
     }
 
@@ -822,6 +778,7 @@ pub const Connection = struct {
         self.endAborted(command);
         try self.noteImplicitEnd();
         if (command == .deallocate or command == .discard) try self.dropForgotten();
+        if (command == .discard) self.recent.clear();
 
         var row_count: u64 = 0;
         try self.writeNotices(writer); // The description of the rows would forget them.
@@ -1011,27 +968,50 @@ pub const Connection = struct {
     fn parse(self: *Connection, message: *const wire.Parse) !void {
         const name = message.statement_name;
         if (self.db.named.get(name) != null) return silica.named_statement.exists(self.db, name);
-        self.close(&self.statements, name);
-
-        var statement: Statement = .{ .arena = .init(self.allocator) };
+        if (name.len > 0) self.close(&self.statements, name) else self.replaceUnnamed();
+        var statement = try self.statementOf(message);
         errdefer statement.deinit();
-        const arena = statement.arena.allocator();
-        statement.query = try arena.dupe(u8, message.query);
-        var statements: StatementIterator = .init(statement.query);
-        statement.is_empty = (statements.next() orelse statements.last()) == null;
-        const command: Command = .of(message.query);
-        if (!statement.is_empty) try self.checkAborted(command);
-        if (command == .raft) {
-            statement.columns = (try raft_statement.Statement.parse(statement.query)).columnsOf();
-        } else if (!statement.is_empty) {
-            try self.readStatement(&statement, message.param_types);
-        }
-
         const own_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(own_name);
         if (name.len > 0) try self.shareName(name, &statement);
         errdefer _ = self.db.named.remove(self.db.allocator, name);
         try self.statements.put(self.allocator, own_name, statement);
+    }
+
+    fn replaceUnnamed(self: *Connection) void {
+        const unnamed = self.statements.fetchRemove("") orelse return;
+        self.allocator.free(unnamed.key);
+        self.recent.keep(self.allocator, unnamed.value);
+    }
+
+    fn statementOf(self: *Connection, message: *const wire.Parse) !Statement {
+        if (message.statement_name.len == 0 and !self.is_aborted) {
+            if (try self.takeRecent(message)) |statement| return statement;
+        }
+        const query = message.query;
+        var statements: StatementIterator = .init(query);
+        const is_empty = (statements.next() orelse statements.last()) == null;
+        const command: Command = .of(query);
+        if (!is_empty) try self.checkAborted(command);
+        var statement: Statement = .{ .arena = .init(self.allocator), .is_empty = is_empty };
+        errdefer statement.deinit();
+        statement.query = try statement.arena.allocator().dupe(u8, query);
+        if (command == .raft) {
+            statement.columns = (try raft_statement.Statement.parse(statement.query)).columnsOf();
+        } else if (!is_empty) {
+            try self.readStatement(&statement, message.param_types);
+        }
+        return statement;
+    }
+
+    /// What an earlier message has made of the same text, if it is still true.
+    fn takeRecent(self: *Connection, message: *const wire.Parse) !?Statement {
+        var statement = self.recent.take(message.query, message.param_types) orelse return null;
+        errdefer statement.deinit();
+        const footprint = &statement.basis.?.footprint; // `Recent` keeps none without a plan.
+        if (try self.db.isUnchanged(statement.query, footprint)) return statement;
+        statement.deinit();
+        return null;
     }
 
     /// Lets EXECUTE and DEALLOCATE find the statement.
@@ -1056,6 +1036,7 @@ pub const Connection = struct {
     /// client knows, and 0 for the others.
     fn readStatement(self: *Connection, statement: *Statement, given_oids: []const i32) !void {
         const arena = statement.arena.allocator();
+        statement.given_oids = try arena.dupe(i32, given_oids);
         const given = try arena.alloc(Target, given_oids.len);
         for (given, given_oids) |*target, given_oid| target.* = value_format.typeOf(given_oid);
 
@@ -1374,6 +1355,7 @@ pub const Connection = struct {
         const has_columns = portal.basis != null and portal.columns != null;
         if (!has_columns and !portal.hasPlan()) return self.db.execSQL(query);
         if (portal.basis) |basis| if (basis.prepared) |*prepared| {
+            defer prepared.unbind();
             try bindAll(prepared, portal.parameters);
             if (try prepared.executeIfCurrent()) |result| return result;
         };
@@ -1387,6 +1369,7 @@ pub const Connection = struct {
         try bindAll(&prepared, portal.parameters);
         const result = try prepared.execute();
         const basis = portal.basis orelse return result;
+        prepared.unbind();
         // The next portal of the statement finds it there.
         if (basis.prepared) |*old| old.close();
         basis.prepared = prepared;

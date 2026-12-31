@@ -2552,6 +2552,11 @@ pub const AstArena = struct {
         _ = self.arena.reset(.retain_capacity);
     }
 
+    /// How many bytes it has.
+    pub fn memory(self: *const AstArena) usize {
+        return self.arena.queryCapacity();
+    }
+
     /// `T.release` is called when nothing here can refer to `thing` any more.
     pub fn borrow(self: *AstArena, comptime T: type, thing: *T) Allocator.Error!void {
         const Release = struct {

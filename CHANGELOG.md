@@ -806,6 +806,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Now one connection reads 14,400 rows per second by their keys instead of 10,000, and 8 connections 81,000 instead of
   53,000. When a table, a function, a role or a setting has changed, the statement is planned again, also one of the
   library, which had to be prepared again by hand.
+- **A statement that a driver sends again keeps its plan too.** Most drivers send the text each time, and the server
+  read and planned it each time. Now a connection keeps the last 64 such statements, up to 1 MB of them, and one
+  connection reads 14,800 rows per second by their keys instead of 10,000, and 8 connections 68,800 instead of 40,400.
 - **Conditions are decided faster for tables that a query reads whole.** Each row had silica look for the place of each
   column and compute each constant again. Now both is done once for the query, and columns that it does not name cost
   nothing.
