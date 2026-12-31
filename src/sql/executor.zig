@@ -223,31 +223,31 @@ pub const Value = union(enum) {
                 .integer => |bv| std.math.order(av, bv),
                 .real => |bv| compareReal(@floatFromInt(av), bv),
                 .numeric => |bv| numeric_math.compare(numeric_math.ofInteger(av), bv),
-                else => .lt, // integers < text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .real => |av| switch (b) {
                 .integer => |bv| compareReal(av, @floatFromInt(bv)),
                 .real => |bv| compareReal(av, bv),
                 .numeric => |bv| compareReal(av, numeric_math.toReal(bv)),
-                else => .lt,
+                else => orderOfKinds(a, b),
             },
             .text => |av| switch (b) {
                 // A CITEXT beside a text is compared as one.
                 .text, .citext => |bv| std.mem.order(u8, av, bv),
-                else => .gt, // text > numbers
+                else => orderOfKinds(a, b),
             },
             .citext => |av| switch (b) {
                 .citext => |bv| letters.orderOfSmall(av, bv),
                 .text => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .extended => |av| switch (b) {
                 .extended => |bv| extended.order(av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .blob => |av| switch (b) {
                 .blob => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .boolean => |av| switch (b) {
                 .boolean => |bv| {
@@ -255,54 +255,54 @@ pub const Value = union(enum) {
                     if (!av and bv) return .lt;
                     return .gt;
                 },
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .date => |av| switch (b) {
                 .date => |bv| std.math.order(av, bv),
                 .timestamp => std.math.order(a.localOf(), b.localOf()),
                 .timestamptz => std.math.order(a.instantOf(), b.instantOf()),
-                else => .lt, // dates < time/text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .time => |av| switch (b) {
                 .time => |bv| std.math.order(av, bv),
-                else => .lt, // time < text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .timestamp => |av| switch (b) {
                 .timestamp => |bv| std.math.order(av, bv),
                 .timestamptz => std.math.order(a.instantOf(), b.instantOf()),
                 .date => std.math.order(a.localOf(), b.localOf()),
-                else => .lt, // timestamps < text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .timestamptz => |av| switch (b) {
                 .timestamptz => |bv| std.math.order(av, bv),
                 .date, .timestamp => std.math.order(a.instantOf(), b.instantOf()),
-                else => .lt, // timestamps < text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .interval => |av| switch (b) {
                 .interval => |bv| std.math.order(intervalMicros(av), intervalMicros(bv)),
-                else => .lt, // intervals < text/blob/bool
+                else => orderOfKinds(a, b),
             },
             .numeric => |av| switch (b) {
                 .numeric => |bv| numeric_math.compare(av, bv),
                 .integer => |bv| numeric_math.compare(av, numeric_math.ofInteger(bv)),
                 .real => |bv| compareReal(numeric_math.toReal(av), bv), // As in PostgreSQL.
-                else => .lt,
+                else => orderOfKinds(a, b),
             },
             .uuid => |av| switch (b) {
                 .uuid => |bv| std.mem.order(u8, &av, &bv),
-                else => .lt,
+                else => orderOfKinds(a, b),
             },
             .inet, .cidr => |av| switch (b) {
                 .inet, .cidr => |bv| av.order(bv),
-                else => .lt,
+                else => orderOfKinds(a, b),
             },
             .range => |av| switch (b) {
                 .range => |bv| av.order(bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .multirange => |av| switch (b) {
                 .multirange => |bv| range_mod.orderOf(av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .array => |av| switch (b) {
                 .array => |bv| {
@@ -314,37 +314,69 @@ pub const Value = union(enum) {
                     }
                     return std.math.order(av.len, bv.len);
                 },
-                else => .gt, // arrays > all scalar types
+                else => orderOfKinds(a, b),
             },
             .record => |av| switch (b) {
                 .record => |bv| compare(.{ .array = av.values }, .{ .array = bv.values }),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .tsvector => |av| switch (b) {
                 .tsvector => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .tsquery => |av| switch (b) {
                 .tsquery => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .json => |av| switch (b) {
                 .json => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .jsonb => |av| switch (b) {
                 .jsonb => |bv| json.order(av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .jsonpath => |av| switch (b) {
                 .jsonpath => |bv| std.mem.order(u8, av, bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .@"enum" => |av| switch (b) {
                 .@"enum" => |bv| av.order(bv),
-                else => .gt,
+                else => orderOfKinds(a, b),
             },
             .null_value => unreachable,
+        };
+    }
+
+    /// Values of types that have nothing to do with each other, from a column without a type.
+    fn orderOfKinds(a: Value, b: Value) std.math.Order {
+        std.debug.assert(a.kind() != b.kind());
+        return std.math.order(a.kind(), b.kind());
+    }
+
+    fn kind(self: Value) u8 {
+        return switch (self) {
+            .integer, .real, .numeric => 0,
+            .date, .timestamp, .timestamptz => 1,
+            .time => 2,
+            .interval => 3,
+            .uuid => 4,
+            .inet, .cidr => 5,
+            .text, .citext => 6,
+            .blob => 7,
+            .boolean => 8,
+            .@"enum" => 9,
+            .extended => 10,
+            .json => 11,
+            .jsonb => 12,
+            .jsonpath => 13,
+            .tsvector => 14,
+            .tsquery => 15,
+            .range => 16,
+            .multirange => 17,
+            .record => 18,
+            .array => 19,
+            .null_value => 20,
         };
     }
 
