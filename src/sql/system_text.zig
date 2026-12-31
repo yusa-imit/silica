@@ -196,16 +196,12 @@ fn writeTable(out: *Writer, snapshot: *const Snapshot, name: []const u8) Writer.
 
 pub fn roleName(snapshot: *const Snapshot, number: u32) ?[]const u8 {
     if (number == system_catalog.owner) return system_catalog.own_name;
-    if (number == system_catalog.database_owner) return system_catalog.database_owner_name;
     const role = snapshot.roles.getPtr(number) orelse return null;
     return role.name;
 }
 
 pub fn roleNamed(snapshot: *const Snapshot, name: []const u8) ?u32 {
     if (std.mem.eql(u8, name, system_catalog.own_name)) return system_catalog.owner;
-    if (std.mem.eql(u8, name, system_catalog.database_owner_name)) {
-        return system_catalog.database_owner;
-    }
     for (snapshot.roles.keys(), snapshot.roles.values()) |number, *role| {
         if (std.mem.eql(u8, role.name, name)) return number;
     }

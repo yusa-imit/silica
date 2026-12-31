@@ -1485,6 +1485,32 @@ def check_privileges(server):
         owner.query("GRANT CONNECT ON DATABASE test TO app")
         server.connect("app", "new").close()
 
+        # The roles that every database has.
+        owner.query("CREATE ROLE other LOGIN PASSWORD 'third'")
+        owner.query("GRANT CONNECT ON DATABASE test TO other")
+        stop = "SELECT pg_cancel_backend($1)"
+        with server.connect("other", "third") as other:
+            with expect_error("42501"):
+                client.query(stop, other.number)
+            expect(client.query(seen, other.number), hidden)
+            owner.query("GRANT pg_monitor, pg_signal_backend, pg_read_all_data TO app")
+            expect(client.query(stop, other.number), [("t",)])
+            expect(client.query(seen, other.number)[0][1], "idle")
+            expect(client.query("SELECT count(*) FROM secrets"), [("3",)])
+            with expect_error("42501"):
+                client.query("DELETE FROM secrets")
+            # Nobody but a superuser stops one.
+            with expect_error("42501"):
+                client.query(stop, owner.number)
+        path = server.path + ".secrets"
+        with expect_error("42501"):
+            client.query(f"COPY secrets (id) TO '{path}'")
+        owner.query("GRANT pg_write_server_files, pg_read_server_files, pg_write_all_data TO app")
+        client.query(f"COPY secrets (id) TO '{path}' WITH (FORMAT text)")
+        client.query("DELETE FROM secrets")
+        client.query(f"COPY secrets (id) FROM '{path}' WITH (FORMAT text)")
+        expect(client.query("SELECT count(*) FROM secrets"), [("3",)])
+
 
 def check_end(silica_exe, directory):
     """What SIGTERM and SIGINT do: the clients hear of it, and the database is closed."""
@@ -1531,6 +1557,7 @@ def deaf_client(server):
 class Server:
     def __init__(self, silica_exe, path, *options):
         self.silica_exe = silica_exe
+        self.path = path
         self.process = subprocess.Popen(
             [silica_exe, "server", "--port", "0", *options, path],
             stdout=subprocess.PIPE,

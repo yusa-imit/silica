@@ -43,6 +43,7 @@ const FileInfo = @import("../storage/file_info.zig").FileInfo;
 const Pages = pages_mod.Pages;
 const overload = @import("overload.zig");
 const Parser = @import("parser.zig").Parser;
+const predefined_role = @import("predefined_role.zig");
 const privilege = @import("privilege.zig");
 const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
@@ -3124,8 +3125,9 @@ pub const Catalog = struct {
         with_admin_option: bool,
     ) !void {
         for ([_][]const u8{ role, member }) |name| {
-            const is_own = std.mem.eql(u8, name, privilege.own_name);
-            if (!is_own and !try self.roleExists(name)) return CatalogError.TypeNotFound;
+            const is_always_there = std.mem.eql(u8, name, privilege.own_name) or
+                predefined_role.find(name) != null;
+            if (!is_always_there and !try self.roleExists(name)) return CatalogError.TypeNotFound;
         }
 
         const key = try self.makeRoleMemberKey(role, member);

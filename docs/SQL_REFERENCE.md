@@ -4090,6 +4090,12 @@ table orders`, with the SQLSTATE 42501.
 - `ALTER ROLE ... SET` and `ALTER DATABASE ... SET` keep a setting for the sessions that begin later, see
   [Configuration](CONFIGURATION.md#the-statements). A role may change its own, the owner those of the database, and
   only a superuser those of `ALL` and those with a dot in their names.
+- Every database has the roles of PostgreSQL that GRANT can give to others, as in `GRANT pg_read_all_data TO reports`.
+  `pg_read_all_data` reads all tables, views and sequences, and `pg_write_all_data` writes them, wherever a policy lets
+  it. `pg_monitor` and `pg_read_all_stats` see what the other sessions do, in `pg_stat_activity` and
+  `pg_stat_statements`. `pg_signal_backend` stops them, but for those of a superuser. `pg_read_server_files` and
+  `pg_write_server_files` are for COPY with a file on the server. The others, such as `pg_checkpoint`, are only there to
+  be named. None of them can log in, change or go away.
 - The indexes of a table and the sequences of its columns have its owner, and get a new one together with it.
 - A role that something still names, or that something belongs to, cannot be dropped. `REASSIGN OWNED` gives all that
   belongs to it to another role. `DROP OWNED` drops it, and takes all that GRANT has given the role.
@@ -4108,8 +4114,9 @@ table orders`, with the SQLSTATE 42501.
 | Call a function | `EXECUTE`, which everybody has until somebody takes it from `PUBLIC` |
 | `nextval`, `currval`, `setval` | `USAGE`, `SELECT` or `UPDATE` on the sequence. A `SERIAL` column needs it too, `GENERATED AS IDENTITY` does not |
 | Make and change roles | `CREATEROLE`, and `ADMIN` on the other role. Only a superuser makes superusers |
-| COPY with a file on the server, `RAFT ADD` and `RAFT REMOVE`, some extensions | To be a superuser |
-| Stop another session, or see its query | To belong to its role |
+| COPY with a file on the server | To belong to `pg_read_server_files` or `pg_write_server_files` |
+| `RAFT ADD` and `RAFT REMOVE`, some extensions | To be a superuser |
+| Stop another session, or see its query | To belong to its role, or to `pg_signal_backend` or `pg_read_all_stats` |
 | Connect | `CONNECT` on the database, which everybody has at first |
 
 - A view reads its tables with the privileges of its owner, or with [`security_invoker`](#create-view) with those of

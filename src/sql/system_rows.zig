@@ -14,6 +14,7 @@ const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
+const predefined_role = @import("predefined_role.zig");
 const ColumnStats = @import("stats.zig").ColumnStats;
 const Domain = @import("domain.zig").Domain;
 const default_privilege = @import("default_privilege.zig");
@@ -242,7 +243,7 @@ const Rows = struct {
         if (!is_public or !std.mem.eql(u8, list.owner, system_catalog.own_name)) return list.*;
         var shown = list.*;
         shown.items = try list.items.clone(self.arena);
-        try shown.moveTo(self.arena, system_catalog.database_owner_name);
+        try shown.moveTo(self.arena, predefined_role.database_owner);
         return shown;
     }
 
@@ -1829,19 +1830,6 @@ const Rows = struct {
             .rolconfig = if (table == .pg_roles) try self.settingsOfRole(system_catalog.own_name),
             .oid = system_catalog.owner,
         });
-        try self.add(table, .{
-            .rolname = system_catalog.database_owner_name,
-            .rolsuper = false,
-            .rolinherit = true,
-            .rolcreaterole = false,
-            .rolcreatedb = false,
-            .rolcanlogin = false,
-            .rolreplication = false,
-            .rolbypassrls = false,
-            .rolconnlimit = -1,
-            .rolpassword = @as(?[]const u8, if (shows_passwords) null else "********"),
-            .oid = system_catalog.database_owner,
-        });
         const roles = &self.snapshot.roles;
         for (roles.keys(), roles.values()) |number, *role| try self.add(table, .{
             .rolname = role.name,
@@ -1900,7 +1888,7 @@ const Rows = struct {
     }
 
     fn addMembers(self: *Rows) !void {
-        for (try role_mod.memberships(self.snapshot.db, self.arena)) |*membership| {
+        for (try role_mod.allMemberships(self.snapshot.db, self.arena)) |*membership| {
             const role = system_text.roleNamed(self.snapshot, membership.role) orelse continue;
             const member = system_text.roleNamed(self.snapshot, membership.member) orelse continue;
             const names = .{ membership.role, membership.member };
@@ -2166,7 +2154,9 @@ const Rows = struct {
             const facts = &doing.facts;
             const is_own = facts.kind == .server;
             const user = if (facts.kind == .client) facts.user.slice() else system_catalog.own_name;
-            if (!try access.isRole(db, user)) {
+            const may_see = try access.isRole(db, user) or
+                try access.isRole(db, predefined_role.read_all_stats);
+            if (!may_see) {
                 try self.add(.pg_stat_activity, .{
                     .datid = system_catalog.database_number,
                     .datname = system_catalog.own_name,

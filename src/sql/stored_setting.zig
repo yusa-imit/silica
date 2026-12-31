@@ -82,7 +82,10 @@ pub fn execute(
     arena: Allocator,
     stmt: *const ast.StoredSettingStmt,
 ) EngineError!void {
-    if (stmt.role) |name| try role.checkThere(db, name);
+    if (stmt.role) |name| {
+        try role.checkMayChange(db, name);
+        try role.checkThere(db, name);
+    }
     const place: Place = .{
         .role = stmt.role orelse "",
         // A client can give any name when it connects, and there is only one database.

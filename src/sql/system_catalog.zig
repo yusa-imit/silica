@@ -27,6 +27,7 @@ const Enumeration = enumeration.Enumeration;
 const grant = @import("grant.zig");
 const function_list = @import("function_list.zig");
 const overload = @import("overload.zig");
+const predefined_role = @import("predefined_role.zig");
 const Ready = @import("ready_trigger.zig").Ready;
 const own_function = @import("own_function.zig");
 const Pages = @import("../storage/pages.zig").Pages;
@@ -66,10 +67,6 @@ pub const Schema = enum(u32) {
 
 /// The number of the role that every database has.
 pub const owner = 10;
-/// The role that stands for whoever owns the database. The schema `public` belongs to it, so
-/// pg_dump finds nothing about its owner that it would have to write.
-pub const database_owner = 6171;
-pub const database_owner_name = "pg_database_owner";
 /// The one database that a file is.
 pub const database_number = 5;
 /// The name of that role, and of the database.
@@ -373,7 +370,13 @@ pub const Snapshot = struct {
                 .info = info,
             });
         }
+        for (&predefined_role.all) |*role| {
+            const info: Catalog.RoleInfo = .{ .name = role.name, .allocator = arena };
+            try self.roles.put(arena, role.number, info);
+        }
         for (try own_catalog.listEntries(arena, .role)) |entry| {
+            // An earlier version let users take the names.
+            if (predefined_role.find(entry.name) != null) continue;
             if (std.mem.eql(u8, entry.name, own_name)) continue; // It is there only for a password.
             const number = try self.numberFor("role", entry.name, "");
             try self.roles.put(arena, number, try own_catalog.getRole(entry.name));

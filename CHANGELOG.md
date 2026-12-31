@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The roles of PostgreSQL that every database has**, such as `pg_read_all_data`, `pg_write_all_data`, `pg_monitor` and
+  `pg_signal_backend`, for GRANT and for policies. They were errors. See
+  [Roles and Privileges](docs/SQL_REFERENCE.md#roles-and-privileges).
 - **Settings of a function**: `CREATE FUNCTION ... SET timezone = 'UTC'`, `SET work_mem FROM CURRENT` and
   `ALTER FUNCTION ... SET` or `RESET` take any setting, and not only `search_path`. It has the value while the function
   runs, and `current_setting` in the function shows it, also for `search_path`.

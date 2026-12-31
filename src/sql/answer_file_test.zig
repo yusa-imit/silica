@@ -660,6 +660,10 @@ test "a table and a column that a policy or a trigger needs" {
     try expectAnswers("policy_need");
 }
 
+test "the roles that every database has" {
+    try expectAnswers("predefined_role");
+}
+
 test "SECURITY DEFINER, and whose privileges the functions of a view and of an index have" {
     try expectAnswers("definer");
 }

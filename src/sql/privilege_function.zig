@@ -9,6 +9,7 @@ const Database = @import("engine.zig").Database;
 const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
+const predefined_role = @import("predefined_role.zig");
 const privilege = @import("privilege.zig");
 const Kind = privilege.Kind;
 const List = privilege.List;
@@ -318,6 +319,7 @@ const Asker = struct {
     /// Whether the list of an object gives it to the role, to everybody, or to a role that it
     /// belongs to.
     fn isIn(self: *Asker, place: *const Place, wanted: Privilege, is_option: bool) EvalError!bool {
+        if (!is_option and predefined_role.givesAll(self.reached, place.kind, wanted)) return true;
         const arena = self.call.arena;
         const known = self.call.snapshot.privilegesOf(place) catch |err|
             return evalError(self.call.db, err);
@@ -363,7 +365,7 @@ pub fn hasRole(call: *Call) EvalError!Value {
     const member = if (has_member) try roleOf(call, values[0]) else call.db.catalog.user.current;
     const wanted = try roleOf(call, values[values.len - 2]);
     if (values[values.len - 1] != .text) return error.TypeError;
-    const all = role.memberships(call.db, call.arena) catch |err| return evalError(call.db, err);
+    const all = role.allMemberships(call.db, call.arena) catch |err| return evalError(call.db, err);
     const reached = try reachedBy(call, member, .all);
     const inherited = try reachedBy(call, member, .inherited);
     var is_allowed = false;

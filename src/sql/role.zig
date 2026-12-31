@@ -21,6 +21,7 @@ const policy = @import("policy.zig");
 const Parser = @import("parser.zig").Parser;
 const Error = Parser.Error;
 const Token = @import("tokenizer.zig").Token;
+const predefined_role = @import("predefined_role.zig");
 const privilege = @import("privilege.zig");
 const scram = @import("scram.zig");
 const stored_setting = @import("stored_setting.zig");
@@ -236,6 +237,7 @@ fn isRepeated(parser: *Parser, token: Token) Error {
 
 pub fn exists(db: *Database, name: []const u8) EngineError!bool {
     if (std.mem.eql(u8, name, privilege.own_name)) return true;
+    if (predefined_role.find(name) != null) return true;
     return db.catalog.roleExists(name) catch |err| return Database.catalogError(err);
 }
 
@@ -388,11 +390,20 @@ pub fn endOf(arena: Allocator, stored_text: []const u8) Allocator.Error!?[]const
         if (err == error.OutOfMemory) error.OutOfMemory else null;
 }
 
+/// No statement changes a role that every database has.
+pub fn checkMayChange(db: *Database, name: []const u8) EngineError!void {
+    if (predefined_role.find(name) == null) return;
+    const err = db.refuse("42939", name, "role name \"{s}\" is reserved", .{name});
+    db.detail.explain("Cannot alter reserved roles.", .{});
+    return err;
+}
+
 pub fn alter(
     db: *Database,
     arena: Allocator,
     stmt: *const ast.AlterRoleStmt,
 ) EngineError!void {
+    try checkMayChange(db, stmt.name);
     try checkThere(db, stmt.name);
     const is_own = std.mem.eql(u8, stmt.name, privilege.own_name);
     if (stmt.new_name) |new_name| {
@@ -483,6 +494,10 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropRoleStmt) Engi
             try notice.skip(db, "00000", "role \"{s}\" does not exist", .{name});
             continue;
         }
+        if (predefined_role.find(name) != null) {
+            const text = "cannot drop role {s} because it is required by the database system";
+            return db.refuse("2BP01", name, text, .{name});
+        }
         var uses: std.ArrayList([]const u8) = .empty;
         try grant.addUsesOf(db, arena, name, &uses);
         try default_privilege.addUsesOf(db, arena, name, &uses);
@@ -509,7 +524,9 @@ pub fn owned(db: *Database, tree: *ast.AstArena, stmt: *const ast.OwnedStmt) Eng
     for (stmt.roles) |name| try checkThere(db, name);
     if (stmt.new_role) |name| try checkThere(db, name);
     for (stmt.roles) |name| {
-        if (std.mem.eql(u8, name, privilege.own_name)) {
+        const is_always_there = std.mem.eql(u8, name, privilege.own_name) or
+            predefined_role.find(name) != null;
+        if (is_always_there) {
             const verb = if (stmt.new_role == null) "drop" else "reassign ownership of";
             const text = "cannot {s} objects owned by role {s} because they are required by " ++
                 "the database system";
@@ -614,6 +631,16 @@ pub fn memberships(db: *Database, arena: Allocator) EngineError![]const Membersh
     return all;
 }
 
+/// Also those of the roles that every database has.
+pub fn allMemberships(db: *Database, arena: Allocator) EngineError![]const Membership {
+    var known: std.ArrayList(Membership) = .empty;
+    for (&predefined_role.all) |*role| for (role.roles) |name| {
+        try known.append(arena, .{ .role = name, .member = role.name, .is_admin = false });
+    };
+    try known.appendSlice(arena, try memberships(db, arena));
+    return known.items;
+}
+
 /// Whether a role is another one, or belongs to it, directly or by others.
 pub fn isIn(
     all: []const Membership,
@@ -652,7 +679,7 @@ pub fn reachedBy(
             if (!info.inherit) try closed.append(arena, entry.name);
         }
     }
-    return reached(try memberships(db, arena), closed.items, arena, member);
+    return reached(try allMemberships(db, arena), closed.items, arena, member);
 }
 
 /// Whether somebody can become a role with SET ROLE.
@@ -723,15 +750,25 @@ fn give(
     member: []const u8,
     admin: ?bool,
 ) EngineError!void {
-    const all = try memberships(db, arena);
+    // Nobody but the owner of the database can belong to it.
+    const owner = predefined_role.database_owner;
+    if (std.mem.eql(u8, role, owner)) {
+        return db.refuse("XX000", role, "role \"{s}\" cannot have explicit members", .{role});
+    }
+    if (std.mem.eql(u8, member, owner)) {
+        const text = "role \"{s}\" cannot be a member of any role";
+        return db.refuse("XX000", member, text, .{member});
+    }
+    const all = try allMemberships(db, arena);
     if (try isIn(all, arena, role, member)) {
         const text = "role \"{s}\" is a member of role \"{s}\"";
         return db.refuse("0LP01", role, text, .{ role, member });
     }
     const known = find(all, role, member);
     if (known) |found| if (found.is_admin == (admin orelse found.is_admin)) {
-        const text = "role \"{s}\" is already a member of role \"{s}\"";
-        return notice.tell(db, text, .{ member, role });
+        const text = "role \"{s}\" has already been granted membership in role \"{s}\" by role " ++
+            "\"{s}\"";
+        return notice.tell(db, text, .{ member, role, privilege.own_name });
     };
     db.catalog.grantRole(role, member, admin orelse false) catch |err|
         return Database.catalogError(err);
@@ -745,8 +782,13 @@ fn take(
     only_admin: bool,
 ) EngineError!void {
     if (find(try memberships(db, arena), role, member) == null) {
-        const text = "role \"{s}\" is not a member of role \"{s}\"";
-        return notice.warn(db, "01000", text, .{ member, role });
+        if (find(try allMemberships(db, arena), role, member) != null) {
+            const text = "role \"{s}\" belongs to role \"{s}\" in every database";
+            return db.refuse("0A000", role, text, .{ member, role });
+        }
+        const text = "role \"{s}\" has not been granted membership in role \"{s}\" by role " ++
+            "\"{s}\"";
+        return notice.warn(db, "01000", text, .{ member, role, privilege.own_name });
     }
     if (only_admin) {
         db.catalog.grantRole(role, member, false) catch |err| return Database.catalogError(err);
