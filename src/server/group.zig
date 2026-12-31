@@ -432,6 +432,19 @@ pub const Group = struct {
         try self.transport.start(&self.listener, self.host.receiver());
     }
 
+    /// Lets another server lead, if this one does, before it stops: otherwise the others would find
+    /// out only after the timeout, and nobody would take changes until then. Waiting longer than
+    /// that would not help them.
+    pub fn handOver(self: *Group) void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const has_other = self.host.hand_over(.{ .duration = .{
+            .raw = .fromMilliseconds(self.options.timeout_ms),
+            .clock = .awake,
+        } }) catch return;
+        if (!has_other) log.info("no other server leads the group yet", .{});
+    }
+
     /// Leaves the group for now. Whoever waits for a commit gets an error.
     pub fn stop(self: *Group) void {
         self.end();

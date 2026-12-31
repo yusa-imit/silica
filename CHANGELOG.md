@@ -802,6 +802,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other servers, and no longer when most of them have it. Between three servers with a round trip of a millisecond, 32
   connections with one INSERT for each commit get 5,800 per second instead of 520. As before, a client hears only of
   what most of the servers have.
+- **A group of servers goes on at once when you stop the one that leads.** With `systemctl stop`, Ctrl+C or a `SIGTERM`
+  it lets another one lead before it ends. The others found out only after `--raft-timeout`, one second unless you say
+  otherwise, and nobody took changes until then. See
+  [Stopping a Server](docs/THREE_SERVERS.md#stopping-a-server).
 - **Others go on writing while a commit copies the log to the file.** They waited for it each time that 4 MB had been
   written, and longer after a large commit. 8 connections that write at the same time get 1.15 times as many commits,
   and the slowest one in a hundred takes 8 ms instead of 16. In a group of three servers no commit waits for it any
