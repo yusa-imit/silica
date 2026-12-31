@@ -1,4 +1,5 @@
-//! How often a query inside an expression runs. `testdata/grouped_queries.sql` has the answers.
+//! How often a query inside an expression runs. `testdata/grouped_queries.sql` and
+//! `testdata/probed_query.sql` have the answers.
 
 const std = @import("std");
 const testing = std.testing;
@@ -25,8 +26,8 @@ test "a query runs for all rows at once after some of them" {
     defer session.deinit();
     const cases = [_][2][]const u8{
         .{
-            "SELECT count(*) FROM people WHERE EXISTS " ++
-                "(SELECT 1 FROM posts WHERE person = people.id)",
+            "SELECT count(*) FILTER (WHERE EXISTS " ++
+                "(SELECT 1 FROM posts WHERE person = people.id)) FROM people",
             "2000",
         },
         .{
@@ -65,4 +66,44 @@ test "a query without an index runs twice" {
     // For one row, then for all. Each of them has posts.
     const sql = "SELECT sum((SELECT count(*) FROM posts WHERE person = people.id)) FROM people";
     try testing.expectEqual(2, try countRuns(&session, sql, "4000"));
+}
+
+test "IN looks for the values of a few rows alone" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    const found = "SELECT count(*) FROM people WHERE id < 30 AND id IN (SELECT person FROM posts)";
+    try testing.expectEqual(29, try countRuns(&session, found, "29"));
+    // One more says whether there is a NULL in the list.
+    const missed = "SELECT count(*) FROM people WHERE id < 30 AND " ++
+        "id + 2500 NOT IN (SELECT person FROM posts)";
+    try testing.expectEqual(30, try countRuns(&session, missed, "29"));
+    // Nobody knows how many rows are left for the first ones in an order.
+    const first = "SELECT id FROM people WHERE id IN (SELECT person FROM posts) " ++
+        "ORDER BY id LIMIT 2";
+    try testing.expectEqual(2, try countRuns(&session, first, "1;2"));
+}
+
+test "IN reads its list once enough rows have asked" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    const slow = "SELECT count(*) FROM people WHERE id + 0 IN (SELECT person FROM posts)";
+    const count = try countRuns(&session, slow, "2000");
+    try testing.expect(count > 70 and count < 100);
+    // An index of the table can use the list.
+    const listed = "SELECT count(*) FROM people WHERE id IN (SELECT person FROM posts)";
+    try testing.expectEqual(1, try countRuns(&session, listed, "2000"));
+    // A list with few rows to read comes at once.
+    const short = "SELECT count(*) FROM people WHERE id < 30 AND " ++
+        "id IN (SELECT person FROM posts WHERE id < 40)";
+    try testing.expectEqual(1, try countRuns(&session, short, "4"));
+}
+
+test "an index looks for the values that EXISTS wants" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    const sql = "SELECT count(*) FROM posts WHERE EXISTS " ++
+        "(SELECT 1 FROM people WHERE people.id = posts.person AND name = 'p7')";
+    const search_count = session.db.index_scan_count;
+    try testing.expectEqual(1, try countRuns(&session, sql, "2"));
+    try testing.expectEqual(1, session.db.index_scan_count - search_count);
 }

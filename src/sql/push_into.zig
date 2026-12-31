@@ -93,7 +93,7 @@ pub fn orderInside(
 }
 
 /// The names of what a condition reads of a row around the statement begin with this.
-const outer_mark = "\x00outer";
+pub const outer_mark = "\x00outer";
 
 fn isOuter(name: ast.Name) bool {
     return std.mem.startsWith(u8, name.name, outer_mark);

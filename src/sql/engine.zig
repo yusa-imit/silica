@@ -121,6 +121,7 @@ const NewRows = @import("new_rows.zig").NewRows;
 const push_down = @import("push_down.zig");
 const push_into = @import("push_into.zig");
 const query_once = @import("query_once.zig");
+const probed_query = @import("probed_query.zig");
 const grouped_query = @import("grouped_query.zig");
 const random_function = @import("random_function.zig");
 const range_entries = @import("range_entries.zig");
@@ -1532,6 +1533,8 @@ pub const Database = struct {
     catalog: Catalog,
     /// How many times the session has looked for rows in an index.
     index_scan_count: u64 = 0,
+    /// How many entries of indexes it has read for that.
+    index_entry_count: u64 = 0,
     /// How often a query inside an expression has run.
     subquery_count: u64 = 0,
     /// Learns what the operators of a query are, while EXPLAIN has them made.
@@ -3856,9 +3859,13 @@ pub const Database = struct {
     }
 
     /// Lets EXPLAIN see the operators of a query inside an expression.
-    pub fn lookAtQuery(self: *Database, query: *const ast_mod.SelectStmt) EngineError!void {
+    pub fn lookAtQuery(
+        self: *Database,
+        query: *const ast_mod.SelectStmt,
+        way: explain.Way,
+    ) EngineError!void {
         const row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        var subquery: Subquery = Subquery.open(self, query, query.*, &row, null) catch |err|
+        var subquery: Subquery = Subquery.open(self, way, query.*, &row, null) catch |err|
             return evalError(err);
         subquery.close();
     }
@@ -4927,7 +4934,7 @@ pub const Database = struct {
         }
         const name = scan.name();
         condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
-        const search = try self.findRows(&condition);
+        const search = try self.findRows(&condition, std.math.inf(f64));
         const policies = try self.openPolicies(scan, ops);
         const rows = rows: {
             const expr = predicate orelse break :rows null;
@@ -4987,15 +4994,18 @@ pub const Database = struct {
     }
 
     /// The best search for a condition. If it is not a good one, the queries behind IN run first:
-    /// an index can find the rows with their values.
+    /// an index can find the rows with their values. Nobody reads more than `row_max` rows.
     fn findRows(
-        self: *const Database,
+        self: *Database,
         condition: *index_lookup.Condition,
+        row_max: f64,
     ) EngineError!?index_search.Search {
         const search = try index_search.find(condition);
         if (search != null and self.isBest(&search.?)) return search;
         if (!condition.hasLists()) return search;
+        const count = if (search) |own| own.row_count else try self.guessRowCount(condition.table);
         condition.runs_lists = true;
+        condition.row_count = @min(count, row_max);
         return index_search.find(condition);
     }
 
@@ -5036,7 +5046,12 @@ pub const Database = struct {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
         var condition = try self.conditionOf(&arena, &table, scan, predicate, ops);
-        const best = try self.findRows(&condition);
+        const best = try self.findRows(&condition, row_max: {
+            const is_ordered = condition.hasLists() and
+                try index_search.hasOrder(&condition, items, wanted);
+            if (!is_ordered) break :row_max std.math.inf(f64);
+            break :row_max @as(f64, @floatFromInt(row_goal)) / index_search.share_unknown;
+        });
         const table_count = try self.guessRowCount(&table);
         const policies = try self.openPolicies(scan, ops);
         const ordered = try index_search.findOrdered(
@@ -5201,6 +5216,7 @@ pub const Database = struct {
         rows.needed = needed;
         rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
+        rows.entry_count = &self.index_entry_count;
         errdefer rows.arena.deinit();
         const arena = rows.arena.allocator();
         const index = search.index;
@@ -7940,7 +7956,7 @@ pub const Database = struct {
     pub fn wayTo(self: *Database, condition: *index_lookup.Condition) EngineError!WayToRows {
         const arena = condition.arena.allocator();
         if (try index_search.findPlaces(arena, condition)) |places| return .{ .places = places };
-        const search = try self.findRows(condition) orelse return .all;
+        const search = try self.findRows(condition, std.math.inf(f64)) orelse return .all;
         const is_worth_it = try self.isWorthIt(condition.table, &search, index_cost);
         return if (is_worth_it) .{ .search = search } else .all;
     }
@@ -8200,23 +8216,19 @@ pub const Database = struct {
 
         pub fn open(
             evaluator_ptr: *anyopaque,
-            /// The query as the statement has it.
-            query: *const ast_mod.SelectStmt,
+            /// For EXPLAIN, which query of the statement it is.
+            way: explain.Way,
             stmt: ast_mod.SelectStmt,
             outer_row: *const Row,
             /// Keeps the plan. Null if the query is only there for this use.
             run: ?*query_once.Run,
         ) executor_mod.EvalError!Subquery {
             const db: *Database = @ptrCast(@alignCast(evaluator_ptr));
-            const scope = db.explainPart(if (db.explanation) |own| own.partOf(query) else null);
+            const scope = db.explainPart(if (db.explanation) |own| own.partOf(way) else null);
             defer db.leavePart(&scope);
             const common = outer_row.commonTables();
-            const version = db.catalog.table_version;
-            const known = if (run) |own| own.plan(version) else null;
-            const plan = known orelse db.planSubquery(stmt, common) catch |err|
-                return subqueryError(err);
+            const plan = db.planOnce(stmt, common, run) catch |err| return subqueryError(err);
             errdefer plan.release();
-            if (known == null) if (run) |own| own.keepPlan(plan);
 
             const ops = try db.allocator.create(OperatorChain);
             ops.* = .{ .outer_row = outer_row, .common = common };
@@ -8252,8 +8264,22 @@ pub const Database = struct {
         return select_plan.columnsOfFrom(&planner, query);
     }
 
+    /// The plan of a query inside an expression, which `run` keeps. The caller holds it too.
+    pub fn planOnce(
+        self: *Database,
+        query: ast_mod.SelectStmt,
+        common: ?*const CommonTable,
+        run: ?*query_once.Run,
+    ) !*query_once.Plan {
+        const own = run orelse return self.planSubquery(query, common);
+        if (own.plan(self.catalog.table_version)) |plan| return plan;
+        const plan = try self.planSubquery(query, common);
+        own.keepPlan(plan);
+        return plan;
+    }
+
     /// The caller holds the result, which borrows from `query`.
-    fn planSubquery(
+    pub fn planSubquery(
         self: *Database,
         query: ast_mod.SelectStmt,
         common: ?*const CommonTable,
@@ -8427,7 +8453,7 @@ pub const Database = struct {
         count: executor_mod.SubqueryEvaluator.Rows,
         run: ?*query_once.Run,
     ) executor_mod.EvalError!Value {
-        var subquery: Subquery = try .open(db, query, query.*, outer_row, run);
+        var subquery: Subquery = try .open(db, .{ .query = query }, query.*, outer_row, run);
         defer subquery.close();
         const value: Value = value: {
             var row = try subquery.next() orelse return .null_value;
@@ -8450,16 +8476,26 @@ pub const Database = struct {
     ) executor_mod.EvalError!bool {
         _ = gpa;
         const db: *Database = @ptrCast(@alignCast(ptr));
+        return db.hasRow(stmt, .{ .query = stmt }, outer_row);
+    }
+
+    /// Whether a query has a row.
+    pub fn hasRow(
+        self: *Database,
+        stmt: *const ast_mod.SelectStmt,
+        way: explain.Way,
+        outer_row: *const Row,
+    ) executor_mod.EvalError!bool {
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
         if (run.known()) |answer| return answer.exists;
         if (run.ofRow()) |entry| {
-            if (try grouped_query.find(db, entry, stmt, .exists, outer_row)) |value| {
+            if (try grouped_query.find(self, entry, stmt, .exists, outer_row)) |value| {
                 return value.boolean;
             }
         }
         const without_outputs = select_plan.withoutOutputs(stmt.*);
-        var subquery: Subquery = try .open(ptr, stmt, without_outputs, &run.row, &run);
+        var subquery: Subquery = try .open(self, way, without_outputs, &run.row, &run);
         defer subquery.close();
         const first = try subquery.next();
         if (first) |next_row| {
@@ -8468,7 +8504,9 @@ pub const Database = struct {
         }
         const exists = first != null;
         try run.keep(.{ .exists = exists });
-        if (run.ofRow()) |entry| try grouped_query.note(db, &entry.grouped, .{ .boolean = exists });
+        if (run.ofRow()) |entry| {
+            try grouped_query.note(self, &entry.grouped, .{ .boolean = exists });
+        }
         return exists;
     }
 
@@ -8483,6 +8521,8 @@ pub const Database = struct {
         try run.start(stmt, outer_row);
         const width = needle.width();
         if (run.known()) |answer| return answer.list.contains(gpa, needle);
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        if (try probed_query.contains(db, &run, stmt, needle)) |truth| return truth;
         if (run.isOpen()) {
             var list = try listOfQuery(ptr, stmt, &run, width);
             const truth = list.contains(gpa, needle) catch |err| {
@@ -8492,7 +8532,7 @@ pub const Database = struct {
             run.keepList(list);
             return truth;
         }
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, &run);
+        var subquery: Subquery = try .open(ptr, .{ .query = stmt }, stmt.*, &run.row, &run);
         defer subquery.close();
         var found: executor_mod.Truth = false;
         while (try subquery.next()) |next_row| {
@@ -8531,6 +8571,41 @@ pub const Database = struct {
         return if (run.known()) |answer| answer.value else null;
     }
 
+    /// Whether to look for each of so many values costs less than all rows of a query behind IN.
+    pub fn isProbed(
+        self: *Database,
+        query: *const ast_mod.SelectStmt,
+        row: *const Row,
+        value_count: f64,
+    ) EngineError!bool {
+        var run: query_once.Run = undefined;
+        run.start(query, row) catch |err| return evalError(err);
+        if (run.known() != null) return false;
+        return probed_query.isFaster(self, &run, query, value_count) catch |err| evalError(err);
+    }
+
+    /// The values that an expression has to be equal to for an EXISTS to be true. `side` tells
+    /// which expression it is. Null if nobody knows them, or if it is better to ask for each of
+    /// `row_count` rows. EXPLAIN has `sample` for all of them. The arena owns the result.
+    pub fn valuesForExists(
+        self: *Database,
+        arena: Allocator,
+        query: *const ast_mod.SelectStmt,
+        row: *const Row,
+        side: anytype,
+        row_count: f64,
+        sample: ?Value,
+    ) EngineError!?[]const Value {
+        var run: query_once.Run = undefined;
+        run.start(query, row) catch |err| return evalError(err);
+        const found = grouped_query.listFor(self, &run, query, row, side, row_count) catch |err|
+            return evalError(err);
+        const list = found orelse return null;
+        if (self.explanation) |own| own.showList(query, list);
+        if (self.isLooking()) return try arena.dupe(Value, &.{sample orelse return null});
+        return list.values(self, arena, &run, query) catch |err| return evalError(err);
+    }
+
     /// As `valueOnce`, for the rows of a query behind IN.
     pub fn listOnce(
         self: *Database,
@@ -8558,7 +8633,7 @@ pub const Database = struct {
         width: ?usize,
     ) executor_mod.EvalError!query_once.List {
         const gpa = run.allocator();
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, run);
+        var subquery: Subquery = try .open(ptr, .{ .query = stmt }, stmt.*, &run.row, run);
         defer subquery.close();
         var list: query_once.List = .{};
         errdefer list.deinit(gpa);
@@ -8590,7 +8665,7 @@ pub const Database = struct {
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
         if (run.known()) |answer| return answer.value.dupe(gpa);
-        var subquery: Subquery = try .open(ptr, stmt, stmt.*, &run.row, &run);
+        var subquery: Subquery = try .open(ptr, .{ .query = stmt }, stmt.*, &run.row, &run);
         defer subquery.close();
         var values: std.ArrayList(Value) = .empty;
         errdefer {

@@ -1115,6 +1115,11 @@ If the runs for the rows so far have cost more than reading its tables once, it 
 that column, and each row finds its answer there. This is for one that compares the column with `=` and has an
 aggregate, stands in EXISTS, or gives a column, also with ORDER BY and LIMIT 1. EXPLAIN shows it as it runs for one row.
 
+`WHERE org_id = 7 AND id IN (SELECT user_id FROM posts WHERE ...)` does not need all rows of the subquery for a few
+users. With an index on `posts.user_id`, each user looks for a post of its own. If the users so far have cost more than
+reading all rows of the subquery, these are read once for the rest. This is for a subquery with one table that gives a
+column.
+
 ### Whole Rows
 
 The name of a table, or its alias, is a value too: its row, with all columns. `u.*` is the same inside a function and
@@ -2953,10 +2958,11 @@ An index finds the rows for these conditions, in WHERE of a SELECT, an UPDATE an
 - `column LIKE 'abc%'`, with a text at the beginning of the pattern
 
 A value is a constant, a parameter, or a column of the query around a subquery: `WHERE p.user_id = u.id`. It can be
-a subquery too, and so can the list of IN, if it does not read the table: `user_id IN (SELECT id FROM banned)`. An
-index of several columns finds the rows for its first column, or for its first columns with `AND` between them. All but
-the last of these need values, and the last one can have a range: `user_id = 5 AND created_at > '2024-05-01'` for
-an index on `(user_id, created_at)`.
+a subquery too, and so can the list of IN, if it does not read the table: `user_id IN (SELECT id FROM banned)`. EXISTS
+gives values too: `EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id AND u.email = 'a@b.c')` finds the posts in an
+index on `user_id`. An index of several columns finds the rows for its first column, or for its first columns with
+`AND` between them. All but the last of these need values, and the last one can have a range:
+`user_id = 5 AND created_at > '2024-05-01'` for an index on `(user_id, created_at)`.
 
 If the condition fits more than a quarter of the rows, the query reads the whole table, which is faster then. Of
 several indexes, it takes the one with the fewest rows. It looks into the indexes to guess how many these are, so

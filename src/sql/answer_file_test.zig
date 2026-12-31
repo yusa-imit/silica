@@ -1008,3 +1008,7 @@ test "a value beside ANY or ALL is compared with each row of a query as a whole"
 test "a new table from a query whose WITH changes tables" {
     try expectAnswers("with_change");
 }
+
+test "IN for a few rows, and the values that EXISTS wants" {
+    try expectAnswers("probed_query");
+}

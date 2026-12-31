@@ -19,6 +19,7 @@ const Truth = executor.Truth;
 const Value = executor.Value;
 const grouped_query = @import("grouped_query.zig");
 const planner = @import("planner.zig");
+const probed_query = @import("probed_query.zig");
 const rewrite = @import("rewrite.zig");
 
 /// The answers of the queries that are inside the expressions of one query. They live as long as
@@ -49,6 +50,7 @@ pub const Results = struct {
             entry.*.clear(gpa);
             if (entry.*.plan) |plan| plan.release();
             entry.*.grouped.deinit();
+            entry.*.probed.deinit();
             gpa.destroy(entry.*);
         }
         self.runs.deinit(gpa);
@@ -75,6 +77,8 @@ pub const Entry = struct {
     plan: ?*Plan = null,
     /// For one that reads the row, which does not have to run for each of them.
     grouped: grouped_query.State = .{},
+    /// For one behind IN, whose rows may not all be needed.
+    probed: probed_query.State = .{},
 
     fn clear(self: *Entry, gpa: Allocator) void {
         if (self.answer) |*answer| switch (answer.*) {

@@ -858,6 +858,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A query that needs only what an index has reads no table.** `SELECT count(*) FROM posts WHERE status = 'draft'`
   of 100,000 posts takes 2 ms and not 23. This was so for a few types and conditions only; now it is for ranges, lists,
   joins, ORDER BY and whole tables too. EXPLAIN shows an `Index Only Scan` with its `Heap Fetches`.
+- **`IN (SELECT ...)` and EXISTS use an index for a few rows.** `WHERE org_id = 7 AND id IN (SELECT user_id FROM posts)`
+  read all posts for the 25 users of a team. Now each of them looks for one post in an index on `user_id`, and all posts
+  are read once if that takes longer. `WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id AND u.email = '...')`
+  looked at each post, and now finds those of the user in an index. With 50,000 posts, the first takes 0.4 ms and not
+  14 ms, and the second 0.1 ms and not 20 ms.
 - **A subquery for each row runs once for all of them if that is faster**: `WHERE (SELECT count(*) FROM comments c
   WHERE c.post_id = p.id) > 5` for 100,000 posts takes 0.23 s and not 1.9. This also holds for EXISTS and NOT EXISTS.
 - **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
