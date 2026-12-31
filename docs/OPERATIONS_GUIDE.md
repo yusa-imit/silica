@@ -190,12 +190,58 @@ To copy the files themselves, stop the server and take both: `my.db` and the dir
 To put a copy back, delete the `-wal` directory next to the old database together with the database.
 After a crash it is still there. Silica sets the log of another database aside, but do not rely on it.
 
-### What There Is Not
+### An Archive: Back to Any Moment
 
-A backup is the database at one moment. The log cannot be kept to go back to any other moment
-(point-in-time recovery, `archive_command`), so what was written after the last backup is lost with the
-disk. Three servers keep the data on three machines, which helps against a broken disk and not against a
-wrong `DELETE`: make backups there too.
+A dump is the database at one moment. With an archive, a server keeps all moments of the last days:
+
+```bash
+silica server --archive /backup/shop shop.db
+```
+
+Every second the server writes to `/backup/shop` what has changed, and once a day a new copy of the whole
+database. Put the directory on another disk or a network drive, so that a broken disk does not take both.
+Somebody has run a wrong `DELETE` at half past nine? This makes a new database, as it was a minute earlier,
+while the server goes on:
+
+```bash
+$ silica restore /backup/shop
+The database can be restored as it was at any time
+  from 2027-01-30 02:00:00.12+00 to 2027-01-31 02:00:00.3+00 (1.2GiB)
+  from 2027-01-31 02:00:00.3+00 to 2027-01-31 09:41:17.55+00 (1.1GiB)
+
+$ silica restore /backup/shop before.db --until '2027-01-31 09:29:00'
+before.db is the database as it was at 2027-01-31 09:28:59.71+00.
+```
+
+Take the rows that you miss out of `before.db`. To go back with the whole database instead, stop the server,
+move `shop.db` and the directory `shop.db-wal` away, and give `before.db` the name `shop.db`. The archive goes
+on with a new copy and keeps the old ones.
+
+What to know:
+
+- A time without an offset, such as `+09`, is one in UTC. Without `--until`, the database is what the archive
+  has last. The time of a change is that of its `COMMIT`.
+- `--archive-interval` (`1s`) says how often the server writes, so how much is lost with the disk of the
+  database. `--archive-copy` (`1d`) says how old the last copy may get: restoring starts with a copy and makes
+  the changes since. `--archive-keep` (`7d`, or `forever`) says how far back one can go. Older files are
+  deleted then.
+- The archive has pages of 4 KB, and each one that has changed since the last look is written once. An archive
+  can be larger than the database where many rows in many places change all the time. The server also makes a
+  new copy when the changes are larger than the last one.
+- Clients wait for nothing. If the archive cannot be written, because its disk is full or gone, the server
+  says so in its log and goes on. It tries again, and what it still has to write stays in `shop.db-wal`. When
+  that is more than 1 GB, the server gives up and begins with a new copy later: the time between is missing.
+- After a crash of the server or a power cut, the last changes before it can be missing in the archive, up to
+  one interval, though not in the database. Then too there is a new copy.
+- With the unit of systemd above, name the directory in `ReadWritePaths` too.
+- An archive belongs to one database, and one server at a time writes to it. Each of
+  [three servers](THREE_SERVERS.md) can have one of its own.
+- Try it before you need it, as with every backup.
+
+A program that embeds Silica has the same with `silica.archive.Archive` and `silica.restore.Restore`.
+
+Three servers keep the data on three machines, which helps against a broken disk and not against a wrong
+`DELETE`: have an archive or make backups there too.
 
 ### A Backup Every Night
 

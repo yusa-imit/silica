@@ -382,7 +382,8 @@ silica restored.db < backup.sql
 ```
 
 See [Backup & Restore](OPERATIONS_GUIDE.md#backup--restore) for the roles, what a dump leaves out, and a
-script for every night.
+script for every night. With an [archive](OPERATIONS_GUIDE.md#an-archive-back-to-any-moment), a server can
+bring back the database as it was at any time, and not only at the time of a backup.
 
 ## When Something Fails
 

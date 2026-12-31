@@ -21,9 +21,8 @@ const power_cut = strata.testing.power_cut;
 pub const Machine = struct {
     gpa: Allocator,
     inner: Io,
-    /// Has the disk of the machine, in one directory for each time that it was started.
+    /// Has the disk of the machine in `disk_name`.
     root: Io.Dir,
-    starts_count: u32,
     /// The current directory of the program, and the root of its file system.
     files: Io.Dir,
     /// Where that really is. It can have the longest path there is.
@@ -43,6 +42,11 @@ pub const Machine = struct {
     /// How far the clock goes on when somebody looks at it.
     const time_step: Io.Duration = .fromMicroseconds(1);
 
+    /// The program finds its files at the same path after each start.
+    const disk_name = "disk";
+    /// What is left of them after a power cut, until the machine starts again.
+    const next_name = "next";
+
     pub const Error = error{ OutOfMemory, DiskOfMachine };
 
     /// Starts one with an empty disk. `root` is an empty directory for its files, opened with
@@ -55,7 +59,6 @@ pub const Machine = struct {
             .gpa = gpa,
             .inner = inner,
             .root = root,
-            .starts_count = 0,
             .files = undefined, // SAFETY: `start` sets the rest.
             .files_path = undefined, // SAFETY: see above
             .disk = undefined, // SAFETY: see above
@@ -65,9 +68,7 @@ pub const Machine = struct {
             .numbers = .init(seeds.next()),
             .time = time_first,
         };
-        var buffer: [16]u8 = undefined; // SAFETY: `directoryName` writes it.
-        root.createDir(inner, directoryName(&buffer, 1), .default_dir) catch
-            return error.DiskOfMachine;
+        root.createDir(inner, disk_name, .default_dir) catch return error.DiskOfMachine;
         try self.start();
         return self;
     }
@@ -75,7 +76,7 @@ pub const Machine = struct {
     /// Everything that the program had open has to be closed.
     pub fn destroy(self: *Machine) void {
         self.turnOff();
-        self.deleteFiles();
+        self.deleteFiles() catch {}; // They are only in the way.
         self.gpa.destroy(self);
     }
 
@@ -111,15 +112,14 @@ pub const Machine = struct {
         };
         self.disk.survive(self.inner, self.root, loss) catch |err| return diskError(err);
         self.turnOff();
-        self.deleteFiles();
+        try self.deleteFiles();
+        self.root.rename(next_name, self.root, disk_name, self.inner) catch
+            return error.DiskOfMachine;
         try self.start();
     }
 
     fn start(self: *Machine) Error!void {
-        self.starts_count += 1;
-        var buffer: [16]u8 = undefined; // SAFETY: `directoryName` writes it.
-        const name = directoryName(&buffer, self.starts_count);
-        self.files = self.root.openDir(self.inner, name, .{ .iterate = true }) catch
+        self.files = self.root.openDir(self.inner, disk_name, .{ .iterate = true }) catch
             return error.DiskOfMachine;
         errdefer self.files.close(self.inner);
         self.files_path = self.files.realPathFileAlloc(self.inner, ".", self.gpa) catch |err|
@@ -127,8 +127,7 @@ pub const Machine = struct {
         errdefer self.gpa.free(self.files_path);
         self.disk.init(self.gpa);
         errdefer self.disk.deinit();
-        const next = directoryName(&buffer, self.starts_count + 1);
-        self.disk.adopt_tree(self.inner, self.files, next) catch |err| return diskError(err);
+        self.disk.adopt_tree(self.inner, self.files, next_name) catch |err| return diskError(err);
         self.fault_io.init(self.inner, .{
             .write = .none,
             .read = .none,
@@ -144,14 +143,8 @@ pub const Machine = struct {
         self.files.close(self.inner);
     }
 
-    fn deleteFiles(self: *Machine) void {
-        var buffer: [16]u8 = undefined; // SAFETY: `directoryName` writes it.
-        const name = directoryName(&buffer, self.starts_count);
-        self.root.deleteTree(self.inner, name) catch {}; // They are only in the way.
-    }
-
-    fn directoryName(buffer: *[16]u8, number: u32) []const u8 {
-        return std.fmt.bufPrint(buffer, "{d}", .{number}) catch unreachable; // SAFETY: 10 digits
+    fn deleteFiles(self: *Machine) Error!void {
+        self.root.deleteTree(self.inner, disk_name) catch return error.DiskOfMachine;
     }
 
     fn diskError(err: anyerror) Error {

@@ -611,6 +611,11 @@ fn parseBoolean(text: []const u8) ConfigError!bool {
     return error.InvalidParameterValue;
 }
 
+/// Milliseconds, for a time like `1s` or `7d`. A number without a unit is one of milliseconds.
+pub fn parseMilliseconds(text: []const u8) ConfigError!i64 {
+    return parseAmount(text, &time_units, time_units[time_units.len - 1]);
+}
+
 /// Reads a number with one of the units, or without for `alone`.
 fn parseAmount(text: []const u8, units: []const Unit, alone: Unit) ConfigError!i64 {
     const trimmed = std.mem.trim(u8, text, " ");

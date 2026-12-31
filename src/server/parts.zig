@@ -18,6 +18,7 @@
 //! Allocation: a part at a time, while they are read back.
 
 const std = @import("std");
+const silica = @import("silica");
 const strata = @import("strata");
 const synod = @import("synod");
 
@@ -315,7 +316,7 @@ pub const Parts = struct {
         const file = what.file orelse return;
         if (!self.has_sync) return;
         try file.sync(self.io);
-        try syncDirectory(self.io, self.dir);
+        try silica.directory.sync(self.io, self.dir);
     }
 
     pub fn endSync(self: *Parts, what: Sync) !void {
@@ -389,13 +390,6 @@ pub const Parts = struct {
         // The database will say that this server has them.
         if (!self.has_sync) return;
         try file.file.sync(self.io);
-        try syncDirectory(self.io, self.dir);
+        try silica.directory.sync(self.io, self.dir);
     }
 };
-
-/// The names in a directory survive a power failure only after this.
-pub fn syncDirectory(io: Io, dir: Io.Dir) !void {
-    if (@import("builtin").os.tag == .windows) return;
-    const file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(io);
-}

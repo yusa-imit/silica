@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crc32c = @import("strata").codec.crc32c;
+const directory = @import("directory.zig");
 const page_mod = @import("page.zig");
 
 const Allocator = std.mem.Allocator;
@@ -173,7 +174,7 @@ pub const OldFile = struct {
             // Whoever wrote the log can have ended before it was on the disk. From here on it is
             // the only good copy of the pages that are written.
             try file.sync(self.io);
-            try syncDirectoryOf(self.io, log_path);
+            try directory.syncParentOf(self.io, log_path);
             try self.write(&frames);
             break :done true;
         };
@@ -293,18 +294,4 @@ fn setAside(io: Io, gpa: Allocator, log_path: []const u8) !void {
         log.warn("{s} is no log of this database: it is {s} now", .{ log_path, new_path });
         return;
     }
-}
-
-/// Waits until the name of a new file is on the disk. A sync of the file does not do that.
-pub fn syncDirectoryOf(io: Io, path: []const u8) !void {
-    // Windows cannot open a directory for this, and does not need it.
-    if (builtin.os.tag == .windows) return;
-    const name = std.fs.path.dirname(path) orelse ".";
-    const directory = Io.Dir.cwd().openFile(io, name, .{}) catch |err| switch (err) {
-        // A directory can allow new files and not allow to be read. SQLite goes on as well.
-        error.AccessDenied, error.PermissionDenied => return,
-        else => return err,
-    };
-    defer directory.close(io);
-    try directory.sync(io);
 }

@@ -12,6 +12,7 @@ const btree = @import("../storage/btree.zig");
 const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
 const constraint_mod = @import("constraint.zig");
+const directory = @import("../storage/directory.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const index_build = @import("index_build.zig");
@@ -77,7 +78,7 @@ pub fn run(io: Io, gpa: Allocator, name: []const u8, options: engine.OpenOptions
     try keepOldFile(io, path, kept_path, new_path);
     const cwd = Io.Dir.cwd();
     try cwd.rename(new_path, cwd, path, io);
-    try old_file.syncDirectoryOf(io, path);
+    try directory.syncParentOf(io, path);
     log.info("{s} has the new file format now. The old file is {s}", .{ path, kept_path });
 }
 

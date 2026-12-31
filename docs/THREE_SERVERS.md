@@ -141,3 +141,7 @@ it with a new number.
 **For a backup**, take [pg_dump](OPERATIONS_GUIDE.md#pg_dump-a-backup-of-a-running-server) from any of the servers,
 while all of them go on. One that does not lead can be a little behind. The file goes into a new database, or with
 psql into the group, through the server that leads.
+
+Each server can also have [an archive](OPERATIONS_GUIDE.md#an-archive-back-to-any-moment) of its own, and one of them
+is enough. What `silica restore` makes out of it is a database on its own, from which you can take the rows that you
+miss. A new group can also begin with it, like with a database that you have already.

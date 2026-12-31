@@ -12,6 +12,8 @@ const Uncancelable = silica.uncancelable.Uncancelable;
 const connection_mod = @import("connection.zig");
 const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
+const archiver_mod = @import("archiver.zig");
+const Archiver = archiver_mod.Archiver;
 const login_mod = @import("login.zig");
 const options_mod = @import("options.zig");
 const settings_file = @import("settings_file.zig");
@@ -284,6 +286,7 @@ pub const Server = struct {
     /// Each connection has a session of its own on it.
     database: *Database,
     group: ?*Group,
+    archiver: ?*Archiver,
     clients: *Clients,
     /// Set when `start` has to return.
     ended: *Io.Event,
@@ -314,6 +317,8 @@ pub const Server = struct {
         environ_map: ?*const std.process.Environ.Map = null,
         /// If the server is one of a group.
         group: ?*const group_mod.Options = null,
+        /// If the server writes an archive of the database.
+        archive: ?*const archiver_mod.Options = null,
     };
 
     /// Initialize a new server with the given configuration
@@ -330,6 +335,11 @@ pub const Server = struct {
             .is_of_group = config.group != null,
         });
         errdefer database.close();
+        const archiver: ?*Archiver = if (config.archive) |options|
+            try .open(allocator, io, database.storage, options)
+        else
+            null;
+        errdefer if (archiver) |some| allocator.destroy(some);
         database.advisory_locks.activity.setServer(io);
 
         // Create the TCP listener
@@ -363,6 +373,7 @@ pub const Server = struct {
             .listener = listener,
             .database = database,
             .group = group,
+            .archiver = archiver,
             .clients = clients,
             .ended = ended,
             .environ_map = config.environ_map,
@@ -379,6 +390,7 @@ pub const Server = struct {
         self.listener.deinit(self.io);
         if (self.group) |group| group.close();
         self.database.close();
+        if (self.archiver) |archiver| self.allocator.destroy(archiver);
         self.allocator.destroy(self.database);
         self.allocator.destroy(self.clients);
         self.allocator.destroy(self.ended);
@@ -391,6 +403,8 @@ pub const Server = struct {
         self.running = true;
         if (self.group) |group| try group.start();
         defer if (self.group) |group| group.stop();
+        if (self.archiver) |archiver| try archiver.start();
+        defer if (self.archiver) |archiver| archiver.stop();
         var accepting = try self.io.concurrent(acceptClients, .{self});
         defer _ = accepting.cancel(self.io) catch {};
         log.info("Silica server listening on {f}", .{self.address});
