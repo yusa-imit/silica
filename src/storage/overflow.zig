@@ -17,7 +17,7 @@
 const std = @import("std");
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
-const varint = @import("../util/varint.zig");
+const varint = @import("strata").codec.varint;
 
 const PageEdit = pages_mod.PageEdit;
 const Pages = pages_mod.Pages;
@@ -62,7 +62,7 @@ pub fn maxInlineSize(page_size: u32) u32 {
 /// Returns the number of value bytes to store inline.
 pub fn inlineValueSize(page_size: u32, key: []const u8) u32 {
     const max_inline = maxInlineSize(page_size);
-    const key_len_size: u32 = @intCast(varint.encodedLen(key.len));
+    const key_len_size: u32 = varint.encoded_size(key.len);
     const key_overhead = key_len_size + @as(u32, @intCast(key.len));
     // value_len varint: we need to account for the full value length varint,
     // which encodes the TOTAL value length (not just inline portion).
@@ -77,8 +77,8 @@ pub fn inlineValueSize(page_size: u32, key: []const u8) u32 {
 
 /// Check whether a key-value pair requires overflow pages.
 pub fn needsOverflow(page_size: u32, key: []const u8, value: []const u8) bool {
-    const key_len_size: u32 = @intCast(varint.encodedLen(key.len));
-    const val_len_size: u32 = @intCast(varint.encodedLen(value.len));
+    const key_len_size: u32 = varint.encoded_size(key.len);
+    const val_len_size: u32 = varint.encoded_size(value.len);
     const cell_size = key_len_size + @as(u32, @intCast(key.len)) + val_len_size +
         @as(u32, @intCast(value.len));
     return cell_size > maxInlineSize(page_size);
