@@ -124,8 +124,8 @@ others. The one that leads comes last. Then the lead moves only once.
 Update the servers in the same way: one after the other, and the one that leads last. The group goes on meanwhile.
 
 **Do not create or alter tables until all of them have the new version, and commit no transaction that changes
-more than 15 MB.** An older server ends when it gets something from a newer one that it does not know, with this in its
-log:
+more than 15 MB.** An older server ends when it gets something from a newer one that it does not know, and v2.0.0
+then only has this in its log:
 
 ```text
 error(group): the log of the group has failed, so the server ends: StateMachineFailed
