@@ -4,6 +4,8 @@
 //! Only the simple protocol, without a password.
 
 const std = @import("std");
+const Connection = @import("synod_failures").Connection;
+
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -26,34 +28,19 @@ pub const Reply = struct {
 };
 
 pub const Client = struct {
-    io: Io,
-    gpa: Allocator,
-    stream: Io.net.Stream,
-    timeout: Io.Timeout,
-    /// What has arrived and belongs to no reply yet starts at `start`.
-    buffer: std.ArrayList(u8) = .empty,
-    start: usize = 0,
+    connection: Connection,
     /// Whether the server has said last that another one takes changes.
     is_standby: bool = false,
 
     pub fn open(gpa: Allocator, io: Io, port: u16, timeout_ms: u32) !Client {
-        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        var self: Client = .{
-            .io = io,
-            .gpa = gpa,
-            .stream = try address.connect(io, .{ .mode = .stream }),
-            .timeout = .{ .duration = .{
-                .raw = .fromMilliseconds(timeout_ms),
-                .clock = .awake,
-            } },
-        };
+        var self: Client = .{ .connection = try .open(gpa, io, port, timeout_ms) };
         errdefer self.close();
         const settings = "user\x00test\x00database\x00test\x00\x00";
         var startup: [8 + settings.len]u8 = undefined;
         std.mem.writeInt(u32, startup[0..4], startup.len, .big);
         std.mem.writeInt(u32, startup[4..8], 3 << 16, .big);
         startup[8..].* = settings.*;
-        try self.write(&startup);
+        try self.connection.send(&startup);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const greeting = try self.receive(arena.allocator());
@@ -62,23 +49,18 @@ pub const Client = struct {
     }
 
     pub fn close(self: *Client) void {
-        self.stream.close(self.io);
-        self.buffer.deinit(self.gpa);
-    }
-
-    fn write(self: *Client, bytes: []const u8) !void {
-        var writer = self.stream.writer(self.io, &.{});
-        writer.interface.writeAll(bytes) catch return writer.err.?;
+        self.connection.close();
     }
 
     pub fn send(self: *Client, sql: []const u8) !void {
-        const bytes = try self.gpa.alloc(u8, 5 + sql.len + 1);
-        defer self.gpa.free(bytes);
+        const gpa = self.connection.gpa;
+        const bytes = try gpa.alloc(u8, 5 + sql.len + 1);
+        defer gpa.free(bytes);
         bytes[0] = 'Q';
         std.mem.writeInt(u32, bytes[1..5], @intCast(bytes.len - 1), .big);
         @memcpy(bytes[5..][0..sql.len], sql);
         bytes[bytes.len - 1] = 0;
-        try self.write(bytes);
+        try self.connection.send(bytes);
     }
 
     /// The reply is in `arena`.
@@ -88,7 +70,7 @@ pub const Client = struct {
     }
 
     pub fn receive(self: *Client, arena: Allocator) !Reply {
-        const deadline = self.timeout.toDeadline(self.io);
+        const deadline = self.connection.deadline();
         var rows: std.ArrayList(Row) = .empty;
         var failure: ?Failure = null;
         while (true) {
@@ -114,34 +96,19 @@ pub const Client = struct {
     const Message = struct { type: u8, bytes: []const u8 };
 
     fn receiveMessage(self: *Client, arena: Allocator, deadline: Io.Timeout) !Message {
-        if (self.start == self.buffer.items.len) {
-            self.buffer.clearRetainingCapacity();
-            self.start = 0;
-        }
         while (true) {
-            const rest = self.buffer.items[self.start..];
-            if (rest.len >= 5) {
-                const len = std.mem.readInt(u32, rest[1..5], .big);
+            const arrived = self.connection.arrived();
+            if (arrived.len >= 5) {
+                const len = std.mem.readInt(u32, arrived[1..5], .big);
                 if (len < 4 or len > 1 << 30) return error.InvalidReply;
-                if (rest.len > len) {
-                    self.start += len + 1;
-                    return .{ .type = rest[0], .bytes = try arena.dupe(u8, rest[5 .. len + 1]) };
+                if (arrived.len > len) {
+                    self.connection.take(len + 1);
+                    const bytes = try arena.dupe(u8, arrived[5 .. len + 1]);
+                    return .{ .type = arrived[0], .bytes = bytes };
                 }
             }
-            try self.receiveMore(deadline);
+            try self.connection.more(deadline);
         }
-    }
-
-    fn receiveMore(self: *Client, deadline: Io.Timeout) !void {
-        try self.buffer.ensureUnusedCapacity(self.gpa, 64 * 1024);
-        var data = [_][]u8{self.buffer.unusedCapacitySlice()};
-        const operation: Io.Operation = .{
-            .net_read = .{ .socket_handle = self.stream.socket.handle, .data = &data },
-        };
-        const result = try self.io.operateTimeout(operation, deadline);
-        const len = (try result.net_read).data_len;
-        if (len == 0) return error.Disconnected;
-        self.buffer.items.len += len;
     }
 
     fn readRow(arena: Allocator, reader: *Io.Reader) !Row {

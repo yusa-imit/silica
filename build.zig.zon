@@ -16,10 +16,11 @@
             .hash = "strata-0.7.0-eginAVwEIwAT202Stt6WJNp2pjFMulolyBogiXd6tEIn",
         },
         .synod = .{
-            // v0.6.0, a new server that is a voter only when the group can go on with it, and one sync
-            // for all messages that have come together
-            .url = "https://github.com/yusa-imit/synod/archive/06078a2af3db5964941a59ae3802bb6c8ade8ad8.tar.gz",
-            .hash = "synod-0.6.0-yMxxPy_BIwBb3tXSYjZwOp1xzW39i09unhqx_-uJjRVE",
+            // v0.6.0, a new server that is a voter only when the group can go on with it, one sync for
+            // all messages that have come together, a leader that gives its place away before it stops,
+            // and the tools of `tests/group`
+            .url = "https://github.com/yusa-imit/synod/archive/41598f751de1cd051a9f70f79e0687ec65d57b8e.tar.gz",
+            .hash = "synod-0.6.0-yMxxPwonJAApk5cG3TFhMdI2dqE_bPX47XfWa05EsTFY",
         },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
