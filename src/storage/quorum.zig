@@ -29,7 +29,8 @@ pub const Quorum = struct {
 
     pub const Outcome = enum {
         committed,
-        /// The transaction has changed nothing. What it has read may be old.
+        /// The transaction has changed nothing. What it has read is of a commit that counts, but
+        /// may be old.
         unchanged,
     };
 
@@ -59,7 +60,8 @@ pub const Quorum = struct {
     }
 
     /// Commits the transaction when most of the servers have it. It is over when this returns, also
-    /// with an error, and then nobody has seen what it has changed.
+    /// with an error, and then nobody has seen what it has changed. Others may begin a transaction
+    /// on top of it meanwhile, which is lost with it.
     pub fn commit(self: Quorum, transaction: *Transaction, token: u64) Error!Outcome {
         return self.vtable.commit(self.context, transaction, token);
     }

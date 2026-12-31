@@ -51,8 +51,9 @@ psql "host=10.0.0.1,10.0.0.2,10.0.0.3 port=5433 target_session_attrs=read-write"
   each server keeps the parts in `app.db-raft` until the last one is there. No other change is committed
   meanwhile, so copy much data in several transactions if others are to write. One that changes gigabytes can
   keep a server busy for longer than `--raft-timeout`, and another one leads then.
-- **A commit waits for two disks and the network, and a read for the network**, as the table shows. In a group there
-  is one commit at a time, so more clients do not make more commits. Put what belongs together into one transaction.
+- **A commit waits for two disks and the network, and a read for the network**, as the tables show. Many clients
+  make more commits than one, because the next one can begin while others are on their way. A single client gets no
+  more than one for each round trip, so put what belongs together into one transaction.
 - **Settings** are those of each server. Give all of them the same `silica.conf`.
 - `--raft-name` has to differ between groups whose servers can reach each other.
 
@@ -61,10 +62,13 @@ nearly nothing:
 
 | | Three servers | One alone |
 |---|---|---|
-| INSERT of one row and commit, 1 client | 2,200 | 5,000 |
-| The same, 32 clients | 2,200 | 9,600 |
-| SELECT of one row by its key, 1 client | 5,900 | 21,000 |
-| The same, 32 clients | 65,000 | 113,000 |
+| INSERT of one row and commit, 1 client | 2,500 | 6,000 |
+| The same, 32 clients | 7,200 | 11,500 |
+| SELECT of one row by its key, 1 client | 5,600 | 17,500 |
+| The same, 32 clients | 38,000 | 98,000 |
+
+With a network that takes a millisecond there and back, 32 clients make about 5,800 commits per second, and one makes
+540.
 
 ## Servers That Come and Go
 

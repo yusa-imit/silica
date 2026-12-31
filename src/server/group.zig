@@ -20,12 +20,14 @@
 //!
 //! How a commit goes, on the leader:
 //!   1. The session has changed pages in a transaction of the store, and nobody else can begin one
-//!      meanwhile. `commit` puts what has changed into the log and waits.
-//!   2. When most servers have it, the host calls `apply`. There the transaction of the session is
-//!      still open, and it is committed as it is. On other servers `apply` makes the same changes
-//!      in a transaction of its own.
+//!      meanwhile. `commit` puts what has changed into the log, proposes the transaction to the
+//!      store, and waits. The next session builds on it, but nobody can read it yet.
+//!   2. When most servers have it, the host calls `apply`. There the store hears that the commit of
+//!      the session counts. On other servers `apply` makes the same changes in a transaction of its
+//!      own.
 //! If another server comes to lead in between, and has something else at that place in the log, the
-//! transaction is rolled back, and the client is told that it has to be repeated.
+//! commit is taken back, and with it all that is built on it. The clients are told that they have
+//! to repeat their transactions.
 //!
 //! What has changed too much for one record goes into the log in parts, and is committed with the
 //! last one. Until then the servers keep the parts in files (`parts.zig`). Those that do not lead
@@ -103,6 +105,10 @@ const limits: synod.types.Message.Limits = .{
 /// So that the others go on hearing the leader while they take one.
 const part_len_max = 4 << 20;
 
+/// What a transaction has changed waits in memory for the others. If it is this many pages, it goes
+/// to the disk first, and that has to wait for the commits before it.
+const pages_waiting_max = 128;
+
 const entries_max = 1 << 17;
 const ticks_per_timeout = 20;
 
@@ -165,9 +171,9 @@ pub const Group = struct {
     term: Term = .zero,
     /// Another server has led after this term, or in it.
     term_over: Term = .zero,
-    /// The commit that is on its way. There is only one, because its session has the only
-    /// transaction of the store.
-    pending: ?*Pending = null,
+    /// The commits that are on their way, all in `term`, the oldest first. Each is built on the one
+    /// before it, and is proposed to the store.
+    pending: std.Deque(*Pending) = .empty,
     /// The last commit in the database.
     committed: Position,
     /// The last record of the log that this server has, `committed` or a part after it.
@@ -220,7 +226,7 @@ pub const Group = struct {
 
     /// A session waits for this in `commit`.
     const Pending = struct {
-        /// Open until there is an outcome.
+        /// The session ends it when there is an outcome.
         transaction: *Transaction,
         position: Position,
         outcome: ?Outcome = null,
@@ -396,7 +402,8 @@ pub const Group = struct {
     /// Precondition: not running, and no session is open.
     pub fn close(self: *Group) void {
         const gpa = self.gpa;
-        assert(self.pending == null);
+        assert(self.pending.len == 0);
+        self.pending.deinit(gpa);
         self.endFollowing();
         self.parts.close();
         self.storage.quorum = null;
@@ -444,7 +451,7 @@ pub const Group = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.stopLeading();
-        if (self.pending != null) self.settle(.unknown);
+        self.takeBack(.unknown);
     }
 
     fn run(self: *Group) Io.Cancelable!void {
@@ -495,8 +502,9 @@ pub const Group = struct {
         self.host.read_barrier() catch return error.NotLeader;
     }
 
-    /// The session has the transaction of the store, so nothing is applied now, and what was
-    /// applied before is in it. If this server leads, that is all there is in the log.
+    /// The session has the transaction of the store, so nothing of another server is applied now,
+    /// and what was applied before is in it, as is all that is on its way. If this server leads,
+    /// that is all there is in the log.
     fn begin(context: *anyopaque) Quorum.Error!u64 {
         const self: *Group = @ptrCast(@alignCast(context));
         self.mutex.lockUncancelable(self.io);
@@ -521,11 +529,21 @@ pub const Group = struct {
             errdefer transaction.rollback(io);
             const term: Term = @fromBackingInt(token);
             if (!try self.appendChanges(&pending, term)) {
+                // The client may hear of what it has read.
+                transaction.await_base(io) catch |err| return baseError(err);
                 transaction.rollback(io);
                 return .unchanged;
             }
         }
-        return switch (self.awaitOutcome(&pending)) {
+        const outcome = self.awaitOutcome(&pending);
+        // The store knows by now, so this does not wait.
+        if (transaction.commit_finish(io)) |_| {
+            assert(outcome == .committed);
+        } else |_| {
+            assert(outcome != .committed);
+            transaction.rollback(io);
+        }
+        return switch (outcome) {
             .committed => .committed,
             .lost => error.CommitLost,
             .unknown => error.CommitUnknown,
@@ -572,9 +590,6 @@ pub const Group = struct {
                 return changesError(err);
             part.is_last = changes.is_over;
             part.write(record.items[0..Part.size]);
-            // Without the lock: nothing would be applied meanwhile, and the log needs that before
-            // it has room again.
-            self.host.room_wait() catch |err| return appendError(err);
             try self.append(record.items, pending, term, part.is_last);
         }
     }
@@ -586,13 +601,42 @@ pub const Group = struct {
         term: Term,
         is_last: bool,
     ) Quorum.Error!void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        assert(self.pending == null);
-        const position = self.host.append_in(term, record) catch |err| return appendError(err);
-        if (!is_last) return;
-        pending.position = position;
-        self.pending = pending;
+        const io = self.io;
+        const transaction = pending.transaction;
+        // Both without the lock: nothing would be applied meanwhile, which is what they wait for.
+        if (is_last) transaction.log_ahead(io, pages_waiting_max) catch |err| return baseError(err);
+        self.host.room_wait() catch |err| return appendError(err);
+        const proposed = proposed: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            // What it is built on is not in the log then.
+            if (transaction.has_lost_base(io)) return error.CommitLost;
+            try self.pending.ensureUnusedCapacity(self.gpa, 1);
+            const position = self.host.append_in(term, record) catch |err| return appendError(err);
+            if (!is_last) return;
+            pending.position = position;
+            notePosition(transaction, position);
+            transaction.propose(io) catch |err| break :proposed err;
+            if (self.pending.back()) |last| assert(last.position.term == position.term);
+            self.pending.pushBackAssumeCapacity(pending);
+        };
+        // The others get it, so nothing can be built here that is not built on it.
+        proposed catch |err| {
+            log.err("could not keep a commit that the group may have, so the server ends: {t}", .{
+                err,
+            });
+            self.fail();
+            return error.CommitUnknown;
+        };
+    }
+
+    /// What a transaction is built on did not come to be, or the disk has failed.
+    fn baseError(err: strata.store.Error) Quorum.Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Failed => error.CommitLost,
+            else => error.StorageFailed,
+        };
     }
 
     fn changesError(err: anyerror) Quorum.Error {
@@ -629,24 +673,42 @@ pub const Group = struct {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             if (pending.outcome) |outcome| return outcome;
-            assert(self.pending == pending);
+            assert(self.pending.len > 0);
             if (self.leads()) {
                 // See `followLeader`.
                 assert(pending.position.term == self.term);
                 continue;
             }
-            self.settle(.unknown);
+            self.takeBack(.unknown);
             return .unknown;
         }
     }
 
-    /// Ends the transaction that is on its way. Precondition: `mutex` held.
-    fn settle(self: *Group, outcome: Pending.Outcome) void {
-        const pending = self.pending.?;
+    /// The oldest commit that is on its way counts. Precondition: `mutex` held.
+    fn settle(self: *Group) !void {
+        const pending = self.pending.front().?;
+        self.storage.store.settle(self.io, pending.transaction.lsn) catch |err| {
+            self.storage.store.take_back(self.io);
+            self.tellFirst(.failed);
+            self.takeBack(.unknown);
+            return err;
+        };
+        self.tellFirst(.committed);
+    }
+
+    /// The commits that are on their way do not count here, whether they come later or not.
+    /// Precondition: `mutex` held.
+    fn takeBack(self: *Group, outcome: Pending.Outcome) void {
+        assert(outcome != .committed);
+        self.storage.store.take_back(self.io);
+        while (self.pending.len > 0) self.tellFirst(outcome);
+    }
+
+    /// Precondition: the store knows of it.
+    fn tellFirst(self: *Group, outcome: Pending.Outcome) void {
+        const pending = self.pending.popFront().?;
         assert(pending.outcome == null);
-        if (outcome != .committed) pending.transaction.rollback(self.io);
         pending.outcome = outcome;
-        self.pending = null;
         pending.event.set(self.io);
     }
 
@@ -675,9 +737,9 @@ pub const Group = struct {
         if (!now.ready) return;
         // This server has everything now that is in the log of older terms. A commit that is still
         // on its way is not there, so another server has led since. If that one had nothing to
-        // write, only this tells of it, and the commit would keep all others from writing.
-        if (self.pending) |pending| {
-            if (now.term.order(pending.position.term) == .gt) self.settle(.lost);
+        // write, only this tells of it, and others would go on building on the commit.
+        if (self.pending.front()) |pending| {
+            if (now.term.order(pending.position.term) == .gt) self.takeBack(.lost);
         }
         if (now.term.order(self.term_over) != .gt) return;
         // What another server had begun is over too, and the sessions need the store.
@@ -784,8 +846,9 @@ pub const Group = struct {
         const wait: Io.Duration = .fromSeconds(5);
         pages.begin(.{ .duration = .{ .raw = wait, .clock = .awake } }) catch |err|
             return changeError(err);
-        // Nobody else can change the list now.
+        // Nobody else can change the list now. `servers` has the change of the commit before.
         errdefer if (pages.is_writing) pages.rollback();
+        pages.awaitBase() catch |err| return changeError(err);
         var next = try self.nextServers(change) orelse return pages.rollback();
         defer next.deinit(self.gpa);
         servers_mod.write(&pages, &next) catch |err| return changeError(err);
@@ -918,13 +981,9 @@ pub const Group = struct {
         const self: *Group = @ptrCast(@alignCast(ptr));
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        if (self.pending) |pending| if (std.meta.eql(pending.position, at)) {
+        if (self.pending.front()) |pending| if (std.meta.eql(pending.position, at)) {
             // It would read the same after `record`, which was made of it.
-            commitWith(self.io, pending.transaction, at) catch |err| {
-                self.settle(.failed);
-                return applyError(err);
-            };
-            self.settle(.committed);
+            self.settle() catch |err| return applyError(err);
             return self.noteCommit(at);
         };
         const part: ?Part = .of(record);
@@ -933,8 +992,8 @@ pub const Group = struct {
             self.endFollowing();
             return self.keepPart(head, record, at);
         };
-        // All of an older term comes before what is new, so the commit is not there.
-        const pending = self.pending;
+        // All of an older term comes before what is new, so the commits are not there.
+        const pending = self.pending.front();
         const is_over = pending != null and at.term.order(pending.?.position.term) == .gt;
         self.makeWay(at, if (is_over) .lost else .unknown);
         if (part) |head| if (!head.is_last) {
@@ -1005,11 +1064,11 @@ pub const Group = struct {
     }
 
     /// Something comes, up to `at`, that no session of this server has done. So another server has
-    /// led in the term of `at` or after it. `outcome` is what that says of a commit on its way.
+    /// led in the term of `at` or after it. `outcome` is what that says of commits on their way.
     fn makeWay(self: *Group, at: Position, outcome: Pending.Outcome) void {
         if (at.term.order(self.term_over) == .gt) self.term_over = at.term;
         self.stopLeading();
-        if (self.pending != null) self.settle(outcome);
+        self.takeBack(outcome);
     }
 
     /// Precondition: `makeWay`. Gives the mutex back while it waits for the store.
@@ -1078,11 +1137,15 @@ pub const Group = struct {
     /// The database knows then up to where it has the log. After an error the transaction is still
     /// to be rolled back.
     fn commitWith(io: Io, transaction: *Transaction, at: Position) !void {
+        notePosition(transaction, at);
+        try transaction.commit(io);
+    }
+
+    fn notePosition(transaction: *Transaction, at: Position) void {
         var note: strata.store.Note = @splat(0);
         std.mem.writeInt(u64, note[0..8], @backingInt(at.term), .little);
         std.mem.writeInt(u64, note[8..16], at.end, .little);
         transaction.note_set(note);
-        try transaction.commit(io);
     }
 
     fn readPosition(io: Io, storage: *Storage) !Position {
@@ -1154,7 +1217,7 @@ fn testGroup(storage: *Storage, dir: Io.Dir) !Group {
     group.is_leading = .init(false);
     group.term = .zero;
     group.term_over = .zero;
-    group.pending = null;
+    group.pending = .empty;
     group.is_following = false;
     group.log_is_long = .unset;
     group.committed = try Group.readPosition(io, storage);
@@ -1163,7 +1226,44 @@ fn testGroup(storage: *Storage, dir: Io.Dir) !Group {
     return group;
 }
 
-test "what becomes of a commit when another server leads" {
+/// What a session does in `Group.commit` until it waits, and after it.
+const TestCommit = struct {
+    transaction: Transaction = undefined,
+    pending: Group.Pending = undefined,
+
+    fn begin(self: *TestCommit, group: *Group, at: Position) !void {
+        const io = group.io;
+        try group.storage.store.begin_write(&self.transaction, io, .none);
+        errdefer self.transaction.rollback(io);
+        const page = try self.transaction.create(io, strata.store.page_type_min);
+        self.transaction.release_edit(page);
+        Group.notePosition(&self.transaction, at);
+        self.pending = .{ .transaction = &self.transaction, .position = at };
+        try self.transaction.propose(io);
+        try group.pending.pushBack(group.gpa, &self.pending);
+    }
+
+    fn expect(self: *TestCommit, io: Io, outcome: ?Group.Pending.Outcome) !void {
+        if (outcome != null) self.pending.event.waitUncancelable(io);
+        try std.testing.expectEqual(outcome, self.pending.outcome);
+        if (outcome == null) return;
+        if (outcome == .committed) return self.transaction.commit_finish(io);
+        try std.testing.expectError(error.Failed, self.transaction.commit_finish(io));
+        self.transaction.rollback(io);
+    }
+};
+
+/// What the host does with what comes from another server. It waits for the sessions whose commits
+/// are lost, so it needs a thread of its own.
+fn testFollow(group: *Group, record: ?[]const u8, database: []const u8, at: Position) !void {
+    Group.enter(group);
+    defer Group.leave(group);
+    if (record) |bytes| return Group.apply(group, bytes, at);
+    var reader: Io.Reader = .fixed(database);
+    return Group.restore(group, &reader, at);
+}
+
+test "what becomes of commits when another server leads" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var own: silica.engine.Database = try .open(io, gpa, ":memory:", .{});
@@ -1172,12 +1272,16 @@ test "what becomes of a commit when another server leads" {
     defer other.close();
     var transaction: Transaction = undefined;
 
+    // The other server has the first commit, which counts, and then one of its own.
     var record: std.ArrayList(u8) = .empty;
     defer record.deinit(gpa);
-    try other.storage.store.begin_write(&transaction, io, .none);
-    transaction.release_edit(try transaction.create(io, strata.store.page_type_min));
-    try std.testing.expect(try transaction.write_changes(io, gpa, &record, 1 << 20));
-    try transaction.commit(io);
+    for (0..2) |_| {
+        record.clearRetainingCapacity();
+        try other.storage.store.begin_write(&transaction, io, .none);
+        transaction.release_edit(try transaction.create(io, strata.store.page_type_min));
+        try std.testing.expect(try transaction.write_changes(io, gpa, &record, 1 << 20));
+        try transaction.commit(io);
+    }
     var database: Io.Writer.Allocating = .init(gpa);
     defer database.deinit();
     {
@@ -1190,39 +1294,47 @@ test "what becomes of a commit when another server leads" {
     defer tmp.cleanup();
     var group = try testGroup(own.storage, tmp.dir);
     defer group.parts.close();
-    const before: Position = .{ .term = @fromBackingInt(3), .end = 10 };
-    const after: Position = .{ .term = @fromBackingInt(4), .end = 1 };
+    defer group.pending.deinit(gpa);
+    var term: u64 = 3;
     for ([_]Group.Pending.Outcome{ .lost, .unknown }) |expected| {
-        try own.storage.store.begin_write(&transaction, io, .none);
-        var pending: Group.Pending = .{ .transaction = &transaction, .position = before };
-        group.pending = &pending;
-        Group.enter(&group);
-        defer Group.leave(&group);
-        if (expected == .lost) {
-            // The log had no such commit before this one.
-            try Group.apply(&group, record.items, after);
-        } else {
-            // All that the log had until now, and nobody can tell what that was.
-            var reader: Io.Reader = .fixed(database.written());
-            try Group.restore(&group, &reader, after);
+        defer term += 2;
+        const after: Position = .{ .term = @fromBackingInt(term + 1), .end = 1 };
+        var commits: [3]TestCommit = @splat(.{});
+        for (&commits, 10..) |*commit, end| {
+            try commit.begin(&group, .{ .term = @fromBackingInt(term), .end = end });
         }
-        try std.testing.expectEqual(expected, pending.outcome);
-        try std.testing.expect(group.pending == null);
+        try testFollow(&group, "", "", commits[0].pending.position);
+        try commits[0].expect(io, .committed);
+        try commits[1].expect(io, null);
+        try std.testing.expectEqual(2, group.pending.len);
+        // Either a commit before which the log had no such ones, or all that it had until now, and
+        // nobody can tell what that was.
+        const bytes = if (expected == .lost) record.items else null;
+        const written = database.written();
+        var following = try io.concurrent(testFollow, .{ &group, bytes, written, after });
+        for (commits[1..]) |*commit| try commit.expect(io, expected);
+        try following.await(io);
+        try std.testing.expectEqual(0, group.pending.len);
+        try std.testing.expectEqual(after, try Group.readPosition(io, own.storage));
     }
 
     // The server that led in between has written nothing before this one leads again.
+    var commit: TestCommit = .{};
+    try commit.begin(&group, .{ .term = @fromBackingInt(term), .end = 10 });
     try own.storage.store.begin_write(&transaction, io, .none);
-    var pending: Group.Pending = .{ .transaction = &transaction, .position = before };
-    group.pending = &pending;
-    group.followLeader(.{ .term = after.term, .leader = .none, .ready = false });
-    try std.testing.expectEqual(null, pending.outcome);
-    group.term_over = before.term;
-    group.followLeader(.{ .term = after.term, .leader = @fromBackingInt(1), .ready = true });
-    try std.testing.expectEqual(.lost, pending.outcome);
-    try std.testing.expect(group.pending == null);
+    const later: Term = @fromBackingInt(term + 1);
+    group.followLeader(.{ .term = later, .leader = .none, .ready = false });
+    try commit.expect(io, null);
+    group.term_over = @fromBackingInt(term);
+    group.followLeader(.{ .term = later, .leader = @fromBackingInt(1), .ready = true });
+    try commit.expect(io, .lost);
+    try std.testing.expectEqual(0, group.pending.len);
     try std.testing.expect(group.is_leading.load(.acquire));
-    // The others can write again
+    // What was begun on top of it is lost too, and the others can write again.
+    try std.testing.expect(transaction.has_lost_base(io));
+    transaction.rollback(io);
     try own.storage.store.begin_write(&transaction, io, .none);
+    try std.testing.expect(!transaction.has_lost_base(io));
     transaction.rollback(io);
 }
 

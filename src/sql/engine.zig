@@ -3312,9 +3312,9 @@ pub const Database = struct {
         errdefer result.close(self.allocator);
         // The client hears of it before the transaction is committed.
         if (is_statement and !scope.is_transaction and self.pages.is_writing) {
-            self.pages.awaitBase() catch |err| {
+            self.awaitBase() catch |err| {
                 self.takeBack(scope);
-                return storageError(err);
+                return err;
             };
         }
         if (is_statement and scope.access != .none) self.noteCounting();
@@ -3406,8 +3406,16 @@ pub const Database = struct {
     fn causeOf(self: *Database, err: EngineError) EngineError {
         if (!self.pages.is_writing) return err;
         if (self.pages.has_lost_lead) return EngineError.NotLeader;
-        self.pages.awaitBase() catch |cause| return storageError(cause);
+        self.awaitBase() catch |cause| return cause;
         return err;
+    }
+
+    /// If what the transaction builds on is lost, there is no savepoint in it to go back to.
+    fn awaitBase(self: *Database) EngineError!void {
+        self.pages.awaitBase() catch |err| {
+            self.failTransaction();
+            return storageError(err);
+        };
     }
 
     fn takeBack(self: *Database, scope: *const Scope) void {

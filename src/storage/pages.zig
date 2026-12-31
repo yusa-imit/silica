@@ -101,7 +101,8 @@ pub const Pages = struct {
     /// Valid while `is_writing`.
     transaction: Transaction = undefined,
     is_writing: bool = false,
-    /// Whether the commit that the transaction builds on is known to be on the disk.
+    /// Whether the commit that the transaction builds on is known to be on the disk, or to count
+    /// for the other servers.
     has_durable_base: bool = false,
     /// How many transactions there have been, to tell one from the next.
     transaction_count: u64 = 0,
@@ -265,12 +266,17 @@ pub const Pages = struct {
         return self.keep(try self.backing.store.begin_read(self.io));
     }
 
-    /// The commit that a transaction would build on now, once it is durable. For a session that may
-    /// write later, and only if all that it has read by then still holds.
+    /// The commit that a transaction would build on now, once it is durable, or counts for the
+    /// other servers. For a session that may write later, and only if all that it has read by
+    /// then still holds.
     pub fn leaseToBuildOn(self: *Pages) !*Lease {
         assert(!self.is_writing);
         try self.awaitNewest();
-        return self.keep(try self.backing.store.begin_read_last(self.io));
+        const snapshot = self.backing.store.begin_read_last(self.io) catch |err| {
+            // As in `awaitBase`.
+            return if (self.quorum != null and err == error.Failed) error.NotLeader else err;
+        };
+        return self.keep(snapshot);
     }
 
     /// Owns the snapshot, also after an error.
@@ -390,11 +396,15 @@ pub const Pages = struct {
         assert(!self.is_writing);
         try self.checkLeading();
         self.has_lost_lead = false;
-        try self.backing.store.begin_write(&self.transaction, self.io, timeout);
-        errdefer self.transaction.rollback(self.io);
-        if (self.quorum) |quorum| {
+        while (true) {
+            try self.backing.store.begin_write(&self.transaction, self.io, timeout);
+            errdefer self.transaction.rollback(self.io);
+            const quorum = self.quorum orelse break;
             self.quorum_token = try quorum.begin();
             self.expects_newest = true;
+            if (!self.transaction.has_lost_base(self.io)) break;
+            // Others have led in between, and what this would be built on did not come to be.
+            self.transaction.rollback(self.io);
         }
         self.is_writing = true;
         self.has_durable_base = false;
@@ -402,12 +412,17 @@ pub const Pages = struct {
     }
 
     /// Whoever writes begins on top of the last commit, though that may be on its way to the disk
-    /// still. A client must not be told of anything that a power cut can take back, so this waits
-    /// for it. `commit` does it too.
+    /// still, or to the other servers. A client must not be told of anything that a power cut or
+    /// another leader can take back, so this waits for it. `commit` does it too.
     pub fn awaitBase(self: *Pages) !void {
         assert(self.is_writing);
-        if (self.has_durable_base or self.quorum != null) return;
-        try self.transaction.await_base(self.io);
+        if (self.has_durable_base) return;
+        self.transaction.await_base(self.io) catch |err| {
+            if (self.quorum == null or err != error.Failed) return err;
+            // Only a leader that is none any more takes a commit back.
+            self.has_lost_lead = true;
+            return error.NotLeader;
+        };
         self.has_durable_base = true;
     }
 

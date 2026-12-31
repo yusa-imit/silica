@@ -12,8 +12,8 @@
             // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, one
             // sync for all commits that wait for it, into blocks that were written before, and writing
             // back while others commit
-            .url = "https://github.com/yusa-imit/strata/archive/500fd9e3ffe4c9a50c98fb3f2662278cde3c19ee.tar.gz",
-            .hash = "strata-0.7.0-eginASP4IQAO1GogvAD0uwFznR3QtP6fz2bGZP2C1ART",
+            .url = "https://github.com/yusa-imit/strata/archive/7cea5ccf6a4c5723a91678ee7e591752c06b03ec.tar.gz",
+            .hash = "strata-0.7.0-eginAVwEIwAT202Stt6WJNp2pjFMulolyBogiXd6tEIn",
         },
         .synod = .{
             // v0.6.0, a new server that is a voter only when the group can go on with it, and one sync
