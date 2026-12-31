@@ -109,6 +109,16 @@ go on.
 - The log of the group is in `app.db-raft`, or where `--raft-dir` says. It belongs to the database: a server
   does not start with only one of them.
 
+## Stopping a Server
+
+A server that ends with `systemctl stop`, Ctrl+C or a `SIGTERM` lets another one lead first, if it leads itself. Its
+clients get the error 57P01 and have to connect again, and the group takes changes again within a tenth of a second.
+It does not wait for `--raft-timeout`, as it does when a server is gone without a word.
+
+So you can restart the servers one after the other, for work on a machine for example. After each one, wait until
+`RAFT STATUS` on the server that leads says that `is_there` is true for it and that its `log_index` is that of the
+others. The one that leads comes last. Then the lead moves only once.
+
 ## From One Server to Three, and Back
 
 **A database that you have already** becomes that of a group when its server starts alone in the list. Add the

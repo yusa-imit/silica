@@ -2,7 +2,7 @@
 //! (`synod_failures`, which says what each way of stopping one is). What a client is told has to be
 //! true from then on, whoever leads, and in the end all three have the same rows.
 //!
-//!     group-failures SILICA kill|freeze|cut|slow [TURNS]
+//!     group-failures SILICA kill|freeze|cut|stop|slow [TURNS]
 //!     group-failures POWER-SERVER power [TURNS]
 //!
 //! `work.zig` has what the clients do.

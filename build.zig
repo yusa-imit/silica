@@ -307,7 +307,7 @@ pub fn build(b: *std.Build) void {
     run_members.addArtifactArg(cli_exe);
     group_step.dependOn(&run_members.step);
     var before: ?*std.Build.Step = &run_members.step;
-    for ([_][]const u8{ "kill", "freeze", "cut", "power", "slow" }) |failure| {
+    for ([_][]const u8{ "kill", "freeze", "cut", "stop", "power", "slow" }) |failure| {
         const run_failures = b.addRunArtifact(group_failures);
         const is_power = std.mem.eql(u8, failure, "power");
         run_failures.addArtifactArg(if (is_power) power_server else cli_exe);

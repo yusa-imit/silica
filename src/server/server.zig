@@ -400,7 +400,10 @@ pub const Server = struct {
         if (!self.is_ending.load(.acquire)) return;
         _ = accepting.cancel(self.io) catch {};
         log.info("the server ends: its clients have to leave", .{});
-        if (!self.sendClientsAway()) return error.ClientsStay;
+        const have_left = self.sendClientsAway();
+        // Whatever they had begun is over, so all of it is in the log of the group or nothing.
+        if (self.group) |group| group.handOver();
+        if (!have_left) return error.ClientsStay;
     }
 
     /// Returns whether all of them have gone.
@@ -477,24 +480,16 @@ pub const Server = struct {
     pub fn waitForConnections(self: *Self, timeout_ms: u64) bool {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        if (timeout_ms == 0) {
-            // Wait indefinitely
-            while (self.active_connections.load(.acquire) > 0) {
-                self.io.sleep(.fromMilliseconds(100), .awake) catch {}; // Not cancelable here.
-            }
-            return true;
-        } else {
-            // Wait with timeout
-            const start_time = Io.Clock.awake.now(self.io);
-            while (self.active_connections.load(.acquire) > 0) {
-                const elapsed = start_time.untilNow(self.io, .awake).toMilliseconds();
-                if (elapsed >= timeout_ms) {
-                    return false; // Timeout
-                }
-                self.io.sleep(.fromMilliseconds(100), .awake) catch {}; // Not cancelable here.
-            }
-            return true;
+        const start_time = Io.Clock.awake.now(self.io);
+        // Most clients leave at once, and the servers of a group wait for this one to give way
+        var pause_ms: u32 = 1;
+        while (self.active_connections.load(.acquire) > 0) {
+            const elapsed = start_time.untilNow(self.io, .awake).toMilliseconds();
+            if (timeout_ms > 0 and elapsed >= timeout_ms) return false;
+            self.io.sleep(.fromMilliseconds(pause_ms), .awake) catch {}; // Not cancelable here.
+            pause_ms = @min(2 * pause_ms, 10);
         }
+        return true;
     }
 
     /// Shutdown the server gracefully with a timeout
