@@ -961,6 +961,10 @@ test "names of objects and rows inside of arrays" {
     try expectAnswers("names_inside");
 }
 
+test "values without a type in common" {
+    try expectAnswers("type_mix");
+}
+
 test "a type of a single byte beside texts" {
     try expectAnswers("single_byte");
 }

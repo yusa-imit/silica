@@ -481,7 +481,7 @@ test "a message has the types that do not fit" {
         .{
             "SELECT CASE WHEN t.id = 1 THEN name ELSE at END FROM t, u",
             "42804",
-            "values that need one type have different ones, as in CASE, COALESCE, VALUES or UNION",
+            "CASE types date and text cannot be matched",
             null,
         },
         .{ "SELECT 1 LIMIT -1", "2201W", "LIMIT must not be negative", null },
