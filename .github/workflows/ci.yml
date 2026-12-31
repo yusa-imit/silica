@@ -58,6 +58,10 @@ jobs:
       - name: Kill at 200 random moments
         run: timeout 600 zig build test-kill
 
+      # Seeds that no run had before. The output says how to have a failure again.
+      - name: Cut the power of the example shop
+        run: timeout 600 zig build simulate -- --seeds 100 --first ${{ github.run_number }}000
+
       - name: Run Benchmarks
         run: zig build bench
         continue-on-error: true  # Don't fail CI on benchmark failures

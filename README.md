@@ -237,6 +237,8 @@ write.
   [settings](docs/CONFIGURATION.md) and [Three Servers](docs/THREE_SERVERS.md)
 - [Coming from PostgreSQL or SQLite](docs/SQL_REFERENCE.md#coming-from-another-database)
 - [API Reference](docs/API_REFERENCE.md) for programs in Zig
+- [Test Your Program Against Power Cuts](docs/CRASH_TESTS.md): your program and its database on a computer that loses
+  its power, the same way for the same seed
 - [Operations Guide](docs/OPERATIONS_GUIDE.md): a server that starts by itself, backups, monitoring, security
 - [Architecture](docs/ARCHITECTURE_GUIDE.md)
 

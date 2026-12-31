@@ -139,3 +139,34 @@ test "a session hears another one" {
     try printRows(gpa, &db, "SELECT n FROM counter", &out);
     try testing.expectEqualStrings("clean the kitchen\nn = 1\n", out.buffered());
 }
+
+fn addForever(io: std.Io, added: *i64) !void {
+    var db = try silica.Database.open(io, testing.allocator, "program.db", .{});
+    defer db.close();
+    try run(&db, "CREATE TABLE IF NOT EXISTS log (id SERIAL PRIMARY KEY)");
+    while (true) : (added.* += 1) try run(&db, "INSERT INTO log DEFAULT VALUES");
+}
+
+fn countAdded(io: std.Io) !i64 {
+    var db = try silica.Database.open(io, testing.allocator, "program.db", .{});
+    defer db.close();
+    var result = try db.exec("SELECT count(*) FROM log");
+    defer result.close(testing.allocator);
+    var row = (try result.rows.?.next()).?;
+    defer row.deinit();
+    return row.values[0].integer;
+}
+
+test "what was added is there after a power cut" {
+    testing.log_level = .err; // The database warns of each commit that fails.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const machine = try silica.testing.Machine.create(testing.allocator, testing.io, tmp.dir, 17);
+    defer machine.destroy();
+
+    var added: i64 = 0; // What the program has promised
+    machine.cutPowerAfter(100); // changes of files: writes, syncs, new files
+    addForever(machine.io(), &added) catch |err| if (!machine.isOff()) return err;
+    try machine.restart();
+    try testing.expect(try countAdded(machine.io()) >= added);
+}

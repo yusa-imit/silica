@@ -17,8 +17,9 @@ is a part of [`examples/api.zig`](../examples/api.zig), which the tests run. Oth
 - [Notifications](#notifications)
 - [Errors](#errors)
 
-What the module has besides `Database`, `OpenOptions`, `PreparedStatement`, `QueryResult`, `Row`, `Value` and
-`version` are its own parts, which change from one version to the next.
+`silica.testing` is for your tests: see [Test Your Program Against Power Cuts](CRASH_TESTS.md). What the module has
+besides it and `Database`, `OpenOptions`, `PreparedStatement`, `QueryResult`, `Row`, `Value` and `version` are its own
+parts, which change from one version to the next.
 
 ---
 
