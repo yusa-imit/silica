@@ -160,11 +160,6 @@ const Reader = struct {
         return rewrite.any(self, ast.SelectStmt, query.*);
     }
 
-    /// It gives columns that nobody has named.
-    pub fn holdsFor(_: Reader, comptime T: type) bool {
-        return T == PlanNode.MatchRecognize;
-    }
-
     fn add(self: Reader, table: ?[]const u8, name: []const u8) void {
         self.needed.add(table, name) catch |err| {
             self.failure.* = err;

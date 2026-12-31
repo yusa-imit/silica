@@ -156,7 +156,6 @@ pub const executor = @import("sql/executor.zig");
 pub const engine = @import("sql/engine.zig");
 pub const dump = @import("sql/dump.zig");
 pub const failure = @import("sql/failure.zig");
-pub const pattern_match = @import("sql/pattern_match.zig");
 pub const stats = @import("sql/stats.zig");
 pub const selectivity = @import("sql/selectivity.zig");
 pub const cost = @import("sql/cost.zig");

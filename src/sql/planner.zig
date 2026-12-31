@@ -349,10 +349,6 @@ pub const PlanNode = union(enum) {
     distinct: Distinct,
     /// Window — compute window functions over the input rows.
     window: Window,
-    /// MATCH_RECOGNIZE — SQL:2016 row pattern matching over the input rows.
-    /// Execution not yet implemented (see .claude/memory/architecture.md
-    /// "MATCH_RECOGNIZE — Architect Design"); planning and EXPLAIN work.
-    match_recognize: MatchRecognize,
     /// Empty — produces no rows (e.g., for DDL results).
     empty: Empty,
 
@@ -555,12 +551,6 @@ pub const PlanNode = union(enum) {
         funcs: []const *const ast.Expr,
         /// The columns with the results.
         names: []const []const u8,
-    };
-
-    pub const MatchRecognize = struct {
-        input: *const PlanNode,
-        spec: ast.MatchRecognizeSpec,
-        alias: ?[]const u8 = null,
     };
 
     pub const Values = struct {
@@ -805,7 +795,6 @@ fn findScanTable(node: *const PlanNode) ?[]const u8 {
         .unfold => |u| findScanTable(u.input),
         .aggregate => |a| findScanTable(a.input),
         .window => |w| findScanTable(w.input),
-        .match_recognize => |mr| findScanTable(mr.input),
         else => null,
     };
 }
@@ -1374,14 +1363,6 @@ pub const Planner = struct {
                     .column_names = vt.column_names,
                 } });
             },
-            .match_recognize => |mr| {
-                const sub_plan = try self.planTableRef(mr.source);
-                return self.createNode(.{ .match_recognize = .{
-                    .input = sub_plan,
-                    .spec = mr.spec,
-                    .alias = mr.alias,
-                } });
-            },
             .joined => |joined| return select_plan.planJoins(self, joined),
         };
     }
@@ -1775,7 +1756,6 @@ pub fn planColumns(
         .distinct => |d| return planColumns(arena, d.input),
         .unfold => |u| return planColumns(arena, u.input),
         .window => |w| return planColumns(arena, w.input),
-        .match_recognize => |mr| return matchColumns(arena, mr),
         .set_op => |s| return planColumns(arena, s.left),
         .values, .empty => return &.{},
     }
@@ -1828,24 +1808,6 @@ pub fn tableFunctionColumns(
         else if (i < defaults.len) defaults[i] else "ordinality";
     }
     return names;
-}
-
-fn matchColumns(
-    arena: Allocator,
-    match: PlanNode.MatchRecognize,
-) Allocator.Error![]const ColumnRef {
-    var columns = std.ArrayListUnmanaged(ColumnRef).empty;
-    if (match.spec.rows_per_match == .one_row) {
-        for (match.spec.partition_by) |expr| {
-            try columns.append(arena, .{ .table = "", .column = ast.outputName(expr) });
-        }
-    } else {
-        try columns.appendSlice(arena, try planColumns(arena, match.input));
-    }
-    for (match.spec.measures) |measure| {
-        try columns.append(arena, .{ .table = "", .column = measure.alias });
-    }
-    return columns.items;
 }
 
 /// The columns of a SELECT list.
@@ -3811,54 +3773,4 @@ test "deriveOutputSchema - SELECT * from table" {
     try testing.expectEqualStrings("name", output_schema.fields[1].name);
     try testing.expectEqualStrings("email", output_schema.fields[2].name);
     try testing.expectEqualStrings("age", output_schema.fields[3].name);
-}
-
-// ── MATCH_RECOGNIZE Phase 3 Tests (planTableRef) ──────────
-
-test "planTableRef: MATCH_RECOGNIZE produces PlanNode.match_recognize wrapping planned source" {
-    const allocator = testing.allocator;
-    var arena = ast.AstArena.init(allocator);
-    defer arena.deinit();
-    var schema = testSchema(allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        allocator,
-        "SELECT * FROM orders MATCH_RECOGNIZE (ORDER BY id PATTERN (A+) DEFINE A AS A.amount " ++
-            "> 0) AS mr;",
-        &arena,
-        &schema,
-    );
-
-    // planSelect always wraps the FROM body in a Project node (step 3.6 of
-    // planSelect), so the match_recognize node sits one level below root.
-    try testing.expect(plan.root.* == .project);
-    try testing.expect(plan.root.project.input.* == .match_recognize);
-
-    // The input should be a scan of the "orders" table
-    const mr = plan.root.project.input.match_recognize;
-    try testing.expect(mr.input.* == .scan);
-    try testing.expectEqualStrings("orders", mr.input.scan.table);
-}
-
-test "planTableRef: MATCH_RECOGNIZE preserves alias in plan node" {
-    const allocator = testing.allocator;
-    var arena = ast.AstArena.init(allocator);
-    defer arena.deinit();
-    var schema = testSchema(allocator);
-    defer schema.deinit();
-
-    const plan = try parseAndPlan(
-        allocator,
-        "SELECT * FROM orders MATCH_RECOGNIZE (ORDER BY id PATTERN (A+) DEFINE A AS A.amount " ++
-            "> 0) AS my_mr;",
-        &arena,
-        &schema,
-    );
-
-    try testing.expect(plan.root.* == .project);
-    try testing.expect(plan.root.project.input.* == .match_recognize);
-    const mr = plan.root.project.input.match_recognize;
-    try testing.expect(mr.alias != null);
-    try testing.expectEqualStrings("my_mr", mr.alias.?);
 }
