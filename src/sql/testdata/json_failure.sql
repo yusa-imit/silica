@@ -158,3 +158,17 @@ SELECT * FROM json_array_elements_text('{"a": 1}');
 --> ERROR 22023: cannot call json_array_elements_text on a non-array
 SELECT * FROM jsonb_array_elements('1');
 --> ERROR 22023: cannot extract elements from a scalar
+SELECT 'INF'::numeric::json;
+--> ERROR 42846: cannot cast type numeric to json
+SELECT 'NaN'::float8::jsonb;
+--> ERROR 42846: cannot cast type double precision to jsonb
+SELECT 1::json, 1;
+--> ERROR 42846: cannot cast type integer to json
+SELECT CAST(1.5 AS jsonb);
+--> ERROR 42846: cannot cast type numeric to jsonb
+SELECT true::jsonb;
+--> ERROR 42846: cannot cast type boolean to jsonb
+SELECT n::json FROM (VALUES (1), (2)) v (n);
+--> ERROR 42846: cannot cast type integer to json
+SELECT to_json('INF'::numeric), to_json(1), '1'::json, '1.50'::varchar::jsonb, 'true'::text::json;
+--> "Infinity"|1|1|1.50|true

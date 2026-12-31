@@ -288,22 +288,20 @@ SELECT pg_terminate_backend(12345);
 ### 2. Lock Monitoring (`pg_locks`)
 
 ```sql
-SELECT locktype, mode, pid, classid, objid, relation::regclass, granted
+SELECT locktype, mode, pid, classid, objid, granted
 FROM pg_locks;
 ```
 
-It has the [advisory locks](SQL_REFERENCE.md#advisory-locks) of all sessions, and the rows that the session itself has
-read with `FOR UPDATE` or `FOR SHARE`. What a transaction changes is not there: one session at a time can change the
-database.
+It has the [advisory locks](SQL_REFERENCE.md#advisory-locks) of all sessions. What a transaction changes, or has read
+with `FOR UPDATE`, is not there: one session at a time can change the database.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `locktype` | TEXT | `advisory` or `tuple` |
-| `mode` | TEXT | `ExclusiveLock` or `ShareLock` for an advisory lock |
+| `locktype` | TEXT | `advisory` |
+| `mode` | TEXT | `ExclusiveLock` or `ShareLock` |
 | `pid` | INTEGER | The session, as `pg_backend_pid()` gives it there |
 | `classid`, `objid` | OID | The upper and the lower half of the number of an advisory lock, or its two numbers |
 | `objsubid` | SMALLINT | 1 if the lock is on one number, 2 if it is on two |
-| `relation` | OID | The table of a row |
 | `granted` | BOOLEAN | FALSE while the session waits for the lock |
 
 **Who waits for whom:**

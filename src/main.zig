@@ -28,16 +28,17 @@ pub const tidy = @import("tidy.zig");
 
 // Storage modules
 pub const page = @import("storage/page.zig");
-pub const buffer_pool = @import("storage/buffer_pool.zig");
+pub const old_file = @import("storage/old_file.zig");
+pub const old_file_test = @import("storage/old_file_test.zig");
 pub const pages = @import("storage/pages.zig");
 pub const file_info = @import("storage/file_info.zig");
 pub const quorum = @import("storage/quorum.zig");
+pub const schema_clock = @import("storage/schema_clock.zig");
 pub const storage = @import("storage/storage.zig");
 pub const btree = @import("storage/btree.zig");
 pub const gin_index = @import("storage/gin_index.zig");
 pub const entry_batch = @import("storage/entry_batch.zig");
 pub const overflow = @import("storage/overflow.zig");
-pub const fsm = @import("storage/fsm.zig");
 pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
@@ -193,6 +194,7 @@ pub const channel_test = @import("sql/channel_test.zig");
 pub const cursor_test = @import("sql/cursor_test.zig");
 pub const extension_test = @import("sql/extension_test.zig");
 pub const schema_test = @import("sql/schema_test.zig");
+pub const table_cache = @import("sql/table_cache.zig");
 pub const temporary_test = @import("sql/temporary_test.zig");
 pub const materialized_view_test = @import("sql/materialized_view_test.zig");
 pub const view_test = @import("sql/view_test.zig");
@@ -230,6 +232,7 @@ pub const list_search_test = @import("sql/list_search_test.zig");
 pub const json_path_test = @import("sql/json_path_test.zig");
 pub const index_join = @import("sql/index_join.zig");
 pub const needed_columns = @import("sql/needed_columns.zig");
+pub const quick_condition = @import("sql/quick_condition.zig");
 pub const query_once = @import("sql/query_once.zig");
 pub const row_names = @import("sql/row_names.zig");
 pub const query_once_test = @import("sql/query_once_test.zig");
@@ -247,7 +250,6 @@ pub const range_index_test = @import("sql/range_index_test.zig");
 pub const index_test = @import("sql/index_test.zig");
 pub const insert_select_test = @import("sql/insert_select_test.zig");
 pub const interrupt_test = @import("sql/interrupt_test.zig");
-pub const row_lock_test = @import("sql/row_lock_test.zig");
 pub const join_test = @import("sql/join_test.zig");
 pub const join_side_test = @import("sql/join_side_test.zig");
 pub const json_function_test = @import("sql/json_function_test.zig");
@@ -275,36 +277,16 @@ pub const arithmetic_test = @import("sql/arithmetic_test.zig");
 pub const numeric_test = @import("sql/numeric_test.zig");
 
 // Transaction modules
-pub const wal = @import("tx/wal.zig");
-pub const wal_fuzz = @import("tx/wal_fuzz.zig");
 pub const crash_test = @import("tx/crash_test.zig");
 pub const disk_fault_test = @import("tx/disk_fault_test.zig");
 pub const power_cut_test = @import("tx/power_cut_test.zig");
-pub const mvcc = @import("tx/mvcc.zig");
-pub const lock = @import("tx/lock.zig");
 pub const activity = @import("tx/activity.zig");
 pub const statement_statistics = @import("tx/statement_statistics.zig");
 pub const advisory_lock = @import("tx/advisory_lock.zig");
 pub const notification = @import("tx/notification.zig");
-pub const vacuum = @import("tx/vacuum.zig");
 
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
-
-// Replication modules
-pub const replication_protocol = @import("replication/protocol.zig");
-pub const replication_slot = @import("replication/slot.zig");
-pub const replication_sender = @import("replication/sender.zig");
-pub const replication_receiver = @import("replication/receiver.zig");
-pub const replication_standby = @import("replication/standby.zig");
-pub const replication_sync = @import("replication/sync.zig");
-pub const replication_promotion = @import("replication/promotion.zig");
-pub const replication_cascade = @import("replication/cascade.zig");
-pub const replication_backup = @import("replication/backup.zig");
-pub const replication_monitor = @import("replication/monitor.zig");
-pub const replication_switchover = @import("replication/switchover.zig");
-pub const replication_transport = @import("replication/transport.zig");
-pub const replication_integration_test = @import("replication/integration_test.zig");
 
 // The modules of the server are not here, because they import this one as "silica". Their tests are
 // in the run of `src/server/query_test.zig`.

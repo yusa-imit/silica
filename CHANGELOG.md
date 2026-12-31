@@ -485,6 +485,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **A number or a BOOLEAN becomes a JSON only by `to_json` or `to_jsonb`**, as in PostgreSQL: `1::json` is the error
+  "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
 - **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
   them are mistakes, and the others are rare:
   - `WHERE id IN ()`, which is a syntax error now, as in PostgreSQL.
@@ -739,6 +741,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
+- **`.system` in the shell never came back** from a command that writes more than 1 MB, or much to stderr. What it
+  writes is there at once now, and not at its end.
 - **`SELECT row_to_json(q) FROM (SELECT * FROM a JOIN b ...) q` gave a wrong value** if both tables have a column
   with the same name, such as `id`: it had the one of `a` in both places. Each whole row of such a query did.
 - `SELECT q, q.*` with a query `q` behind a LEFT JOIN had one column too many, and over the server it was the error
@@ -775,6 +779,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **Conditions are decided faster for tables that a query reads whole.** Each row had silica look for the place of each
+  column and compute each constant again. Now both is done once for the query, and columns that it does not name cost
+  nothing.
+- **A statement reads the definition of a table once, and the next statement does not read it again** until something
+  changes it. A subquery that runs for each row of another table read it for each of them.
 - **Connections that commit at the same time share one sync of the disk.** A commit lets the next session begin its
   transaction once it is in the log, and waits for the disk after that. 8 connections with one INSERT for each commit
   get 9,200 per second instead of 2,600 on a machine with 4 cores, and 32 get 9,600 instead of 2,700. As before, no
@@ -813,12 +822,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
   and no more than one copy of it. A join of 200,000 rows with 20,000 takes a third of the time, `ORDER BY ... LIMIT`
   without an index two thirds.
+- The library no longer has the modules `replication_*` and `OpenOptions.standby_mode`. They were an older replication
+  that no program could start, and [three servers](docs/THREE_SERVERS.md) are in its place. A program that only wants
+  to read says `SET default_transaction_read_only = on`.
 - `SELECT DISTINCT ON (user_id) ... ORDER BY user_id, created_at DESC LIMIT 20` stops at the 20th user if an index
   begins with `user_id`. It read and sorted the whole table.
 - `MATCH_RECOGNIZE` is a syntax error, as in PostgreSQL. Nothing described it, and its code had a sort and an evaluation
   of its own. Functions and aggregates with the names `first`, `last`, `prev` and `next` can be called now: silica said
   that they belong into a MATCH_RECOGNIZE clause.
+- `SELECT ... FOR UPDATE` keeps no list of the rows that it has read. Nothing needed it, because the lock is on the whole
+  database, but it took memory for each row. `pg_locks` had these rows with the type `tuple`, which it has no more:
+  PostgreSQL does not show them either.
 - `LIKE '%text%'` takes half the time.
+- The library no longer has the modules `wal`, `wal_fuzz`, `mvcc`, `vacuum`, `lock`, `buffer_pool` and `fsm`, the storage
+  of Silica 1. strata has had its place since 2.0. A file of Silica 1 is still read, by 300 lines that do only that.
+  Silica does not depend on zuda any more.
 - The rows of a query with a window function and without ORDER BY come in the order of the window, as in PostgreSQL.
 - The server keeps up to 64 MB of the memory that a statement has given back, for the next one.
 - **Views, subqueries in FROM and WITH queries use indexes** for the conditions, joins and ORDER BY ... LIMIT outside of

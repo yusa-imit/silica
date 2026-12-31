@@ -17,6 +17,7 @@ const Channels = @import("../tx/notification.zig").Channels;
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
 const quorum_mod = @import("quorum.zig");
+const SchemaClock = @import("schema_clock.zig").SchemaClock;
 const Statistics = @import("../tx/statement_statistics.zig").Statistics;
 
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,8 @@ pub const Storage = struct {
     channels: Channels = .{},
     /// For `pg_stat_statements`.
     statistics: Statistics = .{},
+    /// Moves with every commit of a session, or of another server, that changes the schema.
+    schema_clock: SchemaClock = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
     quorum: ?Quorum = null,
 

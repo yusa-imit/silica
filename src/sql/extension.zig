@@ -454,7 +454,6 @@ pub fn execute(
     arena: *ast.AstArena,
     stmt: *const ast.ExtensionStmt,
 ) EngineError![]const u8 {
-    try db.checkWriteAllowed();
     switch (stmt.*) {
         .create => |*own| {
             try create(db, arena.allocator(), own);

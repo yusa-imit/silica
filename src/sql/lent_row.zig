@@ -22,10 +22,14 @@ const ReadError = error{ OutOfMemory, InvalidRowData };
 /// The memory of rows that an operator lends: each one takes the place of the one before it.
 pub const LentRow = struct {
     arena: std.heap.ArenaAllocator,
+    /// Which columns somebody reads, or null for all. The others are NULL.
+    needed: ?[]const bool,
     values: []Value = &.{},
+    /// Whether the columns that nobody reads are NULL already, from the row before.
+    is_blank: bool = false,
 
-    pub fn init(gpa: Allocator) LentRow {
-        return .{ .arena = .init(gpa) };
+    pub fn init(gpa: Allocator, needed: ?[]const bool) LentRow {
+        return .{ .arena = .init(gpa), .needed = needed };
     }
 
     pub fn deinit(self: *LentRow) void {
@@ -39,17 +43,18 @@ pub const LentRow = struct {
         bytes: []const u8,
         names: *RowNames,
         defaults: ?[]const Value,
-        needed: ?[]const bool,
         hidden: ?HiddenValues,
     ) ReadError!Row {
         // A row has no more columns than its table: DROP COLUMN writes all rows anew.
         const values = try self.start(names);
         const own_count = names.list.len - if (hidden) |*last| last.len else 0;
         const own = values[0..own_count];
-        const count = try lendColumns(self.arena.allocator(), bytes, needed, own);
-        for (own[count..], count..) |*value, place| {
+        if (!self.is_blank) @memset(own, .null_value);
+        self.is_blank = true;
+        const count = try lendNeeded(self.arena.allocator(), bytes, self.needed, own);
+        for (own[count..], count..) |*value, place| if (isIn(self.needed, place)) {
             value.* = if (defaults) |known| known[place] else .null_value;
-        }
+        };
         if (hidden) |*last| @memcpy(values[own_count..], last);
         return self.rowOf(names);
     }
@@ -82,6 +87,7 @@ pub const LentRow = struct {
     ) ReadError!?Row {
         const values = try self.start(names);
         @memset(values, .null_value);
+        self.is_blank = false;
         const arena = self.arena.allocator();
         if (!try source.read(arena, entry, values)) return null;
         return self.rowOf(names);
@@ -93,22 +99,33 @@ pub const LentRow = struct {
 pub fn lendColumns(
     arena: Allocator,
     data: []const u8,
+    values: []Value,
+) ReadError!usize {
+    return lendNeeded(arena, data, null, values);
+}
+
+/// The same, without a change of the values that nobody needs.
+fn lendNeeded(
+    arena: Allocator,
+    data: []const u8,
     needed: ?[]const bool,
     values: []Value,
 ) ReadError!usize {
     if (data.len < 2) return error.InvalidRowData;
     const count = std.mem.readInt(u16, data[0..2], .little);
     if (count > values.len) return error.InvalidRowData;
-    const end = executor.endOfNeeded(needed, count);
-    @memset(values[end..count], .null_value);
     var pos: usize = 2;
-    for (values[0..end], 0..) |*value, i| {
+    for (values[0..executor.endOfNeeded(needed, count)], 0..) |*value, place| {
         const size = try executor.sizeAt(data, pos);
-        const is_needed = if (needed) |columns| i >= columns.len or columns[i] else true;
-        value.* = if (is_needed) try lendValue(arena, data, pos, size) else .null_value;
+        if (isIn(needed, place)) value.* = try lendValue(arena, data, pos, size);
         pos += size;
     }
     return count;
+}
+
+fn isIn(needed: ?[]const bool, place: usize) bool {
+    const columns = needed orelse return true;
+    return place >= columns.len or columns[place];
 }
 
 fn lendValue(
@@ -176,27 +193,37 @@ test "a lent row has the values that one of its own has" {
     const names = try RowNames.create(gpa, try gpa.dupe([]const u8, &list));
     defer names.release();
 
-    var lent: LentRow = .init(gpa);
-    defer lent.deinit();
+    // The row of before ALTER TABLE has only the first columns.
+    const old_bytes = try executor.serializeRow(gpa, values[0..5]);
+    defer gpa.free(old_bytes);
+
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
-    for (0..200) |round| {
+    for (0..100) |round| {
         var needed: [defaults.len]bool = undefined;
         const share = prng.random().uintAtMost(u8, 4);
         for (&needed) |*is_needed| is_needed.* = prng.random().uintLessThan(u8, 4) < share;
         const wanted: ?[]const bool = if (round == 0) null else &needed;
-        const own = try executor.deserializeColumns(gpa, bytes, wanted);
-        defer {
-            for (own) |value| value.free(gpa);
-            gpa.free(own);
+        var lent: LentRow = .init(gpa, wanted);
+        defer lent.deinit();
+        for (0..5) |_| {
+            const stored = if (prng.random().boolean()) bytes else old_bytes;
+            const own = try executor.deserializeColumns(gpa, stored, wanted);
+            defer {
+                for (own) |value| value.free(gpa);
+                gpa.free(own);
+            }
+            var row = try lent.read(stored, names, &defaults, null);
+            defer row.deinit();
+            try testing.expectEqual(defaults.len, row.values.len);
+            try testing.expectEqualDeep(own, row.values[0..own.len]);
+            for (defaults[own.len..], own.len..) |default, place| {
+                const expected: Value = if (isIn(wanted, place)) default else .null_value;
+                try testing.expectEqualDeep(expected, row.values[place]);
+            }
+            const copy = try row.clone(gpa);
+            defer @constCast(&copy).deinit();
+            try testing.expectEqualDeep(own, copy.values[0..own.len]);
         }
-        var row = try lent.read(bytes, names, &defaults, wanted, null);
-        defer row.deinit();
-        try testing.expectEqual(defaults.len, row.values.len);
-        try testing.expectEqualDeep(own, row.values[0..own.len]);
-        try testing.expectEqualDeep(defaults[own.len..], row.values[own.len..]);
-        const copy = try row.clone(gpa);
-        defer @constCast(&copy).deinit();
-        try testing.expectEqualDeep(own, copy.values[0..own.len]);
     }
 }
 
@@ -207,10 +234,10 @@ test "a damaged row is an error" {
     defer gpa.free(bytes);
     const names = try RowNames.create(gpa, try gpa.dupe([]const u8, &.{ "a", "b" }));
     defer names.release();
-    var lent: LentRow = .init(gpa);
+    var lent: LentRow = .init(gpa, null);
     defer lent.deinit();
     for (0..bytes.len) |length| {
-        const row = lent.read(bytes[0..length], names, null, null, null);
+        const row = lent.read(bytes[0..length], names, null, null);
         try testing.expectError(error.InvalidRowData, row);
     }
 }

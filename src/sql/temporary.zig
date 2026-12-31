@@ -142,7 +142,6 @@ pub fn prepare(db: *Database, arena: *ast.AstArena, stmt: *const ast.Stmt) Engin
         return access.refuse(db, name, text, .{});
     }
     if (isThere(&db.catalog) catch |err| return Database.catalogError(err)) return;
-    try db.checkWriteAllowed();
     try clean(db, arena);
     if (own.mark == null) {
         var bytes: [16]u8 = undefined;

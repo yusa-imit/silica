@@ -1129,6 +1129,10 @@ pub const Group = struct {
                 },
             }
         }
+        // Nobody here knows whether the commit changes a table.
+        const clock = &self.storage.schema_clock;
+        clock.begin();
+        defer clock.end();
         // With the mutex, so that nobody holds the database without `has` going with it.
         try commitWith(io, &self.follower, at);
         self.is_following = false;

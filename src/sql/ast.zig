@@ -2521,6 +2521,14 @@ pub const Stmt = union(enum) {
 /// Arena-based AST allocator. All AST nodes live for the duration of a parse.
 pub const AstArena = struct {
     arena: std.heap.ArenaAllocator,
+    /// What somebody else owns, and has to keep as long as this has what it has.
+    loans: ?*Loan = null,
+
+    const Loan = struct {
+        thing: *anyopaque,
+        giveBack: *const fn (*anyopaque) void,
+        next: ?*Loan,
+    };
 
     pub fn init(backing: Allocator) AstArena {
         return .{
@@ -2529,7 +2537,32 @@ pub const AstArena = struct {
     }
 
     pub fn deinit(self: *AstArena) void {
+        self.giveBack();
         self.arena.deinit();
+    }
+
+    /// Forgets everything, but keeps the memory.
+    pub fn reset(self: *AstArena) void {
+        self.giveBack();
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    /// `T.release` is called when nothing here can refer to `thing` any more.
+    pub fn borrow(self: *AstArena, comptime T: type, thing: *T) Allocator.Error!void {
+        const Release = struct {
+            fn giveBack(given: *anyopaque) void {
+                T.release(@ptrCast(@alignCast(given)));
+            }
+        };
+        const loan = try self.arena.allocator().create(Loan);
+        loan.* = .{ .thing = thing, .giveBack = Release.giveBack, .next = self.loans };
+        self.loans = loan;
+    }
+
+    fn giveBack(self: *AstArena) void {
+        var next = self.loans;
+        while (next) |loan| : (next = loan.next) loan.giveBack(loan.thing);
+        self.loans = null;
     }
 
     pub fn allocator(self: *AstArena) Allocator {

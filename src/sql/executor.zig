@@ -45,6 +45,8 @@ const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
+const quick_condition = @import("quick_condition.zig");
+const QuickCondition = quick_condition.QuickCondition;
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const Range = range_mod.Range;
@@ -89,7 +91,6 @@ const time_zone = @import("time_zone.zig");
 const value_key = @import("value_key.zig");
 const CommonTable = @import("with_query.zig").CommonTable;
 
-const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
 
 /// The answer of `version()`.
@@ -107,9 +108,6 @@ const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
 const stored_row = @import("stored_row.zig");
 const LentRow = @import("lent_row.zig").LentRow;
-const LockManager = lock_mod.LockManager;
-const LockMode = lock_mod.LockMode;
-const LockTarget = lock_mod.LockTarget;
 
 const ENABLE_TESTS = true;
 
@@ -1649,7 +1647,7 @@ fn compareRecords(op: ast.BinaryOp, left: []const Value, right: []const Value) E
 }
 
 /// Whether two values that compare as `order` are in the relation that the operator asks for.
-fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
+pub fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
     return switch (op) {
         .equal => order == .eq,
         .not_equal => order != .eq,
@@ -1854,8 +1852,9 @@ noinline fn evalInList(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Truth {
-    const value = try evalExpr(io, allocator, expr, row, catalog);
-    defer value.free(allocator);
+    const lent = lentValue(row, expr);
+    const value = lent orelse try evalExpr(io, allocator, expr, row, catalog);
+    defer if (lent == null) value.free(allocator);
 
     if (list.len == 1 and list[0].* == .subquery) {
         const evaluator: *const SubqueryEvaluator = try .of(catalog);
@@ -1865,8 +1864,9 @@ noinline fn evalInList(
 
     var found: Truth = false;
     for (list) |item_expr| {
-        const item = try evalExpr(io, allocator, item_expr, row, catalog);
-        defer item.free(allocator);
+        const lent_item = lentValue(row, item_expr);
+        const item = lent_item orelse try evalExpr(io, allocator, item_expr, row, catalog);
+        defer if (lent_item == null) item.free(allocator);
         const is_equal = try compareOperands(
             allocator,
             .equal,
@@ -3578,13 +3578,6 @@ pub const ScanOp = struct {
     hidden_table: ?u32 = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
-    /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
-    lock_manager: ?*LockManager = null,
-    lock_xid: u32 = 0,
-    lock_table_page_id: u32 = 0,
-    lock_mode: ?LockMode = null,
-    /// When true, skip rows that cannot be locked (SKIP LOCKED behavior).
-    lock_skip_locked: bool = false,
     /// TABLESAMPLE: percent in [0, 100]. 100.0 = include all rows (no sampling).
     sample_pct: f64 = 100.0,
     /// TABLESAMPLE PRNG state (xorshift64). Initialized from REPEATABLE seed or a constant.
@@ -3616,27 +3609,6 @@ pub const ScanOp = struct {
         self.opened = true;
     }
 
-    /// Attempt to acquire a row lock for SELECT FOR UPDATE/SHARE.
-    /// Returns false if lock conflicts and skip_locked is set (caller should skip row).
-    /// Returns ExecError.LockConflict if lock conflicts and skip_locked is not set.
-    fn acquireLock(self: *ScanOp, row_key_bytes: []const u8) ExecError!bool {
-        const lm = self.lock_manager orelse return true;
-        const mode = self.lock_mode orelse return true;
-        const row_key: u64 = if (row_key_bytes.len >= 8)
-            std.mem.readInt(u64, row_key_bytes[0..8], .big)
-        else
-            0;
-        const target = LockTarget{
-            .table_page_id = self.lock_table_page_id,
-            .row_key = row_key,
-        };
-        lm.acquireRowLock(self.lock_xid, target, mode) catch {
-            if (self.lock_skip_locked) return false;
-            return ExecError.LockConflict;
-        };
-        return true;
-    }
-
     pub fn next(self: *ScanOp) ExecError!?Row {
         const entry = try self.nextEntry() orelse return null;
         const stored = stored_row.split(entry.value);
@@ -3655,12 +3627,12 @@ pub const ScanOp = struct {
     pub fn lend(self: *ScanOp) ExecError!?Row {
         const entry = try self.nextEntry() orelse return null;
         const stored = stored_row.split(entry.value);
-        if (self.lent == null) self.lent = .init(self.allocator);
+        if (self.lent == null) self.lent = .init(self.allocator, self.needed);
         const names = try self.shared_names.of(self.allocator, self.col_names);
         defer names.release(); // `shared_names` keeps them.
         const hidden = hiddenValues(self.hidden_table, entry.key, stored.header);
         const defaults = self.col_defaults;
-        return try self.lent.?.read(stored.values, names, defaults, self.needed, hidden);
+        return try self.lent.?.read(stored.values, names, defaults, hidden);
     }
 
     /// The next row that the statement sees. It is valid up to the next call.
@@ -3678,7 +3650,6 @@ pub const ScanOp = struct {
             }
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
-            if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
             return entry;
         }
     }
@@ -3773,7 +3744,7 @@ pub const IndexScanOp = struct {
     pub fn lend(self: *IndexScanOp) ExecError!?Row {
         const names = try self.shared_names.of(self.allocator, self.col_names);
         defer names.release(); // `shared_names` keeps them.
-        if (self.lent == null) self.lent = .init(self.allocator);
+        if (self.lent == null) self.lent = .init(self.allocator, self.needed);
         const lent = &self.lent.?;
         while (try self.nextEntry()) |entry| {
             if (self.source) |*source| {
@@ -3786,7 +3757,7 @@ pub const IndexScanOp = struct {
             self.held = data;
             const stored = stored_row.split(data);
             const hidden = hiddenValues(self.hidden_table, &key, stored.header);
-            return try lent.read(stored.values, names, self.col_defaults, self.needed, hidden);
+            return try lent.read(stored.values, names, self.col_defaults, hidden);
         }
         return null;
     }
@@ -4157,6 +4128,12 @@ pub const FilterOp = struct {
     catalog: ?*Catalog = null,
     /// Whether the condition is true for no row, whatever is in it.
     is_never: bool = false,
+    /// How many rows there were, up to when `quick` is worth it.
+    row_count: u8 = 0,
+    quick: ?QuickCondition = null,
+
+    /// An index mostly finds fewer rows than this.
+    const rows_before_quick = 8;
 
     pub fn init(
         io: Io,
@@ -4186,19 +4163,30 @@ pub const FilterOp = struct {
         while (true) {
             var row = try read(self.input) orelse return null;
             errdefer row.deinit();
-            const truth = try evalCondition(
-                self.io,
-                self.allocator,
-                self.predicate,
-                &row,
-                self.catalog,
-            );
-            if (truth == true) return row;
+            if (try self.truthFor(&row) == true) return row;
             row.deinit();
         }
     }
 
+    fn truthFor(self: *FilterOp, row: *const Row) EvalError!Truth {
+        const context: quick_condition.Context = .{
+            .io = self.io,
+            .gpa = self.allocator,
+            .catalog = self.catalog,
+        };
+        if (self.quick) |*quick| if (quick.isFor(row)) return quick.decide(context, row);
+        if (self.row_count < rows_before_quick) {
+            self.row_count += 1;
+            if (self.row_count == rows_before_quick) {
+                self.quick = .of(context, self.predicate, row);
+            }
+        }
+        return evalCondition(self.io, self.allocator, self.predicate, row, self.catalog);
+    }
+
     pub fn close(self: *FilterOp) void {
+        if (self.quick) |*quick| quick.deinit();
+        self.quick = null;
         self.input.close();
     }
 
@@ -7681,32 +7669,18 @@ test "evalExpr CAST to JSON/JSONB" {
         try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.json);
     }
 
-    // CAST integer to JSON (converts to numeric string)
+    // A number or a boolean has no cast to JSON, as in PostgreSQL: to_json() does that.
     {
-        const int_val = ast.Expr{ .integer_literal = 42 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("42", v.json);
-    }
-
-    // CAST real to JSON
-    {
-        const real_val = ast.Expr{ .float_literal = 3.14 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &real_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        // Should produce "3.14" or "3.14e0" format
-        try std.testing.expect(v == .json);
-    }
-
-    // CAST boolean to JSON
-    {
-        const bool_val = ast.Expr{ .boolean_literal = true };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &bool_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("true", v.json);
+        const refused = [_]ast.Expr{
+            .{ .integer_literal = 42 },
+            .{ .float_literal = 3.14 },
+            .{ .boolean_literal = true },
+        };
+        for (&refused) |*value| {
+            const cast_expr = ast.Expr{ .cast = .{ .expr = value, .target_type = .type_json } };
+            const answer = evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
+            try std.testing.expectError(error.TypeError, answer);
+        }
     }
 
     // CAST NULL to JSON (should return NULL)

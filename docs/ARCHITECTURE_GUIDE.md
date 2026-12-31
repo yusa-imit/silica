@@ -198,7 +198,7 @@ anew free all pages of the old trees (`Catalog.replaceTable` and `Catalog.dropTa
 ### Isolation
 
 Old versions of pages, and not of rows, are what lets a reader go on while others change the table
-(see [Pages](#pages)). `src/tx/mvcc.zig` has versions of rows, which only files of v1.0.x still need.
+(see [Pages](#pages)).
 
 | Level | What a transaction sees | A change of rows that others have changed meanwhile |
 |-------|-----------------|---------------------|
@@ -276,8 +276,6 @@ other, and a part of each snapshot.
 `tests/group` stops the servers of a group in several ways while clients count, move money and change tables,
 and compares what they were told with what is there. One of the tests runs a server on a model of a disk
 that forgets what was not synced.
-
-The code in `src/replication` is older, and nothing uses it.
 
 ---
 

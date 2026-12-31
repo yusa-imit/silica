@@ -132,6 +132,9 @@ const interrupt = @import("interrupt.zig");
 const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
+const table_cache = @import("table_cache.zig");
+const HeldTable = table_cache.HeldTable;
+const TableCache = table_cache.TableCache;
 const value_key = @import("value_key.zig");
 const change_mod = @import("change.zig");
 const cursor_mod = @import("cursor.zig");
@@ -163,9 +166,9 @@ const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
 const pages_mod = @import("../storage/pages.zig");
 const Pages = pages_mod.Pages;
+const SchemaVersion = pages_mod.SchemaVersion;
 const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
-const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
 const statement_shape = @import("statement_shape.zig");
 const StatementKey = @import("../tx/statement_statistics.zig").Key;
@@ -173,19 +176,12 @@ const statistics_function = @import("statistics_function.zig");
 const stored_setting = @import("stored_setting.zig");
 const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
-const IsolationLevel = mvcc_mod.IsolationLevel;
-const lock_mod = @import("../tx/lock.zig");
-const LockManager = lock_mod.LockManager;
+const IsolationLevel = ast_mod.IsolationLevel;
 const activity = @import("../tx/activity.zig");
 const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const notification_mod = @import("../tx/notification.zig");
 const Listener = notification_mod.Listener;
 const Received = notification_mod.Received;
-const LockTarget = lock_mod.LockTarget;
-const LockMode = lock_mod.LockMode;
-const standby_mod = @import("../replication/standby.zig");
-const StandbyCoordinator = standby_mod.StandbyCoordinator;
-const StandbyMode = standby_mod.StandbyCoordinator.StandbyMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
@@ -391,7 +387,6 @@ pub const OpenOptions = struct {
     /// have stored nothing else. A session can change it with SET. With 0, the statement does not
     /// wait at all.
     lock_timeout_ms: ?u32 = null,
-    standby_mode: StandbyMode = .disabled,
     /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
     /// ... SET` have stored. A server that has to ask for the user first calls
     /// `useStoredSettings` later.
@@ -1448,9 +1443,6 @@ pub const Database = struct {
     /// What this session reads and changes.
     pages: *Pages,
     catalog: Catalog,
-    /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
-    /// from changing them is that only one session at a time changes anything.
-    lock_manager: LockManager,
     /// How many times the session has looked for rows in an index.
     index_scan_count: u64 = 0,
     /// How often a query inside an expression has run.
@@ -1486,8 +1478,6 @@ pub const Database = struct {
     path_users: u32 = 0,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
-    /// Standby coordinator for hot standby read-only access on replicas.
-    standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
     config: ConfigManager,
     /// Vtable for subquery evaluation (self-referential, initialized lazily on first exec).
@@ -1520,6 +1510,7 @@ pub const Database = struct {
     has_too_many_views: bool = false,
     /// What the last statement that asked for it has found in the catalog.
     system_snapshot: ?*Snapshot = null,
+    table_cache: TableCache = .{},
     index_rules: index_rule.Rules,
     partition_routes: partition_route.Routes,
     domain_checks: domain_type.Checks,
@@ -1544,9 +1535,9 @@ pub const Database = struct {
     statement_began_at: Io.Timestamp = .zero,
     /// The COPY that the statements belong to that run for it.
     copied_text: ?[]const u8 = null,
-    /// Whether the database had `pg_stat_statements` at the last look, and which commit that was.
+    /// Whether the database had `pg_stat_statements` at the last look, and with which schema.
     is_counting: bool = false,
-    counting_commit: ?u64 = null,
+    counting_version: SchemaVersion = .unknown,
     /// Of `execDescribed`, while it runs.
     described_rows: ?*DescribedRows = null,
     /// See `failure`.
@@ -1601,7 +1592,7 @@ pub const Database = struct {
 
     /// A session with its settings. The storage closes if this fails.
     fn begin(io: Io, allocator: Allocator, storage: *Storage, opts: OpenOptions) !Database {
-        var db = ofStorage(io, allocator, storage, opts) catch |err| {
+        var db = ofStorage(io, allocator, storage) catch |err| {
             storage.close(io);
             return err;
         };
@@ -1627,7 +1618,7 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode` and `has_stored_settings`.
+    /// an effect: `lock_timeout_ms` and `has_stored_settings`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -1635,16 +1626,12 @@ pub const Database = struct {
     }
 
     /// The caller closes the storage if this fails.
-    fn ofStorage(
-        io: Io,
-        allocator: Allocator,
-        storage: *Storage,
-        opts: OpenOptions,
-    ) !Database {
+    fn ofStorage(io: Io, allocator: Allocator, storage: *Storage) !Database {
         const pages = try allocator.create(Pages);
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
         pages.quorum = storage.quorum;
+        pages.schema_clock = &storage.schema_clock;
         var config = try sessionParameters(allocator);
         errdefer config.deinit();
         try showStorage(&config, storage);
@@ -1668,10 +1655,8 @@ pub const Database = struct {
             .domain_checks = .init(allocator),
             .path_arena = .init(allocator),
             .access = .init(allocator),
-            .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
             .listener = listener,
-            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
@@ -1692,7 +1677,7 @@ pub const Database = struct {
         try config.setFixed("wal_sync_method", method);
     }
 
-    /// The parameters that SET changes, with the values of the config file if there is one.
+    /// The parameters that SET changes.
     fn sessionParameters(allocator: Allocator) !ConfigManager {
         var config = ConfigManager.init(allocator);
         errdefer config.deinit();
@@ -1711,13 +1696,12 @@ pub const Database = struct {
         temporary.leave(self);
         self.allocator.free(self.catalog.temporary.name);
         if (self.system_snapshot) |snapshot| snapshot.release();
+        self.table_cache.deinit(self.allocator);
         self.index_rules.deinit();
         self.partition_routes.deinit();
         self.functions.deinit(self.allocator);
         self.notices.deinit();
         self.domain_checks.deinit();
-        self.standby_coordinator.deinit();
-        self.lock_manager.deinit();
         self.listener.leave(self.io);
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
@@ -1938,7 +1922,7 @@ pub const Database = struct {
         defer self.catalog.footprint = null;
         const description = try self.describeText(arena, sql, given);
         footprint.path_key = self.pathKey();
-        footprint.commit = self.commitRead();
+        footprint.version = self.pages.schemaVersion();
         return description;
     }
 
@@ -1983,24 +1967,16 @@ pub const Database = struct {
         try self.startStatement(&scope, .read);
         try self.usePath();
         if (footprint.path_key != self.pathKey()) return false;
-        const commit = self.commitRead();
-        if (commit != null and commit == footprint.commit) return true;
+        const version = self.pages.schemaVersion();
+        if (version.isSame(footprint.version)) return true;
         const is_same = self.catalog.isSame(footprint) catch |err| return catalogError(err);
-        if (is_same) footprint.commit = commit;
+        if (is_same) footprint.version = version;
         return is_same;
     }
 
     /// Another one if a name can stand for something else.
     fn pathKey(self: *const Database) u64 {
         return self.catalog.path.key +% @intFromBool(self.catalog.temporary.mark != null);
-    }
-
-    /// The commit whose pages the statement reads. Null if it has changed some of them itself.
-    fn commitRead(self: *const Database) ?u64 {
-        return switch (self.pages.source) {
-            .lease => |lease| lease.snapshot.lsn,
-            .idle, .transaction, .past => null,
-        };
     }
 
     /// What the rows are of a statement that has changed something, see `execDescribed`.
@@ -2247,7 +2223,7 @@ pub const Database = struct {
         if (self.current_txn != null) return EngineError.TransactionInProgress;
         self.applySettings();
         const level = characteristics.isolation_level;
-        try self.beginTransaction(if (level) |given| isolationOf(given) else self.isolation);
+        try self.beginTransaction(level orelse self.isolation);
         const txn = &self.current_txn.?;
         if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
         if (characteristics.is_deferrable) |is_deferrable| txn.is_deferrable = is_deferrable;
@@ -2285,7 +2261,7 @@ pub const Database = struct {
         const txn = &self.current_txn.?;
         const allows_writing = characteristics.is_read_only == false and txn.is_read_only;
         const level =
-            if (characteristics.isolation_level) |own| isolationOf(own) else txn.isolation;
+            characteristics.isolation_level orelse txn.isolation;
         const is_nested = txn.savepoints.items.len > 0;
         const late: ?[]const u8 = if (!txn.has_read and !is_nested)
             null
@@ -2322,15 +2298,7 @@ pub const Database = struct {
         if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
     }
 
-    fn isolationOf(level: ast_mod.IsolationLevel) IsolationLevel {
-        return switch (level) {
-            .read_committed => .read_committed,
-            .repeatable_read => .repeatable_read,
-            .serializable => .serializable,
-        };
-    }
-
-    fn isolationName(level: ast_mod.IsolationLevel) []const u8 {
+    fn isolationName(level: IsolationLevel) []const u8 {
         return switch (level) {
             .read_committed => "read committed",
             .repeatable_read => "repeatable read",
@@ -2622,7 +2590,6 @@ pub const Database = struct {
         self.config.rollback(); // A transaction that was committed has no changes left.
         self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);
-        self.lock_manager.releaseAllLocks(@truncate(txn.xid));
         txn.deinit(self.pages);
         self.current_txn = null;
     }
@@ -2730,7 +2697,7 @@ pub const Database = struct {
         self.is_read_only = self.config.isOn("default_transaction_read_only");
         self.is_deferrable = self.config.isOn("default_transaction_deferrable");
         const level = levelNamed(self.config.get("default_transaction_isolation").?);
-        self.isolation = isolationOf(level.?);
+        self.isolation = level.?;
     }
 
     fn useLockTimeout(self: *Database) void {
@@ -2764,8 +2731,8 @@ pub const Database = struct {
         return .{ .duration = .{ .raw = wait, .clock = .awake } };
     }
 
-    fn levelNamed(name: []const u8) ?ast_mod.IsolationLevel {
-        for (std.enums.values(ast_mod.IsolationLevel)) |level| {
+    fn levelNamed(name: []const u8) ?IsolationLevel {
+        for (std.enums.values(IsolationLevel)) |level| {
             if (std.mem.eql(u8, isolationName(level), name)) return level;
         }
         return null;
@@ -3331,10 +3298,10 @@ pub const Database = struct {
 
     /// Finds out whether the database has the extension. The statement still has its pages.
     fn noteCounting(self: *Database) void {
-        const commit = self.commitRead();
-        if (commit != null and commit == self.counting_commit) return;
+        const version = self.pages.schemaVersion();
+        if (version.isSame(self.counting_version)) return;
         self.is_counting = self.catalog.hasEntry(.extension, statistics_function.name) catch return;
-        self.counting_commit = commit;
+        self.counting_version = version;
     }
 
     fn countResult(self: *Database, text: []const u8, result: *const QueryResult) void {
@@ -3866,7 +3833,7 @@ pub const Database = struct {
         around: *const OperatorChain,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        var planner = Planner.init(arena, self.schemaProvider());
+        var planner = Planner.init(arena, self.schemaFor(arena));
         planner.common = around.common;
         var plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
@@ -4119,13 +4086,12 @@ pub const Database = struct {
         }
 
         // Check if the name refers to a table
-        if (self.catalog.getTable(scan.table)) |_table_info| {
-            var table_info = _table_info;
+        if (self.holdTable(scan.table)) |held| {
+            defer held.release();
             if (!transition_mod.isOne(scan.table)) {
-                return self.buildTableScan(scan, ops, &table_info);
+                return self.buildTableScan(scan, ops, &held.table);
             }
-            defer table_info.deinit(self.allocator);
-            return self.buildTransitionScan(scan, ops, &table_info);
+            return self.buildTransitionScan(scan, ops, &held.table);
         } else |_| {
             assert(!scan.is_view);
             return self.buildSystemScan(scan, ops);
@@ -4654,9 +4620,8 @@ pub const Database = struct {
         self: *Database,
         scan: PlanNode.Scan,
         ops: *OperatorChain,
-        table_info: *catalog_mod.TableInfo,
+        table_info: *const TableInfo,
     ) EngineError!RowIterator {
-        defer table_info.deinit(self.allocator);
         try materialized_view.checkFilled(self, table_info);
         try materialized_view.checkLock(self, table_info, &scan, ops.locking_clauses);
 
@@ -4686,31 +4651,6 @@ pub const Database = struct {
         }
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
         scan_op.reader = self.rowReader();
-        // Set row-level locking for SELECT FOR UPDATE/SHARE
-        if (ops.locking_clauses.len > 0) {
-            if (self.current_txn) |txn| {
-                for (ops.locking_clauses) |lc| {
-                    // Apply if no specific tables listed, or this table is in the list
-                    const applies = lc.tables.len == 0 or blk: {
-                        for (lc.tables) |t| {
-                            if (std.mem.eql(u8, t, scan.named())) break :blk true;
-                        }
-                        break :blk false;
-                    };
-                    if (applies) {
-                        scan_op.lock_manager = &self.lock_manager;
-                        scan_op.lock_xid = @truncate(txn.xid);
-                        scan_op.lock_table_page_id = table_info.data_root_page_id;
-                        scan_op.lock_mode = switch (lc.strength) {
-                            .update, .no_key_update => LockMode.exclusive,
-                            .share, .key_share => LockMode.shared,
-                        };
-                        scan_op.lock_skip_locked = lc.wait_policy == .skip_locked;
-                        break;
-                    }
-                }
-            }
-        }
         scan_op.initCursor(); // Must be called after heap placement
 
         std.debug.assert(ops.scan == null);
@@ -4855,8 +4795,9 @@ pub const Database = struct {
         predicate: ?*const ast_mod.Expr,
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
-        const table = self.catalog.getTable(scan.table) catch return null;
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return null;
+        defer held.release();
+        const table = held.table;
         if (table.is_filled == false) return null;
         if (table.indexes.len == 0 and !scan.shows_hidden) return null;
         var arena: AstArena = .init(self.allocator);
@@ -4969,8 +4910,9 @@ pub const Database = struct {
                 .{ .item_count = items.len, .whole_max = std.math.maxInt(usize) };
             return .{ .rows = try self.insideOuterRow(rows, ops), .sorted_by = order };
         }
-        const table = self.catalog.getTable(scan.table) catch return null;
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return null;
+        defer held.release();
+        const table = held.table;
         if (table.indexes.len == 0 or table.is_filled == false) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
@@ -5061,8 +5003,9 @@ pub const Database = struct {
         if (scan.is_partitioned) {
             return partition_scan.guessScannedCount(self, scan, predicate, ops);
         }
-        const table = self.catalog.getTable(scan.table) catch return std.math.inf(f64);
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return std.math.inf(f64);
+        defer held.release();
+        const table = held.table;
         const count = try self.guessRowCount(&table);
         const has_policies = try self.hasPolicies(scan);
         const is_all = predicate == null and ops.hint == null and !has_policies;
@@ -6911,14 +6854,6 @@ pub const Database = struct {
         return .{ .transaction = txn.xid, .command = txn.cid };
     }
 
-    /// Standby servers do not write.
-    pub fn checkWriteAllowed(self: *Database) EngineError!void {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
-    }
-
     // ── INSERT execution ───────────────────────
 
     /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
@@ -8058,6 +7993,11 @@ pub const Database = struct {
         return .{ .message = "OK" };
     }
 
+    /// The table with this name for whoever only looks at it. The caller has to `release` it.
+    pub fn holdTable(self: *Database, name: []const u8) !*HeldTable {
+        return self.table_cache.hold(&self.catalog, name);
+    }
+
     /// The table with this name. The caller calls `deinit`.
     pub fn openTable(self: *Database, name: []const u8) EngineError!TableInfo {
         return self.catalog.getTable(name) catch |err| return switch (err) {
@@ -8186,7 +8126,7 @@ pub const Database = struct {
         query: *const ast_mod.SelectStmt,
         common: ?*const CommonTable,
     ) ![]const planner_mod.ColumnRef {
-        var planner: Planner = .init(arena, self.schemaProvider());
+        var planner: Planner = .init(arena, self.schemaFor(arena));
         planner.common = common;
         return select_plan.columnsOfFrom(&planner, query);
     }
@@ -8199,7 +8139,7 @@ pub const Database = struct {
     ) !*query_once.Plan {
         const plan: *query_once.Plan = try .create(self.allocator, self.catalog.table_version);
         errdefer plan.release();
-        var planner: Planner = .init(&plan.arena, self.schemaProvider());
+        var planner: Planner = .init(&plan.arena, self.schemaFor(&plan.arena));
         planner.common = common;
         var logical = try planner.plan(.{ .select = query });
         try view_plan.expand(self, &plan.arena, &logical);
@@ -8846,7 +8786,7 @@ pub const Database = struct {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit(); // It has the tables that the analyzer looks up.
         const settled = try typing.withTables(&arena, self.typeSource(), stmt, parameters);
-        var analyzer = Analyzer.init(arena.allocator(), self.schemaProvider());
+        var analyzer = Analyzer.init(arena.allocator(), self.schemaFor(&arena));
         defer analyzer.deinit();
         analyzer.analyze(settled);
         try self.checkAnalysis(&analyzer, .{ .stmt = settled });
@@ -9208,14 +9148,6 @@ pub const Database = struct {
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
             .create_table => |ct| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try temporary.checkOnCommit(self, &ct);
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
@@ -9225,25 +9157,10 @@ pub const Database = struct {
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.drop(self, arena.?, .table, &dt);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try self.truncateTables(arena.?, &tr);
                 return .{ .message = "TRUNCATE TABLE" };
             },
@@ -9378,14 +9295,6 @@ pub const Database = struct {
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table => |at| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try alter_table.execute(self, arena.?, &at);
                 const answer = switch (at.kind) {
                     .table => "ALTER TABLE",
@@ -9398,19 +9307,10 @@ pub const Database = struct {
                 return self.executeCreateIndex(&ci);
             },
             .drop_index => |di| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.dropIndexes(self, arena.?.allocator(), &di);
                 return .{ .message = "DROP INDEX" };
             },
             .alter_index => |ai| {
-                try self.checkWriteAllowed();
                 try relation.renameIndex(self, arena.?.allocator(), &ai);
                 return .{ .message = "ALTER INDEX" };
             },
@@ -9433,19 +9333,10 @@ pub const Database = struct {
                 } };
             },
             .comment => |co| {
-                try self.checkWriteAllowed();
                 try comment.execute(self, arena.?, &co);
                 return .{ .message = "COMMENT" };
             },
             .reindex => |r| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 return self.executeReindex(r);
             },
             .set => |set| {
@@ -9483,7 +9374,6 @@ pub const Database = struct {
                 return self.executeCopy(&c, arena.?);
             },
             .create_sequence, .alter_sequence, .drop_sequence => {
-                try self.checkWriteAllowed();
                 return self.changeSequence(arena.?.allocator(), &stmt);
             },
             else => {},
@@ -9663,7 +9553,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!LogicalPlan {
-        var planner = Planner.init(arena, self.schemaProvider());
+        var planner = Planner.init(arena, self.schemaFor(arena));
         return planner.plan(stmt) catch |err| self.planError(&planner, err);
     }
 
@@ -9829,10 +9719,6 @@ pub const Database = struct {
         self: *Database,
         stmt: *const ast_mod.CreateIndexStmt,
     ) EngineError!QueryResult {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
         const message =
             if (stmt.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
 
@@ -10156,6 +10042,13 @@ pub const Database = struct {
         };
     }
 
+    /// The tables that `arena` gets are those that the session has read already, not copies.
+    fn schemaFor(self: *Database, arena: *AstArena) SchemaProvider {
+        var provider = self.schemaProvider();
+        provider.borrower = arena;
+        return provider;
+    }
+
     /// An error of the disk is not one of the name. It comes back when the function is called.
     fn catalogFindFunction(self: *Database, name: []const u8, count: usize) SchemaProvider.Found {
         // A call that cannot read the catalog says so.
@@ -10193,9 +10086,9 @@ pub const Database = struct {
     }
 
     fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {
-        const info = self.catalog.getTable(table) catch return null;
-        defer info.deinit(self.allocator);
-        for (info.columns) |*each| {
+        const held = self.holdTable(table) catch return null;
+        defer held.release();
+        for (held.table.columns) |*each| {
             if (std.mem.eql(u8, each.name, column)) return .ofColumn(each);
         }
         return null;
@@ -10211,20 +10104,42 @@ pub const Database = struct {
         return if (relation.hasNoRows(kind)) .no_rows else .nothing;
     }
 
-    /// A plan has the names of the columns, so its arena owns the result.
-    fn catalogGetTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
+    /// A plan has the names of the columns, so its arena owns or borrows the result.
+    fn catalogGetTable(
+        self: *Database,
+        borrower: ?*AstArena,
+        arena: Allocator,
+        name: []const u8,
+    ) ?TableInfo {
         if (transition_mod.tableOf(&self.catalog, name)) |changed| {
-            const table = self.catalogGetTable(arena, changed) orelse return null;
+            const table = self.catalogGetTable(borrower, arena, changed) orelse return null;
             const own = arena.dupe(u8, name) catch return null;
             return .{ .name = own, .columns = table.columns, .constraints = &.{} };
+        }
+        const known = if (borrower == null) null else self.table_cache.holdKnown(
+            &self.catalog,
+            name,
+        ) catch |err| return if (err == error.TableNotFound)
+            self.describeNoTable(arena, name)
+        else
+            null;
+        if (known) |held| {
+            borrower.?.borrow(HeldTable, held) catch {
+                held.release();
+                return null;
+            };
+            return held.table;
         }
         const value = self.catalog.tree.get(self.allocator, name) catch return null;
         if (value) |v| {
             defer self.allocator.free(v);
             return table_record.read(arena, name, v) catch null;
         }
+        return self.describeNoTable(arena, name);
+    }
 
-        // Not a real table — check if it's a view
+    /// The columns of a view, or of a table that shows what the catalog has.
+    fn describeNoTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
         return self.resolveViewAsTable(arena, name) orelse system_catalog.tableInfo(name);
     }
 
@@ -10259,7 +10174,7 @@ pub const Database = struct {
         };
 
         // Plan the view's SELECT to extract column types
-        const provider = self.schemaProvider();
+        const provider = self.schemaFor(&view_arena);
         var plnr = Planner.init(&view_arena, provider);
         const planned = plnr.plan(.{ .select = view_select }) catch return null;
 
@@ -22526,19 +22441,24 @@ test "JSON type: CAST from various types" {
     var db = try createTestDb(testing.allocator, path);
     defer cleanupTestDb(&db, path);
 
-    // CAST integer to JSON
-    var r1 = try db.exec("SELECT CAST(42 AS JSON)");
+    // to_json() makes JSON of a number and of a boolean; a cast does not, as in PostgreSQL.
+    var r1 = try db.exec("SELECT to_json(42)");
     defer r1.close(testing.allocator);
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqualStrings("42", row1.values[0].json);
 
-    // CAST boolean to JSON
-    var r2 = try db.exec("SELECT CAST(true AS JSON)");
+    var r2 = try db.exec("SELECT to_json(true)");
     defer r2.close(testing.allocator);
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqualStrings("true", row2.values[0].json);
+
+    for ([_][]const u8{ "SELECT CAST(42 AS JSON)", "SELECT CAST(true AS JSON)" }) |text| {
+        var refused = try db.exec(text);
+        defer refused.close(testing.allocator);
+        try testing.expectError(error.TypeError, refused.rows.?.next());
+    }
 
     // CAST NULL to JSON
     var r3 = try db.exec("SELECT CAST(NULL AS JSON)");
@@ -24222,205 +24142,6 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
     );
     defer r1.close(allocator);
     try std.testing.expectEqualStrings("CREATE POLICY", r1.message);
-}
-
-// ============================================================================
-// Hot Standby Integration Tests
-// ============================================================================
-
-test "Hot standby prevents INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_insert.db", .{dir_path});
-
-    // Create database on primary first
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // INSERT should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("INSERT INTO users VALUES (1, 'Alice');"),
-    );
-}
-
-test "Hot standby prevents UPDATE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_update.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // UPDATE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("UPDATE users SET name = 'Bob' WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DELETE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_delete.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DELETE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("DELETE FROM users WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DROP TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_drop.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DROP TABLE should fail in hot standby
-    try std.testing.expectError(EngineError.TransactionError, db.execSQL("DROP TABLE users;"));
-}
-
-test "Hot standby allows SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_select.db", .{dir_path});
-
-    // Create table and insert data on primary
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // SELECT should work (read-only)
-    var r = try db.execSQL("SELECT * FROM users;");
-    defer r.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), row_count);
-}
-
-test "Hot standby prevents CREATE TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_create_table.db", .{dir_path});
-
-    // Create initial table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_init = try db_primary.execSQL("CREATE TABLE initial_table (id INTEGER);");
-    r_init.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // CREATE TABLE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("CREATE TABLE new_table (id INTEGER, name TEXT);"),
-    );
-
-    // Verify we can still SELECT from existing table
-    var r_select = try db.execSQL("SELECT * FROM initial_table;");
-    defer r_select.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r_select.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 0), row_count);
 }
 
 test "SQL function NULLIF integration" {
@@ -26320,22 +26041,6 @@ test "REINDEX reports duplicates and keeps the old unique index" {
             try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
         }
     }
-}
-
-test "REINDEX is refused on a hot standby" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
-
-    fixture.options.standby_mode = .hot;
-    try fixture.reopen();
-
-    try testing.expectError(
-        EngineError.TransactionError,
-        fixture.db.execSQL("REINDEX TABLE users"),
-    );
 }
 
 // ── Indexes that grow and shrink during a statement ─────
@@ -29068,8 +28773,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction"
         (try tree.get(testing.allocator, &key_buf)) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(raw_row_data);
 
-    // Verify the row has an MVCC header by checking if it starts with ROW_VERSION_MVCC (0xAA)
-    try testing.expect(mvcc_mod.isVersionedRow(raw_row_data));
+    try testing.expect(stored_row.hasHeader(raw_row_data));
 
     var commit_r = try db.execSQL("COMMIT");
     defer commit_r.close(testing.allocator);
@@ -33887,197 +33591,7 @@ test "scalar subquery in arithmetic expression" {
 
 // ── SELECT FOR UPDATE / FOR SHARE Integration Tests ──────────────
 
-test "SELECT FOR UPDATE acquires exclusive row locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction and run SELECT FOR UPDATE
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify exclusive locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR SHARE acquires shared row locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction and run SELECT FOR SHARE
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR SHARE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify shared locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR UPDATE NOWAIT with pre-locked row raises LockConflict" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table with test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, value TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'a'), (2, 'b')");
-        r.close(allocator);
-    }
-
-    // Get table info for locking target
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-    const data_root = table_info.data_root_page_id;
-
-    // Pre-lock first row with external XID (simulating another transaction)
-    const lock_target = LockTarget{
-        .table_page_id = data_root,
-        .row_key = 0,
-    };
-    try db.lock_manager.acquireRowLock(9999, lock_target, .exclusive);
-    defer db.lock_manager.releaseAllLocks(9999);
-
-    // Start our transaction and attempt SELECT FOR UPDATE NOWAIT
-    // When it tries to lock the already-locked first row, it should fail
-    try db.beginTransaction(.read_committed);
-
-    var result = try db.execSQL("SELECT id, value FROM items FOR UPDATE NOWAIT");
-    defer result.close(allocator);
-
-    // Attempt to fetch rows - should hit LockConflict on first row
-    var lock_conflict_raised = false;
-    while (result.rows.?.next()) |row_opt| {
-        if (row_opt) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        } else {
-            break;
-        }
-    } else |err| {
-        lock_conflict_raised = err == ExecError.LockConflict;
-    }
-
-    // Verify that lock conflict was raised (or at minimum, locks were attempted)
-    // At minimum, we should have attempted to lock rows
-    try testing.expect(lock_conflict_raised or db.lock_manager.activeRowLockCount() > 0);
-
-    try db.commitTransaction();
-}
-
-test "SELECT FOR UPDATE SKIP LOCKED skips pre-locked rows" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert multiple rows
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1), (2), (3)");
-        r.close(allocator);
-    }
-
-    // Get table info to extract data_root_page_id
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-    const data_root = table_info.data_root_page_id;
-
-    // Manually lock row 0 (first row with id=1) with XID 9999 as exclusive
-    const lock_target = LockTarget{
-        .table_page_id = data_root,
-        .row_key = 0,
-    };
-    try db.lock_manager.acquireRowLock(9999, lock_target, .exclusive);
-
-    // Start a real transaction and run SELECT FOR UPDATE SKIP LOCKED
-    // Should return only rows 2 and 3, skipping the pre-locked row 0
-    try db.beginTransaction(.read_committed);
-    var result = try db.execSQL("SELECT id FROM items ORDER BY id FOR UPDATE SKIP LOCKED");
-    defer result.close(allocator);
-
-    // Collect returned ids
-    var returned_ids: std.ArrayList(i64) = try std.ArrayList(i64).initCapacity(allocator, 3);
-    defer returned_ids.deinit(allocator);
-
-    while (try result.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        const id = row.values[0].integer;
-        try returned_ids.append(allocator, id);
-    }
-
-    // Assert exactly 2 rows returned (rows with id 2 and 3, skipping locked row with id 1)
-    try testing.expectEqual(@as(usize, 2), returned_ids.items.len);
-    try testing.expectEqual(@as(i64, 2), returned_ids.items[0]);
-    try testing.expectEqual(@as(i64, 3), returned_ids.items[1]);
-
-    try db.commitTransaction();
-
-    // Clean up: release locks
-    db.lock_manager.releaseAllLocks(9999);
-}
-
-test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
+test "SELECT FOR UPDATE OF one of two joined tables" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -34118,20 +33632,11 @@ test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
         defer row.deinit();
     }
 
-    // Assert query returned 1 row (the join result)
     try testing.expectEqual(@as(usize, 1), row_count);
-
-    // Assert that locks were acquired (orders table should have locks)
-    // Since FOR UPDATE OF orders, we should have at least 1 lock on orders table
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
     try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
-test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
+test "SELECT FOR UPDATE returns the rows in their order" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -34193,13 +33698,7 @@ test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
     try testing.expectEqualStrings("b", returned_names.items[1]);
     try testing.expectEqualStrings("c", returned_names.items[2]);
 
-    // Assert all 3 rows are locked during transaction
-    try testing.expectEqual(@as(usize, 3), db.lock_manager.activeRowLockCount());
-
     try db.commitTransaction();
-
-    // Locks should be released after commit
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
 // ── MERGE Tests ──
@@ -35052,86 +34551,6 @@ test "SELECT FOR UPDATE on non-existent table returns error" {
     try testing.expectError(EngineError.AnalysisError, result);
 
     try db.commitTransaction();
-}
-
-test "SELECT FOR UPDATE: locks released on ROLLBACK" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, name TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'item1'), (2, 'item2')");
-        r.close(allocator);
-    }
-
-    // Start transaction, lock rows, then rollback
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id, name FROM items WHERE id = 1 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 1), row_count);
-    }
-
-    // Verify locks are held during transaction
-    try testing.expect(db.lock_manager.activeRowLockCount() > 0);
-
-    // Rollback should release locks
-    try db.rollbackTransaction();
-
-    // Locks should be released after rollback
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
-}
-
-test "SELECT FOR UPDATE: multiple rows acquire multiple locks" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table and insert test data
-    {
-        var r = try db.execSQL("CREATE TABLE items (id INTEGER, val TEXT)");
-        r.close(allocator);
-    }
-    {
-        var r = try db.execSQL("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
-        r.close(allocator);
-    }
-
-    // Start transaction and lock multiple rows
-    try db.beginTransaction(.read_committed);
-    {
-        var result = try db.execSQL("SELECT id FROM items WHERE id <= 3 FOR UPDATE");
-        defer result.close(allocator);
-
-        var row_count: usize = 0;
-        while (try result.rows.?.next()) |*row_ptr| : (row_count += 1) {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        try testing.expectEqual(@as(usize, 3), row_count);
-    }
-
-    // Should have locks for all 3 rows
-    const lock_count = db.lock_manager.activeRowLockCount();
-    try testing.expect(lock_count >= 3);
-
-    try db.commitTransaction();
-
-    // All locks should be released
-    try testing.expectEqual(@as(usize, 0), db.lock_manager.activeRowLockCount());
 }
 
 // ── VALUES Table Expression Tests ──
