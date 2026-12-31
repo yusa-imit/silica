@@ -2943,7 +2943,12 @@ const Typing = struct {
     fn checkArrayOf(types: *const polymorphic.Types, declared: Target) Error!void {
         const kind = polymorphic.Kind.of(declared) orelse return;
         const element = types.elementFor(kind) orelse return;
-        if (!kind.isArray() or element.column_type != .array) return;
+        if (kind.isArray()) try checkElement(element);
+    }
+
+    /// Refuses an array of arrays, which no type stands for.
+    fn checkElement(element: Target) Error!void {
+        if (element.column_type != .array) return;
         const text = "could not find array type for data type {f}";
         const name: TypeName = .{ .target = element };
         return reason.give(@as(Error, error.InvalidValue), "42704", text, .{name});
@@ -4788,6 +4793,10 @@ const Typing = struct {
                 else => untyped,
             };
             if (isTyped(known) and isTyped(beside)) {
+                // There are no arrays of arrays.
+                if (argument == .element and arg_type.column_type == .array) {
+                    return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+                }
                 self.giveParameter(arg, beside);
                 const has_names = beside.objectType() != null;
                 if (has_names) if (self.shared) |shared| try shared.addText(arg, beside);
@@ -5088,6 +5097,7 @@ const Typing = struct {
             return target;
         }
         try self.giveArguments(lower, args, types);
+        if (std.mem.eql(u8, lower, "array_fill")) try checkElement(types[0]);
         if (types.len > 0 and bits_function.isOwn(types[0]) and bits_function.givesBits(lower)) {
             return bits_function.bit;
         }

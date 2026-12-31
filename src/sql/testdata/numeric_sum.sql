@@ -3,7 +3,7 @@ CREATE TABLE prices (id INTEGER, a NUMERIC(6, 2), d NUMERIC(4, 1));
 INSERT INTO prices VALUES (1, 9999.5, 999.9), (2, 5000, 1), (3, 5000, 1);
 SELECT sum(a), sum(DISTINCT a), max(a), avg(d) FROM prices;
 --> 19999.50|14999.50|9999.50|333.9666666666666667
-SELECT id, sum(a), sum(d) OVER (ORDER BY id) FROM prices GROUP BY ROLLUP (id), d ORDER BY id, 3;
+SELECT id, sum(a), sum(d) OVER (ORDER BY id) FROM prices GROUP BY ROLLUP (id), d ORDER BY 1, 3, 2;
 --> 1|9999.50|999.9
 --> 2|5000.00|1000.9
 --> 3|5000.00|1001.9

@@ -572,6 +572,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `RAISE NOTICE '%', rel`. A name as text for a parameter, a variable or a DEFAULT of such a type was an error.
 - `WITH x AS (INSERT INTO t ... RETURNING rel) SELECT rel FROM x`, with `rel` of type REGCLASS, ended the whole server.
 - `TG_RELID` in a trigger function was an unknown column.
+- `array_append(ARRAY[1], ARRAY[]::int[])` made an array that no driver can read, `{1,{}}`. It is an error, as in
+  PostgreSQL, as well as `array_prepend` and `array_fill` with an array for an element.
 - `value > ALL (SELECT tags ...)`, where the column of the query is an array, compared the value with each element of the
   array instead of the array, so that the answer was NULL, a wrong one or an error. The same with ANY.
 - `1 + ANY (ARRAY[1])`, `'x' || ANY (...)` and `document @> ANY (...)` ended the whole server. The first two are errors,
