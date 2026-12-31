@@ -87,9 +87,16 @@ pub const Function = struct {
     result: Target,
     /// Which arguments make the result NULL if they are.
     is_strict: bool = true,
+    /// How many of the arguments `Typing` adds. A statement cannot give them.
+    added: u8 = 0,
 
     pub fn takesCount(self: *const Function, count: usize) bool {
         return count >= self.required and count <= self.arguments.len;
+    }
+
+    /// Whether a statement can call it with so many arguments.
+    pub fn takesWritten(self: *const Function, count: usize) bool {
+        return self.takesCount(count) and count + self.added <= self.arguments.len;
     }
 };
 
@@ -400,6 +407,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         .required = 1,
         .result = objectTarget(.regtype),
         .is_strict = false,
+        .added = 1,
     } },
     .{ "regclassin", named(.regclass, true) },
     .{ "regclassout", nameOf(.regclass) },
@@ -872,6 +880,7 @@ pub const Call = struct {
             .vector_text => {
                 if (self.arguments[0] != .array) return error.TypeError;
                 for (self.arguments[0].array, 0..) |element, i| {
+                    if (element != .integer) return error.TypeError;
                     if (i > 0) try out.writeAll(" ");
                     try out.writeAll(try cast.format(self.arena, element));
                 }

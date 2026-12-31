@@ -1766,7 +1766,10 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             if (modifier.hasDigits()) try out.print("({d})", .{modifier.scale});
         },
         .@"enum" => try schema_mod.shown(modifier.enumeration.?.name).format(out),
-        .record => try schema_mod.shown(modifier.composite.?.name).format(out),
+        .record => if (modifier.composite) |composite|
+            try schema_mod.shown(composite.name).format(out)
+        else
+            try out.writeAll("RECORD"),
         .integer => if (target.objectType()) |object| {
             try writeUpper(out, @tagName(object));
         } else {
@@ -1778,8 +1781,11 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             try writeUpper(out, target.extendedKind().?.name());
             if (modifier.length > 0) try out.print("({d})", .{modifier.length});
         },
-        // Of a function.
-        .untyped => try out.writeAll(polymorphic.Kind.of(target).?.name()),
+        // Of a function, or a NULL without a type.
+        .untyped => {
+            const kind = polymorphic.Kind.of(target);
+            try out.writeAll(if (kind) |found| found.name() else "UNKNOWN");
+        },
         else => |found| try writeUpper(out, @tagName(found)),
     }
 }

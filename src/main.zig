@@ -63,6 +63,7 @@ pub const tokenizer_fuzz = @import("sql/tokenizer_fuzz.zig");
 pub const ast = @import("sql/ast.zig");
 pub const parser = @import("sql/parser.zig");
 pub const parser_fuzz = @import("sql/parser_fuzz.zig");
+pub const parser_error_tests = @import("sql/parser_error_tests.zig");
 pub const catalog = @import("sql/catalog.zig");
 pub const arrange = @import("sql/arrange.zig");
 pub const using = @import("sql/using.zig");

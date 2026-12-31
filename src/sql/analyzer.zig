@@ -28,6 +28,7 @@ const set_function = @import("set_function.zig");
 const trigram_function = @import("trigram_function.zig");
 const schema_mod = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
+const system_function = @import("system_function.zig");
 const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
@@ -820,11 +821,13 @@ pub const Analyzer = struct {
                 for (call.args) |arg| self.analyzeExpr(arg);
                 const count = call.args.len;
                 const found = self.schema.findFunction(call.name, count);
-                if (found == .procedure) return; // Also with the name of a built-in function.
+                // Also with the name of a built-in function. Beside a function of the user there
+                // can be a procedure for other types, and `routine.zig` knows them.
+                if (found == .procedure or found == .function) return;
                 const is_function = executor.takesArguments(call.name, count) orelse
                     switch (found) {
-                        .procedure => unreachable, // SAFETY: see above.
-                        .function, .aggregate => true,
+                        .procedure, .function => unreachable, // SAFETY: see above.
+                        .aggregate => true,
                         .nothing, .other_arguments => own_function.isBuiltin(call.name),
                     };
                 self.noteWrongCall(.{
@@ -2332,6 +2335,7 @@ pub const Analyzer = struct {
                     // `typing.zig` knows whether the database has it.
                 } else if (!isMatchRecognizeNavFunction(f.name)) {
                     self.checkFunction(f.name, f.written orelse f.name, f.args);
+                    self.checkAdded(&f);
                     self.checkKind(&f);
                     if (f.is_set) self.checkPlace(.set, f.name);
                 } else if (self.mr_pattern_vars == null) {
@@ -2488,6 +2492,15 @@ pub const Analyzer = struct {
         self.analyzeCondition(condition, "FILTER");
     }
 
+    /// `Typing` adds an argument to a few calls. A statement cannot give it.
+    fn checkAdded(self: *Analyzer, call: *const @FieldType(ast.Expr, "function_call")) void {
+        if (call.written != null) return; // `Typing` has been there.
+        const function = system_function.find(call.name) orelse return;
+        const count = call.args.len;
+        if (!function.takesCount(count) or function.takesWritten(count)) return;
+        self.noteWrongCall(.{ .name = call.name, .args = call.args });
+    }
+
     /// Refuse a function that does not exist, also if there is no row that would call it.
     /// `written` is how the statement names the function, which an error repeats.
     fn checkFunction(
@@ -2621,14 +2634,15 @@ pub const Analyzer = struct {
         if (planner.aggFuncFromName(name)) |function| {
             if (function != .grouping) return self.checkAggregate(function, wrong, has_star);
         }
-        if (planner.WindowFunc.fromName(name)) |function| {
+        const is_own_aggregate = self.schema.findFunction(name, count) == .aggregate;
+        if (planner.WindowFunc.fromName(name)) |function| if (!is_own_aggregate) {
             if (self.lacksOrder(name, count)) return;
             if (!function.takesCount(count)) self.noteWrongCall(wrong);
             return;
-        }
+        };
         const errors_len = self.errors.items.len;
         const is_builtin = own_function.isBuiltin(name);
-        if (!is_builtin and self.schema.findFunction(name, count) == .aggregate) {
+        if (!is_builtin and is_own_aggregate) {
             self.needs_types = true;
             return;
         }

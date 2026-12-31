@@ -777,7 +777,12 @@ fn openText(
         cursor.columns = try copyColumns(cursor.arena.allocator(), description.columns.?);
     }
     scope.cursor = cursor;
-    cursor.source = try db.runQueryWithin(scope, query, parameters);
+    // The rows need the values, and a client can close the statement that has them.
+    const values = try cursor.arena.allocator().dupe(?Value, parameters);
+    for (values) |*to| if (to.*) |value| {
+        to.* = try value.dupe(cursor.arena.allocator());
+    };
+    cursor.source = try db.runQueryWithin(scope, query, values);
     // Others see what the query has changed only when it has done all of it.
     if (scope.access == .write) try cursor.readAll(db);
 }

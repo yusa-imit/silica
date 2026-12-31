@@ -13,6 +13,7 @@ const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor = @import("executor.zig");
+const extended = @import("extended.zig");
 const interrupt = @import("interrupt.zig");
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
@@ -314,6 +315,7 @@ pub const Accumulator = struct {
     }
 
     fn addVector(self: *Accumulator, value: []const u8) Error!void {
+        if (!extended.Kind.ofValue(value).isVector()) return error.TypeError;
         const vectors = self.vectors orelse created: {
             const vectors = try self.gpa.create(VectorSum);
             vectors.* = .init(if (self.func == .sum) .sum else .avg);

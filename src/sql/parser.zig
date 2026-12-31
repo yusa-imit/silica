@@ -495,11 +495,11 @@ pub const Parser = struct {
         const mistake: []const u8 = if (last.token.type != .invalid)
             "syntax error"
         else switch (near[0]) {
-            '\'', 'e', 'E' => "quoted string without an end",
-            '$' => if (last.token.len > 1) "quoted string without an end" else "syntax error",
+            '\'', 'e', 'E' => "unterminated quoted string",
+            '$' => if (last.token.len > 1) "unterminated dollar-quoted string" else "syntax error",
             '0'...'9', '.' => badNumber(near),
-            '"' => "quoted name without an end",
-            '/' => "comment without an end",
+            '"' => "unterminated quoted identifier",
+            '/' => "unterminated /* comment",
             else => "syntax error",
         };
         const wanted = if (last.token.type == .invalid) "" else last.message;
@@ -1619,6 +1619,8 @@ pub const Parser = struct {
                 try own_function.addFields(self, &cols, column.expr.value.field.row);
             if (!is_added) try cols.append(a, column);
             if (!self.match(.comma)) break;
+            // `SELECT a, FROM t` would name a column "from".
+            if (self.endsBeforeColumns()) return self.failWith("expected something to select");
         }
         const items = cols.toOwnedSlice(a) catch return error.OutOfMemory;
         // Those of queries inside of this list have theirs already.
@@ -3420,7 +3422,8 @@ pub const Parser = struct {
         identity: ?ast.IdentityColumn = null,
     };
 
-    /// `GENERATED ALWAYS AS (expression) STORED`, or an identity.
+    /// `GENERATED ALWAYS AS (expression) STORED`, or an identity. PostgreSQL 18 also has VIRTUAL,
+    /// and takes it where the word is missing. The rows keep the value of such a column too.
     fn parseGenerated(self: *Parser, column: []const u8, generated: *Generated) Error!void {
         const token = self.advance();
         // Silica also takes a computed column without ALWAYS.
@@ -3447,7 +3450,7 @@ pub const Parser = struct {
             _ = try self.parseExpr(0);
             generated.expr_sql = try self.rowExpressionSince(start);
             _ = try self.expect(.right_paren);
-            _ = self.matchWord("stored");
+            if (!self.matchWord("stored")) _ = self.matchWord("virtual");
         }
         if (generated.identity == null or generated.expr_sql == null) return;
         const text = "both identity and generation expression specified for column \"{s}\"";
@@ -7963,11 +7966,13 @@ pub const Parser = struct {
                 const text = "aggregate ORDER BY is not implemented for window functions";
                 return self.refuse(start, "0A000", text, .{});
             }
+            // Its name can be the one of a window function with other arguments.
+            const is_other = own.isAggregate() and !own.function.?.takesCount(call_args.len);
             return self.arena.create(ast.Expr, .{
                 .window_function = try self.parseWindowSpec(.{
                     .name = name,
-                    .is_own_aggregate = own.isAggregate(),
-                    .overload = own.overload,
+                    .is_own_aggregate = own.isAggregate() and !is_other,
+                    .overload = if (is_other) .only else own.overload,
                     .args = call_args,
                     .distinct = distinct,
                     .filter_clause = filter_clause,
@@ -8636,11 +8641,9 @@ pub const Parser = struct {
         }
 
         var list = std.ArrayListUnmanaged(*const ast.Expr).empty;
-        if (!self.check(.right_paren)) {
-            while (true) {
-                list.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
+        while (true) {
+            list.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
+            if (!self.match(.comma)) break;
         }
         _ = try self.expect(.right_paren);
 

@@ -227,6 +227,8 @@ pub fn typeOf(value: Value) Target {
 /// Writes the name of a type without its limits: `character varying`, `integer[]`.
 pub const TypeName = struct {
     target: Target,
+    /// Whether to write the 3 of VARCHAR(3) too.
+    has_limits: bool = false,
 
     pub fn format(self: TypeName, writer: *Writer) Writer.Error!void {
         if (self.target.modifier.enumeration) |enumeration| {
@@ -253,6 +255,7 @@ pub const TypeName = struct {
             return writer.writeAll("anymultirange");
         }
         const number = system_types.numberOf(self.target) orelse system_types.unknown;
-        _ = try system_types.write(writer, number, null);
+        const limits = if (self.has_limits) system_types.limitsOf(self.target) else null;
+        _ = try system_types.write(writer, number, limits);
     }
 };

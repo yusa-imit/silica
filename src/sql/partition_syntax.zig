@@ -167,9 +167,9 @@ fn parseHash(parser: *Parser) Error!ast.PartitionBound {
             return parser.refuse(token, "42710", text, .{name});
         }
         const number = try parser.expect(.integer_literal);
-        place.* = std.fmt.parseInt(i64, parser.lexeme(number), 10) catch {
-            const text = "value \"{s}\" is out of range for type integer";
-            return parser.refuse(number, "22003", text, .{parser.lexeme(number)});
+        place.* = std.fmt.parseInt(i32, parser.lexeme(number), 10) catch {
+            const text = "syntax error at or near \"{s}\"";
+            return parser.refuse(number, syntax_error, text, .{parser.lexeme(number)});
         };
         if (!parser.match(.comma)) break;
     }

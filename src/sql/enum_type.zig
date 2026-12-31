@@ -259,6 +259,10 @@ pub fn rename(
     new_name: []const u8,
 ) EngineError!void {
     const gpa = arena.allocator();
+    const is_composite = try relation.kindOf(db, old_name) == .@"composite type";
+    if (is_composite and try relation.kindOf(db, new_name) != null) {
+        return db.tableExists(new_name);
+    }
     try checkNewName(db, new_name);
     const functions: routine.Renaming = try .of(db, arena, old_name, new_name);
     try renameInTexts(db, arena, old_name, new_name, .all);

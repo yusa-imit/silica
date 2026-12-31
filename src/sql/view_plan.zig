@@ -19,6 +19,7 @@ const CtePlan = planner.CtePlan;
 const LogicalPlan = planner.LogicalPlan;
 const PlanNode = planner.PlanNode;
 const select_plan = @import("select_plan.zig");
+const updatable_view = @import("updatable_view.zig");
 
 /// Puts the queries of the views into a plan. `arena` owns them, as it does the plan.
 pub fn expand(db: *Database, arena: *ast.AstArena, plan: *LogicalPlan) EngineError!void {
@@ -82,6 +83,10 @@ const Expansion = struct {
     fn queryOf(self: *const Expansion, scan: *const PlanNode.Scan) EngineError!*const PlanNode {
         const db = self.db;
         const gpa = self.arena.allocator();
+        if (scan.command) |command| {
+            const target = try updatable_view.find(db, self.arena, scan.table);
+            if (target == null) return updatable_view.refuse(db, scan.table, command);
+        }
         const info = db.catalog.getView(scan.table) catch |err| return Database.catalogError(err);
         defer info.deinit();
         const reader = try db.enterView(scan.table);

@@ -21,6 +21,7 @@ const Catalog = catalog_mod.Catalog;
 const ColumnInfo = catalog_mod.ColumnInfo;
 const constraint_mod = @import("constraint.zig");
 const default_privilege = @import("default_privilege.zig");
+const enum_type = @import("enum_type.zig");
 const grant = @import("grant.zig");
 const ownership = @import("ownership.zig");
 const privilege = @import("privilege.zig");
@@ -526,6 +527,7 @@ pub fn create(
     if (try constraint_mod.isRelation(db, stmt.name)) {
         return db.checkTaken(stmt.name, stmt.if_not_exists);
     }
+    try enum_type.checkTableName(db, stmt.name);
     var sequence: Sequence = .{ .id = newId(db) };
     try apply(db, &sequence, &stmt.options, true);
     if (stmt.options.owner) |owner| {

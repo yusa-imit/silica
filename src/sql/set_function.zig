@@ -35,6 +35,7 @@ const statistics_function = @import("statistics_function.zig");
 const cast = @import("cast.zig");
 const Argument = @import("function.zig").Argument;
 const Target = cast.Target;
+const reason = @import("reason.zig");
 const typing = @import("typing.zig");
 const TableFunction = @import("json_function.zig").TableFunction;
 
@@ -305,16 +306,23 @@ pub fn rowsOf(
         const own = arguments[i];
         if (own == .null_value) return &.{};
         const target = wanted.typeOfValue(cast.typeOf(own)) orelse
-            (if (own == .text) wanted.typeOfText(.untyped) else null) orelse continue;
-        arguments[i] = cast.cast(arena, own, target, .assignment) catch |err|
-            return engine.evalError(err);
+            if (own == .text) wanted.typeOfText(.untyped) else null;
+        if (target) |to| {
+            arguments[i] = cast.cast(arena, own, to, .assignment) catch |err|
+                return engine.evalError(err);
+        }
         if (!wanted.takes(cast.typeOf(arguments[i]))) {
             const err: executor.EvalError = error.TypeError;
             const name = scan.function_name;
             return engine.evalError(call_failure.tellOf(err, arena, name, scan.args, arguments));
         }
     }
-    const given = function.rows.?(db, arena, arguments) catch |err| return engine.evalError(err);
+    const reasons = reason.total();
+    const given = function.rows.?(db, arena, arguments) catch |err| {
+        if (err != error.TypeError or reason.total() != reasons) return engine.evalError(err);
+        const name = scan.function_name;
+        return engine.evalError(call_failure.tellOf(err, arena, name, scan.args, arguments));
+    };
     const rows = try gpa.alloc([]Value, given.len);
     var count: usize = 0;
     errdefer {

@@ -21,12 +21,12 @@ const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
 const rule_text = @import("rule_text.zig");
 const schema = @import("schema.zig");
-const sequence = @import("sequence.zig");
 const stored_time = @import("stored_time.zig");
 const system_catalog = @import("system_catalog.zig");
 const table_rules = @import("table_rules.zig");
 const temporary = @import("temporary.zig");
 const typing = @import("typing.zig");
+const TypeName = @import("cast_failure.zig").TypeName;
 const view_text = @import("view_text.zig");
 
 /// `text` is the whole statement.
@@ -41,21 +41,17 @@ pub fn create(
     try db.checkStatement(query);
     const columns = try columnsOf(db, arena, query, stmt.column_names);
 
-    const is_taken = system_catalog.has(name) or try sequence.exists(db, name);
-    if (is_taken) return db.tableExists(name);
-    const is_composite = try relation.kindOf(db, name) == .@"composite type";
-    if (is_composite and stmt.or_replace) return relation.checkNamed(db, name, .view);
+    if (system_catalog.has(name)) return db.tableExists(name);
+    const own = try relation.kindOf(db, name);
+    if (own != null and stmt.or_replace) try relation.checkNamed(db, name, .view);
+    if (own == .index or own == .sequence) return db.tableExists(name);
     try enum_type.checkTableName(db, name);
     if (stmt.becomes_temporary) {
         const told = "view \"{s}\" will be a temporary view";
         try notice.tell(db, told, .{schema.ownName(name)});
     }
-    if (stmt.or_replace) if (try relation.kindOf(db, name) != null) {
-        try relation.checkNamed(db, name, .view);
-        try checkColumns(db, arena, name, columns);
-    };
+    if (own != null and stmt.or_replace) try checkColumns(db, arena, name, columns);
 
-    const is_new = try relation.kindOf(db, name) == null;
     const own_query = view_text.queryOf(text, stmt.options);
     const settled = try stored_time.settledView(db, arena, own_query);
     db.catalog.createView(
@@ -69,7 +65,7 @@ pub fn create(
         error.ViewAlreadyExists, error.TableAlreadyExists => db.tableExists(name),
         else => Database.catalogError(err),
     };
-    if (is_new) return default_privilege.apply(db, &.{ .kind = .table, .name = name });
+    if (own == null) return default_privilege.apply(db, &.{ .kind = .table, .name = name });
     // Functions and other views can name the type of its rows, and its own query can call them.
     db.catalog.has_typed_itself = false;
     const row = db.catalog.findRowType(name) catch |err| return Database.catalogError(err);
@@ -130,10 +126,13 @@ fn checkColumns(
         const is_typed = old.type.column_type != .untyped;
         const old_type: cast.Target = if (is_typed) old.type else .{ .column_type = .text };
         const from = try dump.typeText(gpa, old_type);
-        const to = try dump.typeText(gpa, new.type);
-        if (std.mem.eql(u8, from, to)) continue;
-        const text = "cannot change data type of view column \"{s}\" from {s} to {s}";
-        return db.refuse("42P16", new.name, text, .{ old.name, from, to });
+        if (std.mem.eql(u8, from, try dump.typeText(gpa, new.type))) continue;
+        const names = [_]TypeName{
+            .{ .target = old_type, .has_limits = true },
+            .{ .target = new.type, .has_limits = true },
+        };
+        const text = "cannot change data type of view column \"{s}\" from {f} to {f}";
+        return db.refuse("42P16", new.name, text, .{ old.name, names[0], names[1] });
     }
 }
 

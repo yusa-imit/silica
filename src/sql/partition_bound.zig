@@ -445,10 +445,8 @@ pub fn valueText(arena: Allocator, target: cast.Target, value: Value) EngineErro
         .numeric, .real => true,
         else => false,
     };
-    const first = text[0];
-    if (is_bare and std.ascii.isDigit(first) and std.mem.findAny(u8, text, "eE") == null) {
-        return text;
-    }
+    const starts_bare = is_bare and std.ascii.isDigit(text[0]); // Only a text can be empty.
+    if (starts_bare and std.mem.findAny(u8, text, "eE") == null) return text;
     const doubled = try std.mem.replaceOwned(u8, arena, text, "'", "''");
     return std.fmt.allocPrint(arena, "'{s}'", .{doubled});
 }
