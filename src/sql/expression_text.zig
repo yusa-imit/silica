@@ -73,7 +73,8 @@ pub const Printer = struct {
             .blob_literal => |bytes| try out.print("'\\x{x}'::bytea", .{bytes}),
             .extended_literal => |bytes| {
                 const kind = extended.Kind.ofValue(bytes);
-                try out.print("'{f}'::{s}", .{ extended.Text{ .value = bytes }, kind.name() });
+                const name = if (kind == .bit) "\"bit\"" else kind.name(); // `BIT` has a length.
+                try out.print("'{f}'::{s}", .{ extended.Text{ .value = bytes }, name });
             },
             .boolean_literal => |value| try out.writeAll(if (value) "true" else "false"),
             .null_literal => try out.writeAll("NULL"),

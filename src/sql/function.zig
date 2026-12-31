@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const array_function = @import("array_function.zig");
 const cast = @import("cast.zig");
+const extended = @import("extended.zig");
 const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const math_function = @import("math_function.zig");
@@ -83,6 +84,8 @@ pub const Argument = enum {
     range,
     /// JSONPATH.
     path,
+    /// BIT or BIT VARYING.
+    bits,
 
     /// The type that a text of the statement gets here: `round('2.5')`. Null if it stays a text.
     /// The arrays of the call have elements of the type `element`.
@@ -108,6 +111,7 @@ pub const Argument = enum {
             .search_query => .tsquery,
             .network => .inet,
             .path => .jsonpath,
+            .bits => return extended.Kind.bit.target(0),
         };
         return .{ .column_type = column_type };
     }
@@ -173,6 +177,7 @@ pub const Argument = enum {
             .network => own == .inet or own == .cidr,
             .range => own == .range or own == .multirange,
             .path => own == .jsonpath,
+            .bits => own == .extended,
         };
     }
 };

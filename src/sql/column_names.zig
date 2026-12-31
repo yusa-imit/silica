@@ -56,7 +56,7 @@ const Places = struct {
             if (before == .type_cast or before == .kw_as) continue; // The name of a type.
             const text = self.tokenizer.source[token.start..][0..token.len];
             const name = switch (token.type) {
-                .string_literal, .blob_literal => continue,
+                .string_literal, .blob_literal, .bit_literal => continue,
                 .quoted_identifier => text[1 .. text.len - 1],
                 else => text,
             };

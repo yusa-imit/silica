@@ -808,6 +808,10 @@ test "a view that reads its tables for whoever reads the view" {
     try expectAnswers("view_invoker");
 }
 
+test "documents from the parts of a JSON" {
+    try expectAnswers("json_document");
+}
+
 test "JSON_OBJECT, JSON_ARRAY and their aggregates" {
     try expectAnswers("json_constructor");
 }
@@ -987,4 +991,8 @@ test "trigger functions that nobody has to write" {
 
 test "conditions with something in common on all sides of an OR" {
     try expectAnswers("or_common");
+}
+
+test "strings of bits" {
+    try expectAnswers("bits");
 }

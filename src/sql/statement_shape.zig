@@ -237,7 +237,7 @@ const Walker = struct {
                 .columns => !self.isColumn(),
                 .limits => false,
             },
-            .float_literal, .string_literal, .blob_literal => true,
+            .float_literal, .string_literal, .blob_literal, .bit_literal => true,
             .kw_true, .kw_false => !self.isBehindIs(),
             .kw_null => {
                 const is_kept = self.isBehindIs() or self.before[0] == .kw_on or
@@ -291,7 +291,8 @@ fn isTypeWord(token: TokenType) bool {
 fn isOperand(token: TokenType) bool {
     return switch (token) {
         .identifier, .quoted_identifier, .placeholder, .numbered_placeholder => true,
-        .integer_literal, .float_literal, .string_literal, .blob_literal => true,
+        .integer_literal, .float_literal, .string_literal => true,
+        .blob_literal, .bit_literal => true,
         .right_paren, .right_bracket => true,
         .kw_select, .kw_distinct, .kw_all, .kw_any, .kw_from, .kw_where, .kw_having => false,
         .kw_and, .kw_or, .kw_not, .kw_in, .kw_is, .kw_like, .kw_ilike, .kw_similar => false,

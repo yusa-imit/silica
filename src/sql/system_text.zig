@@ -364,6 +364,9 @@ pub fn defaultText(snapshot: *Snapshot, stored: []const u8, wanted: cast.Target)
             return error.OutOfMemory;
         return if (is_known) text.written() else sql;
     }
+    if (first.type == .bit_literal) { // B'01'
+        return try std.mem.concat(arena, u8, &.{ first.lexeme(sql)[1..], "::\"bit\"" });
+    }
     for ([_][]const u8{ "current_date", "current_time", "current_timestamp" }) |clock| {
         if (!std.ascii.eqlIgnoreCase(clock, first.lexeme(sql))) continue;
         return try std.ascii.allocUpperString(arena, clock);

@@ -1726,7 +1726,8 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 | `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
 | `42`, `1_000_000`, `0x1F`, `0o17`, `0b101` | An INTEGER, or a BIGINT or a NUMERIC if it is too large for that |
 | `1.5`, `.5`, `1e3` | A NUMERIC |
-| `X'48656C'` | A BLOB. In PostgreSQL this is a bit string. |
+| `B'101'` | A [string of bits](#bit-strings) |
+| `X'48656C'` | A BLOB. In PostgreSQL this is a string of bits |
 | `TRUE`, `FALSE`, `NULL` | |
 
 A name can have letters of all languages, digits, `_` and `$`. In quotes it can have anything: `"order"`.
@@ -2076,6 +2077,40 @@ it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` t
 An index [`USING gist`](#create-index-1) finds the ranges for `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-` and `=`
 without reading the whole table. `r @> 'empty'` is true for all. `EXCLUDE` keeps the ranges of a column apart, see
 [CREATE TABLE](#create-table). `CREATE TYPE ... AS RANGE` is missing.
+
+### Bit Strings
+
+| Type | Description |
+|------|-------------|
+| `BIT(n)` | Exactly `n` bits. `BIT` is `BIT(1)` |
+| `BIT VARYING(n)`, `VARBIT(n)` | Up to `n` bits, or any number of them without `(n)` |
+
+A value is written as `B'101'` or `'101'`, and `'xA5'` has four bits for each digit. A value of another length is an
+error in a column, where a CAST cuts it at the end or adds zeros there:
+
+```sql
+SELECT B'10101'::BIT(3), B'1'::BIT(4);  -- 101 and 1000
+```
+
+| Operator | Description |
+|----------|-------------|
+| `a & b`, `a \| b`, `a # b` | And, or, and exclusive or of two values with the same length |
+| `~a` | The other bits |
+| `a << 2`, `a >> 2` | Moves the bits. The length stays, and zeros come in |
+| `a \|\| b` | One behind the other |
+| `=`, `<`, `>` and so on | The order of the bits from the left. Of two that begin alike, the shorter one is the lower one |
+
+`length`, `bit_length`, `octet_length`, `bit_count`, `get_bit(a, n)`, `set_bit(a, n, new)` with bit 0 at the left,
+`substring(a FROM 2 FOR 3)`, `position(b IN a)` and `overlay` take them, and so do the aggregates `bit_and`, `bit_or`
+and `bit_xor`.
+
+An INTEGER or a BIGINT becomes a BIT with its lowest bits, and a BIT becomes one of them. That reads the time of a UUID
+of version 7, which has the milliseconds in its first 48 bits:
+
+```sql
+SELECT ('x' || left(replace('01941f29-7c00-7a9a-bd1b-000000000000', '-', ''), 12))::BIT(48)::BIGINT;
+-- 1735689600000, the first moment of 2025
+```
 
 ### JSON Types
 
@@ -2792,6 +2827,7 @@ ORDER BY ts_rank(document, query) DESC;
 | Function | Description | Example |
 |----------|-------------|---------|
 | `to_tsvector(text)` | A document. JSON and JSONB have the words of their strings | `to_tsvector('The fat cats')` → `'cat':3 'fat':2` |
+| `jsonb_to_tsvector(json, parts)` | The words of some parts of a JSONB: `'"all"'` or a list of `"string"`, `"numeric"`, `"boolean"` and `"key"`. `json_to_tsvector` takes a JSON | `jsonb_to_tsvector('{"pet": "cat"}', '["key"]')` → `'pet':1` |
 | `to_tsquery(text)` | A query with the operators above | `to_tsquery('cats & !dogs')` → `'cat' & !'dog'` |
 | `plainto_tsquery(text)` | One that asks for all words | `plainto_tsquery('fat cats')` → `'fat' & 'cat'` |
 | `phraseto_tsquery(text)` | One that asks for the words in this order | `phraseto_tsquery('fat cats')` → `'fat' <-> 'cat'` |
@@ -3918,7 +3954,7 @@ vectors with 128 numbers, so it is fine for thousands of rows, or behind a condi
 `WHERE user_id = 5 ORDER BY embedding <=> $1 LIMIT 10`. The settings `hnsw.ef_search` and the like can be set, and
 change nothing.
 
-The types `sparsevec` and `bit`, `binary_quantize` and the distances of bits are missing.
+The type `sparsevec`, `binary_quantize` and the distances of [bits](#bit-strings) are missing.
 
 ### citext
 

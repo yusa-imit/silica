@@ -23,6 +23,7 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const cursor = @import("cursor.zig");
 const default_privilege = @import("default_privilege.zig");
 const privilege = @import("privilege.zig");
+const bits_mod = @import("bits.zig");
 const extended = @import("extended.zig");
 const extension = @import("extension.zig");
 const trigram_function = @import("trigram_function.zig");
@@ -3192,6 +3193,11 @@ pub const Parser = struct {
         } else if (data_type == .type_char and !is_domain) {
             const has_no_length = std.mem.eql(u8, self.nameOf(start), "bpchar");
             modifier.length = if (has_no_length) 0 else 1;
+        } else if (data_type == .type_extended and !is_domain) {
+            // Only `BIT` has a length of its own, and `"bit"` none.
+            const has_one = modifier.precision == @backingInt(extended.Kind.bit) and
+                start.type == .identifier;
+            if (has_one and std.ascii.eqlIgnoreCase(self.lexeme(start), "bit")) modifier.length = 1;
         }
         if (start.type == .kw_time or start.type == .kw_timestamp) {
             data_type = try self.parseTimeZone(start, data_type);
@@ -3275,9 +3281,14 @@ pub const Parser = struct {
             .type_code
         else if (std.mem.eql(u8, name, "regconfig") or std.mem.eql(u8, name, "regdictionary"))
             .type_text // The functions of full-text search take the name.
-        else if (systemTypeNamed(name, modifier)) |found|
-            found
-        else if (arrayNamed(name, modifier)) |element| array: {
+        else if (systemTypeNamed(name, modifier)) |found| found: {
+            const has_more = !is_quoted and std.mem.eql(u8, name, "bit") and
+                self.wordsAhead(&.{"varying"}, 1);
+            if (!has_more) break :found found;
+            modifier.precision = @backingInt(extended.Kind.varbit);
+            _ = self.advance();
+            break :found found;
+        } else if (arrayNamed(name, modifier)) |element| array: {
             modifier.element = element;
             break :array .type_array;
         } else return null;
@@ -3287,6 +3298,10 @@ pub const Parser = struct {
 
     fn systemTypeNamed(name: []const u8, modifier: *ast.TypeModifier) ?ast.DataType {
         if (std.mem.eql(u8, name, "name")) return .type_name;
+        for ([_]extended.Kind{ .bit, .varbit }) |kind| if (std.mem.eql(u8, name, kind.name())) {
+            modifier.precision = @backingInt(kind);
+            return .type_extended;
+        };
         if (range_mod.Kind.find(name)) |found| {
             modifier.precision = @backingInt(found[0]);
             return if (found[1] == .range) .type_range else .type_multirange;
@@ -3354,7 +3369,7 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz money bit varbit xml xid pg_lsn regoperator " ++
+        const names = "timetz money xml xid pg_lsn regoperator " ++
             "macaddr macaddr8 point line lseg box path polygon circle void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
@@ -3551,10 +3566,11 @@ pub const Parser = struct {
         const has_other_name = first.type == .identifier and
             other_type_names.has(self.lexeme(first));
         const data_type = dataTypeOf(first.type);
-        if (data_type == null and long == null and !has_other_name) return false;
+        const has_bits = self.wordsAhead(&.{ "bit", "varying" }, 0);
+        if (data_type == null and long == null and !has_other_name and !is_name) return false;
         if (data_type == .type_array) return false;
 
-        var at: u32 = if (long) |name| @intCast(name.words.len) else 1;
+        var at: u32 = if (long) |name| @intCast(name.words.len) else if (has_bits) 2 else 1;
         if (self.checkAhead(.left_paren, at)) {
             at += 1;
             while (self.checkAhead(.integer_literal, at) or self.checkAhead(.comma, at)) at += 1;
@@ -3574,9 +3590,10 @@ pub const Parser = struct {
             const text = "type \"{s}\" does not exist";
             return self.refuse(name, no_such_type, text, .{self.nameOf(name)});
         };
-        // `CHAR 'abc'` is not cut, unlike 'abc'::CHAR.
+        // `CHAR 'abc'` and `BIT '101'` are not cut, unlike 'abc'::CHAR.
         const has_length = self.tokens[self.pos - 1].type == .right_paren;
-        if (target.data_type == .type_char and !has_length) target.modifier.length = 0;
+        const is_cut = target.data_type == .type_char or target.data_type == .type_extended;
+        if (is_cut and !has_length) target.modifier.length = 0;
         const token = try self.expect(.string_literal);
         const text = try self.stringText(token);
         if (target.data_type == .type_interval and target.modifier.precision == 0) {
@@ -3720,12 +3737,12 @@ pub const Parser = struct {
         if (count > 0) return self.refuse(start, "22023", "invalid type modifier", .{});
         const found = length orelse std.math.maxInt(u32);
         if (found == 0) {
-            const text = "dimensions for type {t} must be at least 1";
-            return self.refuse(start, "22023", text, .{kind});
+            const text = "{s} for type {t} must be at least 1";
+            return self.refuse(start, "22023", text, .{ kind.lengthName(), kind });
         }
         if (found > max) {
-            const text = "dimensions for type {t} cannot exceed {d}";
-            return self.refuse(start, "22023", text, .{ kind, max });
+            const text = "{s} for type {t} cannot exceed {d}";
+            return self.refuse(start, "22023", text, .{ kind.lengthName(), kind, max });
         }
         return found;
     }
@@ -5593,6 +5610,10 @@ pub const Parser = struct {
         if (try self.matchPolymorphic()) |own| return own;
         var own = try self.parseTypeOfColumn() orelse try self.parseTypeName() orelse return null;
         switch (own.modifier.element orelse own.data_type) {
+            .type_extended => {
+                own.modifier.length = 0;
+                return own;
+            },
             .type_varchar, .type_char, .type_numeric, .type_decimal => {},
             .type_time, .type_timestamp, .type_timestamptz, .type_interval => {},
             else => return own, // The precision says which type it is.
@@ -7186,6 +7207,21 @@ pub const Parser = struct {
                     return error.ParseFailed;
                 };
                 const literal: ast.Expr = .{ .blob_literal = bytes };
+                return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
+            },
+            .bit_literal => {
+                _ = self.advance();
+                const text = self.lexeme(t); // B'digits'
+                const digits = text[2 .. text.len - 1];
+                if (bits_mod.wrongDigit(digits, 2)) |wrong| {
+                    const message = "\"{s}\" is not a valid binary digit";
+                    return self.refuse(t, "22P02", message, .{wrong});
+                }
+                const value = bits_mod.read(self.alloc(), .bit, digits) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidValue => unreachable, // SAFETY: see above.
+                };
+                const literal: ast.Expr = .{ .extended_literal = value };
                 return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
             },
             .kw_true => {

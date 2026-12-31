@@ -23,3 +23,5 @@ SELECT rec(10), rec(50);
 --> 10|50
 DO $$ DECLARE a int[] := '{}'; i int; t text := ''; BEGIN FOR i IN 1..1000 LOOP a := a || i; t := t || 'x'; END LOOP; RAISE NOTICE '% %', array_length(a,1), length(t); END $$;
 --> NOTICE: 1000 1000
+DO $$ DECLARE a INTEGER; b INTEGER[]; BEGIN a = CASE WHEN true THEN 5 ELSE 6 END AS chosen; b := ARRAY[a] AS "Some"; b[1] := a + 1 AS c; RAISE EXCEPTION '% %', a, b; END $$;
+--> ERROR P0001: 5 {6}

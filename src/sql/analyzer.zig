@@ -1310,6 +1310,7 @@ pub const Analyzer = struct {
                 break :target if (is_known) array.element() else .{ .column_type = .untyped };
             },
             .integer_literal => |number| cast_failure.typeOf(.{ .integer = number }),
+            .extended_literal => |bytes| cast_failure.typeOf(.{ .extended = bytes }),
             .cast => |conversion| .fromAst(conversion.target_type, conversion.modifier),
             .array_constructor => |elements| target: {
                 if (elements.len == 0) break :target .{ .column_type = .array };

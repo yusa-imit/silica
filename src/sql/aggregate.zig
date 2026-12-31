@@ -9,6 +9,8 @@ const Allocator = std.mem.Allocator;
 const arithmetic = @import("arithmetic.zig");
 const array_part = @import("array_part.zig");
 const ast = @import("ast.zig");
+const bits_function = @import("bits_function.zig");
+const Operation = @import("bits.zig").Operation;
 const call_failure = @import("call_failure.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -133,9 +135,7 @@ pub const Accumulator = struct {
             .max => try self.keepBest(args[0], .gt),
             .bool_and, .every => self.truth = try truthOf(args[0]) and self.truth orelse true,
             .bool_or => self.truth = try truthOf(args[0]) or self.truth orelse false,
-            .bit_and => self.bits = try integerOf(args[0]) & (self.bits orelse -1),
-            .bit_or => self.bits = try integerOf(args[0]) | (self.bits orelse 0),
-            .bit_xor => self.bits = try integerOf(args[0]) ^ (self.bits orelse 0),
+            .bit_and, .bit_or, .bit_xor => |own| try self.addBits(own, args[0]),
             .any_value => if (self.best == .null_value) {
                 self.best = try args[0].dupe(self.gpa);
             },
@@ -297,7 +297,10 @@ pub const Accumulator = struct {
                 return .{ .multirange = try range_mod.joined(self.gpa, ranges) };
             },
             .bool_and, .bool_or, .every => .{ .boolean = self.truth.? },
-            .bit_and, .bit_or, .bit_xor => .{ .integer = self.bits.? },
+            .bit_and, .bit_or, .bit_xor => if (self.bits) |number|
+                .{ .integer = number }
+            else
+                try self.best.dupe(self.gpa),
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),
             .string_agg => {
                 const text = try self.gpa.dupe(u8, self.text.items);
@@ -311,6 +314,33 @@ pub const Accumulator = struct {
                 .{ .real = real }
             else
                 .null_value,
+        };
+    }
+
+    /// For `bit_and` and its like, of integers or of BIT.
+    fn addBits(self: *Accumulator, func: AggFunc, value: Value) Error!void {
+        const operation: Operation = switch (func) {
+            .bit_and => .@"and",
+            .bit_or => .@"or",
+            .bit_xor => .xor,
+            else => unreachable, // SAFETY: the caller has looked.
+        };
+        if (value == .extended) {
+            const own = value.extended;
+            const next = if (self.best == .extended)
+                try bits_function.folded(self.gpa, operation, self.best.extended, own)
+            else
+                try bits_function.folded(self.gpa, .@"or", own, own);
+            self.best.free(self.gpa);
+            self.best = .{ .extended = next };
+            return;
+        }
+        const number = try integerOf(value);
+        const before = self.bits orelse if (operation == .@"and") @as(i64, -1) else 0;
+        self.bits = switch (operation) {
+            .@"and" => number & before,
+            .@"or" => number | before,
+            .xor => number ^ before,
         };
     }
 

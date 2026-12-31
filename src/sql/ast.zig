@@ -508,8 +508,8 @@ pub const Expr = union(enum) {
     string_literal: []const u8,
     /// Blob literal
     blob_literal: []const u8,
-    /// A value of `extended.zig` that the parser does not make. A text of the statement becomes one
-    /// as soon as its type is known, so that no row has to read it again.
+    /// A value of `extended.zig`. The parser makes one only of `B'01'`. A text of the statement
+    /// becomes one as soon as its type is known, so that no row has to read it again.
     extended_literal: []const u8,
     /// Boolean literal
     boolean_literal: bool,
