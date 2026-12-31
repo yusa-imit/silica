@@ -739,6 +739,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >
   log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
+- **`.system` in the shell never came back** from a command that writes more than 1 MB, or much to stderr. What it
+  writes is there at once now, and not at its end.
 - **`SELECT row_to_json(q) FROM (SELECT * FROM a JOIN b ...) q` gave a wrong value** if both tables have a column
   with the same name, such as `id`: it had the one of `a` in both places. Each whole row of such a query did.
 - `SELECT q, q.*` with a query `q` behind a LEFT JOIN had one column too many, and over the server it was the error

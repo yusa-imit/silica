@@ -2409,7 +2409,7 @@ fn handleDotCommand(
                 "Usage: .shell CMD ARGS...";
             printError(stderr, usage);
         } else {
-            runShellCommand(io, allocator, rest, stdout, stderr);
+            runShellCommand(io, rest, stdout, stderr);
         }
     } else {
         printError(stderr, "Unknown command. Type .help for usage hints.");
@@ -2473,60 +2473,32 @@ fn printHelp(stdout: anytype) void {
     ) catch {};
 }
 
-/// Run `command` through `/bin/sh -c` and forward its output and exit status.
-fn runShellCommand(
-    io: Io,
-    allocator: std.mem.Allocator,
-    command: []const u8,
-    stdout: anytype,
-    stderr: anytype,
-) void {
+/// Run `command` through `/bin/sh -c`, and say if it failed. What it writes to stdout goes where
+/// the answers go; stdin and stderr are those of this shell.
+fn runShellCommand(io: Io, command: []const u8, stdout: anytype, stderr: anytype) void {
     std.debug.assert(command.len > 0);
-    std.debug.assert(command.len <= std.math.maxInt(u32));
-    // Execute shell command and capture output. The shell shares the terminal's stdin.
+    // They come before what the command writes.
+    stdout.flush() catch {};
+    stderr.flush() catch {};
     var child = std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", command },
         .stdin = .inherit,
         .stdout = .pipe,
-        .stderr = .pipe,
+        .stderr = .inherit,
     }) catch {
         printError(stderr, "Failed to execute command");
         return;
     };
+    forward(io, child.stdout.?, stdout) catch
+        printError(stderr, "Failed to pass on the output of the command");
+    // A command that still writes ends now, and does not wait for a reader.
+    child.stdout.?.close(io);
+    child.stdout = null;
 
-    // Read stdout
-    const child_stdout = readPipe(io, allocator, child.stdout.?) catch {
-        _ = child.wait(io) catch {};
-        printError(stderr, "Failed to read command output");
-        return;
-    };
-    defer allocator.free(child_stdout);
-
-    // Read stderr
-    const child_stderr = readPipe(io, allocator, child.stderr.?) catch {
-        _ = child.wait(io) catch {};
-        printError(stderr, "Failed to read command errors");
-        return;
-    };
-    defer allocator.free(child_stderr);
-
-    // Wait for child to complete
     const term = child.wait(io) catch {
         printError(stderr, "Failed to wait for command");
         return;
     };
-
-    // Write stdout
-    if (child_stdout.len > 0) {
-        stdout.writeAll(child_stdout) catch {};
-    }
-
-    // Write stderr
-    if (child_stderr.len > 0) {
-        stderr.writeAll(child_stderr) catch {};
-    }
-
-    // Show non-zero exit code
     switch (term) {
         .exited => |code| {
             if (code != 0) {
@@ -2540,10 +2512,17 @@ fn runShellCommand(
     }
 }
 
-/// Read a child's output pipe to its end; more than 1 MiB is an error.
-fn readPipe(io: Io, allocator: std.mem.Allocator, pipe: Io.File) ![]u8 {
-    var pipe_reader = pipe.readerStreaming(io, &.{});
-    return pipe_reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+/// Writes what comes out of `pipe` as it comes, up to its end.
+fn forward(io: Io, pipe: Io.File, writer: anytype) !void {
+    var buffer: [4096]u8 = undefined; // SAFETY: `readStreaming` fills what is read of it.
+    while (true) {
+        const size = pipe.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => |e| return e,
+        };
+        try writer.writeAll(buffer[0..size]);
+        try writer.flush();
+    }
 }
 
 // ── Utility Functions ────────────────────────
