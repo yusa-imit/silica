@@ -216,6 +216,7 @@ pub const policy_test = @import("sql/policy_test.zig");
 pub const quorum_test = @import("sql/quorum_test.zig");
 pub const group_commit_test = @import("sql/group_commit_test.zig");
 pub const session_test = @import("sql/session_test.zig");
+pub const isolation_test = @import("sql/isolation_test.zig");
 pub const new_rows_test = @import("sql/new_rows_test.zig");
 pub const lent_row = @import("sql/lent_row.zig");
 pub const setting_test = @import("sql/setting_test.zig");
@@ -284,7 +285,6 @@ pub const activity = @import("tx/activity.zig");
 pub const statement_statistics = @import("tx/statement_statistics.zig");
 pub const advisory_lock = @import("tx/advisory_lock.zig");
 pub const notification = @import("tx/notification.zig");
-pub const jepsen_test = @import("tx/jepsen_test.zig");
 
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
