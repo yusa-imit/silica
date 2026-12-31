@@ -1,470 +1,395 @@
+//! `zig build tpcc -- [seconds] [warehouses]`: the orders of a wholesale supplier, after TPC-C.
+//!
+//! It has the tables of TPC-C, its five kinds of transactions in their shares, and its checks at
+//! the end. It has less data and one client that never waits, so its numbers are none of TPC-C.
+
 const std = @import("std");
+const Io = std.Io;
+
 const silica = @import("silica");
-const harness = @import("harness");
-
-/// TPC-C benchmark implementation
-/// Reference: http://www.tpc.org/tpcc/spec/tpcc_current.pdf
-///
-/// TPC-C models a wholesale supplier with warehouses, districts, and customers.
-/// It measures transaction throughput in new-order transactions per minute (tpmC).
-const Allocator = std.mem.Allocator;
 const Database = silica.engine.Database;
-const Value = silica.engine.Value;
+const PreparedStatement = silica.engine.PreparedStatement;
+const Value = silica.Value;
 
-/// TPC-C configuration (scale factor = number of warehouses)
-pub const Config = struct {
-    warehouses: u32 = 1, // Scale factor (1 warehouse = ~100MB data)
-    districts_per_warehouse: u32 = 10, // Fixed by spec
-    customers_per_district: u32 = 3000, // Fixed by spec
-    items: u32 = 100000, // Fixed by spec (100K items)
-    orders_per_district: u32 = 3000, // Initial orders
-};
+const common = @import("common.zig");
 
-/// Create TPC-C schema (9 tables)
-pub fn createSchema(db: *Database, allocator: Allocator) !void {
-    // WAREHOUSE table
-    {
-        const sql =
-            \\CREATE TABLE warehouse (
-            \\  w_id INTEGER PRIMARY KEY,
-            \\  w_name TEXT,
-            \\  w_street_1 TEXT,
-            \\  w_street_2 TEXT,
-            \\  w_city TEXT,
-            \\  w_state TEXT,
-            \\  w_zip TEXT,
-            \\  w_tax REAL,
-            \\  w_ytd REAL
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
+const districts_max = 10;
+const customers_max = 300;
+const items_max = 10_000;
 
-    // DISTRICT table
-    {
-        const sql =
-            \\CREATE TABLE district (
-            \\  d_id INTEGER,
-            \\  d_w_id INTEGER,
-            \\  d_name TEXT,
-            \\  d_street_1 TEXT,
-            \\  d_street_2 TEXT,
-            \\  d_city TEXT,
-            \\  d_state TEXT,
-            \\  d_zip TEXT,
-            \\  d_tax REAL,
-            \\  d_ytd REAL,
-            \\  d_next_o_id INTEGER,
-            \\  PRIMARY KEY (d_w_id, d_id)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
+const Kind = enum { new_order, payment, order_status, delivery, stock_level };
 
-    // CUSTOMER table
-    {
-        const sql =
-            \\CREATE TABLE customer (
-            \\  c_id INTEGER,
-            \\  c_d_id INTEGER,
-            \\  c_w_id INTEGER,
-            \\  c_first TEXT,
-            \\  c_middle TEXT,
-            \\  c_last TEXT,
-            \\  c_street_1 TEXT,
-            \\  c_street_2 TEXT,
-            \\  c_city TEXT,
-            \\  c_state TEXT,
-            \\  c_zip TEXT,
-            \\  c_phone TEXT,
-            \\  c_since TEXT,
-            \\  c_credit TEXT,
-            \\  c_credit_lim REAL,
-            \\  c_discount REAL,
-            \\  c_balance REAL,
-            \\  c_ytd_payment REAL,
-            \\  c_payment_cnt INTEGER,
-            \\  c_delivery_cnt INTEGER,
-            \\  c_data TEXT,
-            \\  PRIMARY KEY (c_w_id, c_d_id, c_id)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
+/// `$1` is the warehouse and `$2` the district.
+const Statement = enum {
+    begin,
+    commit,
+    rollback,
+    take_number,
+    add_order,
+    add_new_order,
+    take_stock,
+    add_line,
+    order_total,
+    pay_warehouse,
+    pay_district,
+    pay_customer,
+    add_history,
+    customer_by_name,
+    last_order,
+    lines_of_order,
+    oldest_new_order,
+    carry_order,
+    carry_lines,
+    charge_customer,
+    low_stock,
 
-    // NEW-ORDER table
-    {
-        const sql =
-            \\CREATE TABLE new_order (
-            \\  no_o_id INTEGER,
-            \\  no_d_id INTEGER,
-            \\  no_w_id INTEGER,
-            \\  PRIMARY KEY (no_w_id, no_d_id, no_o_id)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // ORDER table
-    {
-        const sql =
-            \\CREATE TABLE orders (
-            \\  o_id INTEGER,
-            \\  o_d_id INTEGER,
-            \\  o_w_id INTEGER,
-            \\  o_c_id INTEGER,
-            \\  o_entry_d TEXT,
-            \\  o_carrier_id INTEGER,
-            \\  o_ol_cnt INTEGER,
-            \\  o_all_local INTEGER,
-            \\  PRIMARY KEY (o_w_id, o_d_id, o_id)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // ORDER-LINE table
-    {
-        const sql =
-            \\CREATE TABLE order_line (
-            \\  ol_o_id INTEGER,
-            \\  ol_d_id INTEGER,
-            \\  ol_w_id INTEGER,
-            \\  ol_number INTEGER,
-            \\  ol_i_id INTEGER,
-            \\  ol_supply_w_id INTEGER,
-            \\  ol_delivery_d TEXT,
-            \\  ol_quantity INTEGER,
-            \\  ol_amount REAL,
-            \\  ol_dist_info TEXT,
-            \\  PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // ITEM table
-    {
-        const sql =
-            \\CREATE TABLE item (
-            \\  i_id INTEGER PRIMARY KEY,
-            \\  i_im_id INTEGER,
-            \\  i_name TEXT,
-            \\  i_price REAL,
-            \\  i_data TEXT
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // STOCK table
-    {
-        const sql =
-            \\CREATE TABLE stock (
-            \\  s_i_id INTEGER,
-            \\  s_w_id INTEGER,
-            \\  s_quantity INTEGER,
-            \\  s_dist_01 TEXT,
-            \\  s_dist_02 TEXT,
-            \\  s_dist_03 TEXT,
-            \\  s_dist_04 TEXT,
-            \\  s_dist_05 TEXT,
-            \\  s_dist_06 TEXT,
-            \\  s_dist_07 TEXT,
-            \\  s_dist_08 TEXT,
-            \\  s_dist_09 TEXT,
-            \\  s_dist_10 TEXT,
-            \\  s_ytd INTEGER,
-            \\  s_order_cnt INTEGER,
-            \\  s_remote_cnt INTEGER,
-            \\  s_data TEXT,
-            \\  PRIMARY KEY (s_w_id, s_i_id)
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // HISTORY table
-    {
-        const sql =
-            \\CREATE TABLE history (
-            \\  h_c_id INTEGER,
-            \\  h_c_d_id INTEGER,
-            \\  h_c_w_id INTEGER,
-            \\  h_d_id INTEGER,
-            \\  h_w_id INTEGER,
-            \\  h_date TEXT,
-            \\  h_amount REAL,
-            \\  h_data TEXT
-            \\)
-        ;
-        var result = try db.exec(sql);
-        result.close(allocator);
-    }
-
-    // Create indices for performance
-    {
-        var result1 = try db.exec("CREATE INDEX idx_customer_last ON customer(c_w_id, c_d_id, c_last)");
-        result1.close(allocator);
-        var result2 = try db.exec("CREATE INDEX idx_orders_customer ON orders(o_w_id, o_d_id, o_c_id)");
-        result2.close(allocator);
-    }
-}
-
-/// Pseudo-random number generator for TPC-C data generation
-/// Uses simple LCG for reproducibility
-const Random = struct {
-    state: u64,
-
-    pub fn init(seed: u64) Random {
-        return .{ .state = seed };
-    }
-
-    pub fn next(self: *Random) u32 {
-        self.state = (self.state *% 1103515245 +% 12345) & 0x7fffffff;
-        return @intCast(self.state);
-    }
-
-    pub fn range(self: *Random, min: u32, max: u32) u32 {
-        const n = self.next();
-        return min + (n % (max - min + 1));
-    }
-
-    pub fn text(self: *Random, buf: []u8, len: usize) []const u8 {
-        const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        var i: usize = 0;
-        while (i < len and i < buf.len) : (i += 1) {
-            buf[i] = chars[self.range(0, chars.len - 1)];
-        }
-        return buf[0..@min(len, buf.len)];
-    }
-
-    pub fn lastName(self: *Random, buf: []u8) []const u8 {
-        const syllables = [_][]const u8{ "BAR", "OUGHT", "ABLE", "PRI", "PRES", "ESE", "ANTI", "CALLY", "ATION", "EING" };
-        const idx1 = self.range(0, syllables.len - 1);
-        const idx2 = self.range(0, syllables.len - 1);
-        const idx3 = self.range(0, syllables.len - 1);
-        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ syllables[idx1], syllables[idx2], syllables[idx3] }) catch "UNKNOWN";
+    fn text(self: Statement) []const u8 {
+        return switch (self) {
+            .begin => "BEGIN",
+            .commit => "COMMIT",
+            .rollback => "ROLLBACK",
+            .take_number =>
+            \\UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = $1 AND d_id = $2
+            \\RETURNING d_next_o_id - 1
+            ,
+            .add_order => "INSERT INTO orders VALUES ($1, $2, $3, $4, now(), NULL, $5)",
+            .add_new_order => "INSERT INTO new_order VALUES ($1, $2, $3)",
+            .take_stock =>
+            \\UPDATE stock SET s_quantity = s_quantity - $3 +
+            \\  CASE WHEN s_quantity < $3 + 10 THEN 91 ELSE 0 END,
+            \\  s_ytd = s_ytd + $3, s_order_cnt = s_order_cnt + 1
+            \\WHERE s_w_id = $1 AND s_i_id = $2
+            ,
+            .add_line =>
+            \\INSERT INTO order_line SELECT $1, $2, $3, $4, i_id, NULL, $6, $6 * i_price
+            \\FROM item WHERE i_id = $5
+            ,
+            .order_total =>
+            \\SELECT sum(ol_amount) * (1 - min(c_discount)) * (1 + min(w_tax) + min(d_tax))
+            \\FROM order_line, customer, warehouse, district
+            \\WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $3 AND w_id = $1
+            \\  AND d_w_id = $1 AND d_id = $2 AND c_w_id = $1 AND c_d_id = $2 AND c_id = $4
+            ,
+            .pay_warehouse => "UPDATE warehouse SET w_ytd = w_ytd + $2 WHERE w_id = $1",
+            .pay_district =>
+            \\UPDATE district SET d_ytd = d_ytd + $3 WHERE d_w_id = $1 AND d_id = $2
+            ,
+            .pay_customer =>
+            \\UPDATE customer SET c_balance = c_balance - $4, c_payment_cnt = c_payment_cnt + 1
+            \\WHERE c_w_id = $1 AND c_d_id = $2 AND c_id = $3
+            ,
+            .add_history => "INSERT INTO history VALUES ($1, $2, $3, now(), $4)",
+            .customer_by_name =>
+            \\SELECT c_id FROM customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3
+            \\ORDER BY c_first LIMIT 1
+            ,
+            .last_order =>
+            \\SELECT o_id FROM orders WHERE o_w_id = $1 AND o_d_id = $2 AND o_c_id = $3
+            \\ORDER BY o_id DESC LIMIT 1
+            ,
+            .lines_of_order =>
+            \\SELECT ol_number, ol_i_id, ol_quantity, ol_amount, ol_delivered FROM order_line
+            \\WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $3
+            ,
+            .oldest_new_order =>
+            \\DELETE FROM new_order WHERE no_w_id = $1 AND no_d_id = $2 AND no_o_id =
+            \\  (SELECT min(no_o_id) FROM new_order WHERE no_w_id = $1 AND no_d_id = $2)
+            \\RETURNING no_o_id
+            ,
+            .carry_order =>
+            \\UPDATE orders SET o_carrier_id = $4 WHERE o_w_id = $1 AND o_d_id = $2 AND o_id = $3
+            \\RETURNING o_c_id
+            ,
+            .carry_lines =>
+            \\UPDATE order_line SET ol_delivered = now()
+            \\WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $3
+            ,
+            .charge_customer =>
+            \\UPDATE customer SET c_balance = c_balance + (SELECT sum(ol_amount) FROM order_line
+            \\  WHERE ol_w_id = $1 AND ol_d_id = $2 AND ol_o_id = $4)
+            \\WHERE c_w_id = $1 AND c_d_id = $2 AND c_id = $3
+            ,
+            .low_stock =>
+            \\SELECT count(DISTINCT s_i_id) FROM district, order_line, stock
+            \\WHERE d_w_id = $1 AND d_id = $2 AND ol_w_id = $1 AND ol_d_id = $2
+            \\  AND ol_o_id >= d_next_o_id - 20 AND ol_o_id < d_next_o_id
+            \\  AND s_w_id = $1 AND s_i_id = ol_i_id AND s_quantity < $3
+            ,
+        };
     }
 };
 
-/// Load initial data into TPC-C tables
-pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
-    var rng = Random.init(12345); // Fixed seed for reproducibility
-    var buf: [256]u8 = undefined;
+const schema = [_][]const u8{
+    \\CREATE TABLE warehouse (w_id INTEGER PRIMARY KEY, w_name TEXT, w_tax NUMERIC(4, 4),
+    \\  w_ytd NUMERIC(12, 2))
+    ,
+    \\CREATE TABLE district (d_w_id INTEGER, d_id INTEGER, d_name TEXT, d_tax NUMERIC(4, 4),
+    \\  d_ytd NUMERIC(12, 2), d_next_o_id INTEGER, PRIMARY KEY (d_w_id, d_id))
+    ,
+    \\CREATE TABLE customer (c_w_id INTEGER, c_d_id INTEGER, c_id INTEGER, c_first TEXT,
+    \\  c_last TEXT, c_discount NUMERIC(4, 4), c_balance NUMERIC(12, 2), c_payment_cnt INTEGER,
+    \\  c_data TEXT, PRIMARY KEY (c_w_id, c_d_id, c_id))
+    ,
+    \\CREATE TABLE history (h_w_id INTEGER, h_d_id INTEGER, h_c_id INTEGER, h_date TIMESTAMPTZ,
+    \\  h_amount NUMERIC(6, 2))
+    ,
+    \\CREATE TABLE new_order (no_w_id INTEGER, no_d_id INTEGER, no_o_id INTEGER,
+    \\  PRIMARY KEY (no_w_id, no_d_id, no_o_id))
+    ,
+    \\CREATE TABLE orders (o_w_id INTEGER, o_d_id INTEGER, o_id INTEGER, o_c_id INTEGER,
+    \\  o_entry TIMESTAMPTZ, o_carrier_id INTEGER, o_ol_cnt INTEGER,
+    \\  PRIMARY KEY (o_w_id, o_d_id, o_id))
+    ,
+    \\CREATE TABLE order_line (ol_w_id INTEGER, ol_d_id INTEGER, ol_o_id INTEGER,
+    \\  ol_number INTEGER, ol_i_id INTEGER, ol_delivered TIMESTAMPTZ, ol_quantity INTEGER,
+    \\  ol_amount NUMERIC(8, 2), PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number))
+    ,
+    "CREATE TABLE item (i_id INTEGER PRIMARY KEY, i_name TEXT, i_price NUMERIC(5, 2), i_data TEXT)",
+    \\CREATE TABLE stock (s_w_id INTEGER, s_i_id INTEGER, s_quantity INTEGER, s_ytd INTEGER,
+    \\  s_order_cnt INTEGER, s_data TEXT, PRIMARY KEY (s_w_id, s_i_id))
+    ,
+    "CREATE INDEX ON customer (c_w_id, c_d_id, c_last, c_first)",
+    "CREATE INDEX ON orders (o_w_id, o_d_id, o_c_id, o_id)",
+};
 
-    // Load ITEMs (100K items, independent of warehouse count)
-    std.debug.print("Loading {d} items...\n", .{config.items});
-    var i_id: u32 = 1;
-    while (i_id <= config.items) : (i_id += 1) {
-        const i_name = rng.text(&buf, 24);
-        const i_price = @as(f64, @floatFromInt(rng.range(100, 10000))) / 100.0;
-        const i_data = rng.text(&buf, 50);
+/// `$1` is the number of warehouses. Each customer has one order, and the last ones wait for their
+/// delivery.
+const rows = [_][]const u8{
+    \\INSERT INTO item SELECT i, 'item ' || i, 1 + i * 31 % 9900 / 100.0, md5(i::text)
+    \\FROM generate_series(1, 10000) i
+    ,
+    \\INSERT INTO warehouse SELECT w, 'warehouse ' || w, w * 7 % 20 / 100.0, 30000
+    \\FROM generate_series(1, $1) w
+    ,
+    \\INSERT INTO stock SELECT w, i, 10 + i * 13 % 91, 0, 0, md5(i::text)
+    \\FROM generate_series(1, $1) w, generate_series(1, 10000) i
+    ,
+    \\INSERT INTO district SELECT w, d, 'district ' || d, d * 3 % 20 / 100.0, 3000, 301
+    \\FROM generate_series(1, $1) w, generate_series(1, 10) d
+    ,
+    \\INSERT INTO customer SELECT w, d, c, 'first ' || c * 7919 % 1000, 'last ' || c % 100,
+    \\  c * 17 % 50 / 100.0, -10, 1, repeat(md5(c::text), 10)
+    \\FROM generate_series(1, $1) w, generate_series(1, 10) d, generate_series(1, 300) c
+    ,
+    "INSERT INTO history SELECT c_w_id, c_d_id, c_id, now(), 10 FROM customer",
+    \\INSERT INTO orders SELECT c_w_id, c_d_id, c_id, c_id * 7 % 300 + 1, now(),
+    \\  CASE WHEN c_id <= 210 THEN c_id % 10 + 1 END, 5 + c_id % 11 FROM customer
+    ,
+    \\INSERT INTO new_order SELECT o_w_id, o_d_id, o_id FROM orders WHERE o_carrier_id IS NULL
+    ,
+    \\INSERT INTO order_line SELECT o_w_id, o_d_id, o_id, n, (o_id * 31 + n * 977) % 10000 + 1,
+    \\  CASE WHEN o_carrier_id IS NOT NULL THEN now() END, 5, 0
+    \\FROM orders, LATERAL generate_series(1, o_ol_cnt) n
+    ,
+    "ANALYZE",
+};
 
-        const sql = std.fmt.bufPrint(&buf, "INSERT INTO item VALUES ({d}, {d}, '{s}', {d:.2}, '{s}')", .{ i_id, rng.range(1, 10000), i_name, i_price, i_data }) catch continue;
-        var result = try db.exec(sql);
-        result.close(allocator);
+/// What has to be 0 at the end, whatever has run.
+const checks = [_][2][]const u8{
+    .{
+        "the money of a warehouse is that of its districts",
+        \\SELECT count(*) FROM warehouse
+        \\WHERE w_ytd <> (SELECT sum(d_ytd) FROM district WHERE d_w_id = w_id)
+    },
+    .{
+        "the next number of a district follows its last order",
+        \\SELECT count(*) FROM district WHERE d_next_o_id - 1 <>
+        \\  (SELECT max(o_id) FROM orders WHERE o_w_id = d_w_id AND o_d_id = d_id)
+    },
+    .{
+        "an order has as many lines as it says",
+        \\SELECT count(*) FROM orders WHERE o_ol_cnt <> (SELECT count(*) FROM order_line
+        \\  WHERE ol_w_id = o_w_id AND ol_d_id = o_d_id AND ol_o_id = o_id)
+    },
+    .{
+        "an order waits for its delivery if it has no carrier",
+        \\SELECT count(*) FROM orders LEFT JOIN new_order
+        \\  ON no_w_id = o_w_id AND no_d_id = o_d_id AND no_o_id = o_id
+        \\WHERE (o_carrier_id IS NULL) <> (no_o_id IS NOT NULL)
+    },
+    .{
+        "the customers owe what has come and is not paid",
+        \\SELECT count(*) FROM (SELECT sum(c_balance) AS owed FROM customer) q WHERE owed <>
+        \\  (SELECT sum(ol_amount) FROM order_line WHERE ol_delivered IS NOT NULL) -
+        \\  (SELECT sum(h_amount) FROM history)
+    },
+};
+
+const Client = struct {
+    db: *Database,
+    random: std.Random,
+    warehouses: u32,
+    prepared: std.EnumArray(Statement, PreparedStatement),
+
+    /// Runs a statement and returns the first value of its first row if that is an integer.
+    fn run(self: *Client, name: Statement, values: anytype) !?i64 {
+        const statement = self.prepared.getPtr(name);
+        inline for (values, 0..) |value, i| try statement.bind(i, valueOf(value));
+        var result = try statement.execute();
+        defer result.close(self.db.allocator);
+        return firstOf(&result);
     }
 
-    // Load WAREHOUSEs, DISTRICTs, CUSTOMERs, etc.
-    std.debug.print("Loading {d} warehouses...\n", .{config.warehouses});
-    var w_id: u32 = 1;
-    while (w_id <= config.warehouses) : (w_id += 1) {
-        // WAREHOUSE
-        const w_name = rng.text(&buf, 10);
-        const w_tax = @as(f64, @floatFromInt(rng.range(0, 2000))) / 10000.0;
-        const w_ytd = 300000.00;
-
-        const w_sql = std.fmt.bufPrint(&buf, "INSERT INTO warehouse VALUES ({d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2})", .{ w_id, w_name, w_tax, w_ytd }) catch continue;
-        var w_result = try db.exec(w_sql);
-        w_result.close(allocator);
-
-        // Load STOCK for this warehouse (100K items)
-        var s_i_id: u32 = 1;
-        while (s_i_id <= config.items) : (s_i_id += 1) {
-            const s_quantity = rng.range(10, 100);
-            const s_data = rng.text(&buf, 50);
-
-            const s_sql = std.fmt.bufPrint(&buf, "INSERT INTO stock VALUES ({d}, {d}, {d}, 'D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10', 0, 0, 0, '{s}')", .{ s_i_id, w_id, s_quantity, s_data }) catch continue;
-            var s_result = try db.exec(s_sql);
-            s_result.close(allocator);
-        }
-
-        // Load DISTRICTs
-        var d_id: u32 = 1;
-        while (d_id <= config.districts_per_warehouse) : (d_id += 1) {
-            const d_name = rng.text(&buf, 10);
-            const d_tax = @as(f64, @floatFromInt(rng.range(0, 2000))) / 10000.0;
-            const d_ytd = 30000.00;
-
-            const d_sql = std.fmt.bufPrint(&buf, "INSERT INTO district VALUES ({d}, {d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2}, 3001)", .{ d_id, w_id, d_name, d_tax, d_ytd }) catch continue;
-            var d_result = try db.exec(d_sql);
-            d_result.close(allocator);
-
-            // Load CUSTOMERs for this district
-            var c_id: u32 = 1;
-            while (c_id <= config.customers_per_district) : (c_id += 1) {
-                const c_first = rng.text(&buf, 16);
-                const c_last = rng.lastName(&buf);
-                const c_credit = if (rng.range(0, 9) == 0) "BC" else "GC";
-                const c_discount = @as(f64, @floatFromInt(rng.range(0, 5000))) / 10000.0;
-
-                const c_sql = std.fmt.bufPrint(&buf, "INSERT INTO customer VALUES ({d}, {d}, {d}, '{s}', 'OE', '{s}', 'St1', 'St2', 'City', 'ST', '12345', '1234567890', '2024-01-01', '{s}', 50000.00, {d:.4}, -10.00, 10.00, 1, 0, 'Data')", .{ c_id, d_id, w_id, c_first, c_last, c_credit, c_discount }) catch continue;
-                var c_result = try db.exec(c_sql);
-                c_result.close(allocator);
-            }
-        }
+    fn pick(self: *Client, max: u32) u32 {
+        return self.random.intRangeAtMost(u32, 1, max);
     }
 
-    std.debug.print("Data loading complete.\n", .{});
+    fn transact(self: *Client, kind: Kind) !void {
+        _ = try self.run(.begin, .{});
+        const w, const d = .{ self.pick(self.warehouses), self.pick(districts_max) };
+        const is_kept = switch (kind) {
+            .new_order => try self.order(w, d),
+            .payment => try self.pay(w, d),
+            .order_status => try self.look(w, d),
+            .delivery => try self.deliver(w),
+            .stock_level => try self.count(w, d),
+        };
+        _ = try self.run(if (is_kept) .commit else .rollback, .{});
+    }
+
+    /// One of a hundred orders has a wrong item, and leaves nothing.
+    fn order(self: *Client, w: u32, d: u32) !bool {
+        const c, const lines = .{ self.pick(customers_max), 4 + self.pick(11) };
+        const number = (try self.run(.take_number, .{ w, d })).?;
+        _ = try self.run(.add_order, .{ w, d, number, c, lines });
+        _ = try self.run(.add_new_order, .{ w, d, number });
+        const is_wrong = self.pick(100) == 1;
+        for (1..lines + 1) |line| {
+            const quantity, const item = .{ self.pick(10), self.pick(items_max) };
+            _ = try self.run(.take_stock, .{ w, item, quantity });
+            _ = try self.run(.add_line, .{ w, d, number, line, item, quantity });
+        }
+        _ = try self.run(.order_total, .{ w, d, number, c });
+        return !is_wrong;
+    }
+
+    fn pay(self: *Client, w: u32, d: u32) !bool {
+        const c, const amount = .{ try self.customer(w, d), self.pick(5000) };
+        _ = try self.run(.pay_warehouse, .{ w, amount });
+        _ = try self.run(.pay_district, .{ w, d, amount });
+        _ = try self.run(.pay_customer, .{ w, d, c, amount });
+        _ = try self.run(.add_history, .{ w, d, c, amount });
+        return true;
+    }
+
+    /// Six of ten customers say their name and not their number.
+    fn customer(self: *Client, w: u32, d: u32) !i64 {
+        if (self.pick(10) > 6) return self.pick(customers_max);
+        var buffer: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, "last {d}", .{self.pick(100) - 1});
+        return (try self.run(.customer_by_name, .{ w, d, name })).?;
+    }
+
+    fn look(self: *Client, w: u32, d: u32) !bool {
+        const c = try self.customer(w, d);
+        const number = try self.run(.last_order, .{ w, d, c }) orelse return true;
+        _ = try self.run(.lines_of_order, .{ w, d, number });
+        return true;
+    }
+
+    /// Carries the oldest order of each district.
+    fn deliver(self: *Client, w: u32) !bool {
+        const carrier = self.pick(10);
+        for (1..districts_max + 1) |d| {
+            const number = try self.run(.oldest_new_order, .{ w, d }) orelse continue;
+            const c = (try self.run(.carry_order, .{ w, d, number, carrier })).?;
+            _ = try self.run(.carry_lines, .{ w, d, number });
+            _ = try self.run(.charge_customer, .{ w, d, c, number });
+        }
+        return true;
+    }
+
+    fn count(self: *Client, w: u32, d: u32) !bool {
+        _ = try self.run(.low_stock, .{ w, d, 10 + self.pick(10) });
+        return true;
+    }
+};
+
+fn valueOf(value: anytype) Value {
+    return switch (@typeInfo(@TypeOf(value))) {
+        .int, .comptime_int => .{ .integer = @intCast(value) },
+        else => .{ .text = value },
+    };
 }
 
-/// TPC-C New-Order transaction (most common, ~45% of mix)
-pub fn newOrderTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id: u32, c_id: u32) !void {
-    // 1. Get next order ID from district
-    var buf: [512]u8 = undefined;
-    const get_next_o_id_sql = try std.fmt.bufPrint(&buf, "SELECT d_next_o_id FROM district WHERE d_w_id = {d} AND d_id = {d}", .{ w_id, d_id });
-    var result1 = try db.exec(get_next_o_id_sql);
-    defer result1.close(allocator);
-
-    var o_id: i64 = 3001; // Default if not found
-    if (result1.rows) |*rows| {
-        if (try rows.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-            o_id = row.values[0].integer;
-        }
+fn firstOf(result: *silica.engine.QueryResult) !?i64 {
+    const source = result.rows orelse return null;
+    var first: ?i64 = null;
+    var is_first = true;
+    while (try source.next()) |found| : (is_first = false) {
+        var row = found;
+        defer row.deinit();
+        if (is_first and row.values[0] == .integer) first = row.values[0].integer;
     }
-
-    // 2. Increment next_o_id
-    const update_district_sql = try std.fmt.bufPrint(&buf, "UPDATE district SET d_next_o_id = {d} WHERE d_w_id = {d} AND d_id = {d}", .{ o_id + 1, w_id, d_id });
-    var result2 = try db.exec(update_district_sql);
-    result2.close(allocator);
-
-    // 3. Insert new order
-    const insert_order_sql = try std.fmt.bufPrint(&buf, "INSERT INTO orders VALUES ({d}, {d}, {d}, {d}, '2024-01-01', NULL, 5, 1)", .{ o_id, d_id, w_id, c_id });
-    var result3 = try db.exec(insert_order_sql);
-    result3.close(allocator);
-
-    // 4. Insert new_order entry
-    const insert_new_order_sql = try std.fmt.bufPrint(&buf, "INSERT INTO new_order VALUES ({d}, {d}, {d})", .{ o_id, d_id, w_id });
-    var result4 = try db.exec(insert_new_order_sql);
-    result4.close(allocator);
-
-    // 5. Insert 5 order lines (simplified)
-    var ol_number: u32 = 1;
-    while (ol_number <= 5) : (ol_number += 1) {
-        const i_id = (ol_number * 1000) % 100000 + 1; // Random item
-        const insert_ol_sql = try std.fmt.bufPrint(&buf, "INSERT INTO order_line VALUES ({d}, {d}, {d}, {d}, {d}, {d}, NULL, 5, 100.0, 'Info')", .{ o_id, d_id, w_id, ol_number, i_id, w_id });
-        var result5 = try db.exec(insert_ol_sql);
-        result5.close(allocator);
-    }
-}
-
-/// TPC-C Payment transaction (~43% of mix)
-pub fn paymentTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id: u32, c_id: u32, h_amount: f64) !void {
-    var buf: [512]u8 = undefined;
-
-    // 1. Update warehouse YTD
-    const update_warehouse_sql = try std.fmt.bufPrint(&buf, "UPDATE warehouse SET w_ytd = w_ytd + {d:.2} WHERE w_id = {d}", .{ h_amount, w_id });
-    var result1 = try db.exec(update_warehouse_sql);
-    result1.close(allocator);
-
-    // 2. Update district YTD
-    const update_district_sql = try std.fmt.bufPrint(&buf, "UPDATE district SET d_ytd = d_ytd + {d:.2} WHERE d_w_id = {d} AND d_id = {d}", .{ h_amount, w_id, d_id });
-    var result2 = try db.exec(update_district_sql);
-    result2.close(allocator);
-
-    // 3. Update customer balance
-    const update_customer_sql = try std.fmt.bufPrint(&buf, "UPDATE customer SET c_balance = c_balance - {d:.2}, c_ytd_payment = c_ytd_payment + {d:.2}, c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = {d} AND c_d_id = {d} AND c_id = {d}", .{ h_amount, h_amount, w_id, d_id, c_id });
-    var result3 = try db.exec(update_customer_sql);
-    result3.close(allocator);
-
-    // 4. Insert history record
-    const insert_history_sql = try std.fmt.bufPrint(&buf, "INSERT INTO history VALUES ({d}, {d}, {d}, {d}, {d}, '2024-01-01', {d:.2}, 'Payment')", .{ c_id, d_id, w_id, d_id, w_id, h_amount });
-    var result4 = try db.exec(insert_history_sql);
-    result4.close(allocator);
-}
-
-/// Run TPC-C benchmark
-pub fn runBenchmark(io: std.Io, allocator: Allocator, config: Config, duration_sec: u64) !void {
-    std.debug.print("=== TPC-C Benchmark ===\n", .{});
-    std.debug.print("Configuration: {d} warehouses\n", .{config.warehouses});
-
-    // Clean up old test database
-    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
-    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
-
-    // Create database and schema
-    var db = try Database.open(io, allocator, "tpcc_bench.db", .{ .wal_mode = true });
-    defer {
-        db.close();
-        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
-        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
-    }
-
-    std.debug.print("\nCreating TPC-C schema...\n", .{});
-    try createSchema(&db, allocator);
-
-    std.debug.print("Loading initial data...\n", .{});
-    try loadData(&db, allocator, config);
-
-    // Run benchmark for specified duration
-    std.debug.print("\nRunning transactions for {d} seconds...\n", .{duration_sec});
-    const start = std.Io.Clock.awake.now(io);
-    var tx_count: u64 = 0;
-    var rng = Random.init(@intCast(std.Io.Clock.real.now(io).toMilliseconds()));
-
-    while (true) {
-        if (start.untilNow(io, .awake).toMilliseconds() >= duration_sec * 1000) break;
-
-        const w_id: u32 = rng.range(1, config.warehouses);
-        const d_id: u32 = rng.range(1, config.districts_per_warehouse);
-        const c_id: u32 = rng.range(1, config.customers_per_district);
-
-        // Transaction mix: 45% new-order, 43% payment, 12% other (not implemented)
-        const tx_type = rng.range(0, 99);
-        if (tx_type < 45) {
-            try newOrderTransaction(&db, allocator, w_id, d_id, c_id);
-        } else if (tx_type < 88) {
-            const amount = @as(f64, @floatFromInt(rng.range(100, 500000))) / 100.0;
-            try paymentTransaction(&db, allocator, w_id, d_id, c_id, amount);
-        }
-
-        tx_count += 1;
-    }
-
-    const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
-    const elapsed_sec = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
-    const tpmC = (@as(f64, @floatFromInt(tx_count)) / elapsed_sec) * 60.0;
-
-    std.debug.print("\n=== Results ===\n", .{});
-    std.debug.print("Total transactions: {d}\n", .{tx_count});
-    std.debug.print("Duration: {d:.2} seconds\n", .{elapsed_sec});
-    std.debug.print("Throughput: {d:.0} tpmC (transactions per minute)\n", .{tpmC});
-    std.debug.print("Average latency: {d:.2} ms\n", .{(elapsed_sec * 1000.0) / @as(f64, @floatFromInt(tx_count))});
+    return first;
 }
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const allocator = init.gpa;
+    const given = try init.minimal.args.toSlice(init.arena.allocator());
+    const seconds = if (given.len > 1) try std.fmt.parseInt(u32, given[1], 10) else 10;
+    const warehouses = if (given.len > 2) try std.fmt.parseInt(u32, given[2], 10) else 1;
 
-    // Lightweight configuration for quick testing
-    const config = Config{
-        .warehouses = 1,
-        .districts_per_warehouse = 2, // Reduced from 10
-        .customers_per_district = 100, // Reduced from 3000
-        .items = 1000, // Reduced from 100K
-        .orders_per_district = 0,
+    var own: common.TemporaryFile = try .open(init.io, init.gpa, "tpcc.db", .{});
+    defer own.close();
+    const db = &own.db;
+    for (schema) |sql| try common.run(db, sql);
+    for (rows) |sql| {
+        var statement = try db.prepare(init.gpa, sql);
+        defer statement.close();
+        if (statement.bound_params.len > 0) try statement.bind(0, .{ .integer = warehouses });
+        var result = try statement.execute();
+        result.close(init.gpa);
+    }
+
+    var prng: std.Random.DefaultPrng = .init(20);
+    var client: Client = .{
+        .db = db,
+        .random = prng.random(),
+        .warehouses = warehouses,
+        .prepared = .initUndefined(),
     };
+    for (std.enums.values(Statement)) |name| {
+        client.prepared.set(name, try db.prepare(init.gpa, name.text()));
+    }
+    defer for (std.enums.values(Statement)) |name| client.prepared.getPtr(name).close();
+    try measure(init, &client, seconds);
 
-    try runBenchmark(io, allocator, config, 10); // 10 second run
+    for (checks) |check| {
+        const what, const sql = check;
+        var result = try db.exec(sql);
+        defer result.close(init.gpa);
+        if (try firstOf(&result) == 0) continue;
+        std.debug.print("Not so: {s}\n", .{what});
+        return error.Inconsistent;
+    }
+}
+
+fn measure(init: std.process.Init, client: *Client, seconds: u32) !void {
+    var times: std.EnumArray(Kind, std.ArrayList(u64)) = .initFill(.empty);
+    defer for (&times.values) |*list| list.deinit(init.gpa);
+    const start = Io.Clock.awake.now(init.io);
+    var last = start;
+    while (start.durationTo(last).toSeconds() < seconds) {
+        const kind: Kind = switch (client.pick(100)) {
+            1...45 => .new_order,
+            46...88 => .payment,
+            89...92 => .order_status,
+            93...96 => .delivery,
+            else => .stock_level,
+        };
+        try client.transact(kind);
+        const now = Io.Clock.awake.now(init.io);
+        try times.getPtr(kind).append(init.gpa, @intCast(last.durationTo(now).toMicroseconds()));
+        last = now;
+    }
+    std.debug.print("{s:>24}{s:>14}{s:>12}\n", .{ "per minute", "median, us", "99 %, us" });
+    for (std.enums.values(Kind)) |kind| {
+        const list = times.getPtr(kind).items;
+        if (list.len == 0) continue;
+        std.mem.sort(u64, list, {}, std.sort.asc(u64));
+        const rate = list.len * 60 / seconds;
+        const median = list[list.len / 2];
+        const slow = list[list.len * 99 / 100];
+        std.debug.print("{t:<14}{d:>10}{d:>14}{d:>12}\n", .{ kind, rate, median, slow });
+    }
 }

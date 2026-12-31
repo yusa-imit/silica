@@ -223,7 +223,7 @@ to look at, under 2.0.0.
 | `zig build test-fuzz` | Runs statements and messages that are made by chance, most of them wrong. None may end the process or keep memory |
 | `zig build test-kill` | Kills processes at 200 random moments and compares what is left with SQLite |
 | `zig build test-group` | Kills, freezes and stops one of three servers, cuts it off and takes its power away, 100 times each, and compares what the clients were told with what is there |
-| `zig build bench` | Measures single operations. `tpcc` and `tpch` are small versions of these benchmarks |
+| `zig build bench` | Measures single operations. `tpcc` measures short transactions, and `tpch` questions about many rows |
 
 Other tests let every write and every fsync fail, and open the files that a power cut can leave at every
 write.

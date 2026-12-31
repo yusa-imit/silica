@@ -338,7 +338,6 @@ pub fn build(b: *std.Build) void {
     lib_test_step.dependOn(&run_lib_unit_tests.step);
 
     // `zig build` alone leaves these out: each one takes as long to build as Silica itself.
-    const harness = b.createModule(.{ .root_source_file = b.path("bench/harness.zig") });
     for ([_][2][]const u8{
         .{ "bench", "bench/simple.zig" },
         .{ "tpcc", "bench/tpcc.zig" },
@@ -352,14 +351,12 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(path),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "silica", .module = mod },
-                    .{ .name = "harness", .module = harness },
-                },
+                .imports = &.{.{ .name = "silica", .module = mod }},
             }),
         });
-        const step = b.step(name, b.fmt("Run the benchmark {s}", .{path}));
-        step.dependOn(&b.addRunArtifact(exe).step);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(name, b.fmt("Run the benchmark {s}", .{path})).dependOn(&run.step);
     }
 }
 

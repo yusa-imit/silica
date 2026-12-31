@@ -1,145 +1,99 @@
+//! `zig build bench`: how long single operations take, with one client in the same process.
+
 const std = @import("std");
+const Io = std.Io;
+
 const silica = @import("silica");
+const Database = silica.engine.Database;
 
-/// Simple benchmark to verify basic operations meet PRD targets
+const common = @import("common.zig");
+
+const rows_max = 100_000;
+
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const allocator = init.gpa;
-
-    // Clean up any existing test database
-    std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
-    std.Io.Dir.cwd().deleteFile(io, "bench_test.db-wal") catch {};
-
-    // Create test database
-    var db = try silica.engine.Database.open(io, allocator, "bench_test.db", .{});
-    defer {
-        db.close();
-        std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
-        std.Io.Dir.cwd().deleteFile(io, "bench_test.db-wal") catch {};
+    // Each commit waits for the disk, so the first line is about the disk more than about Silica.
+    std.debug.print("Inserted rows per second:\n", .{});
+    std.debug.print("  Rows in one commit   Default   wal_mode = false\n", .{});
+    for ([_]u32{ 1, 100, 10_000 }) |rows_per_commit| {
+        const safe = try insertRate(init, rows_per_commit, .{});
+        const fast = try insertRate(init, rows_per_commit, .{ .wal_mode = false });
+        std.debug.print("  {d:18} {d:9} {d:18}\n", .{ rows_per_commit, safe, fast });
     }
 
-    // Create test table
-    {
-        const create_table = "CREATE TABLE bench_table (id INTEGER PRIMARY KEY, name TEXT)";
-        var result = try db.exec(create_table);
-        result.close(allocator);
-    }
-
-    // Insert 1000 test rows
-    {
-        try exec(&db, "BEGIN");
-        var i: usize = 0;
-        while (i < 1000) : (i += 1) {
-            var buf: [256]u8 = undefined;
-            const insert = try std.fmt.bufPrint(&buf, "INSERT INTO bench_table VALUES ({d}, 'row{d}')", .{ i, i });
-            var result = try db.exec(insert);
-            result.close(allocator);
-        }
-        try exec(&db, "COMMIT");
-    }
-
-    // Benchmark 1: Point lookup (PRD target: < 5 µs cached)
-    {
-        const iterations = 10000;
-        var total_ns: u64 = 0;
-
-        var i: usize = 0;
-        while (i < iterations) : (i += 1) {
-            const start = std.Io.Clock.awake.now(io);
-            const query = "SELECT * FROM bench_table WHERE id = 500";
-            var result_set = try db.exec(query);
-            // NOTE: Result consumption would go here, but for now just close
-            result_set.close(allocator);
-            const end = std.Io.Clock.awake.now(io);
-
-            total_ns += @intCast(start.durationTo(end).toNanoseconds());
-        }
-
-        const mean_ns = total_ns / iterations;
-        const mean_us = @as(f64, @floatFromInt(mean_ns)) / 1000.0;
-
-        std.debug.print("Point lookup (PK, cached): {d:.2} µs (target: < 5.0 µs) - {s}\n", .{ mean_us, if (mean_us < 5.0) "PASS" else "FAIL" });
-    }
-
-    // Benchmark 2: Insert (PRD target: > 100K rows/sec for a bulk insert)
-    // Each commit waits for the disk, so the first lines are about the disk more than about Silica.
-    // Without the WAL, a commit is lost when the process is killed.
-    for ([_]usize{ 1, 100, 10_000 }) |rows_per_commit| {
-        const with_wal = try insertRate(io, allocator, true, rows_per_commit);
-        const without_wal = try insertRate(io, allocator, false, rows_per_commit);
-        std.debug.print(
-            "Insert, {d} row(s) per commit: {d:.0} rows/sec, without WAL {d:.0} rows/sec",
-            .{ rows_per_commit, with_wal, without_wal },
-        );
-        if (rows_per_commit == 10_000) std.debug.print(
-            " (target: > 100K rows/sec) - {s}",
-            .{if (with_wal > 100_000.0) "PASS" else "FAIL"},
-        );
-        std.debug.print("\n", .{});
-    }
-
-    // Benchmark 3: Range scan (PRD target: > 500K rows/sec)
-    {
-        const iterations = 1000;
-        var total_ns: u64 = 0;
-
-        var i: usize = 0;
-        while (i < iterations) : (i += 1) {
-            const start = std.Io.Clock.awake.now(io);
-            const query = "SELECT * FROM bench_table WHERE id BETWEEN 100 AND 1100";
-            var result_set = try db.exec(query);
-            // NOTE: Result consumption would go here
-            result_set.close(allocator);
-            const end = std.Io.Clock.awake.now(io);
-
-            total_ns += @intCast(start.durationTo(end).toNanoseconds());
-        }
-
-        const mean_ns = total_ns / iterations;
-        const elapsed_sec = @as(f64, @floatFromInt(mean_ns)) / 1_000_000_000.0;
-        const rows_per_sec = 1000.0 / elapsed_sec; // 1000 rows per query
-
-        std.debug.print("Range scan: {d:.0} rows/sec (target: > 500K rows/sec) - {s}\n", .{ rows_per_sec, if (rows_per_sec > 500000.0) "PASS" else "FAIL" });
-    }
-
-    std.debug.print("\nBenchmarks complete!\n", .{});
+    var own: common.TemporaryFile = try .open(init.io, init.gpa, "bench.db", .{});
+    defer own.close();
+    try common.run(&own.db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+    try common.run(&own.db, std.fmt.comptimePrint(
+        "INSERT INTO t SELECT i, 'row' || i FROM generate_series(1, {d}) i",
+        .{rows_max},
+    ));
+    try find(init.io, &own.db);
+    try scan(init.io, &own.db);
 }
 
-fn exec(db: *silica.engine.Database, sql: []const u8) !void {
-    var result = try db.exec(sql);
-    result.close(db.allocator);
-}
-
-/// Insert rows into a new database and return the number of rows per second.
+/// How many rows a second a new table takes, each from a statement of its own.
 fn insertRate(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    wal_mode: bool,
-    rows_per_commit: usize,
-) !f64 {
-    const path = "bench_insert.db";
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    std.Io.Dir.cwd().deleteFile(io, path ++ "-wal") catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    var db = try silica.engine.Database.open(io, allocator, path, .{ .wal_mode = wal_mode });
-    defer db.close();
-    try exec(&db, "CREATE TABLE bench_table (id INTEGER PRIMARY KEY, name TEXT)");
+    init: std.process.Init,
+    rows_per_commit: u32,
+    options: silica.engine.OpenOptions,
+) !u64 {
+    var own: common.TemporaryFile = try .open(init.io, init.gpa, "bench.db", options);
+    defer own.close();
+    const db = &own.db;
+    try common.run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
 
-    const row_count: usize = if (rows_per_commit == 1) 2_000 else 10_000;
-    const start = std.Io.Clock.awake.now(io);
-    for (0..row_count) |i| {
-        if (rows_per_commit > 1 and i % rows_per_commit == 0) try exec(&db, "BEGIN");
-        var buf: [256]u8 = undefined;
-        try exec(&db, try std.fmt.bufPrint(
-            &buf,
-            "INSERT INTO bench_table VALUES ({d}, 'row{d}')",
-            .{ i, i },
-        ));
-        if (rows_per_commit > 1 and i % rows_per_commit == rows_per_commit - 1) {
-            try exec(&db, "COMMIT");
-        }
+    const count: u32 = if (rows_per_commit == 1) 2_000 else 20_000;
+    const start = Io.Clock.awake.now(init.io);
+    for (0..count) |i| {
+        if (i % rows_per_commit == 0) try common.run(db, "BEGIN");
+        var buffer: [64]u8 = undefined;
+        const text = "INSERT INTO t VALUES ({d}, 'row{d}')";
+        try common.run(db, try std.fmt.bufPrint(&buffer, text, .{ i, i }));
+        if (i % rows_per_commit == rows_per_commit - 1) try common.run(db, "COMMIT");
     }
-    const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
-    return @as(f64, @floatFromInt(row_count)) * std.time.ns_per_s /
-        @as(f64, @floatFromInt(elapsed.toNanoseconds()));
+    return perSecond(init.io, start, count);
+}
+
+/// Finds rows by their keys, with a text for each and with a statement that is prepared once.
+fn find(io: Io, db: *Database) !void {
+    const count = 20_000;
+    var start = Io.Clock.awake.now(io);
+    for (0..count) |i| {
+        var buffer: [64]u8 = undefined;
+        const text = "SELECT name FROM t WHERE id = {d}";
+        var result = try db.exec(try std.fmt.bufPrint(&buffer, text, .{keyOf(i)}));
+        defer result.close(db.allocator);
+        std.debug.assert(try common.countRows(&result) == 1);
+    }
+    std.debug.print("Find rows by key: {d} rows/s\n", .{perSecond(io, start, count)});
+
+    var statement = try db.prepare(db.allocator, "SELECT name FROM t WHERE id = $1");
+    defer statement.close();
+    start = Io.Clock.awake.now(io);
+    for (0..count) |i| {
+        try statement.bind(0, .{ .integer = keyOf(i) });
+        var result = try statement.execute();
+        defer result.close(db.allocator);
+        std.debug.assert(try common.countRows(&result) == 1);
+    }
+    const rate = perSecond(io, start, count);
+    std.debug.print("Find rows by key, prepared once: {d} rows/s\n", .{rate});
+}
+
+fn scan(io: Io, db: *Database) !void {
+    const start = Io.Clock.awake.now(io);
+    var result = try db.exec("SELECT id, name FROM t WHERE id > 100");
+    defer result.close(db.allocator);
+    const count = try common.countRows(&result);
+    std.debug.print("Read a table: {d} rows/s\n", .{perSecond(io, start, count)});
+}
+
+/// One of the keys, far from the one before it.
+fn keyOf(i: usize) i64 {
+    return @intCast(i * 7919 % rows_max + 1);
+}
+
+fn perSecond(io: Io, start: Io.Timestamp, count: u64) u64 {
+    const elapsed_us: u64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toMicroseconds());
+    return count * std.time.us_per_s / @max(1, elapsed_us);
 }
