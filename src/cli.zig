@@ -7,7 +7,6 @@ const Io = std.Io;
 const sailor = @import("sailor");
 const silica = @import("silica");
 
-const tui_mod = @import("tui.zig");
 const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
 const stop_signal = @import("server/stop_signal.zig");
@@ -65,7 +64,6 @@ const CliFlags = [_]sailor.arg.FlagDef{
         .type = .bool,
         .help = "On macOS, a commit waits for the cache of the drive too",
     },
-    .{ .name = "tui", .short = 't', .type = .bool, .help = "Launch TUI database browser" },
     .{ .name = "host", .type = .string, .help = "Server host (default: 127.0.0.1)" },
     .{ .name = "port", .short = 'p', .type = .string, .help = "Server port (default: 5433)" },
     .{ .name = "max-connections", .type = .string, .help = "Maximum connections (default: 100)" },
@@ -296,8 +294,6 @@ pub fn main(init: std.process.Init) !void {
     };
     defer db.close();
 
-    if (arg_parser.getBool("tui", false)) return runTui(io, allocator, &db, db_path, stderr);
-
     // Somebody who types. A file or another program gets the answers and nothing around them.
     const stdin = Io.File.stdin();
     const is_interactive = stdin.isTty(io) catch false;
@@ -450,20 +446,6 @@ pub fn main(init: std.process.Init) !void {
     if (is_interactive or !(has_failed or is_continuation)) return;
     db.close(); // `exit` does not run what is deferred.
     std.process.exit(1);
-}
-
-fn runTui(
-    io: Io,
-    allocator: std.mem.Allocator,
-    db: *Database,
-    db_path: []const u8,
-    stderr: anytype,
-) void {
-    tui_mod.run(io, allocator, db, db_path) catch {
-        printError(stderr, "TUI initialization failed.");
-        stderr.flush() catch {};
-        std.process.exit(1);
-    };
 }
 
 fn printBanner(stdout: anytype, db_path: []const u8) void {
@@ -2669,7 +2651,6 @@ fn printUsage(writer: anytype) void {
         \\
         \\Examples:
         \\  silica mydb.db                  Open database in interactive mode
-        \\  silica --tui mydb.db            Open TUI database browser
         \\  silica --csv mydb.db            Open with CSV output format
         \\  silica -m json mydb.db          Open with JSON output format
         \\  silica server mydb.db           Start server on 127.0.0.1:5433
@@ -2775,10 +2756,6 @@ const sql_keywords = [_][]const u8{
 };
 
 // ── Tests ────────────────────────────
-
-test {
-    _ = tui_mod;
-}
 
 test "printUsage does not error" {
     var buf: [4096]u8 = undefined;

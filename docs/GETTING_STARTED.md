@@ -36,8 +36,6 @@ the shell start with a point, and `.help` lists them:
 - `.import people.csv users` reads rows from a CSV file into a table.
 - `.quit` closes the database.
 
-`silica --tui mydb.db` shows the tables in a browser for the terminal.
-
 ## SQL
 
 The SQL is the one of PostgreSQL as far as it goes. The [SQL Reference](SQL_REFERENCE.md) has all of it.

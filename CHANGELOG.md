@@ -912,6 +912,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not drop the index of a constraint.
   In Zig, `TableInfo.constraints` has all constraints of a table, also those behind a column.
 
+### Removed
+- **`silica --tui`**, the browser for the terminal. Most of its 10,000 lines drew charts and other widgets. The shell shows
+  tables too, with `.tables`, `.schema` and SQL, and so does every tool for PostgreSQL with `silica server`. Version
+  2.0.0 still has it.
+
 ## [2.0.0] - 2026-12-27
 
 **This version is experimental.** Do not keep data in it that you have nowhere else, and expect the file
