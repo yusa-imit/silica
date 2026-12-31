@@ -53,13 +53,15 @@ const Statement = struct {
     }
 };
 
-/// What the columns of a statement rest on. The statement and its portals share it.
+/// What the columns of a statement rest on, and its plan. The statement and its portals share it.
 const Basis = struct {
     gpa: Allocator,
     user_count: u32 = 1,
     /// Owns the footprint.
     arena: std.heap.ArenaAllocator,
     footprint: Footprint,
+    /// Of the last portal with parameters.
+    prepared: ?silica.engine.PreparedStatement = null,
 
     fn create(gpa: Allocator) error{OutOfMemory}!*Basis {
         const self = try gpa.create(Basis);
@@ -76,6 +78,7 @@ const Basis = struct {
     fn release(self: *Basis) void {
         self.user_count -= 1;
         if (self.user_count > 0) return;
+        if (self.prepared) |*prepared| prepared.close();
         self.arena.deinit();
         self.gpa.destroy(self);
     }
@@ -117,6 +120,16 @@ const Portal = struct {
             };
         }
     };
+
+    /// Whether a plan runs the statement. Others run from their text, and take no parameters.
+    fn hasPlan(self: *const Portal) bool {
+        if (self.parameters.len > 0) return true;
+        return switch (Command.of(self.query)) {
+            .select => self.columns != null, // SELECT INTO has none.
+            .insert, .update, .delete, .merge => true,
+            else => false,
+        };
+    }
 
     fn deinit(self: *Portal) void {
         if (self.basis) |basis| basis.release();
@@ -702,7 +715,7 @@ pub const Connection = struct {
     fn endImplicit(self: *Connection) !void {
         if (!self.is_implicit) return;
         self.is_implicit = false;
-        try self.runWithoutAnswer("COMMIT");
+        try self.db.commitUnasked();
     }
 
     /// COMMIT of an aborted transaction takes it back.
@@ -1134,15 +1147,16 @@ pub const Connection = struct {
             const own_columns = try arena.dupe(Column, columns);
             for (own_columns) |*column| column.name = try arena.dupe(u8, column.name);
             portal.columns = own_columns;
-            if (statement.basis) |basis| if (!is_fetch) {
-                portal.basis = basis.share();
-            };
             const formats = try arena.alloc(Format, columns.len);
             for (formats, 0..) |*format, i| {
                 format.* = try formatOf(message.result_formats, columns.len, i);
             }
             portal.formats = formats;
         }
+
+        if (statement.basis) |basis| if (!is_fetch) {
+            portal.basis = basis.share();
+        };
 
         const own_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(own_name);
@@ -1248,7 +1262,7 @@ pub const Connection = struct {
     /// The statements up to the next Sync, or of one Query message, are one transaction.
     fn beginImplicit(self: *Connection) !void {
         if (self.db.current_txn != null) return;
-        try self.runWithoutAnswer("BEGIN");
+        try self.db.beginUnasked();
         self.is_implicit = true;
     }
 
@@ -1316,9 +1330,7 @@ pub const Connection = struct {
             if (self.is_implicit) self.db.current_txn.?.is_open_ended = is_first;
         }
 
-        var prepared: ?silica.engine.PreparedStatement = null;
-        defer if (prepared) |*statement| statement.close();
-        const outcome = self.runBound(portal, &prepared);
+        const outcome = self.runBound(portal);
         try self.noteImplicitEnd();
         var result = try outcome;
         defer result.close(self.allocator);
@@ -1357,22 +1369,33 @@ pub const Connection = struct {
         };
     }
 
-    /// `prepared` has to outlive the result: reading rows evaluates the WHERE of its plan.
-    fn runBound(
-        self: *Connection,
-        portal: *const Portal,
-        prepared: *?silica.engine.PreparedStatement,
-    ) !QueryResult {
+    fn runBound(self: *Connection, portal: *const Portal) !QueryResult {
         const query = portal.query;
-        if (portal.basis == null and portal.parameters.len == 0) return self.db.execSQL(query);
+        const has_columns = portal.basis != null and portal.columns != null;
+        if (!has_columns and !portal.hasPlan()) return self.db.execSQL(query);
+        if (portal.basis) |basis| if (basis.prepared) |*prepared| {
+            try bindAll(prepared, portal.parameters);
+            if (try prepared.executeIfCurrent()) |result| return result;
+        };
         const held = try self.db.hold();
         defer held.letGo();
-        if (portal.basis) |basis| try self.checkColumns(portal, basis);
-        if (portal.parameters.len == 0) return self.db.execSQL(query);
-        prepared.* = try self.db.prepareFor(self.allocator, query, portal.parameter_types);
-        const statement = &prepared.*.?;
-        for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
-        return statement.execute();
+        if (has_columns) try self.checkColumns(portal, portal.basis.?);
+        if (!portal.hasPlan()) return self.db.execSQL(query);
+        var prepared = try self.db.prepareFor(self.allocator, query, portal.parameter_types);
+        var is_kept = false;
+        defer if (!is_kept) prepared.close();
+        try bindAll(&prepared, portal.parameters);
+        const result = try prepared.execute();
+        const basis = portal.basis orelse return result;
+        // The next portal of the statement finds it there.
+        if (basis.prepared) |*old| old.close();
+        basis.prepared = prepared;
+        is_kept = true;
+        return result;
+    }
+
+    fn bindAll(prepared: *silica.engine.PreparedStatement, values: []const Value) !void {
+        for (0..prepared.shared.param_count) |i| try prepared.bind(i, values[i]);
     }
 
     /// The client knows the columns since Parse, and a table can have changed since. A driver that

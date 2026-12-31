@@ -492,6 +492,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **`bind` changed the rows of a result that was still open.** With the library, a new text for a parameter of a
+  prepared statement was in use at once for the rows that the last `execute` had yet to give.
+- `pg_stat_statements` counted a BEGIN and a COMMIT for each message of a driver, though the client had sent none.
 - **A number or a BOOLEAN becomes a JSON only by `to_json` or `to_jsonb`**, as in PostgreSQL: `1::json` is the error
   "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
 - Indexes whose names differ in case only, such as `"Ix"` and `ix`, are two indexes, as in PostgreSQL. The second one
@@ -793,6 +796,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **A statement that a driver has prepared keeps its plan.** The server read and planned it again for each execution.
+  Now one connection reads 14,400 rows per second by their keys instead of 10,000, and 8 connections 81,000 instead of
+  53,000. When a table, a function, a role or a setting has changed, the statement is planned again, also one of the
+  library, which had to be prepared again by hand.
 - **Conditions are decided faster for tables that a query reads whole.** Each row had silica look for the place of each
   column and compute each constant again. Now both is done once for the query, and columns that it does not name cost
   nothing.

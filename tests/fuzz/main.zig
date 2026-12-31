@@ -263,7 +263,7 @@ const Client = struct {
         var statement = db.prepareFor(db.allocator, bound.statement, types) catch return;
         defer statement.close();
         for ([_]bool{ false, true }) |is_null| {
-            for (0..statement.param_count) |i| {
+            for (0..statement.bound_params.len) |i| {
                 const has_value = !is_null and i < bound.constants.len and i < types.len;
                 const text = if (has_value) std.mem.trim(u8, bound.constants[i], "'") else "";
                 const value: silica.Value = if (has_value)

@@ -22,11 +22,33 @@ pub const Deadline = struct {
     of: enum { statement, transaction },
 };
 
+/// The settings that limit the time of a statement and of a transaction, in milliseconds. 0 is no
+/// limit. Each statement asks for them several times, so they are read once for all until somebody
+/// changes a setting.
+pub const Limits = struct {
+    /// What `ConfigManager.other_revision` was.
+    revision: ?u64 = null,
+    statement_ms: i64 = 0,
+    transaction_ms: i64 = 0,
+
+    fn of(db: *Database) Limits {
+        const revision = db.config.other_revision;
+        if (db.time_limits.revision != revision) db.time_limits = .{
+            .revision = revision,
+            .statement_ms = db.config.milliseconds("statement_timeout"),
+            .transaction_ms = db.config.milliseconds("transaction_timeout"),
+        };
+        return db.time_limits;
+    }
+};
+
 /// The one of a statement that begins now.
-pub fn deadlineOf(db: *const Database) ?Deadline {
+pub fn deadlineOf(db: *Database) ?Deadline {
+    const limits: Limits = .of(db);
+    if (limits.statement_ms == 0 and limits.transaction_ms == 0) return null;
     const now = Io.Clock.awake.now(db.io);
-    const own = timeOf(db, "statement_timeout", now);
-    const last = transactionEnd(db) orelse timeOf(db, "transaction_timeout", now) orelse {
+    const own = timeAfter(now, limits.statement_ms);
+    const last = transactionEnd(db) orelse timeAfter(now, limits.transaction_ms) orelse {
         return if (own) |at| .{ .at = at, .of = .statement } else null;
     };
     if (own) |at| if (at.nanoseconds < last.nanoseconds) return .{ .at = at, .of = .statement };
@@ -34,16 +56,14 @@ pub fn deadlineOf(db: *const Database) ?Deadline {
 }
 
 /// When the open transaction has to end. Null if there is none, or no `transaction_timeout`.
-pub fn transactionEnd(db: *const Database) ?Io.Timestamp {
+pub fn transactionEnd(db: *Database) ?Io.Timestamp {
     const txn = &(db.current_txn orelse return null);
-    return timeOf(db, "transaction_timeout", txn.began_at);
+    return timeAfter(txn.began_at, Limits.of(db).transaction_ms);
 }
 
-/// The time after `start` that a setting says. Null if that is no limit.
-fn timeOf(db: *const Database, setting: []const u8, start: Io.Timestamp) ?Io.Timestamp {
-    const limit_ms = db.config.milliseconds(setting);
+fn timeAfter(start: Io.Timestamp, limit_ms: i64) ?Io.Timestamp {
     if (limit_ms == 0) return null;
-    return start.addDuration(.fromMilliseconds(@intCast(limit_ms)));
+    return start.addDuration(.fromMilliseconds(limit_ms));
 }
 
 /// A look at the clock costs more than many rows do.
