@@ -5106,7 +5106,7 @@ const Typing = struct {
             return target;
         }
         try self.giveArguments(lower, args, types);
-        if (std.mem.eql(u8, lower, "array_fill")) try checkElement(types[0]);
+        if (types.len > 0 and std.mem.eql(u8, lower, "array_fill")) try checkElement(types[0]);
         if (types.len > 0 and bits_function.isOwn(types[0]) and bits_function.givesBits(lower)) {
             return bits_function.bit;
         }

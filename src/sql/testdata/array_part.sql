@@ -559,3 +559,5 @@ SELECT array_fill(ARRAY[]::int[], ARRAY[2]);
 --> ERROR 42704: could not find array type for data type integer[]
 SELECT ARRAY[1,2] || ARRAY[]::int[], ARRAY[[1,2]] || ARRAY[3,4], ARRAY[]::int[] || 5;
 --> {1,2}|{{1,2},{3,4}}|{5}
+SELECT array_fill();
+--> ERROR 42883: function array_fill() does not exist
