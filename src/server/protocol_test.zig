@@ -1956,6 +1956,73 @@ test "a statement without parameters runs again" {
     );
 }
 
+test "a driver sends the text of a statement each time" {
+    try expectTranscript(
+        \\Q CREATE TABLE ra (a INT); INSERT INTO ra VALUES (1), (2); CREATE TABLE rb (t TEXT)
+        \\=> C CREATE TABLE ; C INSERT 0 2 ; C CREATE TABLE ; Z I
+        \\P ~SELECT * FROM ra WHERE a = $1~
+        \\D S
+        \\B ~~~1~
+        \\E
+        \\P ~INSERT INTO rb VALUES ($1) RETURNING *~
+        \\B ~~~x~
+        \\E
+        \\P ~SELECT * FROM ra WHERE a = $1~
+        \\D S
+        \\B ~~~2~
+        \\E
+        \\P ~INSERT INTO rb VALUES ($1) RETURNING *~
+        \\B ~~~y~
+        \\E
+        \\S
+        \\=> 1 ; t 23 ; T a:23 ; 2 ; D 1 ; C SELECT 1 ; 1 ; 2 ; D x ; C INSERT 0 1 ; 1 ; t 23 ; T
+        \\.. a:23 ; 2 ; D 2 ; C SELECT 1 ; 1 ; 2 ; D y ; C INSERT 0 1 ; Z I
+        \\P ~SELECT * FROM ra WHERE a = $1~20
+        \\D S
+        \\B ~~~2~
+        \\E
+        \\S
+        \\=> 1 ; t 20 ; T a:23 ; 2 ; D 2 ; C SELECT 1 ; Z I
+        \\Q ALTER TABLE ra ADD COLUMN b TEXT DEFAULT 'new'
+        \\=> C ALTER TABLE ; Z I
+        \\P ~SELECT * FROM ra WHERE a = $1~
+        \\D S
+        \\B ~~~2~
+        \\E
+        \\S
+        \\=> 1 ; t 23 ; T a:23 b:25 ; 2 ; D 2|new ; C SELECT 1 ; Z I
+        \\Q CREATE SCHEMA other; CREATE TABLE other.ra (a TEXT); INSERT INTO other.ra VALUES ('2')
+        \\=> C CREATE SCHEMA ; C CREATE TABLE ; C INSERT 0 1 ; Z I
+        \\Q SET search_path = other
+        \\=> C SET ; Z I
+        \\P ~SELECT * FROM ra WHERE a = $1~
+        \\D S
+        \\B ~~~2~
+        \\E
+        \\S
+        \\=> 1 ; t 25 ; T a:25 ; 2 ; D 2 ; C SELECT 1 ; Z I
+        \\Q RESET search_path; DROP TABLE ra
+        \\=> C RESET ; C DROP TABLE ; Z I
+        \\P ~SELECT * FROM ra WHERE a = $1~
+        \\S
+        \\=> E 42P01 at 15 ; Z I
+        \\Q BEGIN; SELECT 1 / 0
+        \\=> C BEGIN ; E 22012 ; Z E
+        \\P ~INSERT INTO rb VALUES ($1) RETURNING *~
+        \\S
+        \\=> E 25P02 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\P ~INSERT INTO rb VALUES ($1) RETURNING *~
+        \\B ~~~z~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; D z ; C INSERT 0 1 ; Z I
+        \\Q SELECT count(*) FROM rb
+        \\=> T count:20 ; D 3 ; C SELECT 1 ; Z I
+    );
+}
+
 test "nobody counts the BEGIN and the COMMIT that the client has not sent" {
     try expectTranscript(
         \\Q CREATE EXTENSION pg_stat_statements

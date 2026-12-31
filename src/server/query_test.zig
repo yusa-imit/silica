@@ -18,6 +18,7 @@ test {
     _ = @import("session.zig");
     _ = @import("settings_file.zig");
     _ = @import("search_format.zig");
+    _ = @import("statement.zig");
     _ = @import("value_test.zig");
     _ = @import("wire.zig");
     _ = @import("wire_fuzz.zig");

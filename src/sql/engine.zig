@@ -798,6 +798,20 @@ pub const PreparedStatement = struct {
         self.bound_flags[index] = true;
     }
 
+    /// Forgets the values, which can be long. The next execution needs new ones.
+    pub fn unbind(self: *PreparedStatement) void {
+        for (self.bound_params) |*maybe_value| {
+            if (maybe_value.*) |value| value.free(self.allocator);
+            maybe_value.* = null;
+        }
+        @memset(self.bound_flags, false);
+    }
+
+    /// How many bytes the plan has, which open rows can share.
+    pub fn memory(self: *const PreparedStatement) usize {
+        return self.shared.arena.memory();
+    }
+
     /// Execute the prepared statement with currently bound parameters.
     /// Threads that share the database use `Database.Exclusive.execute` to read the rows.
     pub fn execute(self: *PreparedStatement) !QueryResult {
