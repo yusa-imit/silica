@@ -182,9 +182,6 @@ const Listener = notification_mod.Listener;
 const Received = notification_mod.Received;
 const LockTarget = lock_mod.LockTarget;
 const LockMode = lock_mod.LockMode;
-const standby_mod = @import("../replication/standby.zig");
-const StandbyCoordinator = standby_mod.StandbyCoordinator;
-const StandbyMode = standby_mod.StandbyCoordinator.StandbyMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
@@ -392,7 +389,6 @@ pub const OpenOptions = struct {
     /// Null is what the setting `lock_timeout` of the config file says, or 5 seconds. A session can
     /// change it with SET. With 0, the statement does not wait at all.
     lock_timeout_ms: ?u32 = null,
-    standby_mode: StandbyMode = .disabled,
     /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
     /// ... SET` have stored. A server that has to ask for the user first calls
     /// `useStoredSettings` later.
@@ -1492,8 +1488,6 @@ pub const Database = struct {
     has_own_path: bool = false,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
-    /// Standby coordinator for hot standby read-only access on replicas.
-    standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
     config: ConfigManager,
     /// Vtable for subquery evaluation (self-referential, initialized lazily on first exec).
@@ -1633,7 +1627,7 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode`, `has_stored_settings` and `environ_map`.
+    /// an effect: `lock_timeout_ms`, `has_stored_settings` and `environ_map`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -1677,7 +1671,6 @@ pub const Database = struct {
             .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
             .listener = listener,
-            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
@@ -1748,7 +1741,6 @@ pub const Database = struct {
         self.functions.deinit(self.allocator);
         self.notices.deinit();
         self.domain_checks.deinit();
-        self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.listener.leave(self.io);
         self.advisory_locks.leave(self.io);
@@ -6960,14 +6952,6 @@ pub const Database = struct {
         return .{ .transaction = txn.xid, .command = txn.cid };
     }
 
-    /// Standby servers do not write.
-    pub fn checkWriteAllowed(self: *Database) EngineError!void {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
-    }
-
     // ── INSERT execution ───────────────────────
 
     /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
@@ -9227,14 +9211,6 @@ pub const Database = struct {
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
             .create_table => |ct| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try temporary.checkOnCommit(self, &ct);
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
@@ -9244,25 +9220,10 @@ pub const Database = struct {
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.drop(self, arena.?, .table, &dt);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try self.truncateTables(arena.?, &tr);
                 return .{ .message = "TRUNCATE TABLE" };
             },
@@ -9397,14 +9358,6 @@ pub const Database = struct {
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table => |at| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try alter_table.execute(self, arena.?, &at);
                 const answer = switch (at.kind) {
                     .table => "ALTER TABLE",
@@ -9417,19 +9370,10 @@ pub const Database = struct {
                 return self.executeCreateIndex(&ci);
             },
             .drop_index => |di| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 try relation.dropIndexes(self, arena.?.allocator(), &di);
                 return .{ .message = "DROP INDEX" };
             },
             .alter_index => |ai| {
-                try self.checkWriteAllowed();
                 try relation.renameIndex(self, arena.?.allocator(), &ai);
                 return .{ .message = "ALTER INDEX" };
             },
@@ -9452,19 +9396,10 @@ pub const Database = struct {
                 } };
             },
             .comment => |co| {
-                try self.checkWriteAllowed();
                 try comment.execute(self, arena.?, &co);
                 return .{ .message = "COMMENT" };
             },
             .reindex => |r| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
                 return self.executeReindex(r);
             },
             .set => |set| {
@@ -9502,7 +9437,6 @@ pub const Database = struct {
                 return self.executeCopy(&c, arena.?);
             },
             .create_sequence, .alter_sequence, .drop_sequence => {
-                try self.checkWriteAllowed();
                 return self.changeSequence(arena.?.allocator(), &stmt);
             },
             else => {},
@@ -9848,10 +9782,6 @@ pub const Database = struct {
         self: *Database,
         stmt: *const ast_mod.CreateIndexStmt,
     ) EngineError!QueryResult {
-        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
-            error.WriteOperationNotAllowed => EngineError.TransactionError,
-            else => EngineError.ExecutionError,
-        };
         const message =
             if (stmt.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
 
@@ -24243,205 +24173,6 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
     try std.testing.expectEqualStrings("CREATE POLICY", r1.message);
 }
 
-// ============================================================================
-// Hot Standby Integration Tests
-// ============================================================================
-
-test "Hot standby prevents INSERT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_insert.db", .{dir_path});
-
-    // Create database on primary first
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // INSERT should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("INSERT INTO users VALUES (1, 'Alice');"),
-    );
-}
-
-test "Hot standby prevents UPDATE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_update.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // UPDATE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("UPDATE users SET name = 'Bob' WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DELETE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_delete.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DELETE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("DELETE FROM users WHERE id = 1;"),
-    );
-}
-
-test "Hot standby prevents DROP TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_drop.db", .{dir_path});
-
-    // Create table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // DROP TABLE should fail in hot standby
-    try std.testing.expectError(EngineError.TransactionError, db.execSQL("DROP TABLE users;"));
-}
-
-test "Hot standby allows SELECT" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_select.db", .{dir_path});
-
-    // Create table and insert data on primary
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
-    r_create.close(allocator);
-    var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');");
-    r_insert.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // SELECT should work (read-only)
-    var r = try db.execSQL("SELECT * FROM users;");
-    defer r.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), row_count);
-}
-
-test "Hot standby prevents CREATE TABLE" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_create_table.db", .{dir_path});
-
-    // Create initial table on primary (disabled mode)
-    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
-    var r_init = try db_primary.execSQL("CREATE TABLE initial_table (id INTEGER);");
-    r_init.close(allocator);
-    db_primary.close();
-
-    // Open as hot standby
-    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
-    defer db.close();
-
-    // CREATE TABLE should fail in hot standby
-    try std.testing.expectError(
-        EngineError.TransactionError,
-        db.execSQL("CREATE TABLE new_table (id INTEGER, name TEXT);"),
-    );
-
-    // Verify we can still SELECT from existing table
-    var r_select = try db.execSQL("SELECT * FROM initial_table;");
-    defer r_select.close(allocator);
-
-    var row_count: usize = 0;
-    while (try r_select.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        row_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 0), row_count);
-}
-
 test "SQL function NULLIF integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -26339,22 +26070,6 @@ test "REINDEX reports duplicates and keeps the old unique index" {
             try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
         }
     }
-}
-
-test "REINDEX is refused on a hot standby" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
-
-    fixture.options.standby_mode = .hot;
-    try fixture.reopen();
-
-    try testing.expectError(
-        EngineError.TransactionError,
-        fixture.db.execSQL("REINDEX TABLE users"),
-    );
 }
 
 // ── Indexes that grow and shrink during a statement ─────
