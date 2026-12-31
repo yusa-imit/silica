@@ -997,6 +997,14 @@ test "strings of bits" {
     try expectAnswers("bits");
 }
 
+test "the sum of a NUMERIC has room for more digits than the column" {
+    try expectAnswers("numeric_sum");
+}
+
+test "a value beside ANY or ALL is compared with each row of a query as a whole" {
+    try expectAnswers("quantified_arrays");
+}
+
 test "a new table from a query whose WITH changes tables" {
     try expectAnswers("with_change");
 }

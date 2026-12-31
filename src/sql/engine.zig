@@ -8585,6 +8585,7 @@ pub const Database = struct {
         gpa: Allocator,
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const Row,
+        gathered: executor_mod.SubqueryEvaluator.Gathered,
     ) executor_mod.EvalError!Value {
         var run: query_once.Run = undefined;
         try run.start(stmt, outer_row);
@@ -8600,8 +8601,10 @@ pub const Database = struct {
             var row = next_row;
             defer row.deinit();
             if (row.values.len != 1) return error.TypeError;
-            const first = if (values.items.len > 0) values.items[0] else null;
-            try array_part.checkNext(first, row.values[0]);
+            if (gathered == .as_array) {
+                const first = if (values.items.len > 0) values.items[0] else null;
+                try array_part.checkNext(first, row.values[0]);
+            }
             const value = try row.values[0].dupe(gpa);
             errdefer value.free(gpa);
             try values.append(gpa, value);
