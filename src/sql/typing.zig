@@ -4082,20 +4082,42 @@ const Typing = struct {
             },
             .exists => |exists| _ = try self.query(exists.subquery, scope),
             inline .any, .all => |each| {
-                const value = try self.typeOf(each.expr, scope);
-                const array = try self.typeOf(each.array, scope);
-                try checkList(array);
-                const is_known = isTyped(value) and !value.isOtherText(array);
-                if (is_known and !areComparable(arrayOf(value), array)) {
-                    return self.missingOperator(value, each.op.sign(), elementOf(array));
-                }
-                try self.give(each.array, arrayOf(value));
-                try self.give(each.expr, elementOf(array));
-                try self.readAsText(each.array, array, value);
-                try self.readAsText(each.expr, value, elementOf(array));
+                try self.quantifiedTypes(each.expr, each.op, each.array, scope);
             },
             else => unreachable, // `typeOf` has the others.
         }
+    }
+
+    /// `value op ANY (list)`, where the list is an array or the only column of a query.
+    fn quantifiedTypes(
+        self: *Typing,
+        value_expr: *const Expr,
+        op: ast.BinaryOp,
+        list: *const Expr,
+        scope: *const Scope,
+    ) Error!void {
+        const value = try self.typeOf(value_expr, scope);
+        const array = if (list.* == .array_subquery) array: {
+            const columns = try self.query(list.array_subquery, scope);
+            const column = if (columns.len > 0) columns[0].type else untyped;
+            if (column.column_type != .array) break :array arrayOf(column);
+            // An array of a row is compared with the value, and not its elements.
+            if (isTyped(value) and
+                (value.column_type != .array or !areComparable(value, column)))
+            {
+                return self.missingOperator(value, op.sign(), column);
+            }
+            return self.give(value_expr, withoutLimits(column));
+        } else try self.typeOf(list, scope);
+        try checkList(array);
+        const is_known = isTyped(value) and !value.isOtherText(array);
+        if (is_known and !areComparable(arrayOf(value), array)) {
+            return self.missingOperator(value, op.sign(), elementOf(array));
+        }
+        try self.give(list, arrayOf(value));
+        try self.give(value_expr, elementOf(array));
+        try self.readAsText(list, array, value);
+        try self.readAsText(value_expr, value, elementOf(array));
     }
 
     /// `expr IN (SELECT ...)`, where `expr` can be a row.
@@ -5103,6 +5125,8 @@ const Typing = struct {
             .sum => switch (first.column_type) {
                 .integer => if (first.modifier.precision == 0) plain(.numeric) else bigint,
                 .extended => withoutLength(first),
+                // The sum can have more digits than the column.
+                .numeric => plain(.numeric),
                 else => first,
             },
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
