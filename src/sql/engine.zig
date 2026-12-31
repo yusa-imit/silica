@@ -190,9 +190,6 @@ const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
 const settings_mod = @import("../config/parameters.zig");
 const Limit = @import("../config/shown.zig").Limit;
-const config_file = @import("../config/file.zig");
-const ConfigLoader = config_file.ConfigLoader;
-const findConfigFile = config_file.findConfigFile;
 
 const Value = executor_mod.Value;
 const Row = executor_mod.Row;
@@ -390,17 +387,15 @@ pub const OpenOptions = struct {
     /// How long a statement that changes something waits for the transaction of another session to
     /// end. Then it fails with `LockConflict`.
     ///
-    /// Null is what the setting `lock_timeout` of the config file says, or 5 seconds. A session can
-    /// change it with SET. With 0, the statement does not wait at all.
+    /// Null is what the setting `lock_timeout` says: 5 seconds, if ALTER ROLE and ALTER DATABASE
+    /// have stored nothing else. A session can change it with SET. With 0, the statement does not
+    /// wait at all.
     lock_timeout_ms: ?u32 = null,
     standby_mode: StandbyMode = .disabled,
     /// Whether the session begins with the settings that `ALTER ROLE ... SET` and `ALTER DATABASE
     /// ... SET` have stored. A server that has to ask for the user first calls
     /// `useStoredSettings` later.
     has_stored_settings: bool = true,
-    /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
-    /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
-    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const EngineError = error{
@@ -1632,7 +1627,7 @@ pub const Database = struct {
     ///
     /// The allocator of the first session has to work for all threads. This one stays open during
     /// the call and can be closed before the new one. Of the options, only those of a session have
-    /// an effect: `lock_timeout_ms`, `standby_mode`, `has_stored_settings` and `environ_map`.
+    /// an effect: `lock_timeout_ms`, `standby_mode` and `has_stored_settings`.
     pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -1650,7 +1645,7 @@ pub const Database = struct {
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
         pages.quorum = storage.quorum;
-        var config = try sessionParameters(io, allocator, opts.environ_map);
+        var config = try sessionParameters(allocator);
         errdefer config.deinit();
         try showStorage(&config, storage);
         const advisory_locks = try storage.advisory_locks.join(io, allocator);
@@ -1698,37 +1693,11 @@ pub const Database = struct {
     }
 
     /// The parameters that SET changes, with the values of the config file if there is one.
-    fn sessionParameters(
-        io: Io,
-        allocator: Allocator,
-        environ_map: ?*const std.process.Environ.Map,
-    ) !ConfigManager {
+    fn sessionParameters(allocator: Allocator) !ConfigManager {
         var config = ConfigManager.init(allocator);
         errdefer config.deinit();
 
         for (&settings_mod.all) |*definition| try config.register(definition);
-
-        // Load configuration from silica.conf if present
-        // Search standard locations: ./silica.conf, ~/.config/silica/silica.conf,
-        // /etc/silica/silica.conf
-        if (findConfigFile(io, allocator, environ_map) catch null) |config_path| {
-            defer allocator.free(config_path);
-
-            var loader = ConfigLoader.init(allocator, config_path);
-            defer loader.deinit();
-
-            // Load and apply config file (ignore errors - use defaults if file is invalid)
-            loader.load(io) catch |err| {
-                // Log warning but continue with defaults
-                log.warn("Failed to load config from {s}: {}", .{ config_path, err });
-            };
-
-            // Apply config to manager (this overrides defaults with file values)
-            loader.applyTo(&config) catch |err| {
-                // Log warning but continue
-                log.warn("Failed to apply config from {s}: {}", .{ config_path, err });
-            };
-        }
         return config;
     }
 

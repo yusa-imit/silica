@@ -41,9 +41,8 @@ pub fn close(self: *Database) void
 | `full_fsync` | `false` | Whether it waits for the cache of the drive too, on macOS |
 | `exclusive` | `true` | Whether `open` fails if the file is open already. If all of a process say `false`, they share it |
 | `write_back_pages` | 1000 | How many changed pages can be in the log until a commit copies them to the file, while others go on writing |
-| `lock_timeout_ms` | `null` | How long a change waits for the transaction of another session: what `silica.conf` says, or 5 seconds |
+| `lock_timeout_ms` | `null` | How long a change waits for the transaction of another session: what the database has stored for `lock_timeout`, or 5 seconds |
 | `has_stored_settings` | `true` | The session begins with what [ALTER ROLE and ALTER DATABASE](CONFIGURATION.md#the-statements) have stored |
-| `environ_map` | `null` | Finds `~/.config/silica/silica.conf`. Pass `init.environ_map` if the program wants it |
 
 It fails with `error.FileLocked` if the file is open already, with `error.InvalidMagic` or `error.Corrupted` if it is no
 database or a damaged one, with `error.UnsupportedVersion` if a newer Silica has written it, and with the errors of the
@@ -232,7 +231,7 @@ pub fn release(self: Exclusive) void
 
 **Give each thread a session of its own** with `openSession`. It has transactions and settings of its own, sees what
 the others have committed, and never waits to read. That also works for `:memory:` and with `exclusive = true`. Of the
-options, only `lock_timeout_ms`, `has_stored_settings` and `environ_map` have an effect. Close each session, in any
+options, only `lock_timeout_ms` and `has_stored_settings` have an effect. Close each session, in any
 order. The allocator of the first session has to be safe for all threads.
 
 Threads can share one `Database` too. Then `acquire` holds it from a statement until its rows are read, as

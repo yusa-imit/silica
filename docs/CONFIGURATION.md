@@ -1,7 +1,7 @@
 # Settings
 
 A session has settings, with the names and the values of PostgreSQL. SET changes one, SHOW prints it and
-RESET takes it back. `silica.conf` says what they are at the beginning.
+RESET takes it back. For the clients of a server, `silica.conf` says what they are at the beginning.
 
 ## The Statements
 
@@ -123,15 +123,18 @@ A commit waits for the disk whatever `synchronous_commit` says.
 
 ## The File `silica.conf`
 
-The first of these files that exists is read when a session is opened:
+`silica server` reads the first of these files that exists, each time a client connects:
 
-1. `./silica.conf`
-2. `~/.config/silica/silica.conf`. A program that uses the library has to pass `OpenOptions.environ_map` for it.
+1. `silica.conf` in the folder in which the server was started
+2. `~/.config/silica/silica.conf`
 3. `/etc/silica/silica.conf`
 
-A line with a value that a setting cannot have is left out with a warning, and a name that silica does not know
-is left out. What [ALTER ROLE and ALTER DATABASE](#the-statements) have stored wins over the file, and
-`OpenOptions.lock_timeout_ms` over both. The settings that a client of the server sends when it connects win over all.
+A line that is no setting, or has a value that the setting cannot have, is left out with a warning in the log. A name
+that silica does not know is left out. What [ALTER ROLE and ALTER DATABASE](#the-statements) have stored wins over the
+file, and the settings that a client sends when it connects win over both.
+
+The shell and the library do not read it. A program that uses the library says `SET` after `open`, or stores the
+settings in the database with ALTER DATABASE.
 
 ```ini
 lock_timeout = 10s

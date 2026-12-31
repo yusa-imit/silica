@@ -197,7 +197,6 @@ fn openForShell(init: std.process.Init, path: []const u8, opening: Opening) !Dat
     return .open(init.io, allocatorOf(init), path, .{
         .cache_size = opening.cache_pages,
         .full_fsync = opening.full_fsync,
-        .environ_map = init.environ_map,
     });
 }
 

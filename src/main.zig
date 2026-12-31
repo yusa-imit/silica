@@ -290,7 +290,6 @@ pub const jepsen_test = @import("tx/jepsen_test.zig");
 
 // Configuration modules
 pub const config_manager = @import("config/manager.zig");
-pub const config_file = @import("config/file.zig");
 
 // Replication modules
 pub const replication_protocol = @import("replication/protocol.zig");

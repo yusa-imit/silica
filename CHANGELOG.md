@@ -794,6 +794,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/`, `abs`, `gcd` and `lcm` without room in the type of its arguments. It was a larger number, which the server could
   not send as the INTEGER that it had announced. Write `price::BIGINT * quantity` where the result can be large. In a
   file of 2.0 the INTEGER columns are BIGINT, so nothing changes for them.
+- **Only the server reads `silica.conf`.** The library read it too, so a file in the folder of a program or in `/etc`
+  changed without a word what its statements did, and so did the shell. A program says `SET` after `open`, or stores
+  the settings in the database: `ALTER DATABASE app SET lock_timeout = '10s'`. `OpenOptions.environ_map` is gone. A line
+  that is wrong does not keep the others of the file from it, and the log of the server says which one it is.
 - A text such as `day::text` depends on DateStyle now, so a new index or generated column cannot have it. Use
   `to_char(day, 'YYYY-MM-DD')`. An index of an older version with such an expression goes on working, but not for a
   session with another DateStyle: make it again with `to_char`.
