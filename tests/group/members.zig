@@ -4,12 +4,12 @@
 //!     group-members SILICA
 
 const std = @import("std");
+const failures = @import("synod_failures");
 const Client = @import("client.zig").Client;
-const cluster_mod = @import("cluster.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const nowMs = cluster_mod.nowMs;
+const nowMs = failures.now_ms;
 const patience_ms = 20_000;
 /// Longer than a slow machine is busy with a commit of 38 MB: the test wants to know who leads.
 const raft_timeout = "2000";
@@ -191,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
         .root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/members-{x}", .{seed}),
     };
     var listeners: [2 * servers_max]Io.net.Server = undefined;
-    for (&listeners) |*listener| listener.* = try cluster_mod.listenForServer(io);
+    for (&listeners) |*listener| listener.* = try failures.server_listen(io);
     for (&self.servers, 0..) |*server, index| {
         const id: u32 = @intCast(index + 1);
         const dir = try std.fmt.allocPrint(arena, "{s}/{d}", .{ self.root, id });

@@ -266,12 +266,15 @@ pub fn build(b: *std.Build) void {
     addFuzz(b, mod, server_mod, engine_rss);
 
     // Three servers of a group, which are killed, frozen, cut off and without power.
+    const synod_failures_mod = synod_dep.module("synod_failures");
+    synod_failures_mod.addImport("strata", strata_dep.module("strata"));
     const group_failures = b.addExecutable(.{
         .name = "group-failures",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/group/failures.zig"),
             .target = target,
             .optimize = .safe,
+            .imports = &.{.{ .name = "synod_failures", .module = synod_failures_mod }},
         }),
     });
     // And one on a disk whose power can go off
@@ -285,7 +288,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "silica-cli", .module = cli_mod },
-                .{ .name = "strata", .module = strata_dep.module("strata") },
+                .{ .name = "synod_failures", .module = synod_failures_mod },
             },
         }),
     });
@@ -297,6 +300,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/group/members.zig"),
             .target = target,
             .optimize = .safe,
+            .imports = &.{.{ .name = "synod_failures", .module = synod_failures_mod }},
         }),
     });
     const run_members = b.addRunArtifact(group_members);

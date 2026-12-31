@@ -2,22 +2,25 @@
 //! own if a commit is lost, made twice, or made by halves, or if a client reads something old.
 
 const std = @import("std");
+const failures = @import("synod_failures");
 const Client = client_mod.Client;
-const Cluster = cluster_mod.Cluster;
-const Node = cluster_mod.Node;
+const Cluster = failures.Cluster;
+const Node = failures.Node;
+const Numbers = failures.Numbers;
 const Reply = client_mod.Reply;
 const client_mod = @import("client.zig");
-const cluster_mod = @import("cluster.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const nodes_count = cluster_mod.nodes_count;
-const nowMs = cluster_mod.nowMs;
-const patience_ms = cluster_mod.patience_ms;
+const nodes_count = failures.nodes_count;
+const nowMs = failures.now_ms;
+const patience_ms = failures.patience_ms;
 
 const accounts_count = 20;
 const balance_first = 100;
 const bulk_count = 3000;
+/// More than the log holds.
+const away_len = 24 * 1024 * 1024;
 
 /// It can run more than once, as everything that goes through `Worker.insist`.
 const schema =
@@ -54,6 +57,8 @@ pub const Worker = struct {
     excused: []const u8 = "",
     /// How long it waits for a reply at least.
     patience_min_ms: u32 = 0,
+    /// How often it was told something since its last change.
+    reads_count: u64 = 0,
 
     pub fn init(cluster: *Cluster, number: usize) Worker {
         return .{
@@ -109,9 +114,12 @@ pub const Worker = struct {
     fn exchange(self: *Worker, client: *Client, sql: []const u8) !Outcome {
         const reply = try client.ask(self.arena_state.allocator(), sql);
         const failure = reply.failure orelse {
-            _ = self.cluster.done_count.fetchAdd(1, .monotonic);
-            const is_change = !std.mem.startsWith(u8, sql, "SELECT");
-            if (is_change) _ = self.cluster.changes_count.fetchAdd(1, .monotonic);
+            self.reads_count += 1;
+            // Servers that can only read answer for a long time, and nothing goes on with those
+            if (!std.mem.startsWith(u8, sql, "SELECT")) {
+                _ = self.cluster.done_count.fetchAdd(self.reads_count, .monotonic);
+                self.reads_count = 0;
+            }
             return .{ .done = reply };
         };
         // It has waited too long for the transaction of another client.
@@ -129,7 +137,7 @@ pub const Worker = struct {
     }
 
     fn goesOn(self: *Worker) bool {
-        return !self.cluster.stopping.load(.monotonic);
+        return self.cluster.goes_on();
     }
 
     /// Run a query until it is done, though that may do it more than once: the reply to the first
@@ -146,55 +154,21 @@ pub const Worker = struct {
     }
 };
 
-/// Numbers that the clients have been given, each of which must be given once.
-const Numbers = struct {
-    io: Io,
-    gpa: Allocator,
-    mutex: Io.Mutex = .init,
-    set: std.AutoHashMapUnmanaged(i64, void) = .empty,
-    /// The highest number that anyone has seen.
-    max: i64 = 0,
-    unknown_count: u64 = 0,
-
-    fn deinit(self: *Numbers) void {
-        self.set.deinit(self.gpa);
-    }
-
-    fn give(self: *Numbers, number: i64) !void {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-        const entry = try self.set.getOrPut(self.gpa, number);
-        if (entry.found_existing) return error.GivenTwice;
-        self.max = @max(self.max, number);
-    }
-
-    fn see(self: *Numbers, number: i64) !void {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-        self.max = @max(self.max, number);
-    }
-
-    fn highest(self: *Numbers) !i64 {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.max;
-    }
-
-    fn noteUnknown(self: *Numbers) !void {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
-        self.unknown_count += 1;
-    }
-};
-
 pub const Work = struct {
     cluster: *Cluster,
     counted: Numbers,
     pushed: Numbers,
     taken: Numbers,
 
+    const Task = *const fn (*Work, *Worker) anyerror!void;
+    const tasks = [_]Task{
+        count, count, pair,   pair, read, count, move, push, take, take,
+        read,  move,  define, load,
+    };
+    pub const clients_count = tasks.len;
+
     pub fn init(cluster: *Cluster) Work {
-        const numbers: Numbers = .{ .io = cluster.io, .gpa = cluster.gpa };
+        const numbers: Numbers = .init(cluster.io, cluster.gpa);
         return .{ .cluster = cluster, .counted = numbers, .pushed = numbers, .taken = numbers };
     }
 
@@ -217,6 +191,13 @@ pub const Work = struct {
         }
     }
 
+    /// What client `number` does until the test is over.
+    pub fn run(self: *Work, number: usize) !void {
+        var worker: Worker = .init(self.cluster, number);
+        defer worker.deinit();
+        return tasks[number](self, &worker);
+    }
+
     /// Whoever counts gets a number that nobody has had, higher than all that were known before.
     /// Whoever reads sees no less than was known before, and what is seen once is there for good.
     fn count(self: *Work, worker: *Worker) !void {
@@ -230,7 +211,7 @@ pub const Work = struct {
                     try numbers.give(number);
                 },
                 .refused => {},
-                .unknown => try numbers.noteUnknown(),
+                .unknown => try numbers.unknown_note(),
             }
             const known_then = try numbers.highest();
             const outcome = try worker.run(count_query);
@@ -349,7 +330,7 @@ pub const Work = struct {
             switch (try worker.run(sql)) {
                 .done => try self.pushed.give(next),
                 .refused => {},
-                .unknown => try self.pushed.noteUnknown(),
+                .unknown => try self.pushed.unknown_note(),
             }
             try worker.cluster.io.sleep(.fromMilliseconds(3), .awake);
         }
@@ -364,7 +345,7 @@ pub const Work = struct {
                     try self.taken.give(try reply.number(0, 0));
                 } else try worker.cluster.io.sleep(.fromMilliseconds(5), .awake),
                 .refused => {},
-                .unknown => try self.taken.noteUnknown(),
+                .unknown => try self.taken.unknown_note(),
             }
         }
     }
@@ -424,35 +405,24 @@ pub const Work = struct {
     }
 
     /// All that is known in the end.
-    pub fn check(self: *Work, worker: *Worker) !void {
+    pub fn check(self: *Work) !void {
+        var worker: Worker = .init(self.cluster, 0);
+        defer worker.deinit();
         const total = try (try worker.insist(count_query)).number(0, 0);
         const counted = &self.counted;
         if (total < counted.max) return error.CountLost;
         if (total > counted.set.count() + counted.unknown_count) return error.CountedTooMuch;
         if (total < counted.set.count()) return error.CountLost;
-        const left = try worker.insist("SELECT id FROM queue");
-        try checkMoved(&left, &self.pushed, &self.taken);
-    }
-
-    /// Whatever went in is still there or has come out once.
-    fn checkMoved(left: *const Reply, in: *Numbers, out: *Numbers) !void {
-        var lost_count = in.set.count();
-        var strange_count: u64 = 0;
-        for (0..left.rows.len) |index| {
-            const number = try left.number(index, 0);
-            if (out.set.contains(number)) return error.OutAndStillThere;
-            if (in.set.contains(number)) lost_count -= 1 else strange_count += 1;
-        }
-        var numbers = out.set.keyIterator();
-        while (numbers.next()) |number| {
-            if (in.set.contains(number.*)) lost_count -= 1 else strange_count += 1;
-        }
-        if (strange_count > in.unknown_count) return error.NobodyPutItIn;
-        if (lost_count > out.unknown_count) return error.Lost;
+        const reply = try worker.insist("SELECT id FROM queue");
+        const left = try self.cluster.gpa.alloc(i64, reply.rows.len);
+        defer self.cluster.gpa.free(left);
+        for (left, 0..) |*number, index| number.* = try reply.number(index, 0);
+        try Numbers.moved_check(left, &self.pushed, &self.taken);
     }
 
     /// Writes so much that the others have dropped what a server lacks that stays away.
-    pub fn fill(cluster: *Cluster, bytes_count: usize) !void {
+    pub fn fill(self: *Work) !void {
+        const cluster = self.cluster;
         var worker: Worker = .init(cluster, 0);
         defer worker.deinit();
         // A busy machine needs longer for one of these than for what the others ask.
@@ -463,7 +433,7 @@ pub const Work = struct {
         defer cluster.gpa.free(sql);
         const filler = try cluster.gpa.alloc(u8, row_len);
         defer cluster.gpa.free(filler);
-        for (0..bytes_count / row_len) |number| {
+        for (0..away_len / row_len) |number| {
             // Not the same as before, for only what differs goes into the log
             var prng = std.Random.DefaultPrng.init(number);
             for (filler) |*byte| byte.* = prng.random().intRangeAtMost(u8, 'a', 'z');
@@ -496,7 +466,7 @@ const Line = struct {
         if (self.client == null) {
             const timeout_ms = cluster.reply_timeout_ms;
             self.client = try .open(cluster.gpa, cluster.io, node.port, timeout_ms);
-            self.client.?.timeout = .{ .duration = .{
+            self.client.?.connection.timeout = .{ .duration = .{
                 .raw = .fromMilliseconds(1),
                 .clock = .awake,
             } };
@@ -521,25 +491,6 @@ const Line = struct {
         }
     }
 };
-
-const Task = *const fn (*Work, *Worker) anyerror!void;
-pub const tasks_all = [_]Task{
-    Work.count, Work.count, Work.pair,   Work.pair, Work.read,
-    Work.count, Work.move,  Work.push,   Work.take, Work.take,
-    Work.read,  Work.move,  Work.define, Work.load,
-};
-
-pub fn runTask(task: Task, work: *Work, number: usize) anyerror!void {
-    var worker: Worker = .init(work.cluster, number);
-    defer worker.deinit();
-    task(work, &worker) catch |err| {
-        if (err != error.Canceled) {
-            std.debug.print("client {d}: {t}\n", .{ number, err });
-            work.cluster.stopping.store(true, .monotonic);
-        }
-        return err;
-    };
-}
 
 const tables = [_][]const u8{ "counter", "list", "queue", "account", "big", "bulk" };
 
