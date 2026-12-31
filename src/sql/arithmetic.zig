@@ -127,7 +127,7 @@ pub fn typeBeside(operator: Operator, value: Value) ?ColumnType {
 
 // ── Numbers ──
 
-fn isNumber(value: Value) bool {
+pub fn isNumber(value: Value) bool {
     return switch (value) {
         .integer, .real, .numeric => true,
         else => false,

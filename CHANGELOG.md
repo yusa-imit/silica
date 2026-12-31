@@ -831,6 +831,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing.
 - **A query that names many columns finds them faster.** It kept the places of up to 8 columns, and looked for the
   others by their names in each row. A report with ten columns and 120,000 rows takes 149 ms instead of 219.
+- **Sums, differences and comparisons of short decimals are faster**, such as `price * (1 - discount)`: they need no
+  integers of 256 bits any more. The same report takes 133 ms instead of 151.
 - **A statement reads the definition of a table once, and the next statement does not read it again** until something
   changes it. A subquery that runs for each row of another table read it for each of them.
 - **Connections that commit at the same time share one sync of the disk.** A commit lets the next session begin its

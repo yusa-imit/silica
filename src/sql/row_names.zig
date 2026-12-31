@@ -35,7 +35,10 @@ pub const RowNames = struct {
         /// Whether it is the same name at the same address. Another text can be there by now.
         fn isFor(self: *const Known, name: *const ast.Name) bool {
             if (self.name.ptr != name.name.ptr or self.name.len != name.name.len) return false;
-            if (!std.ascii.eqlIgnoreCase(self.own_name, name.name)) return false;
+            // Most names are written like their columns, and this is faster to see.
+            const is_same = std.mem.eql(u8, self.own_name, name.name) or
+                std.ascii.eqlIgnoreCase(self.own_name, name.name);
+            if (!is_same) return false;
             const known = self.prefix orelse return name.prefix == null;
             const other = name.prefix orelse return false;
             return known.ptr == other.ptr and std.mem.eql(u8, self.own_table, other);

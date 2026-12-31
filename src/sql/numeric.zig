@@ -444,6 +444,35 @@ const Aligned = struct {
     }
 };
 
+/// Two numbers with the same scale that are so small that their sum has room. Most are.
+const SmallAligned = struct {
+    a: i128,
+    b: i128,
+    scale: u16,
+
+    /// 10 ^ 18 has less than 60 bits, and an i64 has 63 beside the sign.
+    const shift_max = 18;
+
+    fn of(a: Numeric, b: Numeric) ?SmallAligned {
+        const value_a = std.math.cast(i64, a.short() orelse return null) orelse return null;
+        const value_b = std.math.cast(i64, b.short() orelse return null) orelse return null;
+        const scale = @max(a.scale, b.scale);
+        const shift_a, const shift_b = .{ scale - a.scale, scale - b.scale };
+        if (@max(shift_a, shift_b) > shift_max) return null;
+        return .{
+            .a = @as(i128, value_a) * small_powers[shift_a],
+            .b = @as(i128, value_b) * small_powers[shift_b],
+            .scale = scale,
+        };
+    }
+
+    const small_powers = powers: {
+        var list: [shift_max + 1]i64 = undefined; // SAFETY: the loop sets each one.
+        for (&list, powers_of_ten[0..list.len]) |*power, wide| power.* = @intCast(wide);
+        break :powers list;
+    };
+};
+
 /// Two finite numbers with the same scale, in the memory of an arena.
 const BigAligned = struct {
     a: Big,
@@ -461,9 +490,15 @@ const BigAligned = struct {
 };
 
 fn powerOfTen(exponent: u32) i256 {
-    assert(exponent <= 2 * short_digits_max);
-    return std.math.pow(i256, 10, exponent);
+    return powers_of_ten[exponent];
 }
+
+const powers_of_ten = powers: {
+    var list: [2 * short_digits_max + 1]i256 = undefined; // SAFETY: the loop sets each one.
+    list[0] = 1;
+    for (list[1..], 0..) |*power, i| power.* = 10 * list[i];
+    break :powers list;
+};
 
 /// The digits of the number as an integer, with its sign.
 pub fn toBig(arena: Allocator, numeric: Numeric) Allocator.Error!Big {
@@ -515,6 +550,7 @@ fn ofWide(gpa: Allocator, value: i256, scale: u32) RangeError!Numeric {
 pub fn compare(a: Numeric, b: Numeric) Order {
     if (a.kind == .short and b.kind == .short) {
         if (a.scale == b.scale) return std.math.order(a.short().?, b.short().?);
+        if (SmallAligned.of(a, b)) |pair| return std.math.order(pair.a, pair.b);
         const pair = Aligned.of(a, b).?;
         return std.math.order(pair.a, pair.b);
     }
@@ -527,6 +563,7 @@ pub fn compare(a: Numeric, b: Numeric) Order {
 }
 
 pub fn add(gpa: Allocator, a: Numeric, b: Numeric) RangeError!Numeric {
+    if (SmallAligned.of(a, b)) |pair| return .of(pair.a + pair.b, pair.scale);
     if (Aligned.of(a, b)) |pair| return ofWide(gpa, pair.a + pair.b, pair.scale);
     if (!a.isFinite() or !b.isFinite()) {
         if (a.kind == .nan or b.kind == .nan) return .nan;
@@ -630,6 +667,7 @@ fn refuseOverflow() error{ValueOutOfRange} {
 }
 
 pub fn subtract(gpa: Allocator, a: Numeric, b: Numeric) RangeError!Numeric {
+    if (SmallAligned.of(a, b)) |pair| return .of(pair.a - pair.b, pair.scale);
     if (Aligned.of(a, b)) |pair| return ofWide(gpa, pair.a - pair.b, pair.scale);
     if (b.kind != .short) return add(gpa, a, b.flipped());
     // A long number less a short one, which stays short with the other sign but for one.
@@ -1050,7 +1088,8 @@ pub const Total = struct {
             self.wide *= factor;
             self.scale = numeric.scale;
         }
-        const part = @as(i256, value) * powerOfTen(self.scale - numeric.scale);
+        const shift = self.scale - numeric.scale;
+        const part = if (shift == 0) @as(i256, value) else @as(i256, value) * powerOfTen(shift);
         self.wide = std.math.add(i256, self.wide, part) catch emptied: {
             try self.flush(gpa);
             break :emptied part;
