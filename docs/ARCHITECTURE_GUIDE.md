@@ -198,7 +198,7 @@ anew free all pages of the old trees (`Catalog.replaceTable` and `Catalog.dropTa
 ### Isolation
 
 Old versions of pages, and not of rows, are what lets a reader go on while others change the table
-(see [Pages](#pages)). `src/tx/mvcc.zig` has versions of rows, which only files of v1.0.x still need.
+(see [Pages](#pages)).
 
 | Level | What a transaction sees | A change of rows that others have changed meanwhile |
 |-------|-----------------|---------------------|

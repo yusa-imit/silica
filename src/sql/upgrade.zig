@@ -9,20 +9,17 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const btree = @import("../storage/btree.zig");
-const buffer_pool = @import("../storage/buffer_pool.zig");
 const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
 const constraint_mod = @import("constraint.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const index_build = @import("index_build.zig");
-const mvcc = @import("../tx/mvcc.zig");
-const page_mod = @import("../storage/page.zig");
+const old_file = @import("../storage/old_file.zig");
 const pages_mod = @import("../storage/pages.zig");
 const storage_mod = @import("../storage/storage.zig");
 const stored_row = @import("stored_row.zig");
 const table_index = @import("table_index.zig");
-const wal_mod = @import("../tx/wal.zig");
 
 const Allocator = std.mem.Allocator;
 const BTree = btree.BTree;
@@ -42,14 +39,6 @@ const rows_max = 10_000;
 /// The transaction that the rows of the old file seem to be from. Real ones have higher IDs.
 const old_header: stored_row.RowHeader = .{ .transaction = 1, .command = 0 };
 
-/// Sees what every transaction of the old file has done.
-const after_all: mvcc.Snapshot = .{
-    .xmin = std.math.maxInt(u32),
-    .xmax = std.math.maxInt(u32),
-    .active_xids = &.{},
-    .allocator = null,
-};
-
 /// Whether there is a file of Silica 1 at `path`.
 pub fn isOldFile(io: Io, path: []const u8) !bool {
     if (std.mem.eql(u8, path, ":memory:")) return false;
@@ -57,9 +46,9 @@ pub fn isOldFile(io: Io, path: []const u8) !bool {
         return if (err == error.FileNotFound) false else err;
     };
     defer file.close(io);
-    var magic: [page_mod.MAGIC.len]u8 = undefined;
+    var magic: [old_file.magic.len]u8 = undefined;
     const length = try file.readPositionalAll(io, &magic, 0);
-    return length == magic.len and std.mem.eql(u8, &magic, &page_mod.MAGIC);
+    return length == magic.len and std.mem.eql(u8, &magic, old_file.magic);
 }
 
 pub fn run(io: Io, gpa: Allocator, name: []const u8, options: engine.OpenOptions) !void {
@@ -71,14 +60,14 @@ pub fn run(io: Io, gpa: Allocator, name: []const u8, options: engine.OpenOptions
     defer gpa.free(kept_path);
 
     var old: OldFile = undefined;
-    try old.open(io, gpa, path, options.cache_size);
+    try old.open(io, gpa, path);
     defer old.close();
     // Nobody else is at it, because the old file is locked.
     try deleteUnfinished(io, new_path);
     errdefer deleteUnfinished(io, new_path) catch {};
     {
         var db = try Database.openCurrent(io, gpa, new_path, .{
-            .page_size = old.pager.page_size,
+            .page_size = old.file.header.page_size,
             .cache_size = options.cache_size,
             .full_fsync = options.full_fsync,
         });
@@ -88,7 +77,7 @@ pub fn run(io: Io, gpa: Allocator, name: []const u8, options: engine.OpenOptions
     try keepOldFile(io, path, kept_path, new_path);
     const cwd = Io.Dir.cwd();
     try cwd.rename(new_path, cwd, path, io);
-    try wal_mod.syncDirectoryOf(io, path);
+    try old_file.syncDirectoryOf(io, path);
     log.info("{s} has the new file format now. The old file is {s}", .{ path, kept_path });
 }
 
@@ -163,40 +152,22 @@ fn haveSameContents(io: Io, path_a: []const u8, path_b: []const u8) !bool {
 const OldFile = struct {
     io: Io,
     gpa: Allocator,
-    pager: page_mod.Pager,
-    pool: buffer_pool.BufferPool,
+    file: old_file.OldFile,
     pages: Pages,
     catalog: Catalog,
 
     /// In place, because its parts point to each other.
-    fn open(
-        self: *OldFile,
-        io: Io,
-        gpa: Allocator,
-        path: []const u8,
-        cache_pages: u32,
-    ) !void {
+    fn open(self: *OldFile, io: Io, gpa: Allocator, path: []const u8) !void {
         self.io = io;
         self.gpa = gpa;
-        self.pager = try .init(io, gpa, path, .{ .is_exclusive = true });
-        errdefer self.pager.deinit();
-        {
-            // A process that was killed left commits in the log.
-            var wal: wal_mod.Wal = try .init(io, gpa, path, self.pager.page_size);
-            defer wal.deinit();
-            try wal.checkpoint(&self.pager);
-            try wal.deleteFile();
-        }
-        self.pool = try .init(gpa, &self.pager, cache_pages);
-        errdefer self.pool.deinit();
-        self.pages = .ofOldFile(&self.pool);
+        self.file = try .open(io, gpa, path);
+        self.pages = .ofOldFile(&self.file);
         self.catalog = .open(gpa, &self.pages);
     }
 
     fn close(self: *OldFile) void {
         self.pages.deinit();
-        self.pool.deinit();
-        self.pager.deinit();
+        self.file.close();
     }
 
     fn copyTo(self: *OldFile, db: *Database) !void {
@@ -209,7 +180,7 @@ const OldFile = struct {
 
         const names = try db.catalog.listTables(arena.allocator());
         for (names) |name| try self.copyTable(db, name);
-        const has_old_indexes = self.pager.format_version < page_mod.FORMAT_VERSION;
+        const has_old_indexes = self.file.header.version < old_file.version_max;
         for (names) |name| {
             const table = try db.catalog.getTable(name);
             defer table.deinit(db.allocator);
@@ -220,7 +191,7 @@ const OldFile = struct {
             }
             try commitAndBegin(db);
         }
-        if (!self.pager.has_typed_values) for (names) |name| try convertValues(db, name);
+        if (!self.file.header.has_typed_values) for (names) |name| try convertValues(db, name);
         if (self.pages.failure_count != failure_count) return error.StorageError;
         try db.commitTransaction();
     }
@@ -265,7 +236,7 @@ const OldFile = struct {
         while (try cursor.next()) |entry| {
             defer self.gpa.free(entry.key);
             defer self.gpa.free(entry.value);
-            if (!isVisible(self.io, entry.value)) continue;
+            if (!isVisible(entry.value)) continue;
             const values = stored_row.split(entry.value).values;
             const data = try stored_row.join(self.gpa, old_header, values);
             defer self.gpa.free(data);
@@ -278,11 +249,25 @@ const OldFile = struct {
 
     /// Whether a SELECT would have found the row. Whatever is in the file has ended, but a
     /// `ROLLBACK` that failed could leave a row that was deleted.
-    fn isVisible(io: Io, data: []const u8) bool {
-        if (!mvcc.isVersionedRow(data)) return true;
-        const header: mvcc.TupleHeader = .deserialize(data[1..][0..mvcc.TUPLE_HEADER_SIZE]);
-        return mvcc.isTupleVisibleWithTm(io, header, after_all, mvcc.INVALID_XID, 0, null);
+    ///
+    /// After the marker, the header had other fields in Silica 1: the transaction that wrote the
+    /// row, the one that deleted it or 0, both u32 LE, the command as u16 LE, and the flags.
+    fn isVisible(data: []const u8) bool {
+        if (!stored_row.hasHeader(data)) return true;
+        const header = data[1..][0..stored_row.RowHeader.size];
+        const flags: Flags = @bitCast(header[10]);
+        if (flags.was_writer_undone) return false;
+        const deleted_by = std.mem.readInt(u32, header[4..8], .little);
+        return deleted_by == 0 or flags.was_deleter_undone;
     }
+
+    const Flags = packed struct(u8) {
+        is_writer_done: bool,
+        was_writer_undone: bool,
+        is_deleter_done: bool,
+        was_deleter_undone: bool,
+        others: u4,
+    };
 };
 
 fn commitAndBegin(db: *Database) !void {

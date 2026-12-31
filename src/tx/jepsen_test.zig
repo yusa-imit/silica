@@ -27,8 +27,7 @@ const Database = engine_mod.Database;
 const executor_mod = @import("../sql/executor.zig");
 const Row = executor_mod.Row;
 const Value = executor_mod.Value;
-const mvcc_mod = @import("mvcc.zig");
-const IsolationLevel = mvcc_mod.IsolationLevel;
+const IsolationLevel = @import("../sql/ast.zig").IsolationLevel;
 
 /// The connections of a test are several sessions on one file.
 const shared: engine_mod.OpenOptions = .{ .exclusive = false, .wal_mode = false };
