@@ -22450,19 +22450,24 @@ test "JSON type: CAST from various types" {
     var db = try createTestDb(testing.allocator, path);
     defer cleanupTestDb(&db, path);
 
-    // CAST integer to JSON
-    var r1 = try db.exec("SELECT CAST(42 AS JSON)");
+    // to_json() makes JSON of a number and of a boolean; a cast does not, as in PostgreSQL.
+    var r1 = try db.exec("SELECT to_json(42)");
     defer r1.close(testing.allocator);
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqualStrings("42", row1.values[0].json);
 
-    // CAST boolean to JSON
-    var r2 = try db.exec("SELECT CAST(true AS JSON)");
+    var r2 = try db.exec("SELECT to_json(true)");
     defer r2.close(testing.allocator);
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqualStrings("true", row2.values[0].json);
+
+    for ([_][]const u8{ "SELECT CAST(42 AS JSON)", "SELECT CAST(true AS JSON)" }) |text| {
+        var refused = try db.exec(text);
+        defer refused.close(testing.allocator);
+        try testing.expectError(error.TypeError, refused.rows.?.next());
+    }
 
     // CAST NULL to JSON
     var r3 = try db.exec("SELECT CAST(NULL AS JSON)");

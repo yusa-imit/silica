@@ -485,6 +485,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **A number or a BOOLEAN becomes a JSON only by `to_json` or `to_jsonb`**, as in PostgreSQL: `1::json` is the error
+  "cannot cast type integer to json". The cast made a JSON that is none of `'NaN'::float8` and `'Infinity'::numeric`.
 - **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
   them are mistakes, and the others are rare:
   - `WHERE id IN ()`, which is a syntax error now, as in PostgreSQL.
