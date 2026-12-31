@@ -7669,32 +7669,18 @@ test "evalExpr CAST to JSON/JSONB" {
         try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.json);
     }
 
-    // CAST integer to JSON (converts to numeric string)
+    // A number or a boolean has no cast to JSON, as in PostgreSQL: to_json() does that.
     {
-        const int_val = ast.Expr{ .integer_literal = 42 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("42", v.json);
-    }
-
-    // CAST real to JSON
-    {
-        const real_val = ast.Expr{ .float_literal = 3.14 };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &real_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        // Should produce "3.14" or "3.14e0" format
-        try std.testing.expect(v == .json);
-    }
-
-    // CAST boolean to JSON
-    {
-        const bool_val = ast.Expr{ .boolean_literal = true };
-        const cast_expr = ast.Expr{ .cast = .{ .expr = &bool_val, .target_type = .type_json } };
-        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
-        defer v.free(allocator);
-        try std.testing.expectEqualStrings("true", v.json);
+        const refused = [_]ast.Expr{
+            .{ .integer_literal = 42 },
+            .{ .float_literal = 3.14 },
+            .{ .boolean_literal = true },
+        };
+        for (&refused) |*value| {
+            const cast_expr = ast.Expr{ .cast = .{ .expr = value, .target_type = .type_json } };
+            const answer = evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
+            try std.testing.expectError(error.TypeError, answer);
+        }
     }
 
     // CAST NULL to JSON (should return NULL)

@@ -945,9 +945,6 @@ fn toJson(gpa: Allocator, value: Value, context: Context) Error![]u8 {
             try json.check(text);
             return try gpa.dupe(u8, text);
         },
-        .integer, .real, .numeric, .boolean => {
-            return if (context == .explicit) try format(gpa, value) else Error.TypeError;
-        },
         .extended => |bytes| {
             const is_hstore = extended.Kind.ofValue(bytes) == .hstore;
             if (!is_hstore or context != .explicit) return Error.TypeError;
