@@ -309,6 +309,10 @@ const Scanner = struct {
 
     fn passSeparator(self: *Scanner) void {
         if (self.is_exact) return self.passCharacter();
+        if (self.isAtEnd()) {
+            self.skipped -= 1;
+            return;
+        }
         const character = self.text[self.at];
         const is_separator = std.ascii.isWhitespace(character) or
             (std.ascii.isPrint(character) and !std.ascii.isAlphanumeric(character));

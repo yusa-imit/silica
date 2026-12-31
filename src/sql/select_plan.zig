@@ -648,6 +648,10 @@ const SelectPlan = struct {
         if (stmt.having != null) return true;
         for (self.outputs) |output| if (contains(.aggregate, output.expr)) return true;
         for (stmt.distinct_on) |expr| if (contains(.aggregate, expr)) return true;
+        for (stmt.window_defs) |window| {
+            for (window.partition_by) |expr| if (contains(.aggregate, expr)) return true;
+            for (window.order_by) |item| if (contains(.aggregate, item.expr)) return true;
+        }
         if (!self.is_whole) return false;
         for (stmt.order_by) |item| if (contains(.aggregate, item.expr)) return true;
         return false;

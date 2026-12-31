@@ -14,6 +14,7 @@ const dependents = @import("dependents.zig");
 const EngineError = @import("engine.zig").EngineError;
 const enum_type = @import("enum_type.zig");
 const notice = @import("notice.zig");
+const relation = @import("relation.zig");
 const schema = @import("schema.zig");
 const stored_text = @import("stored_text.zig");
 const type_literal = @import("type_literal.zig");
@@ -25,6 +26,8 @@ pub fn create(
     given: []const ast.NamedType,
 ) EngineError!void {
     try enum_type.checkNewName(db, name);
+    // PostgreSQL has a relation for the fields.
+    if (try relation.kindOf(db, name) != null) return db.tableExists(name);
     const fields = try db.allocator.alloc(Field, given.len);
     defer db.allocator.free(fields);
     for (fields, given) |*field, *from| field.* = try fieldOf(db, from);

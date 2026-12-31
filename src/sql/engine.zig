@@ -74,6 +74,7 @@ const StoredFunction = stored_function.StoredFunction;
 const system_catalog = @import("system_catalog.zig");
 const maintenance = @import("maintenance.zig");
 const materialized_view = @import("materialized_view.zig");
+const merge_mod = @import("merge.zig");
 const temporary = @import("temporary.zig");
 const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
@@ -834,7 +835,8 @@ pub const OperatorChain = struct {
     scan: ?*ScanOp = null,
     index_scan: ?*IndexScanOp = null,
     gin_index_scan: ?*executor_mod.GinIndexScanOp = null,
-    filter: ?*FilterOp = null,
+    /// One for WHERE, and another for HAVING.
+    filters: std.ArrayListUnmanaged(*FilterOp) = .empty,
     project: ?*ProjectOp = null,
     subquery: ?*SubqueryOp = null,
     view: ?*view_plan.ViewOp = null,
@@ -989,7 +991,8 @@ pub const OperatorChain = struct {
         }
         self.bitmap_heap_scans.deinit(allocator);
         if (self.target_scan) |op| op.destroy();
-        if (self.filter) |f| allocator.destroy(f);
+        for (self.filters.items) |filter| allocator.destroy(filter);
+        self.filters.deinit(allocator);
         if (self.project) |p| allocator.destroy(p);
         if (self.subquery) |s| allocator.destroy(s);
         if (self.view) |op| allocator.destroy(op);
@@ -4857,10 +4860,13 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const filter = try self.allocator.create(FilterOp);
+        ops.filters.append(self.allocator, filter) catch |err| {
+            self.allocator.destroy(filter);
+            return err;
+        };
         filter.* = .init(self.io, self.allocator, input, predicate);
         filter.catalog = &self.catalog;
         filter.is_never = self.isNever(predicate);
-        ops.filter = filter;
         const explanation = self.explanation orelse return filter.iterator();
         return explanation.filter(filter.iterator(), predicate);
     }
@@ -5430,7 +5436,7 @@ pub const Database = struct {
         input: RowIterator,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const project_op = self.allocator.create(ProjectOp) catch return EngineError.OutOfMemory;
+        const project_op = try self.operatorOver(ProjectOp, &.{input});
         project_op.* = ProjectOp.init(
             self.io,
             self.allocator,
@@ -5455,7 +5461,7 @@ pub const Database = struct {
         };
         const input = try self.buildIterator(limit.input, ops);
 
-        const limit_op = self.allocator.create(LimitOp) catch return EngineError.OutOfMemory;
+        const limit_op = try self.operatorOver(LimitOp, &.{input});
         limit_op.* = LimitOp.init(self.io, self.allocator, input, limit_count, offset_count);
         limit_op.with_ties = limit.with_ties;
         limit_op.order_by = limit.order_by;
@@ -5510,7 +5516,7 @@ pub const Database = struct {
         else
             null;
         const input = if (ordered) |own| own.rows else try self.buildIterator(sort.input, ops);
-        const sort_op = self.allocator.create(SortOp) catch return EngineError.OutOfMemory;
+        const sort_op = try self.operatorOver(SortOp, &.{input});
         sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
         sort_op.row_goal = row_goal;
         if (ordered) |own| sort_op.sorted_by = own.sorted_by;
@@ -5585,7 +5591,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildFirstRows(agg, ops) orelse
             try self.buildIterator(agg.input, ops);
-        const agg_op = self.allocator.create(AggregateOp) catch return EngineError.OutOfMemory;
+        const agg_op = try self.operatorOver(AggregateOp, &.{input});
         agg_op.* = AggregateOp.init(self.io, self.allocator, input, agg.group_by, agg.aggregates);
         agg_op.catalog = &self.catalog;
         agg_op.group_names = agg.group_names;
@@ -5748,7 +5754,18 @@ pub const Database = struct {
         return self.joinRows(join, left, false, row_goal, ops);
     }
 
-    /// The join of rows of its left side, which are in an order that it has to keep or not.
+    /// An operator that is to read `inputs`. If there is no memory for it, nobody else closes them.
+    fn operatorOver(
+        self: *Database,
+        comptime Operator: type,
+        inputs: []const RowIterator,
+    ) Allocator.Error!*Operator {
+        errdefer for (inputs) |input| input.close();
+        return self.allocator.create(Operator);
+    }
+
+    /// The join of rows of its left side, which are in an order that it has to keep or not. It
+    /// closes them if it fails.
     fn joinRows(
         self: *Database,
         join: PlanNode.Join,
@@ -5758,8 +5775,9 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         if (join.is_lateral) {
-            const op = self.allocator.create(LateralJoinOp) catch return EngineError.OutOfMemory;
+            const op = try self.operatorOver(LateralJoinOp, &.{left});
             op.* = .{ .db = self, .join = join, .left = left, .ops = ops };
+            errdefer op.close();
             ops.lateral_join = op;
             const explanation = self.explanation orelse return op.iterator();
             const described = try explain_plan.lateral(explanation, op.iterator(), &op.join, ops);
@@ -5767,21 +5785,25 @@ pub const Database = struct {
             return described.rows;
         }
 
-        const below = try self.childChain(ops);
-        if (index_join.keepsHint(&join, .right)) below.hint = ops.hint;
-        const right = try self.buildIterator(join.right, below);
-
+        const right = right: {
+            errdefer left.close();
+            const below = try self.childChain(ops);
+            if (index_join.keepsHint(&join, .right)) below.hint = ops.hint;
+            break :right try self.buildIterator(join.right, below);
+        };
         const condition = join.on_condition;
         if (join.algorithm == .merge) {
-            const op = self.allocator.create(MergeJoinOp) catch return EngineError.OutOfMemory;
+            const op = try self.operatorOver(MergeJoinOp, &.{ left, right });
             const join_type = join.join_type;
             op.* = MergeJoinOp.init(self.io, self.allocator, left, right, join_type, condition);
+            errdefer op.close();
             ops.merge_join = op;
             const explanation = self.explanation orelse return op.iterator();
             return explain_plan.join(explanation, op.iterator(), &join, true, null);
         }
-        const op = self.allocator.create(JoinOp) catch return EngineError.OutOfMemory;
+        const op = try self.operatorOver(JoinOp, &.{ left, right });
         op.* = JoinOp.init(self.io, self.allocator, left, right, join.join_type, condition);
+        errdefer op.close();
         op.is_hashed = true;
         op.has_order = has_order;
         if (condition) |expr| op.can_compute = try join_key.canCompute(self, expr);
@@ -5865,7 +5887,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const input = try self.buildIterator(d.input, ops);
-        const distinct_op = self.allocator.create(DistinctOp) catch return EngineError.OutOfMemory;
+        const distinct_op = try self.operatorOver(DistinctOp, &.{input});
         distinct_op.* = DistinctOp.init(self.io, self.allocator, input, d.on_exprs);
         distinct_op.catalog = &self.catalog;
         ops.distinct = distinct_op;
@@ -5878,7 +5900,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const input = try self.buildIterator(w.input, ops);
-        const window_op = self.allocator.create(WindowOp) catch return EngineError.OutOfMemory;
+        const window_op = try self.operatorOver(WindowOp, &.{input});
         window_op.* = WindowOp.init(self.io, self.allocator, input, w.funcs, w.names);
         window_op.catalog = &self.catalog;
         ops.window = window_op;
@@ -5891,8 +5913,11 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const left = try self.buildIterator(set_op.left, try self.childChain(ops));
-        const right = try self.buildIterator(set_op.right, try self.childChain(ops));
-        const set_op_op = self.allocator.create(SetOpOp) catch return EngineError.OutOfMemory;
+        const right = right: {
+            errdefer left.close();
+            break :right try self.buildIterator(set_op.right, try self.childChain(ops));
+        };
+        const set_op_op = try self.operatorOver(SetOpOp, &.{ left, right });
         set_op_op.* = SetOpOp.init(self.allocator, left, right, set_op.op);
         set_op_op.types = set_op.types;
         ops.set_op = set_op_op;
@@ -9192,8 +9217,9 @@ pub const Database = struct {
                 try temporary.checkOnCommit(self, &ct);
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
+                const is_there = try constraint_mod.isRelation(self, ct.name);
                 try self.createTable(arena.?, &ct);
-                try stored_time.settleTable(self, arena.?, ct.name);
+                if (!is_there) try stored_time.settleTable(self, arena.?, ct.name);
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
@@ -9289,7 +9315,10 @@ pub const Database = struct {
             => {
                 return routine.execute(self, arena.?, &stmt);
             },
-            .call => |*call| return routine.call(self, arena.?.allocator(), call),
+            .call => {
+                const typed = try self.typedStatement(arena.?, stmt);
+                return routine.call(self, arena.?.allocator(), &typed.call);
+            },
             .do_block => |text| {
                 try plpgsql.runBlock(self, text);
                 return .{ .message = "DO" };
@@ -9610,6 +9639,8 @@ pub const Database = struct {
         shown: typing.Shown,
     ) EngineError!LogicalPlan {
         self.catalog.effects = .{};
+        // PostgreSQL says this before it looks at the names in the statement.
+        if (stmt == .merge) try merge_mod.checkTarget(self, stmt.merge.target);
         const needs_types = try self.checkedStatement(stmt, parameters);
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters, shown);
         var plan = try self.plainPlan(arena, typed);

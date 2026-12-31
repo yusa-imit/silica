@@ -48,7 +48,8 @@ CREATE TABLE table_name (
   subquery or aggregate. NULL is no violation. A column can have several.
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
   without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
-- `GENERATED ALWAYS AS (expression) STORED` — Computed from the columns that are not generated
+- `GENERATED ALWAYS AS (expression) [STORED | VIRTUAL]` — Computed from the columns that are not generated. The rows
+  keep the value of a `VIRTUAL` column too, so it takes as much room as a `STORED` one, and `.dump` writes `STORED`
 - `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]` — Numbered, see "Columns That Number the Rows"
 - `REFERENCES table [(column)] [MATCH FULL | MATCH SIMPLE] [ON DELETE action] [ON UPDATE action]` — The value has to
   be in this column of a row of the other table, see "Foreign keys"

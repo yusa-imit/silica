@@ -4,6 +4,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const answer_test = @import("answer_test.zig");
+const cast = @import("cast.zig");
 const Session = answer_test.Session;
 const cursor = @import("cursor.zig");
 
@@ -207,6 +208,29 @@ test "a statement that fails leaves no cursor behind" {
     try session.run("ROLLBACK");
     try session.run("DO $$ BEGIN EXECUTE 'DECLARE c CURSOR FOR SELECT id FROM t'; END $$");
     try testing.expectEqual(0, cursors.list.items.len);
+}
+
+test "a cursor has the values of its parameters after the client has closed the statement" {
+    var session: Session = try .init(&.{});
+    defer session.deinit();
+    try session.run("BEGIN");
+    {
+        const sql = "DECLARE c CURSOR FOR " ++
+            "SELECT i, $1::text, $2::int[] FROM generate_series(1, 2) i";
+        const types = [_]cast.Target{
+            .{ .column_type = .text },
+            .{ .column_type = .array, .modifier = .{ .element = .integer } },
+        };
+        var statement = try session.db.prepareFor(testing.allocator, sql, &types);
+        defer statement.close();
+        try statement.bind(0, .{ .text = "a text that is long enough" });
+        try statement.bind(1, .{ .array = &.{ .{ .integer = 7 }, .null_value } });
+        var result = try statement.execute();
+        result.close(testing.allocator);
+    }
+    try session.expect("FETCH c", "1|a text that is long enough|{7,NULL}");
+    try session.expect("FETCH c", "2|a text that is long enough|{7,NULL}");
+    try session.run("COMMIT");
 }
 
 comptime {

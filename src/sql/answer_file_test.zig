@@ -58,11 +58,12 @@ fn writeAnswer(session: *Session, sql: []const u8, output: *std.Io.Writer) !void
         try writeLines(text, output);
     } else {} else |err| {
         const failure = db.failure(err);
-        const text = try std.fmt.allocPrint(
-            allocator,
-            "ERROR {s}: {s}",
-            .{ failure.sqlstate, failure.message },
-        );
+        // Silica also says what it has expected there.
+        const is_syntax = std.mem.startsWith(u8, failure.message, "syntax error at ");
+        const end = if (is_syntax) std.mem.findLast(u8, failure.message, ": expected ") else null;
+        const message = failure.message[0 .. end orelse failure.message.len];
+        const text =
+            try std.fmt.allocPrint(allocator, "ERROR {s}: {s}", .{ failure.sqlstate, message });
         defer allocator.free(text);
         try writeLines(text, output);
     }
@@ -946,4 +947,12 @@ test "VARIADIC for a function of silica, format, and string_agg of a BYTEA" {
 
 test "FOREACH over rows with several variables, and REINDEX SCHEMA" {
     try expectAnswers("foreach");
+}
+
+test "statements that ended the process or kept memory" {
+    try expectAnswers("wrong_statement");
+}
+
+test "statements that are no SQL" {
+    try expectAnswers("syntax_error");
 }

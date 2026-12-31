@@ -230,10 +230,14 @@ test "the ways to write a cast are one expression" {
 test "a text without an end is a mistake" {
     var session = try Session.init(&.{});
     defer session.deinit();
-    for ([_][]const u8{ "SELECT E'abc\\'", "SELECT $$abc", "SELECT $a$abc$b$" }) |sql| {
+    for ([_][2][]const u8{
+        .{ "SELECT E'abc\\'", "unterminated quoted string at or near \"E'abc\\'\"" },
+        .{ "SELECT $$abc", "unterminated dollar-quoted string at or near \"$$abc\"" },
+        .{ "SELECT $a$abc$b$", "unterminated dollar-quoted string at or near \"$a$abc$b$\"" },
+    }) |case| {
+        const sql, const message = case;
         const failure = try session.failureOf(sql);
-        const mistake = "quoted string without an end";
-        try std.testing.expectStringStartsWith(failure.message, mistake);
+        try std.testing.expectEqualStrings(message, failure.message);
     }
 }
 

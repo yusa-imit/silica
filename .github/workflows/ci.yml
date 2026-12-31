@@ -88,6 +88,10 @@ jobs:
       - name: Run files of sqllogictest
         run: timeout 600 zig build test-sqllogictest -Doptimize=ReleaseSafe
 
+      # Seeds that no run had before. The output says how to have a failure again.
+      - name: Run statements that are made by chance
+        run: timeout 900 zig build test-fuzz -Doptimize=ReleaseSafe -- --seeds 3000 --first ${{ github.run_number }}0000
+
   three-servers:
     name: Three Servers
     runs-on: ubuntu-latest

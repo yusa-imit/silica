@@ -72,9 +72,14 @@ test "a syntax error has its place" {
             "syntax error at or near \"t\": expected ';' or the end of the statement",
             "t",
         },
-        .{ "SELECT 'abc", "42601", "quoted string without an end at or near \"'abc\"", "'abc" },
-        .{ "SELECT \"abc", "42601", "quoted name without an end at or near \"\"abc\"", "\"abc" },
-        .{ "SELECT 1 /* abc", "42601", "comment without an end at or near \"/* abc\"", "/* abc" },
+        .{ "SELECT 'abc", "42601", "unterminated quoted string at or near \"'abc\"", "'abc" },
+        .{
+            "SELECT \"abc",
+            "42601",
+            "unterminated quoted identifier at or near \"\"abc\"",
+            "\"abc",
+        },
+        .{ "SELECT 1 /* abc", "42601", "unterminated /* comment at or near \"/* abc\"", "/* abc" },
         .{ "", "42601", "there is no statement", null },
         .{
             "CREATE TEMP TYPE x AS ENUM ('a')",
@@ -694,4 +699,22 @@ test "the place is shown below its line" {
         digits ++ "x" ++ digits,
         100,
     );
+}
+
+test "statements that ended the process and have another message in PostgreSQL" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    for ([_][]const u8{
+        "SELECT id FROM t WHERE name IN ()",
+        "SELECT name NOT IN () FROM t",
+        "DELETE FROM t WHERE id IN ()",
+    }) |sql| try session.expectError(error.ParseError, sql);
+    try session.expect("SELECT count(*) FROM t", "2");
+
+    try session.run("CREATE EXTENSION hstore");
+    const sum = try session.failureOf("SELECT sum('a=>1'::hstore)");
+    try std.testing.expectEqualStrings("function sum(hstore) does not exist", sum.message);
+    try session.run("CREATE TYPE pair AS (a INTEGER, b TEXT)");
+    const vector = try session.failureOf("SELECT * FROM oidvectorout(ARRAY[ROW(1, 'a')::pair])");
+    try std.testing.expectEqualStrings("42883", vector.sqlstate);
 }

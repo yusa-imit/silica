@@ -1187,6 +1187,7 @@ const Shared = struct {
             const call = try self.arena.create(Expr);
             call.* = copy.*;
             call.function_call.args = try self.arena.dupe(*const Expr, &both);
+            call.function_call.written = call.function_call.name; // It is not what is written.
             return call;
         }
         if (self.subscripts.contains(from)) return self.fromOne(copy);
@@ -3655,7 +3656,8 @@ const Typing = struct {
                 const functions = self.source.catalog;
                 const is_open = call.overload == .open;
                 const types = if (is_open) try self.typesOf(call.args, scope) else &.{};
-                const function = try self.functionFor(expr, &.of(expr), types) orelse return null;
+                const own = rewrite.bare(expr); // Without parentheses around the call.
+                const function = try self.functionFor(own, &.of(own), types) orelse return null;
                 if (!function.givesRows()) return null;
                 return function_rows.columnsOf(functions, arena, function) catch |err|
                     if (err == error.OutOfMemory) error.OutOfMemory else null;

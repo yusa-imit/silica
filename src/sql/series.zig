@@ -49,7 +49,7 @@ pub const Series = struct {
             };
         }
         const is_time = isMoment(start) or isMoment(stop);
-        if (zone_name != null and !is_time) return error.TypeError;
+        if (zone_name) |name| if (!is_time or name != .text) return error.TypeError;
         const type_of_values = if (zone_name != null)
             .timestamptz
         else if (is_time)

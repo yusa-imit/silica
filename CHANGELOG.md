@@ -473,8 +473,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have a value in them. `CREATE EXTENSION btree_gist`.
 - **`EXCLUDE USING gist (room WITH =, during WITH &&)`**: no room has two bookings at a time. With `WHERE`, `DEFERRABLE`
   and `ON CONFLICT DO NOTHING`.
+- **`GENERATED ALWAYS AS (...) VIRTUAL`** of PostgreSQL 18, also with neither `STORED` nor `VIRTUAL`. The rows keep the
+  value, as for `STORED`.
 
 ### Fixed
+- **More than twenty kinds of statements ended the server**, for all of its clients. Any client could send one, most of
+  them are mistakes, and the others are rare:
+  - `WHERE id IN ()`, which is a syntax error now, as in PostgreSQL.
+  - `UPDATE v SET ... FROM t`, `DELETE FROM v USING t` and `MERGE INTO v` for a view of several
+    tables or with a GROUP BY.
+  - `WHERE ctid IS NULL`, and `count(*) OVER w` with an aggregate in `WINDOW w AS (ORDER BY sum(p))`.
+  - A partition for the empty text, `FOR VALUES IN ('')`, and a hash partition with a MODULUS beyond INTEGER.
+  - A view, a type or a sequence with the name of an index, then a look at the catalog, as `\d` does, and
+    `CREATE OR REPLACE VIEW` that gives a column the type of a row.
+  - `CALL p(ARRAY[ARRAY[1, 2], '{3,4}'])`, `(f(a)).*` and `(f(a))` of a function with overloads, and `row_number()`
+    beside an aggregate of the user with that name.
+  - Wrong arguments: `pg_typeof(a, b)`, `sum(hstore)`, `jsonb_path_query(document, now())`,
+    `generate_series(start, stop, step, 3)`, and `to_date` and `to_timestamp` with a text of blanks alone.
+- **A cursor that a driver declared with parameters**, `DECLARE c CURSOR FOR SELECT ... WHERE name = $1`, read their
+  values from memory that was free already. Its rows could be wrong ones, or the server ended.
+- **Queries that kept memory until the server ended**: 72 bytes for each one with WHERE and HAVING, and the left side of
+  a join or a UNION whose right side failed before its first row.
+- `SELECT id, FROM users` is a syntax error. It said that there was no column `id`.
 - **A group of servers refused a transaction that had changed more than about 15 MB**, such as an `ALTER TABLE` or a
   `COPY` of a larger table, with SQLSTATE 54000. Now what it has changed goes to the other servers in parts. A server
   of an older version ends when it gets such a part, so give all servers of a group the new version first.

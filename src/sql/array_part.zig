@@ -329,6 +329,7 @@ pub fn listOfArrays(gpa: Allocator, elements: []Value) Error!Value {
     var first: ?[]const Value = null;
     var has_empty = false;
     for (elements) |element| {
+        if (element != .null_value and element != .array) return error.TypeError;
         if (element == .null_value or element.array.len == 0) {
             has_empty = true;
             continue;

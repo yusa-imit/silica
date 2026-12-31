@@ -295,6 +295,7 @@ pub fn findPlaces(gpa: Allocator, condition: *Condition) EngineError!?[]const Ro
     var keys: std.ArrayList(u64) = .empty;
     const arena = condition.arena.allocator();
     for (values) |value| {
+        if (value == .null_value) continue; // Each row has a place.
         const place = hidden_column.Place.ofNumber(value.integer) orelse continue;
         try keys.append(arena, place.key() orelse continue);
     }

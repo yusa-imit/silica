@@ -60,6 +60,18 @@ test "a new type of a column that has statistics, and rows from before a column 
     try session.expect("SELECT count(*) FROM t WHERE a > 100 AND late IS NULL", "100");
 }
 
+test "a VIRTUAL column is computed as a STORED one" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, " ++
+            "c INTEGER GENERATED ALWAYS AS (a + 1))",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t ADD d TEXT GENERATED ALWAYS AS (a::text || '!') VIRTUAL NOT NULL",
+        "UPDATE t SET a = 5 WHERE b = 4",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY a", "1|2|2|1!;5|10|6|5!");
+}
+
 test "what an error about a new type suggests" {
     var session: Session = try .init(&.{
         "CREATE TABLE t (a TEXT, b INTEGER GENERATED ALWAYS AS (length(a)) STORED)",

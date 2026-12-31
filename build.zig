@@ -259,6 +259,8 @@ pub fn build(b: *std.Build) void {
     const clients_test_step = b.step("test-clients", "Use the server through libpq and psql");
     clients_test_step.dependOn(&run_clients.step);
 
+    addFuzz(b, mod, engine_rss);
+
     // Three servers of a group, which are killed, frozen, cut off and without power.
     const group_failures = b.addExecutable(.{
         .name = "group-failures",
@@ -456,5 +458,24 @@ fn addSimulation(b: *std.Build, silica: *std.Build.Module, examples_step: *std.B
     run.addPassthruArgs();
     run.stdio = .inherit;
     const step = b.step("simulate", "Cut the power of the shop in examples/shop, again and again");
+    step.dependOn(&run.step);
+}
+
+/// Statements that are made by chance of those of the answer files.
+fn addFuzz(b: *std.Build, silica: *std.Build.Module, max_rss: usize) void {
+    const run = b.addRunArtifact(b.addExecutable(.{
+        .max_rss = max_rss,
+        .name = "fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz/main.zig"),
+            .target = silica.resolved_target,
+            .optimize = silica.optimize,
+            .imports = &.{.{ .name = "silica", .module = silica }},
+        }),
+    }));
+    run.addDirectoryArg(b.path("src/sql/testdata"));
+    run.addPassthruArgs();
+    run.stdio = .inherit;
+    const step = b.step("test-fuzz", "Run statements that are made by chance");
     step.dependOn(&run.step);
 }
