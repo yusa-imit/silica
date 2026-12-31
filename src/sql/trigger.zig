@@ -660,7 +660,7 @@ pub const Late = struct {
             if (is_same) return &own.triggers;
         }
         self.loaded = null;
-        _ = self.arena.arena.reset(.retain_capacity);
+        self.arena.reset();
         const gpa = self.arena.allocator();
         const exists = db.catalog.tableExists(name) catch |err| return storageError(err);
         if (!exists) return null;

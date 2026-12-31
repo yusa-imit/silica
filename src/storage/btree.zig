@@ -554,7 +554,7 @@ pub const BTree = struct {
     /// Delete a key. Returns error.KeyNotFound if key does not exist.
     /// Performs leaf and internal node merging/redistribution on underflow.
     fn countChange(self: *BTree) void {
-        if (self.root_page_id == self.pages.schemaRoot()) self.pages.schema_change_count += 1;
+        if (self.root_page_id == self.pages.schemaRoot()) self.pages.countSchemaChange();
     }
 
     pub fn delete(self: *BTree, key: []const u8) anyerror!void {

@@ -49,7 +49,7 @@ pub const Checks = struct {
     pub fn forget(self: *Checks) void {
         if (self.known.size == 0) return;
         self.known = .empty;
-        _ = self.arena.arena.reset(.retain_capacity);
+        self.arena.reset();
     }
 
     /// In the order of their names, which decides about the error.

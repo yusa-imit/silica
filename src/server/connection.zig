@@ -1395,7 +1395,7 @@ pub const Connection = struct {
         if (is_same) return;
         // The footprint is that of the other columns now.
         basis.footprint.path_key +%= 1;
-        basis.footprint.commit = null;
+        basis.footprint.version = .unknown;
         return silica.named_statement.hasChanged(self.db);
     }
 

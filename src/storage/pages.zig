@@ -22,6 +22,7 @@ const strata = @import("strata");
 const buffer_pool_mod = @import("buffer_pool.zig");
 const page_mod = @import("page.zig");
 const quorum_mod = @import("quorum.zig");
+const SchemaClock = @import("schema_clock.zig").SchemaClock;
 
 const Allocator = std.mem.Allocator;
 const BufferPool = buffer_pool_mod.BufferPool;
@@ -81,6 +82,25 @@ pub const Lease = struct {
     users: u32,
     /// Whether no server had anything newer when it was taken.
     is_newest: bool = false,
+    /// By the clock of the schema. Null if a commit was on its way then that changes the schema.
+    schema_time: ?u64 = null,
+};
+
+/// Names what the definitions of the tables are now. What was read of them with one version holds
+/// as long as the version is the same.
+pub const SchemaVersion = union(enum) {
+    /// By the clock that all sessions share.
+    time: u64,
+    /// This commit has it.
+    commit: u64,
+    /// So often has a transaction changed it.
+    change: struct { transaction: u64, count: u64 },
+    /// Nobody can tell.
+    unknown,
+
+    pub fn isSame(a: SchemaVersion, b: SchemaVersion) bool {
+        return a != .unknown and std.meta.eql(a, b);
+    }
 };
 
 pub const Pages = struct {
@@ -108,6 +128,13 @@ pub const Pages = struct {
     transaction_count: u64 = 0,
     /// Grows whenever the catalog changes within a transaction, also when a change is taken back.
     schema_change_count: u64 = 0,
+    /// The same without the numbers that sequences give, which stand in the catalog too.
+    definition_change_count: u64 = 0,
+    /// Set if other sessions can have the same database.
+    schema_clock: ?*SchemaClock = null,
+    /// Valid while `is_writing`: what `definition_change_count` was when the transaction began, and
+    /// what the clock said.
+    began_with: struct { count: u64, time: ?u64 } = .{ .count = 0, .time = null },
     /// Pages that were not there or could not be read or changed. Whoever runs a statement finds
     /// out here that somebody has ignored such an error.
     failure_count: u64 = 0,
@@ -263,7 +290,8 @@ pub const Pages = struct {
     pub fn newestLease(self: *Pages) !*Lease {
         assert(!self.is_writing);
         try self.awaitNewest();
-        return self.keep(try self.backing.store.begin_read(self.io));
+        const time = self.schemaTime();
+        return self.keep(try self.backing.store.begin_read(self.io), time);
     }
 
     /// The commit that a transaction would build on now, once it is durable, or counts for the
@@ -272,18 +300,41 @@ pub const Pages = struct {
     pub fn leaseToBuildOn(self: *Pages) !*Lease {
         assert(!self.is_writing);
         try self.awaitNewest();
+        const time = self.schemaTime();
         const snapshot = self.backing.store.begin_read_last(self.io) catch |err| {
             // As in `awaitBase`.
             return if (self.quorum != null and err == error.Failed) error.NotLeader else err;
         };
-        return self.keep(snapshot);
+        return self.keep(snapshot, time);
     }
 
-    /// Owns the snapshot, also after an error.
-    fn keep(self: *Pages, snapshot: strata.store.Snapshot) !*Lease {
+    /// Owns the snapshot, also after an error. `time` is `schemaTime` before it was taken.
+    fn keep(self: *Pages, snapshot: strata.store.Snapshot, time: ?u64) !*Lease {
         const lease = try self.newLease(snapshot);
         lease.is_newest = self.quorum == null or self.expects_newest;
+        if (time != null and time == self.schemaTime()) lease.schema_time = time;
         return lease;
+    }
+
+    fn schemaTime(self: *const Pages) ?u64 {
+        return if (self.schema_clock) |clock| clock.now() else null;
+    }
+
+    pub fn schemaVersion(self: *const Pages) SchemaVersion {
+        switch (self.source) {
+            .lease => |lease| {
+                if (lease.schema_time) |time| return .{ .time = time };
+                return .{ .commit = lease.snapshot.lsn };
+            },
+            .idle, .transaction => {
+                if (!self.readsTransaction()) return .unknown;
+                const count = self.definition_change_count;
+                const has_changed = count != self.began_with.count;
+                if (!has_changed) if (self.began_with.time) |time| return .{ .time = time };
+                return .{ .change = .{ .transaction = self.transaction_count, .count = count } };
+            },
+            .past => return .unknown,
+        }
     }
 
     /// Whether what is read now was the newest when the statement began. Its rows can come long
@@ -409,6 +460,8 @@ pub const Pages = struct {
         self.is_writing = true;
         self.has_durable_base = false;
         self.transaction_count += 1;
+        // Nobody else can begin to commit now. If one is on its way, this builds on it.
+        self.began_with = .{ .count = self.definition_change_count, .time = self.schemaTime() };
     }
 
     /// Whoever writes begins on top of the last commit, though that may be on its way to the disk
@@ -437,6 +490,10 @@ pub const Pages = struct {
     /// them is left, and there is no transaction.
     pub fn commit(self: *Pages) !void {
         assert(self.is_writing);
+        const has_changed = self.definition_change_count != self.began_with.count;
+        const clock = if (has_changed) self.schema_clock else null;
+        if (clock) |own| own.begin();
+        defer if (clock) |own| own.end();
         if (self.quorum) |quorum| {
             self.is_writing = false;
             const outcome = try quorum.commit(&self.transaction, self.quorum_token);
@@ -468,8 +525,13 @@ pub const Pages = struct {
     /// error only `rollback` is left.
     pub fn rollbackTo(self: *Pages, number: u32) !void {
         assert(self.is_writing);
-        self.schema_change_count += 1;
+        self.countSchemaChange();
         try self.transaction.savepoint_rollback(self.io, number);
+    }
+
+    pub fn countSchemaChange(self: *Pages) void {
+        self.schema_change_count += 1;
+        self.definition_change_count += 1;
     }
 
     /// Forgets the savepoint and later ones. The changes stay.

@@ -132,6 +132,9 @@ const interrupt = @import("interrupt.zig");
 const index_build = @import("index_build.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
+const table_cache = @import("table_cache.zig");
+const HeldTable = table_cache.HeldTable;
+const TableCache = table_cache.TableCache;
 const value_key = @import("value_key.zig");
 const change_mod = @import("change.zig");
 const cursor_mod = @import("cursor.zig");
@@ -163,6 +166,7 @@ const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
 const pages_mod = @import("../storage/pages.zig");
 const Pages = pages_mod.Pages;
+const SchemaVersion = pages_mod.SchemaVersion;
 const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
@@ -1527,6 +1531,7 @@ pub const Database = struct {
     has_too_many_views: bool = false,
     /// What the last statement that asked for it has found in the catalog.
     system_snapshot: ?*Snapshot = null,
+    table_cache: TableCache = .{},
     index_rules: index_rule.Rules,
     partition_routes: partition_route.Routes,
     domain_checks: domain_type.Checks,
@@ -1551,9 +1556,9 @@ pub const Database = struct {
     statement_began_at: Io.Timestamp = .zero,
     /// The COPY that the statements belong to that run for it.
     copied_text: ?[]const u8 = null,
-    /// Whether the database had `pg_stat_statements` at the last look, and which commit that was.
+    /// Whether the database had `pg_stat_statements` at the last look, and with which schema.
     is_counting: bool = false,
-    counting_commit: ?u64 = null,
+    counting_version: SchemaVersion = .unknown,
     /// Of `execDescribed`, while it runs.
     described_rows: ?*DescribedRows = null,
     /// See `failure`.
@@ -1652,6 +1657,7 @@ pub const Database = struct {
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
         pages.quorum = storage.quorum;
+        pages.schema_clock = &storage.schema_clock;
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
         try showStorage(&config, storage);
@@ -1744,6 +1750,7 @@ pub const Database = struct {
         temporary.leave(self);
         self.allocator.free(self.catalog.temporary.name);
         if (self.system_snapshot) |snapshot| snapshot.release();
+        self.table_cache.deinit(self.allocator);
         self.index_rules.deinit();
         self.partition_routes.deinit();
         self.functions.deinit(self.allocator);
@@ -1971,7 +1978,7 @@ pub const Database = struct {
         defer self.catalog.footprint = null;
         const description = try self.describeText(arena, sql, given);
         footprint.path_key = self.pathKey();
-        footprint.commit = self.commitRead();
+        footprint.version = self.pages.schemaVersion();
         return description;
     }
 
@@ -2016,24 +2023,16 @@ pub const Database = struct {
         try self.startStatement(&scope, .read);
         try self.usePath();
         if (footprint.path_key != self.pathKey()) return false;
-        const commit = self.commitRead();
-        if (commit != null and commit == footprint.commit) return true;
+        const version = self.pages.schemaVersion();
+        if (version.isSame(footprint.version)) return true;
         const is_same = self.catalog.isSame(footprint) catch |err| return catalogError(err);
-        if (is_same) footprint.commit = commit;
+        if (is_same) footprint.version = version;
         return is_same;
     }
 
     /// Another one if a name can stand for something else.
     fn pathKey(self: *const Database) u64 {
         return self.catalog.path.key +% @intFromBool(self.catalog.temporary.mark != null);
-    }
-
-    /// The commit whose pages the statement reads. Null if it has changed some of them itself.
-    fn commitRead(self: *const Database) ?u64 {
-        return switch (self.pages.source) {
-            .lease => |lease| lease.snapshot.lsn,
-            .idle, .transaction, .past => null,
-        };
     }
 
     /// What the rows are of a statement that has changed something, see `execDescribed`.
@@ -3364,10 +3363,10 @@ pub const Database = struct {
 
     /// Finds out whether the database has the extension. The statement still has its pages.
     fn noteCounting(self: *Database) void {
-        const commit = self.commitRead();
-        if (commit != null and commit == self.counting_commit) return;
+        const version = self.pages.schemaVersion();
+        if (version.isSame(self.counting_version)) return;
         self.is_counting = self.catalog.hasEntry(.extension, statistics_function.name) catch return;
-        self.counting_commit = commit;
+        self.counting_version = version;
     }
 
     fn countResult(self: *Database, text: []const u8, result: *const QueryResult) void {
@@ -3899,7 +3898,7 @@ pub const Database = struct {
         around: *const OperatorChain,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        var planner = Planner.init(arena, self.schemaProvider());
+        var planner = Planner.init(arena, self.schemaFor(arena));
         planner.common = around.common;
         var plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
@@ -4173,13 +4172,12 @@ pub const Database = struct {
         }
 
         // Check if the name refers to a table
-        if (self.catalog.getTable(scan.table)) |_table_info| {
-            var table_info = _table_info;
+        if (self.holdTable(scan.table)) |held| {
+            defer held.release();
             if (!transition_mod.isOne(scan.table)) {
-                return self.buildTableScan(scan, ops, &table_info);
+                return self.buildTableScan(scan, ops, &held.table);
             }
-            defer table_info.deinit(self.allocator);
-            return self.buildTransitionScan(scan, ops, &table_info);
+            return self.buildTransitionScan(scan, ops, &held.table);
         } else |_| {
             assert(!scan.is_view);
             return self.buildSystemScan(scan, ops);
@@ -4708,9 +4706,8 @@ pub const Database = struct {
         self: *Database,
         scan: PlanNode.Scan,
         ops: *OperatorChain,
-        table_info: *catalog_mod.TableInfo,
+        table_info: *const TableInfo,
     ) EngineError!RowIterator {
-        defer table_info.deinit(self.allocator);
         try materialized_view.checkFilled(self, table_info);
         try materialized_view.checkLock(self, table_info, &scan, ops.locking_clauses);
 
@@ -4909,8 +4906,9 @@ pub const Database = struct {
         predicate: ?*const ast_mod.Expr,
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
-        const table = self.catalog.getTable(scan.table) catch return null;
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return null;
+        defer held.release();
+        const table = held.table;
         if (table.is_filled == false) return null;
         if (table.indexes.len == 0 and !scan.shows_hidden) return null;
         var arena: AstArena = .init(self.allocator);
@@ -5023,8 +5021,9 @@ pub const Database = struct {
                 .{ .item_count = items.len, .whole_max = std.math.maxInt(usize) };
             return .{ .rows = try self.insideOuterRow(rows, ops), .sorted_by = order };
         }
-        const table = self.catalog.getTable(scan.table) catch return null;
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return null;
+        defer held.release();
+        const table = held.table;
         if (table.indexes.len == 0 or table.is_filled == false) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
@@ -5115,8 +5114,9 @@ pub const Database = struct {
         if (scan.is_partitioned) {
             return partition_scan.guessScannedCount(self, scan, predicate, ops);
         }
-        const table = self.catalog.getTable(scan.table) catch return std.math.inf(f64);
-        defer table.deinit(self.allocator);
+        const held = self.holdTable(scan.table) catch return std.math.inf(f64);
+        defer held.release();
+        const table = held.table;
         const count = try self.guessRowCount(&table);
         const has_policies = try self.hasPolicies(scan);
         const is_all = predicate == null and ops.hint == null and !has_policies;
@@ -8112,6 +8112,11 @@ pub const Database = struct {
         return .{ .message = "OK" };
     }
 
+    /// The table with this name for whoever only looks at it. The caller has to `release` it.
+    pub fn holdTable(self: *Database, name: []const u8) !*HeldTable {
+        return self.table_cache.hold(&self.catalog, name);
+    }
+
     /// The table with this name. The caller calls `deinit`.
     pub fn openTable(self: *Database, name: []const u8) EngineError!TableInfo {
         return self.catalog.getTable(name) catch |err| return switch (err) {
@@ -8240,7 +8245,7 @@ pub const Database = struct {
         query: *const ast_mod.SelectStmt,
         common: ?*const CommonTable,
     ) ![]const planner_mod.ColumnRef {
-        var planner: Planner = .init(arena, self.schemaProvider());
+        var planner: Planner = .init(arena, self.schemaFor(arena));
         planner.common = common;
         return select_plan.columnsOfFrom(&planner, query);
     }
@@ -8253,7 +8258,7 @@ pub const Database = struct {
     ) !*query_once.Plan {
         const plan: *query_once.Plan = try .create(self.allocator, self.catalog.table_version);
         errdefer plan.release();
-        var planner: Planner = .init(&plan.arena, self.schemaProvider());
+        var planner: Planner = .init(&plan.arena, self.schemaFor(&plan.arena));
         planner.common = common;
         var logical = try planner.plan(.{ .select = query });
         try view_plan.expand(self, &plan.arena, &logical);
@@ -8900,7 +8905,7 @@ pub const Database = struct {
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit(); // It has the tables that the analyzer looks up.
         const settled = try typing.withTables(&arena, self.typeSource(), stmt, parameters);
-        var analyzer = Analyzer.init(arena.allocator(), self.schemaProvider());
+        var analyzer = Analyzer.init(arena.allocator(), self.schemaFor(&arena));
         defer analyzer.deinit();
         analyzer.analyze(settled);
         try self.checkAnalysis(&analyzer, .{ .stmt = settled });
@@ -9717,7 +9722,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!LogicalPlan {
-        var planner = Planner.init(arena, self.schemaProvider());
+        var planner = Planner.init(arena, self.schemaFor(arena));
         return planner.plan(stmt) catch |err| self.planError(&planner, err);
     }
 
@@ -10210,6 +10215,13 @@ pub const Database = struct {
         };
     }
 
+    /// The tables that `arena` gets are those that the session has read already, not copies.
+    fn schemaFor(self: *Database, arena: *AstArena) SchemaProvider {
+        var provider = self.schemaProvider();
+        provider.borrower = arena;
+        return provider;
+    }
+
     /// An error of the disk is not one of the name. It comes back when the function is called.
     fn catalogFindFunction(self: *Database, name: []const u8, count: usize) SchemaProvider.Found {
         // A call that cannot read the catalog says so.
@@ -10247,9 +10259,9 @@ pub const Database = struct {
     }
 
     fn catalogGetColumnType(self: *Database, table: []const u8, column: []const u8) ?cast.Target {
-        const info = self.catalog.getTable(table) catch return null;
-        defer info.deinit(self.allocator);
-        for (info.columns) |*each| {
+        const held = self.holdTable(table) catch return null;
+        defer held.release();
+        for (held.table.columns) |*each| {
             if (std.mem.eql(u8, each.name, column)) return .ofColumn(each);
         }
         return null;
@@ -10265,20 +10277,42 @@ pub const Database = struct {
         return if (relation.hasNoRows(kind)) .no_rows else .nothing;
     }
 
-    /// A plan has the names of the columns, so its arena owns the result.
-    fn catalogGetTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
+    /// A plan has the names of the columns, so its arena owns or borrows the result.
+    fn catalogGetTable(
+        self: *Database,
+        borrower: ?*AstArena,
+        arena: Allocator,
+        name: []const u8,
+    ) ?TableInfo {
         if (transition_mod.tableOf(&self.catalog, name)) |changed| {
-            const table = self.catalogGetTable(arena, changed) orelse return null;
+            const table = self.catalogGetTable(borrower, arena, changed) orelse return null;
             const own = arena.dupe(u8, name) catch return null;
             return .{ .name = own, .columns = table.columns, .constraints = &.{} };
+        }
+        const known = if (borrower == null) null else self.table_cache.holdKnown(
+            &self.catalog,
+            name,
+        ) catch |err| return if (err == error.TableNotFound)
+            self.describeNoTable(arena, name)
+        else
+            null;
+        if (known) |held| {
+            borrower.?.borrow(HeldTable, held) catch {
+                held.release();
+                return null;
+            };
+            return held.table;
         }
         const value = self.catalog.tree.get(self.allocator, name) catch return null;
         if (value) |v| {
             defer self.allocator.free(v);
             return table_record.read(arena, name, v) catch null;
         }
+        return self.describeNoTable(arena, name);
+    }
 
-        // Not a real table — check if it's a view
+    /// The columns of a view, or of a table that shows what the catalog has.
+    fn describeNoTable(self: *Database, arena: Allocator, name: []const u8) ?TableInfo {
         return self.resolveViewAsTable(arena, name) orelse system_catalog.tableInfo(name);
     }
 
@@ -10313,7 +10347,7 @@ pub const Database = struct {
         };
 
         // Plan the view's SELECT to extract column types
-        const provider = self.schemaProvider();
+        const provider = self.schemaFor(&view_arena);
         var plnr = Planner.init(&view_arena, provider);
         const planned = plnr.plan(.{ .select = view_select }) catch return null;
 

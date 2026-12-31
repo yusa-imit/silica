@@ -778,6 +778,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Conditions are decided faster for tables that a query reads whole.** Each row had silica look for the place of each
   column and compute each constant again. Now both is done once for the query, and columns that it does not name cost
   nothing.
+- **A statement reads the definition of a table once, and the next statement does not read it again** until something
+  changes it. A subquery that runs for each row of another table read it for each of them.
 - **Connections that commit at the same time share one sync of the disk.** A commit lets the next session begin its
   transaction once it is in the log, and waits for the disk after that. 8 connections with one INSERT for each commit
   get 9,200 per second instead of 2,600 on a machine with 4 cores, and 32 get 9,600 instead of 2,700. As before, no

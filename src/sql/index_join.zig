@@ -381,8 +381,9 @@ fn hasIndexOf(
             const scan = Database.joinableScan(node) orelse return false;
             const column = inner.column_ref;
             if (!std.mem.eql(u8, column.prefix orelse return false, scan.name())) return false;
-            const table = db.catalog.getTable(scan.table) catch return false;
-            defer table.deinit(db.allocator);
+            const held = db.holdTable(scan.table) catch return false;
+            defer held.release();
+            const table = &held.table;
             const place = table.columnIndex(column.name) orelse return false;
             for (table.indexes) |*index| {
                 if (index.state != .valid or !index.hasRowEntries()) continue;
