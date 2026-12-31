@@ -980,3 +980,7 @@ test "a type of a single byte beside texts" {
 test "trigger functions that nobody has to write" {
     try expectAnswers("ready_trigger");
 }
+
+test "conditions with something in common on all sides of an OR" {
+    try expectAnswers("or_common");
+}
