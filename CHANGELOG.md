@@ -496,6 +496,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **A power cut while a new database was made** could leave a file that no start opened any more, until somebody deleted
+  it. Nothing that was committed was lost. A new database now gets its name when it is complete; until then, the file is
+  called `NAME-new`.
 - **`bind` changed the rows of a result that was still open.** With the library, a new text for a parameter of a
   prepared statement was in use at once for the rows that the last `execute` had yet to give.
 - `pg_stat_statements` counted a BEGIN and a COMMIT for each message of a driver, though the client had sent none.

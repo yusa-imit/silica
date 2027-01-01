@@ -443,15 +443,39 @@ const registry_allocator = std.heap.smp_allocator;
 
 /// The one name that the file has for all who use it. The log is next to it: opened through a
 /// symbolic link, or after the working directory has changed, a database has to find the same one.
-/// Creates an empty file if there is none. The caller frees the name.
+/// The caller frees the name.
 pub fn realPath(io: Io, gpa: Allocator, path: []const u8) ![]const u8 {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
-    file.close(io);
+    const cwd = Io.Dir.cwd();
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const length = Io.Dir.cwd().realPathFile(io, path, &buffer) catch |err| {
-        // Not every system can tell. The name is good as long as nobody uses another one.
-        log.debug("no real path for {s}: {t}", .{ path, err });
-        return gpa.dupe(u8, path);
-    };
+    if (try isMissing(io, path)) {
+        const directory = std.fs.path.dirname(path) orelse ".";
+        const length = cwd.realPathFile(io, directory, &buffer) catch |err|
+            return givenPath(gpa, path, err);
+        return std.fs.path.join(gpa, &.{ buffer[0..length], std.fs.path.basename(path) });
+    }
+    const length = cwd.realPathFile(io, path, &buffer) catch |err|
+        return givenPath(gpa, path, err);
     return gpa.dupe(u8, buffer[0..length]);
+}
+
+/// Not every system can tell the real path. The name is good as long as nobody uses another one.
+fn givenPath(gpa: Allocator, path: []const u8, err: anyerror) ![]const u8 {
+    if (err == error.FileNotFound) return error.FileNotFound;
+    log.debug("no real path for {s}: {t}", .{ path, err });
+    return gpa.dupe(u8, path);
+}
+
+/// Whether a database can be created with this name. A link to a file that is not there gets an
+/// empty one, since only that has a real path.
+fn isMissing(io: Io, path: []const u8) !bool {
+    const cwd = Io.Dir.cwd();
+    if (cwd.openFile(io, path, .{ .mode = .read_write })) |file| {
+        file.close(io);
+        return false;
+    } else |err| if (err != error.FileNotFound) return err;
+    const is_name = path.len > 0 and !std.fs.path.isSep(path[path.len - 1]);
+    if (is_name) _ = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return true;
+    const file = try cwd.createFile(io, path, .{ .read = true, .truncate = false });
+    file.close(io);
+    return false;
 }
