@@ -624,6 +624,10 @@ test "queries that are answered for many rows at once" {
     try expectAnswers("grouped_queries");
 }
 
+test "EXISTS with conditions on both rows" {
+    try expectAnswers("exists_queries");
+}
+
 test "channels that a session listens to" {
     try expectAnswers("channel");
 }

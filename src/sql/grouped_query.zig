@@ -20,12 +20,14 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const explain = @import("explain.zig");
+const Rest = @import("group_rest.zig").Rest;
 const EvalError = executor.EvalError;
 const planner = @import("planner.zig");
 const push_down = @import("push_down.zig");
 const query_once = @import("query_once.zig");
 const rewrite = @import("rewrite.zig");
 const Row = executor.Row;
+const row_store = @import("row_store.zig");
 const select_plan = @import("select_plan.zig");
 const Value = executor.Value;
 const with_inline = @import("with_inline.zig");
@@ -39,6 +41,8 @@ const indexed_cost = 50;
 const cost_min = 1000;
 /// With more memory than this for the answers, the rows go on one by one.
 const memory_max = 64 << 20;
+/// How many rows of groups nobody minds.
+const looked_min = 10_000;
 
 /// What is known of a query, from one row to the next.
 pub const State = struct {
@@ -80,6 +84,10 @@ pub fn find(
     }
     const groups = state.way.ready;
     const found = try groups.find(db, row);
+    if (state.scan_count == 0 and groups.isSlow()) {
+        state.giveUp();
+        return null;
+    }
     return switch (found) {
         .value => |value| value,
         .none => groups.without_rows,
@@ -236,16 +244,33 @@ const Groups = struct {
     /// By the hashes of their keys.
     places: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     groups: std.ArrayList(Group) = .empty,
+    /// The one of the last row that was added.
+    last: u32 = 0,
     /// The answer for a row whose values are nowhere in the tables, once it is known.
     without_rows: ?Value = null,
+    /// The other conditions of an EXISTS that read the row around it.
+    rest: ?Rest = null,
+    /// How many rows have asked, and how many rows of groups `rest` has looked at for them.
+    find_count: f64 = 0,
+    looked_count: f64 = 0,
+    lists: row_store.ValueLists = .{},
+    /// How many rows were added.
+    row_count: usize = 0,
 
     const Group = struct {
         key: []const Value,
         /// Null if there are several, which is an error for a row that asks for them.
         value: ?Value,
+        /// The last of its rows in `rest`.
+        last_row: ?u32 = null,
     };
 
     const Found = union(enum) { value: Value, none, unknown };
+
+    /// Adding up the memory takes as long as adding some rows.
+    const rows_per_look = 64;
+    /// So many values of a key are looked up without a copy of them.
+    const quick_max = 4;
 
     /// Null if the query is none that this is for.
     fn create(
@@ -278,7 +303,14 @@ const Groups = struct {
         return null;
     }
 
+    /// Whether an index that finds the rows for all conditions may well be faster: the groups have
+    /// many rows for which the others are not true.
+    fn isSlow(self: *const Groups) bool {
+        return self.looked_count > indexed_cost * self.find_count + looked_min;
+    }
+
     fn destroy(self: *Groups) void {
+        if (self.rest) |*rest| rest.deinit();
         self.places.deinit(self.gpa);
         self.groups.deinit(self.gpa);
         self.arena.deinit();
@@ -298,6 +330,9 @@ const Groups = struct {
         const arena = self.arena.allocator();
         var columns: std.ArrayList(ast.ResultColumn) = .empty;
         for (inner) |expr| try columns.append(arena, .{ .expr = .{ .value = expr } });
+        if (self.rest) |*rest| {
+            for (rest.inner) |expr| try columns.append(arena, .{ .expr = .{ .value = expr } });
+        }
         if (self.kind == .exists) {
             for (query.columns) |column| if (column == .expr) {
                 // Such a query has another number of rows than its tables.
@@ -353,8 +388,8 @@ const Groups = struct {
         return true;
     }
 
-    /// Takes the conditions `inner = outer` out of WHERE. Null if there are none, or if another
-    /// condition reads the row around the query.
+    /// Takes the conditions that read the row around the query out of WHERE: `inner = outer`, and
+    /// for EXISTS the others too. Null if there are none of the first kind.
     fn cutWhere(
         self: *Groups,
         db: *Database,
@@ -366,6 +401,7 @@ const Groups = struct {
         try push_down.splitParts(arena, self.query.where orelse return null, &parts);
         var inner: std.ArrayList(*const Expr) = .empty;
         var outer: std.ArrayList(*const Expr) = .empty;
+        var others: std.ArrayList(*const Expr) = .empty;
         var rest: ?*const Expr = null;
         for (parts.items) |part| {
             if (tieOf(columns, part)) |tie| {
@@ -373,7 +409,12 @@ const Groups = struct {
                 try outer.append(arena, tie[1]);
                 continue;
             }
-            if (Reads.of(columns, part).outer) return null;
+            const reads: Reads = .of(columns, part);
+            if (reads.outer) {
+                if (self.kind != .exists or reads.has_query or reads.has_field) return null;
+                try others.append(arena, part);
+                continue;
+            }
             rest = if (rest) |before| try self.arena.create(Expr, .{ .binary_op = .{
                 .left = before,
                 .op = .@"and",
@@ -381,6 +422,10 @@ const Groups = struct {
             } }) else part;
         }
         if (inner.items.len == 0) return null;
+        if (others.items.len > 0) {
+            const named: InnerColumns = .{ .columns = columns };
+            self.rest = try .create(self.gpa, arena, others.items, named);
+        }
         self.query.where = rest;
         self.outer = outer.items;
         return inner.items;
@@ -414,41 +459,69 @@ const Groups = struct {
         };
         var rows: Database.Subquery = try .open(db, way, self.query, &around, null);
         defer rows.close();
-        while (try rows.next()) |next_row| {
+        while (try rows.lend()) |next_row| {
             var own = next_row;
             defer own.deinit();
             if (reads_row or !try self.add(own.values)) return false;
+            self.row_count += 1;
+            if (self.row_count % rows_per_look > 0) continue;
             if (self.arena.arena.queryCapacity() > memory_max) return false;
         }
         return !reads_row;
     }
 
-    /// False if the values of a key cannot be told apart by their hashes.
+    /// Takes a row of the query for all rows. False if the values of its key cannot be told apart
+    /// by their hashes.
     fn add(self: *Groups, values: []const Value) Allocator.Error!bool {
         const key = values[0..self.outer.len];
+        const others = values[self.outer.len..];
         // Nothing is equal to a NULL.
         for (key) |value| if (value == .null_value) return true;
-        for (key) |value| if (!query_once.isSimple(value)) return false;
-        const answer: Value = switch (self.kind) {
-            .exists => .{ .boolean = true },
-            .value => values[self.outer.len],
-        };
-        const found = try self.places.getOrPut(self.gpa, hashOf(key));
-        if (found.found_existing) {
-            const group = &self.groups.items[found.value_ptr.*];
-            for (group.key, key) |own, other| if (!own.eql(other)) return false;
-            if (self.kind == .value) group.value = null;
-            return true;
-        }
-        found.value_ptr.* = @intCast(self.groups.items.len);
+        const count = self.groups.items.len;
+        if (!try self.findGroup(key)) return false;
+        const group = &self.groups.items[self.last];
         const arena = self.arena.allocator();
-        const own_key = try arena.alloc(Value, key.len);
-        for (own_key, key) |*to, from| to.* = try from.dupe(arena);
-        try self.groups.append(self.gpa, .{ .key = own_key, .value = try answer.dupe(arena) });
+        switch (self.kind) {
+            .exists => if (self.rest) |*rest| {
+                group.last_row = try rest.add(arena, others, group.last_row);
+            },
+            .value => group.value = if (self.groups.items.len == count)
+                null
+            else
+                try others[0].dupe(arena),
+        }
         return true;
     }
 
-    fn find(self: *const Groups, db: *Database, row: *const Row) EvalError!Found {
+    /// Lets `last` be the group of a key, a new one if there is none. False if the values cannot be
+    /// told apart by their hashes.
+    fn findGroup(self: *Groups, key: []const Value) Allocator.Error!bool {
+        const groups = &self.groups;
+        // An index gives the rows of a group one after the other.
+        if (groups.items.len > 0 and isEqual(groups.items[self.last].key, key)) return true;
+        for (key) |value| if (!query_once.isSimple(value)) return false;
+        const found = try self.places.getOrPut(self.gpa, hashOf(key));
+        if (found.found_existing) {
+            self.last = found.value_ptr.*;
+            return isEqual(groups.items[self.last].key, key);
+        }
+        self.last = @intCast(groups.items.len);
+        found.value_ptr.* = self.last;
+        const arena = self.arena.allocator();
+        const own_key = try self.lists.take(arena, key.len);
+        for (own_key, key) |*to, from| to.* = try from.dupe(arena);
+        try groups.append(self.gpa, .{ .key = own_key, .value = .{ .boolean = true } });
+        return true;
+    }
+
+    fn find(self: *Groups, db: *Database, row: *const Row) EvalError!Found {
+        self.find_count += 1;
+        var buffer: [quick_max]Value = undefined; // SAFETY: `quickKey` writes what it gives
+        if (self.quickKey(row, &buffer)) |key| {
+            const place = self.places.get(hashOf(key)) orelse return .none;
+            const group = &self.groups.items[place];
+            return if (isEqual(group.key, key)) self.answerOf(group, db, row) else .none;
+        }
         const key = try self.keyOf(db, row);
         defer freeAll(self.gpa, key);
         for (key) |value| if (value == .null_value) return .none;
@@ -475,7 +548,53 @@ const Groups = struct {
             );
             if (is_equal != true) return .none;
         }
-        return if (group.value) |value| .{ .value = value } else error.CardinalityViolation;
+        return self.answerOf(group, db, row);
+    }
+
+    /// The key of a row if it is made of columns whose values have the types of the keys, and need
+    /// no conversion. The row has its values.
+    fn quickKey(self: *const Groups, row: *const Row, buffer: *[quick_max]Value) ?[]const Value {
+        if (self.outer.len > quick_max or self.groups.items.len == 0) return null;
+        const key = buffer[0..self.outer.len];
+        for (key, self.outer, self.groups.items[0].key) |*value, expr, other| {
+            value.* = executor.lentValue(row, expr) orelse return null;
+            switch (value.*) {
+                .integer, .text, .uuid => {},
+                else => return null,
+            }
+            if (std.meta.activeTag(value.*) != std.meta.activeTag(other)) return null;
+        }
+        return key;
+    }
+
+    fn isEqual(key: []const Value, other: []const Value) bool {
+        return for (key, other) |own, value| {
+            if (!own.eql(value)) break false;
+        } else true;
+    }
+
+    fn answerOf(
+        self: *Groups,
+        group: *const Group,
+        db: *Database,
+        row: *const Row,
+    ) EvalError!Found {
+        const rest = if (self.rest) |*own| own else {
+            const value = group.value orelse return error.CardinalityViolation;
+            return .{ .value = value };
+        };
+        const last = group.last_row orelse return .none;
+        const detail = db.detail;
+        const answer = rest.find(db, row, last) catch |err| switch (err) {
+            error.OutOfMemory, error.Stopped, error.StackTooDeep => return err,
+            else => {
+                db.detail = detail;
+                return .unknown;
+            },
+        };
+        const found = answer orelse return .unknown;
+        self.looked_count += @floatFromInt(found.row_count);
+        return if (found.is_true) .{ .value = .{ .boolean = true } } else .none;
     }
 
     fn hashOf(key: []const Value) u64 {
@@ -533,11 +652,25 @@ fn tieOf(columns: []const planner.ColumnRef, part: *const Expr) ?[2]*const Expr 
     return null;
 }
 
+/// The columns of the tables that a query reads.
+const InnerColumns = struct {
+    columns: []const planner.ColumnRef,
+
+    pub fn isInner(self: InnerColumns, name: ast.Name) bool {
+        return for (self.columns) |column| {
+            if (!std.ascii.eqlIgnoreCase(column.column, name.name)) continue;
+            if (std.mem.eql(u8, name.prefix orelse break true, column.table)) break true;
+        } else false;
+    }
+};
+
 /// Whose columns an expression names. It does not look into the queries inside it.
 const Reads = struct {
     inner: bool = false,
     outer: bool = false,
     has_query: bool = false,
+    /// Whether it has a field of a row, which has a name like that of a column.
+    has_field: bool = false,
 
     fn of(columns: []const planner.ColumnRef, expr: *const Expr) Reads {
         var result: Reads = .{};
@@ -560,11 +693,9 @@ const Reads = struct {
         pub fn holds(self: Reader, expr: *const Expr) ?bool {
             if (expr.* != .column_ref) return null;
             const name = expr.column_ref;
-            const is_inner = for (self.columns) |column| {
-                if (!std.ascii.eqlIgnoreCase(column.column, name.name)) continue;
-                if (std.mem.eql(u8, name.prefix orelse break true, column.table)) break true;
-            } else false;
-            if (is_inner) self.result.inner = true else self.result.outer = true;
+            const own: InnerColumns = .{ .columns = self.columns };
+            if (own.isInner(name)) self.result.inner = true else self.result.outer = true;
+            if (name.is_field) self.result.has_field = true;
             return false;
         }
 

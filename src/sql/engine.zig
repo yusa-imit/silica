@@ -5991,6 +5991,12 @@ pub const Database = struct {
         };
         ops.join_side = found;
         op.finder = .{ .context = found, .side = side, .find = index_join.JoinSide.find };
+        // Few joins read so many rows that it is worth a closer look.
+        if (side == .right and row_goal == null and
+            try index_join.guessRowCount(self, join.left, ops) > found.row_count_max)
+        {
+            found.other_count = try index_join.guessResultCount(self, join.left);
+        }
         return self.explainJoin(op, &join, found);
     }
 
@@ -8390,6 +8396,11 @@ pub const Database = struct {
             return self.rows.next() catch |err| subqueryError(err);
         }
 
+        /// The next row, whose values are only there up to the one after it. The caller frees it.
+        pub fn lend(self: *Subquery) executor_mod.EvalError!?Row {
+            return self.rows.lend() catch |err| subqueryError(err);
+        }
+
         pub fn close(self: *Subquery) void {
             self.db.lookAtPending(self.since);
             self.rows.close();
@@ -8398,7 +8409,8 @@ pub const Database = struct {
         }
     };
 
-    /// The columns of the tables that a query inside an expression reads. `arena` owns them.
+    /// The columns of the tables that a query inside an expression reads, and the hidden ones if
+    /// it names any. `arena` owns them.
     pub fn columnsOfFrom(
         self: *Database,
         arena: *AstArena,
@@ -8407,6 +8419,7 @@ pub const Database = struct {
     ) ![]const planner_mod.ColumnRef {
         var planner: Planner = .init(arena, self.schemaFor(arena));
         planner.common = common;
+        planner.shows_hidden = hidden_column.isIn(ast_mod.SelectStmt, query.*);
         return select_plan.columnsOfFrom(&planner, query);
     }
 
